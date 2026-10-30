@@ -39,8 +39,8 @@ kit = "nx769j"
 #                Adreno 750 ("qcom,adreno-43051401", "qcom,adreno-gmu-750.1").
 #   ShengHidInput, ShengNovatekTouch, QcomGeniSpi - the touch driver is for the
 #                Novatek NT36532E. NX769J uses a Goodix 9916R.
-#   Ath12kWifi   - declares os_abi "nw_abi platform interface", which does not
-#                match ipados-17.7.11-21H461.
+#   Ath12kWifi   - declares os_abi "nw_abi platform interface", which matches
+#                no ABI in the selected ios-16.5-20F66 profile.
 include = [
   "ArmDTPlatform",
   "ArmCpu",
@@ -99,11 +99,13 @@ config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "
 # once the shared series are rebased, and delete the duplicated copies here.
 patch_series = ["device:patches/xnu/series"]
 
-# kernel.prelink is inherited from profiles/os/ipados-17.7.11-21H461/profile.toml:
-# tool, kernel path, kernelcache_sha256, slide, early_security_init and roots.
-# Only board-specific overrides belong here. Note that the caihong SM8650 port
-# reports "AMFI: No PMGR?" panics from early_security_init on a SoC without an
-# Apple PMGR block; see the packaging area of porting.toml before enabling it.
+# kernel.prelink is inherited from the selected OS profile
+# (os-profiles/ios-16.5-20F66/profile.toml): tool scripts/emit-prelink-nx769j.py,
+# kernel path, kernelcache_sha256, slide and roots. Only board-specific
+# overrides belong here. early_security_init is left unset until the AMFI
+# initializer is measured; the caihong SM8650 port reports "AMFI: No PMGR?"
+# panics from that path on a SoC without an Apple PMGR block, so it is an open
+# risk rather than an inherited value. See the packaging area of porting.toml.
 
 # [ipsw] and [kernel.prelink] are inherited from the selected OS profile
 # (os-profiles/ios-16.5-20F66/profile.toml). Tables merge by key, so a board
@@ -111,9 +113,8 @@ patch_series = ["device:patches/xnu/series"]
 #
 # The restored image is an iOS 16.5 (20F66) iPhone X restore image. The ADT
 # forges that identity onto this board, so the IPSW model does not describe the
-# phone. Several fields in the profile are marked REQUIRED_IPSW: they are read
-# out of the restore image and cannot be filled without it. Keeping [ipsw] in
-# one place means those values are edited in one file, not two.
+# phone. The IPSW-derived fields are filled from that image and documented per
+# field in the profile, so the values are edited in one file, not two.
 
 [userdata]
 # Measured on the device with `sgdisk --print /dev/block/sda`; see

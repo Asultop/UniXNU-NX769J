@@ -18,7 +18,7 @@ firmware and partition policy. Shared code lives in
 | OS profile | `ios-16.5-20F66` — iOS 16.5 (build 20F66), Darwin 22.5.0, XNU 8796.101.5 |
 | Identity | iPhone X (`iPhone10,3` / D22AP) forged by the ADT |
 | Display | 1116x2480 at 480 dpi |
-| Boot | UEFI, Android 14 ABL, boot header version 4, 4096-byte pages |
+| Boot | UEFI, Android 14 ABL (vendor header v4); the packed image uses v0, 4096-byte pages |
 | Storage | UFS, A/B, userdata on f2fs |
 | Touch | Goodix 9916R |
 | Porting record | [`porting.toml`](porting.toml) |
@@ -55,9 +55,9 @@ build on Linux with CLANGPDB.
 | Image | Bytes | What it is |
 | --- | --- | --- |
 | `SILICIUM_UEFI.fd` | 3145728 | the UEFI firmware volume, in the `uefi-nx769j` checkout |
-| `payload/payload.img` | 218103808 | the FAT payload: menu config, kernel, ADT, trust cache |
+| `payload/payload.img` | 218103808 | the FAT payload: menu config, kernel, ADT, trust cache, Data seed |
 | `userdata/userdata-root.img` | 8357150720 | the OS and SystemOS windows |
-| `boot/boot.img` | 220332032 | BootShim + FD + payload + firmware DTB, for `fastboot boot` |
+| `boot/boot.img` | 220344320 | BootShim + FD + payload + firmware DTB, for `fastboot boot` |
 
 ### What the build needs that no repository can hold
 
@@ -169,15 +169,19 @@ because the shared `arch:`, `soc:` and `os:` series still target
 
 | Result | Count |
 | --- | --- |
-| carried over unchanged | 54 |
-| hunk re-anchored | 2 |
-| hunk dropped (include line absent in 8796) | 2 |
-| patch dropped entirely | 2 |
-| added for this train | 4 |
+| shared patches in the four series (arch 56, SoC 2, OS 1, XnuPrelink 2) | 61 |
+| dropped entirely | 2 |
+| rebased into the device series | 59 |
+| added for this train | 5 |
+| **total in `patches/xnu/series`** | **64** |
 
-The four additions are the arm64 kpc backend xnu-8796 does not ship, both
-IORPC definitions the interface generator expects, and the build fixes for
-upstream clang.
+The rebase record reports 54 of the rebased patches unchanged, 2 needing a
+re-anchored hunk and 2 with a hunk dropped because the include line it rewrites
+does not exist in 8796. The five additions are the arm64 kpc backend xnu-8796
+does not ship, the IORPC `kernelContent` field the interface generator expects,
+and three build fixes for upstream clang (`-ftrivial-auto-var-init` companion
+flag, `uio_stackbuf_t` alignment and the `KALLOC_TYPE_IS_COMPATIBLE_PTR`
+pointee type).
 
 The two dropped patches, `pgz-aligned-validation` and
 `published-freezer-condition`, patch code that xnu-8796 does not have and that
@@ -218,7 +222,7 @@ python3 scripts/porting-record.py check --device ../UniXNU-NX769J
 
 Then follow [Building](https://unixnu.com/building) in order: kernel, package,
 firmware, payload, userdata when required, then boot image. Output lands in
-`out/nx769j/ipados-17.7.11-21H461/<config>/` and this repository's `package/`
+`out/nx769j/ios-16.5-20F66/<config>/` and this repository's `package/`
 appears there as `kits/nx769j`.
 
 Copy `local.toml.example` to the ignored `local.toml` for machine-specific
@@ -293,7 +297,7 @@ Not selected, and why:
 | --- | --- |
 | `Adreno740`, `AdrenoMetal`, `Sm8550Platform`, `AdrenoPM4`, `AdrenoFirmware`, `ArmSmmu4K` | Targets Adreno 740 on SM8550. This board has Adreno 750 (`qcom,adreno-43051401`, `qcom,adreno-gmu-750.1`) with no qualified driver |
 | `ShengHidInput`, `ShengNovatekTouch`, `QcomGeniSpi` | Written for the Novatek NT36532E. This board has a Goodix 9916R |
-| `Ath12kWifi` | Declares `os_abi` `nw_abi platform interface`, which does not match `ipados-17.7.11-21H461` |
+| `Ath12kWifi` | Declares `os_abi` `nw_abi platform interface`, which matches no ABI in the selected `ios-16.5-20F66` profile |
 
 ## Documentation
 

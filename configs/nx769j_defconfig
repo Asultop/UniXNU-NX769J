@@ -3,7 +3,7 @@
 # and 0, a quoted string or a number is passed through, {tree} is the build tree.
 #
 # Configuration fragments apply first in this order:
-#   arch:configs/common.config  soc:configs/sm8550.config  os:configs/ipados.config
+#   arch:configs/common.config  soc:configs/sm8550.config  os:configs/ios.config
 # and this file is applied last, so a value set here replaces the inherited one.
 
 # Supplied by arch:configs/common.config and repeated for readability:
@@ -69,7 +69,11 @@ CONFIG_XNU_NATIVE_ADRENO=n
 # security init path on this SoC family.
 # CONFIG_XNU_SHENG_PMGR is not set
 
-# Owner chain knobs stay off until the OS window's APFS volume UUID and the
-# SystemOS cryptex volume UUID are read from the installed images. Once known,
-# set CONFIG_XNU_OWNER_DATA_VOLUME_UUID and CONFIG_XNU_OWNER_CACHE_VOLUME_UUID
-# and enable the matching CONFIG_XNU_OWNER_* paths.
+# Owner chain knobs stay off until the block driver's volume keys are confirmed.
+# The SystemOS window's APFS volume UUID is 556915A0-5005-4DE5-B3E4-6B489DBB4C1A
+# (scripts/extract-root-volume-uuid.py reads it out of the built userdata
+# image), and the Data seed reports a new Data volume UUID on every build, so
+# neither is a value to pin here yet. Set CONFIG_XNU_OWNER_DATA_VOLUME_UUID and
+# CONFIG_XNU_OWNER_CACHE_VOLUME_UUID together with the matching
+# CONFIG_XNU_OWNER_* paths once the driver that publishes those windows
+# documents which key it reads.

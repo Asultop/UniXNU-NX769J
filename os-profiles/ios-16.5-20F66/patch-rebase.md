@@ -1,17 +1,26 @@
 # Rebase of the UniXNU XNU patches onto xnu-8796
 
-Status: **complete and verified.** All 59 patches apply strictly, in order,
-onto `xnu-8796.101.5` (`aca3beaa3dfbd42498b42c5e5ce20a938e6554e5`). The series
-lives in `patches/xnu/`, which `board.toml` selects on its own.
+Status: **complete and verified.** All 64 entries in `patches/xnu/series` apply
+strictly, in order, onto `xnu-8796.101.5`
+(`aca3beaa3dfbd42498b42c5e5ce20a938e6554e5`). The series lives in
+`patches/xnu/`, which `board.toml` selects on its own.
 
 ## Outcome
 
+The four shared series hold 61 patches (arch 56, SoC 2, OS 1, XnuPrelink 2).
+Two were dropped entirely and 59 were rebased; five were added for this train,
+giving the 64 entries in the series.
+
 | Result | Count | Note |
 | --- | --- | --- |
+| shared patches | 61 | the four series above |
+| dropped entirely | 2 | `pgz-aligned-validation`, `published-freezer-condition` |
+| rebased into the device series | 59 | |
+| added for this train | 5 | kpc backend, IORPC `kernelContent`, three clang build fixes |
+| total in `patches/xnu/series` | 64 | |
 | carried over unchanged | 54 | context matched exactly |
 | hunk re-anchored | 2 | `source-machine-layer` build-config comments; `zzx` pmap split |
 | hunk dropped | 2 | the include line they rewrite does not exist in this train |
-| patch dropped entirely | 2 | `pgz-aligned-validation`, `published-freezer-condition` |
 
 The two dropped patches patch code that xnu-8796 does not have and that no
 other patch in the series creates:

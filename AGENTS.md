@@ -50,10 +50,11 @@ statements and ordinary punctuation.
   before a build resolves. Its prelink ABI was read out of the 16.5 kernelcache
   by `scripts/extract-ipsw-pins.py`; never copy those values from another
   profile, they are version bound.
-- The whole patch order targets `xnu-10063.141.1` and does not apply to
-  `xnu-8796` yet. The OS series is deliberately empty for that reason; a
-  version-mismatched patch path makes `unixnu status` abort with
-  `patch missing`.
+- The shared arch, soc and os series still target `xnu-10063.141.1`. This port
+  carries the whole rebased order in `patches/xnu/series` (64 entries) and
+  selects `device:patches/xnu/series` alone. Referencing the shared series
+  would make `unixnu status` abort with `patch missing`; restore the four-series
+  form only after those series are rebased.
 - The SoC source is `UniXNU-sm8550-common`. Its register map matches SM8650 for
   every resource this port drives, but its CPU core names and Adreno generation
   do not. Keep the per-node overrides in `dts/nx769j.dts` and
@@ -63,8 +64,11 @@ statements and ordinary punctuation.
   unchanged at 0x100 spacing; only `compatible` differs.
 - `soc:configs/sm8550.config` sets `CONFIG_XNU_NATIVE_ADRENO=y`. The device
   defconfig is applied last and turns it off. Do not drop that line.
-- The boot image is header version 4. The Android 14 ABL rejects a version 0
-  image.
+- The vendor boot chain is header version 4, but `bootimg` packs version 0:
+  `bootimg.verify()` reads the v0/v1/v2 header offsets and rejects a v4 round
+  trip, and the tool's defaults are v0. The sibling nx729j port packs v0 and
+  `fastboot boot`s it on hardware. If this ABL refuses a v0 image, extend the
+  verifier rather than changing the value in `board.toml`.
 - Nothing in this port is device verified. Do not raise an area's status without
   the evidence its level requires.
 

@@ -208,7 +208,7 @@ def check_vendors(uefi: Path, device: Path, check: Check, require: bool) -> None
             check.note(f'  {message}')
     if missing and not require:
         check.note('  these come from the device firmware package and cannot be redistributed;')
-        check.note('  run scripts/extract-files.py to collect them, then rerun with --require-vendors')
+        check.note('  run scripts/extract-uefi-drivers.py --image uefi.img --layout <uefi checkout> to collect them, then rerun with --require-vendors')
 
 
 def is_mu_silicium(path: Path) -> bool:
