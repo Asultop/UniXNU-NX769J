@@ -15,7 +15,7 @@ from the distribution.
 
 ## Revision
 
-All four steps below ran at device-repository commit
+The steps below ran at device-repository commit
 [`dd97bc4b307f77df2f6189b7c92881133cc24ac3`](https://github.com/Asultop/UniXNU-NX769J/tree/dd97bc4b307f77df2f6189b7c92881133cc24ac3).
 The inputs they read are pinned elsewhere and unchanged by this file:
 
@@ -121,6 +121,49 @@ changes even when the sources do not.
 `unixnu bootimg` round-trips the image and fails if any part does not match its
 input, so the run is itself the check.
 
+## Local WSL rebuild (2026-10-30)
+
+Everything after the kernel was rebuilt on the same WSL 2 host from the source
+content of device commit
+[`6368b7e1abb7941b67819458327915160c7d8892`](https://github.com/Asultop/UniXNU-NX769J/tree/6368b7e1abb7941b67819458327915160c7d8892):
+the package, the firmware, the payload and the boot image. The kernel was not
+rebuilt because no source it consumes changed. Neither the Data seed nor the
+trust cache is redistributable, so both were recovered from the earlier
+`payload.img` and checked against their pins before the payload was rebuilt.
+
+```sh
+O=out/nx769j/ios-16.5-20F66/nx769j
+mcopy -o -i $O/payload/payload.img ::/EFI/UniXNU/Payloads/scratch-data.img /tmp/seed/nx769j-data.dbr
+mcopy -o -i $O/payload/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.trustcache /tmp/seed/trust.cache
+./unixnu build package -D ../UniXNU-NX769J
+./unixnu build firmware -D ../UniXNU-NX769J --uefi ../uefi-nx769j
+./unixnu build payload -D ../UniXNU-NX769J --uefi ../uefi-nx769j \
+  --data-ramdisk /tmp/seed/nx769j-data.dbr --unique-chip-id 8abc5430 \
+  --trust-cache /tmp/seed/trust.cache
+./unixnu bootimg -D ../UniXNU-NX769J --uefi ../uefi-nx769j \
+  --dtb ../uefi-nx769j/Resources/DTBs/nx769j.dtb
+```
+
+| Result | Value |
+| --- | --- |
+| Source revision | `6368b7e1abb7941b67819458327915160c7d8892` |
+| Package | `package/Build/Out/AARCH64-DEBUG/` holds `UniXNU.efi`, `UniXNUDxe.efi`, `UniXNURamDiskDxe.efi`, `HelloPayload.efi`, `SampleDriver.efi` and `XnuTest.efi` |
+| Recovered seed | 970848 bytes, sha256 `e13f93e046ad2d60e8d3be706577be2d207df0c303b52682a2b54b6ad18da2bc`, the artifact pin |
+| Recovered trust cache | 66265 bytes, sha256 `df0f60fd05b7c312ad0fddb5c85d8adf97b487e8500518337bc4cbde3ca73ea7`, one of the profile pins |
+| Prelink input | `kernel.macho` 55644160 bytes, sha256 `745031c99ee043466bd8cceee02a1cb6f39f11c953a35a54f94d8ee6cb15d46a` |
+| Firmware | 3145728 bytes, sha256 `eb584204748483f23b4bac53984a6b0c5d8e759503d46f0948ee05b59e954dad`, still exactly `[uefi_fd] size` |
+| Payload | 218103808 bytes, sha256 `86e6d0729e288c4934d8f345a060b1b0f6cb631f476dd521a6b633f9cedace4c` |
+| ADT | sha256 `a4bf1837f5899a4e8a41895b1c880fab16f15fb0c074f3be96b22f27ace5c101`, from `device-tree/hardware.dtb` sha256 `bbfce77a854fe0ba8cd8ed3abb73860ac3cf03baa465f802259532f5d194d81a` |
+| Boot image | 220344320 bytes, sha256 `02ef041a8ad0c4ebe4df40dc2c9ddeda9802e78532ec092b336aa9cd6a8ef6ac` |
+| Header | `ANDROID!`, `header_version` 0, `pagesize` 4096, `ramdisk_bytes` 218103808 |
+| Packed FD / DTB | `fd_sha256` `eb584204748483f23b4bac53984a6b0c5d8e759503d46f0948ee05b59e954dad` / `dtb_sha256` `f336a7d70c72b8d4ac9c02c843b58bb49111903da154b012f8ff3c26dc7d38c7` |
+| Round trip | passed |
+
+The firmware volume this run built differs from the one the earlier boot image
+packed (`eb584204…` against `b0690638…`), so the image was repacked to carry
+the firmware this run produced. That is the reproducibility question below, not
+a stale image.
+
 ## What these results do and do not show
 
 They show that the four build steps run to completion against the pinned inputs,
@@ -135,12 +178,12 @@ Two of the outputs are not byte-reproducible and should not be expected to be:
 | Output | Reproducible | Why |
 | --- | --- | --- |
 | `userdata-root.img` | yes | copies of pinned members in a fixed header |
-| `SILICIUM_UEFI.fd` | **no** | two builds from identical sources gave `f5c3bc8f…` and `b0690638…` |
+| `SILICIUM_UEFI.fd` | **no** | three builds from identical sources gave `f5c3bc8f…`, `b0690638…` and `eb584204…` |
 | `payload.img`, `boot.img` | **no** | the ADT carries `random-seed` of 64 random bytes, and it carries the FD |
 
 The firmware is supposed to be reproducible — `firmware.py` pins
-`SOURCE_DATE_EPOCH` to the Mu-Silicium commit time — so the two differing FDs
-are an open question rather than an accepted property. The two runs were both
+`SOURCE_DATE_EPOCH` to the Mu-Silicium commit time — so the differing FDs
+are an open question rather than an accepted property. Every run was
 incremental against a reused `Build/` directory, which is the first thing to
 rule out: build twice from a clean `Build/` and compare.
 

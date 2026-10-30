@@ -130,6 +130,13 @@ command = "./unixnu build firmware -D ../UniXNU-NX769J --uefi ../uefi-nx769j"
 revision = "dd97bc4b307f77df2f6189b7c92881133cc24ac3"
 result = "2026-10-30: EDK II built Platforms/ZTE/nx769jPkg/nx769j.dsc with CLANGPDB and produced Build/nx769jPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd at 3145728 bytes, exactly [uefi_fd] size, sha256 b06906387e20df18f2eef45267ccc11160af4b3ed8e30887a4b1c6d4df7a4fbc. The preflight reported 52/52 vendor drivers present and the tree consistent with board.toml, and AdvancedLogDxe is in the volume: its FFS is 8D4E7F50-3A2C-4C9A-9E1B-50C4C8472D41 and FV/FVMAIN.inf lists it. Nothing here is booted."
 
+[[area.evidence]]
+kind = "host"
+reference = "docs/HOST-VERIFY.md"
+command = "./unixnu build firmware -D ../UniXNU-NX769J --uefi ../uefi-nx769j"
+revision = "6368b7e1abb7941b67819458327915160c7d8892"
+result = "2026-10-30: rebuilt on WSL 2 Ubuntu 24.04 from the 6368b7e tree. The preflight reported 52/52 vendor drivers and a tree consistent with board.toml, and EDK II produced Build/nx769jPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd at 3145728 bytes, sha256 eb584204748483f23b4bac53984a6b0c5d8e759503d46f0948ee05b59e954dad. That is a third distinct digest from identical sources, so the volume is still not byte-reproducible, and the boot image was repacked to carry this build's FD."
+
 [[area]]
 id = "cpu"
 status = "implemented"
@@ -413,6 +420,14 @@ reference = "docs/HOST-VERIFY.md"
 command = "./unixnu build userdata -D ../UniXNU-NX769J --ipsw <restore.ipsw> && ./unixnu build payload -D ../UniXNU-NX769J --unique-chip-id 8abc5430 --uefi ../uefi-nx769j --ipsw <restore.ipsw> --trust-cache <096-04088-077.dmg.trustcache> && ./unixnu bootimg -D ../UniXNU-NX769J --uefi ../uefi-nx769j --dtb ../uefi-nx769j/Resources/DTBs/nx769j.dtb -o out/nx769j/ios-16.5-20F66/nx769j/boot/boot.img"
 revision = "dd97bc4b307f77df2f6189b7c92881133cc24ac3"
 result = "2026-10-30: all three image steps ran in order. userdata-root.img 8357150720 bytes sha256 818e4e37bc9061ac8f5a2103234adb1c1b945fa1f2f4255ac148731b9ebf2631 holds the OS window at 0x100000 and the SystemOS window at 0x14fa00000; payload.img 218103808 bytes sha256 a01c88e13681ff83ba3059c9bf0da00a4cdcceac041af24e28898d753ae1e6f9 carries kernel.macho 2458882f... and the OS trust cache df0f60fd..., and its menu lists xnu, reset, shutdown and tools; boot.img 220344320 bytes sha256 1b1f22c2513e16ec50463345daa45b2cf8244881d0841b174cdc4b1d6ea38a4a packs FD b0690638... and DTB f336a7d7... under an ANDROID! v0 header at 4096-byte pages. bootimg round-trips the image and failed no check. The kernel itself stays an experimental candidate: emit_prelink.py still records instruction_relocation_complete, abi_qualified, loadable and runtime_qualified as false."
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/HOST-VERIFY.md"
+command = "./unixnu build package -D ../UniXNU-NX769J && ./unixnu build firmware -D ../UniXNU-NX769J --uefi ../uefi-nx769j && ./unixnu build payload -D ../UniXNU-NX769J --uefi ../uefi-nx769j --data-ramdisk /tmp/seed/nx769j-data.dbr --unique-chip-id 8abc5430 --trust-cache /tmp/seed/trust.cache && ./unixnu bootimg -D ../UniXNU-NX769J --uefi ../uefi-nx769j --dtb ../uefi-nx769j/Resources/DTBs/nx769j.dtb"
+revision = "6368b7e1abb7941b67819458327915160c7d8892"
+result = "2026-10-30: package, firmware, payload and boot image rebuilt on WSL 2 Ubuntu 24.04 from the 6368b7e tree. The package step wrote UniXNU.efi, UniXNUDxe.efi, UniXNURamDiskDxe.efi, HelloPayload.efi, SampleDriver.efi and XnuTest.efi. The firmware step reported 52/52 vendor drivers and produced SILICIUM_UEFI.fd at 3145728 bytes, sha256 eb584204748483f23b4bac53984a6b0c5d8e759503d46f0948ee05b59e954dad. The Data seed and trust cache were recovered from the earlier payload.img and match their pins (e13f93e0..., 970848 bytes; df0f60fd..., 66265 bytes). payload.img is 218103808 bytes, sha256 86e6d0729e288c4934d8f345a060b1b0f6cb631f476dd521a6b633f9cedace4c, carrying ADT sha256 a4bf1837f5899a4e8a41895b1c880fab16f15fb0c074f3be96b22f27ace5c101; boot.img is 220344320 bytes, sha256 02ef041a8ad0c4ebe4df40dc2c9ddeda9802e78532ec092b336aa9cd6a8ef6ac, header_version 0, ramdisk_bytes 218103808, fd_sha256 eb584204... and dtb_sha256 f336a7d7..., and bootimg round-tripped it. The kernel was not rebuilt because no source it consumes changed: kernel.macho stays 55644160 bytes, sha256 745031c9..."
+
 
 [[area]]
 id = "diagnostics"
