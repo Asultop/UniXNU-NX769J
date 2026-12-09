@@ -25,27 +25,26 @@ firmware and partition policy. Shared code lives in
 
 ## Status
 
-The board description, component selection, device tree and kernel
-configuration are complete and sourced. **Every image the port needs now
-builds**: the XNU kernel, the UEFI firmware volume, the payload, the userdata
-root image and the boot image. Hardware bring-up has not run, so there is no
-device verification and nothing here has been observed booting.
+The base board description and image build chain have host evidence at the
+revisions recorded in [`docs/HOST-VERIFY.md`](docs/HOST-VERIFY.md). CPU, display,
+HID/touch, KeyStore and Adreno 750 sources have since been imported from the
+reference NX769J repository. The new kernel archives have not been built from
+this checkout, and no image from this checkout has been run on hardware.
 
 | Milestone | State |
 | --- | --- |
-| Board, component selection, device tree, kernel config | complete |
-| Kernel compiles and links on Linux | **done** |
-| Prelink produces `kernel/kernel.macho` | **done** — experimental candidate, not runtime-qualified |
-| `build package` produces the UniXNU UEFI drivers | **done** |
-| UEFI firmware package | **built** — `SILICIUM_UEFI.fd`, exactly `0x300000` bytes; see [`docs/UEFI-FIRMWARE.md`](docs/UEFI-FIRMWARE.md) |
-| Firmware image, payload, boot image | **built** — see [`docs/FLASHING.md`](docs/FLASHING.md) |
-| Boot on hardware | not attempted |
+| Board and image chain | host-verified at the revisions in `docs/HOST-VERIFY.md` |
+| CPU, display, HID/touch, KeyStore and SoftwareAES archives | source imported; not built in this checkout |
+| Adreno 750 kernel and iOS userland | experimental source imported; not enabled or built in this checkout |
+| Device bring-up from this checkout | not run |
 
-`./unixnu build kernel` runs end to end against the iOS 16.5 restore image:
-eleven archive builders, the link, and prelink. The kernel is an **experimental
-candidate** — `emit_prelink.py` records `instruction_relocation_complete`,
-`abi_qualified`, `loadable` and `runtime_qualified` as false in every plan it
-writes, and those flags have not moved.
+Reference-repository hardware runs reached the iOS 16.5 lock screen, started
+all eight CPUs, and exercised Goodix touch and Adreno 750 command processing.
+Those runs are not evidence for this checkout. The reference GPU still has a
+graphics-draw hang and a buffer fill/readback issue; see
+[`package/gpu/README.md`](package/gpu/README.md). The prelink candidate also
+remains unqualified: `instruction_relocation_complete`, `abi_qualified`,
+`loadable` and `runtime_qualified` are false in the recorded plans.
 
 ### The images
 
@@ -74,7 +73,8 @@ neither is redistributable. Each has an extraction script and a recorded hash.
 Two more are read out of what the build already produces: the root volume UUID
 comes from `userdata-root.img` via
 [`scripts/extract-root-volume-uuid.py`](device-inputs.md#root-volume), and the
-root windows' verified-root policy bundle is still to be signed — see
+root windows' verified-root policy bundle is still to be signed into the local
+ignored cache. See
 `porting.toml`.
 
 Every area states its own scope and next step in [`porting.toml`](porting.toml).
@@ -161,8 +161,11 @@ fixups. The fixups only matter once
 
 ### The patch rebase
 
-**Done and verified.** All 64 patches apply strictly, in order, onto
-`xnu-8796.101.5`. The series is in
+The original 64-patch rebase was recorded as applying strictly, in order, onto
+`xnu-8796.101.5`. Seventeen NX769J runtime patches from the reference port have
+since been added, bringing the current ordered series to 81. The XNU source
+checkout is not present here, so the added patches have not been replayed in
+this checkout. The series is in
 [`patches/xnu/`](patches/xnu/series) and `board.toml` selects it on its own,
 because the shared `arch:`, `soc:` and `os:` series still target
 `xnu-10063.141.1`.
@@ -173,7 +176,8 @@ because the shared `arch:`, `soc:` and `os:` series still target
 | dropped entirely | 2 |
 | rebased into the device series | 59 |
 | added for this train | 5 |
-| **total in `patches/xnu/series`** | **64** |
+| NX769J runtime additions from the reference port | 17 |
+| **current total in `patches/xnu/series`** | **81** |
 
 The rebase record reports 54 of the rebased patches unchanged, 2 needing a
 re-anchored hunk and 2 with a hunk dropped because the include line it rewrites
@@ -289,13 +293,14 @@ not Android's `userdata`.
 ARM64, SoC and OS arrays.
 
 Selected: `ArmDTPlatform`, `ArmCpu`, `SoftwareAES`, `XnuPrelink`, `DarwinBoot`,
-`ShengUfs`, `VirtioMmioBlock`, `VerifiedRoot`, `GopFramebuffer`.
+`ShengUfs`, `VirtioMmioBlock`, `VerifiedRoot`, `GopFramebuffer`,
+`AppleKeyStoreState`.
 
 Not selected, and why:
 
 | Component | Reason |
 | --- | --- |
-| `Adreno740`, `AdrenoMetal`, `Sm8550Platform`, `AdrenoPM4`, `AdrenoFirmware`, `ArmSmmu4K` | Targets Adreno 740 on SM8550. This board has Adreno 750 (`qcom,adreno-43051401`, `qcom,adreno-gmu-750.1`) with no qualified driver |
+| `Adreno740`, `AdrenoMetal`, `Sm8550Platform`, `AdrenoPM4`, `AdrenoFirmware`, `ArmSmmu4K` | The catalog stack targets Adreno 740 or an iPadOS 17 ABI. An experimental Adreno 750 archive is included separately and remains unqualified; its pinned Linux and proprietary firmware inputs are not committed |
 | `ShengHidInput`, `ShengNovatekTouch`, `QcomGeniSpi` | Written for the Novatek NT36532E. This board has a Goodix 9916R |
 | `Ath12kWifi` | Declares `os_abi` `nw_abi platform interface`, which matches no ABI in the selected `ios-16.5-20F66` profile |
 

@@ -34,6 +34,7 @@ Everything the package adds is here, so `cp -R firmware/* .` is the whole step.
 | `Platforms/ZTE/nx769jPkg/Include/{APRIORI,DXE,RAW}.inc` | `nx729jPkg/Include/`'s, with the `Binaries/nx729j` paths renamed to `Binaries/nx769j` |
 | `Platforms/ZTE/nx769jPkg/Library/MemoryMapLib/` | **this board's map**, rebuilt from the firmware device tree |
 | `Platforms/ZTE/nx769jPkg/Library/ConfigurationMapLib/` | `nx729jPkg/Library/`'s, renamed |
+| `Platforms/ZTE/nx769jPkg/Drivers/NoCapsuleRuntimeDxe/` | board-local runtime driver; reports capsule updates as unsupported |
 
 ## Not staged, and why
 
@@ -99,3 +100,8 @@ Every value in these files, and the values still open, are in
 [`docs/UEFI-FIRMWARE.md`](../docs/UEFI-FIRMWARE.md). The working reference is
 `Platforms/ZTE/nx729jPkg` in
 [`UniXNU/uefi-sheng`](https://github.com/UniXNU/uefi-sheng), branch `sheng`.
+
+Firmware capsule updates are deliberately unsupported. `NoCapsuleRuntimeDxe`
+replaces the generic `CapsuleRuntimeDxe` in the DXE and APRIORI lists, returns
+`EFI_UNSUPPORTED` for both runtime capsule operations, and refreshes the runtime
+services CRC. The firmware package has not been rebuilt after this source change.
