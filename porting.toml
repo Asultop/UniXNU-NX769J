@@ -280,17 +280,31 @@ result = "Goodix GT9916R and built-in HID implementation details; bus timing, co
 
 [[area]]
 id = "gpu"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["package/*Gpu*", "package/*Gmu*", "package/*Adreno*", "scripts/*adreno*", "scripts/*gpu*", "scripts/*metal*", "scripts/*turnip*", "scripts/*air*"]
-inputs = ["Adreno 750, compatible qcom,adreno-43051401 at 0x03d00000/0x40000 with SPI 300.", "GMU qcom,adreno-gmu-750.1 at 0x03d6a000/0x35000 with rscc and gmu_pdc ranges, SPI 304 and 305 for hfi and gmu.", "GPU SMMU qcom,sm8650-smmu-500 at 0x03da0000/0x40000 with stream assignments 0 and 1 on the GPU and 5 on the GMU.", "ZAP shader firmware and GMU firmware for the Adreno 750 generation."]
-configuration = ["No GPU component is selected. board.toml components.include omits Adreno740, AdrenoMetal, Sm8550Platform, AdrenoPM4, AdrenoFirmware and ArmSmmu4K.", "CONFIG_XNU_NATIVE_ADRENO=n overrides the y set by soc:configs/sm8550.config.", "dts/nx769j.dts leaves &gpu, &gmu and &gpu_smmu disabled."]
-procedure = ["Read https://unixnu.com/porting/gpu and https://unixnu.com/porting/drivers.", "Qualify the catalog GPU stack against Adreno 750, or write a driver for this generation, then select the components and enable the DTS nodes together.", "Verify submissions, mapping and fence handling, render a known image and present it through the selected Metal client."]
-findings = ["The catalog Adreno740 driver declares hardware Adreno 740 and SM8550 and is verified only on sheng. This board has Adreno 750, whose GMU reports qcom,adreno-gmu-750.1 where SM8550 reports qcom,adreno-gmu-740.1.", "GPU, GMU and GPU SMMU register ranges are identical between SM8550 and SM8650, so the SMMU and platform kits have matching register inputs; the firmware protocol and the PM4 packet generation are the parts that need qualification for this generation.", "sm8650.dtsi gives the GPU as qcom,adreno-43051401 while sm8550.dtsi gives qcom,adreno-43050a01; the chip ID is what distinguishes the two parts to the driver."]
+paths = ["package/*Gpu*", "package/*Gmu*", "package/*Adreno*", "scripts/*adreno*", "scripts/*gpu*", "scripts/*metal*", "scripts/*turnip*", "scripts/*air*", "patches/drivers/Adreno740/*", "third_party/data-a-live/**"]
+inputs = ["Adreno 750, compatible qcom,adreno-43051401 at 0x03d00000/0x40000 with SPI 300.", "GMU qcom,adreno-gmu-750.1 at 0x03d6a000/0x35000 with rscc and gmu_pdc ranges, SPI 304 and 305 for hfi and gmu.", "GPU SMMU qcom,sm8650-smmu-500 at 0x03da0000/0x40000 with stream assignments 0 and 1 on the GPU and 5 on the GMU.", "ZAP shader firmware and GMU firmware for the Adreno 750 generation.", "Linux v6.16 GMU/HFI/register inputs and the stock firmware files are pinned in scripts/data/nx769j-adreno-inputs.json and remain in .cache.", "data-a-live test and Metal bridge sources are included under the MIT license; the iOS 16 userland build runs on a Mac and writes only to .cache/gpu-user."]
+configuration = ["scripts/build-nx769j-gpu.py compiles the required Adreno740, AdrenoFirmware, ArmSmmu4K, AdrenoPM4 and Sm8550Platform sources by path into libNX769JGpu.a, applying board patches to a private Adreno740 copy.", "CONFIG_XNU_NATIVE_ADRENO=n remains in force; the board archive is runtime-gated by nx769j-gpu=<mode> and the DTS GPU nodes remain disabled because the package maps the windows itself.", "scripts/build-nx769j-metal.sh and scripts/make-nx769j-gpu-addon.py build and pack the iOS 16 Turnip/NativeAdrenoMetal test path when a Mac toolchain and local inputs are available."]
+procedure = ["Provide the pinned Linux source and stock Adreno firmware under .cache, then run scripts/build-nx769j-gpu.py through the kernel build.", "Build the iOS userland on macOS with scripts/build-nx769j-metal.sh and pack it with scripts/make-nx769j-gpu-addon.py.", "On hardware, boot with nx769j-gpu=<mode> and record GPU power, CP, mapping, fence and presentation checkpoints."]
+findings = ["The catalog Adreno740 driver declares hardware Adreno 740 and SM8550 and is verified only on sheng. This board has Adreno 750, whose GMU reports qcom,adreno-gmu-750.1 where SM8550 reports qcom,adreno-gmu-740.1.", "GPU, GMU and GPU SMMU register ranges are identical between SM8550 and SM8650, so the SMMU and platform kits have matching register inputs; the firmware protocol and PM4 packet generation require A750 qualification.", "The A750 generation is gen7_9_1 with chip ID 0x43051401. Its SQE size, iOS 16 GPU-role symbols and submit tracing are handled by patches/drivers/Adreno740 rather than changing the catalog checkout."]
 completion = ["GPU submissions complete, mapping/fence handling is correct, a known image renders, and the selected Metal client presents it."]
-limits = ["No GPU driver is qualified for Adreno 750 and no ZAP or GMU firmware is collected.", "GPU power votes, DCVS and the display scanout hand-off are unimplemented."]
-next_action = ["Collect the Adreno 750 ZAP and GMU firmware from the device firmware package and qualify the HFI startup sequence against qcom,adreno-gmu-750.1."]
-evidence = []
+limits = ["This checkout has no current hardware run. The archive and userland path are source-only here, and the A750 firmware inputs are not committed.", "GPU power votes, DCVS and display scanout integration remain experimental until a device run records them."]
+next_action = ["Resolve the external Linux/source and firmware inputs, build the archive and record the first hardware GPU checkpoint before raising the completion level."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/gpu/README.md"
+result = "Adreno 750 staged power, GMU, command, publication and known-issue scope; no current checkout hardware evidence"
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/data/nx769j-adreno-inputs.json"
+result = "Pinned Linux v6.16 and stock firmware input names and hashes for the generated GPU archive; proprietary inputs remain outside the repository"
+
+[[area.evidence]]
+kind = "source"
+reference = "third_party/data-a-live/SOURCE.md"
+result = "MIT-licensed iOS 16 Metal/Vulkan test and bridge source provenance"
 
 [[area]]
 id = "network"
