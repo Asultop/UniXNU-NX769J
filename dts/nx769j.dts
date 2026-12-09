@@ -58,6 +58,17 @@
             no-map;
         };
     };
+
+    // IOMobileFramebuffer counts display-subsystem children and waits for the
+    // same number of framebuffer services. AppleCLCD binds this board node and
+    // publishes the GOP-backed iPhone X canvas.
+    soc {
+        display {
+            compatible = "nx769j,display";
+            device_type = "display-subsystem";
+            unixnu,adt-name = "disp0";
+        };
+    };
 };
 
 // SM8650 CPU clusters, from mainline sm8650.dtsi (u-boot/u-boot
@@ -71,21 +82,21 @@
 // The GIC PPI partitions in sm8650.dtsi group them the same way: cluster 0 is
 // cpu0-1, cluster 1 is cpu2-6 and cluster 2 is cpu7.
 //
-// unixnu,cluster-type feeds the ADT. The scheduler runs the A520 pair as an E
-// cluster and the remaining six cores as a P cluster.
+// unixnu,cluster-type is omitted because this XNU configuration supports one
+// parsed CPU cluster; setting P on the other cores triggers a topology assert.
 //
 // The cpuN labels come from the included DTSI, so each block below merges into
 // the existing cpu@N node and replaces its `compatible`. The MPIDR affinities
 // are already correct and stay as the DTSI defines them.
 
-&cpu0 { compatible = "arm,cortex-a520";  unixnu,cluster-type = "E"; };
-&cpu1 { compatible = "arm,cortex-a520";  unixnu,cluster-type = "E"; };
-&cpu2 { compatible = "arm,cortex-a720";  unixnu,cluster-type = "P"; };
-&cpu3 { compatible = "arm,cortex-a720";  unixnu,cluster-type = "P"; };
-&cpu4 { compatible = "arm,cortex-a720";  unixnu,cluster-type = "P"; };
-&cpu5 { compatible = "arm,cortex-a720";  unixnu,cluster-type = "P"; };
-&cpu6 { compatible = "arm,cortex-a720";  unixnu,cluster-type = "P"; };
-&cpu7 { compatible = "arm,cortex-x4";    unixnu,cluster-type = "P"; };
+&cpu0 { compatible = "arm,cortex-a520"; };
+&cpu1 { compatible = "arm,cortex-a520"; };
+&cpu2 { compatible = "arm,cortex-a720"; };
+&cpu3 { compatible = "arm,cortex-a720"; };
+&cpu4 { compatible = "arm,cortex-a720"; };
+&cpu5 { compatible = "arm,cortex-a720"; };
+&cpu6 { compatible = "arm,cortex-a720"; };
+&cpu7 { compatible = "arm,cortex-x4"; };
 
 // UFS storage. ShengUfs drives the controller described by these nodes.
 // NX769J partitions userdata with f2fs (recovery.fstab: /data f2fs

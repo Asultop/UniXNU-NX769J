@@ -36,7 +36,8 @@ kit = "nx769j"
 # this list is the complete selection. Deliberately omitted:
 #   Adreno740, AdrenoMetal, Sm8550Platform, AdrenoPM4, AdrenoFirmware,
 #   ArmSmmu4K  - the catalog GPU stack targets Adreno 740 on SM8550. NX769J has
-#                Adreno 750 ("qcom,adreno-43051401", "qcom,adreno-gmu-750.1").
+#                Adreno 750 ("qcom,adreno-43051401", "qcom,adreno-gmu-750.1");
+#                its board archive is added separately and remains optional.
 #   ShengHidInput, ShengNovatekTouch, QcomGeniSpi - the touch driver is for the
 #                Novatek NT36532E. NX769J uses a Goodix 9916R.
 #   Ath12kWifi   - declares os_abi "nw_abi platform interface", which matches
@@ -51,6 +52,8 @@ include = [
   "VirtioMmioBlock",
   "VerifiedRoot",
   "GopFramebuffer",
+  # Board stand-in for the missing SEP-backed AppleKeyStore implementation.
+  "AppleKeyStoreState",
 ]
 
 [kernel]
@@ -83,6 +86,11 @@ archives = [
   "component:ShengUfs",
   "build-verified-root.py",
   "component:VirtioMmioBlock",
+  "component:AppleKeyStoreState",
+  "build-nx769j-keystore.py",
+  "build-nx769j-display.py",
+  "build-nx769j-input.py",
+  "build-nx769j-probes.py",
   "build-storage-bindings.py",
 ]
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config"]

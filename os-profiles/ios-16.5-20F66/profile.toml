@@ -98,17 +98,18 @@
 # The iPadOS 17.7.11 profile carries 0xfffffff005ab4ae0 for its own kernelcache.
 # Those addresses are version bound and must not be copied between profiles.
 # "early_security_init" = "com.apple.driver.AppleMobileFileIntegrity=<unslid __TEXT_EXEC address>"
+# Board implementations replace IOSurface/IOMobileGraphics, IOHIDFamily and
+# Apple's watchdog service. The matching roots are omitted to avoid duplicate
+# runtime classes; the SoC has no Apple display/GPU hardware for those kexts.
 # Bundle identifiers kept from this kernelcache. Every entry below is present in
 # the iOS 16.5 kernelcache's __PRELINK_INFO. The iPadOS 17.7.11 list also keeps
 # com.apple.iokit.IOHIDEventDriver, which this kernelcache does not contain.
 "roots" = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
   "com.apple.driver.AppleARMPlatform",
-  "com.apple.driver.AppleARMWatchdogTimer",
   "com.apple.driver.AppleAudioClockLibs",
   "com.apple.driver.AppleEffaceableStorage",
   "com.apple.driver.AppleIISController",
-  "com.apple.driver.AppleM2ScalerCSCDriver",
   "com.apple.driver.AppleMobileFileIntegrity",
   "com.apple.driver.ApplePMGR",
   "com.apple.driver.IODARTFamily",
@@ -118,14 +119,10 @@
   "com.apple.iokit.IOAudio2Family",
   "com.apple.iokit.IOCECFamily",
   "com.apple.iokit.IOCryptoAcceleratorFamily",
-  "com.apple.iokit.IOGPUFamily",
   "com.apple.iokit.IOHDCPFamily",
-  "com.apple.iokit.IOHIDFamily",
-  "com.apple.iokit.IOMobileGraphicsFamily",
   "com.apple.iokit.IOReportFamily",
   "com.apple.iokit.IOSlowAdaptiveClockingFamily",
   "com.apple.iokit.IOStorageFamily",
-  "com.apple.iokit.IOSurface",
   "com.apple.kec.Libm",
   "com.apple.kec.corecrypto",
   "com.apple.kext.AppleMatch",
@@ -181,12 +178,35 @@
 "crypto-hash-method" = "sha2-384"
 
 
+["adt"."chosen"."bytes"]
+# iOS 16.5 userland requires these properties even without an Apple-signed
+# iBoot manifest. Values follow the reference NX769J port; they are configuration
+# inputs, not current-device verification.
+"boot-manifest-hash" = "0e85ab6bedc8fda6245581102ead004aa77adfe532b118f79447d35705f4c4f782fb5b31bf5711046946f9ecd855b1d1"
+"mac-address-wifi0" = "024e58373639"
+"mac-address-bluetooth0" = "024e5837363a"
+
+
 ["adt"."chosen"."u32"]
 "certificate-production-status" = 0
 "effective-production-status-ap" = 0
 "certificate-security-mode" = 1
 "effective-security-mode-sep" = 1
+"mix-n-match-prevention-status" = 0
+"effective-security-mode-ap" = 1
+"internal-use-only-unit" = 0
+"research-enabled" = 0
+"engineering-use-only-unit" = 0
+"factory-prerelease-global-trust" = 0
 "amfi-only-platform-code" = 1
+"display-scale" = 3
+"display-rotation" = 0
+
+
+["adt"."manifest_properties"]
+
+["adt"."manifest_properties"."bytes"]
+"BNCH" = "e5f693081a58c4714d8902699c8b04033fab693624a8f455319887322de2eaec0d5fac2e84f98fe9a311e045000fd1ba"
 
 
 ["adt"."product"]

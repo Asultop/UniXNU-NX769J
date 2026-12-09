@@ -29,7 +29,7 @@ CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
 CONFIG_XNU_NATIVE_UFS=y
 CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 
-# Two archives the link needs but that no config flag pulls in on its own.
+# Board archives the link needs but no config flag pulls in on its own.
 # ShengUfs subclasses IOBlockStorageDevice, which lives in the prelinked
 # IOStorageFamily kext: compiling the class in as well registers it twice and
 # panics, so libStorageBindings.a resolves the inherited slots to the original
@@ -39,15 +39,11 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
 #
 # [kernel] archives builds both before the link; this puts them on the link line
 # so ld64 pulls the members in against the driver's unresolved references.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/io-storage-family/libStorageBindings.a -Wl,-force_load,{tree}/build/verified-root/libVerifiedRoot.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/io-storage-family/libStorageBindings.a -Wl,-force_load,{tree}/build/verified-root/libVerifiedRoot.a -Wl,-force_load,{tree}/build/nx769j-keystore/libNX769JKeyStore.a -Wl,-force_load,{tree}/build/nx769j-display/libNX769JDisplay.a -Wl,-force_load,{tree}/build/nx769j-input/libNX769JInput.a -Wl,-force_load,{tree}/build/nx769j-probes/libNX769JProbes.a"
 
-# Display. GopFramebuffer presents through the UEFI GOP framebuffer that the
-# uefi-nx769j firmware publishes, but its kernel-side provider is a late
-# archive that no builder in this tree produces yet, and the symbols it would
-# define (native_legacy_display_probe, native_legacy_display_provider_probe)
-# are referenced from bsd_init and IOUserClient behind these very flags. Both
-# stay off until the archive exists, so the kernel links headless. Turn them on
-# together with the archive.
+# Display. The board IOSurface/IOMobileFramebuffer implementation consumes the
+# firmware GOP framebuffer. The generic native display flags remain off because
+# their probe/provider ABI is separate from this board archive.
 # CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set
 # CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
 
@@ -60,8 +56,8 @@ CONFIG_XNU_NATIVE_ADRENO=n
 # Not a QEMU board. The ArmVirtPlatform expert would claim the platform.
 # CONFIG_XNU_ARMVIRT_PLATFORM is not set
 
-# RAM block storage is not used on this board; the root volume is the UFS OS
-# window and persistence is the UFS Data region.
+# RAM block storage remains disabled until the owner-signed Data seed and its
+# generated volume UUID are available for this build.
 # CONFIG_XNU_NATIVE_RAM_BLOCK is not set
 
 # No board PMGR driver is selected yet. The SM8650 has no Apple PMGR block, and
