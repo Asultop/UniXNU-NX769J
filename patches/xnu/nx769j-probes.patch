@@ -1,0 +1,53 @@
+Run the NX769J bring-up probes and repeat their results.
+
+After the keystore is published, bsd_init starts the CPU frequency governor,
+nx769j_dvfs_start() (package/cpu/CpuDvfs.cpp; nx769j-dvfs=0 only reports),
+the touch driver, nx769j_touch_start() (package/touch; nx769j-touch=0
+skips it), and the Adreno 750 bring-up thread, nx769j_gpu_start()
+(package/gpu; only with nx769j-gpu=<mode>). The heartbeat prints the
+secondary CPU state, the frequency domains, the touch status lines and the
+GPU stages every 15 seconds so they stay on the screen. nx769j-quiet=1 drops the
+CPU, governor and touch lines and the GPU lines up to mode 9.
+
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1281,6 +1281,17 @@
+ 		printf("NX769J keystore publish: 0x%x\n", nx769j_keystore_publish());
+ 	}
+ 	{
++		/* CPU frequency governor (package/cpu/CpuDvfs.cpp, nx769j-dvfs=0 only reports). */
++		extern void nx769j_dvfs_start(void);
++		nx769j_dvfs_start();
++		/* Touch screen (package/touch, off with nx769j-touch=0). */
++		extern void nx769j_touch_start(void);
++		nx769j_touch_start();
++		/* Adreno 750 bring-up thread (package/gpu, nx769j-gpu=<mode>; off by default). */
++		extern void nx769j_gpu_start(void);
++		nx769j_gpu_start();
++	}
++	{
+ 		extern void nx769j_heartbeat(void *, wait_result_t);
+ 		thread_t nx769j_thread;
+ 		if (kernel_thread_start(nx769j_heartbeat, NULL, &nx769j_thread) == KERN_SUCCESS) {
+@@ -1363,6 +1374,21 @@
+ 		absolutetime_to_nanoseconds(mach_absolute_time(), &seconds);
+ 		static int nx769j_last_nprocs = -1;
+ 		printf("NX769J alive %llus nprocs %d\n", seconds / NSEC_PER_SEC, nprocs);
++		static int nx769j_quiet = -1;
++		if (nx769j_quiet < 0) {
++			nx769j_quiet = 0;
++			PE_parse_boot_argn("nx769j-quiet", &nx769j_quiet, sizeof(nx769j_quiet));
++		}
++		if (!nx769j_quiet) {
++			extern void nx769j_smp_report(void);
++			nx769j_smp_report();
++			extern void nx769j_dvfs_report(void);
++			nx769j_dvfs_report();
++			extern void nx769j_touch_report(void);
++			nx769j_touch_report();
++		}
++		extern void nx769j_gpu_report(void);
++		nx769j_gpu_report();
+ 		if (nprocs <= 2 && nprocs == nx769j_last_nprocs) {
+ 			nx769j_sample_launchd();
+ 		}
