@@ -1,0 +1,13 @@
+Load the 20F66 PMGR module before IOKitInitializeTime and root discovery.
+The board function checks the RAM diagnostic boot argument.
+
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -770,3 +770,7 @@
++	{
++		extern void nx769j_pmgr_start(void);
++		nx769j_pmgr_start();
++	}
+ #if defined(XNU_SHENG_PMGR) && XNU_SHENG_PMGR
+ 	extern void sheng_pmgr_run(void);
+ 	boot_progress_stage("original PMGR nub start");

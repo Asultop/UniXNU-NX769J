@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the NX769J CPU pieces into an archive the kernel links: package/cpu/SmpReport.cpp (secondary CPU state for
-the heartbeat) and package/cpu/CpuDvfs.cpp (EPSS frequency governor).
-
-They are compiled with the IOPlatformExpert kernel compile record, as build-arm-driver.py does, so the object matches the kernel ABI.
-
-Output: build/nx769j-probes/libNX769JProbes.a, linked by CONFIG_XNU_EXTRA_LD_ARCHIVES.
-"""
+"""Build the NX769J CPU and platform power probes with the target IOKit compile record."""
 import json
 import os
 import subprocess
@@ -17,7 +11,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE, check_object  # noqa: E402
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
-SOURCES = (DEVICE / 'package/cpu/SmpReport.cpp', DEVICE / 'package/cpu/CpuDvfs.cpp')
+SOURCES = (DEVICE / 'package/cpu/SmpReport.cpp', DEVICE / 'package/cpu/CpuDvfs.cpp',
+           DEVICE / 'package/Nx769jPlatformPower.cpp')
 OUT = ROOT / 'build/nx769j-probes'
 RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 

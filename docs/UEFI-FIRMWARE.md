@@ -161,8 +161,8 @@ executable both match their original hashes in the prelink report. The native
 kernel has no `_sheng_pmgr_run` symbol. Adding `pmgr=2` to the menu alone would
 leave the platform provider absent. The sheng builder checks a different
 ApplePMGR executable hash and class ABI. A native provider for this image must
-match the 20F66 nub and publish it before AMFI requests it. A subsequent root
-wait on the current FAT would confirm progress beyond this panic.
+match the 20F66 nub and publish it before AMFI requests it. Revision 14 waited for root media before this panic. A root wait by itself
+cannot establish a successful PMGR match.
 
 ### USB during the same boot
 
@@ -583,6 +583,43 @@ The 60-second reader was armed before reset. Windows opened COM7 and received
 The kernel identified itself as Darwin 22.4.0. The raw capture is
 `out/cdc-sm8650-bringup/revision14/handset.bin`, SHA-256
 `20b604eb33a479142b95586887aa0a1254a0e6c21f3eaa78dca7e1557c391e0e`.
+
+### CDC revision 15 on NX769J
+
+The RAM menu passes `nx769j-pmgr=1`. After `bsd_bufferinit()` the probe
+installs publication notifications for the matching parent, driver and nub,
+requests `com.apple.driver.ApplePMGR`, then samples the loaded classes.
+QEMU reached the early kernel checkpoints and stopped before the BSD hook.
+
+On the handset, Firehose wrote only `vendor_boot_a`. The complete 96 MiB
+readback matched `31e5d97c71ec45fb5e8db9627567241efe5a090e9e1deee33e56e45b728d2140`.
+After reset Windows observed `05c6:9008` disconnect and `1209:316d` attach.
+The raw capture at `out/cdc-sm8650-bringup/revision15/handset.bin` is 24,023
+bytes, SHA-256 `a51e84890ff4ce8500e0c6b809ca008bb73e4d9aa458132ef299f9808dd4c469`.
+It contains the bootstrap marker and `load=0x0`. The post-load counts were:
+
+| Class | Owner | Size | Instances |
+| --- | --- | --- | --- |
+| `AppleARMIODevice` | `com.apple.driver.AppleARMPlatform` | `0xd8` | 0 |
+| `AppleBringUpPMGR` | `com.apple.driver.ApplePMGR` | `0x36938` | 0 |
+| `ApplePMGRNub` | `com.apple.driver.ApplePMGR` | `0x740` | 0 |
+
+No matching publication was logged before the `ConfigurationSettings.cpp:152`
+panic. The `IOMedia` wait preceded the panic. The capture ends with four stack
+frames and both VM counts. The EDL wrapper exceeded its 135-second child wait.
+The receiver subsequently closed the log with the byte count above.
+
+The packaged ADT has no PMGR child. `ArmDTPlatform` publishes its `arm-io`
+children as `IOPlatformDevice`. The 20F66 `AppleBringUpPMGR` personality
+matches an `AppleARMIODevice` named `pmgr1,bring-up`. Its always-on state
+methods have no backing storage in this implementation. The NX769J vendor DT
+lists Qualcomm RPMh controllers and an AOSS QMP controller. A board provider
+needs a qualified state backend with defined ownership and reset persistence.
+
+The XNU CDC function has a bulk OUT endpoint and a receive ring. The board
+console does not consume the ring. Its panic hook polls for up to five seconds
+and the renderer then parks the CPU. A PC cannot request EDL through this
+revision after panic. Physical 9008 entry remains the tested recovery path.
 
 ## What already exists
 
