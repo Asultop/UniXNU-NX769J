@@ -36,13 +36,21 @@ From the UniXNU checkout, in order, checking each output before continuing:
 ./unixnu build package  -D ../UniXNU-NX769J
 ./unixnu build firmware -D ../UniXNU-NX769J --uefi ../uefi-nx769j
 ./unixnu build userdata -D ../UniXNU-NX769J --ipsw <restore.ipsw>
+python3 ../UniXNU-NX769J/scripts/make-ipsw-trust-bundle.py \
+  --ipsw <restore.ipsw> --output out/nx769j-20F66.trustbundle
 ./unixnu build payload  -D ../UniXNU-NX769J --uefi ../uefi-nx769j --ipsw <restore.ipsw> \
-  --unique-chip-id $NX769J_CHIP_ID --trust-cache <096-04088-077.dmg.trustcache> \
+  --unique-chip-id $NX769J_CHIP_ID --trust-cache out/nx769j-20F66.trustbundle \
   --data-ramdisk <nx769j-data.dbr>
 ./unixnu bootimg -D ../UniXNU-NX769J --uefi ../uefi-nx769j \
   --dtb ../uefi-nx769j/Resources/DTBs/nx769j.dtb \
   -o out/nx769j/ios-16.5-20F66/nx769j/boot/boot.img
 ```
+
+Install the updated `os-profiles/ios-16.5-20F66/profile.toml` in the UniXNU
+checkout's `profiles/os/ios-16.5-20F66/` before building. The expected bundle
+is 67,740 bytes. Rebuild the payload and boot image to replace an existing
+IM4P sidecar. The [QEMU host check](HOST-VERIFY.md#trust-cache-handoff-on-qemu-virt)
+records the loader checkpoint.
 
 The Data seed comes from `.github/workflows/data-seed.yml` on a macOS runner;
 fetch it with `gh run download <run> -n nx769j-data-seed` and pass it as

@@ -68,7 +68,7 @@ neither is redistributable. Each has an extraction script and a recorded hash.
 | 52 vendor UEFI DXE drivers | `scripts/extract-uefi-drivers.py --image uefi.img --layout ../uefi-nx769j` | `proprietary-files.txt` |
 | Firmware DTB | `scripts/extract-firmware-dtb.py --vendor-boot vendor_boot.img --tree 2` | `proprietary-files.txt` |
 | Unique chip ID | read from the device, then passed as `--unique-chip-id` | [`device-inputs.md`](device-inputs.md#chip-id) |
-| OS trust cache | one of the two the profile pins, passed as `--trust-cache` | `os-profiles/ios-16.5-20F66/profile.toml` |
+| OS trust cache | bundle both IPSW trust caches with `scripts/make-ipsw-trust-bundle.py` and pass the result as `--trust-cache` | `os-profiles/ios-16.5-20F66/profile.toml` |
 
 Two more are read out of what the build already produces: the root volume UUID
 comes from `userdata-root.img` via
@@ -137,7 +137,7 @@ and reproduces them.
 | `kernel.prelink.kernelcache_sha256` | `e6fa7559…` | **filled** — the decompressed arm64 slice |
 | `kernel.prelink.early_security_init` | `…=0xfffffff004e2b640` | **filled** from `__PRELINK_INFO` |
 | `kernel.prelink.roots` | 30 bundle identifiers | **filled**, each verified present |
-| `payload.trust_cache_sha256` | the two IPSW trust caches | **filled** |
+| `payload.trust_cache_sha256` | the DarwinBoot bundle built from both IPSW trust caches | **filled** |
 | `adt.product.bytes.product-id` | `fd079b298144a7deb4d7c87fef3eb474d8f0e7eb` | **filled** from the real D22AP device tree |
 | `ipsw.url` | member name | restore images are not redistributable; pass `--ipsw` or `UNIXNU_IPSW` |
 | `payload.text_fixups` | — | **open** — from the dyld shared cache inside the OS image |

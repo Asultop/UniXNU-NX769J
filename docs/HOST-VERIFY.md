@@ -5,9 +5,33 @@ What has been run on a host, at which commit, with what result. UniXNU's
 this the evidence a `host-verified` area needs: a command, the full source
 commit, the result, and a log that can be reached. This file is that log.
 
-Every entry below is a build, not a boot. Nothing here has been observed running
+These entries cover host builds and QEMU loader checks. Nothing here has been observed running
 on the NX769J; `device-verified` needs a device command and a device log, and no
 area claims one.
+
+## Trust-cache handoff on QEMU virt
+
+On 2026-12-10 a Windows AArch64 QEMU `virt` run used EDK II, `cortex-a72`,
+two CPUs, ramfb and a read-only FAT ESP. The ESP contained the contents of
+payload `86e6d072...`, plus `UniXNU.efi` as `EFI/BOOT/BOOTAA64.EFI` and
+`DarwinBoot.efi` from `SILICIUM_UEFI.fd` as a configured driver. The board
+ADT, kernel, Data seed and `-v serial=3` were the same in all three runs.
+
+| RAM | `kernel.macho.trustcache` | Last loader observation |
+| --- | --- | --- |
+| 2 GiB | Original IM4P, 66,265 bytes | `boot refused: Compromised Data` |
+| 2 GiB | 20F66 bundle, 67,740 bytes | `boot refused: Out of Resources` |
+| 4 GiB | Same bundle | `inputs validated; exiting boot services` |
+
+The 4 GiB run reported `owned=0x80000000` and no XNU serial line within
+60 seconds. The payload builder copies its trust-cache input verbatim.
+DarwinBoot reads a module count, offsets and version 2 modules. Building the
+bundle from the two restore-image members in manifest order produced SHA-256
+`d29198a360894248df37b1aab9c470596903048c7333c732e7d7a7f251dbbd5c`.
+The host FAT image with the corrected sidecar had SHA-256
+`64eb99eae72bd8c70f4e0f6780021a2032a4dde1704a7e9ce025157ddb61f1cc`.
+Readback matched the original kernel, ADT, menu and Data seed.
+See [the build commands](FLASHING.md#1-build-the-parts).
 
 ## iOS 16.5 kernel on macOS QEMU, 2026-12-10
 
@@ -121,7 +145,10 @@ This image is what `scripts/extract-root-volume-uuid.py` reads, and it is
 byte-identical across runs: the two windows are copies of pinned members and the
 header is the same every time.
 
-## Payload
+## Payload (historical IM4P build)
+
+The commands and hashes below describe the earlier artifact that failed the
+QEMU loader check. Use the build commands in `FLASHING.md` for new images.
 
 ```sh
 ./unixnu build payload -D ../UniXNU-NX769J --unique-chip-id $NX769J_CHIP_ID \

@@ -15,7 +15,7 @@
 #
 # The IPSW-derived values below were read out of
 # iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw with
-# scripts/extract-ipsw-pins.py, which reproduces every one of them. The kexts
+# scripts/extract-ipsw-pins.py and scripts/make-ipsw-trust-bundle.py. The kexts
 # carry CFBundleVersion 22.5.0, which independently confirms the Darwin version.
 
 ["os"]
@@ -47,11 +47,11 @@
 "fetch" = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 ["ipsw"."sha256"]
-# Member hashes pinned by member file name. These are the two disk images the
-# [userdata] windows consume: OS and Cryptex1,SystemOS. unixnu ipsw fetch
-# checks every extracted member against its pin.
+# Restore-image members, including the IM4P inputs to the trust-cache bundle.
 "096-04088-077.dmg" = "64354ba3475d3c34d6fc531f75585a7b24af0fdb7a3a8a2bdf95c7f351a3f290"
 "096-04666-078.dmg" = "2279bf443856fcb6a3f00b1fa06a32ba02a66fdf6ab6b12019462c7498aafdd3"
+"096-04088-077.dmg.trustcache" = "df0f60fd05b7c312ad0fddb5c85d8adf97b487e8500518337bc4cbde3ca73ea7"
+"096-04666-078.dmg.trustcache" = "501fa23c4620e68e48b91bd2ba8d74251d4fbe37147290650cf717bbef619616"
 
 
 ["kernel"]
@@ -152,11 +152,10 @@
 # that already stops for want of --unique-chip-id, and a fabricated string in a
 # config is worse than an honest empty list.)
 "text_fixups" = []
-# Trust cache bundle hashes this board accepts, checked against the file passed
-# with --trust-cache. These are the two trust caches shipped in the IPSW.
+# DarwinBoot reads the ordered StaticTrustCache and Cryptex1,SystemTrustCache
+# modules in the bundle produced by scripts/make-ipsw-trust-bundle.py.
 "trust_cache_sha256" = [
-  "df0f60fd05b7c312ad0fddb5c85d8adf97b487e8500518337bc4cbde3ca73ea7",
-  "501fa23c4620e68e48b91bd2ba8d74251d4fbe37147290650cf717bbef619616",
+  "d29198a360894248df37b1aab9c470596903048c7333c732e7d7a7f251dbbd5c",
 ]
 
 
