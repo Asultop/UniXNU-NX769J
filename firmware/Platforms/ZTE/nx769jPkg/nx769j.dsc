@@ -152,6 +152,8 @@
   #
 !if $(NX769J_RAM_PROBE) == 1
   MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
+  nx769jPkg/Drivers/Nx769jKeysDxe/Nx769jKeysDxe.inf
+  SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
 !else
   nx769j/AcpiTables.inf
 !endif

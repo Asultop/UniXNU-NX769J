@@ -36,7 +36,7 @@ The 64 MiB `initrd.fat` belongs in the single vendor ramdisk of the v4
 `vendor_boot_a` test image. The menu offers an eight-second countdown to the
 XNU entry probe. The second entry, `shutdown`, asks `Power off the device?`
 and requests a firmware shutdown on confirmation. Restoring HyperOS from a PC
-is a separate procedure. The handset buttons remain unverified.
+is a separate procedure.
 
 In QEMU the direct menu reached the probe's `WFE` at `0x4b8114e4` without
 input. Manual shutdown selection and confirmation produced `action: shutdown`
@@ -51,6 +51,29 @@ at RVA `0x163c` with `gEfiEventExitBootServicesGuid`. A null table lookup at
 continues to the firmware milestone call at `0x16fc`. The message places the
 handset in the exit callback. Confirm kernel entry separately with the blue
 square. For the current probe, its top left is at `(width - 84, height - 48)`.
+
+On the same handset the owner then saw two squares near the lower right.
+DarwinEnter paints the left square green after ExitBootServices. The code at
+the instrumented 20F66 kernel entry paints the right square blue and waits in
+`WFE`. This confirms the handoff through kernel entry on the physical phone.
+The owner also observed that the volume and power keys did not change the
+selection before the eight-second timeout in the USB-keyboard-only build.
+
+The RAM probe now includes `Nx769jKeysDxe` and Silicium `KeypadDxe`. On bus 0
+of the SPMI arbiter (EE 0) it samples PON at SID 0, PID 0x13 for power and
+volume down, and active-low PM8550 GPIO6 at SID 1, PID 0x8d for volume up.
+These are the inputs in the HyperOS 4 DTBO. The board reuses `ShengSpmiKeys.h`
+from `UniXNU/uefi-sheng` revision `4e782bdcb040f3e5b1754b7f11f28a75e1a98871`.
+The controller publishes the console-input marker and the keypad protocol.
+KeypadDxe supplies SimpleTextIn and SimpleTextInEx on that handle.
+The adjacent `Test/keys_host.c` checks APID lookup, eight sampled key
+combinations, power-key debounce and channel errors using fixed registers.
+Compile and run it with a host C compiler.
+
+On the handset tap volume down during the countdown. The highlight should
+move to `shutdown` and stay there past eight seconds. Tap volume up and check
+that it moves back to UniXNU. To test power, select `shutdown` again and tap
+power once for the confirmation dialog. Release and tap power again to confirm.
 
 
 ## What already exists

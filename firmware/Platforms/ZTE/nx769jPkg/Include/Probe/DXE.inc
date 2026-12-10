@@ -28,8 +28,8 @@
   INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
   INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
-  # Vendor SPMI/PMIC stack: probe only. The keypad driver would sit on top of
-  # these two; if they do not load, the volume keys are not reachable from UEFI.
+  INF nx769jPkg/Drivers/Nx769jKeysDxe/Nx769jKeysDxe.inf
+  INF SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
   INF Binaries/nx769j/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
   INF Binaries/nx769j/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
   # The XNU loader. UniXNU's `xnu` entry type needs UNIXNU_LOADER_PROTOCOL,

@@ -1,0 +1,32 @@
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = Nx769jKeysDxe
+  FILE_GUID = 93f88daa-071f-4996-81ae-a80862ba214d
+  MODULE_TYPE = DXE_DRIVER
+  ENTRY_POINT = Nx769jKeysEntry
+
+[Sources]
+  Nx769jKeysDxe.c
+  ShengSpmiKeys.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gKeypadDeviceProtocolGuid
+  gEfiDevicePathProtocolGuid
+
+[Guids]
+  gEfiConsoleInDeviceGuid
+  gEfiEventExitBootServicesGuid
+
+[Depex]
+  gEfiCpuArchProtocolGuid AND gEfiTimerArchProtocolGuid
