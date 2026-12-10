@@ -3,8 +3,8 @@
 How to turn this repository's build outputs into a bootable `boot.img` and start
 it on the NX769J, following [UniXNU's boot procedure](https://unixnu.com/guide/boot).
 
-Read this before touching the device. The first boot is started from RAM and
-writes nothing; the step that does write is called out explicitly below.
+Section 3 records the result of a RAM boot attempt on the NX769J. Section 4
+describes operations that write to storage.
 
 ## What has to exist first
 
@@ -101,22 +101,22 @@ offsets and a v4 header fails the round-trip check. If the NX769J ABL turns out
 to reject a v0 image the answer is to extend that verifier, not to change the
 value here.
 
-## 3. Start it from RAM
+## 3. Temporary boot test
 
 ```sh
 fastboot devices
 fastboot boot out/nx769j/ios-16.5-20F66/nx769j/boot/boot.img
 ```
 
-`fastboot boot` transfers the image and starts it once. **It writes no
-partition**, so it is repeatable, needs no backup, and a reset returns the
-phone to its normal boot. This is the right first test.
+On 2026-12-10, an NX769J on slot A accepted the 2,240,512-byte UEFI-only v0
+image download (`Sending ... OKAY`) and answered the subsequent `boot` command
+with `FAILED (remote: 'unknown command')`. The image SHA-256 was
+`c4a7e90e9d639f486b2858f189da6c44ebba3bfa7f21cef6899ea1815cc72910`.
+Fastboot reported `is-userspace: no`, `unlocked: yes` and `product: pineapple`.
+The test ended in the bootloader before UEFI execution. `fastboot reboot`
+returns the phone to Android. Boot header compatibility is still untested.
 
-It requires an **unlocked bootloader**. Unlocking is the one step that can wipe
-`userdata`, and it is a one-time cost; if the device is already unlocked nothing
-else is written.
-
-Watch the boot in order:
+For a firmware that accepts the temporary boot command, observe these stages:
 
 | Stage | What to expect |
 | --- | --- |

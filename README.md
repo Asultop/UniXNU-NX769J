@@ -36,7 +36,7 @@ and emitted a 20F66 prelink candidate. Device bring-up remains unverified.
 | Board and image chain | host-verified at the revisions in `docs/HOST-VERIFY.md` |
 | CPU, display, HID/touch, KeyStore and SoftwareAES archives | compiled and linked on macOS QEMU |
 | Adreno 750 kernel and iOS userland | 37 kernel objects compiled and linked on macOS QEMU. Userland and GPU execution remain unverified |
-| Device bring-up from this checkout | not run |
+| Device bring-up from this checkout | UEFI-only image transferred over Fastboot. The bootloader returned `unknown command` at `boot`. See [the device observation](docs/FLASHING.md#3-temporary-boot-test). |
 
 Reference-repository hardware runs reached the iOS 16.5 lock screen, started
 all eight CPUs, and exercised Goodix touch and Adreno 750 command processing.
