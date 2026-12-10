@@ -491,6 +491,26 @@ The full `vendor_boot_a` readback SHA-256 was
 `8fec31b8b7a429d59fc5ffcfd30688805e2d646f79a995e45c27901e12ae4cbf`.
 Windows saw EDL disconnect and no `1209:316d` during the 60-second capture.
 
+### CDC revision 11 on NX769J
+
+The merged HyperOS4 DT connects `hsphy@88e3000` to TCSR clock 4 (`ref_clk`).
+The Pineapple clock driver sets bit 0 at `0x01f40000 + 0xb1118`.
+Upstream SM8650 describes the same register at `0x01fc0000 + 0x31118`.
+The kernel requests that gate before the QSCRATCH clock switch. It preserves
+other bits and the inherited enable state. While a device reset is pending,
+the console leaves the selected clocks in place.
+
+The panel reports `0x506` if mapping the register fails and `0x507` if its
+enable request fails readback. At `0x6c1` or `0x6c2`, `ref0` and `ref1` are
+the inherited and timeout gate values. `bcr` is GCC_QUSB2PHY_PRIM_BCR,
+`wait` is DSTS or DCTL respectively, and `u2` and `u3` are GUSB2PHYCFG(0)
+and GUSB3PIPECTL(0). A set gate bit confirms the enable request only. The
+PM8550B repeater, RPMh source clock and analog supply state require separate
+observations. The full `vendor_boot_a` readback SHA-256 was
+`d55542649af955de856e93942ed1fad8eb5cd0aa442b01365bc51a8681833cd0`.
+Windows observed the EDL disconnect after reset. The 60-second capture ended
+with zero bytes and no matching USB serial port.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

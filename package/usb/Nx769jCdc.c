@@ -19,11 +19,13 @@ static volatile uint8_t *gcc, *usb, *smmu;
 static unsigned active, busy, line_size;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
+static volatile uint32_t *usb2_refclk;
+static uint32_t inherited_refclk;
 static uint64_t counter_hz;
 /* Last completed check for the panic screen, including failures before enumeration. */
 volatile uint32_t nx769j_cdc_stage;
 char nx769j_cdc_panic_text[2048];
-/* Panel ABI: IDR0, IDR1, IDR2, non-secure CR0, valid SMRs, total SMRs. */
+/* The stage selects the six register labels on the panic panel. */
 uint32_t nx769j_cdc_smmu[6];
 uint32_t nx769j_cdc_fw;
 /* Named executable storage for the optional out-of-tree panic screen.
@@ -156,8 +158,33 @@ static void switch_pipe_clock(uint32_t selection)
     update_scratch(ScratchClock, PIPE_UTMI_DISABLE, selection);
 }
 
+/* HyperOS4 TCSR base 0x01f40000, Pineapple TCSR_USB2_CLKREF_EN +0xb1118.
+ * The branch uses a settling delay rather than a hardware halt indication. */
+#define SM8650_USB2_CLKREF 0x01ff1118u
+#define CLKREF_ENABLE 1u
+#define QUSB2PHY_PRIM_BCR 0x12000u
+
+static int prepare_refclk(void)
+{
+    nx769j_cdc_stage = 0x506;
+    usb2_refclk = (void *)ml_io_map(SM8650_USB2_CLKREF, sizeof(*usb2_refclk));
+    if (!usb2_refclk) return 0;
+    inherited_refclk = *usb2_refclk;
+    if (!(inherited_refclk & CLKREF_ENABLE)) {
+        *usb2_refclk = inherited_refclk | CLKREF_ENABLE;
+        barrier(NULL);
+        delay_us(NULL, 10);
+    }
+    nx769j_cdc_stage = 0x507;
+    nx769j_cdc_smmu[0] = inherited_refclk;
+    nx769j_cdc_smmu[1] = *usb2_refclk;
+    return (nx769j_cdc_smmu[1] & CLKREF_ENABLE) != 0;
+}
+
 static int prepare_usb2(void)
 {
+    if (!prepare_refclk()) return 0;
+    nx769j_cdc_stage = 0x505;
     qscratch = (void *)ml_io_map(QUD_DWC3_BASE + 0xf8800, 0x400);
     if (!qscratch) return 0;
     saved_clock = qscratch[ScratchClock];
@@ -171,11 +198,18 @@ static int prepare_usb2(void)
 
 static void restore_usb2(void)
 {
-    if (!qscratch || (read_core(NULL, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) ||
+    uint32_t dctl = read_core(NULL, DWC3_DCTL);
+    if ((dctl & (DWC3_DCTL_RUN_STOP | DWC3_DCTL_CSFTRST)) ||
         !(read_core(NULL, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) return;
-    update_scratch(ScratchHs, HS_VBUS_VALID, saved_vbus);
-    if ((qscratch[ScratchClock] ^ saved_clock) & (PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW | PIPE_UTMI_DISABLE))
-        switch_pipe_clock(saved_clock);
+    if (qscratch) {
+        update_scratch(ScratchHs, HS_VBUS_VALID, saved_vbus);
+        if ((qscratch[ScratchClock] ^ saved_clock) & (PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW | PIPE_UTMI_DISABLE))
+            switch_pipe_clock(saved_clock);
+    }
+    if (usb2_refclk && !(inherited_refclk & CLKREF_ENABLE)) {
+        *usb2_refclk &= ~CLKREF_ENABLE;
+        barrier(NULL);
+    }
 }
 
 /* One poll owner at a time. Preserve the last host request on the panic screen. */
@@ -183,12 +217,12 @@ static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t 
 {
     if (event == DWC3_TRACE_TIMEOUT && (a == DWC3_DSTS || a == DWC3_DCTL) && qscratch) {
         init_timeout = a == DWC3_DSTS ? 0x6c1 : 0x6c2;
-        nx769j_cdc_smmu[0] = a;
-        nx769j_cdc_smmu[1] = b;
-        nx769j_cdc_smmu[2] = qscratch[ScratchClock];
-        nx769j_cdc_smmu[3] = qscratch[ScratchHs];
-        read_resource(NULL, QUD_GCC_BASE + 0x39068, &nx769j_cdc_smmu[4]);
-        nx769j_cdc_smmu[5] = domain.active;
+        nx769j_cdc_smmu[0] = inherited_refclk;
+        nx769j_cdc_smmu[1] = *usb2_refclk;
+        read_resource(NULL, QUD_GCC_BASE + QUSB2PHY_PRIM_BCR, &nx769j_cdc_smmu[2]);
+        nx769j_cdc_smmu[3] = b;
+        nx769j_cdc_smmu[4] = read_core(NULL, DWC3_GUSB2PHYCFG(0));
+        nx769j_cdc_smmu[5] = read_core(NULL, DWC3_GUSB3PIPECTL(0));
     } else if (event == DWC3_TRACE_DEVICE_EVENT)
         nx769j_cdc_stage = 0x800 | (a & 0xff);
     else if (event == DWC3_TRACE_SETUP)
