@@ -672,6 +672,15 @@ contains `dsb sy`, `smc #0`, `isb` in sequence and `isb` followed by a read of
 value for the sender. The 96 MiB candidate SHA-256 is
 `d78292958fe316225af225ba6c049452609ddb33e99ce74d2f9a776fdfb858bc`. The final FAT kernel and boot argument were read back on the host.
 
+On the handset, the full `vendor_boot_a` readback matched that digest. COM7
+captured 24,049 bytes through the AMFI panic and then acknowledged the EDL
+request. The SCM calls armed mode 1 and read it back. The 64-bit warm reset
+returned `0x00000000ffffffff` (PSCI `NOT_SUPPORTED`) even though the feature
+query returned zero. The mode restoration call returned zero. Windows kept
+COM7 at `1-2.2` throughout the request. The capture and command transcript
+are `revision17/handset.bin` and `revision17/return-edl.log` under
+`out/cdc-sm8650-bringup/`.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

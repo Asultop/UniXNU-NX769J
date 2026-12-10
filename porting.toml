@@ -716,6 +716,13 @@ next_action = ["Use the same CDC attachment to identify the next IOKit, PMGR and
 
 [[area.evidence]]
 kind = "device"
+revision = "59204371ae41256dcd4589a8a1b4e8969e04dd6b"
+reference = "docs/UEFI-FIRMWARE.md"
+command = "Capture revision 17 through panic, close the receiver and run scripts/request-nx769j-edl.py on COM7."
+result = "The handset acknowledged the request. The 64-bit warm reset returned 0x00000000ffffffff after the mode readback passed. The restoration call returned zero. USB location 1-2.2 kept its CDC interface."
+
+[[area.evidence]]
+kind = "device"
 revision = "ae8aa9258e9110d1986e129d60fcd59ac77c1b19"
 reference = "docs/UEFI-FIRMWARE.md"
 command = "Read the revision 16 COM7 panic capture, close the receiver and run scripts/request-nx769j-edl.py."
