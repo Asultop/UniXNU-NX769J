@@ -359,6 +359,31 @@ python scripts/probe-usb-console.py --usb-id 1209:316d --seconds 120 --out hands
 The receiver checks
 for `NX769J XNU 20F66 kernel_bootstrap_thread irqs on` in one attachment.
 
+### CDC revision 7 on NX769J
+
+Firmware `fef692b` booted with the revision 6 vendor payload. The full
+`boot_a` readback was `1807ce4322d8a1658747d813001814d3c7934e92df8cd246c509efa9cc99d518`.
+The only Firehose write descriptor named `boot_a`. Full readback of
+`vendor_boot_a` matched revision 6. QEMU executed `_arm_init` and
+`_kernel_bootstrap` and exited on menu shutdown using its generic firmware.
+
+```text
+cdc=409 id0=4c017e6b id1=47 id2=5111 cr0=200406 valid=1 slots=6b fw=ff
+```
+
+The handset panel confirms the live USB route, published HAL protocol and
+successful HAL entry. XNU still found zero matching streams. From 04:59:49
+to 05:01:49 China Standard Time the Windows receiver captured zero bytes.
+PnP recorded EDL removal during this window and no CDC attachment.
+
+The stock `UsbConfigDxe` attach call at PE RVA `0x43b8` uses `USB0`,
+input ID `0x03000000` and mask zero. `HALIOMMUDxe` reads IDR1 at runtime
+to address context registers. For example its SCTLR writer at RVA `0x229c`
+uses `base + (2 << NUMPAGENDXB) * page_size + bank * 4096`. For bank zero
+the two panel IDR1 readings give offsets `0x2000` and `0x80000` respectively.
+The Android register region alone cannot settle which address the HAL uses
+before exit. A same-boot UEFI measurement is needed before domain attachment.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

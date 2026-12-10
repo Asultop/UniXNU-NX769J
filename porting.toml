@@ -76,6 +76,13 @@ next_action = ["Build a Lanai ACPI table set, or drop the tables from the DSC if
 [[area.evidence]]
 kind = "device"
 reference = "docs/UEFI-FIRMWARE.md"
+revision = "fef692bce9cb8d78e844edd242d35a033f50f21f"
+command = "Boot the HAL-enabled probe and read fw on the revision 7 panel."
+result = "The owner read ff. DTBExtn resolved the exact USB0 route and the stock HAL entry returned EFI_SUCCESS."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
 revision = "4707d15af8276d01611f7085f2ca491ec8cbc8e5"
 command = "Boot the revision 6 A-slot pair and read the firmware word on the panic panel."
 result = "The owner read fw=17. The HOB scan, Qualcomm pointer and DTBExtn lookup succeeded. The HAL IOMMU protocol lookup yielded no interface."
@@ -465,6 +472,13 @@ next_action = ["Measure the AppleMobileFileIntegrity early security initializer 
 [[area.evidence]]
 kind = "host"
 reference = "docs/UEFI-FIRMWARE.md"
+revision = "fef692bce9cb8d78e844edd242d35a033f50f21f"
+command = "Read both complete revision 7 A-slot partitions after the single boot_a Firehose write."
+result = "The boot image matched 1807ce4322d8a1658747d813001814d3c7934e92df8cd246c509efa9cc99d518. The vendor payload matched revision 6."
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UEFI-FIRMWARE.md"
 revision = "4707d15af8276d01611f7085f2ca491ec8cbc8e5"
 command = "Compare SHA-256 over both entire A-slot images before reset with the revision 6 candidates."
 result = "Both full partition readbacks matched the image hashes in docs/UEFI-FIRMWARE.md."
@@ -671,6 +685,13 @@ findings = ["The IORT checker rejects an unexpected input ID, DMA width or IOVA 
 completion = ["Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Early XNU panic observations on the A-slot test handset are owner transcriptions from the panel. The handset requires a forced reset into EDL. Same-boot XNU USB output has not been observed."]
 next_action = ["Qualify the USB device role, clocks, PHY and DMA mapping at the SM8650 firmware handoff, then capture a post-handoff kernel marker and panic line on Windows before entering EDL."]
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "fef692bce9cb8d78e844edd242d35a033f50f21f"
+command = "Run the Windows USB receiver for 120 seconds with --require-xnu-marker before the revision 7 reset."
+result = "No CDC attachment or bytes were captured. The owner separately transcribed CDC 409, IDR1 47 and one valid slot on the handset."
 
 [[area.evidence]]
 kind = "host"
