@@ -478,6 +478,19 @@ The owner read `cdc=603`. The driver reached DWC3 initialization and returned
 `-3` at either the halt wait or the device soft-reset wait. Windows captured
 zero bytes. This stage does not identify which DMA branch was taken.
 
+### CDC revision 10 on NX769J
+
+The USB2-only console selected the UTMI clock in QSCRATCH before DWC3
+initialization. The handset displayed `cdc=6c2 reg=c704 value=40f00000
+cfg=d hs=10100000 pipe=80000001 domain=1`. Device halt completed. Bit 30 of
+DCTL was still set after the device soft-reset wait. The private DMA domain
+was active at the time of the timeout. The PIPE branch sample at GCC offset
+`0x39068` records the register value only.
+
+The full `vendor_boot_a` readback SHA-256 was
+`8fec31b8b7a429d59fc5ffcfd30688805e2d646f79a995e45c27901e12ae4cbf`.
+Windows saw EDL disconnect and no `1209:316d` during the 60-second capture.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

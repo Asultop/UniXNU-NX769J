@@ -17,6 +17,8 @@ static QUSB_DOMAIN_LEASE domain;
 static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
 static volatile uint8_t *gcc, *usb, *smmu;
 static unsigned active, busy, line_size;
+static volatile uint32_t *qscratch;
+static uint32_t saved_clock, saved_vbus, init_timeout;
 static uint64_t counter_hz;
 /* Last completed check for the panic screen, including failures before enumeration. */
 volatile uint32_t nx769j_cdc_stage;
@@ -130,10 +132,64 @@ static void restore_domain(void)
     if (domain.active) (void)QcomUsbDomainRestore(&domain_platform, &domain);
 }
 
+/* SM8650 DWC3 wrapper, QSCRATCH at core + 0xf8800. The console only
+ * advertises USB2 high speed, so its PIPE clock can use the active UTMI clock. */
+enum { ScratchClock = 0x08 / 4, ScratchHs = 0x10 / 4 };
+#define PIPE_UTMI_SELECT 1u
+#define PIPE_PHYSTATUS_SW (1u << 3)
+#define PIPE_UTMI_DISABLE (1u << 8)
+#define HS_VBUS_VALID (1u << 20)
+
+static void update_scratch(unsigned reg, uint32_t mask, uint32_t value)
+{
+    qscratch[reg] = (qscratch[reg] & ~mask) | (value & mask);
+    (void)qscratch[reg];
+    barrier(NULL);
+}
+
+static void switch_pipe_clock(uint32_t selection)
+{
+    update_scratch(ScratchClock, PIPE_UTMI_DISABLE, PIPE_UTMI_DISABLE);
+    delay_us(NULL, 100);
+    update_scratch(ScratchClock, PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW, selection);
+    delay_us(NULL, 100);
+    update_scratch(ScratchClock, PIPE_UTMI_DISABLE, selection);
+}
+
+static int prepare_usb2(void)
+{
+    qscratch = (void *)ml_io_map(QUD_DWC3_BASE + 0xf8800, 0x400);
+    if (!qscratch) return 0;
+    saved_clock = qscratch[ScratchClock];
+    saved_vbus = qscratch[ScratchHs];
+    uint32_t select = PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW;
+    if ((saved_clock & (select | PIPE_UTMI_DISABLE)) != select) switch_pipe_clock(select);
+    update_scratch(ScratchHs, HS_VBUS_VALID, HS_VBUS_VALID);
+    return (qscratch[ScratchClock] & (select | PIPE_UTMI_DISABLE)) == select &&
+           (qscratch[ScratchHs] & HS_VBUS_VALID);
+}
+
+static void restore_usb2(void)
+{
+    if (!qscratch || (read_core(NULL, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) ||
+        !(read_core(NULL, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) return;
+    update_scratch(ScratchHs, HS_VBUS_VALID, saved_vbus);
+    if ((qscratch[ScratchClock] ^ saved_clock) & (PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW | PIPE_UTMI_DISABLE))
+        switch_pipe_clock(saved_clock);
+}
+
 /* One poll owner at a time. Preserve the last host request on the panic screen. */
 static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t b)
 {
-    if (event == DWC3_TRACE_DEVICE_EVENT)
+    if (event == DWC3_TRACE_TIMEOUT && (a == DWC3_DSTS || a == DWC3_DCTL) && qscratch) {
+        init_timeout = a == DWC3_DSTS ? 0x6c1 : 0x6c2;
+        nx769j_cdc_smmu[0] = a;
+        nx769j_cdc_smmu[1] = b;
+        nx769j_cdc_smmu[2] = qscratch[ScratchClock];
+        nx769j_cdc_smmu[3] = qscratch[ScratchHs];
+        read_resource(NULL, QUD_GCC_BASE + 0x39068, &nx769j_cdc_smmu[4]);
+        nx769j_cdc_smmu[5] = domain.active;
+    } else if (event == DWC3_TRACE_DEVICE_EVENT)
         nx769j_cdc_stage = 0x800 | (a & 0xff);
     else if (event == DWC3_TRACE_SETUP)
         nx769j_cdc_stage = 0x900 | ((a >> 16) & 0xff);
@@ -265,11 +321,18 @@ void nx769j_cdc_start(void)
         }
         device_address = domain.iova;
     }
+    nx769j_cdc_stage = 0x505;
+    if (!prepare_usb2()) {
+        restore_usb2();
+        restore_domain();
+        return;
+    }
     int rc = dwc3_init(context, sizeof(context), &platform, &id, dma, device_address, sizeof(dma));
     if (!rc) rc = dwc3_start(dev);
     printf("NX769J CDC controller start=%d\n", rc);
-    nx769j_cdc_stage = 0x600 | (unsigned)(-rc);
+    nx769j_cdc_stage = init_timeout ? init_timeout : (0x600 | (unsigned)(-rc));
     if (rc) {
+        restore_usb2();
         restore_domain();
         return;
     }
