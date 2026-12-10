@@ -76,6 +76,13 @@ next_action = ["Build a Lanai ACPI table set, or drop the tables from the DSC if
 [[area.evidence]]
 kind = "device"
 reference = "docs/UEFI-FIRMWARE.md"
+revision = "57027ae8abc1a948d7cd5683b3cfb40cc4b55d29"
+command = "Read the revision 8 panic panel after selecting the CDC probe on NX769J."
+result = "The owner read fw=360047ff and id1=60000047. UEFI and XNU both observed the same geometry and an unmatched USB stream with faults enabled."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
 revision = "fef692bce9cb8d78e844edd242d35a033f50f21f"
 command = "Boot the HAL-enabled probe and read fw on the revision 7 panel."
 result = "The owner read ff. DTBExtn resolved the exact USB0 route and the stock HAL entry returned EFI_SUCCESS."
@@ -229,10 +236,17 @@ paths = ["package/tests/Nx769jCdcDma.c", "dts/**", "package/*Smmu*", "package/*M
 inputs = ["ARM64 Qualcomm DRAM base 0x80000000, confirmed on the device by gunyah_hyp_region@80000000 and the lowest System RAM range.", "Handoff window 0x80000000 bytes at 0x80000000, matching payload.dram_size.", "Measured contiguous-splash reservation at 0xe3940000 with size 0x2b00000, label cont_splash_region.", "Apps SMMU at 0x15000000/0x100000 and GPU SMMU at 0x03da0000/0x40000, both qcom,sm8650-smmu-500.", "UFS host and PHY register ranges shared with SM8550."]
 configuration = ["device_tree.source = device:dts/nx769j.dts; include_dirs = [soc:dts].", "memory@80000000 declares one contiguous DRAM range; payload.adt.owned_memory_size and payload.dram_size are both 0x80000000.", "reserved-memory declares splash_region at 0xe3940000 with size 0x2b00000 and no-map, and board.toml re-adds the same node to the boot image tree."]
 procedure = ["Compare firmware RAM ranges, reserved regions, DTS ranges and ADT memory-map entries.", "Check DMA buffers against controller address width, cache policy and SMMU mapping before submitting work.", "Record the measured reservations in device-inputs.md with the command that produced each value."]
-findings = ["The host test replays revision 5 and revision 6 separately. Both refuse DMA with one valid slot and no USB match despite differing IDR1 and CR0 values.", "The recorded Apps SMMU supports stage 1, 4 KiB pages and 36-bit output addresses. A host replay with the pinned ArmSmmu4K kit built eight non-executable DMA page entries and encoded an inactive context. The handset has no confirmed USB bank allocation.", "The HyperOS4 USB node names apps-smmu SID 0x40 and IOVA pool 0x90000000 of size 0x60000000. Handset stage 0x409 confirms the inherited SMMU faults its unmatched USB stream.", "The legacy SEC map left a 4 KiB gap before Info Blk. EnvDxeEnhanced looks up CPU_Vectors and compares the returned base against 0xA7600000. The board now describes that page as executable boot services data, matching the NX769J reference map.", "The memory node describes the contiguous DRAM range handed to XNU, not the installed RAM. This unit reports MemTotal 15705424 kB, about 15.0 GiB usable from a 16 GiB SKU, with System RAM ranges above 4 GiB at 0x880000000, 0x8b0000000, 0x8c0000000 and 0xa00000000. UniXNU takes one contiguous window from that map.", "The handoff window and payload.dram_size are still 2 GiB at 0x80000000, following sheng and caihong. UniXNU-nx729j, a RedMagic 8 Pro+ port built on the same code base, instead passes the full 16 GiB computed from the device ddr-regions 0x80000000/2G plus 0x880000000/6G plus 0xa00000000/8G, and this unit's measured System RAM shows the same three-region shape. The two parameters are independent, so they need deciding together against the firmware memory map before the first kernel boot rather than assumed from either port.", "The splash reservation is the one board value that only the device can give: node name splash_region, label cont_splash_region, reg 0xe3940000 with size 0x2b00000. The node name and label match UniXNU-sheng and the size also matches sheng and shennong, so only the address is board specific.", "Physical register translation and CPU virtual mappings have different purposes. Preserve physical resource ranges in hardware descriptions.", "The Apps SMMU and GPU SMMU register ranges are identical between SM8550 and SM8650, so the shared SMMU kit is applicable to this board.", "An exported register below 16 MiB is an error: the common generator reads the arm-io window base as the SoC base and requires it to be non-zero.", "The kernel memory node is split into System RAM ranges with reservations removed, not the raw DRAM extent. Do not copy it into the board DTS; the board declares the handoff window."]
+findings = ["The host regression includes the revision 8 register pair and an exact translated match. The identity DMA path rejects the translated stream before the DWC3 core receives an address.", "The host test replays revision 5 and revision 6 separately. Both refuse DMA with one valid slot and no USB match despite differing IDR1 and CR0 values.", "The recorded Apps SMMU supports stage 1, 4 KiB pages and 36-bit output addresses. A host replay with the pinned ArmSmmu4K kit built eight non-executable DMA page entries and encoded an inactive context. The handset has no confirmed USB bank allocation.", "The HyperOS4 USB node names apps-smmu SID 0x40 and IOVA pool 0x90000000 of size 0x60000000. Handset stage 0x409 confirms the inherited SMMU faults its unmatched USB stream.", "The legacy SEC map left a 4 KiB gap before Info Blk. EnvDxeEnhanced looks up CPU_Vectors and compares the returned base against 0xA7600000. The board now describes that page as executable boot services data, matching the NX769J reference map.", "The memory node describes the contiguous DRAM range handed to XNU, not the installed RAM. This unit reports MemTotal 15705424 kB, about 15.0 GiB usable from a 16 GiB SKU, with System RAM ranges above 4 GiB at 0x880000000, 0x8b0000000, 0x8c0000000 and 0xa00000000. UniXNU takes one contiguous window from that map.", "The handoff window and payload.dram_size are still 2 GiB at 0x80000000, following sheng and caihong. UniXNU-nx729j, a RedMagic 8 Pro+ port built on the same code base, instead passes the full 16 GiB computed from the device ddr-regions 0x80000000/2G plus 0x880000000/6G plus 0xa00000000/8G, and this unit's measured System RAM shows the same three-region shape. The two parameters are independent, so they need deciding together against the firmware memory map before the first kernel boot rather than assumed from either port.", "The splash reservation is the one board value that only the device can give: node name splash_region, label cont_splash_region, reg 0xe3940000 with size 0x2b00000. The node name and label match UniXNU-sheng and the size also matches sheng and shennong, so only the address is board specific.", "Physical register translation and CPU virtual mappings have different purposes. Preserve physical resource ranges in hardware descriptions.", "The Apps SMMU and GPU SMMU register ranges are identical between SM8550 and SM8650, so the shared SMMU kit is applicable to this board.", "An exported register below 16 MiB is an error: the common generator reads the arm-io window base as the SoC base and requires it to be non-zero.", "The kernel memory node is split into System RAM ranges with reservations removed, not the raw DRAM extent. Do not copy it into the board DTS; the board declares the handoff window."]
 completion = ["All handoff regions are accounted for and each enabled DMA engine accesses its allocated range with the documented cache policy."]
 limits = ["The removed regions listed by the firmware are not all enumerated here; only the splash reservation is consumed by the current configuration.", "The handoff window is a build policy value. Confirm it against the firmware memory map before a kernel boot."]
 next_action = ["Compare the firmware memory map against the declared handoff window and the splash reservation at the first kernel boot.", "Record each remaining reserved region that a driver starts consuming."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "57027ae8abc1a948d7cd5683b3cfb40cc4b55d29"
+command = "Read the USB SMMU fields on the revision 8 panic panel and compare the two stages with scripts/check-nx769j-usb-iort.py --panel 360047ff 60000047."
+result = "Both stages reported 71 banks and a bank-zero offset of 0x80000. XNU read one valid slot out of 107 and found no USB match."
 
 [[area.evidence]]
 kind = "device"
@@ -472,6 +486,13 @@ next_action = ["Measure the AppleMobileFileIntegrity early security initializer 
 [[area.evidence]]
 kind = "host"
 reference = "docs/UEFI-FIRMWARE.md"
+revision = "57027ae8abc1a948d7cd5683b3cfb40cc4b55d29"
+command = "Compare both full A-slot Firehose readbacks before and after the revision 8 boot_a write."
+result = "The boot_a readback matched a4d38b71ccc9fb4c85f0fc6d57472d994776c31d6303a5dbd999d9f26bd7b2f9. The vendor partition was byte-identical to revision 7."
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UEFI-FIRMWARE.md"
 revision = "fef692bce9cb8d78e844edd242d35a033f50f21f"
 command = "Read both complete revision 7 A-slot partitions after the single boot_a Firehose write."
 result = "The boot image matched 1807ce4322d8a1658747d813001814d3c7934e92df8cd246c509efa9cc99d518. The vendor payload matched revision 6."
@@ -685,6 +706,13 @@ findings = ["The IORT checker decodes UEFI geometry and the USB stream observati
 completion = ["Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Early XNU panic observations on the A-slot test handset are owner transcriptions from the panel. The handset requires a forced reset into EDL. Same-boot XNU USB output has not been observed."]
 next_action = ["Qualify the USB device role, clocks, PHY and DMA mapping at the SM8650 firmware handoff, then capture a post-handoff kernel marker and panic line on Windows before entering EDL."]
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "57027ae8abc1a948d7cd5683b3cfb40cc4b55d29"
+command = "Start scripts/probe-usb-console.py with --usb-id 1209:316d --seconds 120 --require-xnu-marker and the PnP watcher before the revision 8 reset."
+result = "Windows saw the EDL disconnect. The receiver timed out with zero bytes and no bootstrap marker. The handset panel separately reported cdc=409."
 
 [[area.evidence]]
 kind = "host"

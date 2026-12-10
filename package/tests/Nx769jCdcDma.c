@@ -14,6 +14,7 @@
 struct capture {
     uint32_t id1, cr0;
     unsigned extended;
+    uint32_t sid;
 };
 
 static int read_register(void *cookie, QUSB_U64 address, QUSB_U32 *value)
@@ -30,7 +31,7 @@ static int read_register(void *cookie, QUSB_U64 address, QUSB_U32 *value)
     case 0x3c: *value = 0; return 1;
     }
     if (offset >= 0x800 && offset < 0x800 + 4 * slots) {
-        *value = offset == 0x800 ? (extended ? 0u : 1u << 31) | 0x41 : 0;
+        *value = offset == 0x800 ? (extended ? 0u : 1u << 31) | boot->sid : 0;
         return 1;
     }
     if (offset >= 0xc00 && offset < 0xc00 + 4 * slots) {
@@ -43,9 +44,10 @@ static int read_register(void *cookie, QUSB_U64 address, QUSB_U32 *value)
 int main(void)
 {
     struct capture boots[] = {
-        {0x60000047, 0x240406, 0},  /* Revision 5 */
-        {0x00000047, 0x200406, 0},  /* Revision 6 */
-        {0x60000047, 0x240406, 1},  /* Synthetic extended stream IDs */
+        {0x60000047, 0x240406, 0, 0x41},  /* Revision 5 */
+        {0x00000047, 0x200406, 0, 0x41},  /* Revision 6 */
+        {0x60000047, 0x200406, 0, 0x41},  /* Revision 8 */
+        {0x60000047, 0x240406, 1, 0x41},  /* Synthetic extended stream IDs */
     };
     for (unsigned i = 0; i < sizeof(boots) / sizeof(boots[0]); ++i) {
         QUSB_SMMU_STATE state;
@@ -53,6 +55,11 @@ int main(void)
         assert(state.id1 == boots[i].id1 && state.scr0 == (boots[i].cr0 | (boots[i].extended << 3)));
         assert(state.match_count == 0 && state.valid_count == 1 && state.stream_count == 107);
     }
+    /* An exact translated entry must never qualify the physical-address path. */
+    struct capture attached = {0x60000047, 0x200406, 0, QUSB_STREAM_ID};
+    QUSB_SMMU_STATE translated;
+    assert(QcomUsbQualifyIdentityDma(read_register, &attached, &translated) == QusbStreamTranslated);
+    assert(translated.match_count == 1 && translated.valid_count == 1 && translated.stream_mask == 0);
     /* The IOVA comes from the firmware DT. Both physical addresses are fixtures. */
     const ArmSmmu4KConfig config = {32, 36, 0x18000000, DWC3_DMA_BYTES / 4096};
     const ArmSmmu4KRange arena = {0x90000000, 0x20000000, DWC3_DMA_BYTES,
@@ -77,6 +84,6 @@ int main(void)
         .id0 = HANDSET_ID0, .id2 = HANDSET_ID2, .asid = 1};
     ArmSmmu4KContextImage image;
     assert(ArmSmmu4KEncodeContext(&ctx, &image) == ArmSmmu4KSuccess);
-    puts("PASS: revisions 5 and 6 at 0x409, 1/107 slots, eight non-executable pages, 36-bit context encoding");
+    puts("PASS: revisions 5, 6 and 8 at 0x409, translated stream refused by identity path, eight non-executable pages");
     return 0;
 }

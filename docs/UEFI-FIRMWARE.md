@@ -423,6 +423,36 @@ header v4. Its full 96 MiB SHA-256 is
 Only DarwinBoot changed among the named firmware members. The candidate's
 AVB hash descriptor verified with algorithm `NONE` for the unlocked handset.
 
+### CDC revision 8 on NX769J
+
+The owner transcribed these hexadecimal fields from the same boot of `57027ae`:
+
+```text
+cdc=409 id0=4c017e6b id1=60000047 id2=5111 cr0=200406 valid=1 slots=6b fw=360047ff
+```
+
+UEFI observed the expected ID registers, zero matching entries for USB SID
+`0x40`, and faults enabled for unmatched streams. XNU found the same stream
+state with one valid entry among 107 slots. Both samples give 71 context banks
+and a bank-zero offset of `0x80000`. This offset equals the span advertised
+in the XBL SMMU node. Android reports a `0x100000` register window. These
+measurements identify the addressing geometry but do not assign a bank to USB.
+
+The Windows receiver ran from 05:15:45 to 05:17:45 Shanghai time on December
+11, 2026. PnP recorded the EDL disconnect. No `1209:316d` serial function
+appeared and the receiver captured zero bytes. The single write targeted
+`boot_a`. Full readback matched the candidate above and `vendor_boot_a`
+matched revision 7 byte for byte. The logs are under
+`out/cdc-sm8650-bringup/revision8/` (`capture.log`, `pnp.log`, `edl/verified.json`).
+
+The DMA replay above also exercises the revision 8 register values and a
+separate synthetic entry translating the exact USB SID. The latter returns
+`QusbStreamTranslated`. The current XNU driver returns on that status before
+calling `dwc3_init`, which presently receives the CPU physical address of its
+arena. A translated implementation needs an owned USB0 domain, eight mapped
+4 KiB arena pages retained through the handoff, and a verified device address
+for DWC3. The replay exercises inactive tables only.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
