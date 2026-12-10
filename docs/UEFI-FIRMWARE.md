@@ -217,6 +217,19 @@ Accept live kernel output when Windows saves a marker emitted by XNU after
 `ExitBootServices` while the handset is still in that boot. The next checkpoint
 is the panic line and frames received before forcing the phone into EDL.
 
+### Verified CDC commits for iOS 16.5 (20F66)
+
+Use `1851712938768fcd2252959e07d6a5eef6c3e043` for the revision 21 source tested on NX769J.
+Commit `4f55d07c6d81533219d4c88829dca11f536d1d63` records the matching image digest and USB transition in the [revision 21 handset record](#stock-edl-reset-from-the-panic-console-revision-21).
+
+| Commit | CDC milestone |
+| --- | --- |
+| `f79f01f` | Windows enumerates the console on COM7 and receives the first 165-byte AMFI panic capture. |
+| `b012276` | XNU buffers early console output and sends the full panic panel, including frames and VM page counts. |
+| `ae8aa92` | The panic console accepts the two-step EDL request from the host. |
+| `882c2e0` | The Windows sender drains the final serial call trace before polling USB enumeration. |
+| `1851712` | The stock HyperOS4 reset sequence takes the handset from the XNU panic console to Qualcomm 9008. |
+
 ### 20F66 CDC probe
 
 The single-port transport in `package/usb` derives from the MIT-licensed
