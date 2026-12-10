@@ -1,0 +1,16 @@
+Start the board diagnostic CDC probe on the bootstrap thread as soon as interrupts
+are enabled. MMIO mapping and starting its worker require normal thread context.
+
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -706,6 +706,10 @@
+ #endif
+ 	(void) spllo();         /* Allow interruptions */
++	{
++		extern void nx769j_cdc_start(void);
++		nx769j_cdc_start();
++	}
+ 
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */

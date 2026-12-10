@@ -93,6 +93,7 @@ archives = [
   "build-nx769j-display.py",
   "build-nx769j-input.py",
   "build-nx769j-probes.py",
+  "build-nx769j-cdc.py",
   # Adreno 750 bring-up. The archive is gated at runtime by nx769j-gpu=<mode>
   # and requires the pinned Linux and stock firmware inputs in .cache.
   "build-nx769j-gpu.py",

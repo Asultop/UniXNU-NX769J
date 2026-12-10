@@ -1,0 +1,146 @@
+/* SPDX-License-Identifier: MIT */
+#include <IOKit/IOLib.h>
+#include <kern/thread.h>
+#include <mach/mach_time.h>
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
+#include "Dwc3.h"
+#include "QcomUsbQualify.h"
+
+/* Single CDC ACM console. Keep its context and event buffers alive through panic. */
+static uint8_t context[DWC3_CONTEXT_BYTES] __attribute__((aligned(DWC3_CONTEXT_ALIGNMENT)));
+static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(DWC3_DMA_ALIGNMENT)));
+static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
+static volatile uint8_t *gcc, *usb, *smmu;
+static unsigned active, busy, line_size;
+static uint64_t counter_hz;
+/* Last completed check for the panic screen, including failures before enumeration. */
+volatile uint32_t nx769j_cdc_stage;
+char nx769j_cdc_panic_text[2048];
+/* Named executable storage for the optional out-of-tree panic screen.
+ * The packer checks its extent and contents before filling it on a copy. */
+__asm__(".pushsection __TEXT,__text,regular,pure_instructions\n"
+        ".p2align 2\n.globl _nx769j_cdc_screen\n_nx769j_cdc_screen:\n.space 4096\n"
+        ".globl _nx769j_cdc_screen_end\n_nx769j_cdc_screen_end:\n.long 0\n.popsection");
+
+
+static uint32_t read_core(void *cookie, uint32_t offset)
+{
+    return *(volatile uint32_t *)(usb + offset);
+}
+
+static void write_core(void *cookie, uint32_t offset, uint32_t value)
+{
+    *(volatile uint32_t *)(usb + offset) = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int read_resource(void *cookie, QUSB_U64 address, QUSB_U32 *value)
+{
+    const volatile uint8_t *base;
+    if (address & 3) return 0;
+    if (address >= QUD_GCC_BASE && address < QUD_GCC_BASE + QUD_GCC_BYTES) {
+        base = gcc; address -= QUD_GCC_BASE;
+    } else if (address >= QUD_DWC3_BASE && address < QUD_DWC3_BASE + 0x10000) {
+        base = usb; address -= QUD_DWC3_BASE;
+    } else if (address >= QUD_SMMU_BASE && address < QUD_SMMU_BASE + 0x1000) {
+        base = smmu; address -= QUD_SMMU_BASE;
+    } else return 0;
+    if (!base) return 0;
+    *value = *(const volatile uint32_t *)(base + address);
+    return 1;
+}
+
+static void barrier(void *cookie) { __asm__ volatile("dsb sy" ::: "memory"); }
+static void delay_us(void *cookie, uint32_t usec)
+{
+    uint64_t start, now, ticks = (counter_hz * usec + 999999) / 1000000;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(start));
+    do { __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now)); } while (now - start < ticks);
+}
+
+static void sync_dma(void *cookie, void *ptr, size_t bytes, enum dwc3_sync_direction dir)
+{
+    uintptr_t start = (uintptr_t)ptr, end = start + bytes;
+    if (!bytes || start < (uintptr_t)dma || end < start || end > (uintptr_t)(dma + sizeof(dma))) return;
+    for (start &= ~(uintptr_t)(line_size - 1); start < end; start += line_size) {
+        if (dir == DWC3_TO_DEVICE) __asm__ volatile("dc cvac, %0" :: "r"(start) : "memory");
+        else __asm__ volatile("dc ivac, %0" :: "r"(start) : "memory");
+    }
+    barrier(NULL);
+}
+
+static void worker(void *unused, wait_result_t result)
+{
+    while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+            if (dwc3_poll(dev, 32) < 0) __atomic_store_n(&active, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+        }
+        IOSleep(2);
+    }
+    thread_terminate(current_thread());
+}
+
+/* Called by the panic screen after it has rendered the message and frames.
+ * Never wait for a lock held on an interrupted CPU or allocate in this path. */
+void nx769j_cdc_panic(const char *message, unsigned length)
+{
+    uint64_t deadline;
+    if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;
+    dwc3_queue(dev, "\r\nNX769J panic: ", sizeof("\r\nNX769J panic: ") - 1);
+    if (message && length <= 2048) dwc3_queue(dev, message, length);
+    dwc3_queue(dev, "\r\n", 2);
+    clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+    while (mach_absolute_time() < deadline && dwc3_poll(dev, 16) >= 0) delay_us(NULL, 100);
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+}
+
+void nx769j_cdc_start(void)
+{
+    const struct dwc3_identity id = {0x1209, 0x316d, "UniXNU", "NX769J XNU console", "NX769J-20F66"};
+    const struct dwc3_platform platform = {NULL, read_core, write_core, delay_us, sync_dma, barrier, NULL};
+    QUSB_INHERITED state = {0};
+    QUSB_SMMU_STATE mapping = {0};
+    thread_t thread;
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("nx769j-cdc", &enabled, sizeof(enabled)) || enabled != 1) return;
+    nx769j_cdc_stage = 0x100;
+    gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);
+    usb = (void *)ml_io_map(QUD_DWC3_BASE, 0x10000);
+    QUSB_RESULT status = QcomUsbInspectInherited(read_resource, NULL, &state);
+    printf("NX769J CDC clocks=%u cfg=%08x id=%08x role=%u\n", status, state.gcc_cfg_gdscr, state.gsnpsid, (state.gctl >> 12) & 3);
+    nx769j_cdc_stage = 0x200 | status;
+    if (status) return;
+    nx769j_cdc_stage = 0x300 | ((state.gctl >> 12) & 3);
+    if ((state.gcc_gdscr & 3) || ((state.gctl >> 12) & 3) != 2 ||
+        (state.dctl & (1u << 31)) || !(state.dsts & (1u << 22))) return;
+    smmu = (void *)ml_io_map(QUD_SMMU_BASE, 0x1000);
+    status = QcomUsbQualifyIdentityDma(read_resource, NULL, &mapping);
+    printf("NX769J CDC DMA result=%u mode=%u\n", status, mapping.mode);
+    nx769j_cdc_stage = 0x400 | status;
+    if (status) return;
+    nx769j_cdc_stage = 0x500;
+    uint64_t ctr, pa = ml_static_vtop((vm_offset_t)dma);
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(counter_hz));
+    if (!counter_hz || counter_hz > UINT32_MAX) return;
+    line_size = 4u << ((ctr >> 16) & 15);
+    /* The DWC3 transport keeps CPU and DMA ownership on separate 64-byte lines. */
+    if (!pa || (pa & 4095) || line_size > 64) return;
+    for (size_t i = 0; i < sizeof(dma); i += 4096)
+        if (ml_static_vtop((vm_offset_t)(dma + i)) != pa + i) return;
+    unsigned bits = read_core(NULL, 0xc140) >> 24;
+    if (bits < 32 || bits > 64 || (bits < 64 && pa + sizeof(dma) > (1ULL << bits))) return;
+    int rc = dwc3_init(context, sizeof(context), &platform, &id, dma, pa, sizeof(dma));
+    if (!rc) rc = dwc3_start(dev);
+    printf("NX769J CDC controller start=%d\n", rc);
+    nx769j_cdc_stage = 0x600 | (unsigned)(-rc);
+    if (rc) return;
+    static const char marker[] = "NX769J XNU 20F66 kernel_bootstrap_thread irqs on\r\n";
+    dwc3_queue(dev, marker, sizeof(marker) - 1);
+    __atomic_store_n(&active, 1, __ATOMIC_RELEASE);
+    if (kernel_thread_start(worker, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    else { nx769j_cdc_stage = 0x700; __atomic_store_n(&active, 0, __ATOMIC_RELEASE); dwc3_stop(dev); }
+}
