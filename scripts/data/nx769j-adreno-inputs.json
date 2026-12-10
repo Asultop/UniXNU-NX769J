@@ -42,6 +42,7 @@
     },
     "note": "gmu_gen70900.bin and gen70900_aqe.fw equal the UniXNU-houji pins; gen70900_sqe.fw is a newer build than houji (85300 bytes); gen70900_zap.mbn is signed by ZTE Signing CA. The files stay in .cache and are not committed."
   },
+  "adreno740_revision": "c6cb924f630e3ce5e173192e29b132400fe9f828",
   "adreno740_sources": [
     "NativeAdrenoGmuContext.cpp",
     "NativeAdrenoGmuMemory.cpp",

@@ -22,6 +22,9 @@ Output: build/nx769j-gpu/libNX769JGpu.a, linked by CONFIG_XNU_EXTRA_LD_ARCHIVES.
 """
 import ast
 import hashlib
+import io
+import tarfile
+import tomllib
 import shutil
 import json
 import os
@@ -291,14 +294,24 @@ def main():
     records = votes_source()
     firmware_source()
     OUT.mkdir(parents=True, exist_ok=True)
-    feeds = sorted((UNIXNU / 'out/feeds').glob('UniXNU-sm8550-common-*/kits/Sm8550Platform'))
-    if not feeds:
-        raise SystemExit('Sm8550Platform feed missing (UniXNU out/feeds)')
-    platform = feeds[-1]
+    feed_pin = tomllib.loads((DEVICE / 'unixnu.lock').read_text())['source']['sm8550']['commit']
+    feed_dirs = (ROOT.parents[3] / 'feeds', UNIXNU / 'out/feeds')
+    feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8550-common-*'))
+    soc = next((path for path in feeds if subprocess.check_output(
+        ['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip() == feed_pin), None)
+    if soc is None:
+        raise SystemExit(f'Missing UniXNU-sm8550-common feed at {feed_pin}')
+    platform = soc / 'kits/Sm8550Platform'
     kits = UNIXNU / 'kits'
     adreno = OUT / 'adreno740'
     shutil.rmtree(adreno, ignore_errors=True)
-    shutil.copytree(UNIXNU / 'drivers/Adreno740', adreno, ignore=shutil.ignore_patterns('.git'))
+    revision = pins['adreno740_revision']
+    repo = UNIXNU / 'drivers/Adreno740'
+    archived = subprocess.run(['git', '-C', repo, 'archive', '--format=tar', revision], capture_output=True)
+    if archived.returncode:
+        raise SystemExit(f'Missing Adreno740 revision {revision}. Fetch it in {repo} before building.')
+    with tarfile.open(fileobj=io.BytesIO(archived.stdout)) as archive:
+        archive.extractall(adreno, filter='data')
     for patch in sorted((DEVICE / 'patches/drivers/Adreno740').glob('*.patch')):
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
     includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', kits / 'ArmSmmu4K', kits / 'AdrenoPM4', adreno]
