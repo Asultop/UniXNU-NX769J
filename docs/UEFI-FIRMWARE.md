@@ -297,6 +297,35 @@ cc -std=c11 -Wall -Wextra -Werror -Ipackage/usb -I"$kit" \
 /tmp/nx769j-cdc-dma-test
 ```
 
+### CDC revision 6 on NX769J
+
+The December 11 A-slot test used `4707d15`, the 20F66 RAM payload and the
+reduced firmware. Full partition readback matched the following SHA-256 values.
+
+| Partition | SHA-256 |
+| --- | --- |
+| `boot_a` | `f5b0042819d4bd5f7bd44ee534ac856baa4597afcae3b0121ee2e8b832c6fafc` |
+| `vendor_boot_a` | `f60c5073b871e7b5d8b480675c78b16d3383ad18dfc0434086dceba245494d2f` |
+
+The owner transcribed these hexadecimal values from the handset panel.
+
+```text
+cdc=409 id0=4c017e6b id1=47 id2=5111 cr0=200406 valid=1 slots=6b fw=17
+```
+
+DarwinBoot ran the probe (`0x10`), scanned the HOB list (`0x01`), found a
+nonzero Qualcomm handoff pointer (`0x02`) and located DTBExtn (`0x04`). The
+HAL IOMMU lookup produced no interface (`0x08` clear). XNU reported one valid
+entry among 107 and zero USB matches. Keep the IDR1 and CR0 readings from each
+boot together. The reported IDR1 high bits differ between revisions 5 and 6.
+
+Windows armed the receiver before reset at 04:38:11 China Standard Time.
+PnP recorded EDL removal at 04:38:12 and reattachment at 04:40:01. The
+120-second receiver timed out at 04:40:11 without seeing `1209:316d`, opening
+a serial port or creating a raw capture file. The host received zero bytes.
+The build log, panel transcript above and Windows logs describe separate checks.
+The run directory is `out/cdc-sm8650-bringup/revision6/`.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

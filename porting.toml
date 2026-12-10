@@ -74,6 +74,13 @@ completion = ["Firmware image builds, enters UniXNU, publishes the framebuffer a
 limits = ["Library/MemoryMapLib.c is rebuilt from this board's firmware device tree rather than carried over. Every one of the 36 fixed-address reservations has a descriptor named after its node, and the check over the table reports no overlaps and no uncovered reservation. UEFI's own regions -- FD Reserved, UEFI Stack, SEC Heap, Sched Heap, FV Region, UEFI RESV, Kernel, DXE Heap -- are kept where nx729jPkg puts them, which fits this board's free band 0xa1f80000..0xd7e00000 exactly. Display Reserved moved to the measured splash at 0xE3940000, and DXE Heap now starts at 0xB8000000 because the region nx729j gave to its splash is ordinary RAM here and the device tree reserves nothing in it.", "The vendor UEFI DXE drivers are laid out and the firmware builds. scripts/extract-uefi-drivers.py recovers all 52 that the platform includes name, from uefi.img, where they sit in gzip-compressed nested firmware volumes under an outer volume holding only SEC and a platform configuration. Twelve carry a UI name different from the INF name the DSC uses -- I2CDxe's module is called plain I2C -- and the script maps them rather than guessing by prefix. The expected set is read from APRIORI.inc, DXE.inc and RAW.inc rather than kept in step with them: APRIORI.inc names one module that DXE.inc has commented out. They cannot be redistributed, so every build machine runs the extraction.", "The Silicium-ACPI SoC tables are Kailua's, which is SM8550. Silicium-ACPI has no Lanai set, and APIC, GTDT and PPTT describe Kailua's cores where this board has two A520, five A720 and one X4. XNU reads the Apple device tree rather than ACPI, so this does not affect the XNU boot, but the tables are wrong for an ACPI operating system.", "SOC_TYPE is set to 2 from the board name and the 8-CPU topology. The device does not record the prime core maximum frequency, so 2 against 4 (3.30 against 3.40 GHz) is not measured."]
 next_action = ["Build a Lanai ACPI table set, or drop the tables from the DSC if XNU is the only target. Silicium-ACPI has none and the Kailua tables describe a different CPU topology.", "Read the prime core's maximum frequency from the device and settle SOC_TYPE 2 against 4, which is 3.30 against 3.40 GHz.", "Then reach the UniXNU menu with a published 1116x2480x32 framebuffer, which is the first host-side observation that the firmware runs."]
 [[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "4707d15af8276d01611f7085f2ca491ec8cbc8e5"
+command = "Boot the revision 6 A-slot pair and read the firmware word on the panic panel."
+result = "The owner read fw=17. The HOB scan, Qualcomm pointer and DTBExtn lookup succeeded. The HAL IOMMU protocol lookup yielded no interface."
+
+[[area.evidence]]
 kind = "source"
 reference = "docs/UEFI-FIRMWARE.md"
 result = "The reduced FD has USB host drivers. Inspection of HyperOS4 base tree 2 and MTP overlay 15 identifies the eUSB2 repeater and apps SMMU for a future device-mode console. Firmware handoff state has not been measured."
@@ -219,6 +226,13 @@ findings = ["The recorded Apps SMMU supports stage 1, 4 KiB pages and 36-bit out
 completion = ["All handoff regions are accounted for and each enabled DMA engine accesses its allocated range with the documented cache policy."]
 limits = ["The removed regions listed by the firmware are not all enumerated here; only the splash reservation is consumed by the current configuration.", "The handoff window is a build policy value. Confirm it against the firmware memory map before a kernel boot."]
 next_action = ["Compare the firmware memory map against the declared handoff window and the splash reservation at the first kernel boot.", "Record each remaining reserved region that a driver starts consuming."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "4707d15af8276d01611f7085f2ca491ec8cbc8e5"
+command = "Read the revision 6 SMMU words on the handset panic panel."
+result = "IDR0=4c017e6b, IDR1=47, IDR2=5111, CR0=200406, valid=1 and slots=6b accompanied CDC stage 409. Revision 5 reported different IDR1 and CR0 high bits."
 
 [[area.evidence]]
 kind = "source"
@@ -449,6 +463,13 @@ limits = ["The kernel compiles and links on xnu-8796 with this series: the build
 next_action = ["Measure the AppleMobileFileIntegrity early security initializer and set kernel.prelink.early_security_init to it. The contract is in patches/xnu/xnu-8796.101.5-security-init.patch: OSKext::start reads an _NativePrelinkEarlySecurityInit OSNumber from the kext, adds vm_kernel_slide, checks the result is 4-aligned and inside a read-execute non-writable segment of that module, and calls it as void(void) before MAC policy lockdown. So the value is an unslid function address inside the module's __TEXT_EXEC, which for this kernelcache is 0xfffffff0056fe000..0xfffffff00571b764. Identifying which function is a reversing task on a stripped kext, not a field lookup -- the __PRELINK_INFO dictionary only names the kmod stub. Until it is measured the field stays unset and emit_prelink skips the path; AMFI still starts through its ordinary start routine, but the pre-lockdown call does not happen.", "Run scripts/make-root-policies.py after the exact userdata image and volume UUIDs are fixed, keep the owner key and generated policy data in .cache/verified-root, and rebuild the kernel/userdata pair so root verification is enabled for that image.", "Set the Data volume UUID the seed run reports in whichever configuration the block driver reads it from, and set the ARTIFACT_PASSPHRASE secret so the seed is uploaded encrypted rather than holding restore-image files in the clear.", "Derive a payload.text_fixup when a boot gets far enough to fail on one; there is nothing to derive before that.", "Upstream the rebased series to the ARM64, SoC and XnuPrelink repositories and restore the four-series patch_series form."]
 
 [[area.evidence]]
+kind = "host"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "4707d15af8276d01611f7085f2ca491ec8cbc8e5"
+command = "Compare SHA-256 over both entire A-slot images before reset with the revision 6 candidates."
+result = "Both full partition readbacks matched the image hashes in docs/UEFI-FIRMWARE.md."
+
+[[area.evidence]]
 kind = "source"
 reference = "docs/UEFI-FIRMWARE.md"
 result = "The read-back 64 MiB progress FAT contains the menu, kernel, ADT and trust cache. The 20F66 kernel has the original ApplePMGR and AMFI executable hashes and no sheng PMGR provider. The reference lock screen used separate root, SystemOS and writable Data inputs."
@@ -650,6 +671,13 @@ findings = ["The panic panel shows the loader firmware flags at a USB stream ref
 completion = ["Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Early XNU panic observations on the A-slot test handset are owner transcriptions from the panel. The handset requires a forced reset into EDL. Same-boot XNU USB output has not been observed."]
 next_action = ["Qualify the USB device role, clocks, PHY and DMA mapping at the SM8650 firmware handoff, then capture a post-handoff kernel marker and panic line on Windows before entering EDL."]
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "4707d15af8276d01611f7085f2ca491ec8cbc8e5"
+command = "Run scripts/probe-usb-console.py --usb-id 1209:316d --seconds 120 --out handset.bin before resetting the revision 6 handset."
+result = "The receiver timed out with zero bytes. PnP recorded 9008 removal and reattachment. No CDC port appeared and no raw file was created."
 
 [[area.evidence]]
 kind = "source"
