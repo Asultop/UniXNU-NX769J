@@ -10,6 +10,40 @@ open. The machine-readable part lives in [`board.toml`](../board.toml)
 Read it alongside [UEFI firmware](https://unixnu.com/porting/uefi-firmware),
 which specifies the integration contract this design has to satisfy.
 
+## Installed A-slot entry probe
+
+`NX769J_RAM_PROBE=1` selects the reduced DXE volume by default. The list in
+`Include/Probe/` retains HII before USB keyboard binding, the FAT ramdisk stack,
+SimpleFb and DarwinBoot. The complete driver list remains available with the
+EDK II build option `-D NX769J_RAM_PROBE=0`.
+
+On 2026-12-11 the full driver build reached DXE on the handset. The first
+reduced build reached the UniXNU application and displayed `System selector
+returned: Access Denied` when its EFI entry tried to launch a second selector.
+The screen repeatedly redrew. The exact EFI call returning that status was
+not captured. The direct probe uses the application and loader already in the
+firmware volume. Its root configuration is `firmware/menu/ram-probe.toml`.
+
+Build the physical FAT with the three pinned 20F66 files from the halted probe.
+Pass an unused output directory. Add `--qemu-fd <board.fd> --seven-zip <7z>`
+to produce a separate QEMU ESP with the same menu and probe.
+
+```sh
+uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/build-ram-probe-payload.py --payloads <probe-payloads> --out <output-directory>
+```
+
+The 64 MiB `initrd.fat` belongs in the single vendor ramdisk of the v4
+`vendor_boot_a` test image. The menu offers an eight-second countdown to the
+XNU entry probe and a confirmed power-off for HyperOS recovery. Selecting
+recovery requires a PC to restore the original `boot_a` and `vendor_boot_a`
+before ABL can start HyperOS from A. The handset buttons remain unverified.
+
+In QEMU the direct menu reached the probe's `WFE` at `0x4b8114e4` without
+input. Manual recovery selection and confirmation produced `action: shutdown`
+and the VM exited. The handset write for this revision covered `vendor_boot_a`
+alone. Both A-slot partitions were read back before the normal reset. The
+expected panel checkpoint is a 24 by 24 blue square at the lower right.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
@@ -366,7 +400,7 @@ vendor DXE drivers — is described above with the command that closed it.
 | `PcdCPUCoresStackBase` | Inherited from `nx729jPkg`, and `MemoryMapLib` puts `UEFI Stack` at the same address. | Check it against the Lanai memory map and the splash reservation before the first boot. |
 | Silicium-ACPI tables | The SoC tables are Kailua's, which is SM8550: `APIC`, `GTDT` and `PPTT` describe Kailua's cores where this board has two A520, five A720 and one X4. Silicium-ACPI has no Lanai set. XNU reads the Apple device tree rather than ACPI, so this does not affect the XNU boot. | Build a Lanai table set, or drop the tables from the DSC if XNU is the only target. |
 | `early_security_init` | Unset. `extract-ipsw-pins.py` used to emit AMFI's kmod stub address, which is not what the hook calls. | Reversing task; see the packaging area of [`porting.toml`](../porting.toml). |
-| Boot on hardware | Not attempted. The firmware volume is built and its map is checked, but nothing here has been observed running. | Follow [bring-up](https://unixnu.com/porting/bring-up) and [`docs/FLASHING.md`](FLASHING.md). |
+| Boot on hardware | The handset reached DXE and the reduced firmware rendered the UniXNU menu error described above. | Follow [bring-up](https://unixnu.com/porting/bring-up) and [`docs/FLASHING.md`](FLASHING.md). |
 
 ## Related
 

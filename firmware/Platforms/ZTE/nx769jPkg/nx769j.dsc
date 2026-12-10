@@ -40,6 +40,7 @@
   SKUID_IDENTIFIER               = DEFAULT
   FLASH_DEFINITION               = nx769jPkg/nx769j.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
+  DEFINE NX769J_RAM_PROBE         = 1
 
   #
   # 0 = SM8650-AA          Snapdragon 8 Gen 3 @ 3.00 GHz
@@ -58,6 +59,9 @@
 !include LanaiPkg/LanaiPkg.dsc.inc
 
 [PcdsFixedAtBuild]
+!if $(NX769J_RAM_PROBE) == 1
+  gEfiMdeModulePkgTokenSpaceGuid.PcdDriverHealthConfigureForm|{0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}
+!endif
   #
   # DDR Memory
   #
@@ -105,6 +109,10 @@
   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"nx769j"
 
 [LibraryClasses]
+!if $(NX769J_RAM_PROBE) == 1
+  DeviceBootManagerLib|SiliciumNullPkg/Library/PlatformBootManagerLibNull/PlatformBootManagerLibNull.inf
+  PlatformBootOptionsLib|SiliciumNullPkg/Library/PlatformBootOptionsLibNull/PlatformBootOptionsLibNull.inf
+!endif
   #
   # Memory Libraries
   #
@@ -142,7 +150,11 @@
   #
   # ACPI Tables
   #
+!if $(NX769J_RAM_PROBE) == 1
+  MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
+!else
   nx769j/AcpiTables.inf
+!endif
 
   #
   # UniXNU boot chain. These resolve through PACKAGES_PATH, not through this

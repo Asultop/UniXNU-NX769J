@@ -1,0 +1,26 @@
+version = 1
+
+[boot]
+default = "xnu"
+timeout = 8
+fallback_timeout = 8
+
+[ui]
+theme = "oc-like"
+
+[kits]
+autoload = false
+
+[[entry]]
+id = "xnu"
+title = "UniXNU - iOS 16.5 entry probe"
+type = "xnu"
+path = "Payloads/kernel.macho"
+args = "-v"
+
+[[entry]]
+id = "android-recovery"
+title = "HyperOS 4 recovery (power off)"
+type = "action"
+action = "shutdown"
+confirm = "Power off for PC restore of slot A?"
