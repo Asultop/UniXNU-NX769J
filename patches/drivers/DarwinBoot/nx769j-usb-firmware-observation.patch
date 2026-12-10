@@ -1,0 +1,84 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -764,15 +764,15 @@
+ 
+ STATIC
+ UINT64
+-LocateFirmwareFdt (CONST VOID *Map, UINTN MapSize, UINTN Stride)
++FirmwareHobValue (CONST VOID *Map, UINTN MapSize, UINTN Stride, CONST EFI_GUID *Guid, BOOLEAN *Scanned)
+ {
+   VOID    *Hob;
+   UINT64  HobAvail;
+   UINTN   HobLimit;
+   UINTN   HobSize;
+-  UINT64  Tree;
+-  UINT32  Total;
+-
++  UINT64  Value = 0;
++
++  *Scanned = FALSE;
+   Hob = NULL;
+   if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiHobListGuid, &Hob)) || (Hob == NULL)) { return 0; }
+   HobAvail = DarwinReadableRamRun (Map, MapSize, Stride, (UINT64)(UINTN)Hob, SIZE_16MB);
+@@ -784,14 +784,45 @@
+   if (HobSize == 0) {
+     HobSize = DarwinHobListSize (Hob, (UINT64)(UINTN)Hob, HobLimit);
+   }
+-  if ((HobSize == 0) || !DarwinHobValue (Hob, HobSize, (CONST UINT8 *)&mEntryArgumentHobGuid, &Tree) ||
+-      (Tree == 0) || (Tree & 3)) { return 0; }
++  if (HobSize == 0) { return 0; }
++  *Scanned = TRUE;
++  return DarwinHobValue (Hob, HobSize, (CONST UINT8 *)Guid, &Value) ? Value : 0;
++}
++
++STATIC
++UINT64
++LocateFirmwareFdt (CONST VOID *Map, UINTN MapSize, UINTN Stride)
++{
++  BOOLEAN Scanned;
++  UINT32  Total;
++  UINT64  Tree = FirmwareHobValue (Map, MapSize, Stride, &mEntryArgumentHobGuid, &Scanned);
++  if ((Tree == 0) || (Tree & 3)) { return 0; }
+   if (DarwinReadableRamRun (Map, MapSize, Stride, Tree, 40) < 40) { return 0; }
+   if (DarwinBe32 ((CONST UINT8 *)(UINTN)Tree) != 0xD00DFEED) { return 0; }
+   Total = DarwinBe32 ((CONST UINT8 *)(UINTN)Tree + 4);
+   if ((Total < 40) || (Total > DARWIN_FDT_LIMIT) ||
+       (DarwinReadableRamRun (Map, MapSize, Stride, Tree, Total) < Total)) { return 0; }
+   return Tree;
++}
++
++// Report firmware services while the loader can still use Boot Services. The
++// kernel receives a bit mask. No firmware pointer crosses the handoff.
++STATIC
++UINT32
++Nx769jUsbFirmware (CONST VOID *Map, UINTN MapSize, UINTN Stride)
++{
++  STATIC EFI_GUID DtbHob = {0x3a06e1e8, 0x61f6, 0x11eb, {0xbb,0xed,0x4b,0x47,0x6e,0x2f,0xf6,0xa7}};
++  STATIC EFI_GUID DtbExt = {0x0389b776, 0x625f, 0x11eb, {0x83,0xbe,0xc7,0x41,0xa9,0x13,0xde,0x34}};
++  STATIC EFI_GUID Hal = {0x54b6d3b4, 0x5d33, 0x4f91, {0x86,0x00,0x6c,0x41,0xd5,0xde,0xb1,0x9a}};
++  BOOLEAN Scanned;
++  VOID *Interface = NULL;
++  UINT32 Flags = 0x10;
++  if (FirmwareHobValue (Map, MapSize, Stride, &DtbHob, &Scanned) != 0) { Flags |= 2; }
++  if (Scanned) { Flags |= 1; }
++  if (!EFI_ERROR (gBS->LocateProtocol (&DtbExt, NULL, &Interface)) && (Interface != NULL)) { Flags |= 4; }
++  Interface = NULL;
++  if (!EFI_ERROR (gBS->LocateProtocol (&Hal, NULL, &Interface)) && (Interface != NULL)) { Flags |= 8; }
++  return Flags;
+ }
+ 
+ STATIC
+@@ -1252,6 +1283,13 @@
+   // Every file is read; the block device is asked once more, and only for a tree that wants the record.
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  if (DarwinBootArgDisabled (CommandLine, "nx769j-cdc=1")) {
++    UINTN Used = AsciiStrLen (CommandLine);
++    UINT32 Flags = Nx769jUsbFirmware (Map, MapSize, Stride);
++    if (sizeof (CommandLine) - Used < sizeof (" nx769j-fw=0x00")) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
++    AsciiSPrint (CommandLine + Used, sizeof (CommandLine) - Used, " nx769j-fw=0x%02x", Flags);
++    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
++  }
+   FirmwareFdt = ((InputsOffset != MAX_UINTN) || (OutsideOffset != MAX_UINTN)) ? LocateFirmwareFdt (Map, MapSize, Stride) : 0;
+   if ((InputsOffset != MAX_UINTN) || (OutsideOffset != MAX_UINTN)) {
+     LocateInputs (Request, Map, MapSize, Stride, FirmwareFdt, Inputs);

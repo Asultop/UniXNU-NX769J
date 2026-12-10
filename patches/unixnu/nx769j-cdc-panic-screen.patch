@@ -1,6 +1,6 @@
 --- a/scripts/patch-xnu-entry-probe.py
 +++ b/scripts/patch-xnu-entry-probe.py
-@@ -213,7 +213,21 @@
+@@ -213,7 +213,26 @@
              raise SystemExit(f'Missing or invalid diagnostic symbol {name}')
          definitions.append(f'-D{macro}={address:#x}UL')
      # Optional: the board's banner buffer for the panic message (kits/sheng/BootProgress.c); kernels without it get 0 (no copy).
@@ -18,11 +18,16 @@
 +            if smmu % 4 or not any(base <= smmu and smmu + 24 <= base + size for base, size, _, _ in SEGMENTS):
 +                raise SystemExit('Invalid NX769J SMMU diagnostic buffer')
 +            definitions.append(f'-DNX769J_CDC_SMMU={smmu:#x}UL')
++        fw = symbols.get('_nx769j_cdc_fw')
++        if fw is not None:
++            if fw % 4 or not any(base <= fw and fw + 4 <= base + size for base, size, _, _ in SEGMENTS):
++                raise SystemExit('Invalid NX769J firmware diagnostic word')
++            definitions.append(f'-DNX769J_CDC_FW={fw:#x}UL')
 +        definitions.extend([f'-DNX769J_CDC_PANIC={cdc:#x}UL', f'-DNX769J_CDC_STAGE={stage:#x}UL'])
      if text is not None:
          if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
              raise SystemExit('Invalid _boot_progress_panic_text')
-@@ -465,13 +479,19 @@
+@@ -465,13 +484,19 @@
      if args.panic_screen:
          # Right after the last probe cave in use, so the padding is shared as tightly as possible.
          PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
@@ -47,7 +52,7 @@
          data[file_offset(load):file_offset(load) + len(code)] = code
 --- a/scripts/xnu-panic-screen.c
 +++ b/scripts/xnu-panic-screen.c
-@@ -252,3 +252,18 @@
+@@ -252,3 +252,21 @@
      g.log = (u8 *)PANIC_TEXT;
    }
 +#ifdef NX769J_CDC_PANIC
@@ -61,12 +66,15 @@
 +    hex (&g, " cr0=", regs[3]);
 +    hex (&g, "\nvalid=", regs[4]);
 +    hex (&g, " slots=", regs[5]);
++#ifdef NX769J_CDC_FW
++    hex (&g, "\nfw=", *(volatile const u32 *)NX769J_CDC_FW);
++#endif
 +  }
 +#endif
 +  put (&g, '\n');
 +#endif
    format (&g, fmt, args);
-@@ -279,5 +294,8 @@
+@@ -279,5 +297,8 @@
    mark[0] = 0xC0FFEE11u;
    mark[1] = 0x5CEEDA7Au;
    __asm__ volatile ("dsb sy");

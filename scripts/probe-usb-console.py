@@ -11,6 +11,7 @@ import serial
 from serial.tools import list_ports
 
 EDL = (0x05C6, 0x9008)
+XNU_MARKER = b'NX769J XNU 20F66 kernel_bootstrap_thread irqs on'
 
 
 def report(message):
@@ -21,7 +22,7 @@ def usb_ports():
     return [p for p in list_ports.comports() if p.vid is not None and p.pid is not None]
 
 
-def capture(identity, port_name, output, seconds):
+def capture(identity, port_name, output, seconds, require_xnu_marker=False):
     if identity == EDL:
         raise ValueError('The Qualcomm 9008 port belongs to EDL. Select the XNU debug function.')
     if output.exists():
@@ -50,6 +51,8 @@ def capture(identity, port_name, output, seconds):
         return 1
 
     count = 0
+    tail = b''
+    found_marker = False
     with reader, output.open('xb') as log:
         report(f'Opened {port}. Saving bytes to {output}')
         while time.monotonic() < deadline:
@@ -64,7 +67,16 @@ def capture(identity, port_name, output, seconds):
                 if not count:
                     report('Received first bytes.')
                 count += len(data)
+                if require_xnu_marker and not found_marker:
+                    block = tail + data
+                    found_marker = XNU_MARKER in block
+                    tail = block[-(len(XNU_MARKER) - 1):]
+                    if found_marker:
+                        report('Received the 20F66 XNU bootstrap marker.')
     report(f'Captured {count} bytes from one attachment.')
+    if require_xnu_marker and not found_marker:
+        report('The capture ended before the 20F66 XNU bootstrap marker appeared.')
+        return 1
     return 0 if count else 1
 
 
@@ -74,10 +86,12 @@ def main():
     parser.add_argument('--port', help='also match this port name on composite devices')
     parser.add_argument('--out', type=Path, help='new raw log file')
     parser.add_argument('--seconds', type=int, default=90, help='total enumeration and capture time')
+    parser.add_argument('--require-xnu-marker', action='store_true',
+                        help='require the NX769J 20F66 bootstrap marker for a successful capture')
     args = parser.parse_args()
     if args.usb_id is None:
-        if args.out or args.port:
-            parser.error('--out and --port require --usb-id')
+        if args.out or args.port or args.require_xnu_marker:
+            parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
             print(f'{p.device} {p.vid:04x}:{p.pid:04x} {p.description}{role}')
@@ -85,7 +99,7 @@ def main():
     if not re.fullmatch(r'[0-9a-fA-F]{4}:[0-9a-fA-F]{4}', args.usb_id) or not args.out or args.seconds <= 0:
         parser.error('capture requires a four-digit VID:PID, --out and a positive --seconds')
     try:
-        return capture(tuple(int(v, 16) for v in args.usb_id.split(':')), args.port, args.out, args.seconds)
+        return capture(tuple(int(v, 16) for v in args.usb_id.split(':')), args.port, args.out, args.seconds, args.require_xnu_marker)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 

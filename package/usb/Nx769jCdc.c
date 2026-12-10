@@ -20,6 +20,7 @@ volatile uint32_t nx769j_cdc_stage;
 char nx769j_cdc_panic_text[2048];
 /* Panel ABI: IDR0, IDR1, IDR2, non-secure CR0, valid SMRs, total SMRs. */
 uint32_t nx769j_cdc_smmu[6];
+uint32_t nx769j_cdc_fw;
 /* Named executable storage for the optional out-of-tree panic screen.
  * The packer checks its extent and contents before filling it on a copy. */
 __asm__(".pushsection __TEXT,__text,regular,pure_instructions\n"
@@ -134,6 +135,7 @@ void nx769j_cdc_start(void)
     thread_t thread;
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("nx769j-cdc", &enabled, sizeof(enabled)) || enabled != 1) return;
+    PE_parse_boot_argn("nx769j-fw", &nx769j_cdc_fw, sizeof(nx769j_cdc_fw));
     nx769j_cdc_stage = 0x100;
     gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);
     usb = (void *)ml_io_map(QUD_DWC3_BASE, 0x10000);
