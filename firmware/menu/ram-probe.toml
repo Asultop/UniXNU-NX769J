@@ -19,8 +19,8 @@ path = "Payloads/kernel.macho"
 args = "-v"
 
 [[entry]]
-id = "android-recovery"
-title = "HyperOS 4 recovery (power off)"
+id = "shutdown"
+title = "shutdown"
 type = "action"
 action = "shutdown"
-confirm = "Power off for PC restore of slot A?"
+confirm = "Power off the device?"

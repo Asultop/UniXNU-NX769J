@@ -34,15 +34,24 @@ uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/
 
 The 64 MiB `initrd.fat` belongs in the single vendor ramdisk of the v4
 `vendor_boot_a` test image. The menu offers an eight-second countdown to the
-XNU entry probe and a confirmed power-off for HyperOS recovery. Selecting
-recovery requires a PC to restore the original `boot_a` and `vendor_boot_a`
-before ABL can start HyperOS from A. The handset buttons remain unverified.
+XNU entry probe. The second entry, `shutdown`, asks `Power off the device?`
+and requests a firmware shutdown on confirmation. Restoring HyperOS from a PC
+is a separate procedure. The handset buttons remain unverified.
 
 In QEMU the direct menu reached the probe's `WFE` at `0x4b8114e4` without
-input. Manual recovery selection and confirmation produced `action: shutdown`
+input. Manual shutdown selection and confirmation produced `action: shutdown`
 and the VM exited. The handset write for this revision covered `vendor_boot_a`
 alone. Both A-slot partitions were read back before the normal reset. The
 expected panel checkpoint is a 24 by 24 blue square at the lower right.
+
+On the handset the direct probe displayed `DBI dump table info not found,
+Status = (0x0)`. In the reduced FD, `EnvDxeEnhanced` registers the callback
+at RVA `0x163c` with `gEfiEventExitBootServicesGuid`. A null table lookup at
+`0x16a8` takes the logging branch. After the print at `0x16e8`, execution
+continues to the firmware milestone call at `0x16fc`. The message places the
+handset in the exit callback. Confirm kernel entry separately with the blue
+square. For the current probe, its top left is at `(width - 84, height - 48)`.
+
 
 ## What already exists
 
