@@ -40,7 +40,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/verified-root'
 ARCHIVE = OUT / 'libVerifiedRoot.a'
-RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/prng_random.o.json'
+KERNEL_OBJECTS = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+C_RECIPE = KERNEL_OBJECTS / 'osfmk/DEVELOPMENT/prng_random.o.json'
+CXX_RECIPE = KERNEL_OBJECTS / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
 POLICIES = DEVICE / '.cache/verified-root/policies/ios-16.5-20F66'
@@ -173,9 +175,11 @@ def main() -> int:
     args = parser.parse_args()
     del args.sources
 
-    if not RECIPE.is_file():
-        fail(f'missing {RECIPE}; run "unixnu build kernel" once to record the compiles')
-    record = json.loads(RECIPE.read_text().strip().rstrip(','))
+    records = {}
+    for suffix, recipe in (('.c', C_RECIPE), ('.cpp', CXX_RECIPE)):
+        if not recipe.is_file():
+            fail(f'missing {recipe}; run "unixnu build kernel" once to record the compiles')
+        records[suffix] = json.loads(recipe.read_text().strip().rstrip(','))
     OUT.mkdir(parents=True, exist_ok=True)
 
     includes = [ROOT / 'kits/VerifiedRoot/include',
@@ -196,6 +200,7 @@ def main() -> int:
         if not source.is_file():
             fail(f'missing {source}')
         destination = OUT / (source.stem + '.o')
+        record = records[source.suffix]
         command = command_for(record, source, destination, includes)
         (OUT / f'{source.stem}.compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
         result = subprocess.run(command, cwd=record['directory'], env=compile_environment(ROOT),
