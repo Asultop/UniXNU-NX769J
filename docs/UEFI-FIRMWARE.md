@@ -564,6 +564,26 @@ in `scripts/test_probe_usb_console.py` reproduces loss of the first message
 with the old ordering. A fresh handset boot is required to attribute the
 missing revision 13 marker to this race.
 
+### CDC revision 14 on NX769J
+
+The diagnostic kernel saves early XNU console writes in 128 KiB of RAM. The
+poll owner drains published bytes once Windows opens the CDC port. A full
+buffer reports the number of lost bytes. The separate panic buffer holds up
+to 2047 bytes and retains newlines, frames and VM counts. UEFI menu drawing,
+DarwinBoot graphics and the entry squares precede this console.
+
+Firehose wrote `vendor_boot_a` and verified its full 96 MiB readback as
+`93040c443dbcc6952a8fad1e22c136ec24cde86fc99b01585beeda771f2ffb93`.
+The 60-second reader was armed before reset. Windows opened COM7 and received
+23,261 bytes, starting with `vm_cache_geometry_colors` and including
+`controller start=0`, the bootstrap marker at byte 11900, `poll begin`,
+`poll end` and `worker started`. The same capture contains the AMFI panic at
+`ConfigurationSettings.cpp:152`, four frames, `pages=0x000000000000b69b` and
+`free=0x0000000000009f47`. `Waiting on ... IOMedia` preceded this panic.
+The kernel identified itself as Darwin 22.4.0. The raw capture is
+`out/cdc-sm8650-bringup/revision14/handset.bin`, SHA-256
+`20b604eb33a479142b95586887aa0a1254a0e6c21f3eaa78dca7e1557c391e0e`.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

@@ -14,3 +14,45 @@ are enabled. MMIO mapping and starting its worker require normal thread context.
  	/*
  	 * This will start displaying progress to the user, start as early as possible
  	 */
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -511,10 +511,15 @@
+  * @param str The string of characters to print.
+  * @param size The number of characters in `str` to print.
+  */
++extern void nx769j_cdc_console(const char *, unsigned);
++
+ void
+ console_write(char *str, int size)
+ {
+ 	assert(str != NULL);
++	if (size > 0) {
++		nx769j_cdc_console(str, (unsigned)size);
++	}
+ 
+ 	char *write_ptr = NULL;
+ 	int chunk_size = CPU_CONS_BUF_SIZE;
+@@ -592,6 +597,7 @@
+ void
+ console_write_unbuffered(char c)
+ {
++	nx769j_cdc_console(&c, 1);
+ 	_cnputc(c, true);
+ }
+ 
+--- a/bsd/kern/subr_prf.c
++++ b/bsd/kern/subr_prf.c
+@@ -388,6 +388,13 @@
+ 	    (pca->flags & TOCONS) && pca->tty == constty) {
+ 		constty = 0;
+ 	}
++	if ((pca->flags & (TOLOG | TOLOGLOCKED)) &&
++	    (!(pca->flags & TOCONS) || constty != NULL) &&
++	    c != '\0' && c != '\r' && c != 0177) {
++		extern void nx769j_cdc_console(const char *, unsigned);
++		char byte = (char)c;
++		nx769j_cdc_console(&byte, 1);
++	}
+ 	if ((pca->flags & TOLOG) && c != '\0' && c != '\r' && c != 0177) {
+ 		log_putc((char)c);
+ 	}

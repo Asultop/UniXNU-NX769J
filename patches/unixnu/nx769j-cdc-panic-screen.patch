@@ -52,7 +52,17 @@
          data[file_offset(load):file_offset(load) + len(code)] = code
 --- a/scripts/xnu-panic-screen.c
 +++ b/scripts/xnu-panic-screen.c
-@@ -252,3 +252,32 @@
+@@ -54,5 +54,9 @@
+ 
+   if (g->log && g->logn < PANIC_TEXT_BYTES - 1 && c >= 9 && c <= 126) {
++#ifdef NX769J_CDC_PANIC
++    g->log[g->logn++] = c;
++#else
+     g->log[g->logn++] = (c < 32) ? ' ' : c;
++#endif
+     g->log[g->logn] = 0;
+   }
+@@ -252,4 +256,33 @@
      g.log = (u8 *)PANIC_TEXT;
    }
 +#ifdef NX769J_CDC_PANIC
@@ -85,8 +95,16 @@
 +  put (&g, '\n');
 +#endif
    format (&g, fmt, args);
-@@ -279,5 +308,8 @@
-   mark[0] = 0xC0FFEE11u;
+   /* The return addresses up the frame pointer chain: the exception entry links the panic's frames to the code that faulted, so this
+@@ -269,5 +302,7 @@
+     }
+   }
++#ifndef NX769J_CDC_PANIC
+   g.log = 0;
++#endif
+   __asm__ volatile ("dsb sy");
+   /* Resolved from this candidate's symbols by the patcher, never fixed addresses.
+@@ -280,4 +315,7 @@
    mark[1] = 0x5CEEDA7Au;
    __asm__ volatile ("dsb sy");
 +#ifdef NX769J_CDC_PANIC

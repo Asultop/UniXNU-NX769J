@@ -263,8 +263,77 @@ static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t 
         nx769j_cdc_stage = 0xa00;
 }
 
+/* Producers can run before interrupts or USB, or while holding XNU console
+ * locks. Reserve bytes first, then publish the contiguous chunk length. Only
+ * the DWC3 poll owner releases them, after copying into the transport queue. */
+#define CONSOLE_BYTES (128u * 1024u)
+static char console_bytes[CONSOLE_BYTES];
+static uint8_t console_chunks[CONSOLE_BYTES];
+static unsigned console_head, console_tail, console_lost, console_disabled;
+static unsigned panic_length, panic_sent;
+
+void nx769j_cdc_console(const char *src, unsigned size)
+{
+    if (__atomic_load_n(&console_disabled, __ATOMIC_RELAXED)) return;
+    while (size) {
+        unsigned head = __atomic_load_n(&console_head, __ATOMIC_RELAXED);
+        unsigned tail = __atomic_load_n(&console_tail, __ATOMIC_ACQUIRE);
+        unsigned used = head - tail;
+        if (used > CONSOLE_BYTES) continue; /* A newer reader passed this head. */
+        if (used == CONSOLE_BYTES) {
+            __atomic_fetch_add(&console_lost, size, __ATOMIC_RELAXED);
+            return;
+        }
+        unsigned idx = head % CONSOLE_BYTES;
+        unsigned n = size < UINT8_MAX ? size : UINT8_MAX;
+        if (n > CONSOLE_BYTES - idx) n = CONSOLE_BYTES - idx;
+        if (n > CONSOLE_BYTES - used) n = CONSOLE_BYTES - used;
+        if (!__atomic_compare_exchange_n(&console_head, &head, head + n, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        __builtin_memcpy(console_bytes + idx, src, n);
+        __atomic_store_n(&console_chunks[idx], (uint8_t)n, __ATOMIC_RELEASE);
+        size -= n;
+        src += n;
+    }
+}
+
+static void drain_console(void)
+{
+    if (!dwc3_ready(dev)) return;
+    size_t room = DWC3_TX_BYTES - dwc3_queued(dev);
+    unsigned tail = __atomic_load_n(&console_tail, __ATOMIC_RELAXED);
+    while (room) {
+        unsigned idx = tail % CONSOLE_BYTES;
+        unsigned n = __atomic_load_n(&console_chunks[idx], __ATOMIC_ACQUIRE);
+        if (!n) break;
+        if (n > room) return;
+        dwc3_queue(dev, console_bytes + idx, n);
+        __atomic_store_n(&console_chunks[idx], 0, __ATOMIC_RELAXED);
+        tail += n;
+        __atomic_store_n(&console_tail, tail, __ATOMIC_RELEASE);
+        room -= n;
+    }
+    if (room >= 64 && __atomic_load_n(&console_lost, __ATOMIC_RELAXED)) {
+        char line[64];
+        unsigned lost = __atomic_exchange_n(&console_lost, 0, __ATOMIC_RELAXED);
+        int n = snprintf(line, sizeof(line), "\n[NX769J CDC dropped %u console bytes]\n", lost);
+        dwc3_queue(dev, line, n);
+        room -= n;
+    }
+    /* The renderer publishes its own first-panic buffer even if it interrupted
+     * a producer mid-reservation. No console writer holds a USB lock. */
+    unsigned length = __atomic_load_n(&panic_length, __ATOMIC_ACQUIRE);
+    if (length && !panic_sent && room >= length + sizeof("\r\nNX769J panic: ") + 2) {
+        dwc3_queue(dev, "\r\nNX769J panic: ", sizeof("\r\nNX769J panic: ") - 1);
+        dwc3_queue(dev, nx769j_cdc_panic_text, length);
+        dwc3_queue(dev, "\r\n", 2);
+        panic_sent = 1;
+    }
+}
+
 static int poll_console(void)
 {
+    drain_console();
     int rc = dwc3_poll(dev, 32);
     if (rc < 0) nx769j_cdc_stage = 0xb00 | (unsigned)(-rc);
     return rc;
@@ -304,14 +373,18 @@ static void worker(void *unused, wait_result_t result)
 void nx769j_cdc_panic(const char *message, unsigned length)
 {
     uint64_t deadline;
-    if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE) ||
-        __atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;
-    dwc3_queue(dev, "\r\nNX769J panic: ", sizeof("\r\nNX769J panic: ") - 1);
-    if (message && length <= 2048) dwc3_queue(dev, message, length);
-    dwc3_queue(dev, "\r\n", 2);
+    if (message != nx769j_cdc_panic_text || !length || length > sizeof(nx769j_cdc_panic_text)) return;
+    __atomic_store_n(&panic_length, length, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE)) return;
     clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
-    while (mach_absolute_time() < deadline && dwc3_poll(dev, 16) >= 0) delay_us(NULL, 100);
-    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    do {
+        if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+            int rc = poll_console();
+            __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+            if (rc < 0) break;
+        }
+        delay_us(NULL, 100);
+    } while (mach_absolute_time() < deadline);
 }
 
 void nx769j_cdc_start(void)
@@ -322,7 +395,10 @@ void nx769j_cdc_start(void)
     QUSB_SMMU_STATE mapping = {0};
     thread_t thread;
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("nx769j-cdc", &enabled, sizeof(enabled)) || enabled != 1) return;
+    if (!PE_parse_boot_argn("nx769j-cdc", &enabled, sizeof(enabled)) || enabled != 1) {
+        __atomic_store_n(&console_disabled, 1, __ATOMIC_RELAXED);
+        return;
+    }
     PE_parse_boot_argn("nx769j-fw", &nx769j_cdc_fw, sizeof(nx769j_cdc_fw));
     nx769j_cdc_stage = 0x100;
     gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);
@@ -413,7 +489,7 @@ void nx769j_cdc_start(void)
         return;
     }
     static const char marker[] = "NX769J XNU 20F66 kernel_bootstrap_thread irqs on\r\n";
-    dwc3_queue(dev, marker, sizeof(marker) - 1);
+    nx769j_cdc_console(marker, sizeof(marker) - 1);
     /* Service EP0 before AMFI can park this CPU. Hand over to the worker once
      * the host has consumed the marker or the twelve-second window expires. */
     log_enumeration("poll begin");
@@ -428,7 +504,8 @@ void nx769j_cdc_start(void)
             sampled = 1;
             log_enumeration("poll 1s");
         }
-        if (dwc3_ready(dev) && !dwc3_queued(dev)) {
+        if (dwc3_ready(dev) && !dwc3_queued(dev) &&
+            __atomic_load_n(&console_head, __ATOMIC_RELAXED) == __atomic_load_n(&console_tail, __ATOMIC_RELAXED)) {
             nx769j_cdc_stage = 0xa01;
             break;
         }
