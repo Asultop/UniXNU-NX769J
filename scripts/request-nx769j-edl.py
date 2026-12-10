@@ -78,6 +78,7 @@ def request_edl(port_name=None, timeout=45):
         received = b''
         readable = True
         acknowledged = False
+        detached = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if readable:
@@ -97,10 +98,15 @@ def request_edl(port_name=None, timeout=45):
             ports = list_ports.comports()
             new = [p for p in ports if identity(p) == EDL and p.device not in existing]
             same = [p for p in new if location(p) == cable]
-            gone = not any(is_console(p) for p in ports)
-            if gone and len(same) == 1:
+            consoles = [p for p in ports if is_console(p)]
+            present = any(location(p) == cable or p.device == target.device for p in consoles)
+            if not present and len(same) == 1:
                 print(f'{same[0].device} 05c6:9008 appeared at USB {cable} after the NX769J console detached.', flush=True)
                 return
+            if detached and any(location(p) == cable for p in consoles):
+                raise RuntimeError(f'The NX769J console reappeared at USB {cable} after detaching. EDL entry failed.')
+            if not present:
+                detached = True
             if not readable:
                 time.sleep(0.15)
         raise RuntimeError('EDL request sent, but a new matching 05c6:9008 attachment was not observed.')

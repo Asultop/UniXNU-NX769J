@@ -59,6 +59,13 @@ class RequestEdlTest(unittest.TestCase):
                         b'\r\nNX769J EDL ERROR PSCI RESET RETURNED\r\n',
                     ])
 
+    def test_console_reattachment_after_reset(self):
+        writes = []
+        with self.assertRaisesRegex(RuntimeError, 'console reappeared at USB 1-2'):
+            self.run_exchange([[self.cdc], [self.cdc], [], [self.cdc]],
+                              b'\r\nNX769J EDL REQUESTED\r\n', writes)
+        self.assertEqual(len(writes), 2)
+
     def test_edl_cannot_be_used_as_sender(self):
         with self.assertRaisesRegex(RuntimeError, 'Expected one'):
             self.run_exchange([[self.edl]])

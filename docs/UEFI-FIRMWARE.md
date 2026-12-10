@@ -693,8 +693,16 @@ For a handset test, capture the panic, release the serial handle and send the
 request. Keep the cable connected and leave the hardware keys alone during
 this exchange. The sender reports the handset acknowledgement separately and
 requires a new `05c6:9008` attachment at the original USB location after CDC
-detaches. Whether a normal reset preserves download mode requires a device
-observation.
+detaches. If the same console returns, the sender reports that outcome.
+
+On NX769J, the full partition readback matched the revision 18 candidate.
+The first COM7 capture contained 24,049 bytes through the AMFI panic. After
+`EDL REQUESTED`, PnP recorded CDC detaching and the same interface returning
+28.524 seconds later at `1-2.2`. A second capture of 24,243 bytes contained a
+new XNU bootstrap marker and another AMFI panic. No `05c6:9008` appeared in
+the return window. The trace does not identify which reset call took effect.
+The command transcript, `pnp.log`, `handset.bin`, and `after-reset.bin` are in
+`out/cdc-sm8650-bringup/revision18/`.
 
 ## What already exists
 
