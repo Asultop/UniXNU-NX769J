@@ -35,7 +35,13 @@ def main():
     parser.add_argument('--out', type=Path, required=True, help='New output directory')
     parser.add_argument('--qemu-fd', type=Path, help='Also build a host ESP using EFI binaries from this board FD')
     parser.add_argument('--seven-zip', default='7z')
+    parser.add_argument('--cdc-kernel-sha256', metavar='SHA256',
+                        help='pin a newly built kernel for kernel-cdc mode')
     args = parser.parse_args()
+    if args.cdc_kernel_sha256 is not None:
+        digest = args.cdc_kernel_sha256.lower()
+        if args.mode != 'kernel-cdc' or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+            parser.error('--cdc-kernel-sha256 requires kernel-cdc mode and a 64-digit hexadecimal digest')
     lab = runpy.run_path(str(ROOT / 'scripts/verify-menu64-payload.py'))
     args.out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
@@ -45,6 +51,8 @@ def main():
         payloads = package / 'Payloads'
         payloads.mkdir(parents=True)
         pins, menu = MODES[args.mode]
+        if args.cdc_kernel_sha256 is not None:
+            pins = {**pins, 'kernel.macho': digest}
         for name, expected in pins.items():
             source = args.payloads / name
             content = source.read_bytes()

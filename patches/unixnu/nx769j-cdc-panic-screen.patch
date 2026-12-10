@@ -52,20 +52,22 @@
          data[file_offset(load):file_offset(load) + len(code)] = code
 --- a/scripts/xnu-panic-screen.c
 +++ b/scripts/xnu-panic-screen.c
-@@ -252,3 +252,21 @@
+@@ -252,3 +252,23 @@
      g.log = (u8 *)PANIC_TEXT;
    }
 +#ifdef NX769J_CDC_PANIC
 +  hex (&g, "cdc=", *(volatile const u32 *)NX769J_CDC_STAGE);
 +#ifdef NX769J_CDC_SMMU
-+  if (*(volatile const u32 *)NX769J_CDC_STAGE == 0x409) {
++  u32 stage = *(volatile const u32 *)NX769J_CDC_STAGE;
++  if (stage == 0x409 || stage == 0xd01 || (stage >> 16) == 1) {
++    int domain = (stage >> 16) == 1;
 +    const volatile u32 *regs = (const volatile u32 *)NX769J_CDC_SMMU;
-+    hex (&g, "\nid0=", regs[0]);
-+    hex (&g, " id1=", regs[1]);
-+    hex (&g, "\nid2=", regs[2]);
-+    hex (&g, " cr0=", regs[3]);
-+    hex (&g, "\nvalid=", regs[4]);
-+    hex (&g, " slots=", regs[5]);
++    hex (&g, domain ? "\noff=" : "\nid0=", regs[0]);
++    hex (&g, domain ? " want=" : " id1=", regs[1]);
++    hex (&g, domain ? "\ngot=" : "\nid2=", regs[2]);
++    hex (&g, domain ? " op=" : " cr0=", regs[3]);
++    hex (&g, domain ? "\ncb=" : "\nvalid=", regs[4]);
++    hex (&g, domain ? " slot=" : " slots=", regs[5]);
 +#ifdef NX769J_CDC_FW
 +    hex (&g, "\nfw=", *(volatile const u32 *)NX769J_CDC_FW);
 +#endif
@@ -74,7 +76,7 @@
 +  put (&g, '\n');
 +#endif
    format (&g, fmt, args);
-@@ -279,5 +297,8 @@
+@@ -279,5 +299,8 @@
    mark[0] = 0xC0FFEE11u;
    mark[1] = 0x5CEEDA7Au;
    __asm__ volatile ("dsb sy");

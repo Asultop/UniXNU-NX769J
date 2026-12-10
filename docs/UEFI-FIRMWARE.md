@@ -453,6 +453,31 @@ arena. A translated implementation needs an owned USB0 domain, eight mapped
 4 KiB arena pages retained through the handoff, and a verified device address
 for DWC3. The replay exercises inactive tables only.
 
+### CDC revision 9 on NX769J
+
+The diagnostic kernel ports the private stage-1 DMA domain from the NX789J
+`usbcdc/soc/QcomUsbDmaDomain.c` at `9432f600`. The SM8750 profile prefers a
+different DMA mode. The NX769J adapter maps its eight owned buffer pages at
+`0x90000000` when the USB stream is absent and the observed 1 MiB window
+agrees with IDR1. Domain state and tables remain in kernel static storage.
+The DWC3 core receives the installed IOVA. Install failures use stage
+`0x10000 | (phase << 8) | result` and display the failing register offset,
+expected value, readback, operation, bank and slot.
+
+For kernel-only iterations rebuild the CDC archive, relink and prelink the
+kernel, then pass its SHA-256 to `scripts/build-ram-probe-payload.py` with
+`--mode kernel-cdc --cdc-kernel-sha256`. Reuse the previously tested ADT,
+trust cache and firmware. Check the live GPT target, write and read back just
+`vendor_boot_a`, arm the host receiver and send reset. This run used a
+60-second serial window. `out/cdc-sm8650-bringup/revision9/` contains the
+build, Firehose readback and host capture logs.
+
+The complete `vendor_boot_a` readback was
+`964ec6be1e5bc367e9add1b60744b175b8213b827ab293b93003c18bcb0b1112`.
+The owner read `cdc=603`. The driver reached DWC3 initialization and returned
+`-3` at either the halt wait or the device soft-reset wait. Windows captured
+zero bytes. This stage does not identify which DMA branch was taken.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

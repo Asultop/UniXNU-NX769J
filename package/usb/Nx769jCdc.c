@@ -6,11 +6,14 @@
 #include <pexpert/pexpert.h>
 #include "Dwc3.h"
 #include "Dwc3Regs.h"
-#include "QcomUsbQualify.h"
+#include "QcomUsbDmaDomain.h"
 
 /* Single CDC ACM console. Keep its context and event buffers alive through panic. */
 static uint8_t context[DWC3_CONTEXT_BYTES] __attribute__((aligned(DWC3_CONTEXT_ALIGNMENT)));
 static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(DWC3_DMA_ALIGNMENT)));
+_Static_assert(DWC3_DMA_BYTES == QUSB_DOMAIN_DMA_BYTES, "CDC DMA table extent");
+static uint8_t tables[QUSB_DOMAIN_PT_BYTES] __attribute__((aligned(QUSB_DOMAIN_PAGE_BYTES)));
+static QUSB_DOMAIN_LEASE domain;
 static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
 static volatile uint8_t *gcc, *usb, *smmu;
 static unsigned active, busy, line_size;
@@ -47,7 +50,7 @@ static int read_resource(void *cookie, QUSB_U64 address, QUSB_U32 *value)
         base = gcc; address -= QUD_GCC_BASE;
     } else if (address >= QUD_DWC3_BASE && address < QUD_DWC3_BASE + 0x10000) {
         base = usb; address -= QUD_DWC3_BASE;
-    } else if (address >= QUD_SMMU_BASE && address < QUD_SMMU_BASE + 0x1000) {
+    } else if (address >= QUD_SMMU_BASE && address < QUD_SMMU_BASE + QUD_SMMU_BYTES) {
         base = smmu; address -= QUD_SMMU_BASE;
     } else return 0;
     if (!base) return 0;
@@ -72,6 +75,59 @@ static void sync_dma(void *cookie, void *ptr, size_t bytes, enum dwc3_sync_direc
         else __asm__ volatile("dc ivac, %0" :: "r"(start) : "memory");
     }
     barrier(NULL);
+}
+
+static int read_smmu64(void *cookie, QUSB_U64 address, QUSB_U64 *value)
+{
+    if (!smmu || (address & 7) || address < QUD_SMMU_BASE ||
+        address > QUD_SMMU_BASE + QUD_SMMU_BYTES - 8) return 0;
+    *value = *(const volatile QUSB_U64 *)(smmu + (address - QUD_SMMU_BASE));
+    return 1;
+}
+
+static int write_smmu32(void *cookie, QUSB_U64 address, QUSB_U32 value)
+{
+    if (!smmu || address < QUD_SMMU_BASE || address > QUD_SMMU_BASE + QUD_SMMU_BYTES - 4 ||
+        (address & 3) || !QcomUsbDomainWriteAllowed(&domain, address, value, 4)) return 0;
+    *(volatile QUSB_U32 *)(smmu + (address - QUD_SMMU_BASE)) = value;
+    return 1;
+}
+
+static int write_smmu64(void *cookie, QUSB_U64 address, QUSB_U64 value)
+{
+    if (!smmu || address < QUD_SMMU_BASE || address > QUD_SMMU_BASE + QUD_SMMU_BYTES - 8 ||
+        (address & 7) || !QcomUsbDomainWriteAllowed(&domain, address, value, 8)) return 0;
+    *(volatile QUSB_U64 *)(smmu + (address - QUD_SMMU_BASE)) = value;
+    return 1;
+}
+
+static int clean_tables(void *cookie, void *base, QUSB_U32 bytes)
+{
+    if (base != tables || bytes != sizeof(tables)) return 0;
+    for (size_t i = 0; i < bytes; i += line_size)
+        __asm__ volatile("dc cvac, %0" :: "r"(tables + i) : "memory");
+    barrier(NULL);
+    return 1;
+}
+
+static const QUSB_DOMAIN_PLATFORM domain_platform = {
+    NULL, read_resource, write_smmu32, read_smmu64, write_smmu64, barrier, delay_us, clean_tables
+};
+
+static uint64_t contiguous_pa(uint8_t *buffer, size_t bytes)
+{
+    uint64_t pa = ml_static_vtop((vm_offset_t)buffer);
+    if (!pa || (pa & (QUSB_DOMAIN_PAGE_BYTES - 1))) return 0;
+    for (size_t i = QUSB_DOMAIN_PAGE_BYTES; i < bytes; i += QUSB_DOMAIN_PAGE_BYTES) {
+        if (ml_static_vtop((vm_offset_t)(buffer + i)) != pa + i) return 0;
+    }
+    return pa;
+}
+
+/* Keep both static allocations pinned even if hardware refuses a rollback. */
+static void restore_domain(void)
+{
+    if (domain.active) (void)QcomUsbDomainRestore(&domain_platform, &domain);
 }
 
 /* One poll owner at a time. Preserve the last host request on the panic screen. */
@@ -157,7 +213,7 @@ void nx769j_cdc_start(void)
     if (state.dctl & DWC3_DCTL_RUN_STOP) return;
     nx769j_cdc_stage = 0x332;
     if (!(state.dsts & DWC3_DSTS_DEVCTRLHLT)) return;
-    smmu = (void *)ml_io_map(QUD_SMMU_BASE, 0x1000);
+    smmu = (void *)ml_io_map(QUD_SMMU_BASE, QUD_SMMU_BYTES);
     status = QcomUsbQualifyIdentityDma(read_resource, NULL, &mapping);
     printf("NX769J CDC DMA result=%u mode=%u\n", status, mapping.mode);
     if (status == QusbNoExplicitStream) {
@@ -170,9 +226,9 @@ void nx769j_cdc_start(void)
         nx769j_cdc_smmu[5] = mapping.stream_count;
     }
     nx769j_cdc_stage = 0x400 | status;
-    if (status) return;
+    if (status != QusbQualified && status != QusbNoExplicitStream) return;
     nx769j_cdc_stage = 0x500;
-    uint64_t ctr, pa = ml_static_vtop((vm_offset_t)dma);
+    uint64_t ctr, pa = contiguous_pa(dma, sizeof(dma));
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(counter_hz));
     nx769j_cdc_stage = 0x501;
@@ -180,18 +236,43 @@ void nx769j_cdc_start(void)
     line_size = 4u << ((ctr >> 16) & 15);
     /* The DWC3 transport keeps CPU and DMA ownership on separate 64-byte lines. */
     nx769j_cdc_stage = 0x502;
-    if (!pa || (pa & 4095) || line_size > 64) return;
-    nx769j_cdc_stage = 0x503;
-    for (size_t i = 0; i < sizeof(dma); i += 4096)
-        if (ml_static_vtop((vm_offset_t)(dma + i)) != pa + i) return;
+    if (!pa || line_size > 64) return;
+    uint64_t device_address = status == QusbNoExplicitStream ? QUD_DMA_IOVA : pa;
     unsigned bits = read_core(NULL, 0xc140) >> 24;
     nx769j_cdc_stage = 0x504;
-    if (bits < 32 || bits > 64 || (bits < 64 && pa + sizeof(dma) > (1ULL << bits))) return;
-    int rc = dwc3_init(context, sizeof(context), &platform, &id, dma, pa, sizeof(dma));
+    if (bits < 32 || bits > 64 || (bits < 64 && device_address + sizeof(dma) > (1ULL << bits))) return;
+    if (status == QusbNoExplicitStream) {
+        nx769j_cdc_stage = 0xd01;
+        /* The stock DT register window is 1 MiB. Its upper half contains the
+         * context banks on this board. Avoid MMIO if IDR1 reports a conflicting layout. */
+        if (mapping.id0 != 0x4c017e6b || nx769j_cdc_smmu[2] != 0x5111 ||
+            mapping.id1 != 0x60000047) return;
+        nx769j_cdc_stage = 0xd02;
+        uint64_t table_pa = contiguous_pa(tables, sizeof(tables));
+        if (!table_pa) return;
+        QUSB_DOMAIN_RESULT result = QcomUsbDomainInstall(&domain_platform, tables, table_pa,
+            sizeof(tables), pa, sizeof(dma), &domain);
+        if (result != QusbDomainOkay) {
+            nx769j_cdc_stage = 0x10000 | (domain.stage << 8) | result;
+            nx769j_cdc_smmu[0] = (uint32_t)(domain.last_address - QUD_SMMU_BASE);
+            nx769j_cdc_smmu[1] = (uint32_t)domain.last_expected;
+            nx769j_cdc_smmu[2] = (uint32_t)domain.last_readback;
+            nx769j_cdc_smmu[3] = domain.operation;
+            nx769j_cdc_smmu[4] = domain.cb;
+            nx769j_cdc_smmu[5] = domain.index;
+            restore_domain();
+            return;
+        }
+        device_address = domain.iova;
+    }
+    int rc = dwc3_init(context, sizeof(context), &platform, &id, dma, device_address, sizeof(dma));
     if (!rc) rc = dwc3_start(dev);
     printf("NX769J CDC controller start=%d\n", rc);
     nx769j_cdc_stage = 0x600 | (unsigned)(-rc);
-    if (rc) return;
+    if (rc) {
+        restore_domain();
+        return;
+    }
     static const char marker[] = "NX769J XNU 20F66 kernel_bootstrap_thread irqs on\r\n";
     dwc3_queue(dev, marker, sizeof(marker) - 1);
     /* Service EP0 before AMFI can park this CPU. Hand over to the worker once

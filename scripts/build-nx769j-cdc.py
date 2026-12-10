@@ -15,7 +15,7 @@ RECORD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/s
 def build(record, sources, out):
     out.mkdir(parents=True, exist_ok=True)
     objects = []
-    for name in ('Dwc3', 'QcomUsbQualify', 'Nx769jCdc'):
+    for name in ('Dwc3', 'QcomUsbQualify', 'QcomUsbDmaDomain', 'Nx769jCdc'):
         obj = out / (name + '.o')
         args = iter(record['arguments'])
         command = []

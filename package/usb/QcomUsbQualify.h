@@ -7,6 +7,9 @@
 typedef unsigned int QUSB_U32;
 typedef unsigned long long QUSB_U64;
 typedef int (*QUSB_READ32)(void *cookie, QUSB_U64 address, QUSB_U32 *value);
+typedef int (*QUSB_WRITE32)(void *cookie, QUSB_U64 address, QUSB_U32 value);
+typedef void (*QUSB_BARRIER)(void *cookie);
+typedef void (*QUSB_DELAY_US)(void *cookie, QUSB_U32 microseconds);
 #include "Nx769jUsbSoc.h"
 #define QUSB_GCC_BASE QUD_GCC_BASE
 #define QUSB_DWC3_BASE QUD_DWC3_BASE
