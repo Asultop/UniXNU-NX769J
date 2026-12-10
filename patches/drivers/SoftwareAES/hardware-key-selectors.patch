@@ -21,7 +21,7 @@ index febdc09..e7e879f 100644
    interface = interface && provider->performAES(source, destination, 64, &publicIV,
      IOAESEncrypt, &key, 16, 32, callback, &completion) == kIOReturnUnsupported && completion.count == 1 &&
      destination->readBytes(32, output, 64) == 64 && !memcmp(output, expected, 64) &&
-@@ -152,7 +155,11 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
+@@ -204,7 +207,11 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
  {
    if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
        (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
