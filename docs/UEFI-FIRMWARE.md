@@ -384,6 +384,45 @@ the two panel IDR1 readings give offsets `0x2000` and `0x80000` respectively.
 The Android register region alone cannot settle which address the HAL uses
 before exit. A same-boot UEFI measurement is needed before domain attachment.
 
+### CDC revision 8 handoff measurement
+
+Revision 8 carries the same XNU kernel and vendor payload as revision 7.
+DarwinBoot samples the non-secure Apps SMMU global registers at `0x15000000`
+when all eight firmware checks pass. The sample precedes `ExitBootServices`.
+XNU reads the same registers during CDC startup. Record the full `fw`, `id1`
+and `cdc` fields from one panel before resetting the handset.
+
+| `fw` bits | Meaning |
+| --- | --- |
+| 7:0 | Revision 7 firmware checks |
+| 15:8 | UEFI IDR1 total context banks |
+| 23:16 | UEFI IDR1 stage 2 context banks |
+| 27:24 | UEFI IDR1 bits 31:28 (page size and page index width) |
+| 28 | UEFI read the expected IDR0 and IDR2 |
+| 29 | UEFI found no matching entry for SID `0x40` and unmatched streams fault |
+| 30 | UEFI found a valid entry matching SID `0x40` |
+
+Use the HyperOS4 XBL image, its merged Android device tree and the two
+hexadecimal panel values to decode the observation:
+
+```sh
+python scripts/check-nx769j-usb-iort.py xbl_config.img merged.dtb --panel "$fw" "$id1"
+```
+
+If bit 28 is clear, the panel has no qualified UEFI geometry sample. When
+bits 29 and 30 are both clear, the UEFI stream state is undetermined. The
+probe reads the matching table and leaves domain allocation to a later build.
+A stream match alone does not establish DMA access to the CDC buffer.
+
+The GR0 host replay covered both previously observed IDR1 values, a masked
+stream match, an unrelated entry, a disabled SMMU and an unexpected IDR2.
+QEMU reported `fw=11`, traced `_arm_init` and `_kernel_bootstrap`, and exited
+with status zero on menu shutdown. The handset candidate uses Android boot
+header v4. Its full 96 MiB SHA-256 is
+`a4d38b71ccc9fb4c85f0fc6d57472d994776c31d6303a5dbd999d9f26bd7b2f9`.
+Only DarwinBoot changed among the named firmware members. The candidate's
+AVB hash descriptor verified with algorithm `NONE` for the unlocked handset.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

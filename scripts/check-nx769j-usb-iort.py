@@ -59,12 +59,38 @@ def compare(xbl, android):
     print(f'XBL span {cells(owner["Span"])[0]:#x}, Android span 0x100000, IOVA pool {start:#x}+{size:#x}')
 
 
+def context_offset(id1):
+    page_size = 65536 if id1 & (1 << 31) else 4096
+    return (2 << ((id1 >> 28) & 7)) * page_size
+
+
+def compare_handoff(word, kernel_id1):
+    if not (0 <= word <= 0xffffffff and 0 <= kernel_id1 <= 0xffffffff):
+        raise ValueError('panel words must be unsigned 32-bit hex')
+    if (word & 0xff) != 0xff or not (word & (1 << 28)):
+        print('UEFI GR0 geometry unavailable in this firmware word')
+        return
+    firmware_id1 = (((word >> 24) & 15) << 28) | (word & 0xff0000) | ((word >> 8) & 255)
+    stream = (word >> 29) & 3
+    if stream == 3:
+        raise ValueError('firmware word marks the USB stream both matched and unmatched')
+    print(f'UEFI IDR1 geometry fields {firmware_id1:#010x}, banks {firmware_id1 & 255}, '
+          f'bank-zero offset {context_offset(firmware_id1):#x}')
+    print(f'XNU IDR1 {kernel_id1:#010x}, banks {kernel_id1 & 255}, '
+          f'bank-zero offset {context_offset(kernel_id1):#x}')
+    print('UEFI stream state: ' + ('undetermined', 'unmatched, fault enabled', 'matching entry')[stream])
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('xbl_config', type=Path)
     parser.add_argument('dtb', type=Path, help='SM8650 DWC3 device tree with the board overlay')
+    parser.add_argument('--panel', nargs=2, metavar=('FW', 'XNU_ID1'), type=lambda raw: int(raw, 16),
+                        help='compare hexadecimal fields transcribed from the same panic panel')
     args = parser.parse_args()
     try:
         compare(xbl_iort(args.xbl_config.read_bytes()), dict(fdt.walk(args.dtb.read_bytes())))
+        if args.panel is not None:
+            compare_handoff(*args.panel)
     except (KeyError, OSError, ValueError, struct.error) as exc:
         parser.exit(1, f'USB route check failed: {exc}\n')

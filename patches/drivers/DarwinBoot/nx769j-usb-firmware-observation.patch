@@ -20,7 +20,7 @@
    Hob = NULL;
    if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiHobListGuid, &Hob)) || (Hob == NULL)) { return 0; }
    HobAvail = DarwinReadableRamRun (Map, MapSize, Stride, (UINT64)(UINTN)Hob, SIZE_16MB);
-@@ -784,14 +784,90 @@
+@@ -784,14 +784,120 @@
    if (HobSize == 0) {
      HobSize = DarwinHobListSize (Hob, (UINT64)(UINTN)Hob, HobLimit);
    }
@@ -83,6 +83,33 @@
 +         (Dtb->ReadU32 (&Owner, "BaseAddress", &Base) == 0) && (Base == 0x15000000);
 +}
 +
++// The board maps Apps SMMU as NS_DEVICE. Sample only GR0, after live IORT
++// lookup and successful HAL startup. These words never select a bank.
++STATIC UINT32
++Nx769jUsbGr0 (CONST volatile UINT32 *Gr0)
++{
++  UINT32 Id0 = Gr0[0x20 / 4];
++  UINT32 Id1 = Gr0[0x24 / 4];
++  UINT32 Id2 = Gr0[0x28 / 4];
++  UINT32 Cr0 = Gr0[0];
++  UINT32 Word, Index;
++  BOOLEAN Found = FALSE;
++  if ((Id0 != 0x4c017e6b) || (Id2 != 0x5111)) { return 0; }
++  Word = BIT28 | ((Id1 >> 28) << 24) | (Id1 & 0x00ff0000) | ((Id1 & 0xff) << 8);
++  // The observed SM8650 IDR0 has no EXIDS. Only a live legacy matching
++  // table can confirm the USB stream status at this point in the handoff.
++  if ((Cr0 & (BIT0 | BIT3)) != 0) { return Word; }
++  for (Index = 0; Index < (Id0 & 0xff); ++Index) {
++    UINT32 Smr = Gr0[0x800 / 4 + Index];
++    if (((Smr & BIT31) != 0) && (((Smr ^ 0x40) & ~(Smr >> 16) & 0x7fff) == 0)) {
++      Found = TRUE;
++    }
++  }
++  if (Found) { Word |= BIT30; }
++  else if ((Cr0 & BIT10) != 0) { Word |= BIT29; }
++  return Word;
++}
++
 +// Report firmware services while the loader can still use Boot Services. The
 +// kernel receives a bit mask. No firmware pointer crosses the handoff.
 +STATIC
@@ -109,18 +136,21 @@
 +    Flags |= 0x40;
 +    if (*HalResult == EFI_SUCCESS) { Flags |= 0x80; }
 +  }
++  if (Flags == 0xff) {
++    Flags |= Nx769jUsbGr0 ((CONST volatile UINT32 *)(UINTN)0x15000000);
++  }
 +  return Flags;
  }
  
  STATIC
-@@ -1252,6 +1328,13 @@
+@@ -1252,6 +1358,13 @@
    // Every file is read; the block device is asked once more, and only for a tree that wants the record.
    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
    if (EFI_ERROR (Status)) { goto Fail; }
 +  if (DarwinBootArgDisabled (CommandLine, "nx769j-cdc=1")) {
 +    UINTN Used = AsciiStrLen (CommandLine);
 +    UINT32 Flags = Nx769jUsbFirmware (Map, MapSize, Stride);
-+    if (sizeof (CommandLine) - Used < sizeof (" nx769j-fw=0x00")) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
++    if (sizeof (CommandLine) - Used < sizeof (" nx769j-fw=0x00000000")) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
 +    AsciiSPrint (CommandLine + Used, sizeof (CommandLine) - Used, " nx769j-fw=0x%02x", Flags);
 +    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
 +  }
