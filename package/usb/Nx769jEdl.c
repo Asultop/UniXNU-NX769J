@@ -47,26 +47,27 @@ enum nx_edl_request nx_edl_byte(struct nx_edl_input *s, uint8_t byte)
 #define SCM_IO_WRITE       0xc2000502u
 #define BOOT_MISC          0x01fd9000u
 #define PSCI_FEATURES      0x8400000au
-#define PSCI_SYSTEM_RESET  0x84000009u
 #define PSCI_WARM32        0x84000012u
 #define PSCI_WARM64        0xc4000012u
 #define PSCI_UNSUPPORTED   (-1)
 
-/* Only try another interface after NOT_SUPPORTED. A returned denial or
- * other platform failure goes back to the caller for mode restoration. */
-static void restart(nx_edl_call call, int32_t warm64_features)
+/* The ordinary SYSTEM_RESET boots XNU again on NX769J. Only a supported
+ * warm reset can complete this request. A return leaves rollback to the caller. */
+static const char *warm_restart(nx_edl_call call, int32_t warm64_features)
 {
-    if (warm64_features >= 0 && call(PSCI_WARM64, 0, 0, 0).status != PSCI_UNSUPPORTED) return;
-    int32_t warm32_features = call(PSCI_FEATURES, PSCI_WARM32, 0, 0).status;
-    if (warm32_features < PSCI_UNSUPPORTED) return;
-    if (warm32_features >= 0 && call(PSCI_WARM32, 0, 0, 0).status != PSCI_UNSUPPORTED) return;
-    call(PSCI_SYSTEM_RESET, 0, 0, 0);
+    if (warm64_features >= 0 && call(PSCI_WARM64, 0, 0, 0).status != PSCI_UNSUPPORTED)
+        return "PSCI RESET RETURNED";
+    int32_t features = call(PSCI_FEATURES, PSCI_WARM32, 0, 0).status;
+    if (features < PSCI_UNSUPPORTED) return "PSCI FEATURES";
+    if (features == PSCI_UNSUPPORTED || call(PSCI_WARM32, 0, 0, 0).status == PSCI_UNSUPPORTED)
+        return "PSCI WARM UNSUPPORTED";
+    return "PSCI RESET RETURNED";
 }
 
 const char *nx_edl_reset(nx_edl_call call)
 {
     struct nx_edl_result feature = call(PSCI_FEATURES, PSCI_WARM64, 0, 0);
-    if (feature.status < -1) return "PSCI FEATURES";
+    if (feature.status < PSCI_UNSUPPORTED) return "PSCI FEATURES";
     struct nx_edl_result available = call(SCM_INFO_AVAILABLE, 1, SCM_BOOT_QUERY_ID, 0);
     if (available.status) return "SCM QUERY";
     struct nx_edl_result previous = call(SCM_IO_READ, 1, BOOT_MISC, 0);
@@ -74,18 +75,17 @@ const char *nx_edl_reset(nx_edl_call call)
     uint32_t old_mode = (uint32_t)previous.value;
     if (available.value) {
         if (call(SCM_BOOT_SET_DLOAD, 2, 1, 0).status) return "SCM SET";
-        restart(call, feature.status);
+        failure = warm_restart(call, feature.status);
         /* When the mode register is unreadable, cancel our EDL request. */
         if (call(SCM_BOOT_SET_DLOAD, 2, previous.status ? 0 : old_mode, 0).status)
             return "SCM RESTORE";
-        return "PSCI RESET RETURNED";
+        return failure;
     }
     if (previous.status) return "MODE READ";
     if (call(SCM_IO_WRITE, 2, BOOT_MISC, 1).status) return "MODE WRITE";
     struct nx_edl_result check = call(SCM_IO_READ, 1, BOOT_MISC, 0);
     if (!check.status && (uint32_t)check.value == 1) {
-        restart(call, feature.status);
-        failure = "PSCI RESET RETURNED";
+        failure = warm_restart(call, feature.status);
     } else {
         failure = "MODE READBACK";
     }

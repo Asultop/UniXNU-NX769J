@@ -647,8 +647,8 @@ and `qcom-scm.ko` (`e75d82354fcb7f13c2f97a18230d5ef6c74c331e69c2d24b51246f0b836f
 The first requests mode 1 for `edl` and sets the warm reboot flag. The second
 prefers the SCM boot service and falls back to secure I/O on the DT-selected
 mode register. The address resolves to `0x01fd9000` in the vendor DT. The
-board code checks `PSCI_FEATURES` for `SYSTEM_RESET2` and uses `SYSTEM_RESET`
-on firmware that reports it unsupported. If reset returns, the backend attempts
+revision 16 board code checked `PSCI_FEATURES` for `SYSTEM_RESET2` and used
+`SYSTEM_RESET` when firmware reported it unsupported. If reset returns, the backend attempts
 to restore the old mode and reports the failing stage on the console. The
 command accepts no address, partition or user-supplied firmware argument.
 
@@ -731,6 +731,28 @@ AMFI panic. Neither request produced an observed 9008 attachment. The raw
 retry exchange is `out/cdc-sm8650-bringup/revision19/retry-wire.bin`, SHA-256
 `b5c492f40fd87a4c2f1c0d88eb088eeba3e18f0147a1673a704c72501ba568e5`.
 `retry-edl.log` contains the decoded exchange and `after-retry.bin` the next boot.
+
+### Unsupported warm reset on NX769J (revision 20)
+
+The panic handler restores the previous download mode and reports
+`PSCI WARM UNSUPPORTED` over the existing CDC connection when both warm
+interfaces are unsupported. A host test replays the call order from revision
+19 and requires the restoration call immediately after the failed warm resets.
+The macOS kernel build and FAT verification passed. The 96 MiB candidate is
+`2e00be75bf406e41475636ec8bb35ce61f81da23669d0e120a786365026c6da0`.
+This behavior has host coverage. On-device EDL entry remains open.
+
+The HyperOS4 `abl.img` contains ZTE's `LinuxLoader` (module SHA-256
+`cc6f7f171b5a199ad8fd97c4da222128a4a94289eff591b3cb5cca101f61d202`). At
+RVA `0x398e4` it prepares a UEFI `ResetSystem` call, passes reset type 3 and
+the UTF-16 `EDL` string, and calls the runtime service at `0x398fc`. In the
+stock `uefi.img`, `ResetRuntimeDxe` (module SHA-256
+`c2407de0c1eb57241e4f9b1cbbf5f322aed91a881c26d133c4127fbb0b8b3fdb`)
+compares that string at RVA `0x3520` and branches to the EDL case at `0x355c`.
+These are static observations from the two firmware images. The board-built
+FD contains `ResetSystemRuntimeDxe` from the Mu build. Calling the stock
+handler from the running XNU panic context still requires a verified runtime
+provider and valid mappings across the UEFI handoff.
 
 ## What already exists
 
