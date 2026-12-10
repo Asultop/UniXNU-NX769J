@@ -399,21 +399,21 @@ static int pump(struct dwc3 *d)
 }
 static int device_event(struct dwc3 *d, unsigned event)
 {
-    unsigned i, speed;
+    unsigned speed;
     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
         d->configured = d->dtr = d->zlp_pending = 0;
         rx_reset(d);
         if (end_noncontrol(d)) return -4;
-        /* EP0 SETUP/STATUS have special hardware rules; only an active DATA
-         * transfer needs ENDTRANSFER before resetting the control state. */
-        if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) return -4;
-        if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) return -4;
-        for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;
+        /* A pending SETUP survives bus reset. A disconnect, or a reset in a
+         * data/status phase, must retire the old resource before reusing its TRB. */
+        if (event == DWC3_DEVT_DISCONN || d->control_state != CTRL_SETUP) {
+            if (end_transfer(d, 0) || end_transfer(d, 1)) return -4;
+        }
         wr(d, DWC3_DALEPENA, 3);
         wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
         d->control_state = CTRL_SETUP;
-        /* The next CONNECTDONE arms a new SETUP transfer. */
+        if (event == DWC3_DEVT_USBRST && !d->active[0]) return setup_phase(d);
         return 0;
     }
     if (event == DWC3_DEVT_CONNECTDONE) {
@@ -426,7 +426,8 @@ static int device_event(struct dwc3 *d, unsigned event)
             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, 64, 1) ||
             configure_ep(d, EP_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
             configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
-        return setup_phase(d);
+        if (d->control_state == CTRL_SETUP && !d->active[0]) return setup_phase(d);
+        return 0;
     }
     if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
     return 0;
@@ -580,6 +581,10 @@ fail:
 int dwc3_start(struct dwc3 *d)
 {
     if (!d || !d->initialized || d->failed) return -1;
+    if (d->running) return 0;
+    /* Have an EP0 OUT SETUP TRB ready when the host first sees the pull-up. */
+    int ret = setup_phase(d);
+    if (ret) return ret;
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
     d->running = 1; return 0;
 }
@@ -660,8 +665,6 @@ int dwc3_stop(struct dwc3 *d)
     d->dtr = d->configured = 0;
     rx_reset(d);
     for (ep = 0; ep < EP_COUNT; ep++) {
-        if (ep < 2 && d->control_state != CTRL_IN_ACTIVE && d->control_state != CTRL_OUT_ACTIVE)
-            continue;
         if (end_transfer(d, ep)) return -4;
     }
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);

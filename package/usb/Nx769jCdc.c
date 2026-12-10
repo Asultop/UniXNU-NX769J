@@ -17,6 +17,7 @@ static QUSB_DOMAIN_LEASE domain;
 static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
 static volatile uint8_t *gcc, *usb, *smmu;
 static unsigned active, busy, line_size;
+static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
 static volatile uint32_t *usb2_refclk;
@@ -254,8 +255,10 @@ static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t 
         nx769j_cdc_smmu[5] = read_core(NULL, DWC3_GUSB3PIPECTL(0));
     } else if (event == DWC3_TRACE_DEVICE_EVENT)
         nx769j_cdc_stage = 0x800 | (a & 0xff);
-    else if (event == DWC3_TRACE_SETUP)
+    else if (event == DWC3_TRACE_SETUP) {
+        last_setup = a;
         nx769j_cdc_stage = 0x900 | ((a >> 16) & 0xff);
+    }
     else if (event == DWC3_TRACE_READY && a && b)
         nx769j_cdc_stage = 0xa00;
 }
@@ -265,6 +268,16 @@ static int poll_console(void)
     int rc = dwc3_poll(dev, 32);
     if (rc < 0) nx769j_cdc_stage = 0xb00 | (unsigned)(-rc);
     return rc;
+}
+
+/* Bootstrap owns the controller while these checkpoints are sampled. */
+static void log_enumeration(const char *phase)
+{
+    struct dwc3_snapshot state;
+    dwc3_snapshot(dev, &state);
+    printf("NX769J CDC %s dsts=%x pending=%x events=%u last=%x setup=%x eps=%x rc=%d\n",
+           phase, state.dsts, state.event_count, state.events, state.last_event,
+           last_setup, state.active_endpoints, state.failed);
 }
 
 static uint64_t counter_ticks(void)
@@ -403,16 +416,29 @@ void nx769j_cdc_start(void)
     dwc3_queue(dev, marker, sizeof(marker) - 1);
     /* Service EP0 before AMFI can park this CPU. Hand over to the worker once
      * the host has consumed the marker or the twelve-second window expires. */
+    log_enumeration("poll begin");
     uint64_t start = counter_ticks();
+    int sampled = 0;
     while (counter_ticks() - start < 12 * counter_hz) {
-        if (poll_console() < 0) return;
+        if (poll_console() < 0) {
+            log_enumeration("poll failed");
+            return;
+        }
+        if (!sampled && counter_ticks() - start >= counter_hz) {
+            sampled = 1;
+            log_enumeration("poll 1s");
+        }
         if (dwc3_ready(dev) && !dwc3_queued(dev)) {
             nx769j_cdc_stage = 0xa01;
             break;
         }
         delay_us(NULL, 250);
     }
+    log_enumeration("poll end");
     __atomic_store_n(&active, 1, __ATOMIC_RELEASE);
-    if (kernel_thread_start(worker, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start(worker, NULL, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+        printf("NX769J CDC worker started\n");
+    }
     else { nx769j_cdc_stage = 0x700; __atomic_store_n(&active, 0, __ATOMIC_RELEASE); dwc3_stop(dev); }
 }

@@ -535,6 +535,28 @@ after EDL disconnected, Windows reported `USB\DEVICE_DESCRIPTOR_FAILURE`
 ended with zero bytes. The `vendor_boot_a` readback was
 `d954ba1ea24717bbc0f47d7f1541d0691ef5cad82fa18596ade27f3af8aadb72`.
 
+### CDC revision 13 on NX769J
+
+The console posts an EP0 OUT SETUP transfer before setting RUN_STOP. A bus
+reset keeps an outstanding SETUP, while a disconnect retires the endpoint
+resources. CONNECTDONE sets the link packet size and starts SETUP only if it
+is needed. A host register replay observed one SETUP at attach and one new
+SETUP after disconnect and reconnect.
+
+The bootstrap thread prints `poll begin`, `poll 1s`, and `poll end` or `poll
+failed` during the bounded enumeration window. Each line includes DSTS, pending
+event bytes, processed event count, last event, last SETUP, active endpoints
+and poll error. `worker started` marks the return to the normal boot path.
+
+The full `vendor_boot_a` readback was
+`ab563c025a3a0f6e44b219167a10496eeb3dc48daf5a5e0620e0fe785bb601d6`.
+Windows opened COM7 (`1209:316d`, serial `NX769J-20F66`) and saved 165 bytes
+from a single attachment. The capture contained `cdc=0x0000000000000921`,
+`AMFI: No PMGR?`, `ConfigurationSettings.cpp:152` and four frames. The
+bootstrap marker was absent. The SHA-256 of `revision13/handset.bin` under
+`out/cdc-sm8650-bringup` is
+`abfbfdb8583264b58c771335a5ec027dc6e83950f3b9fe81d99c1e8bf63d6ec2`.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
