@@ -164,6 +164,59 @@ ApplePMGR executable hash and class ABI. A native provider for this image must
 match the 20F66 nub and publish it before AMFI requests it. A subsequent root
 wait on the current FAT would confirm progress beyond this panic.
 
+### USB during the same boot
+
+The Windows host saw `05c6:9008` on COM6 after forced EDL entry. The reduced FD
+contains XhciDxe, UsbBusDxe and UsbKbDxe. The running image's prelink list has
+no Apple USB stack and its ARM serial console has no Qualcomm DWC3 backend.
+The reference handset used panel photographs for early panics.
+
+The HyperOS4 `vendor_boot.img` base tree 2 has `qcom,msm-id = <0x22d 0x20000>`.
+DTBO entry 15 matches the recorded Pineapple MTP board ID `<8 0>` and v2 SoC.
+For host inspection, `fdtoverlay` accepted a copy of this single overlay after
+removing its exported `/__symbols__` node. Some vendor symbols contain multiple
+paths. The copy retains the fixups and local phandles. This identifies the
+firmware configuration, separate from measuring the state left by the loader.
+
+| Resource | Value from the base tree and overlay |
+| --- | --- |
+| DWC3 core and role | `0x0a600000`, `snps,dwc3`, OTG, `usb-role-switch` |
+| USB2 path | `hsphy@88e3000`, PM8550B `eusb2-repeater@fd00` |
+| DMA | `apps-smmu@15000000`, USB stream ID `0x40`, mask `0` |
+
+`3rds/nx789j-hakios-ios26` at `9432f600` has a polled CDC device implementation
+in `usbcdc/usb/Dwc3.c`. The 20F66 `startup.o.json` compiler invocation built
+this file for `arm64-apple-ios16.5.0` with `DWC3_ENABLE_NCM=0` and
+`DWC3_ENABLE_MTP=0`. The object defines `dwc3_start`, `dwc3_poll` and
+`dwc3_queue`. The compiler emitted warnings, including two integer conversions.
+The compile covered only the portable core. The SM8750 PHY
+sequence and its fastboot handoff assumptions require separate qualification on
+SM8650 following an EDL reset.
+
+The upstream `QcomXnuUsbDebug` Darwin 22 patches at `e2e2b7c7` target XNU
+8796.141.3. On a scratch copy of this port's patched 8796.101.5 source,
+`git apply --check` accepted the console and msgbuf patches. The worker patch
+failed in `bsd/kern/bsd_init.c` and the early-log patch failed in
+`osfmk/arm/arm_init.c`. Validate the board clocks, peripheral role, PHY and DMA
+mapping before enabling the device controller. Hook XNU output before AMFI and
+poll the endpoint with a bounded deadline in panic context.
+
+Run the host reader before reset. With no arguments it lists USB serial ports.
+Once a diagnostic build declares a console VID and PID, pass `--usb-id VID:PID
+--out xnu-boot.bin --seconds 120`. Add `--port COMn` to select the console on a
+dual-port build. The receiver saves raw bytes as they arrive and stops on
+disconnect. A pseudo-terminal test on the build Mac captured both test lines
+byte for byte, including a NUL and CRLF. The Windows inventory left the EDL
+port available to the toolbox.
+
+```powershell
+uv run --no-project --with pyserial==3.5 python scripts/probe-usb-console.py
+```
+
+Accept live kernel output when Windows saves a marker emitted by XNU after
+`ExitBootServices` while the handset is still in that boot. The next checkpoint
+is the panic line and frames received before forcing the phone into EDL.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

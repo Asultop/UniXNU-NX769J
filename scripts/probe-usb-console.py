@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""List USB serial ports or capture one attachment of a board debug console."""
+import argparse
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import serial
+from serial.tools import list_ports
+
+EDL = (0x05C6, 0x9008)
+
+
+def report(message):
+    print(f'{datetime.now(timezone.utc).isoformat(timespec="milliseconds")} {message}', flush=True)
+
+
+def usb_ports():
+    return [p for p in list_ports.comports() if p.vid is not None and p.pid is not None]
+
+
+def capture(identity, port_name, output, seconds):
+    if identity == EDL:
+        raise ValueError('The Qualcomm 9008 port belongs to EDL. Select the XNU debug function.')
+    if output.exists():
+        raise FileExistsError(output)
+    deadline = time.monotonic() + seconds
+    report('Waiting for USB serial function %04x:%04x' % identity)
+    open_error = None
+    while time.monotonic() < deadline:
+        matches = [p for p in usb_ports() if (p.vid, p.pid) == identity
+                   and (port_name is None or p.device.casefold() == port_name.casefold())]
+        if len(matches) > 1:
+            raise ValueError('Multiple ports match. Select the console interface with --port.')
+        if matches:
+            port = matches[0].device
+            try:
+                reader = serial.Serial(port, baudrate=115200, timeout=0.2)
+                break
+            except serial.SerialException as error:
+                open_error = error
+        time.sleep(0.1)
+    else:
+        if open_error is None:
+            report('No matching USB serial function appeared.')
+        else:
+            report(f'Could not open the matching port: {open_error}')
+        return 1
+
+    count = 0
+    with reader, output.open('xb') as log:
+        report(f'Opened {port}. Saving bytes to {output}')
+        while time.monotonic() < deadline:
+            try:
+                data = reader.read(min(max(reader.in_waiting, 1), 16384))
+            except serial.SerialException:
+                report(f'{port} disconnected.')
+                break
+            if data:
+                log.write(data)
+                log.flush()
+                if not count:
+                    report('Received first bytes.')
+                count += len(data)
+    report(f'Captured {count} bytes from one attachment.')
+    return 0 if count else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--usb-id', metavar='VID:PID', help='capture from this USB serial function in hexadecimal')
+    parser.add_argument('--port', help='also match this port name on composite devices')
+    parser.add_argument('--out', type=Path, help='new raw log file')
+    parser.add_argument('--seconds', type=int, default=90, help='total enumeration and capture time')
+    args = parser.parse_args()
+    if args.usb_id is None:
+        if args.out or args.port:
+            parser.error('--out and --port require --usb-id')
+        for p in usb_ports():
+            role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
+            print(f'{p.device} {p.vid:04x}:{p.pid:04x} {p.description}{role}')
+        return 0
+    if not re.fullmatch(r'[0-9a-fA-F]{4}:[0-9a-fA-F]{4}', args.usb_id) or not args.out or args.seconds <= 0:
+        parser.error('capture requires a four-digit VID:PID, --out and a positive --seconds')
+    try:
+        return capture(tuple(int(v, 16) for v in args.usb_id.split(':')), args.port, args.out, args.seconds)
+    except (ValueError, OSError) as error:
+        parser.exit(2, f'{error}\n')
+
+
+if __name__ == '__main__':
+    sys.exit(main())
