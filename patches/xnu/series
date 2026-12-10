@@ -79,3 +79,4 @@ nx769j-native-4k-page-shift.patch
 nx769j-console-mute.patch
 nx769j-probes.patch
 nx769j-exec-swap.patch
+kernel-compile-records.patch

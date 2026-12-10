@@ -82,7 +82,7 @@ header is the same every time.
 ## Payload
 
 ```sh
-./unixnu build payload -D ../UniXNU-NX769J --unique-chip-id 8abc5430 \
+./unixnu build payload -D ../UniXNU-NX769J --unique-chip-id $NX769J_CHIP_ID \
   --uefi ../uefi-nx769j --ipsw <restore.ipsw> --trust-cache <096-04088-077.dmg.trustcache> \
   --data-ramdisk <nx769j-data.dbr>
 ```
@@ -138,7 +138,7 @@ mcopy -o -i $O/payload/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.trustcach
 ./unixnu build package -D ../UniXNU-NX769J
 ./unixnu build firmware -D ../UniXNU-NX769J --uefi ../uefi-nx769j
 ./unixnu build payload -D ../UniXNU-NX769J --uefi ../uefi-nx769j \
-  --data-ramdisk /tmp/seed/nx769j-data.dbr --unique-chip-id 8abc5430 \
+  --data-ramdisk /tmp/seed/nx769j-data.dbr --unique-chip-id $NX769J_CHIP_ID \
   --trust-cache /tmp/seed/trust.cache
 ./unixnu bootimg -D ../UniXNU-NX769J --uefi ../uefi-nx769j \
   --dtb ../uefi-nx769j/Resources/DTBs/nx769j.dtb

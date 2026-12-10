@@ -82,7 +82,7 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
-  "component:SoftwareAES",
+  "build-nx769j-software-aes.py",
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
   "component:ShengUfs",

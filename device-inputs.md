@@ -18,7 +18,7 @@ partition table, which userspace property spoofing does not affect.
 | Marketing name | `nubia-9pro` (RedMagic 9 Pro) | `getprop ro.cc.device.name` |
 | Firmware | `GEN_CN_NX769SV2.0.0B08` (RedMagic 9S build) | `getprop ro.build.sw_internal_version` |
 | Boot image fingerprint | `nubia/NX769J/NX769J:14/UKQ1.230917.001/20250331.162825:user/release-keys` | `getprop ro.bootimage.build.fingerprint` |
-| Kernel | `6.1.118-Huge-Dragon-AsulTop-0.0.3` | `uname -a` |
+| Kernel | `6.1.118 (custom build)` | `uname -a` |
 | Baseband | `SS.DE.5.0.c3-00030-LANAI_GEN_PACK-1.46586.104` | `getprop gsm.version.baseband` |
 
 SoC identity from the device tree confirms the platform:
@@ -220,18 +220,12 @@ each one's model, IDs and reservations. Read-only.
 
 ### Unique chip ID {#chip-id}
 
-`board.toml [payload.adt] unique_chip_id` is `required`, and the build records
-that the value "is not stored in any repository". It is the SoC serial, read
-over read-only adb from `192.168.5.195:41919`:
+The payload requires the SoC serial of the target handset. Read it locally and
+pass the hexadecimal value as `--unique-chip-id` when packaging an image.
 
+```sh
+NX769J_CHIP_ID=$(printf '%x' "$(adb shell cat /sys/devices/soc0/serial_number | tr -d '\r')")
 ```
-adb shell 'cat /sys/devices/soc0/serial_number'
-```
-
-| Property | Value |
-| --- | --- |
-| `/sys/devices/soc0/serial_number` | `2327598128` |
-| as hex, for `--unique-chip-id` | **`8abc5430`** |
 
 Cross-checks on the same read:
 
@@ -241,7 +235,6 @@ Cross-checks on the same read:
 | `/sys/devices/soc0/machine` | `PINEAPPLE` | |
 | `/sys/devices/soc0/revision` | `2.0` | matches `qcom,msm-id` revision `0x20000` |
 | `qcom,board-id` | `0x00000008_00000000` | board id 8, subtype 0 |
-| `ro.boot.emmcid` | `17d5346c` | the UFS chip id, a different per-device value |
 
 `soc_id` 557 is the earlier `qcom,msm-id` reading spelled out: `0x22d` is
 SM8650/Pineapple, which also confirms which of the two `qcom,msm-id` entries is

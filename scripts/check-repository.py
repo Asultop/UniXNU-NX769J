@@ -56,6 +56,11 @@ def check_board(board: dict) -> None:
         fail('board.toml: components.include is required')
     if not board.get('kernel', {}).get('defconfig'):
         fail('board.toml: kernel.defconfig is required')
+    kernel = board.get('kernel', {})
+    archives = kernel.get('archives', [])
+    for component, provider in kernel.get('embedded_components', {}).items():
+        if archives.count(provider) != 1 or f'component:{component}' in archives:
+            fail(f'board.toml: {component} requires exactly one board archive command: {provider}')
     if not board.get('device_tree', {}).get('source'):
         fail('board.toml: device_tree.source is required')
 

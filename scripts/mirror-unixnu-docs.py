@@ -229,6 +229,9 @@ class Mirror:
         body = root.decode_contents() if hasattr(root, "decode_contents") else str(root)
         md = self.pandoc(body)
         md = self.postprocess(md, page)
+        # Published command examples can contain a real handset's chip ID.
+        md = re.sub(r'(--unique-chip-id\s+)(?:0x)?[0-9a-fA-F]{6,16}\b',
+                    r'\g<1>$NX769J_CHIP_ID', md)
         if h1 is None and heading:
             md = f"# {heading}\n\n{md}"
         header = (

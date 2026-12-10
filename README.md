@@ -163,7 +163,8 @@ fixups. The fixups only matter once
 
 The original 64-patch rebase was recorded as applying strictly, in order, onto
 `xnu-8796.101.5`. Seventeen NX769J runtime patches from the reference port have
-since been added, bringing the current ordered series to 81. The XNU source
+since been added. A build patch also records each C, C++ and assembler
+invocation with Clang `-MJ`, bringing the series to 82. The XNU source
 checkout is not present here, so the added patches have not been replayed in
 this checkout. The series is in
 [`patches/xnu/`](patches/xnu/series) and `board.toml` selects it on its own,
@@ -177,7 +178,8 @@ because the shared `arch:`, `soc:` and `os:` series still target
 | rebased into the device series | 59 |
 | added for this train | 5 |
 | NX769J runtime additions from the reference port | 17 |
-| **current total in `patches/xnu/series`** | **81** |
+| Clang compile record generation | 1 |
+| **current total in `patches/xnu/series`** | **82** |
 
 The rebase record reports 54 of the rebased patches unchanged, 2 needing a
 re-anchored hunk and 2 with a hunk dropped because the include line it rewrites

@@ -18,7 +18,7 @@ writes nothing; the step that does write is called out explicitly below.
 | Firmware DTB | **extracted** | `scripts/extract-firmware-dtb.py --vendor-boot … --tree 2` |
 | `payload.adt.root_match_volume_uuid` | **filled** | `scripts/extract-root-volume-uuid.py` reads it out of the OS window |
 | `payload.text_fixups` | **empty** | an honest empty list; add one only when a boot fails on one |
-| `payload.adt.unique_chip_id` | **required on the command line** | the SoC serial, recorded in [`device-inputs.md`](../device-inputs.md#chip-id) |
+| `payload.adt.unique_chip_id` | **required on the command line** | read the SoC serial as described in [`device-inputs.md`](../device-inputs.md#chip-id) |
 
 Three inputs are passed at build time rather than stored in the configuration:
 `--unique-chip-id` is per-device, `--data-ramdisk` is the Data seed a macOS
@@ -37,7 +37,7 @@ From the UniXNU checkout, in order, checking each output before continuing:
 ./unixnu build firmware -D ../UniXNU-NX769J --uefi ../uefi-nx769j
 ./unixnu build userdata -D ../UniXNU-NX769J --ipsw <restore.ipsw>
 ./unixnu build payload  -D ../UniXNU-NX769J --uefi ../uefi-nx769j --ipsw <restore.ipsw> \
-  --unique-chip-id 8abc5430 --trust-cache <096-04088-077.dmg.trustcache> \
+  --unique-chip-id $NX769J_CHIP_ID --trust-cache <096-04088-077.dmg.trustcache> \
   --data-ramdisk <nx769j-data.dbr>
 ./unixnu bootimg -D ../UniXNU-NX769J --uefi ../uefi-nx769j \
   --dtb ../uefi-nx769j/Resources/DTBs/nx769j.dtb \
