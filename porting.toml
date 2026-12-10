@@ -465,6 +465,13 @@ next_action = ["Qualify a board-owned backend for the 20F66 always-on state inte
 
 [[area.evidence]]
 kind = "device"
+revision = "8ff63aa396dcee81c540d0d311a2d9e517c0c34d"
+reference = "docs/UEFI-FIRMWARE.md"
+command = "Boot the revision 15 vendor_boot_a RAM probe and capture 1209:316d on Windows."
+result = "The stock kext loaded successfully. All three class counts were zero and the same 24023-byte attachment ended with AMFI: No PMGR? at ConfigurationSettings.cpp:152. Raw SHA-256 a51e84890ff4ce8500e0c6b809ca008bb73e4d9aa458132ef299f9808dd4c469."
+
+[[area.evidence]]
+kind = "device"
 reference = "docs/UEFI-FIRMWARE.md"
 command = "Select UniXNU in the A-slot kernel-progress menu and read the panic on the panel."
 revision = "07edf7b543d1dd7bf3f2cf66acefb05650810ff7"
