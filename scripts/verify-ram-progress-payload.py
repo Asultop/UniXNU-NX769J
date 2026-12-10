@@ -12,14 +12,14 @@ ARM_INIT = '0xfffffff007a15804'
 KERNEL_BOOTSTRAP = '0xfffffff0072dffa4'
 
 
-def exercise(image, qemu, work, mode):
+def exercise(image, qemu, work, mode, checkpoints=(ARM_INIT, KERNEL_BOOTSTRAP)):
     lab = runpy.run_path(str(Path(__file__).with_name('verify-menu64-payload.py')))
     log = work / f'{mode}.log'
     trace = work / 'kernel.trace'
     command = lab['vm_command'](image, qemu, work / f'{mode}.fd')
     command += ['-display', 'none', '-serial', f'file:{log}', '-monitor', 'stdio']
     if mode == 'kernel':
-        command += ['-d', 'in_asm', '-dfilter', f'{ARM_INIT}+4,{KERNEL_BOOTSTRAP}+4', '-D', str(trace)]
+        command += ['-d', 'in_asm', '-dfilter', ','.join(f'{pc}+4' for pc in checkpoints), '-D', str(trace)]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
         def monitor(line):
             vm.stdin.write((line + '\n').encode())
@@ -32,7 +32,7 @@ def exercise(image, qemu, work, mode):
                 text = log.read_text(errors='replace') if log.exists() else ''
                 if mode == 'kernel' and 'inputs validated; exiting boot services' in text and trace.exists():
                     executed = trace.read_text(errors='replace')
-                    if all(re.search(rf'^{pc}:', executed, re.M) for pc in (ARM_INIT, KERNEL_BOOTSTRAP)):
+                    if all(re.search(rf'^{pc}:', executed, re.M) for pc in checkpoints):
                         if 'command line: -v debug=0x8' not in text:
                             raise RuntimeError('Unexpected kernel command line')
                         print('Executed _arm_init and _kernel_bootstrap')
@@ -65,10 +65,12 @@ def main():
     parser.add_argument('--esp', type=Path, required=True)
     parser.add_argument('--qemu', type=Path, default=Path('C:/Program Files/qemu'))
     parser.add_argument('--out', type=Path, required=True, help='New directory for logs and variable stores')
+    parser.add_argument('--kernel-checkpoints', nargs=2, metavar=('ARM_INIT', 'KERNEL_BOOTSTRAP'),
+                        default=(ARM_INIT, KERNEL_BOOTSTRAP), help='Hex addresses from the linked kernel symbols')
     args = parser.parse_args()
     args.out.mkdir(parents=True)
     for mode in ('kernel', 'shutdown'):
-        exercise(args.esp.resolve(), args.qemu, args.out, mode)
+        exercise(args.esp.resolve(), args.qemu, args.out, mode, args.kernel_checkpoints)
 
 
 if __name__ == '__main__':

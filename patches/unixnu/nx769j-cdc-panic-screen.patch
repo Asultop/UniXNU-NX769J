@@ -1,0 +1,61 @@
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -213,7 +213,16 @@
+             raise SystemExit(f'Missing or invalid diagnostic symbol {name}')
+         definitions.append(f'-D{macro}={address:#x}UL')
+     # Optional: the board's banner buffer for the panic message (kits/sheng/BootProgress.c); kernels without it get 0 (no copy).
++    cdc = symbols.get('_nx769j_cdc_panic')
+     text = symbols.get('_boot_progress_panic_text')
++    if cdc is not None:
++        stage = symbols['_nx769j_cdc_stage']
++        text = symbols['_nx769j_cdc_panic_text']
++        for addr, width in ((cdc, 4), (stage, 4), (text, 2048)):
++            if addr % 4 or not any(base <= addr and addr + width <= base + size
++                                  for base, size, _, _ in SEGMENTS):
++                raise SystemExit('Invalid NX769J CDC panic sink symbols')
++        definitions.extend([f'-DNX769J_CDC_PANIC={cdc:#x}UL', f'-DNX769J_CDC_STAGE={stage:#x}UL'])
+     if text is not None:
+         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
+             raise SystemExit('Invalid _boot_progress_panic_text')
+@@ -465,13 +465,19 @@
+     if args.panic_screen:
+         # Right after the last probe cave in use, so the padding is shared as tightly as possible.
+         PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
+-        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
++        panic_end = PANIC_CAVE_END
++        if '_nx769j_cdc_panic' in kernel_names:
++            PANIC_CAVE = kernel_names['_nx769j_cdc_screen']
++            panic_end = kernel_names['_nx769j_cdc_screen_end']
++            if panic_end - PANIC_CAVE != 4096 or file_offset(panic_end - 1) != file_offset(PANIC_CAVE) + 4095:
++                raise SystemExit('Invalid NX769J CDC panic screen reservation')
++        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(panic_end - 1) + 1]):
+             raise SystemExit('panic() or the panic screen padding is not as expected')
+         with tempfile.TemporaryDirectory() as tmp:
+             code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names)
+             common_entry = panic_common_entry(Path(tmp), code, load)
+-        if load + len(code) > PANIC_CAVE_END:
+-            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
++        if load + len(code) > panic_end:
++            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {panic_end:#x}')
+         if any(data[file_offset(load):file_offset(load) + len(code)]):
+             raise SystemExit(f'Padding at {load:#x} is not empty')
+         data[file_offset(load):file_offset(load) + len(code)] = code
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -252,3 +252,7 @@
+     g.log = (u8 *)PANIC_TEXT;
+   }
++#ifdef NX769J_CDC_PANIC
++  hex (&g, "cdc=", *(volatile const u32 *)NX769J_CDC_STAGE);
++  put (&g, '\n');
++#endif
+   format (&g, fmt, args);
+@@ -279,5 +283,8 @@
+   mark[0] = 0xC0FFEE11u;
+   mark[1] = 0x5CEEDA7Au;
+   __asm__ volatile ("dsb sy");
++#ifdef NX769J_CDC_PANIC
++  ((void (*)(const char *, unsigned))NX769J_CDC_PANIC)((const char *)PANIC_TEXT, g.logn);
++#endif
+   park ();
+ }

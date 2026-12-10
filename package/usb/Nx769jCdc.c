@@ -5,6 +5,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "Dwc3.h"
+#include "Dwc3Regs.h"
 #include "QcomUsbQualify.h"
 
 /* Single CDC ACM console. Keep its context and event buffers alive through panic. */
@@ -70,11 +71,36 @@ static void sync_dma(void *cookie, void *ptr, size_t bytes, enum dwc3_sync_direc
     barrier(NULL);
 }
 
+/* One poll owner at a time. Preserve the last host request on the panic screen. */
+static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t b)
+{
+    if (event == DWC3_TRACE_DEVICE_EVENT)
+        nx769j_cdc_stage = 0x800 | (a & 0xff);
+    else if (event == DWC3_TRACE_SETUP)
+        nx769j_cdc_stage = 0x900 | ((a >> 16) & 0xff);
+    else if (event == DWC3_TRACE_READY && a && b)
+        nx769j_cdc_stage = 0xa00;
+}
+
+static int poll_console(void)
+{
+    int rc = dwc3_poll(dev, 32);
+    if (rc < 0) nx769j_cdc_stage = 0xb00 | (unsigned)(-rc);
+    return rc;
+}
+
+static uint64_t counter_ticks(void)
+{
+    uint64_t value;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
+    return value;
+}
+
 static void worker(void *unused, wait_result_t result)
 {
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
-            if (dwc3_poll(dev, 32) < 0) __atomic_store_n(&active, 0, __ATOMIC_RELEASE);
+            if (poll_console() < 0) __atomic_store_n(&active, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
         }
         IOSleep(2);
@@ -100,7 +126,7 @@ void nx769j_cdc_panic(const char *message, unsigned length)
 void nx769j_cdc_start(void)
 {
     const struct dwc3_identity id = {0x1209, 0x316d, "UniXNU", "NX769J XNU console", "NX769J-20F66"};
-    const struct dwc3_platform platform = {NULL, read_core, write_core, delay_us, sync_dma, barrier, NULL};
+    const struct dwc3_platform platform = {NULL, read_core, write_core, delay_us, sync_dma, barrier, trace_usb};
     QUSB_INHERITED state = {0};
     QUSB_SMMU_STATE mapping = {0};
     thread_t thread;
@@ -112,10 +138,21 @@ void nx769j_cdc_start(void)
     QUSB_RESULT status = QcomUsbInspectInherited(read_resource, NULL, &state);
     printf("NX769J CDC clocks=%u cfg=%08x id=%08x role=%u\n", status, state.gcc_cfg_gdscr, state.gsnpsid, (state.gctl >> 12) & 3);
     nx769j_cdc_stage = 0x200 | status;
+    if (status == QusbClockOff) {
+        unsigned mask = 0;
+        for (unsigned i = 0; i < 5; ++i) mask |= (state.gcc_cbcr[i] >> 31) << i;
+        nx769j_cdc_stage = 0x220 | mask;
+    }
     if (status) return;
-    nx769j_cdc_stage = 0x300 | ((state.gctl >> 12) & 3);
-    if ((state.gcc_gdscr & 3) || ((state.gctl >> 12) & 3) != 2 ||
-        (state.dctl & (1u << 31)) || !(state.dsts & (1u << 22))) return;
+    unsigned role = (state.gctl >> 12) & 3;
+    nx769j_cdc_stage = 0x310 | (state.gcc_gdscr & 3);
+    if (state.gcc_gdscr & 3) return;
+    nx769j_cdc_stage = 0x320 | role;
+    if (role != 2) return;
+    nx769j_cdc_stage = 0x331;
+    if (state.dctl & DWC3_DCTL_RUN_STOP) return;
+    nx769j_cdc_stage = 0x332;
+    if (!(state.dsts & DWC3_DSTS_DEVCTRLHLT)) return;
     smmu = (void *)ml_io_map(QUD_SMMU_BASE, 0x1000);
     status = QcomUsbQualifyIdentityDma(read_resource, NULL, &mapping);
     printf("NX769J CDC DMA result=%u mode=%u\n", status, mapping.mode);
@@ -125,13 +162,17 @@ void nx769j_cdc_start(void)
     uint64_t ctr, pa = ml_static_vtop((vm_offset_t)dma);
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(counter_hz));
+    nx769j_cdc_stage = 0x501;
     if (!counter_hz || counter_hz > UINT32_MAX) return;
     line_size = 4u << ((ctr >> 16) & 15);
     /* The DWC3 transport keeps CPU and DMA ownership on separate 64-byte lines. */
+    nx769j_cdc_stage = 0x502;
     if (!pa || (pa & 4095) || line_size > 64) return;
+    nx769j_cdc_stage = 0x503;
     for (size_t i = 0; i < sizeof(dma); i += 4096)
         if (ml_static_vtop((vm_offset_t)(dma + i)) != pa + i) return;
     unsigned bits = read_core(NULL, 0xc140) >> 24;
+    nx769j_cdc_stage = 0x504;
     if (bits < 32 || bits > 64 || (bits < 64 && pa + sizeof(dma) > (1ULL << bits))) return;
     int rc = dwc3_init(context, sizeof(context), &platform, &id, dma, pa, sizeof(dma));
     if (!rc) rc = dwc3_start(dev);
@@ -140,6 +181,17 @@ void nx769j_cdc_start(void)
     if (rc) return;
     static const char marker[] = "NX769J XNU 20F66 kernel_bootstrap_thread irqs on\r\n";
     dwc3_queue(dev, marker, sizeof(marker) - 1);
+    /* Service EP0 before AMFI can park this CPU. Hand over to the worker once
+     * the host has consumed the marker or the twelve-second window expires. */
+    uint64_t start = counter_ticks();
+    while (counter_ticks() - start < 12 * counter_hz) {
+        if (poll_console() < 0) return;
+        if (dwc3_ready(dev) && !dwc3_queued(dev)) {
+            nx769j_cdc_stage = 0xa01;
+            break;
+        }
+        delay_us(NULL, 250);
+    }
     __atomic_store_n(&active, 1, __ATOMIC_RELEASE);
     if (kernel_thread_start(worker, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else { nx769j_cdc_stage = 0x700; __atomic_store_n(&active, 0, __ATOMIC_RELEASE); dwc3_stop(dev); }

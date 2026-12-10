@@ -217,6 +217,51 @@ Accept live kernel output when Windows saves a marker emitted by XNU after
 `ExitBootServices` while the handset is still in that boot. The next checkpoint
 is the panic line and frames received before forcing the phone into EDL.
 
+### 20F66 CDC probe
+
+The single-port transport in `package/usb` derives from the MIT-licensed
+`usbcdc/usb` core at `nx789j-hakios-ios26` revision `f67420f` and the
+read-only SMMU and clock checks at `9432f600`. The board archive replays
+`startup.o.json`. The opt-in menu passes `nx769j-cdc=1`. The current probe
+starts after interrupts are enabled in `kernel_bootstrap_thread`, before
+`mac_policy_initmach`. On a qualified controller it services EP0 for up to
+12 seconds or until the host consumes its boot marker. A worker takes over
+and the panic path can poll for another five seconds.
+
+For the instrumented image, apply `patches/unixnu/nx769j-cdc-panic-screen.patch`
+using `git apply` in the separate UniXNU checkout at `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff`.
+Run `scripts/patch-xnu-entry-probe.py` from that checkout on a copy of the
+prelinked kernel with `--no-reset --panic-screen` and the same `UNIXNU_UEFI`
+as the progress probe. Use `--mode kernel-cdc` with the handset packer.
+The QEMU checker takes `--kernel-checkpoints <arm_init> <kernel_bootstrap>`
+from that exact kernel's symbol table. The FAT has the menu, kernel, ADT
+and trust cache. It contains no root volume.
+
+Start the host receiver before sending the normal reset:
+
+```powershell
+uv run --no-project --with pyserial==3.5 python scripts/probe-usb-console.py --usb-id 1209:316d --out xnu-boot.bin --seconds 120
+```
+
+On December 11, 2026 the first CDC image reached AMFI on the handset with
+no matching Windows serial function in the 120-second capture. In that
+image the CDC call followed `mac_policy_initbsd` and the panel lacked a CDC
+stage field. The second installed image moved the call earlier. Its USB bus
+trace recorded EDL disconnecting and returning with no intervening device.
+The third installed image added the bounded startup poll and printed the
+stage on the first line. The owner read `cdc=0x0000000000000409`.
+The 120-second receiver saved no bytes. Its `vendor_boot_a` read back as
+`13397052a87dbac5770dc284cc2334ecc582db082ec874f798ec74e606a9942f`.
+All three writes targeted `vendor_boot_a`. `boot_a` read back as
+`c4bd9e369db9c6fce4805d4ccc1262960822dd620cd99382c5382adc31e20014`.
+
+`0x409` is `QusbNoExplicitStream`. The clock, peripheral role and halt
+checks passed. The non-secure SMMU reported no matching entry for USB SID
+`0x40` and faults unmatched streams. The probe returned before arming event
+DMA. The 12-second poll was never reached. The firmware DT specifies an IOVA
+pool with base `0x90000000` and size `0x60000000` for this USB controller.
+A translated domain must establish device access to the owned DMA buffer.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

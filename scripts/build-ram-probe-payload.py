@@ -20,12 +20,18 @@ KERNEL_PROGRESS = {
     'kernel.macho': '526088069fb64c81d51d09cf0e254bb7b6362becdb99fb263ac32676a07b6c4c',
     'kernel.macho.adt': '96e0f5ff0fe28f6492d39d819c88b112cdea5162ec1855bd219c9c057b56cd67',
 }
+KERNEL_CDC = {**KERNEL_PROGRESS, 'kernel.macho': '6997d18f84d06740ddecc7016a61fa5561e4c69a56021df5833717f8d424cae6'}
+MODES = {
+    'entry-hold': (ENTRY_HOLD, 'ram-probe.toml'),
+    'kernel-progress': (KERNEL_PROGRESS, 'ram-progress.toml'),
+    'kernel-cdc': (KERNEL_CDC, 'ram-cdc.toml'),
+}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--payloads', type=Path, required=True, help='Directory with the three files for the selected probe')
-    parser.add_argument('--mode', choices=('entry-hold', 'kernel-progress'), default='entry-hold')
+    parser.add_argument('--mode', choices=MODES, default='entry-hold')
     parser.add_argument('--out', type=Path, required=True, help='New output directory')
     parser.add_argument('--qemu-fd', type=Path, help='Also build a host ESP using EFI binaries from this board FD')
     parser.add_argument('--seven-zip', default='7z')
@@ -38,15 +44,13 @@ def main():
         package = stage / 'EFI/UniXNU'
         payloads = package / 'Payloads'
         payloads.mkdir(parents=True)
-        progress = args.mode == 'kernel-progress'
-        pins = KERNEL_PROGRESS if progress else ENTRY_HOLD
+        pins, menu = MODES[args.mode]
         for name, expected in pins.items():
             source = args.payloads / name
             content = source.read_bytes()
             if hashlib.sha256(content).hexdigest() != expected:
                 raise ValueError(f'Unexpected probe input: {source}')
             (payloads / name).write_bytes(content)
-        menu = 'ram-progress.toml' if progress else 'ram-probe.toml'
         shutil.copyfile(MENUS / menu, package / 'unixnu.toml')
         image = work / 'initrd.fat'
         lab['write_volume'](stage, image)
