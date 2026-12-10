@@ -46,48 +46,42 @@ int main(void)
     for (int i = 0; i < 80; i++) nx_edl_byte(&input, 'x');
     assert(feed(&input, "NX769J EDL PREPARE\n") == NX_EDL_NONE);
     assert(feed(&input, "NX769J EDL PREPARE\n") == NX_EDL_PREPARE);
-    static const struct step primary[] = {
-        {0x8400000a,0xc4000012,0,0,0,0}, {0xc2000601,1,0x02000110,0,0,1},
-        {0xc2000501,1,0x01fd9000,0,0,0x30}, {0xc2000110,2,1,0,0,0},
-        {0xc4000012,0,0,0,-1,0}, {0x8400000a,0x84000012,0,0,0,0},
-        {0x84000012,0,0,0,-1,0}, {0xc2000110,2,0x30,0,0,0}
+    /* HyperOS4 EDL sequence. The previous value comes from the handset. */
+    static const struct step stock[] = {
+        {0xc2000501,1,0x01fd9000,0,0,0x10},
+        {0xc2000502,2,0x01fd9000,0,0,0},
+        {0x02000109,2,1,0,0,0},
+        {0xc2000502,2,0x01fd9000,1,0,0},
+        {0xc2000501,1,0x01fd9000,0,0,1},
+        {0xc3000922,0,0,0,-1,0},
+        {0xc2000502,2,0x01fd9000,0x10,0,0},
+        {0xc2000501,1,0x01fd9000,0,0,0x10}
     };
-    RUN(primary, "PSCI WARM UNSUPPORTED");
-    static const struct step fallback[] = {
-        {0x8400000a,0xc4000012,0,0,-1,0}, {0xc2000601,1,0x02000110,0,0,0},
-        {0xc2000501,1,0x01fd9000,0,0,0x10}, {0xc2000502,2,0x01fd9000,1,0,0},
-        {0xc2000501,1,0x01fd9000,0,0,1}, {0x8400000a,0x84000012,0,0,-1,0},
-        {0xc2000502,2,0x01fd9000,0x10,0,0}
-    };
-    RUN(fallback, "PSCI WARM UNSUPPORTED");
-    struct step failed[sizeof(primary) / sizeof(primary[0])];
-    memcpy(failed, fallback, sizeof(fallback));
+    RUN(stock, "STOCK RESET RETURNED");
+    struct step failed[sizeof(stock) / sizeof(stock[0])];
+    memcpy(failed, stock, sizeof(stock));
+    failed[0].status = -1;
+    run(failed, 1, "MODE READ");
+    /* Each failing preparation step must skip the reset and restore the cookie. */
+    const char *reasons[] = {"MODE CLEAR", "RAM DUMP CONFIG", "MODE ARM", "MODE READBACK"};
+    for (size_t step = 1; step <= 4; step++) {
+        memcpy(failed, stock, sizeof(stock));
+        failed[step].status = -3;
+        memcpy(&failed[step + 1], &stock[6], 2 * sizeof(stock[0]));
+        run(failed, step + 3, reasons[step - 1]);
+    }
+    memcpy(failed, stock, sizeof(stock));
     failed[4].value = 0;
-    failed[5] = fallback[6];
-    run(failed, 6, "MODE READBACK");
-    memcpy(failed, primary, sizeof(primary));
-    failed[3].status = -1;
-    run(failed, 4, "SCM SET");
-    memcpy(failed, primary, sizeof(primary));
-    failed[4].status = -3; /* A denial must not trigger another reset. */
-    failed[5] = primary[7];
-    run(failed, 6, "PSCI RESET RETURNED");
-    memcpy(failed, primary, sizeof(primary));
-    failed[5].status = -3; /* 32-bit feature query denied. */
-    failed[6] = primary[7];
-    run(failed, 7, "PSCI FEATURES");
-    memcpy(failed, primary, sizeof(primary));
-    failed[6].status = -3; /* 32-bit warm reset denied. */
-    run(failed, 8, "PSCI RESET RETURNED");
-    /* Replay the revision 19 register path, including both unsupported calls. */
-    static const struct step handset[] = {
-        {0x8400000a,0xc4000012,0,0,0,0}, {0xc2000601,1,0x02000110,0,0,0},
-        {0xc2000501,1,0x01fd9000,0,0,0x10}, {0xc2000502,2,0x01fd9000,1,0,0},
-        {0xc2000501,1,0x01fd9000,0,0,1}, {0xc4000012,0,0,0,-1,0},
-        {0x8400000a,0x84000012,0,0,0,0}, {0x84000012,0,0,0,-1,0},
-        {0xc2000502,2,0x01fd9000,0x10,0,0}
-    };
-    RUN(handset, "PSCI WARM UNSUPPORTED");
-    puts("EDL framing, replay, firmware selection, failed arm and rollback passed");
+    memcpy(&failed[5], &stock[6], 2 * sizeof(stock[0]));
+    run(failed, 7, "MODE READBACK");
+    memcpy(failed, stock, sizeof(stock));
+    failed[5].status = 0; /* Even a zero return means the reset did not happen. */
+    RUN(failed, "STOCK RESET RETURNED");
+    failed[6].status = -1;
+    run(failed, 7, "MODE RESTORE");
+    failed[6].status = 0;
+    failed[7].value = 1;
+    RUN(failed, "MODE RESTORE READBACK");
+    puts("EDL framing, stock reset sequence and cookie rollback passed");
     return 0;
 }

@@ -754,6 +754,29 @@ FD contains `ResetSystemRuntimeDxe` from the Mu build. Calling the stock
 handler from the running XNU panic context still requires a verified runtime
 provider and valid mappings across the UEFI handoff.
 
+### Stock EDL reset from the panic console (revision 21)
+
+The HyperOS4 platform configuration in `uefi.img` sets `DloadCookieAddr` to
+`0x01fd9000`. In the `ResetRuntimeDxe` EDL case, flags `0xb` select these
+operations in order. Offsets are RVAs in the stock module identified above.
+
+| RVA | Operation |
+| --- | --- |
+| `0x3c04` | Write zero to `DloadCookieAddr` through secure I/O. |
+| `0x5ab0` | Request `TZ_CONFIG_HW_FOR_RAM_DUMP` with argument descriptor 2 and values 1 and 0. The SCM32 wrapper at `0x5f28` repeats the SMC on positive status. |
+| `0x3c98` | Write 1 to the configured cookie address. |
+| `0x3330` | Exit UEFI boot services if still active. DarwinBoot has already completed this step before XNU starts. |
+| `0x359c` | Load `0xc3000922` and issue `smc #0` at `0x39c8`. The handler sets no argument registers for this call. |
+
+The board backend uses the SCM64 secure I/O calls exercised from XNU in
+revision 19 and the stock SCM32 convention for RAM dump configuration. It
+saves the cookie before the first write and checks for mode 1 before the
+final reset. If a preparation call fails or the reset returns, the kernel
+restores the saved cookie and verifies the readback. The stock routine has
+no corresponding read or restore operation for RAM dump configuration. A
+returned reset or rollback error is reported on the panic console. The host
+checks for a new `05c6:9008` interface at the original USB location.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
