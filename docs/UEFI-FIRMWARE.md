@@ -777,6 +777,22 @@ no corresponding read or restore operation for RAM dump configuration. A
 returned reset or rollback error is reported on the panic console. The host
 checks for a new `05c6:9008` interface at the original USB location.
 
+On December 11, 2026, the full 96 MiB `vendor_boot_a` readback matched the
+revision 21 image, SHA-256
+`702b7b445b74e867565bac6c97782583e73f5257344e72744c474c038d9afb41`.
+COM7 captured the 20F66 bootstrap and the `AMFI: No PMGR?` panic. The first
+capture window ended before the panic. Reopening the port received the
+214-byte trailer with `pages=` and `free=`. The combined 24,085 bytes have
+SHA-256 `92002edda12e1e710f321c5c36a129fa1eed151166eebfdbc769b83ff8910aeb`.
+
+After the capture handle closed, `scripts/request-nx769j-edl.py --port COM7`
+received a challenge and acknowledgement. Both writes, the RAM dump call and
+the cookie reads returned zero. The last wire record was `CALL 00000000c3000922`.
+Windows recorded removal of `1209:316d` at 07:52:18.472 UTC+8 and arrival of
+`05c6:9008` at 07:52:18.938 UTC+8. The sender identified the new interface as
+COM6 at the original USB location `1-2.2`. The 639-byte request trace has
+SHA-256 `44bda7a267faf6e26b667119660fc6d7e95e21950bfc6f216fe7d6ae91b33dd6`.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

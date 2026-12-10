@@ -76,6 +76,13 @@ next_action = ["Build a Lanai ACPI table set, or drop the tables from the DSC if
 [[area.evidence]]
 kind = "device"
 reference = "docs/UEFI-FIRMWARE.md"
+revision = "1851712938768fcd2252959e07d6a5eef6c3e043"
+command = "Capture the panic trailer, release COM7, then run python scripts/request-nx769j-edl.py --port COM7 and monitor USB PnP."
+result = "The EDL sequence taken from the stock ABL and ResetRuntimeDxe worked after the DarwinBoot handoff on the revision 21 handset. The full 96 MiB vendor_boot_a readback matched 702b7b445b74e867565bac6c97782583e73f5257344e72744c474c038d9afb41."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
 revision = "57027ae8abc1a948d7cd5683b3cfb40cc4b55d29"
 command = "Read the revision 8 panic panel after selecting the CDC probe on NX769J."
 result = "The owner read fw=360047ff and id1=60000047. UEFI and XNU both observed the same geometry and an unmatched USB stream with faults enabled."
@@ -465,6 +472,13 @@ next_action = ["Verify the installed firmware reset provider and its post-handof
 
 [[area.evidence]]
 kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "1851712938768fcd2252959e07d6a5eef6c3e043"
+command = "Capture the panic trailer, release COM7, then run python scripts/request-nx769j-edl.py --port COM7 and monitor USB PnP."
+result = "The stock RAM dump preparation succeeded. The EDL cookie readback passed. After SMC 0xc3000922 the phone returned to Qualcomm EDL at the original USB location."
+
+[[area.evidence]]
+kind = "device"
 revision = "8ff63aa396dcee81c540d0d311a2d9e517c0c34d"
 reference = "docs/UEFI-FIRMWARE.md"
 command = "Boot the revision 15 vendor_boot_a RAM probe and capture 1209:316d on Windows."
@@ -713,6 +727,13 @@ findings = ["The panic console handles the stock yielding SCM32 RAM dump call an
 completion = ["A host request after a captured panic removes the NX769J console and produces a fresh 05c6:9008 attachment at the recorded CDC USB location.", "Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["The handset requires a forced reset into EDL. CDC starts on the XNU bootstrap thread. Pre-handoff UEFI output and panic before controller startup require separate observation."]
 next_action = ["Use the same CDC attachment to identify the next IOKit, PMGR and root-volume checkpoints."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
+revision = "1851712938768fcd2252959e07d6a5eef6c3e043"
+command = "Capture the panic trailer, release COM7, then run python scripts/request-nx769j-edl.py --port COM7 and monitor USB PnP."
+result = "COM7 delivered the AMFI panic and the control handshake. The 639-byte request trace ended at the stock reset call. Windows removed the console and enumerated COM6 05c6:9008 at USB 1-2.2."
 
 [[area.evidence]]
 kind = "device"
