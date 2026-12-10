@@ -70,8 +70,9 @@ DESTRUCTOR = '__ZN' + MANGLED + 'D2Ev'
 SLOTS = 190
 PURE_VIRTUAL = '___cxa_pure_virtual'
 
-sys.path.insert(0, str(ROOT / 'kits/NativePrelink'))
+sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 import native_prelink as np  # noqa: E402
+from kernel_target import TRIPLE, check_object  # noqa: E402
 
 # Adapted from UniXNU-nx729j scripts/build-storage-bindings.py
 # (https://github.com/2713385115/UniXNU-nx729j, BSD-2-Clause-Patent,
@@ -201,13 +202,14 @@ def main() -> int:
     assembly.write_text(''.join(f'.globl {name}\n.set {name}, {value:#x}\n'
                                for name, value in sorted(bindings.items())))
     obj = OUT / 'original-bindings.o'
-    result = subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0',
+    result = subprocess.run(['xcrun', 'clang', '-target', TRIPLE,
                              '-Werror', '-Wno-incompatible-sysroot', '-c', str(assembly),
                              '-o', str(obj)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True)
     if result.returncode:
         fail('the binding assembly did not assemble:\n' + (result.stdout or '')[-2000:])
 
+    check_object(obj.read_bytes(), 'original storage bindings')
     archive = OUT / 'libStorageBindings.a'
     archive.unlink(missing_ok=True)
     result = subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(obj)],

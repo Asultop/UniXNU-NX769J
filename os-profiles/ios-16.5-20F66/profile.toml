@@ -21,6 +21,7 @@
 ["os"]
 "name" = "ios-16.5-20F66"
 "darwin" = "22.5.0"
+"ios_version" = "16.5"
 "xnu_version" = "8796.101.5"
 "xnu_revision" = "aca3beaa3dfbd42498b42c5e5ce20a938e6554e5"
 "driverkit_tag" = "xnu-8796.101.5"
