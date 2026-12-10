@@ -369,9 +369,26 @@ static void worker(void *unused, wait_result_t result)
     thread_terminate(current_thread());
 }
 
+/* A successful reset never returns. Complete the bulk IN transfer for its
+ * call record while the panic loop still owns the USB controller. A missing
+ * reader must not hold up a reset or a download-mode restoration. */
+static void edl_trace_call(uint32_t fid, uint64_t arg1)
+{
+    char line[] = "\r\nNX769J EDL CALL 0000000000000000 0000000000000000\r\n";
+    nx_edl_hex(line + sizeof("\r\nNX769J EDL CALL ") - 1, fid);
+    nx_edl_hex(line + sizeof("\r\nNX769J EDL CALL 0000000000000000 ") - 1, arg1);
+    dwc3_queue(dev, line, sizeof(line) - 1);
+    uint64_t start = counter_ticks();
+    while (dwc3_ready(dev) && dwc3_queued(dev) && counter_ticks() - start < counter_hz / 4) {
+        if (dwc3_poll(dev, 32) < 0) break;
+        delay_us(NULL, 100);
+    }
+}
+
 /* SMCCC 1.x, including the Qualcomm interrupted-call continuation in x6. */
 static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 {
+    edl_trace_call(fid, arg1);
     uint64_t function = fid, resume = 0;
     for (unsigned attempt = 0; attempt < 64; attempt++) {
         register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arg1;

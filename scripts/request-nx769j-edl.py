@@ -11,7 +11,8 @@ from serial.tools import list_ports
 CDC = (0x1209, 0x316D)
 EDL = (0x05C6, 0x9008)
 READY = re.compile(rb'(?:^|\n)NX769J EDL READY ([0-9a-f]{16})\r\n')
-ERROR = re.compile(rb'(?:^|\n)NX769J EDL ERROR ([A-Z0-9 ]+)\r\n')
+ERROR = re.compile(rb'NX769J EDL ERROR ([A-Z0-9 ]+)\r')
+TRACE = re.compile(rb'NX769J EDL (CALL|SMC) ([0-9a-f]{16}) ([0-9a-f]{16})\r')
 
 
 def identity(port):
@@ -83,18 +84,23 @@ def request_edl(port_name=None, timeout=45):
         while time.monotonic() < deadline:
             if readable:
                 try:
-                    received = (received + link.read(min(max(link.in_waiting, 1), 4096)))[-8192:]
+                    chunk = link.read(min(max(link.in_waiting, 1), 4096))
                 except serial.SerialException:
                     readable = False
-                if not acknowledged and b'\nNX769J EDL REQUESTED\r\n' in received:
-                    print('Received NX769J EDL REQUESTED from the handset.', flush=True)
-                    acknowledged = True
-                error = ERROR.search(received)
-                if error:
-                    calls = re.findall(rb'NX769J EDL SMC ([0-9a-f]{16}) ([0-9a-f]{16})\r\n', received)
-                    for fid, status in calls:
-                        print(f'SMC {fid.decode()} returned {status.decode()}', flush=True)
-                    raise RuntimeError('Handset reported ' + error[1].decode('ascii'))
+                    chunk = b''
+                lines = (received + chunk).split(b'\n')
+                received = lines.pop()[-8192:]
+                for line in lines:
+                    if not acknowledged and line == b'NX769J EDL REQUESTED\r':
+                        print('Received NX769J EDL REQUESTED from the handset.', flush=True)
+                        acknowledged = True
+                    trace = TRACE.fullmatch(line)
+                    if trace:
+                        label = 'arg1' if trace[1] == b'CALL' else 'returned'
+                        print(f'{trace[1].decode()} {trace[2].decode()} {label} {trace[3].decode()}', flush=True)
+                    error = ERROR.fullmatch(line)
+                    if error:
+                        raise RuntimeError('Handset reported ' + error[1].decode('ascii'))
             ports = list_ports.comports()
             new = [p for p in ports if identity(p) == EDL and p.device not in existing]
             same = [p for p in new if location(p) == cable]

@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import importlib.util
 import runpy
 import unittest
@@ -65,6 +67,17 @@ class RequestEdlTest(unittest.TestCase):
             self.run_exchange([[self.cdc], [self.cdc], [], [self.cdc]],
                               b'\r\nNX769J EDL REQUESTED\r\n', writes)
         self.assertEqual(len(writes), 2)
+
+    def test_fragmented_call_is_logged_before_reattachment(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            self.run_exchange([[self.cdc], [self.cdc], [self.edl]], [
+                b'\r\nNX769J EDL SMC 00000000c4000012 00000000ffffffff\r\nNX769J EDL CA',
+                b'LL 0000000084000009 0000000000000000\r\n',
+            ])
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[1:3], ['SMC 00000000c4000012 returned 00000000ffffffff',
+                                      'CALL 0000000084000009 arg1 0000000000000000'])
 
     def test_edl_cannot_be_used_as_sender(self):
         with self.assertRaisesRegex(RuntimeError, 'Expected one'):

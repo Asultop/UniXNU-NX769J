@@ -704,6 +704,16 @@ the return window. The trace does not identify which reset call took effect.
 The command transcript, `pnp.log`, `handset.bin`, and `after-reset.bin` are in
 `out/cdc-sm8650-bringup/revision18/`.
 
+### Observing the last reset call (revision 19)
+
+The panic console queues `CALL <function> <arg1>` before each logical SMC and
+polls bulk IN for up to 250 ms. `SMC <function> <status>` records a returned
+call. The sender prints complete records as they arrive, including records
+split over two USB reads. The last `CALL` without a return identifies the
+last observed attempt. The USB attachment and the next boot log establish
+where the phone actually went. The 96 MiB candidate SHA-256 is
+`db21f83c376b745026a2ad1bdbe280337e4286e2384f9209e3d74d90ab2c485e`.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
