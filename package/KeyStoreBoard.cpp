@@ -39,6 +39,9 @@ uint32_t native_aks_lock_state(void) {
     return (uint32_t)cached;
 }
 
+// This board supplies state queries only. A zero-length identity refuses software key wrapping.
+size_t native_aks_device_id(uint8_t *, size_t) { return 0; }
+
 void native_aks_opened(void) {
     native_aks_opens = native_aks_opens + 1;
     if (native_aks_opens == 1) IOLog("NX769J AKS: first open\n");

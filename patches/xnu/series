@@ -80,3 +80,4 @@ nx769j-console-mute.patch
 nx769j-probes.patch
 nx769j-exec-swap.patch
 kernel-compile-records.patch
+nx769j-platform-sleep.patch
