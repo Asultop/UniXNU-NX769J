@@ -1,0 +1,26 @@
+version = 1
+
+[boot]
+default = "xnu"
+timeout = 8
+fallback_timeout = 8
+
+[ui]
+theme = "oc-like"
+
+[kits]
+autoload = false
+
+[[entry]]
+id = "xnu"
+title = "UniXNU - iOS 16.5 kernel progress"
+type = "xnu"
+path = "Payloads/kernel.macho"
+args = "-v debug=0x8"
+
+[[entry]]
+id = "shutdown"
+title = "shutdown"
+type = "action"
+action = "shutdown"
+confirm = "Power off the device?"

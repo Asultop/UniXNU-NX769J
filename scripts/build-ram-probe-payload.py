@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the handset FAT from the halted 20F66 probe. The FD supplies both EFI programs."""
+"""Build the handset FAT for the 20F66 entry hold or continuing kernel probe."""
 
 import argparse
 import hashlib
@@ -9,17 +9,23 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MENU = ROOT / 'firmware/menu/ram-probe.toml'
-PAYLOADS = {
+MENUS = ROOT / 'firmware/menu'
+ENTRY_HOLD = {
     'kernel.macho': '978fef3b1048daee5e826ac0e659b6f0d991a77179dab42846a334c8a4c7af0f',
     'kernel.macho.adt': '25e36298cb252903776a66cd067c23e5ae710989b119619d4b495ce4760404af',
     'kernel.macho.trustcache': 'd29198a360894248df37b1aab9c470596903048c7333c732e7d7a7f251dbbd5c',
+}
+KERNEL_PROGRESS = {
+    **ENTRY_HOLD,
+    'kernel.macho': '040bdbeabd6b8c470dde8187ad48e2d6d96f1571172e2a4c44f9bf78df24f441',
+    'kernel.macho.adt': '96e0f5ff0fe28f6492d39d819c88b112cdea5162ec1855bd219c9c057b56cd67',
 }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--payloads', type=Path, required=True, help='Directory with the three entry-probe files')
+    parser.add_argument('--payloads', type=Path, required=True, help='Directory with the three files for the selected probe')
+    parser.add_argument('--mode', choices=('entry-hold', 'kernel-progress'), default='entry-hold')
     parser.add_argument('--out', type=Path, required=True, help='New output directory')
     parser.add_argument('--qemu-fd', type=Path, help='Also build a host ESP using EFI binaries from this board FD')
     parser.add_argument('--seven-zip', default='7z')
@@ -32,12 +38,16 @@ def main():
         package = stage / 'EFI/UniXNU'
         payloads = package / 'Payloads'
         payloads.mkdir(parents=True)
-        for name, expected in PAYLOADS.items():
-            content = (args.payloads / name).read_bytes()
+        progress = args.mode == 'kernel-progress'
+        pins = KERNEL_PROGRESS if progress else ENTRY_HOLD
+        for name, expected in pins.items():
+            source = args.payloads / name
+            content = source.read_bytes()
             if hashlib.sha256(content).hexdigest() != expected:
-                raise ValueError(f'Unexpected entry-probe input: {name}')
+                raise ValueError(f'Unexpected probe input: {source}')
             (payloads / name).write_bytes(content)
-        shutil.copyfile(MENU, package / 'unixnu.toml')
+        menu = 'ram-progress.toml' if progress else 'ram-probe.toml'
+        shutil.copyfile(MENUS / menu, package / 'unixnu.toml')
         image = work / 'initrd.fat'
         lab['write_volume'](stage, image)
         if args.qemu_fd:

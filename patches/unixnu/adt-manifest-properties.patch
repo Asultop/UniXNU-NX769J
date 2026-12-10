@@ -1,0 +1,10 @@
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -375,5 +375,6 @@
+     mappings += [('GpuAddon', bytes(16))] if addon else []
+     mappings += [('RootPolicies', bytes(16))] if root_policies else []
+-    children = [node('chosen', chosen, [node('memory-map', mappings), node('manifest-properties'), *chosen_children])]
++    manifest = platform_node('manifest-properties', platform.get('manifest_properties', {}))
++    children = [node('chosen', chosen, [node('memory-map', mappings), manifest, *chosen_children])]
+     cpus = next((entry for entry in root.children if entry.name == 'cpus'), None)
+     if cpus is None:

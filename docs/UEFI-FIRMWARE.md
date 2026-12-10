@@ -76,6 +76,53 @@ that it moves back to UniXNU. To test power, select `shutdown` again and tap
 power once for the confirmation dialog. Release and tap power again to confirm.
 
 
+## Continuing the 20F66 kernel
+
+On December 11, the owner confirmed working volume and power input in the menu
+with the `44faf81` FD. The two squares in the entry-hold image are its terminal
+checkpoint. The `kernel-progress` menu uses the same FD and its second entry
+still powers off the phone.
+
+Prepare the three inputs for `--mode kernel-progress` in a separate directory:
+
+1. Copy the prelinked 20F66 kernel with SHA-256
+   `ab7f988b09160af0c6913713b5e26c97c4a3a105e2a349c30d31247402df23b2`.
+   In UniXNU `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff`, run
+   `UNIXNU_UEFI="$PLATFORM" python3 scripts/patch-xnu-entry-probe.py "$INPUTS/kernel.macho" --no-reset --panic-screen`
+   on that copy. The blue square precedes the original first CPU branch. The
+   magenta square precedes the write to `SCTLR_EL1`. Once mapped, the console
+   can replace both squares with text.
+2. Apply `patches/unixnu/adt-manifest-properties.patch` to a separate checkout
+   of that UniXNU revision. Regenerate the probe ADT with the same board DTB,
+   merged 20F66 profile, handset chip ID and `payload.adt.owned_memory_size`
+   of `0x10000000`. Call `unixnu.devicetree.generate` with `data=False` and
+   `trust=True`. This serializes the profile's existing properties into the
+   one `/chosen/manifest-properties` node. The previous generator left it empty.
+   Save the 15,156-byte tree as `kernel.macho.adt`.
+3. Use the unchanged `kernel.macho.trustcache` from the entry-hold image.
+
+```sh
+python scripts/build-ram-probe-payload.py --mode kernel-progress --payloads "$INPUTS" --out "$IMAGES" --qemu-fd "$FD" --seven-zip "$SEVEN_ZIP"
+python scripts/verify-ram-progress-payload.py --esp "$IMAGES/qemu-esp.img" --out "$NEW_LOG_DIR"
+```
+
+The packer checks all three file hashes. The handset FAT contains those files
+and the menu. With `-v debug=0x8` the linked `NativeUfs::start` returns before
+accessing the controller. This payload carries no root volume.
+
+On Windows QEMU, both `_arm_init` and `_kernel_bootstrap` executed. The original
+probe ADT then produced `failed to read boot nonce hash`. The regenerated ADT
+advanced to `CPU configuration in device tree is invalid` at
+`AppleARMCPU.cpp:111`. The latter panic reproduced with two virtual CPUs and
+with eight virtual CPUs and GICv3. Capture the handset's own first panic line
+and frames to compare. The shutdown entry also exited QEMU on confirmation.
+
+The full 96 MiB `vendor_boot_a` image read back after the A-slot write has
+SHA-256 `5a0916989bea96d6c6f6fd9486101a53251f42d969571dd4db28c4856da54c30`.
+The before and after `boot_a` hashes match at
+`c4bd9e369db9c6fce4805d4ccc1262960822dd620cd99382c5382adc31e20014`.
+The next handset checkpoint is the magenta square or a kernel console line.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
