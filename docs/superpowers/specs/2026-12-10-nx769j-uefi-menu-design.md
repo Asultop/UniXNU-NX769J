@@ -28,22 +28,33 @@ The reference early run used a 64 MiB payload and moved its load address away fr
 
 The hardware sequence starts with entry and Android return. The XNU test follows only after both work. The 64 MiB payload and a working menu by themselves cannot supply the missing temporary launcher.
 
-## Reproduce the host comparison
+## Graphical selector and host verification
 
-The [menu fixture](nx769j-one-shot-menu.toml) sets the default and manual confirmation. The [Windows verifier](../../../scripts/verify-menu64-payload.py) takes the corrected FAT volume and board firmware from the [previous QEMU investigation](../../HOST-VERIFY.md). Run in the board checkout with Windows QEMU and 7-Zip installed.
+The stock UniXNU app loads `EFI/UniXNU/unixnu.toml`. This lab config starts `Nx769jSelector.efi` from the FAT volume. The selector uses `selector.toml` and the loader protocol already installed by DarwinBoot. The normal board build retains its original packaging. The selector draws a phone and terminal icon with GOP, highlights the current row, and reports the resolution, loader protocol version, last key and selected boot arguments. Firmware and loader messages also go to the serial log.
+
+Volume Up and Volume Down move the highlight. Power selects the entry. Selecting UniXNU opens a confirmation prompt. Power confirms and a volume key cancels. The selector accepts EFI Up/Down or Volume Up/Down scan codes. Enter and the EFI Suspend scan code confirm. Actual button events from the phone's DXE input driver require hardware observation. Holding a key or sending it during the confirmation debounce does not substitute for a second press.
+
+Build on the macOS builder from the pinned UniXNU checkout and its Mu Basecore feed. Set `UNIXNU_EDK2` to the absolute path of the prepared feed and put LLVM and LLD on `PATH`.
+
+```sh
+bash firmware/menu/build-selector.sh /path/to/UniXNU /path/to/output
+```
+
+Copy `Nx769jSelector.efi` to `out/qemu/menu64-lab/` on the Windows host or pass `--selector PATH` to the verifier. It uses the corrected FAT volume and board firmware from the [previous QEMU investigation](../../HOST-VERIFY.md). Windows QEMU and 7-Zip supply the emulator and unpacking tools.
 
 ```powershell
 uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/verify-menu64-payload.py
+uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/verify-menu64-payload.py --preview
 ```
 
-The verifier writes `payload64-lab.img` and `qemu64-esp.img` under `out/qemu/menu64-lab/`. The second image adds the fallback EFI application and DarwinBoot driver for QEMU. Both contain the same menu entries and XNU inputs. The VM receives only this read-only ESP and private variable storage. `-no-reboot` makes a guest reset end the run so the log captures the selection. A virtual keyboard is present in both runs. Neither the phone's physical keys nor its stock ABL participate in this test.
+The verifier writes the 64 MiB FAT initrd `payload64-lab.img` and a separate bootable QEMU ESP `qemu64-esp.img`. The VM sees a read-only ESP, a private variable store and a virtual USB keyboard. The preview uses the arrow keys and Enter. Reset closes the session. No phone connection is involved.
 
-On 2026-12-10 `default.log` showed `timeout, booting default 0`, the `android` entry and `action: reset`. `xnu.log` showed `confirmed 'xnu' choice 0` and `inputs validated; exiting boot services`. The host kernel remained the existing, uninstrumented 20F66 candidate. This run observed the loader checkpoint. The entry-and-halt probe remains a hardware qualification item.
+On 2026-12-11 the 800 by 600 GOP reported loader v2. An eight-second timeout and a manual selection after navigating down and up both selected HyperOS 4 and requested reset. Selecting UniXNU and pressing Enter twice reached `inputs validated; exiting boot services`. The verifier captured `android.png` and `xnu.png` from the GOP framebuffer and produced `default.log`, `android.log` and `xnu.log`. The board's early XNU entry marker, physical buttons and return to stock ABL remain hardware checkpoints.
 
 | File in the verified run | SHA-256 |
 | --- | --- |
-| `payload64-lab.img` | `7851d1ae208a572855787750ee58ab93586652565f0fbef719d943c483f12ba3` |
-| `qemu64-esp.img` | `20e84859ccf2787ac521731bed1e737396a80f1f428180d07235d4725de3c56c` |
-| Menu fixture | `409cda34da5b4173a42d7393882082359e2d4d6609c977301698201bc3158749` |
+| `payload64-lab.img` | `6256b9fb4adf7a5b6fabc80f6b43b73b0ca35802837e12958dab0a161eac2a93` |
+| `qemu64-esp.img` | `b3b2aabceb1dd2e58a1cc5ef494ab53d9b51ed20d4983fde128e9b0b338ae7b8` |
+| `Nx769jSelector.efi` | `660ab18357d6662b1bd7c4f67ed069ec615305704b483086a168f68383ec3c02` |
 
 FAT timestamps can change between runs. The verifier compares file contents after repacking.

@@ -1,0 +1,12 @@
+version = 1
+[boot]
+default = "selector"
+timeout = 0
+fallback_timeout = 0
+[kits]
+autoload = false
+[[entry]]
+id = "selector"
+title = "System selector"
+type = "efi"
+path = "Nx769jSelector.efi"

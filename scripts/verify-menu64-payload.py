@@ -51,32 +51,48 @@ def add_qemu_drivers(stage, args):
         config.write(b'\n[[driver]]\npath = "Payloads/DarwinBoot.efi"\n')
 
 
+def vm_command(image, qemu, variables):
+    shutil.copyfile(qemu / 'share/edk2-arm-vars.fd', variables)
+    return [qemu / 'qemu-system-aarch64.exe', '-M', 'virt', '-accel', 'tcg', '-cpu', 'cortex-a72',
+            '-m', '4G', '-smp', '2', '-drive', f'if=pflash,format=raw,readonly=on,file={qemu}/share/edk2-aarch64-code.fd',
+            '-drive', f'if=pflash,format=raw,file={variables}', '-drive', f'if=none,id=esp,format=raw,readonly=on,file={image}',
+            '-device', 'virtio-blk-pci,drive=esp', '-device', 'ramfb', '-device', 'qemu-xhci', '-device', 'usb-kbd',
+            '-nic', 'none', '-no-reboot']
+
+
 def exercise(image, qemu, work, branch):
     log = work / f'{branch}.log'
-    variables = work / f'{branch}.fd'
-    shutil.copyfile(qemu / 'share/edk2-arm-vars.fd', variables)
-    command = [qemu / 'qemu-system-aarch64.exe', '-M', 'virt', '-accel', 'tcg', '-cpu', 'cortex-a72',
-               '-m', '4G', '-smp', '2', '-drive', f'if=pflash,format=raw,readonly=on,file={qemu}/share/edk2-aarch64-code.fd',
-               '-drive', f'if=pflash,format=raw,file={variables}', '-drive', f'if=none,id=esp,format=raw,readonly=on,file={image}',
-               '-device', 'virtio-blk-pci,drive=esp', '-device', 'ramfb', '-device', 'qemu-xhci', '-device', 'usb-kbd',
-               '-nic', 'none', '-display', 'none', '-serial', f'file:{log}', '-monitor', 'stdio', '-no-reboot']
+    command = vm_command(image, qemu, work / f'{branch}.fd')
+    command += ['-display', 'none', '-serial', f'file:{log}', '-monitor', 'stdio']
     end_marker = b'inputs validated; exiting boot services'
-    selected = confirmed = False
+    # Each key waits for the preceding log event. A direction key cancels the timer.
+    keys = [('menu: shown 2 entries', 'down'), ('menu: focus xnu', 'up'),
+            ('menu: focus android', 'down' if branch == 'xnu' else 'ret')]
+    if branch == 'xnu':
+        keys += [('menu: focus xnu', 'ret'), ('menu: enter, booting 1', 'ret')]
+    cursor = 0
+    screenshot = work / f'{branch}.png'
+    image_saved = False
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
         try:
             deadline = time.monotonic() + 60
             while vm.poll() is None and time.monotonic() < deadline:
                 data = log.read_bytes() if log.exists() else b''
-                if branch == 'xnu' and not selected and b'menu: shown 2 entries' in data:
-                    vm.stdin.write(b'sendkey 2\n')
-                    vm.stdin.flush()
-                    selected = True
-                if selected and not confirmed and b'booting 1' in data:
-                    # The confirmation dialog drains keystrokes during its first 500 ms.
-                    time.sleep(1.5)
-                    vm.stdin.write(b'sendkey ret\n')
-                    vm.stdin.flush()
-                    confirmed = True
+                if branch != 'default' and keys:
+                    event, key = keys[0]
+                    index = data.find(event.encode(), cursor)
+                    if index != -1:
+                        if event == 'menu: enter, booting 1':
+                            time.sleep(1.5)  # The confirmation dialog drains queued keys.
+                        if not image_saved and ((branch == 'xnu' and event == 'menu: focus xnu') or
+                                                (branch == 'android' and event == 'menu: focus android')):
+                            time.sleep(0.3)
+                            vm.stdin.write(f'screendump "{screenshot.as_posix()}" -f png\n'.encode())
+                            image_saved = True
+                        vm.stdin.write(f'sendkey {key}\n'.encode())
+                        vm.stdin.flush()
+                        cursor = index + len(event)
+                        keys.pop(0)
                 if branch == 'xnu' and end_marker in data:
                     break
                 time.sleep(0.1)
@@ -87,23 +103,40 @@ def exercise(image, qemu, work, branch):
             vm.wait(timeout=10)
     data = log.read_bytes() if log.exists() else b''
     required = [b"menu: shown 2 entries, default 0 'android'", b'timeout 8000 ms']
+    required += [b"boot: entry 'selector'", b'selector.toml', b'GOP 800x600  /  Loader v2']
     if branch == 'default':
         required += [b'menu: timeout', b"boot: entry 'android'", b'action: reset']
+    elif branch == 'android':
+        required += [b'menu: focus xnu', b'menu: focus android', b'menu: enter, booting 0', b'action: reset']
     else:
         required += [b"menu: confirmed 'xnu'", b"boot: entry 'xnu'", end_marker]
-    if any(marker not in data for marker in required) or (branch == 'default' and not exited_on_reset):
+    if any(marker not in data for marker in required) or (branch != 'xnu' and not exited_on_reset):
         raise RuntimeError(f'{branch} did not reach the expected state:\n{data[-1200:].decode(errors="replace")}')
-    return log
+    if branch != 'default' and (keys or not screenshot.is_file() or not screenshot.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')):
+        raise RuntimeError(f'Missing navigation evidence for {branch}')
+    return [log] if branch == 'default' else [log, screenshot]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--preview', action='store_true', help='Show the previously verified ESP in a QEMU window')
     parser.add_argument('--source', type=Path, default=ROOT / 'out/qemu/host-investigation/payload-fixed.img')
     parser.add_argument('--fd', type=Path, default=ROOT / 'out/nx769j/SILICIUM_UEFI.fd')
+    parser.add_argument('--selector', type=Path, default=ROOT / 'out/qemu/menu64-lab/Nx769jSelector.efi')
     parser.add_argument('--out', type=Path, default=ROOT / 'out/qemu/menu64-lab')
     parser.add_argument('--qemu', type=Path, default=Path(r'C:\Program Files\qemu'))
     parser.add_argument('--seven-zip', type=Path, default=Path(r'C:\Program Files\7-Zip\7z.exe'))
     args = parser.parse_args()
+    if args.preview:
+        image = args.out.resolve() / 'qemu64-esp.img'
+        if not image.is_file():
+            parser.error('Build the host test image before running the preview')
+        with tempfile.TemporaryDirectory() as temp:
+            subprocess.run(vm_command(image, args.qemu, Path(temp) / 'vars.fd') +
+                           ['-display', 'sdl', '-serial', 'stdio', '-monitor', 'none'], check=True)
+        return
+    if not args.selector.is_file():
+        parser.error('Build Nx769jSelector.efi with firmware/menu/build-selector.sh and pass --selector')
     if hashlib.sha256(args.source.read_bytes()).hexdigest() != INPUT_SHA256:
         parser.error('Expected the corrected 20F66 FAT image listed in docs/HOST-VERIFY.md')
     args.out.mkdir(parents=True, exist_ok=True)
@@ -112,13 +145,17 @@ def main():
         stage = work / 'stage'
         subprocess.run([args.seven_zip, 'x', '-y', '-tFAT', '-o' + str(stage), args.source],
                        stdout=subprocess.DEVNULL, check=True)
-        shutil.copyfile(MENU, stage / 'EFI/UniXNU/unixnu.toml')
+        package = stage / 'EFI/UniXNU'
+        shutil.copyfile(args.selector, package / 'Nx769jSelector.efi')
+        shutil.copyfile(MENU, package / 'selector.toml')
+        shutil.copyfile(ROOT / 'firmware/menu/bootstrap.toml', package / 'unixnu.toml')
         payload = work / 'payload64-lab.img'
         write_volume(stage, payload)
         add_qemu_drivers(stage, args)
         esp = work / 'qemu64-esp.img'
         write_volume(stage, esp)
-        logs = [exercise(esp, args.qemu, work, branch) for branch in ('default', 'xnu')]
+        logs = [item for branch in ('default', 'android', 'xnu')
+                for item in exercise(esp, args.qemu, work, branch)]
         for path in [payload, esp, *logs]:
             path.replace(args.out / path.name)
             print(args.out / path.name)

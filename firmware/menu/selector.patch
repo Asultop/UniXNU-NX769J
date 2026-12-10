@@ -1,0 +1,175 @@
+--- a/UniXNUPkg/UniXNUPkg.dec
++++ b/UniXNUPkg/UniXNUPkg.dec
+@@ -42,7 +42,7 @@
+   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDebugLevel|0x00000040|UINT32|0x00000001
+
+   ## Path of the configuration file on every scanned volume.
+-  gUniXNUPkgTokenSpaceGuid.PcdUniXNUConfigPath|L"\\EFI\\UniXNU\\unixnu.toml"|VOID*|0x00000002
++  gUniXNUPkgTokenSpaceGuid.PcdUniXNUConfigPath|L"\\EFI\\UniXNU\\selector.toml"|VOID*|0x00000002
+
+   ## FV file name (GUID) of the UniXNU application that UniXNUDxe
+   #  registers as a boot option. Defaults to UniXNU.inf's FILE_GUID.
+--- a/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -77,7 +77,7 @@
+       (UINT32)((RemainingMs + 999) / 1000)
+       );
+   } else {
+-    UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
++    UnicodeSPrint (Line, sizeof (Line), L"Timer paused");
+   }
+
+   UniXNUUiDrawStatus (Ui, 0, Line);
+@@ -96,6 +96,7 @@
+   UINTN          EventCount;
+   UINTN          Signaled;
+   EFI_INPUT_KEY  Key;
++  CHAR16         KeyStatus[64];
+   UINTN          Selected;
+   UINTN          Previous;
+   UINTN          Index;
+@@ -120,9 +121,7 @@
+   }
+
+   RotateMs = Config->RotateSeconds * 1000;
+-  if (!HasInput && (RotateMs == 0)) {
+-    RotateMs = DEFAULT_ROTATE_SEC * 1000;
+-  }
++
+
+   UniXNUUiDrawFrame (Ui, Config);
+   for (Index = 0; Index < Count; Index++) {
+@@ -132,8 +131,8 @@
+   UniXNUUiDrawStatus (
+     Ui,
+     1,
+-    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
+-             : L"No input device: the default entry boots when the timer ends"
++    HasInput ? L"Vol+ Up    Vol- Down    Power Confirm"
++             : L"No keys detected. Waiting for HyperOS."
+     );
+   if (Ui->Notice[0] != L'\0') {
+     UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
+@@ -206,6 +205,9 @@
+         continue;
+       }
+
++      UnicodeSPrint (KeyStatus, sizeof (KeyStatus), L"Input  scan 0x%x  char 0x%x", Key.ScanCode, Key.UnicodeChar);
++      UniXNUUiDrawStatus (Ui, 2, KeyStatus);
++      UniXNULog ("input: scan=0x%x unicode=0x%x", Key.ScanCode, Key.UnicodeChar);
+       if (!UserActive) {
+         //
+         // The first key takes over: no more countdown or rotation, and the
+@@ -216,9 +218,9 @@
+         Selected    = Config->DefaultIndex;
+       }
+
+-      if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {
++      if (((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_VOLUME_UP)) || (Key.UnicodeChar == L'k')) {
+         Selected = (Selected + Count - 1) % Count;
+-      } else if ((Key.ScanCode == SCAN_DOWN) || (Key.UnicodeChar == L'j')) {
++      } else if (((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_VOLUME_DOWN)) || (Key.UnicodeChar == L'j')) {
+         Selected = (Selected + 1) % Count;
+       } else if (Key.ScanCode == SCAN_HOME) {
+         Selected = 0;
+@@ -237,6 +239,7 @@
+     }
+
+     if (Selected != Previous) {
++      UniXNULog ("menu: focus %a", Config->Entries[Selected].Id);
+       UniXNUUiDrawEntry (Ui, Config, Previous, FALSE);
+       UniXNUUiDrawEntry (Ui, Config, Selected, TRUE);
+     }
+@@ -428,7 +431,7 @@
+
+   UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
+   UniXNUUiDrawStatus (Ui, 0, Line);
+-  UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Volume keys: choose     Power key: confirm" : L"Power key = confirm     any other key = cancel");
++  UniXNUUiDrawStatus (Ui, 2, Items > 0 ? L"Volume keys: choose     Power key: confirm" : L"Power to start    Volume to cancel");
+
+   //
+   // The press that chose the entry, and anything typed since, must not answer the question.
+@@ -454,18 +457,18 @@
+     }
+
+     if (Items > 0) {
+-      if (Key.ScanCode == SCAN_UP) {
++      if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_VOLUME_UP)) {
+         Shown = (Shown + Items - 1) % Items;
+         continue;
+       }
+
+-      if (Key.ScanCode == SCAN_DOWN) {
++      if ((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_VOLUME_DOWN)) {
+         Shown = (Shown + 1) % Items;
+         continue;
+       }
+     }
+
+-    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
++    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) || (Key.ScanCode == SCAN_SUSPEND)) {
+       if (Items > 0) {
+         if (Shown + 1 == Items) {
+           return FALSE;
+--- a/UniXNUPkg/Library/UniXNULib/UiOcLike.c
++++ b/UniXNUPkg/Library/UniXNULib/UiOcLike.c
+@@ -1036,6 +1036,8 @@
+     Ui->Scale  = (Config->Scale > 0) ? Config->Scale : MAX ((UINTN)2, Ui->Height / 360);
+   }
+ }
++
++#include "Nx769jMenu.inc"
+
+ VOID
+ UniXNUUiOcLikeDrawFrame (
+@@ -1087,6 +1089,14 @@
+   if (Ui->Mode != UniXNUUiGraphics) {
+     return;
+   }
++  mNxMenu = (Config->EntryCount == 2) && (Ui->Width >= 340) && (Ui->Height >= 245) &&
++            (Config->Entries[0].Action == UniXNUActionReset) && (Config->Entries[1].Type == UniXNUEntryXnu);
++  if (mNxMenu) {
++    mNxUnit = MAX ((UINTN)1, MIN (Ui->Width / 340, Ui->Height / 245));
++    NxFrame (Ui);
++    return;
++  }
++
+
+   Cw      = UNIXNU_OC_GLYPH_WIDTH * Ui->Scale;
+   Ch      = UNIXNU_OC_GLYPH_HEIGHT * Ui->Scale;
+@@ -1308,6 +1318,10 @@
+   CHAR16                         NumBuf[16];
+   CHAR16                         Fit[TEXT_FIT_MAX + 1];
+
++  if (mNxMenu && Index < 2) {
++    NxEntry (Ui, Config, Index, Selected);
++    return;
++  }
+   if (Index >= Ui->VisibleRows) {
+     return;
+   }
+@@ -1386,6 +1400,10 @@
+   UINTN   RightW;
+   CHAR16  Fit[TEXT_FIT_MAX + 1];
+
++  if (mNxMenu && Line < STATUS_LINES) {
++    NxStatus (Ui, Line, Text);
++    return;
++  }
+   if (Line >= STATUS_LINES) {
+     return;
+   }
+--- a/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -154,6 +154,11 @@
+       continue;
+     }
+
++    if (BootCopy.Type == UniXNUEntryXnu) {
++      UniXNUUiDrawStatus (&Ui, 0, L"Starting DarwinBoot");
++      UniXNUUiDrawStatus (&Ui, 1, BootCopy.Path);
++      UniXNUUiDrawStatus (&Ui, 2, BootCopy.Args != NULL ? BootCopy.Args : L"");
++    }
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+       return EFI_SUCCESS;

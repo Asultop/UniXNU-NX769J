@@ -3,18 +3,20 @@ version = 1
 default = "android"
 timeout = 8
 fallback_timeout = 8
+[ui]
+theme = "oc-like"
 [kits]
 autoload = false
 [[entry]]
 id = "android"
-title = "HyperOS 4 (one-shot reset)"
+title = "HyperOS 4"
 type = "action"
 action = "reset"
 [[entry]]
 id = "xnu"
-title = "UniXNU (iOS 16.5 kernel probe)"
+title = "UniXNU"
 type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
 args = "-v serial=3"
-confirm = "Start the XNU entry test?"
+confirm = "Start the iOS 16.5 kernel probe?"
