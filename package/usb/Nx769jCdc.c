@@ -20,7 +20,7 @@ static unsigned active, busy, line_size;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
 static volatile uint32_t *usb2_refclk;
-static uint32_t inherited_refclk;
+static uint32_t inherited_refclk, inherited_phy_reset;
 static uint64_t counter_hz;
 /* Last completed check for the panic screen, including failures before enumeration. */
 volatile uint32_t nx769j_cdc_stage;
@@ -181,9 +181,34 @@ static int prepare_refclk(void)
     return (nx769j_cdc_smmu[1] & CLKREF_ENABLE) != 0;
 }
 
+/* GCC_QUSB2PHY_PRIM_BCR bit 0 is active high. Preserve a running PHY. */
+#define PHY_RESET_ASSERTED 1u
+_Static_assert(QUD_OFFSET_OK(QUSB2PHY_PRIM_BCR, QUD_GCC_BYTES), "USB2 reset outside GCC mapping");
+
+static volatile uint32_t *usb2_reset_reg(void)
+{
+    return (volatile uint32_t *)(gcc + QUSB2PHY_PRIM_BCR);
+}
+
+static int release_usb2_reset(void)
+{
+    volatile uint32_t *reg = usb2_reset_reg();
+    inherited_phy_reset = *reg;
+    if (inherited_phy_reset & PHY_RESET_ASSERTED) {
+        /* msm_eusb2_phy_reset holds reset for 100-150 us with ref_clk on. */
+        delay_us(NULL, 100);
+        *reg &= ~PHY_RESET_ASSERTED;
+        barrier(NULL);
+    }
+    nx769j_cdc_stage = 0x508;
+    nx769j_cdc_smmu[0] = inherited_phy_reset;
+    nx769j_cdc_smmu[1] = *reg;
+    return !(nx769j_cdc_smmu[1] & PHY_RESET_ASSERTED);
+}
+
 static int prepare_usb2(void)
 {
-    if (!prepare_refclk()) return 0;
+    if (!prepare_refclk() || !release_usb2_reset()) return 0;
     nx769j_cdc_stage = 0x505;
     qscratch = (void *)ml_io_map(QUD_DWC3_BASE + 0xf8800, 0x400);
     if (!qscratch) return 0;
@@ -206,6 +231,10 @@ static void restore_usb2(void)
         if ((qscratch[ScratchClock] ^ saved_clock) & (PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW | PIPE_UTMI_DISABLE))
             switch_pipe_clock(saved_clock);
     }
+    if (inherited_phy_reset & PHY_RESET_ASSERTED) {
+        *usb2_reset_reg() |= PHY_RESET_ASSERTED;
+        barrier(NULL);
+    }
     if (usb2_refclk && !(inherited_refclk & CLKREF_ENABLE)) {
         *usb2_refclk &= ~CLKREF_ENABLE;
         barrier(NULL);
@@ -217,9 +246,9 @@ static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t 
 {
     if (event == DWC3_TRACE_TIMEOUT && (a == DWC3_DSTS || a == DWC3_DCTL) && qscratch) {
         init_timeout = a == DWC3_DSTS ? 0x6c1 : 0x6c2;
-        nx769j_cdc_smmu[0] = inherited_refclk;
-        nx769j_cdc_smmu[1] = *usb2_refclk;
-        read_resource(NULL, QUD_GCC_BASE + QUSB2PHY_PRIM_BCR, &nx769j_cdc_smmu[2]);
+        nx769j_cdc_smmu[0] = inherited_phy_reset;
+        nx769j_cdc_smmu[1] = *usb2_reset_reg();
+        nx769j_cdc_smmu[2] = *usb2_refclk;
         nx769j_cdc_smmu[3] = b;
         nx769j_cdc_smmu[4] = read_core(NULL, DWC3_GUSB2PHYCFG(0));
         nx769j_cdc_smmu[5] = read_core(NULL, DWC3_GUSB3PIPECTL(0));

@@ -52,18 +52,20 @@
          data[file_offset(load):file_offset(load) + len(code)] = code
 --- a/scripts/xnu-panic-screen.c
 +++ b/scripts/xnu-panic-screen.c
-@@ -252,3 +252,30 @@
+@@ -252,3 +252,32 @@
      g.log = (u8 *)PANIC_TEXT;
    }
 +#ifdef NX769J_CDC_PANIC
 +  hex (&g, "cdc=", *(volatile const u32 *)NX769J_CDC_STAGE);
 +#ifdef NX769J_CDC_SMMU
 +  u32 stage = *(volatile const u32 *)NX769J_CDC_STAGE;
-+  if (stage == 0x507 || stage == 0x6c1 || stage == 0x6c2) {
++  if (stage == 0x507 || stage == 0x508 || stage == 0x6c1 || stage == 0x6c2) {
 +    const volatile u32 *regs = (const volatile u32 *)NX769J_CDC_SMMU;
-+    hex (&g, "\nref0=", regs[0]); hex (&g, " ref1=", regs[1]);
-+    if (stage != 0x507) {
-+      hex (&g, "\nbcr=", regs[2]); hex (&g, " wait=", regs[3]);
++    int ref = stage == 0x507;
++    hex (&g, ref ? "\nref0=" : "\nbcr0=", regs[0]);
++    hex (&g, ref ? " ref1=" : " bcr1=", regs[1]);
++    if (stage == 0x6c1 || stage == 0x6c2) {
++      hex (&g, "\nref=", regs[2]); hex (&g, " wait=", regs[3]);
 +      hex (&g, "\nu2=", regs[4]); hex (&g, " u3=", regs[5]);
 +    }
 +  } else if (stage == 0x409 || stage == 0xd01 || (stage >> 16) == 1) {
@@ -83,7 +85,7 @@
 +  put (&g, '\n');
 +#endif
    format (&g, fmt, args);
-@@ -279,5 +306,8 @@
+@@ -279,5 +308,8 @@
    mark[0] = 0xC0FFEE11u;
    mark[1] = 0x5CEEDA7Au;
    __asm__ volatile ("dsb sy");

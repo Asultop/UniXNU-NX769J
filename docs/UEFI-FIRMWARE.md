@@ -511,6 +511,30 @@ observations. The full `vendor_boot_a` readback SHA-256 was
 Windows observed the EDL disconnect after reset. The 60-second capture ended
 with zero bytes and no matching USB serial port.
 
+The owner reported `cdc=6c2 ref0=0 ref1=1 bcr=1 wait=40f00000 u2=102400
+u3=30c1002`. The USB2 reference gate accepted the enable request. The
+primary USB2 PHY block reset was asserted when DCTL.CSFTRST timed out.
+
+### CDC revision 12 on NX769J
+
+After requesting the reference clock, the kernel reads GCC_QUSB2PHY_PRIM_BCR
+at GCC offset `0x12000`. If bit 0 is asserted, it holds reset for 100 us and
+clears that bit before switching QSCRATCH to UTMI. An already released PHY
+continues running. The driver restores an inherited asserted reset on failure
+only when the controller is halted and DCTL has no pending device reset.
+
+`0x508` reports a failed reset release. At that stage `bcr0` and `bcr1`
+show the values before and immediately after the request. At `0x6c1` or
+`0x6c2`, `bcr1` is sampled again at timeout alongside `ref`, `wait`, `u2`
+and `u3`.
+
+The handset displayed `NX769J CDC controller start=0` as its last visible
+line. DWC3 initialization and the RUN_STOP write completed. About 30 seconds
+after EDL disconnected, Windows reported `USB\DEVICE_DESCRIPTOR_FAILURE`
+(Code 43, placeholder `0000:0002`) on the same hub port. The CDC capture
+ended with zero bytes. The `vendor_boot_a` readback was
+`d954ba1ea24717bbc0f47d7f1541d0691ef5cad82fa18596ade27f3af8aadb72`.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
