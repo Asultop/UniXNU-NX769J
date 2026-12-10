@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build the pinned SoftwareAES component with the NX769J selector fallback.
+"""Build the selected SoftwareAES revision for NX769J.
 
-The fallback treats selected hardware-key requests as ordinary software AES
+The legacy fallback treats selected hardware-key requests as ordinary software AES
 using the bytes supplied by the caller. It has no SEP or hardware-key security
 and must not be used to protect sensitive data. The source checkout stays
 unchanged: the patch applies only to build/software-aes/source.
@@ -9,6 +9,7 @@ unchanged: the patch applies only to build/software-aes/source.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -25,6 +26,10 @@ SOURCE_DIR = OUT / 'source'
 OBJECT = OUT / 'NativeAES.o'
 ARCHIVE = OUT / 'libSoftwareAES.a'
 RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+
+# NativeAES.cpp blob digests for the device lock and the reviewed catalog source.
+LOCK_SOURCE = 'e05761b7c7a5077f695a108b522cc5b4b77ffc65be7c1ddf731fa37168499f22'
+CATALOG_SOURCE = '84ff85ab76455324126b7c1e2016c2f9e843a6130426abaecb58de0dbb808a5c'
 
 
 def fail(message: str) -> None:
@@ -74,6 +79,13 @@ def main() -> int:
     source = COMPONENT / 'NativeAES.cpp'
     if not source.is_file():
         fail(f'missing {source}; fetch the pinned SoftwareAES component first')
+    # This catalog revision handles the board nonce selector itself. Use its
+    # normal build command and retain its refusal of unsupported selectors.
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    if digest == CATALOG_SOURCE:
+        return subprocess.call([sys.executable, str(ROOT / 'scripts/build-arm-driver.py'), 'SoftwareAES'])
+    if digest != LOCK_SOURCE:
+        fail(f'unrecognized NativeAES.cpp SHA-256 {digest}. Check the selected SoftwareAES checkout.')
     if not PATCH.is_file():
         fail(f'missing {PATCH}')
     if not RECIPE.is_file():

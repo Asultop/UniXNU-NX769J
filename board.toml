@@ -112,8 +112,8 @@ config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "
 # once the shared series are rebased, and delete the duplicated copies here.
 patch_series = ["device:patches/xnu/series"]
 
-# The pinned component does not handle AppleImage4's hardware-key selectors.
-# Build a patched copy from the pinned source; never modify the fetched checkout.
+# The board builder adapts the older lock revision on a copy. It delegates to
+# the catalog recipe when the selected source handles the nonce selector itself.
 [kernel.embedded_components]
 SoftwareAES = "build-nx769j-software-aes.py"
 
