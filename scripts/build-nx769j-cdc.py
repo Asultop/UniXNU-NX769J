@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from kernel_target import check_object
+from nx769j_edl_image import check_edl_text
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
@@ -30,7 +31,10 @@ def build(record, sources, out):
             else:
                 command.append(str(sources / (name + '.c')) if arg == record['file'] else arg)
         subprocess.run(command, cwd=record['directory'], check=True)
-        check_object(obj.read_bytes(), name)
+        data = obj.read_bytes()
+        check_object(data, name)
+        if name == 'Nx769jCdc':
+            check_edl_text(data)
         objects.append(obj)
     archive = out / 'libNX769JCdc.a'
     subprocess.run(['xcrun', 'libtool', '-static', '-o', str(archive), *objects], check=True)

@@ -65,11 +65,18 @@ static int read_resource(void *cookie, QUSB_U64 address, QUSB_U32 *value)
 }
 
 static void barrier(void *cookie) { __asm__ volatile("dsb sy" ::: "memory"); }
+static uint64_t counter_ticks(void)
+{
+    uint64_t value;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value));
+    return value;
+}
+
 static void delay_us(void *cookie, uint32_t usec)
 {
-    uint64_t start, now, ticks = (counter_hz * usec + 999999) / 1000000;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(start));
-    do { __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now)); } while (now - start < ticks);
+    uint64_t start = counter_ticks();
+    uint64_t ticks = (counter_hz * usec + 999999) / 1000000;
+    while (counter_ticks() - start < ticks) {}
 }
 
 static void sync_dma(void *cookie, void *ptr, size_t bytes, enum dwc3_sync_direction dir)
@@ -350,13 +357,6 @@ static void log_enumeration(const char *phase)
            last_setup, state.active_endpoints, state.failed);
 }
 
-static uint64_t counter_ticks(void)
-{
-    uint64_t value;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
-    return value;
-}
-
 static void worker(void *unused, wait_result_t result)
 {
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
@@ -378,10 +378,16 @@ static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, 
         register uint64_t x2 __asm__("x2") = arg2, x3 __asm__("x3") = arg3;
         register uint64_t x4 __asm__("x4") = 0, x5 __asm__("x5") = 0;
         register uint64_t x6 __asm__("x6") = resume, x7 __asm__("x7") = 0;
-        __asm__ volatile("dsb sy; smc #0; isb" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+        __asm__ volatile("dsb sy\n\tsmc #0\n\tisb" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
                          "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7) ::
                          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
-        if ((fid >> 24) != 0xc2 || x0 != 1) return (struct nx_edl_result){(int32_t)x0, x1};
+        if ((fid >> 24) != 0xc2 || x0 != 1) {
+            char trace[] = "\r\nNX769J EDL SMC 0000000000000000 0000000000000000\r\n";
+            nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC ") - 1, fid);
+            nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC 0000000000000000 ") - 1, x0);
+            dwc3_queue(dev, trace, sizeof(trace) - 1);
+            return (struct nx_edl_result){(int32_t)x0, x1};
+        }
         function = x0;
         resume = x6;
     }
@@ -418,8 +424,10 @@ static void panic_edl_console(void)
                 enum nx_edl_request request = nx_edl_byte(&input, bytes[i]);
                 if (request == NX_EDL_PREPARE) {
                     char line[] = "\r\nNX769J EDL READY 0000000000000000\r\n";
-                    offered = counter_ticks();
-                    input.challenge = offered | 1;
+                    if (!input.challenge) {
+                        offered = counter_ticks();
+                        input.challenge = offered | 1;
+                    }
                     nx_edl_hex(line + sizeof("\r\nNX769J EDL READY ") - 1, input.challenge);
                     dwc3_queue(dev, line, sizeof(line) - 1);
                 } else if (request == NX_EDL_GO) {

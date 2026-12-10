@@ -91,6 +91,9 @@ def request_edl(port_name=None, timeout=45):
                     readable = False
                 error = ERROR.search(received)
                 if error:
+                    calls = re.findall(rb'NX769J EDL SMC ([0-9a-f]{16}) ([0-9a-f]{16})\r\n', received)
+                    for fid, status in calls:
+                        print(f'SMC {fid.decode()} returned {status.decode()}', flush=True)
                     raise RuntimeError('Handset reported ' + error[1].decode('ascii'))
             if not readable:
                 time.sleep(0.15)

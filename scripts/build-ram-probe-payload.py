@@ -8,6 +8,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from nx769j_edl_image import check_edl_text
+
 ROOT = Path(__file__).resolve().parents[1]
 MENUS = ROOT / 'firmware/menu'
 ENTRY_HOLD = {
@@ -58,6 +60,8 @@ def main():
             content = source.read_bytes()
             if hashlib.sha256(content).hexdigest() != expected:
                 raise ValueError(f'Unexpected probe input: {source}')
+            if args.mode == 'kernel-cdc' and name == 'kernel.macho' and b'NX769J EDL READY ' in content:
+                check_edl_text(content)
             (payloads / name).write_bytes(content)
         shutil.copyfile(MENUS / menu, package / 'unixnu.toml')
         image = work / 'initrd.fat'

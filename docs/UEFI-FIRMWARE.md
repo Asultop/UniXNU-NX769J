@@ -661,6 +661,17 @@ PnP kept the console on USB location `1-2.2`. The built `Nx769jCdc.o` contains
 the barrier but no SMC instruction. The Darwin assembler treated the rest of
 the inline assembly line as a comment. No firmware query or reset occurred.
 
+### CDC reset instruction check (revision 17)
+
+The firmware-call wrapper and the virtual counter reader use separate assembly
+lines. The CDC archive build checks the ARM64 text section of its kernel
+object. FAT assembly checks the linked executable text of the EDL kernel too.
+Both checks rejected the revision 16 binaries. The packaged revision 17 kernel
+contains `dsb sy`, `smc #0`, `isb` in sequence and `isb` followed by a read of
+`CNTVCT_EL0`. A firmware failure now queues its function ID and raw return
+value for the sender. The 96 MiB candidate SHA-256 is
+`d78292958fe316225af225ba6c049452609ddb33e99ce74d2f9a776fdfb858bc`. The final FAT kernel and boot argument were read back on the host.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
