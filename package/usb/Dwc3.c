@@ -274,6 +274,7 @@ static int set_configuration(struct dwc3 *d, unsigned value)
 {
     if (value > 1) return -1;
     if (d->configured && end_noncontrol(d)) return -4;
+    rx_reset(d);
     d->configured = (uint8_t)value;
     d->dtr = 0;
     wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
@@ -315,6 +316,7 @@ static int setup_request(struct dwc3 *d)
     } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < 2 && length == 0) {
         ok = 1;
     } else if (s[0] == 0x21 && s[1] == 0x22 && index == 0 && length == 0 && value <= 3) {
+        if (d->dtr && !(value & 1)) rx_reset(d);
         d->dtr = (uint8_t)(value & 1);
         trace(d, DWC3_TRACE_READY, d->configured, d->dtr); ok = 1;
     } else if (s[0] == 0xa1 && s[1] == 0x21 && index == 0 && value == 0 && length == 7) {

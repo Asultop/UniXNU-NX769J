@@ -16,7 +16,7 @@ id = "xnu"
 title = "UniXNU - iOS 16.5 USB console"
 type = "xnu"
 path = "Payloads/kernel.macho"
-args = "-v debug=0x8 nx769j-cdc=1 nx769j-pmgr=1"
+args = "-v debug=0x8 nx769j-cdc=1 nx769j-pmgr=1 nx769j-panic-edl=1"
 
 [[entry]]
 id = "shutdown"

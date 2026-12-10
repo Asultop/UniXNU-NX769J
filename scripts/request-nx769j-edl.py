@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Request EDL from the panic console and verify a fresh Qualcomm USB attachment."""
+import argparse
+import re
+import sys
+import time
+
+import serial
+from serial.tools import list_ports
+
+CDC = (0x1209, 0x316D)
+EDL = (0x05C6, 0x9008)
+READY = re.compile(rb'(?:^|\n)NX769J EDL READY ([0-9a-f]{16})\r\n')
+ERROR = re.compile(rb'(?:^|\n)NX769J EDL ERROR ([A-Z0-9 ]+)\r\n')
+
+
+def identity(port):
+    return port.vid, port.pid
+
+
+def is_console(port):
+    if identity(port) != CDC:
+        return False
+    if port.serial_number == 'NX769J-20F66':
+        return True
+    if sys.platform == 'win32':
+        # pyserial can discard USB serial strings containing a hyphen. Match
+        # the PnP instance's PortName to the currently present CDC port.
+        import winreg
+        path = r'SYSTEM\CurrentControlSet\Enum\USB\VID_1209&PID_316D\NX769J-20F66\Device Parameters'
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                name, _ = winreg.QueryValueEx(key, 'PortName')
+            return name.casefold() == port.device.casefold()
+        except OSError:
+            return False
+    return False
+
+
+def location(port):
+    # pyserial can append a configuration/interface suffix to a USB port path.
+    return (port.location or '').split(':', 1)[0]
+
+
+def request_edl(port_name=None, timeout=45):
+    ports = list_ports.comports()
+    consoles = [p for p in ports if is_console(p)
+                and (not port_name or p.device.casefold() == port_name.casefold())]
+    if len(consoles) != 1:
+        raise RuntimeError('Expected one NX769J-20F66 panic console (1209:316d).')
+    target = consoles[0]
+    existing = {p.device for p in ports if identity(p) == EDL}
+    cable = location(target)
+    deadline = time.monotonic() + timeout
+    link = serial.Serial(baudrate=115200, timeout=0.15, write_timeout=2)
+    link.port = target.device
+    link.dtr = False
+    link.open()
+    try:
+        link.dtr = True
+        received = b''
+        next_query = 0
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_query:
+                link.write(b'NX769J EDL PREPARE\n')
+                next_query = now + 2
+            received = (received + link.read(min(max(link.in_waiting, 1), 4096)))[-8192:]
+            offer = READY.search(received)
+            if offer:
+                break
+        else:
+            raise RuntimeError('No panic EDL handshake before timeout. Check the image and release any capture handle.')
+        link.write(b'NX769J EDL GO ' + offer[1] + b'\n')
+        print(f'{target.device} accepted the handshake. Waiting for 05c6:9008.', flush=True)
+        received = b''
+        readable = True
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ports = list_ports.comports()
+            new = [p for p in ports if identity(p) == EDL and p.device not in existing]
+            same = [p for p in new if not cable or not location(p) or location(p) == cable]
+            gone = not any(is_console(p) for p in ports)
+            if gone and len(same) == 1 and (len(new) == 1 or (cable and location(same[0]) == cable)):
+                print(f'{same[0].device} 05c6:9008 appeared after the NX769J console detached.', flush=True)
+                return
+            if readable:
+                try:
+                    received = (received + link.read(min(max(link.in_waiting, 1), 4096)))[-8192:]
+                except serial.SerialException:
+                    readable = False
+                error = ERROR.search(received)
+                if error:
+                    raise RuntimeError('Handset reported ' + error[1].decode('ascii'))
+            if not readable:
+                time.sleep(0.15)
+        raise RuntimeError('EDL request sent, but a new matching 05c6:9008 attachment was not observed.')
+    finally:
+        link.close()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port', help='restrict the NX769J console to this COM port')
+    args = parser.parse_args()
+    try:
+        request_edl(args.port)
+    except (OSError, RuntimeError) as error:
+        sys.exit(str(error))

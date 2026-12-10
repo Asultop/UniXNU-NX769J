@@ -621,6 +621,46 @@ console does not consume the ring. Its panic hook polls for up to five seconds
 and the renderer then parks the CPU. A PC cannot request EDL through this
 revision after panic. Physical 9008 entry remains the tested recovery path.
 
+### CDC panic recovery on NX769J (revision 16)
+
+The `kernel-cdc` menu enables `nx769j-panic-edl=1`. Once the panic renderer
+hands over its message, the polling CPU continues serving USB while it owns the
+controller. This requires working CDC and an available poll owner at the time
+of panic. Earlier failures still require the hardware keys. The host can close
+the capture handle and reopen the same console later.
+
+After saving the panic log, run the following with Python and pyserial:
+
+```sh
+python scripts/request-nx769j-edl.py
+```
+
+The sender identifies `1209:316d` and serial `NX769J-20F66`. It requests a
+challenge, echoes it in a separate command and waits for the console to detach
+and a fresh `05c6:9008` attachment. It compares USB port locations when
+available. A USB reset, DTR drop, RX overflow or expired challenge invalidates
+the exchange. The device sends an acknowledgement before issuing the reset.
+Transport or firmware failures do not count as successful EDL entry.
+
+The HyperOS4 vendor ramdisk supplies `qcom-dload-mode.ko` (SHA-256
+`ef8c059376c273759479192b48f9de76639bc4274a2ca0fea6fbc62799a52c97`)
+and `qcom-scm.ko` (`e75d82354fcb7f13c2f97a18230d5ef6c74c331e69c2d24b51246f0b836fadee`).
+The first requests mode 1 for `edl` and sets the warm reboot flag. The second
+prefers the SCM boot service and falls back to secure I/O on the DT-selected
+mode register. The address resolves to `0x01fd9000` in the vendor DT. The
+board code checks `PSCI_FEATURES` for `SYSTEM_RESET2` and uses `SYSTEM_RESET`
+on firmware that reports it unsupported. If reset returns, the backend attempts
+to restore the old mode and reports the failing stage on the console. The
+command accepts no address, partition or user-supplied firmware argument.
+
+On NX769J, the 96 MiB `vendor_boot_a` readback matched revision 16
+(`d610aef5db9b0200b3c6908fcbd7ea2ea008c331e102ada730ed62e2a3311ad8`).
+COM7 captured 24,023 bytes through the AMFI panic. After the reader closed,
+the sender reopened COM7, exchanged the challenge and received `PSCI FEATURES`.
+PnP kept the console on USB location `1-2.2`. The built `Nx769jCdc.o` contains
+the barrier but no SMC instruction. The Darwin assembler treated the rest of
+the inline assembly line as a comment. No firmware query or reset occurred.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

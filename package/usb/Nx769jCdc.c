@@ -5,6 +5,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "Dwc3.h"
+#include "Nx769jEdl.h"
 #include "Dwc3Regs.h"
 #include "QcomUsbDmaDomain.h"
 
@@ -16,7 +17,7 @@ static uint8_t tables[QUSB_DOMAIN_PT_BYTES] __attribute__((aligned(QUSB_DOMAIN_P
 static QUSB_DOMAIN_LEASE domain;
 static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
 static volatile uint8_t *gcc, *usb, *smmu;
-static unsigned active, busy, line_size;
+static unsigned active, busy, line_size, panic_edl;
 static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
@@ -368,6 +369,70 @@ static void worker(void *unused, wait_result_t result)
     thread_terminate(current_thread());
 }
 
+/* SMCCC 1.x, including the Qualcomm interrupted-call continuation in x6. */
+static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+{
+    uint64_t function = fid, resume = 0;
+    for (unsigned attempt = 0; attempt < 64; attempt++) {
+        register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arg1;
+        register uint64_t x2 __asm__("x2") = arg2, x3 __asm__("x3") = arg3;
+        register uint64_t x4 __asm__("x4") = 0, x5 __asm__("x5") = 0;
+        register uint64_t x6 __asm__("x6") = resume, x7 __asm__("x7") = 0;
+        __asm__ volatile("dsb sy; smc #0; isb" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+                         "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7) ::
+                         "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+        if ((fid >> 24) != 0xc2 || x0 != 1) return (struct nx_edl_result){(int32_t)x0, x1};
+        function = x0;
+        resume = x6;
+    }
+    return (struct nx_edl_result){-1, 0};
+}
+
+/* Called with exclusive controller ownership. USB reset, DTR drop or lost
+ * bytes invalidate the exchange. RX has no command interpreter outside panic. */
+static void panic_edl_console(void)
+{
+    struct nx_edl_input input = {0};
+    uint8_t bytes[64];
+    uint32_t generation = dwc3_rx_generation(dev);
+    uint64_t overflow = dwc3_rx_overflow(dev), offered = 0;
+    int pending = 0;
+    while (dwc3_read(dev, bytes, sizeof(bytes))) {} /* Discard pre-panic data. */
+    while (poll_console() >= 0) {
+        if (!dwc3_ready(dev) || generation != dwc3_rx_generation(dev) || overflow != dwc3_rx_overflow(dev)) {
+            input = (struct nx_edl_input){0};
+            pending = 0;
+            generation = dwc3_rx_generation(dev);
+            overflow = dwc3_rx_overflow(dev);
+            while (dwc3_read(dev, bytes, sizeof(bytes))) {}
+        } else if (pending && !dwc3_queued(dev)) {
+            const char *failure = nx_edl_reset(edl_smc);
+            dwc3_queue(dev, "\r\nNX769J EDL ERROR ", sizeof("\r\nNX769J EDL ERROR ") - 1);
+            dwc3_queue(dev, failure, __builtin_strlen(failure));
+            dwc3_queue(dev, "\r\n", 2);
+            pending = 0;
+        } else if (!pending && DWC3_TX_BYTES - dwc3_queued(dev) >= 128) {
+            if (input.challenge && counter_ticks() - offered > counter_hz * 15) input.challenge = 0;
+            size_t count = dwc3_read(dev, bytes, sizeof(bytes));
+            for (size_t i = 0; i < count; i++) {
+                enum nx_edl_request request = nx_edl_byte(&input, bytes[i]);
+                if (request == NX_EDL_PREPARE) {
+                    char line[] = "\r\nNX769J EDL READY 0000000000000000\r\n";
+                    offered = counter_ticks();
+                    input.challenge = offered | 1;
+                    nx_edl_hex(line + sizeof("\r\nNX769J EDL READY ") - 1, input.challenge);
+                    dwc3_queue(dev, line, sizeof(line) - 1);
+                } else if (request == NX_EDL_GO) {
+                    dwc3_queue(dev, "\r\nNX769J EDL REQUESTED\r\n", sizeof("\r\nNX769J EDL REQUESTED\r\n") - 1);
+                    pending = 1;
+                    break;
+                }
+            }
+        }
+        delay_us(NULL, 100);
+    }
+}
+
 /* Called by the panic screen after it has rendered the message and frames.
  * Never wait for a lock held on an interrupted CPU or allocate in this path. */
 void nx769j_cdc_panic(const char *message, unsigned length)
@@ -379,6 +444,11 @@ void nx769j_cdc_panic(const char *message, unsigned length)
     clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
     do {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+            if (panic_edl) {
+                panic_edl_console();
+                __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+                return;
+            }
             int rc = poll_console();
             __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
             if (rc < 0) break;
@@ -401,6 +471,8 @@ void nx769j_cdc_start(void)
     }
     PE_parse_boot_argn("nx769j-fw", &nx769j_cdc_fw, sizeof(nx769j_cdc_fw));
     nx769j_cdc_stage = 0x100;
+    PE_parse_boot_argn("nx769j-panic-edl", &panic_edl, sizeof(panic_edl));
+    panic_edl = panic_edl == 1;
     gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);
     usb = (void *)ml_io_map(QUD_DWC3_BASE, 0x10000);
     QUSB_RESULT status = QcomUsbInspectInherited(read_resource, NULL, &state);
