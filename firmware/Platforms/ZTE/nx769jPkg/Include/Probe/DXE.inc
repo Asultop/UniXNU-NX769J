@@ -2,6 +2,9 @@
   INF MdeModulePkg/Core/Dxe/DxeMain.inf
   INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
   INF Binaries/nx769j/QcomPkg/Drivers/EnvDxe/EnvDxe.inf
+!if $(NX769J_CDC_HAL) == 1
+  INF Binaries/nx769j/QcomPkg/Drivers/HALIOMMUDxe/HALIOMMUDxe.inf
+!endif
   INF MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
   INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntimeDxe.inf
   INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf

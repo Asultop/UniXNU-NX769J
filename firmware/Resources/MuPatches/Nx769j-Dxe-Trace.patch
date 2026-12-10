@@ -1,13 +1,21 @@
-diff --git a/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c b/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
-index 4c9df94..66f07a5 100644
 --- a/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
 +++ b/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
-@@ -517,7 +517,9 @@ CoreDispatcher (
+@@ -517,7 +517,19 @@
            );
          ASSERT (DriverEntry->ImageHandle != NULL);
  
 +        DEBUG ((DEBUG_LOAD, "NX769J DXE start %g\n", &DriverEntry->FileName));
          Status = CoreStartImage (DriverEntry->ImageHandle, NULL, NULL);
++        // Preserve the actual HAL entry result for DarwinBoot's pre-exit probe.
++        {
++          STATIC EFI_GUID HalFile = { 0xd4d8946a, 0xd738, 0x53ad, { 0x83, 0x5f, 0x79, 0x17, 0x01, 0x32, 0x67, 0x9d } };
++          STATIC EFI_GUID ResultGuid = { 0x835c908a, 0xdaf1, 0x472f, { 0x89, 0x97, 0x3c, 0x7b, 0xd0, 0x76, 0x3a, 0x75 } };
++          STATIC EFI_STATUS HalResult;
++          if (CompareGuid (&DriverEntry->FileName, &HalFile)) {
++            HalResult = Status;
++            CoreInstallConfigurationTable (&ResultGuid, &HalResult);
++          }
++        }
 +        DEBUG ((DEBUG_LOAD, "NX769J DXE return %g %r\n", &DriverEntry->FileName, Status));
  
          REPORT_STATUS_CODE_WITH_EXTENDED_DATA (

@@ -9,19 +9,23 @@
 /* The owner read these registers on the handset. The valid slot index and
  * unrelated SID are synthetic because the panel reports aggregate counts. */
 #define HANDSET_ID0 0x4c017e6bu
-#define HANDSET_ID1 0x60000047u
 #define HANDSET_ID2 0x5111u
-#define HANDSET_CR0 0x240406u
+
+struct capture {
+    uint32_t id1, cr0;
+    unsigned extended;
+};
 
 static int read_register(void *cookie, QUSB_U64 address, QUSB_U32 *value)
 {
-    int extended = *(const int *)cookie;
+    const struct capture *boot = cookie;
+    unsigned extended = boot->extended;
     unsigned offset = (unsigned)(address - QUSB_SMMU_BASE);
     unsigned slots = HANDSET_ID0 & 255;
     switch (offset) {
-    case 0: *value = HANDSET_CR0 | (extended << 3); return 1;
+    case 0: *value = boot->cr0 | (extended << 3); return 1;
     case 0x20: *value = HANDSET_ID0 | (extended << 8); return 1;
-    case 0x24: *value = HANDSET_ID1; return 1;
+    case 0x24: *value = boot->id1; return 1;
     case 0x28: *value = HANDSET_ID2; return 1;
     case 0x3c: *value = 0; return 1;
     }
@@ -38,9 +42,15 @@ static int read_register(void *cookie, QUSB_U64 address, QUSB_U32 *value)
 
 int main(void)
 {
-    for (int extended = 0; extended <= 1; ++extended) {
+    struct capture boots[] = {
+        {0x60000047, 0x240406, 0},  /* Revision 5 */
+        {0x00000047, 0x200406, 0},  /* Revision 6 */
+        {0x60000047, 0x240406, 1},  /* Synthetic extended stream IDs */
+    };
+    for (unsigned i = 0; i < sizeof(boots) / sizeof(boots[0]); ++i) {
         QUSB_SMMU_STATE state;
-        assert(QcomUsbQualifyIdentityDma(read_register, &extended, &state) == QusbNoExplicitStream);
+        assert(QcomUsbQualifyIdentityDma(read_register, &boots[i], &state) == QusbNoExplicitStream);
+        assert(state.id1 == boots[i].id1 && state.scr0 == (boots[i].cr0 | (boots[i].extended << 3)));
         assert(state.match_count == 0 && state.valid_count == 1 && state.stream_count == 107);
     }
     /* The IOVA comes from the firmware DT. Both physical addresses are fixtures. */
@@ -67,6 +77,6 @@ int main(void)
         .id0 = HANDSET_ID0, .id2 = HANDSET_ID2, .asid = 1};
     ArmSmmu4KContextImage image;
     assert(ArmSmmu4KEncodeContext(&ctx, &image) == ArmSmmu4KSuccess);
-    puts("PASS: handset 0x409, 1/107 slots, eight non-executable pages, 36-bit context encoding");
+    puts("PASS: revisions 5 and 6 at 0x409, 1/107 slots, eight non-executable pages, 36-bit context encoding");
     return 0;
 }

@@ -53,6 +53,8 @@ def compare(xbl, android):
     arid, = cells(route['InputBase'])
     bits, = cells(xbl[usb]['DeviceMemAddressSize'])
     start, size = cells(controller['qcom,iommu-dma-addr-pool'])
+    if (arid, bits, start, size) != (0x03000000, 36, 0x90000000, 0x60000000):
+        raise ValueError('unexpected USB0 input ID, DMA width or Android IOVA pool')
     print(f'USB0 input {arid:#010x}, SID 0x40, Apps SMMU 0x15000000, {bits}-bit DMA')
     print(f'XBL span {cells(owner["Span"])[0]:#x}, Android span 0x100000, IOVA pool {start:#x}+{size:#x}')
 

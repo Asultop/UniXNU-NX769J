@@ -326,6 +326,39 @@ a serial port or creating a raw capture file. The host received zero bytes.
 The build log, panel transcript above and Windows logs describe separate checks.
 The run directory is `out/cdc-sm8650-bringup/revision6/`.
 
+### CDC firmware test with the HyperOS4 HAL
+
+Build the reduced firmware with `-D NX769J_CDC_HAL=1`, the board DXE trace
+patch and `patches/drivers/DarwinBoot/nx769j-usb-firmware-observation.patch`
+applied to DarwinBoot `59fcf5d`. Use the revision 6 CDC payload. The extra
+switch selects the stock `HALIOMMUDxe` through its DXE dependencies. Its PE32
+SHA-256 is `058514c0832aeedcdae40d7ccd9efed1799e80890513c32e2ea3a0c292614ea3`.
+The default switch is zero. The original `UsbConfigDxe` stays outside this test.
+
+The DXE dispatcher saves the HAL's return status in a board configuration
+table. DarwinBoot consumes it before `ExitBootServices`. The stock HAL
+publishes its protocol before parsing `/soc/iort`, so the driver return has
+a separate bit. DarwinBoot also uses the two DTBExtn methods used by the
+stock parser to open paths and read 32-bit properties. It checks `USB0`,
+its mapping and the referenced Apps SMMU against the board firmware.
+
+| Added `fw` bit | Observation during this boot |
+| --- | --- |
+| `0x20` | The live XBL tree agreed on the USB input ID, SID, ID count, flags, DMA width, owner phandle and MMIO base. |
+| `0x40` | The dispatcher recorded a return from the HAL entry point. |
+| `0x80` | The recorded HAL status was `EFI_SUCCESS`. |
+
+`fw=ff` would establish all eight firmware observations. The CDC test still
+needs the USB domain to translate the eight console pages through handoff.
+Start the Windows receiver before reset.
+
+```powershell
+python scripts/probe-usb-console.py --usb-id 1209:316d --seconds 120 --out handset.bin --require-xnu-marker
+```
+
+The receiver checks
+for `NX769J XNU 20F66 kernel_bootstrap_thread irqs on` in one attachment.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

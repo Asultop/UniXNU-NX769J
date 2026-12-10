@@ -41,6 +41,7 @@
   FLASH_DEFINITION               = nx769jPkg/nx769j.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
   DEFINE NX769J_RAM_PROBE         = 1
+  DEFINE NX769J_CDC_HAL           = 0
 
   #
   # 0 = SM8650-AA          Snapdragon 8 Gen 3 @ 3.00 GHz

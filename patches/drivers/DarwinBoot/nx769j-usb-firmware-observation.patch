@@ -20,7 +20,7 @@
    Hob = NULL;
    if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiHobListGuid, &Hob)) || (Hob == NULL)) { return 0; }
    HobAvail = DarwinReadableRamRun (Map, MapSize, Stride, (UINT64)(UINTN)Hob, SIZE_16MB);
-@@ -784,14 +784,45 @@
+@@ -784,14 +784,90 @@
    if (HobSize == 0) {
      HobSize = DarwinHobListSize (Hob, (UINT64)(UINTN)Hob, HobLimit);
    }
@@ -47,6 +47,42 @@
    return Tree;
 +}
 +
++// HyperOS4 HALIOMMUDxe uses DTBExtn offsets 0x30 and 0xa0 to open an XBL
++// path and read a 32-bit property. Its node handle occupies two 64-bit words.
++typedef struct {
++  UINT64 Opaque[2];
++} NX769J_DTB_NODE;
++
++typedef struct {
++  UINT64 Reserved0[6];
++  INT32 (EFIAPI *OpenNode)(NX769J_DTB_NODE *, CONST CHAR8 *);
++  UINT64 Reserved1[13];
++  INT32 (EFIAPI *ReadU32)(NX769J_DTB_NODE *, CONST CHAR8 *, UINT32 *);
++} NX769J_DTB_EXT;
++
++STATIC_ASSERT (OFFSET_OF (NX769J_DTB_EXT, OpenNode) == 0x30, "DTBExtn node ABI");
++STATIC_ASSERT (OFFSET_OF (NX769J_DTB_EXT, ReadU32) == 0xa0, "DTBExtn property ABI");
++
++STATIC BOOLEAN
++Nx769jUsbRoute (CONST NX769J_DTB_EXT *Dtb)
++{
++  NX769J_DTB_NODE Usb = {{0}}, Route = {{0}}, Owner = {{0}};
++  UINT32 Count, Bits, Input, Output, Ids, Flags, Reference, Phandle, Base;
++  if ((Dtb->OpenNode == NULL) || (Dtb->ReadU32 == NULL)) { return FALSE; }
++  return (Dtb->OpenNode (&Usb, "/soc/iort/NAMEDNODE_USB0") == 0) &&
++         (Dtb->ReadU32 (&Usb, "NumberofMappings", &Count) == 0) && (Count == 1) &&
++         (Dtb->ReadU32 (&Usb, "DeviceMemAddressSize", &Bits) == 0) && (Bits == 36) &&
++         (Dtb->OpenNode (&Route, "/soc/iort/NAMEDNODE_USB0/SIDMappings/SIDMappings_0") == 0) &&
++         (Dtb->ReadU32 (&Route, "InputBase", &Input) == 0) && (Input == 0x03000000) &&
++         (Dtb->ReadU32 (&Route, "OutputBase", &Output) == 0) && (Output == 0x40) &&
++         (Dtb->ReadU32 (&Route, "NumIDs", &Ids) == 0) && (Ids == 1) &&
++         (Dtb->ReadU32 (&Route, "Flags", &Flags) == 0) && (Flags == 0) &&
++         (Dtb->ReadU32 (&Route, "OutputReference", &Reference) == 0) && (Reference != 0) &&
++         (Dtb->OpenNode (&Owner, "/soc/iort/APPS_MMU500_SMMU_APP") == 0) &&
++         (Dtb->ReadU32 (&Owner, "phandle", &Phandle) == 0) && (Phandle == Reference) &&
++         (Dtb->ReadU32 (&Owner, "BaseAddress", &Base) == 0) && (Base == 0x15000000);
++}
++
 +// Report firmware services while the loader can still use Boot Services. The
 +// kernel receives a bit mask. No firmware pointer crosses the handoff.
 +STATIC
@@ -56,19 +92,28 @@
 +  STATIC EFI_GUID DtbHob = {0x3a06e1e8, 0x61f6, 0x11eb, {0xbb,0xed,0x4b,0x47,0x6e,0x2f,0xf6,0xa7}};
 +  STATIC EFI_GUID DtbExt = {0x0389b776, 0x625f, 0x11eb, {0x83,0xbe,0xc7,0x41,0xa9,0x13,0xde,0x34}};
 +  STATIC EFI_GUID Hal = {0x54b6d3b4, 0x5d33, 0x4f91, {0x86,0x00,0x6c,0x41,0xd5,0xde,0xb1,0x9a}};
++  STATIC EFI_GUID ResultGuid = {0x835c908a, 0xdaf1, 0x472f, {0x89,0x97,0x3c,0x7b,0xd0,0x76,0x3a,0x75}};
++  EFI_STATUS *HalResult = NULL;
 +  BOOLEAN Scanned;
 +  VOID *Interface = NULL;
 +  UINT32 Flags = 0x10;
 +  if (FirmwareHobValue (Map, MapSize, Stride, &DtbHob, &Scanned) != 0) { Flags |= 2; }
 +  if (Scanned) { Flags |= 1; }
-+  if (!EFI_ERROR (gBS->LocateProtocol (&DtbExt, NULL, &Interface)) && (Interface != NULL)) { Flags |= 4; }
++  if (!EFI_ERROR (gBS->LocateProtocol (&DtbExt, NULL, &Interface)) && (Interface != NULL)) {
++    Flags |= 4;
++    if (((Flags & 2) != 0) && Nx769jUsbRoute (Interface)) { Flags |= 0x20; }
++  }
 +  Interface = NULL;
 +  if (!EFI_ERROR (gBS->LocateProtocol (&Hal, NULL, &Interface)) && (Interface != NULL)) { Flags |= 8; }
++  if (!EFI_ERROR (EfiGetSystemConfigurationTable (&ResultGuid, (VOID **)&HalResult)) && (HalResult != NULL)) {
++    Flags |= 0x40;
++    if (*HalResult == EFI_SUCCESS) { Flags |= 0x80; }
++  }
 +  return Flags;
  }
  
  STATIC
-@@ -1252,6 +1283,13 @@
+@@ -1252,6 +1328,13 @@
    // Every file is read; the block device is asked once more, and only for a tree that wants the record.
    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
    if (EFI_ERROR (Status)) { goto Fail; }
