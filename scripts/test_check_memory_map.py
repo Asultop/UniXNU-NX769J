@@ -155,6 +155,9 @@ class MapSourceTest(unittest.TestCase):
         # Assert
         self.assertGreater(len(regions), 20)
         by_name = {region.name: region for region in regions}
+        vectors = [region for region in regions if region.name == 'CPU_Vectors']
+        self.assertEqual([(region.address, region.length, region.resource) for region in vectors],
+                         [(0xA7600000, 0x1000, 'SYS_MEM')])
         self.assertIn('DXE Heap', by_name)
         self.assertEqual(by_name['DXE Heap'].address, 0xB8000000)
         # The register regions are MMIO and so stay out of the DRAM audit.
