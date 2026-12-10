@@ -28,14 +28,14 @@ firmware and partition policy. Shared code lives in
 The base board description and image build chain have host evidence at the
 revisions recorded in [`docs/HOST-VERIFY.md`](docs/HOST-VERIFY.md). CPU, display,
 HID/touch, KeyStore and Adreno 750 sources have since been imported from the
-reference NX769J repository. The new kernel archives have not been built from
-this checkout, and no image from this checkout has been run on hardware.
+reference NX769J repository. The macOS QEMU build compiled the archives, linked XNU
+and emitted a 20F66 prelink candidate. Device bring-up remains unverified.
 
 | Milestone | State |
 | --- | --- |
 | Board and image chain | host-verified at the revisions in `docs/HOST-VERIFY.md` |
-| CPU, display, HID/touch, KeyStore and SoftwareAES archives | source imported; not built in this checkout |
-| Adreno 750 kernel and iOS userland | experimental source imported; not enabled or built in this checkout |
+| CPU, display, HID/touch, KeyStore and SoftwareAES archives | compiled and linked on macOS QEMU |
+| Adreno 750 kernel and iOS userland | 37 kernel objects compiled and linked on macOS QEMU. Userland and GPU execution remain unverified |
 | Device bring-up from this checkout | not run |
 
 Reference-repository hardware runs reached the iOS 16.5 lock screen, started
@@ -164,9 +164,8 @@ fixups. The fixups only matter once
 The original 64-patch rebase was recorded as applying strictly, in order, onto
 `xnu-8796.101.5`. Seventeen NX769J runtime patches from the reference port have
 since been added. A build patch also records each C, C++ and assembler
-invocation with Clang `-MJ`, bringing the series to 82. The XNU source
-checkout is not present here, so the added patches have not been replayed in
-this checkout. The series is in
+invocation with Clang `-MJ`. The ArmCpu sleep interface brings the series
+to 83 patches. The macOS QEMU build applied this series and linked XNU. The series is in
 [`patches/xnu/`](patches/xnu/series) and `board.toml` selects it on its own,
 because the shared `arch:`, `soc:` and `os:` series still target
 `xnu-10063.141.1`.
@@ -179,7 +178,8 @@ because the shared `arch:`, `soc:` and `os:` series still target
 | added for this train | 5 |
 | NX769J runtime additions from the reference port | 17 |
 | Clang compile record generation | 1 |
-| **current total in `patches/xnu/series`** | **82** |
+| ArmCpu platform sleep interface | 1 |
+| **current total in `patches/xnu/series`** | **83** |
 
 The rebase record reports 54 of the rebased patches unchanged, 2 needing a
 re-anchored hunk and 2 with a hunk dropped because the include line it rewrites

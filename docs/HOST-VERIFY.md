@@ -9,6 +9,48 @@ Every entry below is a build, not a boot. Nothing here has been observed running
 on the NX769J; `device-verified` needs a device command and a device log, and no
 area claims one.
 
+## iOS 16.5 kernel on macOS QEMU, 2026-12-10
+
+The guest ran macOS 26.7.3 and Xcode 26.6 (17F113). The 221 tracked build
+inputs checked in its board snapshot matched `aeb964345e528044a43341f0a92e300365b0421a`.
+UniXNU was at `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff`, with ArmCpu
+`7620b651`, SoftwareAES `e060206f` and XnuPrelink `34c80648`. The build used
+XNU 8796.101.5 and an empty VerifiedRoot policy table.
+
+Run from the UniXNU checkout. Set `DEVICE` to the board checkout, `OUT` to
+the output root, and `KERNELCACHE` to the decompressed iPhone10,3/6 20F66
+kernelcache with SHA-256 `e6fa75598f47b5a9460a60913e2ac8e4cd6cd60eb475bb31da65b68ffbcfdad5`.
+Install the contents of `os-profiles/ios-16.5-20F66/` in UniXNU's
+`profiles/os/ios-16.5-20F66/`. Supply the pinned Linux sources and GPU firmware
+in `$DEVICE/.cache/adreno-source` and `$DEVICE/.cache/gpu-firmware`.
+
+```sh
+./unixnu defconfig nx769j_defconfig -D "$DEVICE" --out "$OUT"
+./unixnu tree -D "$DEVICE" --out "$OUT"
+./unixnu build kernel -D "$DEVICE" --out "$OUT" --kernelcache "$KERNELCACHE" -j 8
+```
+
+The incremental kernel build exited **0** after final link and prelink. Its
+object tree held 856 `*.o.json` and 120 `*.cpo.json` compile records. The GPU
+builder audited 37 arm64 objects targeting iOS 16.5. `nm` found definitions
+for `_arm64_platform_sleep_hook`, `_native_keyevents_allocate`,
+`_native_aks_device_id` and `_nx769j_keystore_publish` in the linked kernel.
+
+Artifacts under `$OUT/nx769j/ios-16.5-20F66/nx769j/` follow.
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped` | 19,229,160 | `9be8e49553052d7e221d49c81e521145b0a257ecf0c528f0bbbdf3f4dca343f9` |
+| `kernel/kernel.macho` | 57,196,544 | `3cb2f8e126cc6f94bca37b9e9296a20123a3cfa503e1c788c9f7026f5e06261d` |
+| `tree/build/nx769j-gpu/libNX769JGpu.a` | 2,630,024 | `2750dd00966b83417816f7a000779100bffb1bf1d959cea66b5b6bb2740e17e9` |
+
+`kernel/kernel.json` lists 24 components and reports `loadable`,
+`instruction_relocation_complete`, `register_dataflow_qualified`,
+`abi_qualified` and `runtime_qualified` as false. Device boot, storage I/O,
+display, input and GPU execution still require hardware tests.
+
+## Earlier Linux verification
+
 Host: Linux (WSL 2, Ubuntu 24.04), Python 3.12, the UniXNU Linux toolchain at
 `~/.local/unixnu-linux` for `clang`, `lld-link` and `lzfse`, `dtc` and `mtools`
 from the distribution.

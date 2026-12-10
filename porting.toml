@@ -361,6 +361,13 @@ kind = "source"
 reference = "third_party/data-a-live/SOURCE.md"
 result = "MIT-licensed iOS 16 Metal/Vulkan test and bridge source provenance"
 
+[[area.evidence]]
+kind = "host"
+reference = "docs/HOST-VERIFY.md"
+command = "./unixnu build kernel -D \"$DEVICE\" --out \"$OUT\" --kernelcache \"$KERNELCACHE\" -j 8"
+revision = "aeb964345e528044a43341f0a92e300365b0421a"
+result = "The macOS QEMU build audited 37 arm64 iOS 16.5 objects and produced libNX769JGpu.a (2630024 bytes). Device GPU execution remains unverified."
+
 [[area]]
 id = "network"
 status = "planned"
@@ -593,6 +600,13 @@ result = "Records the current source-import status, separates historical referen
 kind = "source"
 reference = "AGENTS.md"
 result = "Updates the ordered device XNU series count to 81 after adding 17 reference runtime patches; the imported patches have not been replayed in this checkout."
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/HOST-VERIFY.md"
+command = "./unixnu build kernel -D \"$DEVICE\" --out \"$OUT\" --kernelcache \"$KERNELCACHE\" -j 8"
+revision = "aeb964345e528044a43341f0a92e300365b0421a"
+result = "The macOS QEMU incremental build exited 0 after final link and prelink. kernel.macho is 57196544 bytes with SHA-256 3cb2f8e126cc6f94bca37b9e9296a20123a3cfa503e1c788c9f7026f5e06261d. The candidate reports loadable=false and runtime_qualified=false."
 
 [[area]]
 id = "diagnostics"
