@@ -37,10 +37,17 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False):
             raise ValueError('Multiple ports match. Select the console interface with --port.')
         if matches:
             port = matches[0].device
+            # serialwin32 applies the initial DTR state before purging RX.
+            # Keep the board's bulk IN queue gated until open() has finished.
+            reader = serial.Serial(baudrate=115200, timeout=0.2)
+            reader.port = port
+            reader.dtr = False
             try:
-                reader = serial.Serial(port, baudrate=115200, timeout=0.2)
+                reader.open()
+                reader.dtr = True
                 break
             except serial.SerialException as error:
+                reader.close()
                 open_error = error
         time.sleep(0.1)
     else:

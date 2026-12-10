@@ -557,6 +557,13 @@ bootstrap marker was absent. The SHA-256 of `revision13/handset.bin` under
 `out/cdc-sm8650-bringup` is
 `abfbfdb8583264b58c771335a5ec027dc6e83950f3b9fe81d99c1e8bf63d6ec2`.
 
+The Windows pyserial backend applies DTR before its open-time receive purge.
+The console sends queued bytes as soon as the host asserts DTR. The receiver
+now opens with DTR low and raises it after `open()` returns. The host replay
+in `scripts/test_probe_usb_console.py` reproduces loss of the first message
+with the old ordering. A fresh handset boot is required to attribute the
+missing revision 13 marker to this race.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and
