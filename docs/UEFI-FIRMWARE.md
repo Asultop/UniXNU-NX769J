@@ -262,6 +262,41 @@ DMA. The 12-second poll was never reached. The firmware DT specifies an IOVA
 pool with base `0x90000000` and size `0x60000000` for this USB controller.
 A translated domain must establish device access to the owned DMA buffer.
 
+The following image prints the SMMU identification and match counts when it
+hits `0x409`. Its `vendor_boot_a` read back as
+`2aae0c6ecd5c5b6a13a029b0bc734efbd311eed7725c9c3d1c151e3d35383ebd`.
+The panel on this handset showed the following values. The Windows serial
+receiver completed its 120-second window with zero bytes.
+
+```text
+cdc=409
+id0=4c017e6b id1=60000047
+id2=5111 cr0=240406
+valid=1 slots=6b
+```
+
+The controller reports stage 1 translation, 4 KiB pages, 36-bit output
+addresses and 71 context banks. One of 107 match slots is valid. The probe
+found zero matches for USB. Slot counts describe the matching table. They do
+not identify a context bank or ASID owned by USB. The reduced firmware lacks
+`HALIOMMUDxe`. The current XNU CDC startup path has no DMA-domain allocator.
+
+The host replay uses the captured capability words, a synthetic unrelated
+entry, and the pinned `ArmSmmu4K` kit (`83969cd874503e65997ff7639f7dcf3d0a92cd17`).
+It reproduces the refusal, builds an inactive table for IOVA `0x90000000`
+through `0x90007fff`, checks every entry and encodes the stage 1 context.
+The payload still requires a board-owned stream, bank and ASID, published
+tables, fault handling and an active mapping before DWC3 can use that IOVA.
+Run the replay from the device checkout:
+
+```sh
+kit="$UNIXNU/kits/ArmSmmu4K"
+cc -std=c11 -Wall -Wextra -Werror -Ipackage/usb -I"$kit" \
+  package/tests/Nx769jCdcDma.c package/usb/QcomUsbQualify.c \
+  "$kit/ArmSmmu4K.c" "$kit/ArmSmmu4KContext.c" -o /tmp/nx769j-cdc-dma-test
+/tmp/nx769j-cdc-dma-test
+```
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

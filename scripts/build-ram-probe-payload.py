@@ -20,7 +20,7 @@ KERNEL_PROGRESS = {
     'kernel.macho': '526088069fb64c81d51d09cf0e254bb7b6362becdb99fb263ac32676a07b6c4c',
     'kernel.macho.adt': '96e0f5ff0fe28f6492d39d819c88b112cdea5162ec1855bd219c9c057b56cd67',
 }
-KERNEL_CDC = {**KERNEL_PROGRESS, 'kernel.macho': '6997d18f84d06740ddecc7016a61fa5561e4c69a56021df5833717f8d424cae6'}
+KERNEL_CDC = {**KERNEL_PROGRESS, 'kernel.macho': '9acb51e1d9c7f2f330aa8928b2e4fe2faa5b4810db2bb5183984853c510e046c'}
 MODES = {
     'entry-hold': (ENTRY_HOLD, 'ram-probe.toml'),
     'kernel-progress': (KERNEL_PROGRESS, 'ram-progress.toml'),

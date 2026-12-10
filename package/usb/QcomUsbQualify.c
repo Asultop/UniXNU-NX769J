@@ -119,6 +119,7 @@ QUSB_RESULT QcomUsbQualifyIdentityDma(QUSB_READ32 read32, void *cookie,
       mask = (smr >> 16) & 0x7fffU;
       id = smr & 0x7fffU;
     }
+    ++state->valid_count;
     if ((QUSB_STREAM_ID & ~mask) != (id & ~mask)) continue;
     if (!extended && !read32(cookie, QUSB_SMMU_BASE + 0xc00 + 4U * i, &s2cr))
       return QusbReadFailed;

@@ -59,7 +59,7 @@ typedef struct {
 typedef struct {
   QUSB_DMA_MODE mode;
   QUSB_U32 id0, id1, id7, scr0;
-  QUSB_U32 stream_count, match_count, index, smr, s2cr;
+  QUSB_U32 stream_count, valid_count, match_count, index, smr, s2cr;
   QUSB_U32 extended_stream_ids, stream_id, stream_mask;
   QUSB_U32 context_bank, context_sctlr, context_cbar, context_tcr;
   QUSB_U64 context_ttbr0;

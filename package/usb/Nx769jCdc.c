@@ -18,6 +18,8 @@ static uint64_t counter_hz;
 /* Last completed check for the panic screen, including failures before enumeration. */
 volatile uint32_t nx769j_cdc_stage;
 char nx769j_cdc_panic_text[2048];
+/* Panel ABI: IDR0, IDR1, IDR2, non-secure CR0, valid SMRs, total SMRs. */
+uint32_t nx769j_cdc_smmu[6];
 /* Named executable storage for the optional out-of-tree panic screen.
  * The packer checks its extent and contents before filling it on a copy. */
 __asm__(".pushsection __TEXT,__text,regular,pure_instructions\n"
@@ -156,6 +158,15 @@ void nx769j_cdc_start(void)
     smmu = (void *)ml_io_map(QUD_SMMU_BASE, 0x1000);
     status = QcomUsbQualifyIdentityDma(read_resource, NULL, &mapping);
     printf("NX769J CDC DMA result=%u mode=%u\n", status, mapping.mode);
+    if (status == QusbNoExplicitStream) {
+        nx769j_cdc_smmu[0] = mapping.id0;
+        nx769j_cdc_smmu[1] = mapping.id1;
+        if (!read_resource(NULL, QUD_SMMU_BASE + 0x28, &nx769j_cdc_smmu[2]))
+            nx769j_cdc_smmu[2] = UINT32_MAX;
+        nx769j_cdc_smmu[3] = mapping.scr0;
+        nx769j_cdc_smmu[4] = mapping.valid_count;
+        nx769j_cdc_smmu[5] = mapping.stream_count;
+    }
     nx769j_cdc_stage = 0x400 | status;
     if (status) return;
     nx769j_cdc_stage = 0x500;
