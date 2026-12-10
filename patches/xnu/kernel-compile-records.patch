@@ -1,19 +1,34 @@
 diff --git a/makedefs/MakeInc.rule b/makedefs/MakeInc.rule
 --- a/makedefs/MakeInc.rule
 +++ b/makedefs/MakeInc.rule
-@@ -394,4 +394,4 @@
+@@ -386,6 +386,14 @@
+ #
+ # Generic Compilation rules
+ #
++
++# A warm object tree may predate the records consumed by the archive builders.
++ifneq ($(BUILD_JSON_COMPILATION_DATABASE),1)
++objects_without_records := $(filter-out $(patsubst %.json,%,$(wildcard *.json)),$(COBJS) $(CXXOBJS) $(SOBJS))
++ifneq ($(strip $(objects_without_records)),)
++$(objects_without_records): ALWAYS
++endif
++endif
+ 
+ #
+ # Compilation rules to generate .o from .s
+@@ -394,4 +402,4 @@
  S_RULE_0=@$(LOG_AS) "$@"
 -S_RULE_1A=$(_v)${S_KCC} -c ${SFLAGS} -MD -MF $(@:o=d) -MP ${$@_SFLAGS_ADD} ${INCFLAGS} ${$@_INCFLAGS}
 +S_RULE_1A=$(_v)${S_KCC} -c ${SFLAGS} -MD -MF $(@:o=d) -MJ $@.json -MP ${$@_SFLAGS_ADD} ${INCFLAGS} ${$@_INCFLAGS}
  S_RULE_1B=$(<F)
  S_RULE_2=
-@@ -402,4 +402,4 @@
+@@ -402,4 +410,4 @@
  C_RULE_0=@$(LOG_CC) "$@"
 -C_RULE_1A=$(_v)${KCC} -c ${filter-out ${$@_CFLAGS_RM}, ${CFLAGS} ${CWARNFLAGS}} -MD -MF $(@:o=d) -MP ${$@_CFLAGS_ADD} ${$@_CWARNFLAGS_ADD} ${INCFLAGS} ${$@_INCFLAGS}
 +C_RULE_1A=$(_v)${KCC} -c ${filter-out ${$@_CFLAGS_RM}, ${CFLAGS} ${CWARNFLAGS}} -MD -MF $(@:o=d) -MJ $@.json -MP ${$@_CFLAGS_ADD} ${$@_CWARNFLAGS_ADD} ${INCFLAGS} ${$@_INCFLAGS}
  C_RULE_1B=$(<F)
  C_RULE_2=
-@@ -426,4 +426,4 @@
+@@ -426,4 +434,4 @@
  P_RULE_0=@$(LOG_CXX) "$@"
 -P_RULE_1A=$(_v)${KC++} -o $@ -c ${CXXFLAGS} ${filter-out ${$@_CFLAGS_RM}, ${CFLAGS} ${CXXWARNFLAGS}} -MD -MF $(@:o=d) -MP ${$@_CFLAGS_ADD} ${$@_CXXWARNFLAGS_ADD} ${INCFLAGS} ${$@_INCFLAGS}
 +P_RULE_1A=$(_v)${KC++} -o $@ -c ${CXXFLAGS} ${filter-out ${$@_CFLAGS_RM}, ${CFLAGS} ${CXXWARNFLAGS}} -MD -MF $(@:o=d) -MJ $@.json -MP ${$@_CFLAGS_ADD} ${$@_CXXWARNFLAGS_ADD} ${INCFLAGS} ${$@_INCFLAGS}
