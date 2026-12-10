@@ -180,7 +180,7 @@ submodules = [
   "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
 ]
 # Applied to the shared edk2 tree for the build and reverted afterwards.
-patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+patches = ["Resources/MuPatches/Gic-Spurious.patch", "Resources/MuPatches/Nx769j-Dxe-Trace.patch"]
 # PACKAGES_PATH for the EDK II build. {tree}/package carries UniXNUPkg and
 # {tree}/drivers/DarwinBoot carries DarwinBootPkg, so the DSC can name
 # UniXNUPkg/Application/UniXNU/UniXNU.inf and DarwinBootPkg/Driver/DarwinBoot.inf

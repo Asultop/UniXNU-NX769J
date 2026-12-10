@@ -1,0 +1,14 @@
+diff --git a/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c b/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
+index 4c9df94..66f07a5 100644
+--- a/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
++++ b/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
+@@ -517,7 +517,9 @@ CoreDispatcher (
+           );
+         ASSERT (DriverEntry->ImageHandle != NULL);
+ 
++        DEBUG ((DEBUG_LOAD, "NX769J DXE start %g\n", &DriverEntry->FileName));
+         Status = CoreStartImage (DriverEntry->ImageHandle, NULL, NULL);
++        DEBUG ((DEBUG_LOAD, "NX769J DXE return %g %r\n", &DriverEntry->FileName, Status));
+ 
+         REPORT_STATUS_CODE_WITH_EXTENDED_DATA (
+           EFI_PROGRESS_CODE,

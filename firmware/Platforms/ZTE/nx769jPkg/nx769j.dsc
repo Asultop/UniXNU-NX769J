@@ -137,6 +137,8 @@
   QrEncoderLib|MsGraphicsPkg/Library/QrEncoderLib/QrEncoderLib.inf
 
 [Components]
+  nx769jPkg/Drivers/NoCapsuleRuntimeDxe/NoCapsuleRuntimeDxe.inf
+
   #
   # ACPI Tables
   #

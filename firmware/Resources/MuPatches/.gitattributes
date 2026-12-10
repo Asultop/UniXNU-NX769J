@@ -1,0 +1,2 @@
+# git apply matches the CRLF context of the pinned Mu source.
+Nx769j-Dxe-Trace.patch -text whitespace=-trailing-space
