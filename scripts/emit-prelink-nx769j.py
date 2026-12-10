@@ -123,6 +123,16 @@ def main() -> int:
 
     emit.MATH_LITERAL_POOLS = (*emit.MATH_LITERAL_POOLS, (prefix, LIBM_POOL_SIZE, LIBM_POOL_SHA256))
     print(f'emit-prelink-nx769j: Libm literal pool {LIBM_POOL_VA:#x}+{LIBM_POOL_SIZE:#x} verified and known')
+    # The native NX769J input archive registers IOHIDEventService. Check the
+    # resolved kext closure, including dependencies pulled in by other roots.
+    def board_plan(native_data, original_data, roots, slide):
+        report = np.plan(native_data, original_data, roots, slide)
+        if 'com.apple.iokit.IOHIDFamily' in report['components']:
+            fail('IOHIDFamily duplicates the built-in IOHIDEventService; refresh the installed '
+                 '20F66 profile and check the prelink roots and their dependencies')
+        return report
+
+    emit.plan = board_plan
     return emit.main()
 
 

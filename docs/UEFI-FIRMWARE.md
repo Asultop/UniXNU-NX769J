@@ -86,7 +86,7 @@ still powers off the phone.
 Prepare the three inputs for `--mode kernel-progress` in a separate directory:
 
 1. Copy the prelinked 20F66 kernel with SHA-256
-   `ab7f988b09160af0c6913713b5e26c97c4a3a105e2a349c30d31247402df23b2`.
+   `9cb56674e395d6b78745e505c3d8a4c8b3def8576e11993801d0902c6d552a6e`.
    In UniXNU `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff`, run
    `UNIXNU_UEFI="$PLATFORM" python3 scripts/patch-xnu-entry-probe.py "$INPUTS/kernel.macho" --no-reset --panic-screen`
    on that copy. The blue square precedes the original first CPU branch. The
@@ -117,11 +117,31 @@ advanced to `CPU configuration in device tree is invalid` at
 with eight virtual CPUs and GICv3. Capture the handset's own first panic line
 and frames to compare. The shutdown entry also exited QEMU on confirmation.
 
-The full 96 MiB `vendor_boot_a` image read back after the A-slot write has
+The first continuing 96 MiB `vendor_boot_a` image read back after the A-slot write has
 SHA-256 `5a0916989bea96d6c6f6fd9486101a53251f42d969571dd4db28c4856da54c30`.
 The before and after `boot_a` hashes match at
 `c4bd9e369db9c6fce4805d4ccc1262960822dd620cd99382c5382adc31e20014`.
-The next handset checkpoint is the magenta square or a kernel console line.
+The owner read a panic on that handset at `OSMetaClass.cpp:896`. The kernel and
+`com.apple.iokit.IOHIDFamily` both registered `IOHIDEventService`. The actual
+installed profile in the build guest still selected six extra Apple roots.
+Copying a directory onto an existing profile directory had left a nested copy.
+Refresh the active profile before a local build and check the installed file:
+
+```sh
+profile=ios-16.5-20F66
+mkdir -p "$CORE/profiles/os/$profile"
+cp -R "$DEVICE/os-profiles/$profile/." "$CORE/profiles/os/$profile/"
+cmp "$DEVICE/os-profiles/$profile/profile.toml" "$CORE/profiles/os/$profile/profile.toml"
+```
+
+Re-prelinking the identical native executable with the repository profile
+reduced the executable closure from 30 to 24 kexts. The new Mach-O has zero
+IOHIDFamily entries in `__PRELINK_INFO` and retains the built-in
+`IOHIDEventService::gMetaClass`. The prelink wrapper now rejects a closure that
+would reintroduce this duplicate. The new `vendor_boot_a` read back as
+`8a5c6b0851e2e1465b23adc92e7cc5268da76e42cb53ef1aedb81ed53a17d875`.
+The next handset checkpoint is the first console line or panic after HID class
+registration. This test still runs without an iOS root volume.
 
 ## What already exists
 

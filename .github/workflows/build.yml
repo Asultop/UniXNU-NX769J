@@ -146,8 +146,8 @@ jobs:
           profile=$(python3 -c "import tomllib;print(tomllib.load(open('UniXNU-NX769J/board.toml','rb'))['board']['os_profile'])")
           echo "os profile: $profile"
           if [ -d "UniXNU-NX769J/os-profiles/$profile" ]; then
-            mkdir -p "UniXNU/profiles/os"
-            cp -R "UniXNU-NX769J/os-profiles/$profile" "UniXNU/profiles/os/$profile"
+            mkdir -p "UniXNU/profiles/os/$profile"
+            cp -R "UniXNU-NX769J/os-profiles/$profile/." "UniXNU/profiles/os/$profile/"
             echo "installed device-provided profile"
           else
             echo "using the profile already in UniXNU"
@@ -358,8 +358,8 @@ jobs:
         run: |
           profile=$(python3 -c "import tomllib;print(tomllib.load(open('UniXNU-NX769J/board.toml','rb'))['board']['os_profile'])")
           test -d "UniXNU-NX769J/os-profiles/$profile"
-          mkdir -p "UniXNU/profiles/os"
-          cp -R "UniXNU-NX769J/os-profiles/$profile" "UniXNU/profiles/os/$profile"
+          mkdir -p "UniXNU/profiles/os/$profile"
+          cp -R "UniXNU-NX769J/os-profiles/$profile/." "UniXNU/profiles/os/$profile/"
           echo "installed os profile: $profile"
 
       - name: Restore the source cache

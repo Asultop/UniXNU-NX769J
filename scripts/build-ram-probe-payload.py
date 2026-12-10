@@ -17,7 +17,7 @@ ENTRY_HOLD = {
 }
 KERNEL_PROGRESS = {
     **ENTRY_HOLD,
-    'kernel.macho': '040bdbeabd6b8c470dde8187ad48e2d6d96f1571172e2a4c44f9bf78df24f441',
+    'kernel.macho': '526088069fb64c81d51d09cf0e254bb7b6362becdb99fb263ac32676a07b6c4c',
     'kernel.macho.adt': '96e0f5ff0fe28f6492d39d819c88b112cdea5162ec1855bd219c9c057b56cd67',
 }
 
