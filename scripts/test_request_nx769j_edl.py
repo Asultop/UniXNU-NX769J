@@ -19,7 +19,8 @@ class RequestEdlTest(unittest.TestCase):
         self.edl = port('COM6', self.api['EDL'])
 
     def run_exchange(self, inventories, response=b'', writes=None):
-        responses = [b'console\r\nNX769J EDL READY 01234', b'56789abcdef\r\n', response]
+        responses = [b'console\r\nNX769J EDL READY 01234', b'56789abcdef\r\n']
+        responses.extend(response if isinstance(response, list) else [response])
         class Link:
             in_waiting = 128
             def __init__(self, **kwargs): pass
@@ -42,6 +43,21 @@ class RequestEdlTest(unittest.TestCase):
         foreign = port('COM8', self.api['EDL'], '1-5')
         with self.assertRaisesRegex(RuntimeError, 'SCM SET'):
             self.run_exchange([[self.cdc, self.edl], [foreign, self.edl]], b'\r\nNX769J EDL ERROR SCM SET\r\n')
+
+    def test_missing_console_location_stops_before_open(self):
+        self.cdc.location = None
+        with self.assertRaisesRegex(RuntimeError, 'USB location'):
+            self.run_exchange([[self.cdc]])
+
+    def test_unknown_or_different_edl_location_does_not_confirm_reset(self):
+        for location in (None, '1-5'):
+            with self.subTest(location=location):
+                self.edl.location = location
+                with self.assertRaisesRegex(RuntimeError, 'PSCI RESET RETURNED'):
+                    self.run_exchange([[self.cdc], [self.edl]], [
+                        b'\r\nNX769J EDL REQUESTED\r\n',
+                        b'\r\nNX769J EDL ERROR PSCI RESET RETURNED\r\n',
+                    ])
 
     def test_edl_cannot_be_used_as_sender(self):
         with self.assertRaisesRegex(RuntimeError, 'Expected one'):

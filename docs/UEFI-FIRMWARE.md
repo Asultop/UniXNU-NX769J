@@ -637,8 +637,7 @@ python scripts/request-nx769j-edl.py
 
 The sender identifies `1209:316d` and serial `NX769J-20F66`. It requests a
 challenge, echoes it in a separate command and waits for the console to detach
-and a fresh `05c6:9008` attachment. It compares USB port locations when
-available. A USB reset, DTR drop, RX overflow or expired challenge invalidates
+and a fresh `05c6:9008` attachment at the console's USB location. A USB reset, DTR drop, RX overflow or expired challenge invalidates
 the exchange. The device sends an acknowledgement before issuing the reset.
 Transport or firmware failures do not count as successful EDL entry.
 
@@ -680,6 +679,22 @@ query returned zero. The mode restoration call returned zero. Windows kept
 COM7 at `1-2.2` throughout the request. The capture and command transcript
 are `revision17/handset.bin` and `revision17/return-edl.log` under
 `out/cdc-sm8650-bringup/`.
+
+### Panic reset fallback (revision 18)
+
+When a warm reset is unsupported, the panic console tries the 32-bit warm
+reset interface after the 64-bit interface, then `SYSTEM_RESET`. A denial
+stops the sequence. If execution returns, the backend attempts to restore
+the previous download mode. Host tests cover both feature queries, reset
+returns and rollback. The 96 MiB `vendor_boot_a` candidate has SHA-256
+`4bd95f7f3ee18155dba2d204ea002fb671391d3df28406ab45f2b577737fbe03`.
+
+For a handset test, capture the panic, release the serial handle and send the
+request. Keep the cable connected and leave the hardware keys alone during
+this exchange. The sender reports the handset acknowledgement separately and
+requires a new `05c6:9008` attachment at the original USB location after CDC
+detaches. Whether a normal reset preserves download mode requires a device
+observation.
 
 ## What already exists
 

@@ -49,24 +49,38 @@ int main(void)
     static const struct step primary[] = {
         {0x8400000a,0xc4000012,0,0,0,0}, {0xc2000601,1,0x02000110,0,0,1},
         {0xc2000501,1,0x01fd9000,0,0,0x30}, {0xc2000110,2,1,0,0,0},
-        {0xc4000012,0,0,0,-1,0}, {0xc2000110,2,0x30,0,0,0}
+        {0xc4000012,0,0,0,-1,0}, {0x8400000a,0x84000012,0,0,0,0},
+        {0x84000012,0,0,0,-1,0}, {0x84000009,0,0,0,-1,0}, {0xc2000110,2,0x30,0,0,0}
     };
     RUN(primary, "PSCI RESET RETURNED");
     static const struct step fallback[] = {
         {0x8400000a,0xc4000012,0,0,-1,0}, {0xc2000601,1,0x02000110,0,0,0},
         {0xc2000501,1,0x01fd9000,0,0,0x10}, {0xc2000502,2,0x01fd9000,1,0,0},
-        {0xc2000501,1,0x01fd9000,0,0,1}, {0x84000009,0,0,0,-1,0},
+        {0xc2000501,1,0x01fd9000,0,0,1}, {0x8400000a,0x84000012,0,0,-1,0},
+        {0x84000009,0,0,0,-1,0},
         {0xc2000502,2,0x01fd9000,0x10,0,0}
     };
     RUN(fallback, "PSCI RESET RETURNED");
-    struct step failed[7];
-    memcpy(failed, fallback, sizeof(failed));
+    struct step failed[sizeof(primary) / sizeof(primary[0])];
+    memcpy(failed, fallback, sizeof(fallback));
     failed[4].value = 0;
-    failed[5] = failed[6];
+    failed[5] = failed[7];
     run(failed, 6, "MODE READBACK");
     memcpy(failed, primary, sizeof(primary));
     failed[3].status = -1;
     run(failed, 4, "SCM SET");
+    memcpy(failed, primary, sizeof(primary));
+    failed[4].status = -3; /* A denial must not trigger another reset. */
+    failed[5] = failed[8];
+    run(failed, 6, "PSCI RESET RETURNED");
+    memcpy(failed, primary, sizeof(primary));
+    failed[5].status = -3; /* 32-bit feature query denied. */
+    failed[6] = failed[8];
+    run(failed, 7, "PSCI RESET RETURNED");
+    memcpy(failed, primary, sizeof(primary));
+    failed[6].status = -3; /* 32-bit warm reset denied. */
+    failed[7] = failed[8];
+    run(failed, 8, "PSCI RESET RETURNED");
     puts("EDL framing, replay, firmware selection, failed arm and rollback passed");
     return 0;
 }

@@ -51,6 +51,8 @@ def request_edl(port_name=None, timeout=45):
     target = consoles[0]
     existing = {p.device for p in ports if identity(p) == EDL}
     cable = location(target)
+    if not cable:
+        raise RuntimeError(f"Cannot identify the USB location of {target.device}.")
     deadline = time.monotonic() + timeout
     link = serial.Serial(baudrate=115200, timeout=0.15, write_timeout=2)
     link.port = target.device
@@ -72,29 +74,33 @@ def request_edl(port_name=None, timeout=45):
         else:
             raise RuntimeError('No panic EDL handshake before timeout. Check the image and release any capture handle.')
         link.write(b'NX769J EDL GO ' + offer[1] + b'\n')
-        print(f'{target.device} accepted the handshake. Waiting for 05c6:9008.', flush=True)
+        print(f'{target.device} accepted the handshake. Waiting for 05c6:9008 at USB {cable}.', flush=True)
         received = b''
         readable = True
+        acknowledged = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            ports = list_ports.comports()
-            new = [p for p in ports if identity(p) == EDL and p.device not in existing]
-            same = [p for p in new if not cable or not location(p) or location(p) == cable]
-            gone = not any(is_console(p) for p in ports)
-            if gone and len(same) == 1 and (len(new) == 1 or (cable and location(same[0]) == cable)):
-                print(f'{same[0].device} 05c6:9008 appeared after the NX769J console detached.', flush=True)
-                return
             if readable:
                 try:
                     received = (received + link.read(min(max(link.in_waiting, 1), 4096)))[-8192:]
                 except serial.SerialException:
                     readable = False
+                if not acknowledged and b'\nNX769J EDL REQUESTED\r\n' in received:
+                    print('Received NX769J EDL REQUESTED from the handset.', flush=True)
+                    acknowledged = True
                 error = ERROR.search(received)
                 if error:
                     calls = re.findall(rb'NX769J EDL SMC ([0-9a-f]{16}) ([0-9a-f]{16})\r\n', received)
                     for fid, status in calls:
                         print(f'SMC {fid.decode()} returned {status.decode()}', flush=True)
                     raise RuntimeError('Handset reported ' + error[1].decode('ascii'))
+            ports = list_ports.comports()
+            new = [p for p in ports if identity(p) == EDL and p.device not in existing]
+            same = [p for p in new if location(p) == cable]
+            gone = not any(is_console(p) for p in ports)
+            if gone and len(same) == 1:
+                print(f'{same[0].device} 05c6:9008 appeared at USB {cable} after the NX769J console detached.', flush=True)
+                return
             if not readable:
                 time.sleep(0.15)
         raise RuntimeError('EDL request sent, but a new matching 05c6:9008 attachment was not observed.')
