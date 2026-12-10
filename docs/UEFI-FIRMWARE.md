@@ -714,6 +714,24 @@ last observed attempt. The USB attachment and the next boot log establish
 where the phone actually went. The 96 MiB candidate SHA-256 is
 `db21f83c376b745026a2ad1bdbe280337e4286e2384f9209e3d74d90ab2c485e`.
 
+Revision 19 ran twice on the NX769J. On the first request the sender logged
+the acknowledgement and PnP recorded CDC detaching for 21.452 seconds before
+returning at `1-2.2`. For the retry, the host drained incoming serial bytes
+before enumerating USB devices. The captured call sequence was:
+
+| Call | Handset result |
+| --- | --- |
+| SCM download mode write and readback | Both returned zero. Execution continued past the mode-1 check. |
+| 64-bit warm reset | Feature query returned zero. Reset returned `0x00000000ffffffff`. |
+| 32-bit warm reset | Feature query returned zero. Reset returned `0x00000000ffffffff`. |
+| `SYSTEM_RESET` | Last call observed. The console detached and returned at the same location. |
+
+The next 24,241-byte capture contained a new bootstrap marker and the same
+AMFI panic. Neither request produced an observed 9008 attachment. The raw
+retry exchange is `out/cdc-sm8650-bringup/revision19/retry-wire.bin`, SHA-256
+`b5c492f40fd87a4c2f1c0d88eb088eeba3e18f0147a1673a704c72501ba568e5`.
+`retry-edl.log` contains the decoded exchange and `after-retry.bin` the next boot.
+
 ## What already exists
 
 The starting point is not a blank port. Two things are already written and

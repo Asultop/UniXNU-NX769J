@@ -101,6 +101,10 @@ def request_edl(port_name=None, timeout=45):
                     error = ERROR.fullmatch(line)
                     if error:
                         raise RuntimeError('Handset reported ' + error[1].decode('ascii'))
+                # Enumeration on Windows can outlast the entire burst before a
+                # reset. Drain available CDC bytes before asking PnP for ports.
+                if chunk:
+                    continue
             ports = list_ports.comports()
             new = [p for p in ports if identity(p) == EDL and p.device not in existing]
             same = [p for p in new if location(p) == cable]

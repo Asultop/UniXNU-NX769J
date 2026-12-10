@@ -70,8 +70,13 @@ class RequestEdlTest(unittest.TestCase):
 
     def test_fragmented_call_is_logged_before_reattachment(self):
         output = StringIO()
+        def inventories():
+            yield [self.cdc]
+            # On Windows the next inventory can take until the console is gone.
+            self.assertIn('CALL 0000000084000009', output.getvalue())
+            yield [self.edl]
         with redirect_stdout(output):
-            self.run_exchange([[self.cdc], [self.cdc], [self.edl]], [
+            self.run_exchange(inventories(), [
                 b'\r\nNX769J EDL SMC 00000000c4000012 00000000ffffffff\r\nNX769J EDL CA',
                 b'LL 0000000084000009 0000000000000000\r\n',
             ])
