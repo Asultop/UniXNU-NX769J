@@ -140,8 +140,29 @@ IOHIDFamily entries in `__PRELINK_INFO` and retains the built-in
 `IOHIDEventService::gMetaClass`. The prelink wrapper now rejects a closure that
 would reintroduce this duplicate. The new `vendor_boot_a` read back as
 `8a5c6b0851e2e1465b23adc92e7cc5268da76e42cb53ef1aedb81ed53a17d875`.
-The next handset checkpoint is the first console line or panic after HID class
-registration. This test still runs without an iOS root volume.
+On December 11 the owner reported `AMFI: No PMGR?` at
+`ConfigurationSettings.cpp:152` on that image. XNU passed the HID registration
+failure. The 64 MiB FAT contains only the menu, kernel, ADT and trust cache.
+Its 256 MiB kernel memory window contains no packed root volume.
+
+### PMGR and the reference lock screen
+
+`3rd/UniXNU-NX769J` at `841a86ac`, `docs/DEVICE-EVIDENCE.md` lines 131-162,
+records the same PMGR panic. Its `nopmgr` experiment skipped the developer-mode
+PMGR lookup and next reached `IOFindBSDRoot`. The reference later supplied the
+OS and SystemOS volumes and writable Data. Its route to SpringBoard also used
+the PAN fix, board display and watchdog, a larger memory window and the 4 KiB
+page fix. The `skipsetup` run reached the lock screen. `touch3` recorded Goodix
+touch. These are observations from the reference handset. Its UFS windows
+occupied Android userdata and cannot be used in this handset's test layout.
+
+The installed 20F66 kernel contains ApplePMGR. Its executable and AMFI's
+executable both match their original hashes in the prelink report. The native
+kernel has no `_sheng_pmgr_run` symbol. Adding `pmgr=2` to the menu alone would
+leave the platform provider absent. The sheng builder checks a different
+ApplePMGR executable hash and class ABI. A native provider for this image must
+match the 20F66 nub and publish it before AMFI requests it. A subsequent root
+wait on the current FAT would confirm progress beyond this panic.
 
 ## What already exists
 
