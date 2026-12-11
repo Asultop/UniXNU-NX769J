@@ -2,6 +2,8 @@
 #include <libfdt.h>
 #include "Nx769jBootLayout.h"
 
+extern void nx_mark_stage(unsigned stage);
+
 static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m)
 {
     return n && m && (a <= b ? b - a < n : a - b < m);
@@ -62,7 +64,7 @@ static uint32_t crc32(const void *buf, size_t bytes)
     uint32_t crc = ~0u;
     while (bytes >= 8) {
         uint64_t word;
-        __builtin_memcpy(&word, p, sizeof(word));
+        __builtin_memcpy(&word, __builtin_assume_aligned(p, 8), sizeof(word));
         __asm__("crc32x %w0, %w0, %1" : "+r"(crc) : "r"(word));
         p += 8;
         bytes -= 8;
@@ -79,15 +81,20 @@ void *validate_abl(void *fdt, unsigned long long el)
     uint64_t phys = (uintptr_t)fdt, size, start, end;
     int chosen;
     if (info->signature != NX_SIGNATURE || info->file_size < 64 || info->file_size > NX_INFO || (el != 4 && el != 8)) return NULL;
+    nx_mark_stage(4);
     size = fdt_totalsize(fdt);
     if (size < 40 || size > 0x200000 || size > NX_LIMIT - phys ||
-        fdt_check_full(fdt, size) || !check_memory(fdt)) return NULL;
+        fdt_check_full(fdt, size)) return NULL;
+    nx_mark_stage(5);
+    if (!check_memory(fdt)) return NULL;
+    nx_mark_stage(6);
     chosen = fdt_path_offset(fdt, "/chosen");
     if (chosen < 0) return NULL;
     start = address(fdt, chosen, "linux,initrd-start");
     end = address(fdt, chosen, "linux,initrd-end");
     if ((start & 7) || start < NX_BASE + NX_END || end <= start || end > NX_LIMIT ||
         overlaps(start, end-start, phys, size)) return NULL;
+    nx_mark_stage(7);
     info->fdt = phys;
     info->fdt_size = size;
     info->initrd = start;
@@ -96,5 +103,6 @@ void *validate_abl(void *fdt, unsigned long long el)
     info->fdt_crc = crc32(fdt, size);
     info->initrd_crc = crc32((const void *)(uintptr_t)start, end-start);
     info->entry_el = el;
+    nx_mark_stage(8);
     return fdt;
 }

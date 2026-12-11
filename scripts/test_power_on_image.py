@@ -25,7 +25,11 @@ def check(args, folder):
                         ROOT/'firmware/power-on/diagnostic.S', *extra, '-o', elf], check=True)
         subprocess.run([args.llvm_bin / ('llvm-objcopy'+suffix), '-j', '.text', '-O', 'binary', elf, raw], check=True)
         return raw
-    abl = assemble('abl', 0x40400000, 'START_ABL')
+    def abl_image(name, *defines):
+        return assemble(name, 0x40400000, 'START_ABL', *defines)
+    abl = abl_image('abl')
+    shifted = abl_image('shifted', '-DTEST_BASE=0xa8200000')
+    bad_pointer = abl_image('bad-pointer', '-DTEST_FDT=0xa8000000')
     kernel = assemble('android', BASE+0x1000, 'CHECK_ANDROID').read_bytes()
     fw = assemble('fw', 0xa7100000, 'TEST_DXE', PKG/'Drivers/Nx769jRecoveryFatDxe/Trampoline.S').read_bytes()
     img = args.boot.read_bytes()
@@ -35,13 +39,13 @@ def check(args, folder):
         raise ValueError('Invalid normal-boot Image size')
     entry = INFO + 0x1000
     halt_offset = bundle.index(struct.pack('<I', 0xd503205f), entry, entry + 256)
-    rejection = re.compile(rf'0x{BASE+halt_offset:x}:.*\bwfe\b', re.I)
     struct.pack_into('<I', bundle, INFO+16, 0x14000400)  # diagnostic original entry, b +0x1000
     bundle[0x1000:0x1000+len(kernel)] = kernel
     bundle[SHIM+192:SHIM+192+len(fw)] = fw
     raw = folder/'bundle.bin'; raw.write_bytes(bundle)
     template = args.abl_fdt.read_bytes()
-    for mode in ('valid', 'overlap', 'truncated'):
+    expected_tiles = {'shifted': 1, 'bad-pointer': 2, 'truncated': 4, 'overlap': 6}
+    for mode in ('valid', *expected_tiles):
         fdt = folder/'abl.dtb'; dt = bytearray(template)
         if mode == 'overlap':
             value = (0xb7591000).to_bytes(8, 'big')
@@ -51,23 +55,46 @@ def check(args, folder):
         fdt.write_bytes(dt)
         def load(file, addr): return ['-device', f'loader,file={file},addr={addr:#x},force-raw=on']
         trace = folder/(mode+'.log')
-        cmd = [args.qemu,'-M','virt,virtualization=on','-cpu','max','-m','2G','-smp','1','-nic','none',
-               '-display','none','-serial','none','-monitor','none','-semihosting-config','enable=on,target=native',
-               *load(raw, BASE), *load(fdt,0xb7390000), *load(abl,0x40400000),
+        cmd = [args.qemu,'-M','virt,virtualization=on','-cpu','max','-m','3G','-smp','1','-nic','none',
+               '-display','none','-serial','none','-monitor','stdio','-semihosting-config','enable=on,target=native',
+               *load(raw, BASE + (0x200000 if mode == 'shifted' else 0)), *load(fdt,0xb7390000),
+               *load({'shifted': shifted, 'bad-pointer': bad_pointer}.get(mode, abl),0x40400000),
                '-device','loader,addr=0xb7591000,data=0x12345678,data-len=4',
                '-device','loader,addr=0x40400000,cpu-num=0','-d','in_asm','-D',trace]
-        with subprocess.Popen(cmd,stderr=subprocess.PIPE) as proc:
+        with subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as proc:
             try:
                 if mode == 'valid':
                     data = proc.communicate(timeout=20)[1]
                     if proc.returncode or b'PASS restored header' not in data: raise RuntimeError(data[-600:])
                 else:
+                    offset = 0x200000 if mode == 'shifted' else 0
+                    halt = re.compile(rf'0x{BASE+offset+halt_offset:x}:.*\bwfe\b', re.I)
                     deadline = time.monotonic()+12
                     while time.monotonic()<deadline and proc.poll() is None:
-                        if trace.is_file() and rejection.search(trace.read_text(errors='replace')):
+                        log = trace.read_text(errors='replace') if trace.exists() else ''
+                        if halt.search(log):
                             break
                         time.sleep(.1)
                     else: raise RuntimeError('Missing early rejection: '+mode)
+                    dump = folder / (mode + '.pixels')
+                    address = 0xe3940000 + 900 * 4464 + 40 * 4
+                    tile_bytes, gap_bytes = 80 * 4, 24 * 4
+                    pitch = tile_bytes + gap_bytes
+                    size = 8 * pitch
+                    proc.stdin.write(f'pmemsave {address:#x} {size} {dump.name}\n'.encode())
+                    proc.stdin.flush()
+                    deadline = time.monotonic() + 4
+                    while not dump.exists() or dump.stat().st_size != size:
+                        if time.monotonic() >= deadline: raise RuntimeError('Missing emulated panel readback')
+                        time.sleep(.05)
+                    pixels = dump.read_bytes()
+                    for tile in range(8):
+                        color = 255 if tile < expected_tiles[mode] else 0
+                        start = tile * pitch
+                        expected = bytes([color]) * tile_bytes + bytes(gap_bytes)
+                        if pixels[start:start + pitch] != expected:
+                            raise RuntimeError(f'{mode}: unexpected panel tile {tile+1}')
                     if '0xa7100000:' in trace.read_text(errors='replace').lower(): raise RuntimeError('FD executed')
             finally:
                 if proc.poll() is None:

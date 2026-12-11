@@ -1264,3 +1264,25 @@ python scripts/test_power_on_image.py --boot boot-menu.img --abl-fdt "$ANDROID_F
 Windows AArch64 QEMU executed the packed shim against the handset FDT and rejected overlapping and truncated fixtures before FD entry. The diagnostic Android Image checked the restored header, FDT, initrd sentinel, x0 through x3, interrupt mask and MMU state. In the EFI menu test, manual Android selection and timeout both entered the production handoff. A host-only DXE fixture forced a stale map key. The retry exited boot services and the diagnostic Image ran. Selecting XNU reached DarwinBoot's input validation and exit from boot services.
 
 The toolbox wrote `boot_a` at LUN 4, LBA 112006, for 24576 sectors of 4096 bytes. The full readback matched `06dee008c2891894408f78d8ddbf2892072b59a5bd01c685f933fcfc6739fb0d`. The immediately preceding backup matched the running Tango image `5934e1c72fdf76a24cf6ebf85ba3bdfde0584e8bbd27c0e02b0eb7a4170d5110`. The toolbox then sent an ordinary reset. The handset stayed at the first splash. The owner saw no UEFI menu and used the hardware keys to enter EDL. Windows enumerated COM10 (05c6:9008) at 19:10:58 +08:00. The host saw no Android ADB or XNU CDC between ordinary reset and EDL. The halt stage is unknown.
+
+### First-splash diagnostics
+
+The toolbox read `logfs` while the handset was in EDL. Its `UefiLog1.txt` records an ordinary A-slot boot, a 526 ms kernel decompression, a completed device-tree update and an ExitBootServices log flush at 3788 ms. The log carries no candidate image digest. Its last line precedes execution of the board entry.
+
+The next `boot_a` readback matched `b573e33955856ad7d7e6bf6153f16898f75c76639cda2ab1c5c46cf8c98f2e47`. The toolbox sent an ordinary reset. The entry draws eight white tiles from left to right at row 900 of the inherited splash. Count the tiles visible before SEC takes over the panel. If the menu appears, select Android or allow the eight-second timeout. Record a new boot ID and `sys.boot_completed=1` for Android. Select UniXNU on a separate boot and record CDC output for that path.
+
+| Visible tiles | Last completed checkpoint |
+| --- | --- |
+| 0 | No visible entry evidence. Panel visibility and execution before the first store remain unresolved. |
+| 1 | Board entry ran at the address selected by ABL. |
+| 2 | Runtime entry address matched the linked address. |
+| 3 | Incoming FDT address passed bounds and alignment checks. |
+| 4 | Bundle signature, file size and exception level passed. |
+| 5 | The live FDT passed the full structural check. |
+| 6 | DRAM coverage and firmware reservations passed. |
+| 7 | The Android initrd extent passed. CRC calculation follows. |
+| 8 | All three CRCs were recorded. The next branch enters BootShim. |
+
+The QEMU fixture enables strict alignment, reads back the emulated splash pixels for the four rejection cases, and checks all eight tile positions on the successful Android trampoline path. The firmware CRC loop uses aligned eight-byte loads for the kernel, FDT and initrd. The FDT and initrd alignment checks precede those loads.
+
+After reset, the owner saw white tiles on the left of the physical panel and the device stalled before the menu. The exact tile count was not reported. The host observed the EDL disconnect at 19:21:52 +08:00 and no ADB or CDC during the capture. This establishes execution of the board entry on ordinary power-on.

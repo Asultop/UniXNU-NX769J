@@ -5,13 +5,39 @@
 .global _start
 _start:
 #ifdef START_ABL
-    ldr x0, =0xb7390000
-    ldr x4, =NX_BASE
+    // Exercise early physical accesses with strict alignment checks.
+    mrs x5, CurrentEL
+    cmp x5, #8
+    b.ne 1f
+    mrs x5, sctlr_el2
+    orr x5, x5, #2
+    msr sctlr_el2, x5
+    b 2f
+1:  mrs x5, sctlr_el1
+    orr x5, x5, #2
+    msr sctlr_el1, x5
+2:  isb
+#ifndef TEST_FDT
+#define TEST_FDT 0xb7390000
+#endif
+#ifndef TEST_BASE
+#define TEST_BASE NX_BASE
+#endif
+    ldr x0, =TEST_FDT
+    ldr x4, =TEST_BASE
     br x4
 #elif defined(CHECK_ANDROID)
     cbnz x1, fail
     cbnz x2, fail
     cbnz x3, fail
+    ldr x4, =(0xe3940000 + 900 * 4464 + 40 * 4)
+    mov w6, #8
+4:  ldr w5, [x4]
+    cmn w5, #1
+    b.ne fail
+    add x4, x4, #(104 * 4)
+    subs w6, w6, #1
+    b.ne 4b
     ldr x4, =0xb7390000
     cmp x0, x4
     b.ne fail
