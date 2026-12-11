@@ -231,6 +231,28 @@ chip id the board reports (`0x43051401`) has `.gmem = 3 * SZ_1M`, so the range m
 is that min plus 3 MiB minus one. The check exits non-zero when a kernel pin moves
 any of the seven, which is the failure mode worth catching before a boot.
 
+**The 736 is self-declared, and the cache cannot settle it by scanning.** The
+number comes from the component's own reconstruction: its header declares
+class IOGPU slot by slot and then asserts sizeof(IOGPU) == 736 against that
+declaration. Measuring Apple's class instead needs the metaclass, and three facts
+bound that route: the kernelcache is 50888704 bytes of thin arm64e Mach-O with 25
+load commands; the only NUL-terminated "IOGPU" strings are tails of
+com.apple.iokit.IOGPUFamily; and absolute 8-byte pointers to them number zero.
+
+A byte scan cannot follow an arm64e reference: prelinked text reaches a string
+through an adrp/add pair, so there is no pointer to find. The metaclass is reachable
+at runtime (getMetaClassWithName is public at OSMetaClass.h line 1105), but reading
+classSize needs an accessor and XNU has none: it is a plain member at line 1057.
+
+**The accessor attempt, and why it is not in the series.** A one-line
+getClassSize() patch dry-ran clean against the feed tree at
+libkern/libkern/c++/OSMetaClass.h, the port logged "iogpu extent <n> expect 736",
+and the build failed twice: first because OSSymbol::withCString returns a const
+pointer, then because the same patch reached both the XNU work copy and the exported
+headers, so the accessor was defined twice. Patch and series entry are reverted; the
+port keeps a comment naming the question. The next attempt should make the accessor
+idempotent with an ifndef and apply it through the series alone.
+
 **The GBIF QSB sides were never started.** The a7xx `hw_init` writes
 `GBIF_QSB_SIDE0..3` to `0x00071620` before the GBIF client QOS value; the port
 wrote the QOS alone. Both are now written in that order, so the four sides reach

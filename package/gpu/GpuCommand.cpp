@@ -510,6 +510,11 @@ commandStart(bool zap)
 	// of zero means the commands go to a ring the CP never attached.
 	constexpr uint32_t kCpRbBase = 0x0800, kCpRbCntl = 0x0802;
 	say("cp ring: base %08x cntl %08x", gpuRead(kCpRbBase), gpuRead(kCpRbCntl));
+	// The Metal frontend reconstructs IOGPU at 736 bytes and binds slots 168..214.
+	// That size is its own declaration, not a measurement of the class the kernel
+	// runs. OSMetaClass keeps classSize in a member with no accessor (OSMetaClass.h
+	// line 1057 in the pinned XNU), so reading it needs an added accessor; see
+	// docs/GPU-NATIVE-METAL.md for why the patch is not in the series yet.
 	// 5. Power-up list (preemption registers; IFPC off) and CP_INIT.
 	progress(0xb5);
 	size_t written = 0;
