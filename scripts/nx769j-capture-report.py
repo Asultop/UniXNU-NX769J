@@ -21,7 +21,7 @@ DECODER = ROOT / 'scripts' / 'nx769j-batt-decode.py'
 
 GPU_EXEC = re.compile(
     r"NX769J GPU exec: RBBM_STATUS ([0-9a-f]+) INT ([0-9a-f]+) cp-int ([0-9a-f]+) "
-    r"protect ([0-9a-f]+) opcode ([0-9a-f]+) rptr/wptr ([0-9a-f]+)/([0-9a-f]+) "
+    r"protect ([0-9a-f]+) (?:stat ([0-9a-f]+) )?opcode ([0-9a-f]+) rptr/wptr ([0-9a-f]+)/([0-9a-f]+) "
     r"shadow ([0-9a-f]+) fence ([0-9a-f]+) smmu-fsr ([0-9a-f]+)")
 GPU_STAGE = re.compile(r"NX769J GPU mode (\d+) stage ([0-9a-f]+)")
 GPU_LINE = re.compile(r"NX769J GPU (?!exec:|mode )(.+)")
@@ -63,13 +63,21 @@ def gpu_section(text):
     for line in GPU_LINE.findall(text)[-6:]:
         out.append('  ' + line.strip())
     execs = GPU_EXEC.findall(text)
-    for (rbbm, int0, cp, protect, opcode, rptr, wptr, shadow, fence, fsr) in execs[-2:]:
+    for (rbbm, int0, cp, protect, statword, opcode, rptr, wptr, shadow, fence, fsr) in execs[-2:]:
+        selector = statword or None
         bits = int(cp, 16)
         named = [name for bit, name in CP_BITS if bits & (1 << bit)]
         r, w = int(rptr, 16), int(wptr, 16)
         out.append('RBBM_STATUS %s INT %s cp-int %s -> %s' % (rbbm, int0, cp, ', '.join(named) or 'no bit set'))
         if bits & 1:
-            out.append('  offending opcode %s (CP_SQE_STAT_DATA)' % opcode)
+            if selector is None:
+                out.append('  SQE stat word %s: the capture carries no selector, so the word is not proven to be '
+                           'the offending opcode' % opcode)
+            elif selector == '1':
+                out.append('  offending opcode %s (CP_SQE_STAT_DATA with selector 1)' % opcode)
+            else:
+                out.append('  SQE stat word %s with selector %s, not 1: the word is not the offending opcode'
+                           % (opcode, selector))
         if bits & 0x10:
             out.append('  protected register %s was written (CP_PROTECT_STATUS)' % protect)
         elif protect != '00000000':
@@ -363,7 +371,15 @@ def selftest():
     lines = gpu_section(SAMPLE)
     joined = '\n'.join(lines)
     assert 'cp-int 00005' in joined and 'opcode error' in joined and 'hardware fault' in joined, joined
-    assert 'offending opcode 00000067' in joined, joined
+    # The word is named as the offending opcode only when the selector says so.
+    line = ("NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "
+            "%sopcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 "
+            "smmu-fsr 00000000 intmask 00000000 ifh 00000000\n")
+    for prefix, expect in (("stat 1 ", "offending opcode 00000067 (CP_SQE_STAT_DATA with selector 1)"),
+                           ("stat 0 ", "with selector 0, not 1: the word is not the offending opcode"),
+                           ("", "not proven to be the offending opcode")):
+        text = "\n".join(gpu_section(line % prefix))
+        assert expect in text, (prefix, text)
 
     # A6XX_CP_INT assigns bit 4 to register protection and leaves bit 3 unused, so the
     # two fixtures below must not be interchangeable.

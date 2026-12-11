@@ -471,6 +471,23 @@ check instead of quietly emptying a verdict on the next power-on.
 contract pairs: 6, present: 6
 ```
 
+**"Offending opcode" needed a selector, and the decoder invented one.** The
+capture line carries `CP_SQE_STAT_DATA`, and that register only holds the offending
+opcode while `CP_SQE_STAT_ADDR` is 1. The port wrote the selector but never read it
+back, and the decoder printed the word as "offending opcode 00000067
+(CP_SQE_STAT_DATA)" no matter what — a label that would have confirmed itself on any
+capture, including one taken with the selector at 0. The line now carries `stat %x`
+next to `opcode %08x`, and the decoder says one of three things:
+
+  stat 1          offending opcode 00000067 (CP_SQE_STAT_DATA with selector 1)
+  stat 0 or other SQE stat word 00000067 with selector 0, not 1: the word is not
+                  the offending opcode
+  no stat field   SQE stat word 00000067: the capture carries no selector, so the
+                  word is not proven to be the offending opcode
+
+The third case is what every capture taken before this change says, which is the
+honest reading of those boots: the number was never confirmed.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

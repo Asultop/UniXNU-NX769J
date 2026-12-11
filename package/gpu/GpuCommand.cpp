@@ -408,7 +408,10 @@ void execReport()
 	const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gCpu[2]);
 	// CP_INTERRUPT_STATUS 0x823: bit 0 opcode error, 1 ucode error, 2 hw fault, 4 register protection (0x824 holds the
 	// register). On an opcode error CP_SQE_STAT_ADDR=1 then CP_SQE_STAT_DATA reads the offending opcode (a6xx_gpu.c).
+	// The selector is written and then read back: CP_SQE_STAT_DATA only holds the offending opcode while
+	// CP_SQE_STAT_ADDR is 1, and a capture that does not show the selector cannot tell the two apart.
 	gpuWrite(A740_CP_SQE_STAT_ADDR, 1);
+	const uint32_t statAddr = gpuRead(A740_CP_SQE_STAT_ADDR);
 	const uint32_t opcode = gpuRead(A740_CP_SQE_STAT_DATA);
 	const uint32_t rptr = gpuRead(A740_CP_RB_RPTR), wptr = gpuRead(A740_CP_RB_WPTR);
 	const volatile uint32_t *ring = reinterpret_cast<const volatile uint32_t *>(gCpu[1]);
@@ -417,10 +420,10 @@ void execReport()
 	// never enabled, and the interface hang control names the block whose stop the hardware itself detected
 	// (a6xx.xml: RBBM_INT_0_MASK 0x00038, RBBM_INTERFACE_HANG_INT_CNTL 0x0001f). Recorded here so the decoder
 	// needs no second boot (scripts/nx769j-gpu-regs.py).
-	printf("NX769J GPU exec: RBBM_STATUS %08x INT %08x cp-int %05x protect %08x opcode %08x rptr/wptr %x/%x shadow %x "
-	    "fence %x smmu-fsr %x intmask %08x ifh %08x\n",
+	printf("NX769J GPU exec: RBBM_STATUS %08x INT %08x cp-int %05x protect %08x stat %x opcode %08x rptr/wptr %x/%x "
+	    "shadow %x fence %x smmu-fsr %x intmask %08x ifh %08x\n",
 	    gpuRead(A740_RBBM_STATUS), gpuRead(A740_RBBM_INT_0_STATUS), gpuRead(A740_CP_INTERRUPT_STATUS), gpuRead(0x824),
-	    opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0, fsr(),
+	    statAddr, opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0, fsr(),
 	    gpuRead(0x00038), gpuRead(0x0001f));
 	// Thirty-two words from four before the read pointer: an opcode error stops the CP at the packet it could not
 	// decode, so the four words ahead of it show what preceded the stop and the twenty-seven after it carry the
