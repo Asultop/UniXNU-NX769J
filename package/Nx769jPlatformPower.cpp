@@ -77,10 +77,57 @@ static void check_parent_contract()
     OSSafeReleaseNULL(found);
 }
 
+// Private 20F66 factory. The prelink step checks the cache, slide and owning module.
+class ApplePMGR;
+extern "C" IOService *nx769j_original_pmgr_nub_create(IORegistryEntry *, ApplePMGR *);
+
+static const OSMetaClass *pmgr_class(const char *name, unsigned size)
+{
+    const OSSymbol *key = OSSymbol::withCString(name);
+    const OSMetaClass *meta = key ? OSMetaClass::getMetaClassWithName(key) : nullptr;
+    OSSafeReleaseNULL(key);
+    const OSSymbol *owner = meta ? meta->getKmodName() : nullptr;
+    return owner && owner->isEqualTo("com.apple.driver.ApplePMGR") &&
+           meta->getClassSize() == size ? meta : nullptr;
+}
+
+// Exercise the stock factory with an empty description as in Sheng's lifecycle test.
+// These objects stay private. Published services require a working board backend.
+static void check_original_nub()
+{
+    const OSMetaClass *driver = pmgr_class("AppleBringUpPMGR", 0x36938);
+    const OSMetaClass *family = pmgr_class("ApplePMGR", 0x36938);
+    const OSMetaClass *nubClass = pmgr_class("ApplePMGRNub", 0x740);
+    if (!driver || !family || !nubClass) {
+        IOLog("NX769J PMGR factory class ABI mismatch\n");
+        return;
+    }
+    unsigned drivers = driver->getInstanceCount(), nubs = nubClass->getInstanceCount();
+    OSObject *instance = driver->alloc();
+    IOService *provider = OSDynamicCast(IOService, instance);
+    IORegistryEntry *description = new IORegistryEntry;
+    IOService *nub = nullptr;
+    if (provider && provider->metaCast(family) && provider->init() && description && description->init()) {
+        description->setName("nx769j-platform-power");
+        nub = nx769j_original_pmgr_nub_create(description, reinterpret_cast<ApplePMGR *>(provider));
+    }
+    bool typed = nub && nub->getMetaClass() == nubClass;
+    IOService *bound = nullptr;
+    if (typed) memcpy(&bound, reinterpret_cast<const char *>(nub) + 0x88, sizeof(bound));
+    IOLog("NX769J PMGR factory typed=%u bound=%u attached=%u registered=%u\n", typed,
+          typed && bound == provider, nub && nub->getProvider() != nullptr,
+          nub && (nub->getState() & kIOServiceRegisteredState));
+    OSSafeReleaseNULL(nub);
+    OSSafeReleaseNULL(description);
+    OSSafeReleaseNULL(instance);
+    IOLog("NX769J PMGR factory released provider=%u nub=%u\n",
+          driver->getInstanceCount() == drivers, nubClass->getInstanceCount() == nubs);
+}
+
 extern "C" void nx769j_pmgr_start(void)
 {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("nx769j-pmgr", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2)) return;
+    if (!PE_parse_boot_argn("nx769j-pmgr", &enabled, sizeof(enabled)) || (enabled < 1 || enabled > 3)) return;
 
     const char *bundle = "com.apple.driver.ApplePMGR";
     IOLog("NX769J PMGR loading %s\n", bundle);
@@ -91,7 +138,8 @@ extern "C" void nx769j_pmgr_start(void)
     IOLog("NX769J PMGR load=0x%x\n", result);
     if (result != KERN_SUCCESS) return;
 
-    if (enabled == 2) check_parent_contract();
+    if (enabled >= 2) check_parent_contract();
+    if (enabled == 3) check_original_nub();
 
     const char *classes[] = {"AppleARMIODevice", "AppleBringUpPMGR", "ApplePMGRNub"};
     for (const char *name : classes) {

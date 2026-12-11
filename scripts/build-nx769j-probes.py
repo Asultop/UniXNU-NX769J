@@ -56,6 +56,15 @@ def main():
             raise SystemExit(result.stdout[-3500:])
         check_object(destination.read_bytes(), name)
         objects.append(destination)
+    # 20F66 original factory at its final collection address. The board prelink
+    # step verifies this external symbol against the exact supplied kernelcache.
+    assembly = OUT / 'pmgr-factory.S'
+    assembly.write_text('.globl _nx769j_original_pmgr_nub_create\n'
+                        '.set _nx769j_original_pmgr_nub_create, 0xfffffff00468b3dc\n')
+    factory = OUT / 'pmgr-factory.o'
+    subprocess.run(['xcrun', 'clang', '-target', TRIPLE, '-Werror', '-Wno-incompatible-sysroot',
+                    '-c', str(assembly), '-o', str(factory)], check=True)
+    objects.append(factory)
     archive = OUT / 'libNX769JProbes.a'
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)

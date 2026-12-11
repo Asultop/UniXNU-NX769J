@@ -107,6 +107,21 @@ def verify_pool(original: bytes, np) -> str:
     return pool[:16].hex()
 
 
+def verify_pmgr_factory(native_data, original_data, report, np):
+    # A valid metaclass alone does not qualify a private factory on another OS.
+    symbol = '_nx769j_original_pmgr_nub_create'
+    names = np.exports(native_data, np.macho(native_data))
+    aliases = [va for va, items in names.items() if symbol in items]
+    original_va = 0xfffffff00568b3dc
+    target = original_va + report['slide']
+    if hashlib.sha256(original_data).hexdigest() != 'e6fa75598f47b5a9460a60913e2ac8e4cd6cd60eb475bb31da65b68ffbcfdad5':
+        fail('PMGR factory needs the original D22AP 20F66 kernelcache')
+    if aliases != [target] or not any(
+            e['module'] == 'com.apple.driver.ApplePMGR' and e['segment'] == '__TEXT_EXEC' and
+            e['va'] <= target and target + 0x8c <= e['va'] + e['size'] for e in report['extents']):
+        fail('PMGR nub factory binding differs from the selected ApplePMGR executable')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -130,6 +145,7 @@ def main() -> int:
         if 'com.apple.iokit.IOHIDFamily' in report['components']:
             fail('IOHIDFamily duplicates the built-in IOHIDEventService; refresh the installed '
                  '20F66 profile and check the prelink roots and their dependencies')
+        verify_pmgr_factory(native_data, original_data, report, np)
         return report
 
     emit.plan = board_plan
