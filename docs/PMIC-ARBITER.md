@@ -88,7 +88,7 @@ the reading struct with typed values and hands it to
 capacitor-sized reading typed once is enough to see the status bar, so the
 publisher can be proven on its own and the later work is only the decode.
 
-`scripts/nx769j-power-gate.py` runs the five checks that do not need the
+`scripts/nx769j-power-gate.py` runs the six checks that do not need the
 handset and prints one line each: the capture report, the bus scan, the decoder,
 the rule agreement and the boot driver. A capture read through a broken checker
 produces a confident wrong answer, so the gate runs before every hardware round.

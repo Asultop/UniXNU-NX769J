@@ -29,6 +29,18 @@ GPU_LINE = re.compile(r"NX769J GPU (?!exec:|mode )(.+)")
 CP_BITS = ((0, 'opcode error'), (1, 'ucode error'), (2, 'hardware fault'), (3, 'register protection'))
 
 
+def register_names():
+    spec = importlib.util.spec_from_file_location('nx769j_gpu_regs', ROOT / 'scripts' / 'nx769j-gpu-regs.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def regs_section(text):
+    """The interrupt words with their bit names attached."""
+    return register_names().decode_line(text)
+
+
 def decoder():
     spec = importlib.util.spec_from_file_location('nx769j_batt_decode', DECODER)
     module = importlib.util.module_from_spec(spec)
@@ -225,8 +237,9 @@ def gauge_section(text, limit):
 
 
 def report(text, limit):
-    sections = [('GPU', gpu_section(text)), ('keys', keys_section(text)),
-                ('sweep', sweep_section(text)), ('gauge', gauge_section(text, limit))]
+    sections = [('GPU', gpu_section(text)), ('regs', regs_section(text)),
+                ('keys', keys_section(text)), ('sweep', sweep_section(text)),
+                ('gauge', gauge_section(text, limit))]
     width = max(len(name) for name, _ in sections)
     lines = []
     for i, (name, body) in enumerate(sections):

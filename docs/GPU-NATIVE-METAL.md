@@ -179,6 +179,14 @@ covers it: the header names the opcode and its payload count says how much of th
 stream the next run has to keep. A capture without a type 7 header in the window
 is reported as such rather than as an absent packet.
 
+The exec line also records the mask pair that turns those words into an
+attribution: `intmask` is `RBBM_INT_0_MASK` (0x00038) as the hardware holds it
+and `ifh` is `RBBM_INTERFACE_HANG_INT_CNTL` (0x0001f).
+`scripts/nx769j-gpu-regs.py` names every asserted bit from the pinned a6xx
+register description, intersects the status with the mask, and separates "the
+command processor objected" from "the hang detector fired" - two failures that
+the raw words otherwise look alike.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHECKS = [
     ('capture report', ['nx769j-capture-report.py', '--selftest']),
+    ('gpu registers', ['nx769j-gpu-regs.py', '--selftest']),
     ('bus scan', ['nx769j-spmi-scan.py', '--selftest']),
     ('decoder', ['nx769j-batt-decode.py', '--selftest']),
     ('rule agreement', ['nx769j-batt-rule-agree.py']),

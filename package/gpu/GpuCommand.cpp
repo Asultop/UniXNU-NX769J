@@ -371,10 +371,15 @@ void execReport()
 	const uint32_t rptr = gpuRead(A740_CP_RB_RPTR), wptr = gpuRead(A740_CP_RB_WPTR);
 	const volatile uint32_t *ring = reinterpret_cast<const volatile uint32_t *>(gCpu[1]);
 	const size_t rwords = gBuffers[1].bytes / 4;
+	// The mask pair turns an interrupt word into an attribution: an asserted bit that the mask does not carry was
+	// never enabled, and the interface hang control names the block whose stop the hardware itself detected
+	// (a6xx.xml: RBBM_INT_0_MASK 0x00038, RBBM_INTERFACE_HANG_INT_CNTL 0x0001f). Recorded here so the decoder
+	// needs no second boot (scripts/nx769j-gpu-regs.py).
 	printf("NX769J GPU exec: RBBM_STATUS %08x INT %08x cp-int %05x protect %08x opcode %08x rptr/wptr %x/%x shadow %x "
-	    "fence %x smmu-fsr %x\n",
+	    "fence %x smmu-fsr %x intmask %08x ifh %08x\n",
 	    gpuRead(A740_RBBM_STATUS), gpuRead(A740_RBBM_INT_0_STATUS), gpuRead(A740_CP_INTERRUPT_STATUS), gpuRead(0x824),
-	    opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0, fsr());
+	    opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0, fsr(),
+	    gpuRead(0x00038), gpuRead(0x0001f));
 	// Sixteen words around the read pointer: an opcode error stops the CP at the packet it could not decode, so the
 	// header and enough of the payload have to be in the capture to identify it afterwards without another boot. The
 	// window is a power of two below the ring size, so the mask works for either pointer value.
