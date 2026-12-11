@@ -357,6 +357,25 @@ command stream started, which is a different failure from a stream that started
 and stopped. The verdict table checks that line before it reads the ring, so a
 future capture names the refusal instead of reporting an empty window.
 
+**Rehearsing the capture.** With the phone unreachable, the reading side still has
+to be trustworthy, so `scripts/nx769j-rehearse.py` builds a full console transcript
+and requires every milestone to pass, then mutates it three ways and requires each
+failure to land on its own milestone and nowhere else:
+
+```
+cp init: refused e00002bc   -> gpu stream FAIL, everything else unaffected
+pwrup list: 16 registers    -> gpu power-up list FAIL, gpu stream still PASS
+cp ring: base 00000000      -> gpu ring base FAIL, stream still PASS
+```
+
+`--kernel` checks the other direction: the six format strings the analysis depends
+on have to exist in the built binary, so renaming a log line in `package/` fails a
+check instead of quietly emptying a verdict on the next power-on.
+
+```
+contract pairs: 6, present: 6
+```
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
