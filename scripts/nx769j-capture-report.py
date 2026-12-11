@@ -64,6 +64,16 @@ def gpu_section(text):
 SWEEP = re.compile(r"NX769J SPMI sweep slave (\d+) first ([0-9a-f]{2}) count (\d+): (\d+) mapped")
 ARBITER = re.compile(r"NX769J SPMI api (\d+) ppid ([0-9a-f]{4}) owner (\d+)")
 
+# Read out of the handset device tree: the qcom,spmi-pmic-debug children name every
+# PMIC on the bus by slave address. A slave that answers without a name here is
+# hardware the device tree does not describe, which is worth knowing before any
+# register is interpreted.
+PMICS = {
+    0x0: "PMK8550", 0x1: "PM8550", 0x2: "PM8550VS", 0x3: "PM8550VS",
+    0x4: "PM8550VS", 0x6: "PM8550VS", 0x7: "PM8550B", 0x8: "PM8550VE",
+    0xA: "PMR735D", 0xC: "PM8010", 0xD: "PM8010",
+}
+
 
 def sweep_section(text):
     """Whether one boot swept the whole PMIC bus, counting mapped APIDs.
@@ -89,7 +99,8 @@ def sweep_section(text):
     out, gaps = [], []
     for slave in sorted(mapped):
         have = sorted(first for (s, first) in swept if s == slave)
-        out.append("slave %d: %d mapped APID(s), swept %s" % (slave, mapped[slave],
+        out.append("slave %d (%s): %d mapped APID(s), swept %s"
+                   % (slave, PMICS.get(slave, "undescribed"), mapped[slave],
                    " and ".join("%d at 0x%02x" % (swept[(slave, f)][1], f) for f in have)
                    or "nothing"))
         for first in (0x00, 0xA0):
@@ -181,7 +192,10 @@ def selftest():
     whole = partial + ('NX769J SPMI sweep slave 1 first 00 count 32: 1 mapped peripherals\n'
                        'NX769J SPMI sweep slave 1 first a0 count 32: 1 mapped peripherals\n')
     covered = '\n'.join(sweep_section(whole))
-    assert 'slave 1: 1 mapped APID(s), swept 1 at 0x00 and 1 at 0xa0' in covered, covered
+    assert 'slave 1 (PM8550): 1 mapped APID(s), swept 1 at 0x00 and 1 at 0xa0' in covered, covered
+    # A slave the device tree does not describe is named as such rather than guessed.
+    strange = 'NX769J SPMI api 900 ppid 0e02 owner 0\n'
+    assert 'slave 14 (undescribed)' in '\n'.join(sweep_section(strange))
     assert 'covers every mapped peripheral' in covered, covered
     short = ('NX769J SPMI api 533 ppid 0013 owner 0\n'
              'NX769J SPMI api 534 ppid 0014 owner 0\n'

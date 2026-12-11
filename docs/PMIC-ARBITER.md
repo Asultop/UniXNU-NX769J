@@ -98,6 +98,52 @@ behind them.
 | 13 | 38 | 19 |
 | 14 | 2 | 1 |
 
+The names come from the handset's own device tree, not from a guess at the bus
+order: `qcom,spmi-debug@10b14000` carries one `qcom,spmi-pmic-debug@N` child per
+slave, and each child's `compatible` names the die.
+
+| Slave | PMIC | Device tree node |
+| --- | --- | --- |
+| 0 | PMK8550 | `qcom,pmk8550-debug@0` |
+| 1 | PM8550 | `qcom,pm8550-debug@1` |
+| 2 | PM8550VS | `qcom,pm8550vs-debug@2` |
+| 3 | PM8550VS | `qcom,pm8550vs-debug@3` |
+| 4 | PM8550VS | `qcom,pm8550vs-debug@4` |
+| 6 | PM8550VS | `qcom,pm8550vs-debug@6` |
+| 7 | PM8550B | `qcom,pm8550b-debug@7` |
+| 8 | PM8550VE | `qcom,pm8550ve-debug@8` |
+| 10 | PMR735D | `qcom,pmr735d-debug@a` |
+| 12, 13 | PM8010 | `qcom,pm8010-debug@c`, `@d` |
+
+Slave 14 answers with two APIDs and no device tree node names it, so the capture
+report prints it as `undescribed` instead of guessing. Anything read there stays
+unattributed until a part number comes back from `0x00`.
+
+## The vendor battery interface is ADSP-mediated, and this port has no ADSP
+
+The device tree puts the charger behind the ADSP rather than behind a register
+block a kernel driver can own:
+
+    /soc/remoteproc-adsp@03000000/glink-edge/qcom,pmic_glink_rpmsg
+    /soc/remoteproc-adsp@03000000/glink-edge/qcom,pmic_glink_log_rpmsg
+    /soc/qcom,pmic_glink/qcom,battery_charger        compatible = qcom,battery-charger
+
+`qcom,battery-charger` is a client of the PMIC GLINK rpmsg channel, so on the
+vendor kernel battery voltage, current, state of charge and charger state arrive
+as GLINK messages from firmware. The main `spmi@c42d000` bus in the same tree has
+no `pm8550b` child at all: nothing describes the charger's registers for direct
+use, because firmware owns them.
+
+This port has no SMEM, no GLINK transport and no ADSP remoteproc support, so that
+interface is not reachable here, and the ADSP is not started either. Direct SPMI
+access to PM8550B is therefore both the only available path and a safe one: no
+other agent has those registers. Two consequences worth stating before any write:
+
+- a write to the charger block is a write to registers firmware would otherwise
+  own, so nothing else may be brought up that assumes ownership of them;
+- if the ADSP stack is ever added to this port, the charger has to move to
+  GLINK and the direct driver has to be retired rather than run alongside it.
+
 Slaves 2, 3, 4 and 6 report the same 49 peripheral addresses, which is the
 signature of identical PMIC dies (the two PM8550s, the PM8010s and the PMK8550
 share a peripheral layout). Slave 0 is the richest map at 148, so the charger,
