@@ -2,6 +2,8 @@
 #include <libfdt.h>
 #include "Nx769jBootLayout.h"
 
+_Static_assert(__builtin_offsetof(struct nx_boot_info, entry_sctlr) == NX_ENTRY_SCTLR_OFFSET, "SCTLR offset");
+
 extern void nx_mark_stage(unsigned stage);
 
 static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m)
@@ -81,12 +83,11 @@ void *validate_abl(void *fdt, unsigned long long el, uintptr_t base)
     uint64_t phys = (uintptr_t)fdt, size, start, end;
     int chosen;
     if (info->signature != NX_SIGNATURE || info->file_size < 64 || info->file_size > NX_INFO || (el != 4 && el != 8)) return NULL;
-    if (base != NX_BASE) {
-        uint64_t control;
-        if (el == 8) __asm__("mrs %0, sctlr_el2" : "=r"(control));
-        else __asm__("mrs %0, sctlr_el1" : "=r"(control));
-        if (control & 5) return NULL;
-    }
+    uint64_t control;
+    if (el == 8) __asm__("mrs %0, sctlr_el2" : "=r"(control));
+    else __asm__("mrs %0, sctlr_el1" : "=r"(control));
+    if (control & 5) return NULL;
+    info->entry_sctlr = control;
     nx_mark_stage(4);
     size = fdt_totalsize(fdt);
     if (size < 40 || size > 0x200000 || size > NX_LIMIT - phys ||

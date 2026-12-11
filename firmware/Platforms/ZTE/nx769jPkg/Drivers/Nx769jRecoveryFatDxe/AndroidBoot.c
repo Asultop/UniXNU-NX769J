@@ -11,11 +11,12 @@
 #include "../../Include/Nx769jAndroidBoot.h"
 
 extern UINT8 NxTrampoline[], NxTrampolineEnd[];
+extern VOID EFIAPI NxAndroidExitMark(VOID);
 STATIC EFI_GUID mBootGuid = NX_ANDROID_BOOT_GUID;
 STATIC struct nx_boot_info *mInfo = (VOID *)(UINTN)(NX_BASE + NX_INFO);
 
 
-typedef VOID (EFIAPI *LINUX_JUMP)(UINTN Fdt, UINTN Kernel, VOID *Header);
+typedef VOID (EFIAPI *LINUX_JUMP)(UINTN Fdt, UINTN Kernel, VOID *Header, UINT64 EntrySctlr);
 
 STATIC BOOLEAN InTail(UINT64 Base, UINT64 Length)
 {
@@ -81,6 +82,9 @@ STATIC EFI_STATUS EFIAPI BootAndroid(EFI_HANDLE ImageHandle)
   WriteBackDataCacheRange((VOID *)(UINTN)NX_BASE, mInfo->file_size);
   WriteBackDataCacheRange((VOID *)(UINTN)mInfo->fdt, mInfo->fdt_size);
   WriteBackDataCacheRange((VOID *)(UINTN)mInfo->initrd, mInfo->initrd_size);
+  UINTN OriginalFdt = mInfo->fdt;
+  UINT64 OriginalSctlr = mInfo->entry_sctlr;
+  VOID *Header = mInfo->linux_header;
   Status = gBS->GetMemoryMap(&Size, NULL, &Key, &DescSize, &Version);
   if (Status != EFI_BUFFER_TOO_SMALL || !DescSize || Size > MAX_UINTN - 2*EFI_PAGE_SIZE) {
     Status = EFI_DEVICE_ERROR;
@@ -96,7 +100,12 @@ STATIC EFI_STATUS EFIAPI BootAndroid(EFI_HANDLE ImageHandle)
   for (UINTN Attempt = 0; Attempt < 3; ++Attempt) {
     Status = gBS->ExitBootServices(ImageHandle, Key);
     if (Status == EFI_SUCCESS) {
-      ((LINUX_JUMP)(UINTN)Page)(mInfo->fdt, NX_BASE, mInfo->linux_header);
+      NxAndroidExitMark();
+      // Publish the saved header and detached instructions to physical memory
+      // before the trampoline restores the cache state supplied by ABL.
+      WriteBackDataCacheRange(Header, sizeof(mInfo->linux_header));
+      WriteBackDataCacheRange((VOID *)(UINTN)Page, CodeSize);
+      ((LINUX_JUMP)(UINTN)Page)(OriginalFdt, NX_BASE, Header, OriginalSctlr);
       break;
     }
     if (Status != EFI_INVALID_PARAMETER) break;

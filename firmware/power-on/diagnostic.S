@@ -61,7 +61,19 @@ _start:
     mrs x4, sctlr_el1
     b 2f
 1:  mrs x4, sctlr_el2
-2:  tst x4, #1
+2:  ldr x5, =(NX_BASE + NX_INFO + NX_ENTRY_SCTLR_OFFSET)
+    ldr x5, [x5]
+    cmp x4, x5
+    b.ne fail
+    ldr x5, =NX_ANDROID_MARKS
+    mov x7, #4
+5:  ldr w6, [x5]
+    cmn w6, #1
+    b.ne fail
+    add x5, x5, #(104 * 4)
+    subs x7, x7, #1
+    b.ne 5b
+    tst x4, #1
     b.ne fail
     mrs x4, daif
     and x4, x4, #0x3c0
@@ -95,5 +107,17 @@ reason: .quad 0x20026, 0
     // Simulate returning from ExitBootServices into the detached trampoline.
     ldr x1, =NX_BASE
     ldr x2, =(NX_BASE + NX_INFO + 16)
+    ldr x3, =(NX_BASE + NX_INFO + NX_ENTRY_SCTLR_OFFSET)
+    ldr x3, [x3]
+    // Model a secondary firmware changing alignment policy before exit.
+    bic x4, x3, #2
+    mrs x5, CurrentEL
+    cmp x5, #8
+    b.eq 1f
+    msr sctlr_el1, x4
+    b 2f
+1:  msr sctlr_el2, x4
+2:  isb
+    bl NxAndroidExitMark
     b NxTrampoline
 #endif

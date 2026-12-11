@@ -10,6 +10,8 @@
 #define NX_END        (NX_FAT + NX_FAT_BYTES)
 #define NX_FD_ADDRESS 0xa7100000
 #define NX_FD_SIZE    0x00300000
+#define NX_ENTRY_SCTLR_OFFSET 136
+#define NX_ANDROID_MARKS (0xe3940000 + 1600 * 4464 + 40 * 4)
 #define NX_SIGNATURE  0x315257504a36374eULL
 #ifndef __ASSEMBLER__
 /* The packer writes the signature, file size and original Linux Image header.
@@ -19,5 +21,6 @@ struct nx_boot_info {
   unsigned char linux_header[64];
   unsigned long long fdt, fdt_size, initrd, initrd_size, entry_el;
   unsigned int kernel_crc, fdt_crc, initrd_crc;
+  unsigned long long entry_sctlr;
 };
 #endif

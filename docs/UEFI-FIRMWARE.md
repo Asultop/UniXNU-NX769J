@@ -1294,3 +1294,23 @@ The stock `LinuxLoader.efi` used for this comparison has SHA-256 `cc6f7f171b5a19
 A QEMU replay of the stock gzip placement reproduced the entry halt with the b573e339 image. The corrected entry accepts `0xa8000000` and `0xa8080000`. It validates the live FDT, reservations and initrd against the entire source and destination region before relocation. Under the shifted placement, a small stackless copy routine runs from the checked FD destination at `0xa7100000`. BootShim then replaces it with the real FD. The emulator executed the handoff for both placements, checked the last word of the copied FAT, and rejected an initrd placed only in the shifted source tail. The real load address still requires direct handset evidence.
 
 The full `boot_a` readback for this revision matched `5cd9af4c7e12eac50669e29d4c1991c83e14175e9583f22d3f2719c5f0c70460`. The toolbox sent an ordinary reset.
+
+The owner confirmed that ordinary power-on with this revision displayed the UEFI menu. Selecting Android reached the firmware exit messages `DBI dump table info not found, Status = (0x0)` and `App Log Flush: 0ms`. HyperOS did not start. The same DBI callback ran on the earlier XNU boot that reached kernel entry. These messages locate the exit sequence. They do not identify an Android kernel panic.
+
+### Android handoff after menu selection
+
+The entry saves the SCTLR supplied by ABL at the incoming exception level. The DXE exit path writes the saved header and trampoline back to physical memory before the trampoline restores that register. The pinned ArmCacheMaintenanceLib implements whole-cache writeback and invalidation as an assertion. The EFI regression caught the assertion before this handset trial. The previous trampoline changed only M, C and I in the secondary firmware's SCTLR. The current trampoline gives Tango the control state recorded before SEC ran. The FDT, initrd and original Image header still come from the same ordinary ABL boot.
+
+A second row of white tiles starts at `(40, 1600)`, below the initial entry markers. Observe this row after selecting Android.
+
+| Lower row | Last observed event |
+| --- | --- |
+| No tile | No visible evidence after the exit callback. |
+| 1 tile | `ExitBootServices` returned success. The range writebacks and call into the detached page follow. |
+| 2 tiles | The detached page is executing. |
+| 3 tiles | The trampoline restored the Tango header and synchronized instruction fetch. |
+| 4 tiles | The CPU restored the original SCTLR. The trampoline is about to branch to Tango. |
+
+The host fixture alters the secondary SCTLR and verifies its restoration. A second run executes the installed Tango entry at `0xaa334000` and observes the subsequent Linux entry at `0xa9d0a178` in the QEMU trace. This test substitutes a diagnostic for the physical board FD. A completed Android boot requires a new handset boot ID and `sys.boot_completed=1`.
+
+The manual, timeout and stale-map-key EFI tests passed with the range writebacks. The candidate SHA-256 is `4d6578778c2335fef397d0b6565095a798196fbd1eb22ef8f12c6c657dbbe59f`. The first installation attempt stopped before programming. Windows exposed `19d2:0112` with device problem code 28 and had no `05c6:9008` serial port. The preceding full readback had matched the menu image `5cd9af4c`.

@@ -40,6 +40,11 @@ def check(args, folder):
         raise ValueError('Invalid normal-boot Image size')
     entry = INFO + 0x1000
     halt_offset = bundle.index(struct.pack('<I', 0xd503205f), entry, entry + 256)
+    stock_bundle = bytearray(bundle)
+    stock_bundle[SHIM+192:SHIM+192+len(fw)] = fw
+    tango = folder/'tango-bundle.bin'
+    tango.write_bytes(stock_bundle)
+    del stock_bundle
     struct.pack_into('<I', bundle, INFO+16, 0x14000400)  # diagnostic original entry, b +0x1000
     bundle[0x1000:0x1000+len(kernel)] = kernel
     bundle[SHIM+192:SHIM+192+len(fw)] = fw
@@ -47,8 +52,8 @@ def check(args, folder):
     raw = folder/'bundle.bin'; raw.write_bytes(bundle)
     template = args.abl_fdt.read_bytes()
     expected_tiles = {'shifted': 1, 'bad-pointer': 2, 'truncated': 4, 'overlap': 6, 'gzip-overlap': 6}
-    for mode in ('valid', 'gzip', *expected_tiles):
-        offset = {'gzip': 0x80000, 'gzip-overlap': 0x80000, 'shifted': 0x200000}.get(mode, 0)
+    for mode in ('valid', 'gzip', 'tango', *expected_tiles):
+        offset = {'gzip': 0x80000, 'tango': 0x80000, 'gzip-overlap': 0x80000, 'shifted': 0x200000}.get(mode, 0)
         fdt = folder/'abl.dtb'; dt = bytearray(template)
         if mode in ('overlap', 'gzip-overlap'):
             value = (0xb7591000).to_bytes(8, 'big')
@@ -65,14 +70,24 @@ def check(args, folder):
         trace = folder/(mode+'.log')
         cmd = [args.qemu,'-M','virt,virtualization=on','-cpu','max','-m','3G','-smp','1','-nic','none',
                '-display','none','-serial','none','-monitor','stdio','-semihosting-config','enable=on,target=native',
-               *load(raw, BASE + offset), *load(fdt,0xb7390000),
-               *load({'shifted': shifted, 'bad-pointer': bad_pointer, 'gzip': gzip_abl, 'gzip-overlap': gzip_abl}.get(mode, abl),0x40400000),
+               *load(tango if mode == 'tango' else raw, BASE + offset), *load(fdt,0xb7390000),
+               *load({'shifted': shifted, 'bad-pointer': bad_pointer, 'gzip': gzip_abl, 'tango': gzip_abl, 'gzip-overlap': gzip_abl}.get(mode, abl),0x40400000),
                '-device','loader,addr=0xb7591000,data=0x12345678,data-len=4',
                '-device','loader,addr=0x40400000,cpu-num=0','-d','in_asm','-D',trace]
         with subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE) as proc:
             try:
-                if mode in ('valid', 'gzip'):
+                if mode == 'tango':
+                    # PCs from the installed, hash-pinned Tango Image. Capture
+                    # the stock entry and its handoff to the original Linux head.
+                    deadline = time.monotonic() + 25
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        log = trace.read_text(errors='replace').lower() if trace.exists() else ''
+                        wrapper = log.find('0xaa334000:')
+                        if wrapper >= 0 and '0xa9d0a178:' in log[wrapper:]: break
+                        time.sleep(.1)
+                    else: raise RuntimeError('Missing Tango to Linux entry in the physical handoff trace')
+                elif mode in ('valid', 'gzip'):
                     try:
                         data = proc.communicate(timeout=20)[1]
                     except subprocess.TimeoutExpired as exc:
