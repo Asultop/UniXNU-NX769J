@@ -585,6 +585,13 @@ next_action = ["Verify the installed firmware reset provider and its post-handof
 [[area.evidence]]
 kind = "device"
 reference = "docs/PMIC-ARBITER.md"
+revision = "099bc69e9d140252365157a1b84aba7ea8ffc404"
+command = "Boot boot_a 96636ab4 and capture the console until NX769J SPMI end, then group the identity lines by type."
+result = "All 597 mapped peripherals answered the QPNP common registers at 0x00 and 0x04. Types cluster as the address map predicted: 0x00000100 on 160 peripherals, 0x00000000 on 87, 0x01000300 on 54 (GPIO, including PPID 0x018d), 0x01000200 on 10 (one PON per die, including PPID 0x0013), 0x01010400 on 38 and 0x01000100 on 35. Slave 0 has eleven single-instance types, including the 0x0060-0x0063 run of common revision family, which is the candidate charger and fuel gauge block."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/PMIC-ARBITER.md"
 revision = "1c2d0fffd01e2619de2dfc9b44bfb34b0628d02d"
 command = "Boot boot_a ac3d1573 with nx769j-keys=1, capture the console, and deduplicate the NX769J SPMI lines."
 result = "Arbiter 70010000 reported 896 APIDs and 597 configured peripherals across slaves 0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 13 and 14: slave 0 with 148 including PON 0x13, slaves 2, 3, 4 and 6 with an identical 49-address layout, slave 7 with 58, slave 8 with 57, slave 10 with 26, slaves 12 and 13 with 19 each and slave 14 with one. PON 0x0013 answered at APID 533 and the PM8550 GPIO block 0x018d at APID 559, matching what the UEFI key driver uses."
