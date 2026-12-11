@@ -321,6 +321,13 @@ next_action = ["Confirm the SCSI capacity reported by the controller matches the
 [[area.evidence]]
 kind = "device"
 reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "c82e3fa72834498e7296f870a13036c7bfbb1c97"
+command = "Use the traced 20F66 kernel and a RAM-only copy of its 4 GiB Data seed. Add the unprotected 20H392 development plist, verify the host remount and boot_a readback, then capture CDC before reset."
+result = "Two opens of systembag.kb succeeded. Stock keybagd reported missing wipeID, tried the absent .writing fallback and requested recovery. No first present or lock screen. CDC SHA-256 4f4b944525a8cb8ef2fcf983ccadb0895047dc158655645099eef3e97ac7242f."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
 revision = "b1d9504a70e43eeb632c5e2e82d733864e4c2f6e"
 command = "Read the overlay header, bitmap and 13 marked pages after the first boot. Reconstruct the Data seed read-only on macOS and boot the same image again."
 result = "OwnerData retained writes across reset. APFS selected checkpoint 10 and then 11. Both boots reached the system keybag load and failed to find the two persistent bag files. The reconstructed keybags directory was root-owned with 4276625408 bytes free on the volume."

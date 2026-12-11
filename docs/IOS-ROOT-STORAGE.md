@@ -135,3 +135,17 @@ The lock-screen menu sets `nx769j-keybag-io=1`. The arm64 syscall trace prints o
 | Same RAM template and kernel, with the APFS Data role applied on a host copy | APFS reported an ungrouped OwnerData and panicked during mount at `apfs_vfsops.c:2669` with `unencrypted data volume is not allowed`. | `868d02d1490c74b4f03e552a2092632bc57d1e88853cc9b31b2a072151e1ef1a` |
 
 The first two traces recorded no create or rename for either bag filename before the recovery request. The read-only 20F66 OS image also lacked `private/var/keybags`. The board template creates that directory. The origin and provisioning step for a valid on-disk system bag on this board remain open. The two RAM controls used `data-persist=0`. After the controls, Firehose restored the persistent diagnostic boot image and verified its full readback. The Android-capable pre-trial backup remains available.
+
+### Empty development bag on 20F66
+
+The dodge 20H392 QEMU [seed builder](https://github.com/lihenggui/UniXNU_dodge_SM8750/blob/6a527866e43734680f3b92ec7445d3d518ca70cd/scripts/prepare_qemu_data.py) creates a `systembag.kb` plist with an empty `KeyBagKeys` data field. Its [QEMU record](https://github.com/lihenggui/UniXNU_dodge_SM8750/blob/6a527866e43734680f3b92ec7445d3d518ca70cd/reports/public/ios16-qemu-data-entry.json) records completed keybag and persona boot tasks. This is not a result for the 20F66 handset.
+
+The handset ran the same traced kernel, `data-persist=0`, and the same original 4 GiB roleless RAM template as the missing-file run. On a host copy, `keybags` was set to `0:0` mode `0700` and the new `keybags/systembag.kb` to `0:0` mode `0600`. A read-only remount verified the original volume UUID, roles, ownership, modes and all 228 plist bytes. The seed contains no device keys. Seed SHA-256: `915176793328fced4eb26f80650378ef898e0727dd8f3fa584a932b75dac0936`. Only the custom `boot_a` was programmed. Its full 96 MiB readback matched `54aa0116d0e74a198341e5913cd25e90f08d96258d6caf00bb43ee447f728f82`. The persistent Data overlay was not used.
+
+| CDC checkpoint | 20F66 handset |
+| --- | --- |
+| Open `systembag.kb` | Both read-only opens succeeded instead of returning `ENOENT`. The kernel prints two copies of each traced syscall. |
+| Validate the bag | `systembag.kb missing wipeID`, then the `.writing` fallback returned `ENOENT`. |
+| Continue boot | `FATAL KEYBAG ERROR: kb_load`, recovery request, then the unmount panic at `vfs_subr.c:2679`. No completed `MKB_INIT` or first framebuffer present was captured. |
+
+Raw CDC: 43,616 bytes, SHA-256 `4f4b944525a8cb8ef2fcf983ccadb0895047dc158655645099eef3e97ac7242f`. This isolates file lookup from validation; it does not establish how 20F66 provisions its initial bag. Do not copy this seed into persistent Data. Compare first-boot provisioning from a clean 20F66 install or the successful same-build NX769J run before changing the board storage policy.
