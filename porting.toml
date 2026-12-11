@@ -869,9 +869,16 @@ command = "./unixnu build kernel -D \"$DEVICE\" --out \"$OUT\" --kernelcache \"$
 revision = "aeb964345e528044a43341f0a92e300365b0421a"
 result = "The macOS QEMU incremental build exited 0 after final link and prelink. kernel.macho is 57196544 bytes with SHA-256 3cb2f8e126cc6f94bca37b9e9296a20123a3cfa503e1c788c9f7026f5e06261d. The candidate reports loadable=false and runtime_qualified=false."
 
+[[area.evidence]]
+kind = "device"
+reference = "scripts/patch-amfi-no-pmgr.py"
+revision = "d8bf2404dba799cfef3a10dd292e49e262571372"
+command = "Apply scripts/patch-amfi-no-pmgr.py to the emitted 20F66 kernel, rebuild the diagnostic boot image (boot_a SHA-256 c3cc42666648acc8795dd6d385bfe74fdaada0d2b741e80d4db113c9ba4f69c9) and capture the panel over CDC with scripts/capture-nx769j-screen.py."
+result = "The unpatched kernel panicked with AMFI: No PMGR? at ConfigurationSettings.cpp:152 about 100 s into a boot, after the lock screen had presented. The patched kernel (0x14000022 at 0xfffffff004701750) drew the Apple logo and the lock screen, kept running past 284 s with 212 processes, and answered twelve consecutive capture requests."
+
 [[area]]
 id = "diagnostics"
-status = "planned"
+status = "device-verified"
 components = []
 paths = ["scripts/test_capture_nx769j_screen.py", "scripts/test_nx769j_edl_request.py", "scripts/nx769j_console_port.py", "scripts/capture-nx769j-screen.py", "scripts/nx769j_edl_image.py", "scripts/request-nx769j-edl.py", "scripts/test_request_nx769j_edl.py", "scripts/test_probe_usb_console.py", "patches/unixnu/nx769j-cdc-panic-screen.patch", "package/usb/**", "scripts/build-nx769j-cdc.py", "patches/xnu/nx769j-cdc.patch", "scripts/check-*", "scripts/probe-*", "scripts/audit-*", "scripts/read-*", "scripts/prepare-*", "scripts/data/**", "scripts/build-nx769j-probes.py", "scripts/add-progress-strips.py", "package/tests/**", "package/*Tests*", "package/*Diagnostic*", "package/*Probe*", "package/cpu/SmpReport.cpp", "package/Boot*", "package/linux-log/**", "device-inputs.md", "docs/CDC-SCREENSHOT.md", "patches/xnu/nx769j-keybag-io.patch"]
 inputs = ["Firmware log exporter and QR log export from https://unixnu.com/porting/log-capture#firmware-setup.", "Serial console over kernel argument serial=3.", "The NX769J device firmware revisions: baseband 5.0.c3-00030-LANAI_GEN_PACK-1.46586.20 and trustzone TZ.XF.5.0-07512.2-LANAIAAAAANAZT-1.46586.1."]
@@ -881,6 +888,13 @@ findings = ["The CDC worker no longer ends on a controller poll failure. A bus r
 completion = ["Match two independently requested PNGs to two visibly different panel states on the same identified build.", "A host request after a captured panic removes the NX769J console and produces a fresh 05c6:9008 attachment at the recorded CDC USB location.", "Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["The handset requires a forced reset into EDL. CDC starts on the XNU bootstrap thread. Pre-handoff UEFI output and panic before controller startup require separate observation."]
 next_action = ["Use the same CDC attachment to identify the next IOKit, PMGR and root-volume checkpoints."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/CDC-SCREENSHOT.md"
+revision = "d8bf2404dba799cfef3a10dd292e49e262571372"
+command = "py scripts/capture-nx769j-screen.py --port COM7 --out lockscreen-now.png on boot_a c3cc4266, plus the same request repeated every eight seconds through one CDC session."
+result = "Twelve frames in the first run and thirteen in the second, 8,303,040 validated bytes each. Console text at 49 s, the Apple logo on black from 112 s to 153 s (193x237 pixels) and the lock-screen wallpaper from 174 s to 280 s (ink 98.08%, mean #156ab2); the last request returned lockscreen-now.png at SHA-256 6fdd293c940c0755e6999cad1260985403ed7d95139dd823b75d7ee273cad3ed."
 
 [[area.evidence]]
 kind = "device"
