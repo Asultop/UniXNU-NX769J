@@ -26,7 +26,13 @@ GPU_EXEC = re.compile(
 GPU_STAGE = re.compile(r"NX769J GPU mode (\d+) stage ([0-9a-f]+)")
 GPU_LINE = re.compile(r"NX769J GPU (?!exec:|mode )(.+)")
 
-CP_BITS = ((0, 'opcode error'), (1, 'ucode error'), (2, 'hardware fault'), (3, 'register protection'))
+# Bit positions from A6XX_CP_INT in the pinned a6xx.xml (CP_INTERRUPT_STATUS 0x823):
+# 0 opcode, 1 ucode, 2 hardware fault, 4 register protection, 5 AHB, 6 VSD parity,
+# 7 illegal instruction. Bit 3 is not assigned, so a value with only bit 3 set names
+# nothing and is reported as an unknown bit rather than as a protection error.
+CP_BITS = ((0, 'opcode error'), (1, 'ucode error'), (2, 'hardware fault'),
+           (4, 'register protection'), (5, 'AHB error'), (6, 'VSD parity error'),
+           (7, 'illegal instruction'))
 
 
 def register_names():
@@ -64,8 +70,10 @@ def gpu_section(text):
         out.append('RBBM_STATUS %s INT %s cp-int %s -> %s' % (rbbm, int0, cp, ', '.join(named) or 'no bit set'))
         if bits & 1:
             out.append('  offending opcode %s (CP_SQE_STAT_DATA)' % opcode)
-        if bits & 8:
-            out.append('  protected register %s was written' % protect)
+        if bits & 0x10:
+            out.append('  protected register %s was written (CP_PROTECT_STATUS)' % protect)
+        elif protect != '00000000':
+            out.append('  CP_PROTECT_STATUS %s is not this stop: the protection bit is clear' % protect)
         out.append('  ring rptr %x wptr %x (%d words pending) shadow %s fence %s smmu-fsr %s'
                    % (r, w, (w - r) & 0xfffff, shadow, fence, fsr))
         if bits & 1:
@@ -356,6 +364,15 @@ def selftest():
     joined = '\n'.join(lines)
     assert 'cp-int 00005' in joined and 'opcode error' in joined and 'hardware fault' in joined, joined
     assert 'offending opcode 00000067' in joined, joined
+
+    # A6XX_CP_INT assigns bit 4 to register protection and leaves bit 3 unused, so the
+    # two fixtures below must not be interchangeable.
+    prot = "\n".join(gpu_section(SAMPLE.replace("cp-int 00005", "cp-int 00010")))
+    assert "register protection" in prot, prot
+    assert "protected register 00000824" in prot, prot
+    spare = "\n".join(gpu_section(SAMPLE.replace("cp-int 00005", "cp-int 00008")))
+    assert "register protection" not in spare, spare
+    assert "CP_PROTECT_STATUS 00000824 is not this stop" in spare, spare
     assert '32 words pending' in joined, joined   # 0x140 - 0x120
     gauge = '\n'.join(gauge_section(SAMPLE, 5))
     assert 'gauge candidate: ppid 0060 r a0, sram decoder' in gauge, gauge

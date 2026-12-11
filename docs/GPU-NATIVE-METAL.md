@@ -203,6 +203,26 @@ a payload word where the next header was due (the stream lost alignment earlier)
 and a window whose leading and trailing zeros are simply unused ring space. Only
 the second is a decode fault, and it names the word that broke the walk.
 
+**The interrupt decoder had the wrong protection bit.** CP_INTERRUPT_STATUS 0x823
+names bit 4 as CP_REGISTER_PROTECTION_ERROR; the report decoded bit 3, which the
+pinned bitset leaves unassigned, so a real protection error would have been reported
+as nothing and an unused bit would have been reported as one. The table now follows
+the bitset and covers 0, 1, 2, 4, 5, 6 and 7.
+
+The recorded stop decodes as
+
+```
+RBBM_STATUS 00000003 INT 00000001 cp-int 00005 -> opcode error, hardware fault
+  offending opcode 00000067 (CP_SQE_STAT_DATA)
+  CP_PROTECT_STATUS 00000824 is not this stop: the protection bit is clear
+  ring rptr 120 wptr 140 (32 words pending) shadow 00000000 fence 00000001 smmu-fsr 00000000
+```
+
+The third line matters: CP_PROTECT_STATUS reads 00000824 and bit 4 is clear, so that
+value is stale and does not describe this stop. Two bits are set at once, opcode and
+hardware fault, and the offending opcode is 0x67, the same 0x67 the ring walk names
+at the read pointer, so the two readings corroborate each other.
+
 **The power-up list was one register short.** The CP restores the list handed to
 `CP_ME_INIT` across every context switch. The pinned catalog lists seventeen
 registers for a7xx; the port shipped sixteen, because the derivation keeps
