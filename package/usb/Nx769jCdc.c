@@ -26,8 +26,9 @@ static unsigned edl_wanted;
 /* Console-driven key injection, for telling a key that was never pressed from a
  * press that never reached SpringBoard. Gated by nx769j-keyinject. */
 static unsigned keyinject, key_used, key_dropped;
-static char key_line[16];
+static char key_line[64];
 extern void nx769j_keys_inject(int key, int down);
+extern void nx769j_spmi_command(const char *line);
 static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
@@ -504,13 +505,20 @@ static void cdc_rearm(const char *why)
     printf("NX769J CDC re-arm is still failing; retrying every two seconds\n");
 }
 
-/* "NX769J KEY <key> <0|1>" on its own line. */
+/* "NX769J KEY <key> <0|1>" and "NX769J SPMI ..." on their own lines. */
 static void key_command(void)
 {
 	static const char prefix[] = "NX769J KEY ";
+	static const char spmi[] = "NX769J SPMI ";
 	char *p = key_line;
-	if (key_dropped || key_used < sizeof(prefix) - 1 + 3 ||
-	    __builtin_memcmp(p, prefix, sizeof(prefix) - 1)) {
+	if (key_dropped) {
+		return;
+	}
+	if (!__builtin_memcmp(p, spmi, sizeof(spmi) - 1)) {
+		nx769j_spmi_command(key_line + sizeof(spmi) - 1);
+		return;
+	}
+	if (key_used < sizeof(prefix) - 1 + 3 || __builtin_memcmp(p, prefix, sizeof(prefix) - 1)) {
 		return;
 	}
 	p += sizeof(prefix) - 1;
@@ -567,7 +575,12 @@ static void worker(void *unused, wait_result_t result)
                 continue;
             }
             failures = 0;
-            if (!__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE) && (shot_enabled || edl_request)) {
+            /* Console input is consumed whenever any console feature is on.
+             * Gating it on the frame and EDL requests alone left a host that
+             * wrote a debug line with no reader, and the OUT endpoint then
+             * wedged for the rest of the boot. */
+            if (!__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE) &&
+                (shot_enabled || edl_request || keyinject)) {
                 uint8_t bytes[64];
                 shot_session(&shot);
                 size_t n = dwc3_read(dev, bytes, sizeof(bytes));

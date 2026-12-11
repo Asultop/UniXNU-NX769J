@@ -312,8 +312,8 @@ nx769j_spmi_dump(void)
 	/* One block at boot, so it rides the keys bring-up switch unless
 	 * nx769j-spmi overrides it. */
 	int mode = bootArg("nx769j-spmi");
-	if (mode == 0) {
-		mode = bootArg("nx769j-keys");
+	if (mode == 0 && bootArg("nx769j-keys")) {
+		mode = 2;  /* the bring-up switch asks for identities too */
 	}
 	if (mode == 0) {
 		return;
@@ -330,15 +330,136 @@ nx769j_spmi_dump(void)
 	if (apids > 1024) {
 		return;
 	}
+	/* nx769j-spmi=1 prints the address map, 2 adds the type and revision of
+	 * every peripheral, 3 repeats both from the heartbeat. */
+	bool identity = mode >= 2;
 	for (uint32_t apid = 0; apid < apids; apid++) {
 		uint32_t map = readReg(core, kApidMapOffset + 4 * apid);
 		if (!map) {
 			continue;
 		}
-		IOLog("NX769J SPMI api %u ppid %04x owner %u\n",
-		    apid, (map >> 8) & 0xfff, map & 0x7);
+		if (!identity) {
+			IOLog("NX769J SPMI api %u ppid %04x owner %u\n",
+			    apid, (map >> 8) & 0xfff, map & 0x7);
+			continue;
+		}
+		/* QPNP common registers: the peripheral type is a 32-bit field at
+		 * 0x00 and the revision is the byte at 0x04. Reading them names the
+		 * peripheral instead of guessing from its address. */
+		uint32_t type = 0;
+		uint8_t revision = 0;
+		bool ok = true;
+		for (uint32_t byte = 0; byte < 4 && ok; byte++) {
+			uint8_t value = 0;
+			ok = read8((int)apid, byte, &value) == READ_OK;
+			type |= (uint32_t)value << (8 * byte);
+		}
+		if (ok) {
+			ok = read8((int)apid, 4, &revision) == READ_OK;
+		}
+		IOLog("NX769J SPMI api %u ppid %04x owner %u type %08x rev %02x%s\n",
+		    apid, (map >> 8) & 0xfff, map & 0x7, type, revision,
+		    ok ? "" : " unreadable");
 	}
 	IOLog("NX769J SPMI end\n");
+}
+
+/* Runtime SPMI probe: "NX769J SPMI r <ppid> <reg> <count>" reads count bytes of
+ * one peripheral and prints them a line at a time; "NX769J SPMI id <ppid>"
+ * prints that peripheral's type and revision. Registres are given in hex
+ * without a prefix so the request is one short line. */
+static uint32_t
+hexField(const char **cursor)
+{
+	const char *p = *cursor;
+	while (*p == ' ') {
+		p++;
+	}
+	uint32_t value = 0;
+	unsigned digits = 0;
+	for (;; p++) {
+		char c = *p;
+		uint32_t nibble;
+		if (c >= '0' && c <= '9') {
+			nibble = (uint32_t)(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			nibble = (uint32_t)(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			nibble = (uint32_t)(c - 'A' + 10);
+		} else {
+			break;
+		}
+		value = (value << 4) | nibble;
+		digits++;
+	}
+	*cursor = p;
+	return digits ? value : 0xffffffffu;
+}
+
+extern "C" void
+nx769j_spmi_command(const char *line)
+{
+	const char *p = line;
+	while (*p == ' ') {
+		p++;
+	}
+	if (p[0] == 'r' && p[1] == ' ') {
+		p += 2;
+		uint32_t ppid = hexField(&p);
+		uint32_t reg = hexField(&p);
+		uint32_t count = hexField(&p);
+		if (ppid == 0xffffffffu || reg == 0xffffffffu) {
+			IOLog("NX769J SPMI usage: r <ppid> <reg> <count>\n");
+			return;
+		}
+		if (count == 0xffffffffu || count == 0 || count > 64) {
+			count = 16;
+		}
+		int apid = findApid(ppid);
+		if (apid < 0) {
+			IOLog("NX769J SPMI ppid %04x is not mapped\n", ppid);
+			return;
+		}
+		for (uint32_t row = 0; row < count; row += 16) {
+			char text[3 * 16 + 1];
+			unsigned used = 0;
+			for (uint32_t i = row; i < row + 16 && i < count; i++) {
+				uint8_t value = 0;
+				readStatus status = read8(apid, reg + i, &value);
+				text[used++] = "0123456789abcdef"[(value >> 4) & 0xf];
+				text[used++] = status == READ_OK ? "0123456789abcdef"[value & 0xf] : '?';
+				if ((i - row) != 15 && (i + 1) != count) {
+					text[used++] = ' ';
+				}
+			}
+			text[used] = 0;
+			IOLog("NX769J SPMI p %04x r %02x: %s\n", ppid, reg + row, text);
+		}
+		return;
+	}
+	if (p[0] == 'i' && p[1] == 'd' && p[2] == ' ') {
+		p += 3;
+		uint32_t ppid = hexField(&p);
+		int apid = findApid(ppid);
+		if (apid < 0) {
+			IOLog("NX769J SPMI ppid %04x is not mapped\n", ppid);
+			return;
+		}
+		uint32_t type = 0;
+		uint8_t revision = 0;
+		for (uint32_t byte = 0; byte < 4; byte++) {
+			uint8_t value = 0;
+			if (read8(apid, byte, &value) != READ_OK) {
+				IOLog("NX769J SPMI ppid %04x unreadable\n", ppid);
+				return;
+			}
+			type |= (uint32_t)value << (8 * byte);
+		}
+		(void)read8(apid, 4, &revision);
+		IOLog("NX769J SPMI ppid %04x api %d type %08x rev %02x\n", ppid, apid, type, revision);
+		return;
+	}
+	IOLog("NX769J SPMI usage: r <ppid> <reg> <count> | id <ppid>\n");
 }
 
 /* Injected edges for the console: the PMIC read path and the HID delivery path

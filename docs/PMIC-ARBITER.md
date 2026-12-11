@@ -47,6 +47,56 @@ Slave 1 carries the PM8550 GPIO bank (\`88\` to \`93\`) and the \`c1\`-to-\`d1\`
 block, and slave 2 is the PMK8550 with the \`99\`-\`ac\` block that holds the ADC
 channels.
 
+## What the peripherals answer
+
+\`nx769j-spmi=2\` (the value the keys switch selects) reads the QPNP common
+registers of every mapped APID: the 32-bit peripheral type at \`0x00\` and the
+revision at \`0x04\`. All 597 peripherals answered. The types cluster exactly the
+way the address map suggested:
+
+| Type | Count | What it is |
+| --- | --- | --- |
+| \`0x00000100\` | 160 | the most common block on every die |
+| \`0x00000000\` | 87 | answer zero, so they have no QPNP common block |
+| \`0x01000300\` | 54 | GPIO - the block volume up lives in (\`0x018d\` is in it) |
+| \`0x01010400\` | 38 | |
+| \`0x01000100\` | 35 | |
+| \`0x00000001\` | 28 | |
+| \`0x00000200\` | 18 | |
+| \`0x01000000\` | 16 | |
+| \`0x01000200\` | 10 | PON/RTC - one per die, and PON \`0x0013\` belongs to it |
+| \`0x00000101\` | 9 | |
+| \`0x00000104\`, \`0x01060000\`, \`0x02010300\`, \`0x06020d01\`, \`0x02010200\` | 8 each | one peripheral on each of the eight siblings |
+| \`0x02000020\`, \`0x00010000\` | 7 each | |
+| \`0x00000300\` | 6 | |
+| \`0x03000300\` | 5 | includes \`0x000d\` |
+
+Two labels are anchored by evidence rather than by guessing: \`0x0013\` (the PON
+the UEFI key driver reads) sits in the \`0x01000200\` group, and \`0x018d\` (the
+PM8550 GPIO block that drives volume up) sits in the \`0x01000300\` group.
+
+Slave 0 has eleven peripherals whose type appears exactly once across the whole
+system, which is the shape a charger or a fuel gauge has:
+
+    ppid 0004 api 615 type 00000003 rev 0b     ppid 003d api 616 type 00000101 rev 0b
+    ppid 0005 api 002 type 00000200 rev 0a     ppid 0050 api 617 type 01010300 rev 06
+    ppid 000b api 007 type 01010200 rev 0e     ppid 0051 api 040 type 00010c02 rev 06
+    ppid 000d api 008 type 03000300 rev 32     ppid 0060 api 608 type 00000b00 rev 06
+    ppid 0061 api 609 type 00000501 rev 07     ppid 0062 api 536 type 00000502 rev 07
+    ppid 0063 api 537 type 00000102 rev 07
+
+The \`0x0060\`-\`0x0063\` run shares a revision family and sits together, which is
+where a charger block and its fuel gauge usually are.
+
+## Probing at run time
+
+\`NX769J SPMI r <ppid> <reg> <count>\` reads bytes of one peripheral and prints
+them sixteen to a line; \`NX769J SPMI id <ppid>\` prints one type and revision.
+\`out/cdc-shot-host/spmi-probe.py\` drives both over the console, so identifying a
+peripheral no longer needs a reboot:
+
+    NX769J SPMI p 0060 r 00: 05 00 00 00 ...
+
 ## Reading the identity of every peripheral
 
 Every QPNP peripheral answers the same two registers through its APID: the
