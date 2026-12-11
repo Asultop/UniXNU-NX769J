@@ -295,6 +295,19 @@ Packing caveat: the packer's `--root-kernel-sha256` has to match the kernel it i
 handing to `--lockscreen-kernel`, otherwise it refuses with `Unexpected Data
 kernel`. Two packs were lost to a stale hash before that was written down.
 
+**Why the Metal frontend is not selected yet, in numbers.** `board.toml` omits
+`AdrenoMetal` because the catalog entry declares two ABIs,
+`ipados-17.7.11-21H461` and `macos-27.3-26C5035r`, and this board runs
+`ios-16.5-20F66`. That claim is now checkable rather than remembered: the 16.5
+kernelcache carries 79 `IOGPU*` class names, `scripts/data/nx769j-iogpu-abi.json`
+records them with the cache hash, and `scripts/nx769j-iogpu-abi.py` prints the
+surface next to the declared ABIs and the profile's own `IOGPUFamily` claim. The
+frontend therefore needs a 16.5 binding of the classes it opens —
+`IOGPUDeviceUserClient`, `IOGPUDeviceUserClientPrivate`, `IOGPUCommandQueue`,
+`IOGPUResource`, `IOGPUIOCommandQueue` among them — before this board can select
+it. Until then SpringBoard composites through the framebuffer, and the Adreno 750
+bring-up ladder in this document is what has to work first anyway.
+
 **A refused CP_INIT is its own verdict.** `cp init: refused <status>` means no
 command stream started, which is a different failure from a stream that started
 and stopped. The verdict table checks that line before it reads the ring, so a
