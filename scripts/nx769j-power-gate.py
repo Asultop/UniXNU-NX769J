@@ -25,6 +25,7 @@ CHECKS = [
     ('milestones', ['nx769j-milestone.py', '--selftest']),
     ('ubwc values', ['nx769j-ubwc-check.py']),
     ('register map', ['nx769j-reg-map-check.py']),
+    ('key facts', ['nx769j-keys-agree.py']),
 ]
 
 

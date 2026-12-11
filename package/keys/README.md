@@ -101,3 +101,10 @@ down after three failures, and after sixteen consecutive faults parks itself and
 touches the arbiter no more. Parking is reported in the five-second line and in
 the heartbeat, so a wedged bus shows up as `parked` instead of as a stuck key or
 a silently dead timer.
+
+A press shorter than the sampling period can be missed: the sampler reads the
+status register every 100 ms, and both keys are level status, not a latch, so
+there is nothing to catch a tap that is over before a sample starts. A normal
+side-button tap is 100-300 ms, which the period covers; a deliberate flick is
+not. The period is in the startup line as "tick 100 ms", so a capture shows which
+cadence was running.
