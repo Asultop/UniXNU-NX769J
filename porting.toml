@@ -76,6 +76,13 @@ next_action = ["Build a Lanai ACPI table set, or drop the tables from the DSC if
 [[area.evidence]]
 kind = "device"
 reference = "docs/UEFI-FIRMWARE.md"
+revision = "0e943955d29e3a72339c9b4c1536ea3423168338"
+command = "Read back boot_a through Firehose, reset normally, then read the boot ID, slot suffix, mounts and sys.boot_completed over ADB."
+result = "The full 4d657877 boot_a readback booted HyperOS OS4.0.0.10.XPACNXM in slot A with a new boot ID, sys.boot_completed=1 and /data mounted read-write."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
 revision = "1851712938768fcd2252959e07d6a5eef6c3e043"
 command = "Capture the panic trailer, release COM7, then run python scripts/request-nx769j-edl.py --port COM7 and monitor USB PnP."
 result = "The EDL sequence taken from the stock ABL and ResetRuntimeDxe worked after the DarwinBoot handoff on the revision 21 handset. The full 96 MiB vendor_boot_a readback matched 702b7b445b74e867565bac6c97782583e73f5257344e72744c474c038d9afb41."
