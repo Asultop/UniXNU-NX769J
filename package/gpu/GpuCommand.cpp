@@ -421,11 +421,19 @@ void execReport()
 	// (a6xx.xml: RBBM_INT_0_MASK 0x00038, RBBM_INTERFACE_HANG_INT_CNTL 0x0001f). Recorded here so the decoder
 	// needs no second boot (scripts/nx769j-gpu-regs.py).
 	printf("NX769J GPU exec: RBBM_STATUS %08x INT %08x cp-int %05x protect %08x stat %x opcode %08x rptr/wptr %x/%x "
-	    "shadow %x fence %x rptraddr %llx smmu-fsr %x intmask %08x ifh %08x\n",
+	    "shadow %x fence %x rptraddr %llx sqe %llx smmu-fsr %x intmask %08x ifh %08x\n",
 	    gpuRead(A740_RBBM_STATUS), gpuRead(A740_RBBM_INT_0_STATUS), gpuRead(A740_CP_INTERRUPT_STATUS), gpuRead(0x824),
 	    statAddr, opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0,
-	    ((unsigned long long) gpuRead(0x805) << 32) | gpuRead(0x804), fsr(),
+	    ((unsigned long long) gpuRead(0x805) << 32) | gpuRead(0x804),
+	    ((unsigned long long) gpuRead(0x831) << 32) | gpuRead(0x830), fsr(),
 	    gpuRead(0x00038), gpuRead(0x0001f));
+	// The microcode the CP is pointed at, read back from the buffer the port fills:
+	// a base without content, or content at a zero base, are different failures.
+	if (gCpu[0]) {
+		const uint32_t first = (uint32_t) gCpu[0][0] | ((uint32_t) gCpu[0][1] << 8) |
+		    ((uint32_t) gCpu[0][2] << 16) | ((uint32_t) gCpu[0][3] << 24);
+		printf("NX769J GPU sqe: base %llx first %08x\n", (unsigned long long) gBuffers[0].iova, first);
+	}
 	// Thirty-two words from four before the read pointer: an opcode error stops the CP at the packet it could not
 	// decode, so the four words ahead of it show what preceded the stop and the twenty-seven after it carry the
 	// refused packet and its payload. The base is printed because a decoder that has to assume an offset gets the

@@ -22,7 +22,7 @@ DECODER = ROOT / 'scripts' / 'nx769j-batt-decode.py'
 GPU_EXEC = re.compile(
     r"NX769J GPU exec: RBBM_STATUS ([0-9a-f]+) INT ([0-9a-f]+) cp-int ([0-9a-f]+) "
     r"protect ([0-9a-f]+) (?:stat ([0-9a-f]+) )?opcode ([0-9a-f]+) rptr/wptr ([0-9a-f]+)/([0-9a-f]+) "
-    r"shadow ([0-9a-f]+) fence ([0-9a-f]+)(?: rptraddr ([0-9a-f]+))? smmu-fsr ([0-9a-f]+)")
+    r"shadow ([0-9a-f]+) fence ([0-9a-f]+)(?: rptraddr ([0-9a-f]+))?(?: sqe ([0-9a-f]+))? smmu-fsr ([0-9a-f]+)")
 GPU_STAGE = re.compile(r"NX769J GPU mode (\d+) stage ([0-9a-f]+)")
 GPU_LINE = re.compile(r"NX769J GPU (?!exec:|mode )(.+)")
 
@@ -111,6 +111,23 @@ def ring_section(text):
         out.append("  base reads 0: the CP has no ring address")
     return out
 
+SQE_LINE = re.compile(r"NX769J GPU sqe: base ([0-9a-f]+) first ([0-9a-f]+)")
+
+
+def sqe_decode(text):
+    """What the microcode buffer and its base say together."""
+    found = SQE_LINE.search(text)
+    if not found:
+        return []
+    base, first = found.group(1), found.group(2)
+    out = ["sqe image: base %s first %s" % (base, first)]
+    if int(base, 16) == 0:
+        out.append("  the buffer that holds the microcode has no iova")
+    if int(first, 16) == 0:
+        out.append("  the buffer starts with a zero word: the copy into it did not run or did not land")
+    return out
+
+
 def gpu_section(text):
     out = []
     stage = GPU_STAGE.findall(text)
@@ -120,7 +137,7 @@ def gpu_section(text):
     for line in GPU_LINE.findall(text)[-6:]:
         out.append('  ' + line.strip())
     execs = GPU_EXEC.findall(text)
-    for (rbbm, int0, cp, protect, statword, opcode, rptr, wptr, shadow, fence, rptraddr, fsr) in execs[-2:]:
+    for (rbbm, int0, cp, protect, statword, opcode, rptr, wptr, shadow, fence, rptraddr, sqebase, fsr) in execs[-2:]:
         selector = statword or None
         bits = int(cp, 16)
         named = [name for bit, name in CP_BITS if bits & (1 << bit)]
@@ -155,11 +172,18 @@ def gpu_section(text):
         out.append('  ring rptr %x wptr %x (%d words pending) shadow %s fence %s smmu-fsr %s'
                    % (r, w, (w - r) & 0xfffff, shadow, fence, fsr))
         if not rptraddr:
-            out.append('  the capture carries no CP_RB_RPTR_ADDR, so the shadow above is this port\'s page and not proof the CP wrote it')
+            out.append('  the capture carries no CP_RB_RPTR_ADDR, so the shadow above is this port' + chr(39) + 's page and not proof the CP wrote it')
         elif int(rptraddr, 16) == 0:
             out.append('  CP_RB_RPTR_ADDR reads 0: the CP has nowhere to write the read pointer shadow')
         else:
             out.append('  CP_RB_RPTR_ADDR %s: the CP writes the read pointer shadow there' % rptraddr)
+        if sqebase:
+            if int(sqebase, 16) == 0:
+                out.append('  CP_SQE_INSTR_BASE reads 0: the CP has no microcode address')
+            else:
+                out.append('  CP_SQE_INSTR_BASE %s: the CP is pointed there for its microcode' % sqebase)
+        else:
+            out.append('  the capture carries no CP_SQE_INSTR_BASE field')
         if bits & 1:
             out.extend('  ' + line for line in ring_decode(text, int(opcode, 16)))
     if not execs:
@@ -413,7 +437,7 @@ def gauge_section(text, limit):
 
 
 def report(text, limit):
-    sections = [('GPU', gpu_section(text)), ('ring', ring_section(text)),
+    sections = [('GPU', gpu_section(text) + sqe_decode(text)), ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -460,6 +484,15 @@ def selftest():
     assert 'reads 0' in empty and 'no ring address' in empty, empty
     good = '\n'.join(ring_section('NX769J cp ring: base 03050000 cntl 0000020a'))
     assert 'ring 8192 B, block 32 B' in good, good
+    for base, first, expect in (("03050000", "00000000", "did not run or did not land"),
+                           ("00000000", "f0d1f003", "has no iova"),
+                           ("03050000", "f0d1f003", None)):
+        said = chr(10).join(sqe_decode("NX769J GPU sqe: base %s first %s" % (base, first)))
+        if expect:
+            assert expect in said, said
+        else:
+            assert "did not run" not in said and "no iova" not in said, said
+    assert sqe_decode("nothing here") == []
     lines = gpu_section(SAMPLE)
     joined = '\n'.join(lines)
     # RBBM_STATUS bit 2 is the CP core and bits 0/1 are its AHB masters, so the

@@ -536,6 +536,18 @@ Still a step behind, deliberately: the assertion is about what the bits mean, no
 about why a transaction is stuck. Naming that needs the address the CP was reaching
 for, which no register in the capture carries.
 
+**Where the microcode goes.** If the CP core is idle while its AHB masters wait, the
+first question is whether it was ever pointed at microcode. `hw_init` writes
+`CP_SQE_INSTR_BASE` and the buffer under it is filled from `gen70900_sqe.fw` with
+the first dword skipped, word by word verified on the copy - but no capture carried
+either the base or the content, so neither could be checked after the fact.
+
+Both are printed now: `sqe` in the exec line and a `sqe image:` line with the
+buffer's first word. The report separates the three cases - a zero base, a zero first
+word, and a base with content - because they fail differently: a zero base means the
+CP was never pointed anywhere, a zero word means the copy did not land, and a base
+with content leaves the fault elsewhere.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
