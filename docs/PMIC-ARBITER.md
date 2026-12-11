@@ -44,9 +44,18 @@ error, ucode error, hardware fault and register protection. `--selftest` pins
 both, including the `0x4000` count that reads 2.000 V one way and 4.000 V the
 other.
 
+`nx769j-spmi=4` sweeps the whole bus instead of three PMICs: every mapped
+peripheral of slaves 0 to 7, first at `0x00` for the part number and then at
+`0xa0` for the function window a gauge or charger keeps its measurements in.
+`scripts/nx769j-spmi-scan.py CAPTURE` ranks the result with the gauge rule, so a
+single boot names the block instead of a guess per flash. It reports a shadow
+copy once, under the register it shadows, and treats a zero shadow address as
+absence rather than as a torn read - the distinction that decides between "this
+block has no gauge" and "the gauge updated mid-read".
+
 One image enables every probe at once:
 
-    nx769j-keys=1 nx769j-spmi=3 nx769j-batt=1 nx769j-gpu=11
+    nx769j-keys=1 nx769j-spmi=4 nx769j-batt=1 nx769j-gpu=11
 
 so the SPMI sweep, the gauge window and the GPU exec line share a boot. A GPU
 panic is fine there: `nx769j-panic-edl=1` drops the handset into EDL, which the

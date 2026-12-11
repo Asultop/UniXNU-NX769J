@@ -428,7 +428,7 @@ dumpWindow(uint32_t ppid, uint32_t first, uint32_t count)
 	}
 }
 
-extern "C" void nx769j_spmi_sweep(uint32_t slave, uint32_t count);
+extern "C" void nx769j_spmi_sweep(uint32_t slave, uint32_t first, uint32_t count);
 
 extern "C" void
 nx769j_spmi_command(const char *line)
@@ -485,7 +485,7 @@ nx769j_spmi_command(const char *line)
 		if (count == 0xffffffffu || count == 0) {
 			count = 32;
 		}
-		nx769j_spmi_sweep(slave, count);
+		nx769j_spmi_sweep(slave, 0, count);
 		return;
 	}
 	IOLog("NX769J SPMI usage: r <ppid> <reg> <count> | id <ppid> | s <slave> <count>\n");
@@ -509,7 +509,7 @@ nx769j_keys_inject(int key, int down)
  * design, so the register signature of a block is what identifies it: a sweep
  * of the two power PMICs is the only way to name them without the vendor tree. */
 extern "C" void
-nx769j_spmi_sweep(uint32_t slave, uint32_t count)
+nx769j_spmi_sweep(uint32_t slave, uint32_t first, uint32_t count)
 {
 	unsigned mapped = 0;
 	for (uint32_t peripheral = 0; peripheral < 0x100; peripheral++) {
@@ -517,9 +517,10 @@ nx769j_spmi_sweep(uint32_t slave, uint32_t count)
 			continue;
 		}
 		mapped++;
-		dumpWindow((slave << 8) | peripheral, 0, count);
+		dumpWindow((slave << 8) | peripheral, first, count);
 	}
-	IOLog("NX769J SPMI sweep slave %u: %u mapped peripherals\n", slave, mapped);
+	IOLog("NX769J SPMI sweep slave %u first %02x count %u: %u mapped peripherals\n",
+	    slave, first, count, mapped);
 }
 
 /* Candidate power peripherals: the single-instance types slave 0 reported next
@@ -539,11 +540,22 @@ nx769j_spmi_power_probe(void)
 		dumpWindow(candidates[i], 0, 64);
 	}
 	if (mode >= 3) {
-		nx769j_spmi_sweep(1, 32);
+		nx769j_spmi_sweep(1, 0, 32);
 		/* Slave 2 carries a dense run at 0x99 to 0xac, which is where a
 		 * charger's function block sits on this family. */
-		nx769j_spmi_sweep(2, 32);
-		nx769j_spmi_sweep(7, 32);
+		nx769j_spmi_sweep(2, 0, 32);
+		nx769j_spmi_sweep(7, 0, 32);
+	}
+	/* Mode 4 is the whole bus, twice: the common block that names the part and
+	 * the 0xa0 function window where a gauge or charger keeps its measurements.
+	 * One boot then covers every PMIC on the board instead of the three this
+	 * probe used to guess at, and scripts/nx769j-spmi-scan.py ranks what came
+	 * back. */
+	if (mode >= 4) {
+		for (uint32_t slave = 0; slave < 8; slave++) {
+			nx769j_spmi_sweep(slave, 0, 0x20);
+			nx769j_spmi_sweep(slave, 0xa0, 0x20);
+		}
 	}
 	IOLog("NX769J SPMI power probe done\n");
 }
