@@ -40,6 +40,24 @@ continues, because the interesting failure is usually the next step's. When the
 whole plan answers, `console.log` and `verdict.txt` land in the output directory
 and `scripts/nx769j-milestone.py` renders the eight milestones.
 
+## Every parsed line has a producer
+
+The analysis and the kernel share nothing but text, so a renamed log line breaks a
+verdict quietly. `scripts/nx769j-log-contract.py` reduces each regular expression
+in the analysis scripts to the literal prefix a line must start with and requires
+that prefix to appear in `package/`:
+
+```
+patterns 15, prefixes checked 15, not produced 0
+```
+
+One convention had to be encoded rather than searched: `say()` in
+`package/gpu` prints `NX769J GPU ` in front of its format string, so the literal
+inside the source is the tail of the line the capture shows. The audit tries both
+forms and reports `via say() prefix` when the stripped one matched — a false
+positive of exactly that shape is what the first run reported for
+`NX769J GPU pm4 header`.
+
 ## What the self test covers
 
 `--selftest` runs the same runner against a fake port: every step must answer, the

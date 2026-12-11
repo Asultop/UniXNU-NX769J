@@ -28,6 +28,7 @@ CHECKS = [
     ('iogpu measure', ['nx769j-iogpu-measure.py', '--selftest']),
     ('rehearse', ['nx769j-rehearse.py', '--selftest']),
     ('capture', ['nx769j-capture.py', '--selftest']),
+    ('log contract', ['nx769j-log-contract.py', '--selftest']),
     ('ubwc values', ['nx769j-ubwc-check.py']),
     ('register map', ['nx769j-reg-map-check.py']),
     ('key facts', ['nx769j-keys-agree.py']),
