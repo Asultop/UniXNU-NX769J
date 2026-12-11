@@ -142,21 +142,31 @@ unsigned row_for(const Domain &d, uint64_t khz)
 void governor(void *, wait_result_t)
 {
 	unsigned prev[kCpus][4] = {};
-	for (unsigned c = 0; c < kCpus; c++) {
-		processor_cpu_load_info(cpu_to_processor((int)c), prev[c]);
-	}
+	struct processor *sampled[kCpus] = {};
 	for (;;) {
 		IOSleep(kSampleMs);
 		unsigned busy[kDomains] = {};
+		bool measured[kDomains] = {};
 		for (unsigned c = 0; c < kCpus; c++) {
 			unsigned now[4] = {};
-			processor_cpu_load_info(cpu_to_processor((int)c), now);
+			struct processor *cpu = cpu_to_processor((int)c);
+			if (!cpu) {
+				sampled[c] = nullptr;
+				continue;
+			}
+			if (cpu != sampled[c]) {
+				processor_cpu_load_info(cpu, prev[c]);
+				sampled[c] = cpu;
+				continue;
+			}
+			processor_cpu_load_info(cpu, now);
 			unsigned work = (now[kTicksUser] - prev[c][kTicksUser]) + (now[kTicksSystem] - prev[c][kTicksSystem]);
 			unsigned idle = now[kTicksIdle] - prev[c][kTicksIdle];
 			for (unsigned s = 0; s < 4; s++) {
 				prev[c][s] = now[s];
 			}
 			unsigned share = (work + idle) ? work * 100 / (work + idle) : 0;
+			measured[kCpuDomain[c]] = true;
 			unsigned &b = busy[kCpuDomain[c]];
 			b = share > b ? share : b;
 		}
@@ -165,7 +175,7 @@ void governor(void *, wait_result_t)
 		bool touched = gTouchAt && sinceTouch < kTouchBoostNs;
 		for (unsigned id = 0; id < kDomains; id++) {
 			Domain &d = gDomain[id];
-			if (!d.usable) {
+			if (!d.usable || !measured[id]) {
 				continue;
 			}
 			d.busy = busy[id];
