@@ -37,6 +37,7 @@ cnfg 0x0c42d000, version 7. An APID is found by scanning the table at
 | `nx769j-spmi=2` | Also dump 64 register bytes of each power candidate (PON, 0x0050, 0x0051, 0x0060-0x0063) once at boot |
 | `nx769j-spmi=3` | Also sweep every mapped peripheral of PM8550 (slave 1) and PM8550B (slave 7), 32 bytes each |
 | `nx769j-keyinject=1` | Accept `NX769J KEY <key> <0|1>` lines on the console; defaults to the value of `nx769j-keys` |
+| `nx769j-keyinject=2` | Also push volume up down and up through `sweet_hid_key_ex()` once at boot and log whether the service took it |
 | `nx769j-keys=1` | Sample every 100 ms on its own kernel thread, forward edges, and log the state every five seconds |
 
 ## Behaviour
@@ -83,6 +84,13 @@ capture and says what the capture can and cannot show. On the recorded
 edge(s) accepted`, and therefore that the capture cannot show a button working:
 the bus answered, the injection path was exercised, and nobody pressed anything
 while the console was recording.
+
+Every edge carries its outcome. `sweet_hid_key_ex()` returns whether the button
+service accepted it, `NX769J KEYS inject <key> <down|up> <delivered|refused>` prints
+that answer, and the five-second line ends with `delivered N refused M`. A press
+the PMIC saw and a press HID never received are therefore counted apart, and the
+boot self test (`nx769j-keyinject=2`) exercises the second half without anyone
+touching the phone.
 
 The sampler runs on a kernel thread, not a thread call. `sweet_hid_key()` takes
 `SweetHIDButtons`'s client lock and runs a command gate, and the console worker
