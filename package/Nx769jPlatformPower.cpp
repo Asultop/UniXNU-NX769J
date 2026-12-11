@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Start the original 20F66 PMGR kext and report IOKit matching on a RAM boot.
+#include <IOKit/IOCatalogue.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOKitKeys.h>
+#include <libkern/c++/OSOrderedSet.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
@@ -31,10 +34,53 @@ static void watch_publication(const char *className, const char *name = nullptr)
     match->release();
 }
 
+// Ask the running catalogue, not the prelink plist. findDrivers(service, ...)
+// walks the real metaclass chain; it neither probes hardware nor starts a driver.
+static void check_parent_class(const char *name, const OSDictionary *personality)
+{
+    OSObject *object = OSMetaClass::allocClassWithName(name);
+    IOService *service = OSDynamicCast(IOService, object);
+    SInt32 generation = 0;
+    bool initialized = service && service->init();
+    OSOrderedSet *candidates = initialized ? gIOCatalogue->findDrivers(service, &generation) : nullptr;
+    IOLog("NX769J PMGR parent class=%s init=%u eligible=%u generation=%d\n", name,
+          initialized, candidates && candidates->containsObject(personality), (int)generation);
+    OSSafeReleaseNULL(candidates);
+    OSSafeReleaseNULL(object);
+}
+
+static void check_parent_contract()
+{
+    OSDictionary *query = OSDictionary::withCapacity(2);
+    if (!query) return;
+    const OSSymbol *driver = OSSymbol::withCString("AppleBringUpPMGR");
+    const OSSymbol *bundle = OSSymbol::withCString("com.apple.driver.ApplePMGR");
+    bool ready = driver && bundle && query->setObject(kIOClassKey, driver) &&
+                 query->setObject("CFBundleIdentifier", bundle);
+    OSSafeReleaseNULL(driver);
+    OSSafeReleaseNULL(bundle);
+    SInt32 generation = 0;
+    OSOrderedSet *found = ready ? gIOCatalogue->findDrivers(query, &generation) : nullptr;
+    query->release();
+    unsigned count = found ? found->getCount() : 0;
+    OSDictionary *personality = count == 1 ? OSDynamicCast(OSDictionary, found->getObject(0)) : nullptr;
+    OSString *parent = personality ? OSDynamicCast(OSString, personality->getObject(kIOProviderClassKey)) : nullptr;
+    OSString *name = personality ? OSDynamicCast(OSString, personality->getObject(kIONameMatchKey)) : nullptr;
+    IOLog("NX769J PMGR catalogue count=%u parent=%s name=%s generation=%d\n", count,
+          parent ? parent->getCStringNoCopy() : "-", name ? name->getCStringNoCopy() : "-", (int)generation);
+    if (parent && parent->isEqualTo("AppleARMIODevice") && name && name->isEqualTo("pmgr1,bring-up")) {
+        // Never attach or register either control. A class match alone does not
+        // establish that the board implements Apple PMGR registers or AON state.
+        check_parent_class("IOPlatformDevice", personality);
+        check_parent_class("AppleARMIODevice", personality);
+    }
+    OSSafeReleaseNULL(found);
+}
+
 extern "C" void nx769j_pmgr_start(void)
 {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("nx769j-pmgr", &enabled, sizeof(enabled)) || enabled != 1) return;
+    if (!PE_parse_boot_argn("nx769j-pmgr", &enabled, sizeof(enabled)) || (enabled != 1 && enabled != 2)) return;
 
     const char *bundle = "com.apple.driver.ApplePMGR";
     IOLog("NX769J PMGR loading %s\n", bundle);
@@ -44,6 +90,8 @@ extern "C" void nx769j_pmgr_start(void)
     kern_return_t result = OSKextLoadKextWithIdentifier(bundle);
     IOLog("NX769J PMGR load=0x%x\n", result);
     if (result != KERN_SUCCESS) return;
+
+    if (enabled == 2) check_parent_contract();
 
     const char *classes[] = {"AppleARMIODevice", "AppleBringUpPMGR", "ApplePMGRNub"};
     for (const char *name : classes) {
