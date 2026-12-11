@@ -61,6 +61,43 @@ def gpu_section(text):
     return out
 
 
+SWEEP = re.compile(r"NX769J SPMI sweep slave (\d+) first ([0-9a-f]{2}) count (\d+): (\d+) mapped")
+ARBITER = re.compile(r"NX769J SPMI api (\d+) ppid ([0-9a-f]{4}) owner (\d+)")
+
+
+def sweep_section(text):
+    """Whether one boot swept the whole PMIC bus.
+
+    The arbiter map states how many peripherals each slave has; the sweep states
+    what it actually walked. A slave in the map without a 0x00 and a 0xa0 window,
+    or with fewer peripherals than the map, leaves the gauge unidentified, and
+    that is a capture problem rather than a hardware one.
+    """
+    mapped = {}
+    for _api, ppid, _owner in ARBITER.findall(text):
+        slave = int(ppid, 16) >> 8
+        mapped[slave] = mapped.get(slave, 0) + 1
+    swept = {}
+    for slave, first, declared, walked in SWEEP.findall(text):
+        swept[(int(slave), int(first, 16))] = (int(declared), int(walked))
+    if not mapped:
+        return ["no arbiter map in the capture: run with nx769j-spmi=1"]
+    out, gaps = [], []
+    for slave in sorted(mapped):
+        have = sorted(first for (s, first) in swept if s == slave)
+        out.append("slave %d: %d mapped, swept %s" % (slave, mapped[slave],
+                   " and ".join("%d at 0x%02x" % (swept[(slave, f)][1], f) for f in have)
+                   or "nothing"))
+        for first in (0x00, 0xA0):
+            if (slave, first) not in swept:
+                gaps.append("slave %d has no 0x%02x window" % (slave, first))
+            elif swept[(slave, first)][1] != mapped[slave]:
+                gaps.append("slave %d walked %d of %d at 0x%02x"
+                            % (slave, swept[(slave, first)][1], mapped[slave], first))
+    out.append("sweep covers every mapped peripheral" if not gaps
+               else "gaps: " + "; ".join(gaps))
+    return out
+
 def gauge_section(text, limit):
     found = decoder().analyse(text)
     # The same pair arrives from the register window and from the kernel's own
@@ -87,7 +124,8 @@ def gauge_section(text, limit):
 
 
 def report(text, limit):
-    sections = [('GPU', gpu_section(text)), ('gauge', gauge_section(text, limit))]
+    sections = [('GPU', gpu_section(text)), ('sweep', sweep_section(text)),
+                ('gauge', gauge_section(text, limit))]
     width = max(len(name) for name, _ in sections)
     lines = []
     for i, (name, body) in enumerate(sections):
@@ -102,9 +140,13 @@ def report(text, limit):
 # 0x4000: 1.999994 V through the direct registers, 4.000006 V through the SRAM,
 # so exactly one decoder is plausible and the ranking can name the gauge.
 SAMPLE = (
-    'NX769J SPMI p 0160 r a0: 00 40 00 00 00 00 00 40 00 00 00 00 00 00\n'
-    'NX769J SPMI p 0164 r a0: 00 00 00 00 00 00 00 00\n'
-    'NX769J BATT p 0160 v 4000 d 1999994 uV s 4000006 uV\n'
+    'NX769J SPMI api 533 ppid 0013 owner 0\n'
+    'NX769J SPMI api 559 ppid 0060 owner 0\n'
+    'NX769J SPMI sweep slave 0 first 00 count 32: 2 mapped peripherals\n'
+    'NX769J SPMI sweep slave 0 first a0 count 32: 2 mapped peripherals\n'
+    'NX769J SPMI p 0060 r a0: 00 40 00 00 00 00 00 40 00 00 00 00 00 00\n'
+    'NX769J SPMI p 0064 r a0: 00 00 00 00 00 00 00 00\n'
+    'NX769J BATT p 0060 v 4000 d 1999994 uV s 4000006 uV\n'
     'NX769J GPU mode 11 stage fc\n'
     'NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 '
     'opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n'
@@ -118,10 +160,31 @@ def selftest():
     assert 'offending opcode 00000067' in joined, joined
     assert '32 words pending' in joined, joined   # 0x140 - 0x120
     gauge = '\n'.join(gauge_section(SAMPLE, 5))
-    assert 'gauge candidate: ppid 0160 r a0, sram decoder' in gauge, gauge
+    assert 'gauge candidate: ppid 0060 r a0, sram decoder' in gauge, gauge
     # A window whose value has no shadow copy cannot be ranked.
     torn = 'NX769J SPMI p 0160 r a0: 9a 79 00 30'
     assert 'none' in '\n'.join(gauge_section(torn, 5))
+    # One boot is enough only when every mapped slave was walked twice. The map
+    # says slave 0 has two peripherals and slave 1 one; the sweep that misses
+    # slave 1's function window must be reported as a gap, not as a result.
+    partial = ('NX769J SPMI api 533 ppid 0013 owner 0\n'
+               'NX769J SPMI api 534 ppid 0014 owner 0\n'
+               'NX769J SPMI api 559 ppid 018d owner 0\n'
+               'NX769J SPMI sweep slave 0 first 00 count 32: 2 mapped peripherals\n'
+               'NX769J SPMI sweep slave 0 first a0 count 32: 2 mapped peripherals\n')
+    gaps = '\n'.join(sweep_section(partial))
+    assert 'slave 1 has no 0x00 window' in gaps and 'slave 1 has no 0xa0 window' in gaps, gaps
+    whole = partial + ('NX769J SPMI sweep slave 1 first 00 count 32: 1 mapped peripherals\n'
+                       'NX769J SPMI sweep slave 1 first a0 count 32: 1 mapped peripherals\n')
+    covered = '\n'.join(sweep_section(whole))
+    assert 'slave 1: 1 mapped, swept 1 at 0x00 and 1 at 0xa0' in covered, covered
+    assert 'covers every mapped peripheral' in covered, covered
+    short = ('NX769J SPMI api 533 ppid 0013 owner 0\n'
+             'NX769J SPMI api 534 ppid 0014 owner 0\n'
+             'NX769J SPMI sweep slave 0 first 00 count 32: 1 mapped peripherals\n'
+             'NX769J SPMI sweep slave 0 first a0 count 32: 2 mapped peripherals\n')
+    walked = '\n'.join(sweep_section(short))
+    assert 'slave 0 walked 1 of 2 at 0x00' in walked, walked
     print('selftest ok')
 
 

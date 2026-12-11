@@ -61,6 +61,16 @@ so the SPMI sweep, the gauge window and the GPU exec line share a boot. A GPU
 panic is fine there: `nx769j-panic-edl=1` drops the handset into EDL, which the
 host drives without touching the phone.
 
+## One capture, three verdicts
+
+`scripts/nx769j-capture-report.py CAPTURE` now answers three questions from a
+single boot console: where the CP stopped when a draw hung, whether the sweep
+walked every mapped peripheral of every slave at `0x00` and `0xa0`, and which
+address is plausible as the gauge under exactly one decoder. A slave that the
+arbiter map lists but the sweep never walked is reported as a gap, because an
+unidentified gauge from an incomplete sweep is a capture problem rather than a
+hardware one. `--selftest` pins the gap, the short walk and the coverage.
+
 ## What the handset reports
 
 Captured from `NX769J SPMI` lines of the boot console on boot_a `ac3d1573`
