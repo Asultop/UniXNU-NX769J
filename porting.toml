@@ -319,6 +319,13 @@ limits = ["payload.adt.root_match_volume_uuid is read out of the built userdata 
 next_action = ["Confirm the SCSI capacity reported by the controller matches the measured GPT before the first write.", "Run scripts/make-root-policies.py for the exact userdata image and volume UUIDs that will be flashed, then pass the generated .vroot objects to the userdata builder so the populated table is linked and verified on the target image."]
 
 [[area.evidence]]
+kind = "host"
+reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "dbcbe6251317752257619a86dc6c9b0ffa7180c6"
+command = "Check the 20F66 D22AP Erase RestoreRamDisk against BuildManifest, mount it read-only, and inspect the restored_external import and MobileKeyBag export with nm and otool."
+result = "There is no regular systembag.kb in the restore image. The restore executable calls MKBKeyBagCreateSystem. The original framework contains a path that creates a bag, sets it as the system bag and saves the handle. No initializer ran and no handset provisioning is claimed."
+
+[[area.evidence]]
 kind = "device"
 reference = "docs/IOS-ROOT-STORAGE.md"
 revision = "88c40b3893ab8aa2176af54a1e218912c688c7ec"
