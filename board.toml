@@ -99,6 +99,10 @@ archives = [
   # Side keys: TLMM volume keys and the PMIC PON side button. Runtime-gated by
   # nx769j-keys=<mode>, so the archive links without changing the default boot.
   "build-nx769j-keys.py",
+  # Battery: an IOPMPowerSource published for powerd. Runtime-gated by
+  # nx769j-batt=2 or the "NX769J BATT pub" console request, so linking it changes
+  # no default boot.
+  "build-nx769j-battery.py",
   "build-nx769j-cdc.py",
   # Adreno 750 bring-up. The archive is gated at runtime by nx769j-gpu=<mode>
   # and requires the pinned Linux and stock firmware inputs in .cache.

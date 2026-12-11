@@ -29,6 +29,9 @@ static unsigned keyinject, key_used, key_dropped;
 static char key_line[64];
 extern void nx769j_keys_inject(int key, int down);
 extern void nx769j_spmi_command(const char *line);
+/* The battery service owns its own console grammar; the weak reference keeps this
+ * archive independent of whether it is linked. */
+extern void Nx769jBatteryCommand(const char *line) __attribute__((weak));
 static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
@@ -510,12 +513,21 @@ static void key_command(void)
 {
 	static const char prefix[] = "NX769J KEY ";
 	static const char spmi[] = "NX769J SPMI ";
+	static const char batt[] = "NX769J BATT ";
 	char *p = key_line;
 	if (key_dropped) {
 		return;
 	}
 	if (!__builtin_memcmp(p, spmi, sizeof(spmi) - 1)) {
 		nx769j_spmi_command(key_line + sizeof(spmi) - 1);
+		return;
+	}
+	if (!__builtin_memcmp(p, batt, sizeof(batt) - 1)) {
+		if (Nx769jBatteryCommand != NULL) {
+			Nx769jBatteryCommand(key_line + sizeof(batt) - 1);
+		} else {
+			printf("NX769J BATT is not linked into this kernel\n");
+		}
 		return;
 	}
 	if (key_used < sizeof(prefix) - 1 + 3 || __builtin_memcmp(p, prefix, sizeof(prefix) - 1)) {
