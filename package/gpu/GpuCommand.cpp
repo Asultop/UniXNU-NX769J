@@ -348,6 +348,10 @@ bool zapAndSecure()
 		progress(0xa4);
 		uint32_t words[2] = {}, fence = 0, seen = 0;
 		if (AdrenoPM4Type7(0x66, 1, &words[0]) == AdrenoPM4Success && !gRing.submit(words, 2, &fence)) {   // CP_SET_SECURE_MODE 0
+			// The header the builder produced, printed once: it calibrates the ring decoder, so the
+			// hit positions in a stop-point capture are read from the device instead of from a
+			// remembered packet layout (scripts/nx769j-capture-report.py).
+			say("pm4 header %08x word %08x", words[0], words[1]);
 			const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
 			secure = gRing.wait(fence, &clock, 200000, &seen);
 		}
@@ -380,13 +384,15 @@ void execReport()
 	    gpuRead(A740_RBBM_STATUS), gpuRead(A740_RBBM_INT_0_STATUS), gpuRead(A740_CP_INTERRUPT_STATUS), gpuRead(0x824),
 	    opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0, fsr(),
 	    gpuRead(0x00038), gpuRead(0x0001f));
-	// Sixteen words around the read pointer: an opcode error stops the CP at the packet it could not decode, so the
-	// header and enough of the payload have to be in the capture to identify it afterwards without another boot. The
-	// window is a power of two below the ring size, so the mask works for either pointer value.
+	// Thirty-two words from four before the read pointer: an opcode error stops the CP at the packet it could not
+	// decode, so the four words ahead of it show what preceded the stop and the twenty-seven after it carry the
+	// refused packet and its payload. The base is printed because a decoder that has to assume an offset gets the
+	// alignment wrong, and the window is a power of two below the ring size so the mask works for either pointer.
 	if (ring && rwords) {
-		printf("NX769J GPU ring@%x window 16:", rptr);
-		for (int i = -8; i <= 7; ++i) {
-			printf(" %08x", ring[(rptr + i) & (rwords - 1)]);
+		const uint32_t base = (rptr - 4u) & (uint32_t)(rwords - 1);
+		printf("NX769J GPU ring base %x words 32:", base);
+		for (uint32_t i = 0; i < 32; ++i) {
+			printf(" %08x", ring[(base + i) & (uint32_t)(rwords - 1)]);
 		}
 		printf("\n");
 	}

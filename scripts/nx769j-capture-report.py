@@ -184,31 +184,65 @@ def keys_section(text):
                        "cannot show a button working")
     return out
 
-RING = re.compile(r"NX769J GPU ring@([0-9a-f]+) window (\d+):((?: [0-9a-f]{8})+)")
+RING = re.compile(r"NX769J GPU ring base ([0-9a-f]+) words (\d+):((?: [0-9a-f]{8})+)")
+RING_OLD = re.compile(r"NX769J GPU ring@([0-9a-f]+) window (\d+):((?: [0-9a-f]{8})+)")
+PM4 = re.compile(r"NX769J GPU pm4 header ([0-9a-f]{8}) word ([0-9a-f]{8})")
+
+
+def pm4_layout(text):
+    """Which bits of a header word carry the opcode, taken from the device.
+
+    The port writes one packet of its own, CP_SET_SECURE_MODE with a one-word
+    payload, and the log carries that header. Matching opcode 0x66 and count 1
+    against it fixes the two fields by construction instead of by memory, which
+    matters because a stop-point capture is read exactly once.
+    """
+    match = PM4.search(text)
+    if not match:
+        return None
+    header = int(match.group(1), 16)
+    for shift in (16, 8):
+        if (header >> shift) & 0x7F == 0x66 and header & ((1 << shift) - 1) == 1:
+            return {"type": header >> 28, "shift": shift, "header": header}
+    return None
 
 
 def ring_decode(text, opcode):
     """Where the rejected packet sits in the captured ring window.
 
-    A type 7 header has bits 31:30 set to 11 with bit 29 clear, the opcode in bits
-    23:16 and the payload count in bits 13:0. The CP stops at the packet it could not
-    decode, so if the captured window contains a type 7 header with the recorded
-    opcode, that word is the packet and its count says how much of the stream to
-    keep next time.
+    The CP stops at the packet it could not decode, so a window around the read
+    pointer holds the header it refused. Field positions come from the builder line
+    when the capture has one; without it the documented type 7 layout is used and
+    the reading is marked uncalibrated.
     """
-    match = RING.search(text)
+    match = RING.search(text) or RING_OLD.search(text)
     if not match:
         return []
     words = [int(word, 16) for word in match.group(3).split()]
-    out = ["ring at %s, %d words captured" % (match.group(1), len(words))]
+    layout = pm4_layout(text)
+    if layout:
+        head = "ring base %s, %d words captured, calibrated from the builder: type %x, opcode bits %d:%d" % (
+            match.group(1), len(words), layout["type"], layout["shift"] + 6, layout["shift"])
+    else:
+        head = "ring base %s, %d words captured, layout uncalibrated: no pm4 header line" % (
+            match.group(1), len(words))
+    out = [head]
     for index, word in enumerate(words):
-        if (word >> 30) != 3 or (word & 0x20000000):
-            continue
-        found, payload = (word >> 16) & 0x7F, word & 0x3FFF
-        mark = " <- rejected" if found == opcode else ""
-        out.append("  [%d] type 7 opcode %02x payload %d%s" % (index, found, payload, mark))
+        if layout:
+            if word >> 28 != layout["type"]:
+                continue
+            found = (word >> layout["shift"]) & 0x7F
+            payload = word & ((1 << layout["shift"]) - 1)
+            kind = layout["type"]
+        else:
+            if (word >> 30) != 3 or (word & 0x20000000):
+                continue
+            found, payload, kind = (word >> 16) & 0x7F, word & 0x3FFF, 7
+        mark = " <- the CP refused this packet" if found == opcode else ""
+        where = " [rptr]" if index == 4 else ""
+        out.append("  [%d]%s type %x opcode %02x payload %d%s" % (index, where, kind, found, payload, mark))
     if len(out) == 1:
-        out.append("  no type 7 header in the window: widen the dump before the next run")
+        out.append("  no header with the recorded opcode in the window: the stop point is outside it")
     return out
 
 def gauge_section(text, limit):
@@ -313,8 +347,19 @@ def selftest():
             "NX769J GPU ring@120 window 16: 00000000 c0670020 00000000 00000000 00000000 00000000 "
             "00000000 00000000 c0000034 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n")
     decoded = "\n".join(ring_decode(ring, 0x67))
-    assert "type 7 opcode 67 payload 32 <- rejected" in decoded, decoded
-    assert "type 7 opcode 00 payload 52" in decoded, decoded
+    assert "layout uncalibrated" in decoded, decoded
+    assert "opcode 67 payload 32 <- the CP refused this packet" in decoded, decoded
+    assert "opcode 00 payload 52" in decoded, decoded
+    # With the builder line the field positions come from the device: a header of
+    # 0x70660001 is CP_SET_SECURE_MODE with a one-word payload, so opcode sits at
+    # bits 22:16 and the count below it. The same reading then names the refused
+    # packet at rptr, which is the fourth word of a 32-word window.
+    columns = " ".join(["00000000"] * 4 + ["70670000"] + ["00000000"] * 27)
+    calibrated = ("NX769J GPU pm4 header 70660001 word 00000000" + chr(10) +
+                  "NX769J GPU ring base 11c words 32: " + columns + chr(10))
+    found = "\n".join(ring_decode(calibrated, 0x67))
+    assert "calibrated from the builder: type 7, opcode bits 22:16" in found, found
+    assert "[4] [rptr] type 7 opcode 67 payload 0 <- the CP refused this packet" in found, found
     keys = "\n".join(keys_section(pressed))
     assert "presses: power 1 down and 1 up" in keys, keys
     assert "cannot show a button working" not in keys, keys

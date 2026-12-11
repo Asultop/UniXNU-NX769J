@@ -187,6 +187,15 @@ register description, intersects the status with the mask, and separates "the
 command processor objected" from "the hang detector fired" - two failures that
 the raw words otherwise look alike.
 
+The window around the stop point is printed as `NX769J GPU ring base <addr>
+words 32:`, four words before the read pointer and twenty-seven after it, and
+the base is printed because a decoder that has to assume an offset aligns the
+stream wrongly. The port also prints the one header it builds itself,
+`NX769J GPU pm4 header <header> word <payload>` (CP_SET_SECURE_MODE with a
+one-word payload), and `scripts/nx769j-capture-report.py` takes the opcode and
+count field positions from that line instead of from memory, marks the word at
+the read pointer, and names the packet the CP refused.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
