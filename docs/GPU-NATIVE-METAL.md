@@ -488,6 +488,15 @@ next to `opcode %08x`, and the decoder says one of three things:
 The third case is what every capture taken before this change says, which is the
 honest reading of those boots: the number was never confirmed.
 
+**What a stop is called.** `CP_INTERRUPT_STATUS` names the failure, so the names are
+checked against the pinned `a6xx.xml` instead of remembered: 17 bits, all agreed,
+0 missing, 0 extra, and bit 3 unnamed because the XML assigns nothing there.
+Two of the corrections matter for this board. Bits 8..12 repeat the five classes
+for LPAC and 13..17 for BV, and BV is the ring the port submits through, so a BV
+stop used to fall through to the fallback text. That fallback said `no bit set`,
+which asserts the status word was zero when it was not; it now prints
+`unnamed bit(s) 00008` style masks, and the case has its own selftest fixture.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

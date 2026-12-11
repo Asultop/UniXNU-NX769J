@@ -30,9 +30,16 @@ GPU_LINE = re.compile(r"NX769J GPU (?!exec:|mode )(.+)")
 # 0 opcode, 1 ucode, 2 hardware fault, 4 register protection, 5 AHB, 6 VSD parity,
 # 7 illegal instruction. Bit 3 is not assigned, so a value with only bit 3 set names
 # nothing and is reported as an unknown bit rather than as a protection error.
+# 8..12 repeat the four classes for LPAC and 13..17 for BV, the preemption ring the
+# board submits through, so a BV stop is named instead of falling through to the
+# unnamed mask.
 CP_BITS = ((0, 'opcode error'), (1, 'ucode error'), (2, 'hardware fault'),
            (4, 'register protection'), (5, 'AHB error'), (6, 'VSD parity error'),
-           (7, 'illegal instruction'))
+           (7, 'illegal instruction'),
+           (8, 'LPAC opcode error'), (9, 'LPAC ucode error'), (10, 'LPAC hardware fault'),
+           (11, 'LPAC register protection'), (12, 'LPAC illegal instruction'),
+           (13, 'BV opcode error'), (14, 'BV ucode error'), (15, 'BV hardware fault'),
+           (16, 'BV register protection'), (17, 'BV illegal instruction'))
 
 
 def register_names():
@@ -68,7 +75,14 @@ def gpu_section(text):
         bits = int(cp, 16)
         named = [name for bit, name in CP_BITS if bits & (1 << bit)]
         r, w = int(rptr, 16), int(wptr, 16)
-        out.append('RBBM_STATUS %s INT %s cp-int %s -> %s' % (rbbm, int0, cp, ', '.join(named) or 'no bit set'))
+        unnamed = bits & ~sum(1 << bit for bit, _name in CP_BITS) & 0xfffff
+        if named:
+            said = ', '.join(named)
+        elif bits:
+            said = 'unnamed bit(s) %05x' % unnamed
+        else:
+            said = 'no bit set'
+        out.append('RBBM_STATUS %s INT %s cp-int %s -> %s' % (rbbm, int0, cp, said))
         if bits & 1:
             if selector is None:
                 out.append('  SQE stat word %s: the capture carries no selector, so the word is not proven to be '
@@ -389,6 +403,14 @@ def selftest():
     spare = "\n".join(gpu_section(SAMPLE.replace("cp-int 00005", "cp-int 00008")))
     assert "register protection" not in spare, spare
     assert "CP_PROTECT_STATUS 00000824 is not this stop" in spare, spare
+    # A bit the table does not name must not be reported as "no bit set", which
+    # would say the interrupt status was zero when it was not.
+    assert "unnamed bit(s) 00008" in spare, spare
+    # Bit 5 is AHB error, and bits 13..17 carry the BV ring the board submits on.
+    ahb = "\n".join(gpu_section(SAMPLE.replace("cp-int 00005", "cp-int 00020")))
+    assert "AHB error" in ahb, ahb
+    bv = "\n".join(gpu_section(SAMPLE.replace("cp-int 00005", "cp-int 04000")))
+    assert "BV ucode error" in bv, bv
     assert '32 words pending' in joined, joined   # 0x140 - 0x120
     gauge = '\n'.join(gauge_section(SAMPLE, 5))
     assert 'gauge candidate: ppid 0060 r a0, sram decoder' in gauge, gauge
