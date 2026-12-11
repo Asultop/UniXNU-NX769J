@@ -24,6 +24,7 @@ CHECKS = [
     ('boot capture', ['nx769j-boot-capture.py', '--selftest']),
     ('milestones', ['nx769j-milestone.py', '--selftest']),
     ('ubwc values', ['nx769j-ubwc-check.py']),
+    ('register map', ['nx769j-reg-map-check.py']),
 ]
 
 

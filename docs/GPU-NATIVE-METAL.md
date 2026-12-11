@@ -263,6 +263,23 @@ evaluates the shift expressions the port actually contains, so a transposed fiel
 fails the gate instead of surfacing as a tiled-texture fault on hardware. All six
 match; the check is part of the gate now (8 checks).
 
+**The map's variants attribute is not a removal list.** Chasing the BV ring I read
+`variants="A7XX-"` on `CP_BV_RB_RPTR_ADDR` as "not on A7xx" and started replacing
+the two `CP_BV_*` writes. That reading is wrong: the dash means *A7XX and later*,
+and the map records no removals at all — `CP_ROQ_THRESHOLDS_1` and
+`UCHE_FILTER_CNTL` carry no attribute even though the driver skips both for a7xx.
+So the six A7XX-suffixed constants the port uses, `GRAS_NC_MODE_CNTL`,
+`CP_BV_RB_RPTR_ADDR`, `CP_BV_APRIV_CNTL`, `CP_APERTURE_CNTL_HOST`,
+`CP_LPAC_APRIV_CNTL` and `RBBM_GBIF_HALT`, are the a7xx-and-later offsets and are
+what Linux writes under its `REG_A7XX_*` names. The authority on which register a
+generation has stays the driver's branches, not the map.
+
+What the map can prove is that a name exists at all, so
+`scripts/nx769j-reg-map-check.py` does that: every `A740_*` constant the port uses
+has to appear in the pinned `a6xx.xml` or `a6xx_gmu.xml`. It reads 51 constants,
+51 mapped, 0 unmapped — after teaching it that `<array>` defines registers too
+(`CP_PROTECT`) and that the GMU clock-gating registers live in the second map.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
