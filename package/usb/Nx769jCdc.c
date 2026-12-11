@@ -464,10 +464,31 @@ static void edl_byte(uint8_t c)
 
 static void worker(void *unused, wait_result_t result)
 {
+    unsigned failures = 0;
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
-            if (poll_console() < 0) __atomic_store_n(&active, 0, __ATOMIC_RELEASE);
-            else if (!__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE) && (shot_enabled || edl_request)) {
+            int rc = poll_console();
+            /* A bus reset or a lost event buffer used to end this thread, which
+             * left the controller unserviced: the host then kept the port
+             * enumerated but could not configure it until the next boot. Drop the
+             * exchange state, retry briefly and re-arm the controller instead. */
+            if (rc < 0) {
+                shot_cancel(&shot);
+                shot.used = shot.discard = 0;
+                nx_edl_request_reset(&edl_line);
+                __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
+                if (++failures > 64) {
+                    printf("NX769J CDC poll failed %d; re-arming the controller\n", rc);
+                    dwc3_stop(dev);
+                    if (dwc3_start(dev) < 0) printf("NX769J CDC re-arm failed\n");
+                    failures = 0;
+                }
+                __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+                IOSleep(2);
+                continue;
+            }
+            failures = 0;
+            if (!__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE) && (shot_enabled || edl_request)) {
                 uint8_t bytes[64];
                 shot_session(&shot);
                 size_t n = dwc3_read(dev, bytes, sizeof(bytes));

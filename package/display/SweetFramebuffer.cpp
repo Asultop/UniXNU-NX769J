@@ -249,7 +249,7 @@ static AppleCLCD *capturePanel;
  * If a USB session ends mid-copy, the producer releases it when the copy ends. */
 enum CaptureState { Idle, Requested, Copying, Ready, Abandoned };
 static unsigned captureState;
-static unsigned captureFailures;
+static unsigned captureFailures, captureCount;
 
 extern "C" int nx769j_shot_request(void)
 {
@@ -288,9 +288,10 @@ extern "C" void nx769j_shot_release(void)
 static void captureIfRequested(AppleCLCD *fb)
 {
     unsigned expected = Requested;
-    if (!__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED) ||
-        !__atomic_compare_exchange_n(&captureState, &expected, Copying, false,
+    if (!__atomic_compare_exchange_n(&captureState, &expected, Copying, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    /* The scanout also holds the firmware console before the first present, so a
+     * panel that has not presented yet is still a valid capture target. */
     /* An 8 MiB allocation at display start returned NULL on the handset, so the
      * first request allocates here: workloop context, never the USB owner. */
     if (!fb->fCaptureRGB) {
@@ -310,6 +311,9 @@ static void captureIfRequested(AppleCLCD *fb)
         nx_shot_rgb_row(out, row, NX_SHOT_WIDTH);
         out += NX_SHOT_WIDTH * 3u;
     }
+    if (__atomic_fetch_add(&captureCount, 1u, __ATOMIC_RELAXED) == 0)
+        IOLog("HOUJI FB: first capture from the scanout with %llu retired frames\n",
+              __atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED));
     expected = Copying;
     if (!__atomic_compare_exchange_n(&captureState, &expected, Ready, false,
                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
