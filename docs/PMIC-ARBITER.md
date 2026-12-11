@@ -26,6 +26,7 @@ enables the debug path:
     NX769J SPMI id 0060              identity of one peripheral
     NX769J SPMI r 0060 0 40         0x00 to 0x3f of one peripheral, sixteen a line
     NX769J SPMI r 0013 10 20        any window, up to 256 bytes
+    NX769J SPMI s 7 32              every mapped peripheral of one slave
 
 `out/cdc-shot-host/spmi-probe.py` drives them from the host, and the console
 path needs `nx769j-keys=1`. With `nx769j-spmi=2` the boot itself dumps the power

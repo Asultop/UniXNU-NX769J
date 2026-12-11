@@ -35,6 +35,7 @@ cnfg 0x0c42d000, version 7. An APID is found by scanning the table at
 | `nx769j-keys=0` | Default: the driver returns before it maps anything |
 | `nx769j-spmi=1` | Print the arbiter APID to PPID map once at boot; defaults to the value of `nx769j-keys` |
 | `nx769j-spmi=2` | Also dump 64 register bytes of each power candidate (PON, 0x0050, 0x0051, 0x0060-0x0063) once at boot |
+| `nx769j-spmi=3` | Also sweep every mapped peripheral of PM8550 (slave 1) and PM8550B (slave 7), 32 bytes each |
 | `nx769j-keyinject=1` | Accept `NX769J KEY <key> <0|1>` lines on the console; defaults to the value of `nx769j-keys` |
 | `nx769j-keys=1` | Sample every 100 ms on its own kernel thread, forward edges, and log the state every five seconds |
 
@@ -60,7 +61,8 @@ SpringBoard", which the PMIC reads alone cannot distinguish.
 Two read-only requests cover identification without a reflash per guess:
 `NX769J SPMI id <ppid>` returns the peripheral's four type bytes and revision,
 and `NX769J SPMI r <ppid> <first> <count>` dumps up to 256 bytes of its register
-window, sixteen a line as `NX769J SPMI p PPPP r RR: BB BB ...`. Both share one
+window, sixteen a line as `NX769J SPMI p PPPP r RR: BB BB ...`; `NX769J SPMI s <slave>
+<count>` walks every mapped peripheral of one slave in address order. All share one
 dumper with the boot probe, so a host script parses either source the same way.
 `nx769j-spmi=2` runs that dump for the power candidates at boot, which is what
 turns "somewhere on slave 0" into a named charger and fuel gauge.

@@ -428,6 +428,8 @@ dumpWindow(uint32_t ppid, uint32_t first, uint32_t count)
 	}
 }
 
+extern "C" void nx769j_spmi_sweep(uint32_t slave, uint32_t count);
+
 extern "C" void
 nx769j_spmi_command(const char *line)
 {
@@ -472,7 +474,21 @@ nx769j_spmi_command(const char *line)
 		IOLog("NX769J SPMI ppid %04x api %d type %08x rev %02x\n", ppid, apid, type, revision);
 		return;
 	}
-	IOLog("NX769J SPMI usage: r <ppid> <reg> <count> | id <ppid>\n");
+	if (p[0] == 's' && p[1] == ' ') {
+		p += 2;
+		uint32_t slave = hexField(&p);
+		uint32_t count = hexField(&p);
+		if (slave == 0xffffffffu) {
+			IOLog("NX769J SPMI usage: s <slave> <count>\n");
+			return;
+		}
+		if (count == 0xffffffffu || count == 0) {
+			count = 32;
+		}
+		nx769j_spmi_sweep(slave, count);
+		return;
+	}
+	IOLog("NX769J SPMI usage: r <ppid> <reg> <count> | id <ppid> | s <slave> <count>\n");
 }
 
 /* Injected edges for the console: the PMIC read path and the HID delivery path
@@ -488,10 +504,29 @@ nx769j_keys_inject(int key, int down)
 	sweet_hid_key(key, down ? 1 : 0);
 }
 
+/* Every mapped peripheral of one slave, in address order. The board carries
+ * twelve PMICs, and the charger and fuel gauge are firmware owned on this
+ * design, so the register signature of a block is what identifies it: a sweep
+ * of the two power PMICs is the only way to name them without the vendor tree. */
+extern "C" void
+nx769j_spmi_sweep(uint32_t slave, uint32_t count)
+{
+	unsigned mapped = 0;
+	for (uint32_t peripheral = 0; peripheral < 0x100; peripheral++) {
+		if (findApid((slave << 8) | peripheral) < 0) {
+			continue;
+		}
+		mapped++;
+		dumpWindow((slave << 8) | peripheral, 0, count);
+	}
+	IOLog("NX769J SPMI sweep slave %u: %u mapped peripherals\n", slave, mapped);
+}
+
 /* Candidate power peripherals: the single-instance types slave 0 reported next
  * to PON, which is where a charger and a fuel gauge have to be. The window is
  * the first 64 bytes of each, enough to see the common block and the first
- * function registers. */
+ * function registers. Mode 3 additionally sweeps PM8550 (slave 1) and PM8550B
+ * (slave 7), the two PMICs whose blocks can hold a charger or a fuel gauge. */
 extern "C" void
 nx769j_spmi_power_probe(void)
 {
@@ -502,6 +537,10 @@ nx769j_spmi_power_probe(void)
 	}
 	for (unsigned i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
 		dumpWindow(candidates[i], 0, 64);
+	}
+	if (mode >= 3) {
+		nx769j_spmi_sweep(1, 32);
+		nx769j_spmi_sweep(7, 32);
 	}
 	IOLog("NX769J SPMI power probe done\n");
 }
