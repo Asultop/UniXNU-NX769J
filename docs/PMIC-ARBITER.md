@@ -34,6 +34,24 @@ candidates once - PON plus the single-instance block at `0x0050`, `0x0051` and
 `0x0060`-`0x0063` - so one captured boot console already carries the registers
 that identify the charger and the fuel gauge, without a single request.
 
+## Reading one capture
+
+`scripts/nx769j-capture-report.py CAPTURE` answers both open questions from a
+single console capture: the gauge candidates ranked by the paired read (the
+same rule as `scripts/nx769j-batt-decode.py`, imported rather than copied), and
+the command processor stop point with `CP_INTERRUPT_STATUS` decoded as opcode
+error, ucode error, hardware fault and register protection. `--selftest` pins
+both, including the `0x4000` count that reads 2.000 V one way and 4.000 V the
+other.
+
+One image enables every probe at once:
+
+    nx769j-keys=1 nx769j-spmi=3 nx769j-batt=1 nx769j-gpu=11
+
+so the SPMI sweep, the gauge window and the GPU exec line share a boot. A GPU
+panic is fine there: `nx769j-panic-edl=1` drops the handset into EDL, which the
+host drives without touching the phone.
+
 ## What the handset reports
 
 Captured from `NX769J SPMI` lines of the boot console on boot_a `ac3d1573`

@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Read one NX769J console capture and report what it proves.
+
+Two questions decide the next move on this board, and both answers are already
+in a captured console: where the fuel gauge answers, and where the command
+processor stopped. The gauge section reuses scripts/nx769j-batt-decode.py so the
+ranking rules exist once; the GPU section decodes CP_INTERRUPT_STATUS 0x823 the
+way its bit assignment reads (0 opcode error, 1 ucode error, 2 hardware fault,
+3 register protection with 0x824 holding the register).
+
+Usage: nx769j-capture-report.py CAPTURE [-n 5]   |   --selftest
+"""
+import argparse
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DECODER = ROOT / 'scripts' / 'nx769j-batt-decode.py'
+
+GPU_EXEC = re.compile(
+    r"NX769J GPU exec: RBBM_STATUS ([0-9a-f]+) INT ([0-9a-f]+) cp-int ([0-9a-f]+) "
+    r"protect ([0-9a-f]+) opcode ([0-9a-f]+) rptr/wptr ([0-9a-f]+)/([0-9a-f]+) "
+    r"shadow ([0-9a-f]+) fence ([0-9a-f]+) smmu-fsr ([0-9a-f]+)")
+GPU_STAGE = re.compile(r"NX769J GPU mode (\d+) stage ([0-9a-f]+)")
+GPU_LINE = re.compile(r"NX769J GPU (?!exec:|mode )(.+)")
+
+CP_BITS = ((0, 'opcode error'), (1, 'ucode error'), (2, 'hardware fault'), (3, 'register protection'))
+
+
+def decoder():
+    spec = importlib.util.spec_from_file_location('nx769j_batt_decode', DECODER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def gpu_section(text):
+    out = []
+    stage = GPU_STAGE.findall(text)
+    if stage:
+        mode, state = stage[-1]
+        out.append('mode %s last stage %s' % (mode, state))
+    for line in GPU_LINE.findall(text)[-6:]:
+        out.append('  ' + line.strip())
+    execs = GPU_EXEC.findall(text)
+    for (rbbm, int0, cp, protect, opcode, rptr, wptr, shadow, fence, fsr) in execs[-2:]:
+        bits = int(cp, 16)
+        named = [name for bit, name in CP_BITS if bits & (1 << bit)]
+        r, w = int(rptr, 16), int(wptr, 16)
+        out.append('RBBM_STATUS %s INT %s cp-int %s -> %s' % (rbbm, int0, cp, ', '.join(named) or 'no bit set'))
+        if bits & 1:
+            out.append('  offending opcode %s (CP_SQE_STAT_DATA)' % opcode)
+        if bits & 8:
+            out.append('  protected register %s was written' % protect)
+        out.append('  ring rptr %x wptr %x (%d words pending) shadow %s fence %s smmu-fsr %s'
+                   % (r, w, (w - r) & 0xfffff, shadow, fence, fsr))
+    if not execs:
+        out.append('no NX769J GPU exec line: the heartbeat did not reach a submitted ring')
+    return out
+
+
+def gauge_section(text, limit):
+    found = decoder().analyse(text)
+    # The same pair arrives from the register window and from the kernel's own
+    # BATT line; keep the first mention so the ranking reads once per address.
+    seen, unique = set(), []
+    for item in found:
+        key = (item['ppid'], item['register'])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    found = unique
+    out = ['%d consistent shadow pair(s) in the capture' % len(found)]
+    for item in found[:limit]:
+        path = ', '.join(item['path']) or 'no decoder'
+        out.append('  ppid %04x r %02x raw %04x direct %d uV sram %d uV -> %s'
+                   % (item['ppid'], item['register'], item['raw'],
+                      item['direct_uv'], item['sram_uv'], path))
+    exact = [item for item in found if len(item['path']) == 1]
+    if exact:
+        out.append('gauge candidate: ppid %04x r %02x, %s decoder' % (exact[0]['ppid'], exact[0]['register'], exact[0]['path'][0]))
+    else:
+        out.append('gauge candidate: none; no window is plausible under exactly one decoder')
+    return out
+
+
+def report(text, limit):
+    sections = [('GPU', gpu_section(text)), ('gauge', gauge_section(text, limit))]
+    width = max(len(name) for name, _ in sections)
+    lines = []
+    for i, (name, body) in enumerate(sections):
+        if i:
+            lines.append('')
+        for j, entry in enumerate(body):
+            lines.append((name + ':').ljust(width + 2) + entry if j == 0 else ' ' * (width + 2) + entry)
+    return '\n'.join(lines)
+
+
+# One consistent shadow pair at 0xa0 whose count is the documented trap value
+# 0x4000: 1.999994 V through the direct registers, 4.000006 V through the SRAM,
+# so exactly one decoder is plausible and the ranking can name the gauge.
+SAMPLE = (
+    'NX769J SPMI p 0160 r a0: 00 40 00 00 00 00 00 40 00 00 00 00 00 00\n'
+    'NX769J SPMI p 0164 r a0: 00 00 00 00 00 00 00 00\n'
+    'NX769J BATT p 0160 v 4000 d 1999994 uV s 4000006 uV\n'
+    'NX769J GPU mode 11 stage fc\n'
+    'NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 '
+    'opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n'
+)
+
+
+def selftest():
+    lines = gpu_section(SAMPLE)
+    joined = '\n'.join(lines)
+    assert 'cp-int 00005' in joined and 'opcode error' in joined and 'hardware fault' in joined, joined
+    assert 'offending opcode 00000067' in joined, joined
+    assert '32 words pending' in joined, joined   # 0x140 - 0x120
+    gauge = '\n'.join(gauge_section(SAMPLE, 5))
+    assert 'gauge candidate: ppid 0160 r a0, sram decoder' in gauge, gauge
+    # A window whose value has no shadow copy cannot be ranked.
+    torn = 'NX769J SPMI p 0160 r a0: 9a 79 00 30'
+    assert 'none' in '\n'.join(gauge_section(torn, 5))
+    print('selftest ok')
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('capture', nargs='?', type=Path)
+    cli.add_argument('-n', type=int, default=5, help='gauge candidates to print')
+    cli.add_argument('--selftest', action='store_true')
+    args = cli.parse_args()
+    if args.selftest:
+        selftest()
+        return 0
+    text = args.capture.read_text(errors='replace') if args.capture else sys.stdin.read()
+    print(report(text, args.n))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
