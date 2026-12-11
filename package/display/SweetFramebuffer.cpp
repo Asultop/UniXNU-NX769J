@@ -249,6 +249,7 @@ static AppleCLCD *capturePanel;
  * If a USB session ends mid-copy, the producer releases it when the copy ends. */
 enum CaptureState { Idle, Requested, Copying, Ready, Abandoned };
 static unsigned captureState;
+static unsigned captureFailures;
 
 extern "C" int nx769j_shot_request(void)
 {
@@ -277,9 +278,21 @@ extern "C" void nx769j_shot_release(void)
 static void captureIfRequested(AppleCLCD *fb)
 {
     unsigned expected = Requested;
-    if (!fb->fCaptureRGB || !__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED) ||
+    if (!__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED) ||
         !__atomic_compare_exchange_n(&captureState, &expected, Copying, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    /* An 8 MiB allocation at display start returned NULL on the handset, so the
+     * first request allocates here: workloop context, never the USB owner. */
+    if (!fb->fCaptureRGB) {
+        fb->fCaptureRGB = static_cast<uint8_t *>(IOMallocData(NX_SHOT_BYTES));
+        if (!fb->fCaptureRGB) {
+            __atomic_store_n(&captureState, Idle, __ATOMIC_RELEASE);
+            if (__atomic_fetch_add(&captureFailures, 1u, __ATOMIC_RELAXED) == 0)
+                IOLog("HOUJI FB: capture buffer allocation failed\n");
+            return;
+        }
+        IOLog("HOUJI FB: capture buffer allocated on first request\n");
+    }
     uint8_t *out = fb->fCaptureRGB;
     for (unsigned y = 0; y < NX_SHOT_HEIGHT; ++y) {
         const volatile uint32_t *row = reinterpret_cast<const volatile uint32_t *>(
@@ -456,17 +469,14 @@ AppleCLCD::start(IOService *provider)
         fWidth == NX_SHOT_WIDTH && fHeight == NX_SHOT_HEIGHT && !(fPixels & 3u) &&
         !(fRowBytes & 3u) && fRowBytes >= NX_SHOT_WIDTH * 4u &&
         (uint64_t)fRowBytes * (NX_SHOT_HEIGHT - 1u) + NX_SHOT_WIDTH * 4u <= fScanout->allocSize) {
-        fCaptureRGB = static_cast<uint8_t *>(IOMallocData(NX_SHOT_BYTES));
-        if (fCaptureRGB) {
-            AppleCLCD *expected = nullptr;
-            retain();
-            if (!__atomic_compare_exchange_n(&capturePanel, &expected, this, false,
-                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-                IOFreeData(fCaptureRGB, NX_SHOT_BYTES);
-                fCaptureRGB = nullptr;
-                release();
-            }
-        }
+        AppleCLCD *expected = nullptr;
+        retain();
+        if (!__atomic_compare_exchange_n(&capturePanel, &expected, this, false,
+                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) release();
+        else IOLog("HOUJI FB: capture armed for %ux%u, buffer allocated on the first request\n", fWidth, fHeight);
+    } else if (shot == 1) {
+        IOLog("HOUJI FB: capture disabled, %ux%u stride %u is not the %ux%u capture geometry\n",
+              fWidth, fHeight, fRowBytes, NX_SHOT_WIDTH, NX_SHOT_HEIGHT);
     }
 	registerService();
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
