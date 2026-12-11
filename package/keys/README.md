@@ -108,3 +108,22 @@ there is nothing to catch a tap that is over before a sample starts. A normal
 side-button tap is 100-300 ms, which the period covers; a deliberate flick is
 not. The period is in the startup line as "tick 100 ms", so a capture shows which
 cadence was running.
+
+## What an injected key has to look like
+
+Delivery is necessary and not sufficient. iOS routes a key by the usage page and
+usage carried in the event, so a volume key sent on the Generic Desktop page is
+delivered successfully and does nothing. The injector in package/hid builds every
+event on kHIDPage_Consumer and passes its edge argument straight through, and its
+usages[] table is indexed by the key code the sampler passes:
+
+| key | usage | value |
+| --- | --- | --- |
+| 0 power | kHIDUsage_Csmr_Power | 0x30 |
+| 1 volume up | kHIDUsage_Csmr_VolumeIncrement | 0xE9 |
+| 2 volume down | kHIDUsage_Csmr_VolumeDecrement | 0xEA |
+| 3 home | kHIDUsage_Csmr_Menu | 0x40 |
+
+scripts/nx769j-hid-events.py reads that table from the injector and the kKey*
+constants from the sampler and prints the agreement, so a swapped code or a wrong
+page is a failing check instead of a key that silently does the wrong thing.
