@@ -49,3 +49,31 @@ The next kernel skips absent CPU processor registrations and takes a baseline wh
 With signed media binding enabled, the 20F66 kernel looks up the mounted OS device and its authenticated NativeUfs provider. The board dropped the older fallback that accepted a read-only mount after the Apple root-auth ioctl failed. A separate SystemOS mount at `/private/preboot` succeeded in the `d8b8c2a1` trial. Dyld still terminated PID 1 with a missing shared cache. Its 40,321-byte CDC capture has SHA-256 `43c93bef55deb401fa1cc6a9aa8dceaef11b047b64460385605ed255287175fc`.
 
 The next build mounted the authenticated SystemOS volume as a read-only union on `/` before running PID 1. Firehose verified the full `boot_a` image `dd3a36a8e0fd5c35823583007ad353caa297c1a536bd2006eeae711ac3d97d81`. COM7 recorded the OS mount on `disk3s1`, `SydneyF20F66.D22D221SystemCryptex` on `disk1s1`, `launchd` running boot tasks and `FIPSPOST_USER` reporting all tests passed. The iOS `keybagd` process (PID 11) failed to load its system bag, logged `Could not save value:e00002c7` and requested recovery. The log ends during OS unmount. The capture contains 48,830 bytes with SHA-256 `d6a91acc76534578d0aed3e84b4bcae02331064cff482937edfaead949324e2b`. A dedicated writable iOS Data volume, successful keybag initialization and the SpringBoard lock screen are still open checkpoints. Android `userdata` was outside every programmed extent.
+
+## Writable Data candidate for the dedicated partition
+
+The reference checkout at `841a86a` records a 20F66 lock screen on November 4 and Goodix input on the lock and home screens on November 5. Its earlier `aks`, `data` and `persist` runs distinguish a responding keystore, a writable `/private/var`, and sufficient space for SpringBoard. Its `display` run also reports a watchdog restart despite the launchd override. On this handset the last CDC capture still ends after `keybagd` requests recovery. [Reference panel observations](https://github.com/xwsjjctz/UniXNU-NX769J/blob/841a86ace1caa36c0528fbf6133df36acc41b516/docs/DEVICE-EVIDENCE.md#L143-L162)
+
+On macOS, build a 4096 MiB seed from the read-only 20F66 OS volume using `scripts/build-data-seed.py --size-mib 4096 --disable-job com.apple.watchdogd`. Apply UniXNU's `scripts/seed-data-skip-setup.py` to that seed with `--build=20F66 --no-auto-dim`. The reference preference editor mounts with ownership disabled. In the resulting seed, a remount with owners enabled found the launchd override at UID 501. To restore owners from the original OS and write a new packed image, run the following on the build Mac. `--source` is the edited packed seed. `--os-image` is the OS member from the IPSW.
+
+```sh
+sudo python3 scripts/build-owned-data-seed.py \
+  --unixnu ../UniXNU --os-image 096-04088-077.dmg \
+  --source lockscreen.dbr --output owner-final.dbr
+```
+
+The final packed seed expands to 4 GiB. A read-only remount of the reconstructed bytes found Data UUID `69971F45-B35F-4712-9051-376F36B9DDBC`, `keybags`, `mobile/tmp`, `run`, and `containers/Shared/SystemGroup`. The launchd override was owned by `0:0`, the mobile preference file by `501:501`. `LastSystemVersion` was `20F66`. Each new APFS seed has its own volume UUID. Build the kernel with the UUID measured from its seed.
+
+| Host artifact or input | SHA-256 |
+| --- | --- |
+| 20F66 OS DMG | `64354ba3475d3c34d6fc531f75585a7b24af0fdb7a3a8a2bdf95c7f351a3f290` |
+| Final Data DBR, 1,458,320 bytes | `09ec91c102655901cf43e05b191de6bf63cd7d0ffe340ae52dbae2bd6e2605dd` |
+| Reconstructed raw APFS container | `555c7b598c24ee8e5f7536c51d3b874bfdc7bf7b37ddaa02a157040b46c06341` |
+| 20F66 kernel with RamBlock and authenticated boot manifest | `26ad33ed3e0e952f91f2fbcde115673c08966e44d4ad38caf58cb789ed3c7051` |
+| Power-on FAT, 67,108,864 bytes | `e9468ede3b92781e9af6458ea15f603012f5c071b6f54ba7c60071174f29865c` |
+
+The experimental kernel was relinked from the signed-root handset build using the Mac compile records. `IOKitBSDInit` publishes the authenticated boot manifest. `kern_exec` selects the seed by UUID, and `KernelConfigTables` publishes the RamBlock personality. The catalog RamBlock revision `00a6e5d` failed to link on XNU 8796 at `ml_static_mfree_prepare`. The candidate uses `8732b3e436a65132ffaa82e8ad3e402aab669e60`. The only source difference from the catalog revision is 13 lines for optional release of the loader's copy. The existing OS and SystemOS policies and trust cache were retained.
+
+The FAT contains the seed at `EFI/UniXNU/Payloads/scratch-data.img`. The menu supplies it as `initrd`, and the ADT reserves a 16-byte `PackedRAMDisk` property in `/chosen/memory-map`. This ShengUfs build reads `data-persist=2`. Its default 1024 MiB tail reservation puts the expected overlay at LUN 0 LBAs 122691295 through 123739903, within `unixnu`. This is calculated geometry. The extent still needs inspection and first-time initialization before writable use. The ordinary menu omits `data-reset` so subsequent boots can resume a matching overlay. RamBlock matches this seed using the `SHNGSEED2` identity `a332d7a8e920f54045d3ebede2fba43127392fa72bc503a2410230cb6541c01b`.
+
+The QEMU fixture used a copy of the candidate FAT with its EFI test drivers. The selector chose UniXNU after eight seconds and DarwinBoot reached `inputs validated; exiting boot services`. The device deployment boundary is earlier. Inspection of the FD inside the `dd3a36a8` handset readback found `Nx769jPowerOnFatDxe`, `DiskIoDxe` and `Fat`. The block driver publishes the in-memory FAT from the A-slot boot bundle. The FD has no UFS or GPT partition driver. The installed menu loads its kernel from this embedded volume. A supported way to deliver the candidate through RAM or the dedicated partition is still required for a handset trial under the Android partition constraint. Device acceptance requires a read-write mount of the measured Data UUID, keybag initialization, backboardd frame swaps and an observed SpringBoard lock screen.
