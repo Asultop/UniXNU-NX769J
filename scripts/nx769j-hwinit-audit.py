@@ -95,8 +95,26 @@ def a7xx_writes(text):
     return names
 
 
-def port_text():
-    return '\n'.join(path.read_text(errors='replace') for path in sorted(SOURCES.glob('*')) if path.is_file())
+def port_text(extra=()):
+    paths = [path for path in sorted(SOURCES.glob('*')) if path.is_file()]
+    for folder in extra:
+        paths.extend(sorted(path for path in Path(folder).glob('*')
+                            if path.is_file() and path.suffix in ('.cpp', '.h', '.mm')))
+    return '\n'.join(path.read_text(errors='replace') for path in paths)
+
+
+def split_sources(extra):
+    """(implementation, headers) text for each extra directory."""
+    code, heads = [port_text()], []
+    for folder in extra:
+        for path in sorted(Path(folder).glob('*')):
+            if not path.is_file():
+                continue
+            if path.suffix in ('.cpp', '.mm'):
+                code.append(path.read_text(errors='replace'))
+            elif path.suffix == '.h':
+                heads.append(path.read_text(errors='replace'))
+    return '\n'.join(code), '\n'.join(heads)
 
 
 def audit(text, sources):
@@ -135,6 +153,8 @@ def selftest():
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--selftest', action='store_true')
+    cli.add_argument('--also', action='append', default=[], metavar='DIR',
+                     help='also scan these directories, such as the pinned component sources')
     args = cli.parse_args()
     if args.selftest:
         selftest()
@@ -155,6 +175,16 @@ def main():
     print('hw_init writes parsed: %d' % len(names))
     print('absent from package/gpu: %d, reviewed: %d, unexplained: %d'
           % (len(rows), len(rows) - len(unexplained), len(unexplained)))
+    if args.also:
+        text = GPU.read_text(errors='replace')
+        wide, _ = audit(text, port_text(args.also))
+        # A header defines the constant, it does not write the register, so the
+        # two are counted apart: only implementation files write.
+        sources, headers = split_sources(args.also)
+        code, _ = audit(text, sources)
+        print('absent with %s: %d' % (', '.join(args.also), len(wide)))
+        print('written by their implementation: %d, only named in their headers: %d'
+              % (len(rows) - len(code), len(code) - len(wide)))
     return 0 if not unexplained else 1
 
 

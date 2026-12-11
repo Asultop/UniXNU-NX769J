@@ -229,7 +229,19 @@ absent from package/gpu: 44, reviewed: 44, unexplained: 0
 ```
 
 so a kernel pin that introduces a new a7xx write fails the check instead of
-waiting to be noticed. The reviewed absences are the ones a hand pass already
+waiting to be noticed. Passing `--also` scans another tree, which is how the
+component's own writes are accounted for:
+
+```
+absent with out/adreno740-full: 39
+written by their implementation: 4, only named in their headers: 1
+```
+
+Those four are `CP_RB_BASE`, `CP_RB_CNTL` (written twice in the kernel list) and
+`CP_RB_RPTR_ADDR`, all programmed by the component's ring attach through its
+`RingBase`/`RingControl` offsets. The single header-only name is
+`RBBM_SECVID_TRUST_CNTL`: a constant definition is not a write, so that one stays
+dispositioned to the zap path rather than counted as covered. The reviewed absences are the ones a hand pass already
 dispositioned: `CP_RB_BASE`/`CP_RB_CNTL`/`CP_RB_RPTR_ADDR` are written by the ring
 attach, `RBBM_SECVID_TRUST_CNTL` belongs to the zap path the port replaces with
 APRIV, and `CP_ROQ_THRESHOLDS_*` and `CP_MEM_POOL_SIZE` are skipped for a7xx by
