@@ -314,6 +314,25 @@ slaves that share a die. That is the next measurement: no register value for
 this board is written down anywhere in this repository, and the vendor UEFI tree
 that would have them is not part of the checkout.
 
+## The gauge, armed from boot
+
+Identification settled the pair on this board: ppid 0060, register a0, the shadow pair
+agreeing and the SRAM rule decoding the read as 78%. That answer was only reachable
+through `NX769J BATT auto 0060 a0`, so a boot with no console traffic left the
+published service at whatever the last typed reading set.
+
+`Nx769jBatteryBoot()` closes that. The CDC component calls it, weakly, as soon as it
+has printed its marker: the service starts and the periodic path arms the identified
+pair. A read that finds the SPMI window absent yet counts as a reject and retries on the
+next period, so a boot where the keys component registers later loses one period instead
+of the reading. `NX769J BATT auto off` and `NX769J BATT auto <ppid> <register>` still
+override the pair.
+
+The first capture after this change is expected to show the arming line with no typed
+command before it, then readings every two seconds. A capture that shows the arming line
+and a growing reject count means the pair is right and the window is not - which is a
+different failure from the pair being wrong.
+
 ## The gauge window
 
 A fuel gauge answers the batt-info registers at `0xa0` and shadows every value

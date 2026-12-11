@@ -833,6 +833,10 @@ scan(const char * args)
  * gauge reads as "N reject(s)" instead of a stale number. The charger fields keep
  * whatever the last typed reading set, because charger detection is a separate
  * input this path does not own. */
+/* The gauge this board answers at, from docs/PMIC-ARBITER.md: ppid 0060 r a0, the
+ * shadow pair agreed and the SRAM rule decoded the read as 78%. */
+#define NX769J_GAUGE_PPID     0x0060u
+#define NX769J_GAUGE_REGISTER 0xa0u
 static const uint32_t kAutoPeriodMs = 2000;
 static volatile uint32_t gAutoPpid, gAutoReg;
 static volatile bool gAutoRunning;
@@ -942,6 +946,22 @@ autoArm(uint32_t ppid, uint32_t reg)
 	thread_deallocate(thread);
 	IOLog("NX769J BATT auto: ppid %04x r %02x every %u ms\n",
 	    (unsigned) ppid, (unsigned) reg, kAutoPeriodMs);
+}
+
+/* Called once the console is alive. The pair is the one identification settled on, so
+ * the published service follows the cell from boot instead of from whatever the last
+ * typed reading set. A read that finds the SPMI window missing yet is counted as a
+ * reject and retried on the next period, so this does not depend on which component
+ * registers first. */
+extern "C" void
+Nx769jBatteryBoot(void)
+{
+	if (!Nx769jBatteryStart()) {
+		return;
+	}
+	if (!gAutoRunning) {
+		autoArm(NX769J_GAUGE_PPID, NX769J_GAUGE_REGISTER);
+	}
 }
 
 extern "C" void

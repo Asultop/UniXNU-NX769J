@@ -32,6 +32,7 @@ extern void nx769j_spmi_command(const char *line);
 /* The battery service owns its own console grammar; the weak reference keeps this
  * archive independent of whether it is linked. */
 extern void Nx769jBatteryCommand(const char *line) __attribute__((weak));
+extern void Nx769jBatteryBoot(void) __attribute__((weak));
 static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
@@ -905,6 +906,12 @@ void nx769j_cdc_start(void)
     }
     static const char marker[] = "NX769J XNU 20F66 kernel_bootstrap_thread irqs on\r\n";
     nx769j_cdc_console(marker, sizeof(marker) - 1);
+    /* The gauge's address was identified on this board, so the battery path can arm
+     * without a typed command. Weak, because a build without the battery component
+     * still has to enumerate. */
+    if (Nx769jBatteryBoot != NULL) {
+        Nx769jBatteryBoot();
+    }
     /* Service EP0 before AMFI can park this CPU. Hand over to the worker once
      * the host has consumed the marker or the twelve-second window expires. */
     log_enumeration("poll begin");
