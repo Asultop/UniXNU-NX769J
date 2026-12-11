@@ -66,7 +66,11 @@ ARBITER = re.compile(r"NX769J SPMI api (\d+) ppid ([0-9a-f]{4}) owner (\d+)")
 
 
 def sweep_section(text):
-    """Whether one boot swept the whole PMIC bus.
+    """Whether one boot swept the whole PMIC bus, counting mapped APIDs.
+
+    A PPID can answer on more than one APID, so this counts APIDs the same way
+    the sweep header does; unique peripherals are a deduplicated view of the
+    same map and are not comparable to a sweep count.
 
     The arbiter map states how many peripherals each slave has; the sweep states
     what it actually walked. A slave in the map without a 0x00 and a 0xa0 window,
@@ -85,7 +89,7 @@ def sweep_section(text):
     out, gaps = [], []
     for slave in sorted(mapped):
         have = sorted(first for (s, first) in swept if s == slave)
-        out.append("slave %d: %d mapped, swept %s" % (slave, mapped[slave],
+        out.append("slave %d: %d mapped APID(s), swept %s" % (slave, mapped[slave],
                    " and ".join("%d at 0x%02x" % (swept[(slave, f)][1], f) for f in have)
                    or "nothing"))
         for first in (0x00, 0xA0):
@@ -177,7 +181,7 @@ def selftest():
     whole = partial + ('NX769J SPMI sweep slave 1 first 00 count 32: 1 mapped peripherals\n'
                        'NX769J SPMI sweep slave 1 first a0 count 32: 1 mapped peripherals\n')
     covered = '\n'.join(sweep_section(whole))
-    assert 'slave 1: 1 mapped, swept 1 at 0x00 and 1 at 0xa0' in covered, covered
+    assert 'slave 1: 1 mapped APID(s), swept 1 at 0x00 and 1 at 0xa0' in covered, covered
     assert 'covers every mapped peripheral' in covered, covered
     short = ('NX769J SPMI api 533 ppid 0013 owner 0\n'
              'NX769J SPMI api 534 ppid 0014 owner 0\n'

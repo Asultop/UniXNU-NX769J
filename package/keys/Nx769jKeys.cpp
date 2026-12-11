@@ -552,7 +552,10 @@ nx769j_spmi_power_probe(void)
 	 * probe used to guess at, and scripts/nx769j-spmi-scan.py ranks what came
 	 * back. */
 	if (mode >= 4) {
-		for (uint32_t slave = 0; slave < 8; slave++) {
+		/* Sixteen, not eight: the arbiter on this board reports slave 14, and a
+		 * captured map shows peripherals on 8, 10, 12, 13 and 14. Stopping at 7
+		 * would have walked half the bus and called it complete. */
+		for (uint32_t slave = 0; slave < 16; slave++) {
 			nx769j_spmi_sweep(slave, 0, 0x20);
 			nx769j_spmi_sweep(slave, 0xa0, 0x20);
 		}

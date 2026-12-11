@@ -45,8 +45,12 @@ both, including the `0x4000` count that reads 2.000 V one way and 4.000 V the
 other.
 
 `nx769j-spmi=4` sweeps the whole bus instead of three PMICs: every mapped
-peripheral of slaves 0 to 7, first at `0x00` for the part number and then at
+peripheral of slaves 0 to 15, first at `0x00` for the part number and then at
 `0xa0` for the function window a gauge or charger keeps its measurements in.
+Sixteen, not eight: the captured map below lists slave 14, and stopping at 7
+would have walked half the bus and reported it as complete. The first version of
+this probe did exactly that, which is why the capture report now cross-checks the
+sweep against the map instead of trusting the sweep's own claim of success.
 `scripts/nx769j-spmi-scan.py CAPTURE` ranks the result with the gauge rule, so a
 single boot names the block instead of a guess per flash. It reports a shadow
 copy once, under the register it shadows, and treats a zero shadow address as
@@ -73,19 +77,26 @@ hardware one. `--selftest` pins the gap, the short walk and the coverage.
 
 ## What the handset reports
 
-Captured from `NX769J SPMI` lines of the boot console on boot_a `ac3d1573`
-(2026-12-11), deduplicated:
+Captured from the `NX769J SPMI` lines of
+`out/power-on/xnu-first/lockscreen/panel-observation/shot/capture/spmi-id-1/console.bin`
+(boot_a `ac3d1573`, 2026-12-11). A PPID can answer on more than one APID, so both
+counts are given: the map lines a sweep has to walk, and the unique peripherals
+behind them.
 
-| Slave | Peripherals |
-| --- | --- |
-| 0 | 148 |
-| 1 | 73 |
-| 2, 3, 4, 6 | 49 each, identical sets |
-| 7 | 58 |
-| 8 | 57 |
-| 10 | 26 |
-| 12, 13 | 19 each, identical sets |
-| 14 | 1 |
+| Slave | Mapped APIDs | Unique PPIDs |
+| --- | --- | --- |
+| 0 | 334 | 148 |
+| 1 | 156 | 73 |
+| 2 | 100 | 49 |
+| 3 | 98 | 49 |
+| 4 | 98 | 49 |
+| 6 | 100 | 49 |
+| 7 | 164 | 58 |
+| 8 | 116 | 57 |
+| 10 | 52 | 26 |
+| 12 | 38 | 19 |
+| 13 | 38 | 19 |
+| 14 | 2 | 1 |
 
 Slaves 2, 3, 4 and 6 report the same 49 peripheral addresses, which is the
 signature of identical PMIC dies (the two PM8550s, the PM8010s and the PMK8550
