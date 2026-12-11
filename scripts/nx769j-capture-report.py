@@ -42,6 +42,17 @@ CP_BITS = ((0, 'opcode error'), (1, 'ucode error'), (2, 'hardware fault'),
            (16, 'BV register protection'), (17, 'BV illegal instruction'))
 
 
+# RBBM_STATUS (0x0210) from the same XML. The two low bits are AHB masters and
+# bit 2 is the CP core, so 00000003 reads as both AHB masters waiting with the CP
+# core idle - a transaction in flight that is not the CP computing.
+RBBM_BITS = ((0, 'CX AHB master busy'), (1, 'CP AHB master busy'), (2, 'CP busy'),
+             (3, 'GFX DBGC busy'), (4, 'VBIF busy'), (5, 'TSE busy'), (6, 'RAS busy'),
+             (7, 'RB busy'), (8, 'CCU busy'), (9, 'A2D busy'), (10, 'LRZ busy'),
+             (11, 'COM/DCOM busy'), (12, 'PC dcall busy'), (13, 'PC/VSD busy'),
+             (14, 'tessellator busy'), (15, 'VFD busy'), (16, 'VPC busy'),
+             (17, 'UCHE busy'), (18, 'SP busy'), (19, 'TPL1 busy'), (20, 'VSC busy'),
+             (21, 'HLSQ busy'), (22, 'GPU busy ignoring CP AHB'), (23, 'GPU busy ignoring AHB'))
+
 def register_names():
     spec = importlib.util.spec_from_file_location('nx769j_gpu_regs', ROOT / 'scripts' / 'nx769j-gpu-regs.py')
     module = importlib.util.module_from_spec(spec)
@@ -122,6 +133,12 @@ def gpu_section(text):
         else:
             said = 'no bit set'
         out.append('RBBM_STATUS %s INT %s cp-int %s -> %s' % (rbbm, int0, cp, said))
+        rbbm_bits = int(rbbm, 16)
+        busy = [name for bit, name in RBBM_BITS if rbbm_bits & (1 << bit)]
+        out.append('  RBBM_STATUS %s -> %s' % (rbbm, ', '.join(busy) or 'no busy bit set'))
+        if not (rbbm_bits & 4) and (rbbm_bits & 3):
+            out.append('  the CP core is idle while its AHB masters are busy: '
+                       'a transaction is in flight, so this is not the CP computing')
         if bits & 1:
             if selector is None:
                 out.append('  SQE stat word %s: the capture carries no selector, so the word is not proven to be '
@@ -445,6 +462,14 @@ def selftest():
     assert 'ring 8192 B, block 32 B' in good, good
     lines = gpu_section(SAMPLE)
     joined = '\n'.join(lines)
+    # RBBM_STATUS bit 2 is the CP core and bits 0/1 are its AHB masters, so the
+    # sample's 00000003 is an AHB transaction with the CP core idle, not a busy CP.
+    assert 'CX AHB master busy' in joined and 'CP AHB master busy' in joined, joined
+    assert 'the CP core is idle while its AHB masters are busy' in joined, joined
+    idle = '\n'.join(gpu_section(SAMPLE.replace('RBBM_STATUS 00000003', 'RBBM_STATUS 00000000')))
+    assert 'no busy bit set' in idle and 'AHB masters are busy' not in idle, idle
+    core = '\n'.join(gpu_section(SAMPLE.replace('RBBM_STATUS 00000003', 'RBBM_STATUS 00000004')))
+    assert 'CP busy' in core and 'AHB masters are busy' not in core, core
     assert 'cp-int 00005' in joined and 'opcode error' in joined and 'hardware fault' in joined, joined
     # The word is named as the offending opcode only when the selector says so.
     line = ("NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "

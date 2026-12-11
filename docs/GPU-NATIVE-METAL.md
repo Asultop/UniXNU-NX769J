@@ -524,6 +524,18 @@ bit 27 is the consistent choice. It also gives `shadow 00000000` a meaning: with
 bit clear the CP maintains the read pointer shadow, so a zero shadow says it never
 consumed a packet, which is what a stop on the first submission looks like.
 
+**The other half of the stop.** `RBBM_STATUS` says what the blocks were doing when
+the CP stopped, and every capture carries it twice over: once at each step boundary
+and once in the exec line. It was never decoded. Bits 0 and 1 are the two AHB
+masters and bit 2 is the CP core, so the `00000003` this board reports reads as
+both AHB masters waiting with the CP core idle - a transaction in flight, not the CP
+computing. That is a different failure from an opcode the CP rejected, and the report
+now says which of the two it is looking at instead of printing the bare word.
+
+Still a step behind, deliberately: the assertion is about what the bits mean, not
+about why a transaction is stuck. Naming that needs the address the CP was reaching
+for, which no register in the capture carries.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
