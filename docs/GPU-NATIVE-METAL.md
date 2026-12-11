@@ -211,6 +211,26 @@ The port now appends it and prints `pwrup list: 17 registers`, and
 `scripts/nx769j-pwrup-list.py` prints both counts plus the a7xx-only name, so the
 next capture shows whether the seventeenth entry survives `CP_ME_INIT`.
 
+**Seven constants, one authority each.** A wrong value in `hw_init` is silent: the
+GPU accepts it and misbehaves later. Each of these has an authority in the pinned
+tree, and `scripts/nx769j-gpu-const.py` compares them:
+
+```
+cache_ways  0x0000800000 0x0000800000 agree    UCHE_CACHE_WAYS BIT(23)
+gbif_gx     0x00010240e0 0x00010240e0 agree    UCHE_GBIF_GX_CONFIG, a7xx
+gbif_qos    0x0002120212 0x0002120212 agree    RBBM_GBIF_CLIENT_QOS_CNTL, a7xx
+gbif_side   0x0000071620 0x0000071620 agree    GBIF_QSB_SIDE0..3
+range_min   0x0001000000 0x0001000000 agree    gmem_range_min, a740 family SZ_16M
+trap        0x1fffffffff000 0x1fffffffff000 agree  adreno_gpu->uche_trap_base
+range_max   0x00012fffff 0x00012fffff agree     16 MiB + 3 MiB - 1
+constants compared: 7, differ: 0
+```
+
+The last row is derived rather than literal on both sides: the catalog entry whose
+chip id the board reports (`0x43051401`) has `.gmem = 3 * SZ_1M`, so the range max
+is that min plus 3 MiB minus one. The check exits non-zero when a kernel pin moves
+any of the seven, which is the failure mode worth catching before a boot.
+
 **The GBIF QSB sides were never started.** The a7xx `hw_init` writes
 `GBIF_QSB_SIDE0..3` to `0x00071620` before the GBIF client QOS value; the port
 wrote the QOS alone. Both are now written in that order, so the four sides reach

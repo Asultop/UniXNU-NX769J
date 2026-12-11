@@ -25,6 +25,7 @@ CHECKS = [
     ('milestones', ['nx769j-milestone.py', '--selftest']),
     ('iogpu abi', ['nx769j-iogpu-abi.py', '--selftest']),
     ('adrenometal abi', ['nx769j-adrenometal-abi.py', '--selftest']),
+    ('gpu constants', ['nx769j-gpu-const.py']),
     ('iogpu measure', ['nx769j-iogpu-measure.py', '--selftest']),
     ('rehearse', ['nx769j-rehearse.py', '--selftest']),
     ('capture', ['nx769j-capture.py', '--selftest']),
