@@ -216,11 +216,24 @@ next capture shows whether the seventeenth entry survives `CP_ME_INIT`.
 wrote the QOS alone. Both are now written in that order, so the four sides reach
 the state the firmware-side handshake expects.
 
-The method is worth keeping: the pinned `a6xx_gpu.c` is the authority for what an
-a7xx GPU needs, and comparing its a7xx-gated writes with `package/gpu` by register
-name found both this gap and the short power-up list. Two writes that look like
-gaps are correct omissions: `CP_ROQ_THRESHOLDS_*` and `CP_MEM_POOL_SIZE` are
-explicitly skipped for a7xx.
+The method is worth keeping, so it is now a check:
+`scripts/nx769j-hwinit-audit.py` parses the pinned `hw_init` — 86 register
+writes — and compares the names with `package/gpu`. It understands two things a
+plain name diff gets wrong: a negated generation test selects the generations that
+are *not* a7xx, and the function ends at the first brace in column 0. Every write
+that is absent still has a reason recorded in the script, and the run ends with
+
+```
+hw_init writes parsed: 86
+absent from package/gpu: 44, reviewed: 44, unexplained: 0
+```
+
+so a kernel pin that introduces a new a7xx write fails the check instead of
+waiting to be noticed. The reviewed absences are the ones a hand pass already
+dispositioned: `CP_RB_BASE`/`CP_RB_CNTL`/`CP_RB_RPTR_ADDR` are written by the ring
+attach, `RBBM_SECVID_TRUST_CNTL` belongs to the zap path the port replaces with
+APRIV, and `CP_ROQ_THRESHOLDS_*` and `CP_MEM_POOL_SIZE` are skipped for a7xx by
+their own branch.
 
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
