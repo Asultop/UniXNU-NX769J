@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run every power-side check that does not need the handset.
 
-The four scripts below decide whether a capture means anything: the report ranks
-the gauge and checks the sweep coverage, the scanner ranks what the sweep found,
-the decoder owns the register rule and the boot driver owns the console order.
+The scripts below decide whether a capture means anything: the report ranks the
+gauge and checks the sweep coverage, the scanner ranks what the sweep found, the
+decoder owns the register rule, the boot driver owns the console order and the
+milestone checker turns one capture into a verdict per porting step.
 running them together is the gate before a hardware round, because a capture read
 through a broken checker produces a confident wrong answer.
 
@@ -21,6 +22,7 @@ CHECKS = [
     ('decoder', ['nx769j-batt-decode.py', '--selftest']),
     ('rule agreement', ['nx769j-batt-rule-agree.py']),
     ('boot capture', ['nx769j-boot-capture.py', '--selftest']),
+    ('milestones', ['nx769j-milestone.py', '--selftest']),
 ]
 
 

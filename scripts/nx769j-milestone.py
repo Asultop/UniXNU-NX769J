@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""One boot capture, one verdict per porting milestone.
+
+The capture report prints what the capture contains; this script says what that
+means for the order the port is being brought up in, so a boot either advances a
+milestone or names the reason it did not.
+
+Usage: nx769j-milestone.py CAPTURE   |   --selftest
+"""
+import argparse
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SHOT_FRAME = re.compile(r"NX769J SHOT1 ")
+SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
+
+
+def report_module():
+    path = HERE / "nx769j-capture-report.py"
+    spec = importlib.util.spec_from_file_location("capture_report", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def verdicts(text):
+    report = report_module()
+    out = []
+
+    frames = len(SHOT_FRAME.findall(text))
+    refused = len(SHOT_REFUSED.findall(text))
+    if frames and not refused:
+        out.append(("cdc frames", "PASS", "%d frame(s), no refusal" % frames))
+    elif frames:
+        out.append(("cdc frames", "PARTIAL", "%d frame(s) and %d refusal(s)" % (frames, refused)))
+    elif refused:
+        out.append(("cdc frames", "FAIL", "%d refusal(s) and no frame" % refused))
+    else:
+        out.append(("cdc frames", "FAIL", "no SHOT traffic in the capture"))
+
+    keys = "\n".join(report.keys_section(text))
+    if "presses:" in keys and "none in this capture" not in keys:
+        out.append(("side keys", "PASS", keys.splitlines()[0].replace("presses: ", "")))
+    elif "the delivery path works" in keys:
+        out.append(("side keys", "PARTIAL", "the boot self test was delivered and nothing was pressed"))
+    elif "refused the edge" in keys:
+        out.append(("side keys", "FAIL", "the button service refused the self test edge"))
+    else:
+        out.append(("side keys", "FAIL", "no key line in the capture"))
+
+    gauge = "\n".join(report.gauge_section(text, 1))
+    sweep = "\n".join(report.sweep_section(text))
+    if "gauge candidate: ppid" in gauge and "gauge candidate: none" not in gauge:
+        out.append(("power gauge", "PASS", gauge.splitlines()[-1].replace("gauge candidate: ", "")))
+    elif "gaps:" in sweep:
+        out.append(("power gauge", "FAIL", "incomplete sweep: " + sweep.split("gaps: ", 1)[1]))
+    else:
+        out.append(("power gauge", "FAIL", "the sweep covered the bus and no window ranks as the gauge"))
+
+    gpu = "\n".join(report.gpu_section(text))
+    ring = "\n".join(report.ring_decode(text, 0x67))
+    if "desync at" in ring:
+        out.append(("gpu stream", "FAIL", "lost alignment: " + ring.split("desync at ", 1)[1].splitlines()[0]))
+    elif "overruns the window" in ring:
+        out.append(("gpu stream", "PARTIAL", "window too short: " +
+                    ring.split("overruns the window", 1)[1].splitlines()[0].strip()))
+    elif "opcode error" in gpu and "the CP refused this packet" in ring:
+        out.append(("gpu stream", "PASS", "the stop point names the packet the CP refused"))
+    elif "no NX769J GPU exec line" in gpu:
+        out.append(("gpu stream", "FAIL", "no execution line: the GPU path reached no ring"))
+    else:
+        out.append(("gpu stream", "PARTIAL", "no ring window in the capture"))
+    return out
+
+
+def render(rows):
+    width = max(len(name) for name, _state, _why in rows)
+    lines = []
+    for name, state, why in rows:
+        lines.append("  %s  %-7s %s" % (name.ljust(width), state, why))
+    counts = {}
+    for _name, state, _why in rows:
+        counts[state] = counts.get(state, 0) + 1
+    lines.append("summary: " + ", ".join("%d %s" % (n, s.lower()) for s, n in sorted(counts.items())))
+    return "\n".join(lines)
+
+
+FULL = ("NX769J SHOT1 00000010\n"
+        "NX769J KEYS power down\n"
+        "NX769J KEYS pon 00 gpio 01 events 2 faults 0 worst 101 ms delivered 2 refused 0\n"
+        "NX769J SPMI api 533 ppid 0013 owner 0\n"
+        "NX769J SPMI api 559 ppid 0060 owner 0\n"
+        "NX769J SPMI sweep slave 0 first 00 count 32: 2 mapped peripherals\n"
+        "NX769J SPMI sweep slave 0 first a0 count 32: 2 mapped peripherals\n"
+        "NX769J SPMI p 0060 r a0: 00 40 00 00 00 00 00 40 00 00 00 00 00 00\n"
+        "NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "
+        "opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n"
+        "NX769J GPU pm4 header 70660001 word 00000000\n"
+        "NX769J GPU ring base 11c words 8: "
+        + " ".join(["00000000"] * 4 + ["70670000"] + ["00000000"] * 3) + "\n")
+
+
+def selftest():
+    rows = {name: state for name, state, _why in verdicts(FULL)}
+    assert rows["cdc frames"] == "PASS", rows
+    assert rows["side keys"] == "PASS", rows
+    assert rows["power gauge"] == "PASS", rows
+    assert rows["gpu stream"] == "PASS", rows
+    quiet = FULL.replace("NX769J SHOT1 00000010\n", "")
+    rows = {name: state for name, state, _why in verdicts(quiet)}
+    assert rows["cdc frames"] == "FAIL", rows
+    lost = FULL.replace(" ".join(["00000000"] * 4 + ["70670000"] + ["00000000"] * 3),
+                        " ".join(["00000000"] * 4 + ["70660001", "12345678", "deadbeef", "00000000"]))
+    rows = {name: (state, why) for name, state, why in verdicts(lost)}
+    assert rows["gpu stream"][0] == "FAIL" and "[6]" in rows["gpu stream"][1], rows
+    print("selftest ok")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("capture", nargs="?", type=Path)
+    cli.add_argument("--selftest", action="store_true")
+    args = cli.parse_args()
+    if args.selftest:
+        selftest()
+        return 0
+    text = args.capture.read_text(errors="replace") if args.capture else sys.stdin.read()
+    print(render(verdicts(text)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -100,6 +100,21 @@ compares the scales, the plausibility window and the shadow offset between the
 kernel and `scripts/nx769j-batt-decode.py`, because one rule written twice drifts
 unless something compares the numbers.
 
+## One capture, a verdict per milestone
+
+`scripts/nx769j-milestone.py CAPTURE` reads the same capture and says what it
+proves for the porting order, so a boot either advances a step or names why it
+did not:
+
+    cdc frames   PASS    1 frame(s), no refusal
+    side keys    PARTIAL the boot self test was delivered and nothing was pressed
+    power gauge  PASS    ppid 0060 r a0, sram decoder
+    gpu stream   FAIL    lost alignment: [6] word deadbeef: ...
+
+A sweep that covered the bus but ranks nothing is a different verdict from a sweep
+with gaps, and a refused key edge is different from a missing key line. The gate
+runs its self test with the other six checks.
+
 ## What the handset reports
 
 Captured from the `NX769J SPMI` lines of
