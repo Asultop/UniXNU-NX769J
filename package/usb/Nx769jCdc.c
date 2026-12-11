@@ -359,7 +359,7 @@ static void log_enumeration(const char *phase)
            last_setup, state.active_endpoints, state.failed);
 }
 
-/* Only the normal worker interprets SHOT. Panic still accepts only EDL. */
+/* Only the current DWC3 poll owner accesses the wire state. */
 #include "Nx769jShotWire.h"
 #define SHOT_PREFIX "NX769J SHOT1 "
 static uint8_t shot_record[NX_SHOT_RECORD_MAX]; /* lives until IN completion */
@@ -369,8 +369,16 @@ struct shot_state {
     enum shot_phase phase;
     unsigned used, discard, generation, offset;
     uint64_t overflow, progress, last_request;
-    uint8_t *rgb;
+    const uint8_t *rgb;
 };
+static struct shot_state shot;
+
+static void shot_cancel(struct shot_state *s)
+{
+    if (s->phase != SHOT_IDLE) nx769j_shot_release();
+    s->phase = SHOT_IDLE;
+    s->rgb = NULL;
+}
 
 static void shot_byte(struct shot_state *s, uint8_t c)
 {
@@ -391,31 +399,37 @@ static void shot_byte(struct shot_state *s, uint8_t c)
     __builtin_memcpy(s->token, token, 8);
     s->last_request = s->progress = now;
     s->offset = 0;
-    s->phase = SHOT_REQUESTED; /* capture outside the USB ownership section */
+    s->phase = nx769j_shot_request() ? SHOT_REQUESTED : SHOT_SENDING;
 }
 
-static void shot_poll(struct shot_state *s)
+static void shot_session(struct shot_state *s)
 {
     unsigned generation = dwc3_rx_generation(dev);
     uint64_t overflow = dwc3_rx_overflow(dev);
-    uint8_t bytes[64];
     if (!dwc3_ready(dev) || generation != s->generation || overflow != s->overflow) {
-        s->phase = SHOT_IDLE;
+        shot_cancel(s);
         s->used = 0;
         s->discard = overflow != s->overflow;
         s->generation = generation;
         s->overflow = overflow;
     }
+}
+
+static void shot_send(struct shot_state *s)
+{
     if (!dwc3_ready(dev)) return;
-    size_t n = dwc3_read(dev, bytes, sizeof(bytes));
-    for (size_t i = 0; i < n; ++i) shot_byte(s, bytes[i]);
+    if (s->phase == SHOT_REQUESTED) {
+        s->rgb = nx769j_shot_result();
+        if (!s->rgb && counter_ticks() - s->progress < 2 * counter_hz) return;
+        s->phase = SHOT_SENDING; /* NOTREADY if the display worker never ran */
+    }
     if (s->phase != SHOT_SENDING) return;
-    if (counter_ticks() - s->progress > 15 * counter_hz) { s->phase = SHOT_IDLE; return; }
+    if (counter_ticks() - s->progress > 15 * counter_hz) { shot_cancel(s); return; }
     if (dwc3_session_pending(dev)) return;
     if (!s->rgb) {
         int h = snprintf((char *)shot_record, sizeof(shot_record), "\r\nNXSHOT1 %s NOTREADY\r\n", s->token);
         dwc3_session_offer(dev, shot_record, (size_t)h);
-        s->phase = SHOT_IDLE;
+        shot_cancel(s);
         return;
     }
     unsigned len = NX_SHOT_BYTES - s->offset;
@@ -425,29 +439,26 @@ static void shot_poll(struct shot_state *s)
     if (dwc3_session_offer(dev, shot_record, size)) {
         s->offset += len;
         s->progress = counter_ticks();
-        if (s->offset == NX_SHOT_BYTES) s->phase = SHOT_IDLE;
+        if (s->offset == NX_SHOT_BYTES) shot_cancel(s);
     }
 }
 
 static void worker(void *unused, wait_result_t result)
 {
-    struct shot_state shot = {0};
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
             if (poll_console() < 0) __atomic_store_n(&active, 0, __ATOMIC_RELEASE);
-            else if (shot_enabled && !__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE)) shot_poll(&shot);
+            else if (shot_enabled && !__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE)) {
+                uint8_t bytes[64];
+                shot_session(&shot);
+                size_t n = dwc3_read(dev, bytes, sizeof(bytes));
+                for (size_t i = 0; i < n; ++i) shot_byte(&shot, bytes[i]);
+                shot_send(&shot);
+            }
             __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
-        }
-        if (shot.phase == SHOT_REQUESTED) {
-            shot.rgb = nx769j_copy_panel_rgb();
-            shot.phase = SHOT_SENDING;
-        } else if ((shot.phase == SHOT_IDLE || __atomic_load_n(&panic_length, __ATOMIC_ACQUIRE)) && shot.rgb) {
-            IOFreeData(shot.rgb, NX_SHOT_BYTES);
-            shot.rgb = NULL;
         }
         IOSleep(2);
     }
-    if (shot.rgb) IOFreeData(shot.rgb, NX_SHOT_BYTES);
     thread_terminate(current_thread());
 }
 
@@ -499,7 +510,7 @@ static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, 
 }
 
 /* Called with exclusive controller ownership. USB reset, DTR drop or lost
- * bytes invalidate the exchange. The panic interpreter never accepts screenshot requests. */
+ * bytes invalidate the exchange. EDL takes priority over an opt-in display request. */
 static void panic_edl_console(void)
 {
     struct nx_edl_input input = {0};
@@ -507,8 +518,10 @@ static void panic_edl_console(void)
     uint32_t generation = dwc3_rx_generation(dev);
     uint64_t overflow = dwc3_rx_overflow(dev), offered = 0;
     int pending = 0;
+    if (shot_enabled) { shot_cancel(&shot); shot.used = shot.discard = 0; }
     while (dwc3_read(dev, bytes, sizeof(bytes))) {} /* Discard pre-panic data. */
     while (poll_console() >= 0) {
+        if (shot_enabled) shot_session(&shot);
         if (!dwc3_ready(dev) || generation != dwc3_rx_generation(dev) || overflow != dwc3_rx_overflow(dev)) {
             input = (struct nx_edl_input){0};
             pending = 0;
@@ -525,8 +538,10 @@ static void panic_edl_console(void)
             if (input.challenge && counter_ticks() - offered > counter_hz * 15) input.challenge = 0;
             size_t count = dwc3_read(dev, bytes, sizeof(bytes));
             for (size_t i = 0; i < count; i++) {
+                if (shot_enabled && !input.challenge) shot_byte(&shot, bytes[i]);
                 enum nx_edl_request request = nx_edl_byte(&input, bytes[i]);
                 if (request == NX_EDL_PREPARE) {
+                    if (shot_enabled) { shot_cancel(&shot); shot.used = shot.discard = 0; }
                     char line[] = "\r\nNX769J EDL READY 0000000000000000\r\n";
                     if (!input.challenge) {
                         offered = counter_ticks();
@@ -541,6 +556,7 @@ static void panic_edl_console(void)
                 }
             }
         }
+        if (shot_enabled && !pending && !input.challenge) shot_send(&shot);
         delay_us(NULL, 100);
     }
 }

@@ -237,7 +237,7 @@ public:
 	IOReturn swap(const uint8_t *rec);
 	IOReturn waitSwap(uint32_t id,uint64_t timeoutRaw);
 	bool present(const HoujiDisplayFrame &frame);
-    IOReturn copyPanel(void *pixels);
+    uint8_t *fCaptureRGB = nullptr;
 };
 
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
@@ -245,39 +245,53 @@ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
 /* This board installs one boot-lifetime panel. Retain it only in a capture boot. */
 static AppleCLCD *capturePanel;
 
-static IOReturn copyPanelRGB(OSObject *owner, void *destination, void *, void *, void *)
+/* The display owns the only buffer; it is never recycled while USB reads it.
+ * If a USB session ends mid-copy, the producer releases it when the copy ends. */
+enum CaptureState { Idle, Requested, Copying, Ready, Abandoned };
+static unsigned captureState;
+
+extern "C" int nx769j_shot_request(void)
 {
-    AppleCLCD *fb = static_cast<AppleCLCD *>(owner);
-    if (!__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED) ||
-        fb->fWidth != NX_SHOT_WIDTH || fb->fHeight != NX_SHOT_HEIGHT ||
-        (fb->fPixels & 3u) || (fb->fRowBytes & 3u) || fb->fRowBytes < NX_SHOT_WIDTH * 4u ||
-        (uint64_t)fb->fRowBytes * (NX_SHOT_HEIGHT - 1u) + NX_SHOT_WIDTH * 4u > fb->fScanout->allocSize)
-        return kIOReturnNotReady;
-    uint8_t *out = static_cast<uint8_t *>(destination);
+    unsigned expected = Idle;
+    return __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE) &&
+        __atomic_compare_exchange_n(&captureState, &expected, Requested, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+extern "C" const uint8_t *nx769j_shot_result(void)
+{
+    if (__atomic_load_n(&captureState, __ATOMIC_ACQUIRE) != Ready) return nullptr;
+    return __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE)->fCaptureRGB;
+}
+
+extern "C" void nx769j_shot_release(void)
+{
+    unsigned state = __atomic_load_n(&captureState, __ATOMIC_ACQUIRE);
+    while (state != Idle && state != Abandoned) {
+        if (__atomic_compare_exchange_n(&captureState, &state, state == Copying ? Abandoned : Idle,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+}
+
+/* Called only on the display copy workloop, separate from the USB owner. */
+static void captureIfRequested(AppleCLCD *fb)
+{
+    unsigned expected = Requested;
+    if (!fb->fCaptureRGB || !__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED) ||
+        !__atomic_compare_exchange_n(&captureState, &expected, Copying, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    uint8_t *out = fb->fCaptureRGB;
     for (unsigned y = 0; y < NX_SHOT_HEIGHT; ++y) {
         const volatile uint32_t *row = reinterpret_cast<const volatile uint32_t *>(
             fb->fPixels + (size_t)y * fb->fRowBytes);
         nx_shot_rgb_row(out, row, NX_SHOT_WIDTH);
         out += NX_SHOT_WIDTH * 3u;
     }
-    return kIOReturnSuccess;
-}
-
-IOReturn AppleCLCD::copyPanel(void *pixels)
-{
-    return fCopyWorkLoop->runAction(copyPanelRGB, this, pixels);
-}
-
-extern "C" uint8_t *nx769j_copy_panel_rgb(void)
-{
-    AppleCLCD *fb = __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE);
-    if (!fb || !__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED)) return nullptr;
-    uint8_t *rgb = static_cast<uint8_t *>(IOMallocData(NX_SHOT_BYTES));
-    if (rgb && fb->copyPanel(rgb) != kIOReturnSuccess) {
-        IOFreeData(rgb, NX_SHOT_BYTES);
-        return nullptr;
+    expected = Copying;
+    if (!__atomic_compare_exchange_n(&captureState, &expected, Ready, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&captureState, Idle, __ATOMIC_RELEASE);
     }
-    return rgb;
 }
 
 class IOMobileFramebufferUserClient : public IOUserClient {
@@ -438,11 +452,21 @@ AppleCLCD::start(IOService *provider)
 	OSSafeReleaseNULL(horizontal);OSSafeReleaseNULL(vertical);OSSafeReleaseNULL(timing);OSSafeReleaseNULL(refresh);OSSafeReleaseNULL(timings);
 	if(!modeOK)return false;
     unsigned shot = 0;
-    if (PE_parse_boot_argn("nx769j-shot", &shot, sizeof(shot)) && shot == 1) {
-        AppleCLCD *expected = nullptr;
-        retain();
-        if (!__atomic_compare_exchange_n(&capturePanel, &expected, this, false,
-                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) release();
+    if (PE_parse_boot_argn("nx769j-shot", &shot, sizeof(shot)) && shot == 1 &&
+        fWidth == NX_SHOT_WIDTH && fHeight == NX_SHOT_HEIGHT && !(fPixels & 3u) &&
+        !(fRowBytes & 3u) && fRowBytes >= NX_SHOT_WIDTH * 4u &&
+        (uint64_t)fRowBytes * (NX_SHOT_HEIGHT - 1u) + NX_SHOT_WIDTH * 4u <= fScanout->allocSize) {
+        fCaptureRGB = static_cast<uint8_t *>(IOMallocData(NX_SHOT_BYTES));
+        if (fCaptureRGB) {
+            AppleCLCD *expected = nullptr;
+            retain();
+            if (!__atomic_compare_exchange_n(&capturePanel, &expected, this, false,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                IOFreeData(fCaptureRGB, NX_SHOT_BYTES);
+                fCaptureRGB = nullptr;
+                release();
+            }
+        }
     }
 	registerService();
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
@@ -478,7 +502,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	}
  bool flush=fb->fFrames.count() && (count%fb->fFlushTicks)==0;
  IOLockUnlock(fb->fLock);
- if(flush)fb->fCopyEvent->interruptOccurred(nullptr,nullptr,0);
+ if (flush || (__atomic_load_n(&captureState, __ATOMIC_RELAXED) == Requested &&
+               __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE) == fb)) fb->fCopyEvent->interruptOccurred(nullptr,nullptr,0);
 
 	// Absolute deadlines avoid adding the copy duration to every timer period.
 	// Skip expired deadlines rather than emitting a burst of stale frames.
@@ -498,6 +523,8 @@ void
 AppleCLCD::copyFired(OSObject *owner, __unused IOInterruptEventSource *sender, __unused int count)
 {
  AppleCLCD *fb=(AppleCLCD *)owner;
+ if (__atomic_load_n(&captureState, __ATOMIC_RELAXED) == Requested &&
+     __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE) == fb) captureIfRequested(fb);
  __atomic_add_fetch(&houji_fb_copy_wakes,1ull,__ATOMIC_RELAXED);
  IOLockLock(fb->fLock);
  const HoujiDisplayFrame *head=fb->fFrames.front();

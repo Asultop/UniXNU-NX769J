@@ -6,6 +6,8 @@
 # Proprietary firmware inputs are staged here, never committed.
 /.cache/
 
+/3rds/
+/3rd/
 __pycache__/
 *.pyc
 .DS_Store

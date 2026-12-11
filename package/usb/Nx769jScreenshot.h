@@ -21,7 +21,10 @@ static inline void nx_shot_rgb_row(uint8_t *out, const volatile uint32_t *row, u
 #ifdef __cplusplus
 extern "C" {
 #endif
-uint8_t *nx769j_copy_panel_rgb(void); /* caller frees NX_SHOT_BYTES with IOFreeData */
+/* USB owner only; none of these operations allocate, wait or access MMIO. */
+int nx769j_shot_request(void);
+const uint8_t *nx769j_shot_result(void);
+void nx769j_shot_release(void);
 #ifdef __cplusplus
 }
 #endif
