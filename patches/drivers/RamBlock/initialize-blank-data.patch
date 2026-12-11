@@ -1,0 +1,41 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -219,6 +219,12 @@
+       const char *why = "";
+       native_data_persist_pages = pages;
+       native_data_persist_gpt = native_ufs_store_gpt_check();
++      if (native_data_persist_gpt != 0) {
++        native_data_persist_state = 4;
++        IOLog("NativeRamBlock: GPT changed before Data attachment\n");
++        IOLockUnlock(gate);
++        return;
++      }
+       if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
+         native_data_persist_state = 4;
+         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
+@@ -230,6 +236,25 @@
+         StoreOps ops;
+         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+                                                           : persist::Open::Failed;
++        uint32_t initializeBlank = 0;
++        if (result == persist::Open::Kept && mode == 2 && overlay.header == 1 &&
++            PE_parse_boot_argn("nx769j-data-init", &initializeBlank, sizeof initializeBlank) && initializeBlank == 1) {
++          // Only ShengUfs owns this range. Leave foreign data, including an orphaned page with an empty header, alone.
++          const uint64_t blocks = persist::windowBlocks(pages);
++          static const uint8_t zeroPage[persist::kBlock] = {};
++          bool blank = true;
++          for (uint64_t offset = 0; offset < blocks && blank;) {
++            const uint32_t count = blocks - offset < kStagePages ? static_cast<uint32_t>(blocks - offset) : kStagePages;
++            blank = ops.read(offset, count, stage);
++            for (uint32_t i = 0; i < count && blank; ++i)
++              blank = memcmp(stage + i * persist::kBlock, zeroPage, sizeof zeroPage) == 0;
++            offset += count;
++          }
++          if (blank && native_ufs_store_gpt_check() == 0) {
++            result = overlay.open(ops, pages, seedHash, false, overlayBits, true);
++            IOLog("NativeRamBlock: blank unixnu Data window initialized=%u\n", result == persist::Open::Fresh);
++          }
++        }
+         native_data_persist_header = static_cast<uint32_t>(overlay.header);
+         if (result == persist::Open::Failed) {
+           native_data_persist_state = 4;

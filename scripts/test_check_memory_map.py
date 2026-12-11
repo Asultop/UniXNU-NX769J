@@ -123,7 +123,7 @@ class AuditTest(unittest.TestCase):
     def test_uefi_region_covering_nothing_is_accepted(self):
         # Arrange
         descriptors = [dram_region(name, 0xA7000000 + index * 0x1000, 0x1000)
-                       for index, name in enumerate(UEFI_REGIONS)]
+                       for index, name in enumerate(UEFI_REGIONS) if name != 'High_RAM']
 
         # Act
         problems, _, unexplained = memory_map.audit(descriptors, [], DRAM)
@@ -131,6 +131,14 @@ class AuditTest(unittest.TestCase):
         # Assert
         self.assertEqual(problems, [])
         self.assertEqual(unexplained, [])
+
+    def test_high_ram_uses_only_the_measured_bank(self):
+        high = dram_region('High_RAM', 0x8c0000000, 0x100000000)
+        self.assertEqual(memory_map.audit([high], [], DRAM)[0], [])
+        bands = memory_map.free_bands(DRAM, [high])
+        self.assertEqual([(b.address, b.length) for b in bands], [(DRAM.address, DRAM.length)])
+        high.address = 0x100000000
+        self.assertTrue(memory_map.audit([high], [], DRAM)[0])
 
     def test_unknown_region_covering_nothing_is_reported(self):
         # Arrange

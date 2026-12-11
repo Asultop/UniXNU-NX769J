@@ -51,6 +51,7 @@ include = [
   "XnuPrelink",
   "DarwinBoot",
   "ShengUfs",
+  "RamBlock",
   "VirtioMmioBlock",
   "VerifiedRoot",
   "GopFramebuffer",
@@ -86,6 +87,7 @@ archives = [
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
   "build-nx769j-sheng-ufs.py",
+  "build-nx769j-ram-block.py",
   "build-verified-root.py",
   "component:VirtioMmioBlock",
   "build-arm-driver.py VirtioMmioBlock --verified-root --verified-root-bundle",
@@ -119,6 +121,7 @@ patch_series = ["device:patches/xnu/series"]
 [kernel.embedded_components]
 SoftwareAES = "build-nx769j-software-aes.py"
 ShengUfs = "build-nx769j-sheng-ufs.py"
+RamBlock = "build-nx769j-ram-block.py"
 
 # kernel.prelink is inherited from the selected OS profile
 # (os-profiles/ios-16.5-20F66/profile.toml): tool scripts/emit-prelink-nx769j.py,
@@ -255,7 +258,7 @@ kernel_args = ["-v", "serial=3"]
 
 [payload.adt]
 chip_id = "207"
-owned_memory_size = "0x80000000"
+owned_memory_size = "0xC0000000"
 # The APFS volume UUID inside the OS window. The UFS block class publishes the
 # window, the partition scheme publishes the volume and XNU matches it. This one
 # is read out of the OS window's own volume superblock by

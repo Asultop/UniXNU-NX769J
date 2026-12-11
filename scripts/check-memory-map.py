@@ -43,7 +43,7 @@ import fdt  # noqa: E402  the scripts directory is not a package
 UEFI_REGIONS = (
     'FD Reserved', 'UEFI FD', 'UEFI FD Reserved', 'CPU_Vectors', 'Info Blk', 'MMU PageTables',
     'Log Buffer', 'UEFI Stack', 'SEC Heap', 'Sched Heap', 'FV Region',
-    'UEFI RESV', 'Kernel', 'DXE Heap',
+    'UEFI RESV', 'Kernel', 'DXE Heap', 'High_RAM',
 )
 
 # Matches one `gMemoryDescriptor[]` entry. The fields after the length are
@@ -164,6 +164,10 @@ def audit(descriptors: list[Region], reservations: list[Region],
     # reaching past it would reserve or allocate where the board has no RAM.
     in_dram = [region for region in descriptors if region.dram]
     for region in in_dram:
+        if region.name == 'High_RAM':
+            if (region.address, region.length) != (0x8c0000000, 0x100000000):
+                problems.append(f'{region} differs from the measured High_RAM bank')
+            continue
         if not dram.covers(region):
             problems.append(f'{region} is not inside the DRAM window '
                             f'0x{dram.address:x}..0x{dram.end:x}')
@@ -245,9 +249,11 @@ def free_bands(dram: Region, descriptors: list[Region]) -> list[Region]:
     """The parts of the DRAM window no descriptor claims."""
     bands, at = [], dram.address
     for region in sorted(descriptors, key=lambda region: region.address):
+        if not dram.overlaps(region):
+            continue
         if region.address > at:
             bands.append(Region('free', at, region.address - at, 'computed'))
-        at = max(at, region.end)
+        at = min(dram.end, max(at, region.end))
     if at < dram.end:
         bands.append(Region('free', at, dram.end - at, 'computed'))
     return bands
