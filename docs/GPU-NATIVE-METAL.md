@@ -507,12 +507,22 @@ placeholder that no run could contradict.
 
 The report now decodes the line into bytes and block size and says when the size
 cannot be read at face value, and the fixture is the value the formula gives for an
-8 KiB ring: `0000020a` (8192 B, block 32 B). One question stays open and is
-recorded as open: the component divides bytes by 8 while the pinned Linux writes
-`MSM_GPU_RB_CNTL_DEFAULT`, and that macro lives in `adreno_gpu.h`, which this
-checkout does not pin, so the convention the CP expects in bits 0..5 is not settled
-here. The readback tells us what the port wrote; it does not yet tell us what the CP
-wanted.
+8 KiB ring: `0000020a` (8192 B, block 32 B).
+
+The encoding is settled by two sibling ports rather than by the macro this checkout
+does not pin. `3rds/nx789j-hakios-ios26` writes `G8_CP_RB_CNTL = 12 | 2 << 8`
+with the comment `MSM_GPU_RB_CNTL_DEFAULT: 2^12 quad words, blocks of 32 bytes`, and
+`redwood_adreno.c` writes `12 | 2 << 8 | 1 << 27` for a larger ring, so the
+low six bits are `ilog2(bytes/8)` and bits 8..13 are `ilog2(block/8)`. That makes
+`0000020c` a 32 KiB ring with 32-byte blocks and confirms the component, which
+computes the same thing for whatever size this board allocates.
+
+The sibling difference worth keeping is bit 27, `do not copy the read position to
+memory`: redwood sets it, the nx789j port and the component do not. Linux clears
+it only where APRIV is available, and this port writes `CP_BV_APRIV_CNTL`, so a clear
+bit 27 is the consistent choice. It also gives `shadow 00000000` a meaning: with the
+bit clear the CP maintains the read pointer shadow, so a zero shadow says it never
+consumed a packet, which is what a stop on the first submission looks like.
 
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the

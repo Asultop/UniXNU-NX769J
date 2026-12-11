@@ -22,7 +22,7 @@ DECODER = ROOT / 'scripts' / 'nx769j-batt-decode.py'
 GPU_EXEC = re.compile(
     r"NX769J GPU exec: RBBM_STATUS ([0-9a-f]+) INT ([0-9a-f]+) cp-int ([0-9a-f]+) "
     r"protect ([0-9a-f]+) (?:stat ([0-9a-f]+) )?opcode ([0-9a-f]+) rptr/wptr ([0-9a-f]+)/([0-9a-f]+) "
-    r"shadow ([0-9a-f]+) fence ([0-9a-f]+) smmu-fsr ([0-9a-f]+)")
+    r"shadow ([0-9a-f]+) fence ([0-9a-f]+)(?: rptraddr ([0-9a-f]+))? smmu-fsr ([0-9a-f]+)")
 GPU_STAGE = re.compile(r"NX769J GPU mode (\d+) stage ([0-9a-f]+)")
 GPU_LINE = re.compile(r"NX769J GPU (?!exec:|mode )(.+)")
 
@@ -109,7 +109,7 @@ def gpu_section(text):
     for line in GPU_LINE.findall(text)[-6:]:
         out.append('  ' + line.strip())
     execs = GPU_EXEC.findall(text)
-    for (rbbm, int0, cp, protect, statword, opcode, rptr, wptr, shadow, fence, fsr) in execs[-2:]:
+    for (rbbm, int0, cp, protect, statword, opcode, rptr, wptr, shadow, fence, rptraddr, fsr) in execs[-2:]:
         selector = statword or None
         bits = int(cp, 16)
         named = [name for bit, name in CP_BITS if bits & (1 << bit)]
@@ -137,6 +137,12 @@ def gpu_section(text):
             out.append('  CP_PROTECT_STATUS %s is not this stop: the protection bit is clear' % protect)
         out.append('  ring rptr %x wptr %x (%d words pending) shadow %s fence %s smmu-fsr %s'
                    % (r, w, (w - r) & 0xfffff, shadow, fence, fsr))
+        if not rptraddr:
+            out.append('  the capture carries no CP_RB_RPTR_ADDR, so the shadow above is this port\'s page and not proof the CP wrote it')
+        elif int(rptraddr, 16) == 0:
+            out.append('  CP_RB_RPTR_ADDR reads 0: the CP has nowhere to write the read pointer shadow')
+        else:
+            out.append('  CP_RB_RPTR_ADDR %s: the CP writes the read pointer shadow there' % rptraddr)
         if bits & 1:
             out.extend('  ' + line for line in ring_decode(text, int(opcode, 16)))
     if not execs:
@@ -427,6 +433,10 @@ def selftest():
     assert ring_size_decode('0000020a') == (8192, 32), ring_size_decode('0000020a')
     assert ring_size_decode('00000000') is None
     assert ring_size_decode('00140000') == (8, 8), ring_size_decode('00140000')
+    # Two sibling ports pin the encoding: nx789j writes G8_CP_RB_CNTL = 12 | 2 << 8
+    # (MSM_GPU_RB_CNTL_DEFAULT, 2^12 units of 8 B, 32-byte blocks) and redwood adds
+    # bit 27. 0x020c therefore has to decode to a 32 KiB ring and a 32-byte block.
+    assert ring_size_decode('0000020c') == (32768, 32), ring_size_decode('0000020c')
     small = '\n'.join(ring_section('NX769J cp ring: base 03050000 cntl 00140000'))
     assert 'smaller than one 8 KiB ring' in small, small
     empty = '\n'.join(ring_section('NX769J cp ring: base 00000000 cntl 00000000'))
