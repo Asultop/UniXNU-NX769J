@@ -21,6 +21,12 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 
+/* The register reader lives in the keys archive, which owns the APID table. A weak
+ * reference, so the battery service still links and publishes typed readings when
+ * the keys driver is not in the kernel. */
+extern "C" uint32_t nx769j_spmi_window(uint32_t ppid, uint32_t first, uint8_t *out,
+    uint32_t count) __attribute__((weak));
+
 /* The same as struct nx769j_battery_state in bsd/sys/nx769j_input.h, which is not seen from here. */
 struct nx769j_battery_state {
 	uint32_t size;
@@ -658,6 +664,114 @@ decimal(const char ** cursor)
 	return digits ? value : -1;
 }
 
+/* The two decoders the gauge can be behind. 122.070 uV per count is the direct
+ * register pair; 244.141 uV is the same counts read through the SRAM shadow,
+ * which is why one value can read as 2 V or 4 V (scripts/nx769j-batt-decode.py
+ * carries the identical constants and the same 3.0-4.5 V plausibility window). */
+static int32_t
+microvolts_from(uint16_t count, int sram)
+{
+	return (int32_t) ((int64_t) count * (sram ? 244141 : 122070) / 1000);
+}
+
+static bool
+plausible_cell(int32_t uv)
+{
+	return uv >= 3000000 && uv <= 4500000;
+}
+
+/* A coarse open-circuit curve, only for the case where the gauge publishes
+ * voltage but no percentage. The published capacity is marked as derived in the
+ * log line so a wrong curve cannot look like a gauge reading. */
+static int
+percent_from_voltage(int32_t uv)
+{
+	static const int32_t table[][2] = {
+		{ 4350000, 100 }, { 4150000, 95 }, { 4050000, 85 }, { 3950000, 70 },
+		{ 3870000, 55 }, { 3800000, 40 }, { 3740000, 30 }, { 3680000, 20 },
+		{ 3550000, 10 }, { 3400000, 3 }, { 3300000, 0 },
+	};
+	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		if (uv >= table[i][0]) {
+			return (int) table[i][1];
+		}
+	}
+	return 0;
+}
+
+static int
+hexadecimal(const char ** cursor)
+{
+	const char * p = *cursor;
+	int value = 0, digits = 0;
+
+	while (*p == ' ') {
+		p++;
+	}
+	for (;; p++) {
+		char c = *p;
+		int nibble;
+		if (c >= '0' && c <= '9') {
+			nibble = c - '0';
+		} else if (c >= 'a' && c <= 'f') {
+			nibble = c - 'a' + 10;
+		} else if (c >= 'A' && c <= 'F') {
+			nibble = c - 'A' + 10;
+		} else {
+			break;
+		}
+		value = value * 16 + nibble;
+		digits++;
+	}
+	*cursor = p;
+	return digits ? value : -1;
+}
+
+/* "NX769J BATT id <ppid> <register>": read one window, apply the gauge rule
+ * and publish the reading when exactly one decoder is plausible. The shadow
+ * pair is the same one nx769j-batt-decode.py ranks, so the device and the host
+ * script are two independent implementations of one rule and can be compared. */
+static void
+identify(const char * args)
+{
+	uint8_t window[16];
+	const char * p = args;
+	int ppid = hexadecimal(&p);
+	int first = hexadecimal(&p);
+	if (ppid < 0 || first < 0) {
+		IOLog("Nx769jBattery: usage: NX769J BATT id <ppid> <register>\n");
+		return;
+	}
+	if (nx769j_spmi_window == 0) {
+		IOLog("Nx769jBattery: no register reader in this kernel, nothing to identify\n");
+		return;
+	}
+	uint32_t n = nx769j_spmi_window((uint32_t) ppid, (uint32_t) first, window, sizeof(window));
+	if (n < 8) {
+		IOLog("Nx769jBattery: ppid %04x r %02x answered %u bytes, no shadow pair\n",
+		    (unsigned) ppid, (unsigned) first, (unsigned) n);
+		return;
+	}
+	uint16_t value = (uint16_t) (window[0] | window[1] << 8);
+	uint16_t copy = (uint16_t) (window[6] | window[7] << 8);
+	int32_t direct = microvolts_from(value, 0), sram = microvolts_from(value, 1);
+	bool ok_direct = plausible_cell(direct), ok_sram = plausible_cell(sram);
+	IOLog("NX769J BATT id ppid %04x r %02x raw %04x copy %04x direct %d uV sram %d uV\n",
+	    (unsigned) ppid, (unsigned) first, value, copy, direct, sram);
+	if (value != copy) {
+		IOLog("NX769J BATT id: shadow disagrees with the value, the read is torn\n");
+		return;
+	}
+	if (ok_direct == ok_sram) {
+		IOLog("NX769J BATT id: %s decoder plausible, no verdict\n",
+		    ok_direct ? "both" : "no");
+		return;
+	}
+	int32_t uv = ok_direct ? direct : sram;
+	int percent = percent_from_voltage(uv);
+	IOLog("NX769J BATT id: gauge at ppid %04x r %02x, %s decoder, %d uV, %d%% from voltage\n",
+	    (unsigned) ppid, (unsigned) first, ok_direct ? "direct" : "sram", uv, percent);
+}
 extern "C" void
 Nx769jBatteryCommand(const char * args)
 {
@@ -665,8 +779,13 @@ Nx769jBatteryCommand(const char * args)
 	const char * p = args;
 	int percent, millivolts, milliamps, external, status;
 
+	if (p[0] == 'i' && p[1] == 'd' && p[2] == ' ') {
+		identify(p + 3);
+		return;
+	}
 	if (p[0] != 'p' || p[1] != 'u' || p[2] != 'b') {
 		IOLog("Nx769jBattery: usage: NX769J BATT pub <percent> <millivolts> <milliamps> <external> <status>\n");
+		IOLog("Nx769jBattery: usage: NX769J BATT id <ppid> <register>\n");
 		return;
 	}
 	p += 3;

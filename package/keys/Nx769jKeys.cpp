@@ -430,6 +430,24 @@ dumpWindow(uint32_t ppid, uint32_t first, uint32_t count)
 
 extern "C" void nx769j_spmi_sweep(uint32_t slave, uint32_t first, uint32_t count);
 
+/* One register window of one peripheral into a caller buffer, so a decoder
+ * elsewhere does not have to re-implement APID lookup or byte access. Returns
+ * the bytes read; a short count means the window ended or the read failed. */
+extern "C" uint32_t
+nx769j_spmi_window(uint32_t ppid, uint32_t first, uint8_t *out, uint32_t count)
+{
+	int apid = findApid(ppid);
+	if (apid < 0 || out == 0) {
+		return 0;
+	}
+	uint32_t used = 0;
+	for (; used < count; used++) {
+		if (read8(apid, first + used, &out[used]) != READ_OK) {
+			break;
+		}
+	}
+	return used;
+}
 extern "C" void
 nx769j_spmi_command(const char *line)
 {
