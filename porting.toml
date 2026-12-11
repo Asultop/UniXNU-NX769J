@@ -305,6 +305,13 @@ limits = ["payload.adt.root_match_volume_uuid is read out of the built userdata 
 next_action = ["Confirm the SCSI capacity reported by the controller matches the measured GPT before the first write.", "Run scripts/make-root-policies.py for the exact userdata image and volume UUIDs that will be flashed, then pass the generated .vroot objects to the userdata builder so the populated table is linked and verified on the target image."]
 
 [[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "2129cd26e3d3dd2a273f9785516c815e43f21bf9"
+command = "Start probe-usb-console.py for 1209:316d before an ordinary Firehose reset. Let the UniXNU menu timeout expire."
+result = "The dd3a36a8 boot image mounted OS and SystemOS on disk3s1 and disk1s1. PID 1 ran boot tasks and user FIPS tests passed. Keybagd requested recovery after failing to load the system bag."
+
+[[area.evidence]]
 kind = "source"
 reference = "dts/nx769j.dts"
 result = "UFS host and PHY register ranges, node enables and the A/B userdata layout described in this section"
