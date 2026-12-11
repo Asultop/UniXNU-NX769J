@@ -35,6 +35,33 @@ The patch replaces the service-name lookup at `0xfffffff004701750` in `__PLK_TEX
 
 Offset (from byte zero) and IEEE CRC-32 of the chunk are eight lowercase hex digits. V1 is fixed at 1116 x 2480, RGB888, top row first, with no alpha or row padding. Completion requires exactly 8,303,040 validated bytes at consecutive offsets. The panel copy runs under the display copy workloop gate, including when the desktop is idle, and it reads the scanout directly, so a panel that still shows the firmware console is captured as it appears. The USB worker sends the resulting immutable RAM snapshot without holding the display gate. Console text may appear **between** records. Session records do not enter the replayable log ring. Disconnect, bus reset or DTR drop invalidates the request. An idle transfer releases its snapshot after 15 seconds without progress. One request per second is accepted, and a request that arrives while a snapshot is still copying, or whose snapshot was released mid-copy, answers `NOTREADY` instead of being queued; repeat it. Panic still uses its own EDL interpreter; a panic or interrupted capture is not a PNG.
 
+## Keep the console alive
+
+The console is polled: one worker thread owns the controller, drains a ring in
+`package/usb/Nx769jCdc.c` and re-arms it. Everything else only appends, so the
+console goes silent whenever the poll owner stops being scheduled, even though
+the host keeps a configured port. A boot that put a 20 ms SPMI sampler on a
+thread call with a hundred-thousand-read bound lost the console at 66.35 s with
+no panic line and a frame in flight; the sampler is now a kernel thread at
+100 ms with a one-second backoff, and the worker has a guard for the same class
+of failure from the host side:
+
+- A queued byte that does not move for three seconds means the host stopped
+  consuming while DTR stayed up. The worker logs
+  `NX769J CDC transmit queue stalled at N bytes`, re-arms with eight 250 ms
+  retries, and counts both events.
+- A failed `dwc3_start()` is retried rather than logged once, so a controller
+  that refuses a re-arm is retried every two seconds instead of staying dead.
+- The EDL handover window is five idle seconds with a thirty-second absolute
+  cap, so a host that asks and stops talking cannot hold the controller.
+- The heartbeat prints `NX769J CDC rx N dropped M stalls S rearms R`, which is
+  the line to read when a capture stops on its own.
+
+`out/cdc-shot-host/keepalive.py` holds a run to the same standard from the host
+side: it matches the console by device descriptor instead of a port name,
+reconnects with a two-second backoff, keeps draining so the device ring never
+fills, asks for a frame at a fixed interval and writes one CSV row per event.
+
 ## Acceptance
 
 Host tests exercise the board RGB conversion and wire encoder against the Python decoder, and exercise session cancellation against the DWC3 event simulator. For hardware acceptance, compare the PNG with the visible panel (orientation, colors and top/bottom edges); then change pages and request another frame. Record the tested boot-image SHA-256 and which UI action was visible. Do not commit personal screenshots.

@@ -541,6 +541,14 @@ sweet_hid_key(int key, int down)
 
 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
 		gSweetButtons->key(usages[key], down != 0);
+		return;
+	}
+	/* An edge that arrives before the service matches would otherwise vanish
+	 * without a trace, which is indistinguishable from a key that never read. */
+	static bool warned;
+	if (!warned) {
+		warned = true;
+		IOLog("NX769J KEYS edge %d %d has no button service yet\n", key, down);
 	}
 }
 

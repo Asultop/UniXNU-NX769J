@@ -1,0 +1,395 @@
+# NX769J: the native Metal path on Adreno 750
+
+Scope: what `package/gpu` does today on this board, what the Metal chain needs from this kernel, the
+graphics-draw hang and how to measure it, the `NativeMetal` adaptation for a kernelcache without
+`IOGPUFamily`, and the order in which evidence has to arrive. Facts come from this checkout. Every
+number quoted is one this repository records; anything not yet read from hardware is marked "to
+measure", and no register value is invented.
+
+Reference-port note: the eight sources under `package/gpu` are byte-identical to
+`3rd/UniXNU-NX769J/package/gpu`; only that copy's README preamble differs. Hardware observations
+below are therefore reference-port findings, not evidence produced by this branch. This checkout has
+no `docs/DEVICE-EVIDENCE.md`; the GPU rows live in `3rd/UniXNU-NX769J/docs/DEVICE-EVIDENCE.md`.
+
+## 1. Current state
+
+### 1.1 What `package/gpu` implements
+
+One archive, `build/nx769j-gpu/libNX769JGpu.a`, is built by
+[build-nx769j-gpu.py](scripts/build-nx769j-gpu.py#L290-L347) and force-loaded into the kernel by
+[CONFIG_XNU_EXTRA_LD_ARCHIVES in the defconfig](configs/nx769j_defconfig#L42). It contains four board
+translation units ([GpuPower.cpp](package/gpu/GpuPower.cpp#L1-L21),
+[GpuCommand.cpp](package/gpu/GpuCommand.cpp#L1-L12), [GpuPublish.cpp](package/gpu/GpuPublish.cpp#L1-L14),
+[GpuKernelStubs.cpp](package/gpu/GpuKernelStubs.cpp)), the generated firmware array, the generated
+OPP/BCM tables, sheng's HFI vote builder ([ShengGmuVotes.c](package/gpu/ShengGmuVotes.c)), and the
+catalog sources compiled by path: Adreno740's sixteen files listed in
+[nx769j-adreno-inputs.json](scripts/data/nx769j-adreno-inputs.json#L46-L63), AdrenoFirmware,
+ArmSmmu4K, AdrenoPM4 and Sm8550Platform (`ShengGmu.c`, `ShengGmuCommandDb.c`). The recorded build
+audited 37 arm64 objects against the iOS 16.5 target and produced a 2 630 024-byte archive.
+
+`nx769j-gpu=<mode>` selects the last stage that runs; the table is in
+[README.md](package/gpu/README.md#L8-L27) and in the header comment of
+[GpuPower.cpp](package/gpu/GpuPower.cpp#L2-L21):
+
+| Mode | Adds | Where |
+| --- | --- | --- |
+| 1 | read GCC GPU branches, GPUCC GDSCs/branches, GPU SMMU global space 0, `RBBM_STATUS` when GX is on | `GpuPower.cpp` power stages |
+| 2 | `gcc_gpu_cfg_ahb_clk` enable, the one write Linux's gcc-sm8650 probe makes | `gpb_run` |
+| 3 | CX GDSC on with the 0x9168 hw_ctrl poll, `gpu_cc_ahb_clk`, `gpu_cc_hlos1_vote_gpu_smmu_clk` | `gpb_run` |
+| 4 | the GMU's own SMMU context: bank 1, ASID 1, slot 2, stream 5 | `gmuContext` |
+| 5 | GMU clock-tree read; AOP command DB parsed into HFI tables (ACD and IFPC off) | `gmuPrerequisites` |
+| 6 | GPLL0 GPU votes, gpucc PLL0/PLL1, hub 200 MHz, GMU 260 MHz, the GMU branches | `gpb_gmu_clocks_on` |
+| 7 | GMU cold start: RSC/PDC, `gmu_gen70900.bin` load and readback, CM3 release, HFI startup | `gmuColdStart` |
+| 8 | HFI perf vote plus OOB GPU_SET, which makes the GMU power GX | `gpuOn` |
+| 9 | GPU SMMU bank 0/ASID 2 (streams 0 and 1), SQE copy, `hw_init`, ring 0, CP_INIT, one CP_MEM_WRITE | `GpuCommand.cpp` |
+| 10 | zap shader through TrustZone SCM PAS, then CP_SET_SECURE_MODE 0 (`nx769j-gpu-zap=0` skips) | `zapAndSecure` |
+| 11 | `NativeAdrenoPublish` service plus `IOAcceleratorES`/`AGXAccelerator` | `GpuPublish.cpp` |
+
+Stage codes print as `NX769J GPU stage <hex>` before each step that can hang: 0x10/0x11 power,
+0x40+n GMU context, 0x51/0x52 clocks and cmd-db, 0x61 clock bring-up, 0x71/0x72 cold start,
+0x81..0x83 GX, 0x90..0xb7 command processor, 0xa0..0xa4 zap, 0xc0..0xc2 publish, and 0xf4..0xfc for a
+clean stop or failure at each gate.
+
+### 1.2 What compiles and runs on every boot
+
+Compiling is unconditional: the archive is a link input of every kernel build, so all 37 objects and
+the generated firmware arrays are in the image whether or not the GPU is touched. Running is not.
+[nx769j-probes.patch](patches/xnu/nx769j-probes.patch#L18-L31) calls `nx769j_gpu_start()` once from
+`bsd_init`; it parses the boot argument, returns immediately when the argument is 0 or absent, and
+otherwise starts a kernel thread that sleeps 8 s and walks the ladder
+([GpuPower.cpp](package/gpu/GpuPower.cpp#L522-L537)). With no boot argument the default boot pays one
+call and one `PE_parse_boot_argn`: no MMIO, no thread. The 15 s heartbeat calls
+`nx769j_gpu_report()`, which is likewise a no-op without a mode, and only from stage 0xfc adds
+`publishReport()` and `execReport()` ([GpuPower.cpp](package/gpu/GpuPower.cpp#L539-L559)).
+
+### 1.3 What is gated off
+
+- [nx769j_defconfig](configs/nx769j_defconfig#L50-L54) sets `CONFIG_XNU_NATIVE_ADRENO=n`, overriding
+  the y that `soc:configs/sm8550.config` sets, so the catalog GPU driver does not probe.
+- `&gpu`, `&gmu` and `&gpu_smmu` stay disabled in `dts/nx769j.dts`; `package/gpu` maps the windows
+  itself ([GpuPowerBoard.h](package/gpu/GpuPowerBoard.h#L16-L27)).
+- No `Adreno740`, `AdrenoFirmware`, `ArmSmmu4K`, `AdrenoPM4` or `Sm8550Platform` component is
+  selected ([board.toml](board.toml#L34-L60)); those sources are compiled by path from a private copy of
+  Adreno740 at `c6cb924f` with [patches/drivers/Adreno740](patches/drivers/Adreno740) applied to the copy.
+- `AdrenoMetal` is not selected: the catalog frontend targets the iPadOS 17 GPU ABI and this profile is
+  iOS 16.5 ([board.toml](board.toml#L41-L42)).
+- Inputs that are not committed: `.cache/adreno-source` (Linux v6.16 files by hash),
+  `.cache/gpu-firmware` (`gmu_gen70900.bin`, `gen70900_sqe.fw`, `gen70900_zap.mbn` from the stock
+  `vendor_a` partition; the ZAP is signed by ZTE Signing CA) and `.cache/gpu-user` (the iOS 16
+  userland built on a Mac). See
+  [nx769j-adreno-inputs.json](scripts/data/nx769j-adreno-inputs.json#L19-L44); the ZAP/GMU firmware is
+  still listed as not collected in [proprietary-files.txt](proprietary-files.txt#L35-L37).
+
+The user path is built outside this repository: [build-nx769j-metal.sh](scripts/build-nx769j-metal.sh)
+produces `NativeAdrenoMetal.bundle` (NativeMetal `c6d29ca` with data-a-live's iOS 16 adaptation plus
+the metal2vulkan `720ef1ce` static library), `libvulkan_freedreno.dylib` (Turnip), `vktest` and
+`mtltest`; [make-nx769j-gpu-addon.py](scripts/make-nx769j-gpu-addon.py) packs them into the NGPUADD2
+addon and appends their CDHashes to the owner trust bundle.
+
+## 2. What the target needs
+
+The chain the documentation site names is Metal, AdrenoMetal, metal2vulkan, Turnip, the Darwin KMD,
+Adreno740, then the GPU; on this board the last link is A750 (gen7_9_1, chip 0x43051401). Each link
+needs something the kernel side must supply:
+
+| Link | What it is here | What this board's kernel must supply |
+| --- | --- | --- |
+| Metal (iOS 16.5 frontend) | shipped userland; discovery does `IOServiceMatching("IOAcceleratorES")`, then `MetalPluginName` to `/System/Library/Extensions/<name>.bundle`, then `MetalPluginClassName` | a registered service whose class is `IOAcceleratorES`; the two plugin properties; the bundle visible under `/System/Library/Extensions`; MACF permission for the render server's open; AMFI trust for the bundle |
+| AdrenoMetal | `NativeAdrenoMetal.bundle`, `NSPrincipalClass NativeAdrenoMetalDevice` | a user client serving the version-2 `NativeAdrenoABI` device client (type 0x4147), one GPU address space per connection, submit/fence/BO-map verbs |
+| metal2vulkan | AIR to SPIR-V bridge inside the plugin | nothing at run time beyond a writable cache directory; it rides the plugin's device |
+| Turnip | `libvulkan_freedreno.dylib` next to the plugin | the Darwin KMD user client plus device info: chip 0x43051401, 3 MiB GMEM at 16 MiB, UCHE trap base, UBWC 4.0 with highest bank bit 16, swizzle 2/3, eight-channel macrotiles; a CP timestamp counter for calibration |
+| Darwin KMD (NativeAdreno*) | Adreno740's kernel classes: SMMU contexts, ring, submit, timer, memory, VM | SMMU bank 0/ASID 2 with streams 0 and 1, plus the GMU's bank 1/ASID 1 stream 5; a 32 KiB ring with memptrs and the BV rptr shadow; the 85360-byte A750 SQE (`GpuSqeBytes 0x16000` via the patch); the 4192 KiB preempt record; MMU-500 ACTLR and TLB handling; a live GMU/GPU power state |
+| Adreno740 | the A740 hardware interface, compiled from the catalog into this archive | the A750 branches already in `hw_init`: global clock gating with the P2S handshake, `RB_CMP_DBG_ECO_CNTL` bit 19, `TPL1_DBG_ECO_CNTL1` 0xc0700, 3 MiB GMEM |
+| A750 (gen7_9_1) | the SoC's own GPU | a correct CCU/cache configuration and the GMU HFI startup state the vendor firmware would have set; section 3 is about this |
+
+Two board facts constrain the chain. The OS profile lists `IOGPUFamily` only as an ABI tag
+([profile.toml](os-profiles/ios-16.5-20F66/profile.toml#L29)), and the 16.5 kernelcache has no
+`IOGPUFamily` class, so the accelerator half of the boundary must be defined by this kernel
+(section 4). And the GPU is reached from a kernel thread rather than a driver probe, because this
+board's UEFI carries none of the vendor clock, RPMh or SCM drivers the handoff path depends on: of the
+47 DXE entries this port pins, only `DisplayDxe` is display related and none brings the GPU up
+([proprietary-files.txt](proprietary-files.txt#L60-L74)). The same absence is why there is no local
+vendor reference for the GPU register state, and why section 3 compares against houji instead.
+
+## 3. The A750 graphics-draw hang
+
+### 3.1 Recorded symptom
+
+`vktest` part 5, a 64x64 triangle render target copied back, submits successfully; the ring accepts
+the work and `vkWaitForFences` times out. At the wedge `execReport` printed
+`RBBM_STATUS 00800005` with the GPU reported busy, and the ring at `CP_RB_RPTR` holds the submit
+epilogue: a Type-4 register write, `CP_THREAD_CONTROL`, and `CP_EVENT_WRITE7` event 0x18, the colour
+cache (CCU) flush. Image clear (part 3) and compute (part 4) complete with 0 of 4096 words wrong. Part
+2, buffer fill and update, fences correctly but reads back the wrong pattern; that is a separate data
+or coherence problem, not the hang.
+
+Two records of the same run disagree on one word, and settling it is the first measurement.
+[README.md](package/gpu/README.md#L63-L68) calls out "cp-int bit 0". The `execReport` line prints
+`cp-int %05x` and its own comment defines bit 0 of `CP_INTERRUPT_STATUS` as the opcode-error bit,
+with bit 1 ucode error, bit 2 hardware fault and bit 3 register protection
+([GpuCommand.cpp](package/gpu/GpuCommand.cpp#L364-L385)); the reference evidence row for the same run
+prints `cp-int 1`. Either the CP reported an opcode error at the flush packet, or a sticky bit from an
+earlier submit is still latched. To measure: print the full 32-bit word and `CP_SQE_STAT_DATA` before
+and after the failing submit.
+
+### 3.2 What the README already ruled out
+
+The elimination ran against houji (same SM8650, same Adreno 750, which reaches GPU composition through
+a vendor UEFI handoff):
+
+| Lead | Test | Result |
+| --- | --- | --- |
+| Clock gating | `nx769j-gpu-nocgc=1` | every submit hangs, including the clear and compute that otherwise pass; the A750 global clock-gating path is required, not the cause |
+| GBIF bus interface | write `GBIF_QSB_SIDE` or `GBIF_CX_CONFIG` from the kernel | wedges the bus; GBIF belongs to the firmware and GMU |
+| Missing `hw_init` registers | compare with houji `GpuGen7Table.h` | every shared register matches |
+| Ring submit epilogue | diff `NativeAdrenoRing` | `CCU_INVALIDATE_DEPTH`/`COLOR` fence sequence byte-identical to houji's |
+| Memory-path clocks | read the GCC branches | `gcc_gpu_memnoc_gfx` and `gcc_ddrss_gpu_axi` both voted on |
+| GPU voltage and frequency | vote the highest OPP | part 5 still hangs |
+
+The last row cannot be reproduced from this checkout. `nx769j-gpu-perf` appears only in that table.
+The sources parse exactly four boot arguments, `nx769j-gpu`, `nx769j-gpu-zap`, `nx769j-quiet` and
+`nx769j-gpu-nocgc`, and `gpuOn()` hardcodes `ShengGmuPerfVote(1, &bw)`, the lowest OPP
+([GpuPower.cpp](package/gpu/GpuPower.cpp#L402-L447)). Either the argument lived in an uncommitted build
+or the row is a note rather than a measurement; either way the row is to measure.
+
+What the elimination does not cover: the CP-side opcode stream is inspected only as eight dwords around
+`rptr`; no CCU or cache configuration register is compared, only the fence epilogue packets; and the
+GMU HFI startup votes (ACD, IFPC, OPP and bandwidth) have never been diffed, which is the hypothesis the
+README closes on.
+
+### 3.3 Measurement plan
+
+Order matters. Each step is read-only or one small userland change, and either kills a hypothesis or
+produces the input of the next. Register offsets resolve from the pinned `a6xx.xml`
+([hash](scripts/data/nx769j-adreno-inputs.json#L14)), never from memory; `gpuRead`, `gpuWrite` and
+`gmuWrite` already take dword offsets of that file. Values are recorded, not assumed.
+
+**M1, freeze the failing packet stream.** Dump the whole submitted IB rather than eight dwords: the ring
+range covering one client submit, every `CP_INDIRECT_BUFFER` target it references, and the epilogue.
+Produce a packet listing of opcode, dword count and payload address for one hang. Evidence: the exact
+sequence that wedges, without which every later reading is ambiguous. Pass when the listing is byte
+identical across two boots.
+
+**M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
+protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
+offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
+consumed the draw and waits on a cache event or never retired a packet; which opcode is named, if any;
+and whether a protected-register write was refused, since the wedge sits on a Type-4 write and
+`hwInit` arms `CP_PROTECT_CNTL` together with the A740 protect range table, so a write outside that
+table can stop the CP exactly here. This is the measurement that settles 3.1.
+
+**M3, attribute the hang to a block.** Read `RBBM_STATUS` and decode its fields by `a6xx.xml` field
+names, then `RBBM_INT_0_STATUS` against the mask `hwInit` writes (0x33d283c2) and
+`RBBM_INTERFACE_HANG_INT_CNTL`. Evidence: which unit reports the interface hang. With M2 this turns
+"GPU busy" into "unit X stopped".
+
+**M4, CCU and cache configuration, written against read back.** Snapshot every register the init writes
+or deliberately leaves at reset in the cache path: `UCHE_MODE_CNTL`, `UCHE_CACHE_WAYS`,
+`UCHE_CMDQ_CONFIG`, `UCHE_CLIENT_PF`, `UCHE_GBIF_GX_CONFIG`, `UCHE_TRAP_BASE`,
+`UCHE_WRITE_THRU_BASE`, `UCHE_GMEM_RANGE_MIN` and `_MAX`, `RB_CMP_DBG_ECO_CNTL`,
+`TPL1_DBG_ECO_CNTL1`, `RB_NC_MODE_CNTL`, `TPL1_NC_MODE_CNTL`, `SP_NC_MODE_CNTL` and
+`GRAS_NC_MODE_CNTL`, plus the CCU block's own invalidate, event and cache-mode control words, whose
+offsets come from `a6xx.xml`. The point is not the values but the readback: a register whose readback
+differs from the write was masked or re-routed by this generation, and that is a candidate. `hw_init`
+here is written against A740 numbers ([GpuCommand.cpp](package/gpu/GpuCommand.cpp#L126-L180)); nothing
+yet proves the A750 accepts the same fields. Evidence: a per-register write and readback table with a
+one-line difference list.
+
+**M5, the vendor reference for the same SoC.** This board's firmware package yields no GPU DXE, only
+`DisplayDxe` among the 47 pinned entries, so the available same-SoC vendor artifact is houji's UEFI GPU register
+table (the `GpuGen7Table.h` family), the same source the README used for `hw_init`. Diff that table
+against M4 in one pass, restricted to the CCU, UCHE, RB, TPL1, GRAS, GBIF and GMU clock-gating domains.
+Evidence: two lists, the registers the vendor path writes that `hw_init` does not, and the reverse.
+Each entry is a hypothesis with a register write attached, not a guess.
+
+**M6, the GMU HFI startup state.** Diff the startup configuration `ShengGmuBuildStartup` builds (OPP
+levels, ACD mask, IFPC, bandwidth and BCM policies, from the command DB and `sm8650.dtsi`) against what
+the vendor handoff leaves, and record the GX and ACD status registers before and after the first draw.
+The README closes on this state. Evidence: whether ACD or IFPC is enabled on the vendor path, and
+whether the level-1 perf and bandwidth vote this port sends is below what a draw needs. The vote is
+hardcoded to the lowest OPP (`perf 1 bw 1`), so any draw against vendor comparison must state that
+difference.
+
+**M7, separate the draw from the flush.** Three submissions from the same client path: draw plus
+`CP_EVENT_WRITE` without the CCU invalidate, draw alone, and an empty IB carrying only the epilogue.
+Evidence: which of the three wedges. If the empty IB wedges, the packet is innocent and the difference is
+hardware state, consistent with the byte-identical epilogue finding. If only the draw-plus-flush case
+wedges, the CCU flush after real colour traffic is the trigger and M4 with M5 becomes the working set.
+
+**M8, cache-path isolation on the draw.** Repeat part 5 with the tiled path off and on. `TU_DEBUG`
+already defaults to `sysmem,nocb` here
+([build-nx769j-metal.sh](scripts/build-nx769j-metal.sh#L131-L146)), and `nx769j-tudebug=<csv>` appends
+flags without rebuilding the userland. A draw that stays correct in system memory and wedges in tile
+memory localizes the fault to the CCU and GMEM side rather than to the ring. Evidence: one line per flag
+combination with the fence result and the pixel comparison.
+
+M1 to M3 are read-only and can ride the existing `execReport` line. M4 and M5 are static once the
+snapshots exist. M6 is configuration rather than packets. M7 and M8 are userland flags plus one small IB
+builder. None of them needs the macOS guest or a plugin rebuild.
+
+## 4. NativeMetal adaptation
+
+### 4.1 What this kernelcache needs
+
+The 16.5 kernelcache has no `IOGPUFamily`, so the classes and properties Metal's discovery expects do
+not exist unless this kernel defines them. [GpuPublish.cpp](package/gpu/GpuPublish.cpp#L39-L57) supplies:
+
+- a class **named** `IOAcceleratorES`, an empty `IOService` subclass, because discovery matches on the
+  class name;
+- a subclass **named** `AGXAccelerator`, the name Apple's sandbox profiles accept, whose
+  `newUserClient` forwards to `native_adreno_new_user_client()` for every type;
+- the properties `MetalPluginName = NativeAdrenoMetal`, `MetalPluginClassName = NativeAdrenoMetalDevice`
+  and `NativeSandboxGrantProcess = "*"`;
+- attachment to `IOService::getPlatform()` followed by `registerService()`.
+
+Three things outside that file complete the surface.
+[zzw-native-adreno-sandbox-grant.patch](patches/xnu/zzw-native-adreno-sandbox-grant.patch) turns the
+`NativeSandboxGrantProcess` list into a substitute for `mac_iokit_check_open_service` and
+`mac_iokit_check_open`, because no stock profile names this driver's client class.
+[zzy-native-gpu-addon-mount.patch](patches/xnu/zzy-native-gpu-addon-mount.patch) mounts the addon
+read-only over `/System/Library/Extensions` with boot argument `sheng-gpu-addon=1`, so
+`/System/Library/Extensions/NativeAdrenoMetal.bundle` exists where discovery looks, and
+[make-nx769j-gpu-addon.py](scripts/make-nx769j-gpu-addon.py#L74-L88) appends the four executables'
+CDHashes to the owner trust bundle so AMFI runs the bundle.
+[nx769j-exec-swap.patch](patches/xnu/nx769j-exec-swap.patch) runs a test binary in place of a
+`RunAtLoad` job, so the tests execute without a sandbox profile.
+
+### 4.2 How GpuPublish builds it today
+
+`publish()` ([GpuPublish.cpp](package/gpu/GpuPublish.cpp#L82-L124)) takes the GPU VM and ring left by
+`commandStart()`, attaches `NativeAdrenoSubmit` to them, attaches `NativeAdrenoTimer` to the CP
+timestamp register, sizes the client address window from the GPU context's input-address width, and
+calls `native_adreno_publish(vm, submit, ring, clock, timer, &info, ias, 40)`. The device info is a
+fixed record for this part: chip 0x43051401, 3 MiB GMEM at 16 MiB, the UCHE trap base, highest bank bit
+16 and the A750 UBWC 4.0 swizzle and macrotile numbers. Only when that returns success does it allocate
+an `AGXAccelerator`, set the three properties, attach it to the platform expert and register it. Every
+open of the accelerator, whatever its type, reaches `native_adreno_new_user_client()`, and each
+connection gets its own GPU address space on the single ring 0.
+
+### 4.3 What Metal and Turnip open
+
+Turnip's Darwin backend takes a service name and an open type from the environment; the default is
+`IOAcceleratorES` with type 0x4147, and the plugin inherits that default. It is the same default
+`vktest` leaves in place when `pandora_gpu_metal=1` is set
+([vktest.c](third_party/data-a-live/vktest/vktest.c#L90-L102)); without the flag the test asks for
+`PandoraAdrenoGpu`, a service this kernel does not register. The tests carry
+`com.apple.security.iokit-user-client-class = AGXDeviceUserClient`
+([build-nx769j-metal.sh](scripts/build-nx769j-metal.sh#L151-L161)), which is why the accelerator class
+name matters and why the sandbox grant has to be in place.
+
+### 4.4 What changes for the A750 generation
+
+- The device info is already A750-specific; what is missing is a draw that completes.
+- The accelerator is a bare `IOService`. Anything iOS 16.5's Metal reads from the service beyond the
+  three properties is absent, where an iPadOS 17 host gets it from `IOGPUFamily`. To measure: which
+  properties and functions Metal and the plugin query, from the plugin's own log, before adding any.
+- Presentation has no Apple GPU arbitration layer. `native_gop_handoff_memory()` returns `nullptr` and
+  `native_gop_handoff_call()` returns `kIOReturnUnsupported`
+  ([GpuKernelStubs.cpp](package/gpu/GpuKernelStubs.cpp#L16-L28)), so scanout stays with
+  `package/display` and the plugin must present through its own path. Whether 16.5's backboardd
+  accepts that path is to measure.
+- Role: the iOS 16 patch maps every process to role 0, foreground, because `task_get_gpu_role` does not
+  exist on xnu-8796 ([ios16-no-gpu-role.patch](patches/drivers/Adreno740/ios16-no-gpu-role.patch)).
+  Background Metal clients therefore contend at foreground priority on ring 0: acceptable for bring-up,
+  wrong for composition.
+- Render passes are the goal. Compute and clear already pass, and neither is enough for composition,
+  which is why the hang of section 3 gates this section.
+
+## 5. On-device verification ladder
+
+Boot arguments in the order they are added, with the line each step must produce. `nx769j-quiet=1`
+suppresses the lines up to mode 9 once mode 9 has been verified; `nx769j-gpu-zap=0` skips mode 10.
+
+| # | Boot args | Expected console | Pass | Wedge or failure signal |
+| --- | --- | --- | --- | --- |
+| 1 | `nx769j-gpu=1` | `m1 map 1f gcc=ok cc=ok smmu=ok gpu=ok io=0` plus the `gcc ahb` and `smmu scr0` rows | every stage `ok` and `io=0`; `rbbm` only if GX is already on | `nomap`, `skip`, nonzero `io`; a bus hang shows as no further line |
+| 2 | `nx769j-gpu=2` | the `gcc ahb ...>...` row with enable bit 0 set | the enable bit reads back | the stage stops and no next line appears |
+| 3 | `nx769j-gpu=3` | `cc cx ...` carrying the GDSCR power-on bit, `powered cx 1` | CX domain on, both clocks on | `powered cx 0` |
+| 4 | `nx769j-gpu=4` | `gmu context: step 7 status 0 ...` and the `ttbr0` row | status 0 and step Ready | a step below 7, or `skipped (smmu ... smr-valid 1)` |
+| 5 | `nx769j-gpu=5` | the `clocks:` row and `cmd-db: version ... parse 0 build 0` | PLL1 and both RCGs on a real parent, parse and build 0 | nonzero parse or build |
+| 6 | `nx769j-gpu=6` | `clocks on: step 7 failed 0 ...` | step 7, no failure | `failed 1` for a timeout or `2` for an I/O error, with the step named |
+| 7 | `nx769j-gpu=7` | `cold start: status 0 phase 7 hash 1 fw-init 100 ready fw1 hfi1` and the `hfi:` row | status 0, hash verified, both ready flags | `status 4 phase 1` is the historical register-numbering failure; `GMU not in reset and idle` means a previous run left it running |
+| 8 | `nx769j-gpu=8` | `GX ON: vote ... gx 3>0 ... RBBM_STATUS 00000001` | `gx 3>0` and the idle RBBM pattern | `GX off:` with `oob-polls 101` |
+| 9 | `nx769j-gpu=9` | `hw init: cgc txdone`, `cp 6 CP_INIT done: ... HW_FAULT 0`, `mem write: scratch 05e9a750`, stage `fa` | the scratch word equals 0x05e9a750 | `cp init: refused`, `CP_INIT fence timeout`, stage `f9` |
+| 10 | `nx769j-gpu=10` | `zap: init 0/0 mem-setup 0/0 ... auth 0/0 secure-mode-off 0` | every SCM call returns 0 and secure mode is off | a nonzero SCM return, or `not an ELF32 image` |
+| 11 | `nx769j-gpu=11` | `publish: submit 0 timer 0 ... -> 0`, `accelerator: IOAcceleratorES/AGXAccelerator registered`, stage `fc`, heartbeat `clients opened N closed M`, and the `exec:` line | a client connects, `N` above zero | `publish: no GPU VM or ring`, `accelerator: attach failed`, stage `fb` |
+| 12 | the above plus `sheng-gpu-addon=1 pandora_gpu_metal=1 nx769j-execswap=...` | `VKTEST: start (service IOAcceleratorES ...)`, the device line naming Turnip Adreno (TM) 750, parts 1 to 5 | parts 3 and 4 report 0 of 4096 wrong, part 5 fences | part 5 times out with `RBBM_STATUS 00800005` and the epilogue at `rptr`, the section 3 wedge; part 2 reports wrong words |
+
+Pass against wedge: a stage number that stops advancing (the heartbeat reprints
+`NX769J GPU mode <m> stage <s>` plus the stored lines, so a photo shows the last stage reached) means
+the step hung. A printed `failed`, `refused` or `status` word means it returned. After stage `fc`
+`execReport` is the only live view: `RBBM_STATUS`, `INT_0_STATUS`, the CP interrupt word, the
+protection register, the SQE status opcode, `rptr` and `wptr`, the memptr shadow, the fence and the
+GPU-bank SMMU `FSR`, followed by eight dwords of the ring at `rptr`.
+
+## 6. Files that would change, in order
+
+1. [docs/GPU-NATIVE-METAL.md](docs/GPU-NATIVE-METAL.md), this document, owned by the `packaging` area's
+   `docs/**` path.
+2. [package/gpu/GpuCommand.cpp](package/gpu/GpuCommand.cpp), for the instrumentation of M1 to M4: a full
+   ring and IB dump, the `CP_SQE_STAT` decode, and the CCU, UCHE, RB and TPL1 write against readback
+   table, all behind the existing mode gate so the default boot is unchanged.
+3. [package/gpu/GpuPower.cpp](package/gpu/GpuPower.cpp), only what M6 needs: the HFI startup
+   configuration and the perf and bandwidth vote are built and sent from here, and the `perf 1 bw 1`
+   default is stated in `gpuOn()`.
+4. The fix, once M2, M4, M5 or M6 names it: either a register write in `hwInit` that the vendor path
+   makes and this one does not, or a change in [patches/drivers/Adreno740](patches/drivers/Adreno740) if
+   it belongs in the catalog driver's ring epilogue or CCU handling. The build copies Adreno740 and
+   patches the copy, so a board patch is the lower-risk form and keeps the catalog checkout clean.
+5. [scripts/build-nx769j-gpu.py](scripts/build-nx769j-gpu.py), only if a source, pin or patch is added;
+   the archive stays a single force-loaded link input and the archive order in
+   [board.toml](board.toml#L81-L107) does not change.
+6. [package/gpu/GpuPublish.cpp](package/gpu/GpuPublish.cpp), after section 3 clears: the property surface
+   Metal actually reads, and per-type user-client handling instead of one forward for every type.
+7. [package/gpu/README.md](package/gpu/README.md): the ruled-out table must lose or qualify the
+   `nx769j-gpu-perf` row, which no source implements, and gain whatever M1 to M8 settle.
+8. [porting.toml](porting.toml#L502-L535): a `findings` entry plus one `evidence` entry per measured
+   run for the `gpu` area, and the `packaging` area for this document.
+   `docs/DEVICE-EVIDENCE.md` does not exist in this checkout, so a `device` evidence row has to land in
+   the reference repository (`3rd/UniXNU-NX769J/docs/DEVICE-EVIDENCE.md`) or the file has to be
+   brought in with the row; until then no GPU claim here can cite device evidence.
+
+What must be measured before anything is claimed done:
+
+- the complete failing packet stream and the CP's stop point (M1, M2), including the `cp-int` question
+  of 3.1;
+- a write and readback snapshot of the CCU, UCHE, RB and TPL1 configuration, and its difference list
+  against the vendor table for the same SoC (M4, M5);
+- the GMU HFI startup, ACD and IFPC state, and the perf and bandwidth vote actually in effect (M6);
+- the draw against flush attribution (M7) and the tiled against system-memory result (M8);
+- part 2's wrong-read pattern as its own coherence question, separate from the hang;
+- for section 4, which properties and functions Metal and the plugin query, and whether 16.5's
+  backboardd accepts the plugin's present path. No render-pass claim before a draw completes and the
+  display shows its output.
+
+## 7. Sources
+
+Documentation site:
+
+- [GPU and Metal adaptation](https://unixnu.com/porting/gpu): the runtime chain, power and firmware
+  inputs, memory and submission rules, the `TU_DEBUG=gmem,nocb` render-mode default, plugin staging and
+  the primer and pipeline-pack workflow.
+- [Component catalog](https://unixnu.com/reference/components): selection fields and build stages, and
+  the components this board compiles by path instead of selecting, `Adreno740`, `AdrenoFirmware`,
+  `ArmSmmu4K`, `AdrenoPM4`, plus the `AdrenoMetal` frontend with `NativeOfflineAccelerator.cpp`
+  and `OfflineMetalWire.h` as its OS and frontend interface.
+
+In this repository:
+
+- [package/gpu/README.md](package/gpu/README.md), the mode table, known issues and ruled-out table.
+- [package/gpu/GpuPower.cpp](package/gpu/GpuPower.cpp),
+  [GpuPowerBoard.h](package/gpu/GpuPowerBoard.h), [GpuCommand.cpp](package/gpu/GpuCommand.cpp),
+  [GpuPublish.cpp](package/gpu/GpuPublish.cpp), [GpuBridge.h](package/gpu/GpuBridge.h),
+  [GpuKernelStubs.cpp](package/gpu/GpuKernelStubs.cpp), [ShengGmuVotes.c](package/gpu/ShengGmuVotes.c).
+- [3rd/UniXNU-NX769J/package/gpu](3rd/UniXNU-NX769J/package/gpu) and
+  [3rd/UniXNU-NX769J/docs/DEVICE-EVIDENCE.md](3rd/UniXNU-NX769J/docs/DEVICE-EVIDENCE.md#L164-L168),
+  the reference port and the `gpu1` to `gpu3` and `gpu11` to `gpu16` rows.
+- [scripts/build-nx769j-gpu.py](scripts/build-nx769j-gpu.py),
+  [scripts/build-nx769j-metal.sh](scripts/build-nx769j-metal.sh),
+  [scripts/make-nx769j-gpu-addon.py](scripts/make-nx769j-gpu-addon.py),
+  [scripts/data/nx769j-adreno-inputs.json](scripts/data/nx769j-adreno-inputs.json).
+- [patches/drivers/Adreno740](patches/drivers/Adreno740), the SQE size, iOS 16 GPU role and submit
+  trace patches.
+- [board.toml](board.toml#L34-L107), [configs/nx769j_defconfig](configs/nx769j_defconfig),
+  [porting.toml](porting.toml#L502-L535),
+  [os-profiles/ios-16.5-20F66/profile.toml](os-profiles/ios-16.5-20F66/profile.toml#L21-L29).

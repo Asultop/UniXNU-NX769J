@@ -11,17 +11,24 @@
 // driver reads (firmware/Platforms/ZTE/nx769jPkg/Drivers/Nx769jKeysDxe/
 // ShengSpmiKeys.h), which is the only code in this repository that has run the
 // keys on the handset. The arbiter windows come from sm8650.dtsi: core
-// 0x0c400000, obsrvr 0x0c440000, cnfg 0x0c42d000, version 7 layout with the
-// APID table at core + 0x2000 and 0x20-byte observer channels.
+// 0x0c400000, obsrvr 0x0c440000, version 7 layout with the APID table at
+// core + 0x2000 and 0x20-byte observer channels of the executing environment.
 //
-//   nx769j-keys=1  sample every 20 ms and forward edges to sweet_hid_key()
+//   nx769j-keys=1  sample every 100 ms and forward edges to sweet_hid_key()
 //   nx769j-keys=0  nothing, and that is the default
+//
+// The sampler runs on its own kernel thread rather than a thread call: the HID
+// button service takes an IOLock and runs a command gate, both of which may
+// sleep, and the console worker is polled by another thread, so a sampler that
+// can block must be able to be scheduled out. A failed read backs off for a
+// second, as the UEFI driver does, releases anything held down, and parks the
+// sampler after sixteen consecutive faults instead of hammering a wedged bus.
 //
 // Edges are forwarded to the HID button service in package/hid/SweetHID.cpp:
 // key 0 power, 1 volume up, 2 volume down.
 #include <IOKit/IOLib.h>
-#include <kern/thread_call.h>
-#include <kern/clock.h>
+#include <kern/thread.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -46,7 +53,10 @@ constexpr uint32_t kRegRdata = 0x18;
 constexpr uint32_t kOpExtReadLong = 1u << 27;
 constexpr uint32_t kStatusDone = 1u << 0;
 constexpr uint32_t kStatusErrors = 0x0e;
-constexpr uint32_t kPolls = 100000;
+
+/* One command is a handful of arbiter reads. The UEFI driver bounds this in
+ * microseconds; a count that big would spin for tens of milliseconds. */
+constexpr uint32_t kPolls = 2000;
 
 constexpr uint32_t kPpidPon = 0x0013;   /* SID 0, PON */
 constexpr uint32_t kPpidGpio6 = 0x018d; /* SID 1, PM8550 GPIO6 */
@@ -54,23 +64,34 @@ constexpr uint32_t kRegRtSts = 0x10;
 constexpr uint32_t kPonKpdpwr = 1u << 7;
 constexpr uint32_t kPonResin = 1u << 6;
 
-constexpr uint32_t kTickNs = 20u * 1000u * 1000u;
+constexpr uint32_t kTickMs = 100;      /* sampling period */
+constexpr uint32_t kRetryMs = 1000;    /* backoff after a failed sample, as the UEFI driver does */
+constexpr uint32_t kFaultBudget = 16;  /* consecutive faults before parking the sampler */
+constexpr uint32_t kStuckSamples = 3;  /* failed samples before a held key is released */
+constexpr uint32_t kReportMs = 5000;   /* state line cadence */
+
+constexpr int kKeyPower = 0;
+constexpr int kKeyVolumeUp = 1;
+constexpr int kKeyVolumeDown = 2;
 
 volatile uint32_t *fCore;
 volatile uint32_t *fObs;
-thread_call_t fCall;
-bool fStarted;
+bool fRunning;
 int fMode;
 int fPonApid = -1;
 int fGpioApid = -1;
 uint32_t fPolls;
 uint32_t fEvents;
 uint32_t fFaults;
+uint32_t fStreak;
+uint32_t fDownMask;
+uint32_t fWorstTickMs;
 uint8_t fPonState;
 uint8_t fGpioState;
-uint32_t fFraction;  /* milliseconds, for a one-second report cadence */
+bool fParked;
 
-static inline uint32_t readReg(volatile uint32_t *base, uint32_t offset)
+static inline uint32_t
+readReg(volatile uint32_t *base, uint32_t offset)
 {
 	return base[offset / 4];
 }
@@ -94,34 +115,62 @@ findApid(uint32_t ppid)
 	return -1;
 }
 
-/* One register byte through the observer channel of an APID. */
-bool
+enum readStatus { READ_OK, READ_TIMEOUT, READ_ERROR };
+
+/* One register byte through the observer channel of an APID. The command word
+ * and the register offsets are byte for byte the ones ShengSpmiKeys.h uses. */
+readStatus
 read8(int apid, uint32_t reg, uint8_t *value)
 {
 	if (apid < 0 || !fObs) {
-		return false;
+		return READ_ERROR;
 	}
 	volatile uint32_t *channel = fObs + (uint32_t)apid * (kObsChannelStride / 4);
 	channel[kRegCmd / 4] = (kOpExtReadLong | ((reg & 0xff) << 4));
 	for (uint32_t poll = 0; poll < kPolls; poll++) {
 		uint32_t status = channel[kRegStatus / 4];
+		if (status & kStatusErrors) {
+			return READ_ERROR;
+		}
 		if (status & kStatusDone) {
-			if (status & kStatusErrors) {
-				return false;
-			}
 			*value = (uint8_t)(channel[kRegRdata / 4] & 0xff);
-			return true;
+			return READ_OK;
 		}
 	}
-	return false;
+	return READ_TIMEOUT;
 }
 
-uint64_t
-deadlineIn(uint32_t nanoseconds)
+void
+releaseHeld(void)
 {
-	uint64_t ticks = 0;
-	nanoseconds_to_absolutetime(nanoseconds, &ticks);
-	return mach_absolute_time() + ticks;
+	static const int keys[] = { kKeyPower, kKeyVolumeUp, kKeyVolumeDown };
+	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		uint32_t bit = 1u << keys[i];
+		if (fDownMask & bit) {
+			fDownMask &= ~bit;
+			sweet_hid_key(keys[i], 0);
+			fEvents++;
+			IOLog("NX769J KEYS release %d after a failed sample\n", keys[i]);
+		}
+	}
+}
+
+void
+edge(int key, bool down, const char *name)
+{
+	uint32_t bit = 1u << key;
+	bool was = (fDownMask & bit) != 0;
+	if (down == was) {
+		return;
+	}
+	if (down) {
+		fDownMask |= bit;
+	} else {
+		fDownMask &= ~bit;
+	}
+	sweet_hid_key(key, down ? 1 : 0);
+	fEvents++;
+	IOLog("NX769J KEYS %s %s\n", name, down ? "down" : "up");
 }
 
 void
@@ -129,52 +178,71 @@ sample(void)
 {
 	uint8_t pon = 0;
 	uint8_t gpio = 0;
-	bool havePon = read8(fPonApid, kRegRtSts, &pon);
-	bool haveGpio = read8(fGpioApid, kRegRtSts, &gpio);
-	if (!havePon) {
+	bool haveGpio = fGpioApid >= 0;
+	readStatus ponStatus = read8(fPonApid, kRegRtSts, &pon);
+	readStatus gpioStatus = haveGpio ? read8(fGpioApid, kRegRtSts, &gpio) : READ_OK;
+	bool okPon = ponStatus == READ_OK;
+	bool okGpio = gpioStatus == READ_OK;
+
+	if (!okPon || !okGpio) {
 		fFaults++;
+		if (fStreak == 0) {
+			IOLog("NX769J KEYS fault pon %d/%d gpio %d/%d\n",
+			    (int)ponStatus, (int)fPonApid, (int)gpioStatus, (int)fGpioApid);
+		}
+		if (++fStreak >= kStuckSamples) {
+			releaseHeld();
+		}
+		if (fStreak >= kFaultBudget && !fParked) {
+			fParked = true;
+			IOLog("NX769J KEYS parked after %u faults\n", fFaults);
+		}
 		return;
 	}
-	/* PON bits set mean pressed; the PM8550 GPIO is active low. */
-	bool power = (pon & kPonKpdpwr) != 0;
-	bool volumeDown = (pon & kPonResin) != 0;
-	bool volumeUp = haveGpio && (gpio & 1) == 0;
-	uint8_t previousPon = fPonState;
-	uint8_t previousGpio = fGpioState;
+	if (fStreak) {
+		IOLog("NX769J KEYS recovered after %u faults\n", fStreak);
+		fStreak = 0;
+	}
 	fPonState = pon;
-	fGpioState = haveGpio ? gpio : fGpioState;
-
-	if (power != (bool)(previousPon & kPonKpdpwr)) {
-		sweet_hid_key(0, power);
-		fEvents++;
-		IOLog("NX769J KEYS power %s\n", power ? "down" : "up");
+	if (haveGpio) {
+		fGpioState = gpio;
 	}
-	if (volumeDown != (bool)(previousPon & kPonResin)) {
-		sweet_hid_key(2, volumeDown);
-		fEvents++;
-		IOLog("NX769J KEYS volume down %s\n", volumeDown ? "down" : "up");
-	}
-	if (haveGpio && volumeUp != ((previousGpio & 1) == 0)) {
-		sweet_hid_key(1, volumeUp);
-		fEvents++;
-		IOLog("NX769J KEYS volume up %s\n", volumeUp ? "down" : "up");
+	/* PON bits set mean pressed; the PM8550 GPIO is active low. */
+	edge(kKeyPower, (pon & kPonKpdpwr) != 0, "power");
+	edge(kKeyVolumeDown, (pon & kPonResin) != 0, "volume down");
+	if (haveGpio) {
+		edge(kKeyVolumeUp, (gpio & 1) == 0, "volume up");
 	}
 }
 
 void
-tick(thread_call_param_t, thread_call_param_t)
+loop(void *, wait_result_t)
 {
-	if (!fStarted) {
-		return;
+	uint64_t last = mach_absolute_time();
+	uint32_t reported = 0;
+	while (fRunning) {
+		if (!fParked) {
+			sample();
+			fPolls++;
+		}
+		uint32_t period = fStreak ? kRetryMs : kTickMs;
+		IOSleep(period);
+		uint64_t now = mach_absolute_time();
+		uint64_t nanoseconds = 0;
+		absolutetime_to_nanoseconds(now - last, &nanoseconds);
+		last = now;
+		uint32_t took = (uint32_t)(nanoseconds / 1000000ull);
+		if (took > fWorstTickMs) {
+			fWorstTickMs = took;
+		}
+		reported += period;
+		if (reported >= kReportMs) {
+			reported = 0;
+			IOLog("NX769J KEYS pon %02x gpio %02x events %u faults %u worst %u ms%s\n",
+			    fPonState, fGpioState, fEvents, fFaults, fWorstTickMs,
+			    fParked ? " parked" : "");
+		}
 	}
-	fPolls++;
-	sample();
-	fFraction += kTickNs / 1000000u;
-	if (fFraction >= 5000u) {
-		fFraction = 0;
-		IOLog("NX769J KEYS pon %02x gpio %02x events %u\n", fPonState, fGpioState, fEvents);
-	}
-	thread_call_enter_delayed(fCall, deadlineIn(kTickNs));
 }
 
 int
@@ -190,7 +258,8 @@ bootArg(const char *name)
 extern "C" void
 nx769j_keys_start(void)
 {
-	if (fStarted) {
+	thread_t thread = THREAD_NULL;
+	if (fRunning) {
 		return;
 	}
 	fMode = bootArg("nx769j-keys");
@@ -210,34 +279,36 @@ nx769j_keys_start(void)
 		return;
 	}
 	uint8_t pon = 0;
-	if (!read8(fPonApid, kRegRtSts, &pon)) {
-		IOLog("NX769J KEYS PON apid %d read failed\n", fPonApid);
+	readStatus status = read8(fPonApid, kRegRtSts, &pon);
+	if (status != READ_OK) {
+		IOLog("NX769J KEYS PON apid %d read %d\n", fPonApid, (int)status);
 		return;
 	}
 	fPonState = pon;
 	uint8_t gpio = 0;
-	if (fGpioApid >= 0 && read8(fGpioApid, kRegRtSts, &gpio)) {
+	if (fGpioApid >= 0 && read8(fGpioApid, kRegRtSts, &gpio) == READ_OK) {
 		fGpioState = gpio;
 	} else {
 		fGpioApid = -1;
 	}
-	fCall = thread_call_allocate(&tick, nullptr);
-	if (!fCall) {
-		IOLog("NX769J KEYS no thread call\n");
+	fRunning = true;
+	if (kernel_thread_start(&loop, nullptr, &thread) != KERN_SUCCESS) {
+		fRunning = false;
+		IOLog("NX769J KEYS no sampler thread\n");
 		return;
 	}
-	fStarted = true;
-	IOLog("NX769J KEYS start mode %d pon apid %d rt %02x gpio apid %d rt %02x\n",
-	    fMode, fPonApid, fPonState, fGpioApid, fGpioState);
-	thread_call_enter_delayed(fCall, deadlineIn(kTickNs));
+	thread_deallocate(thread);
+	IOLog("NX769J KEYS start mode %d pon apid %d rt %02x gpio apid %d rt %02x tick %u ms\n",
+	    fMode, fPonApid, fPonState, fGpioApid, fGpioState, kTickMs);
 }
 
 extern "C" void
 nx769j_keys_report(void)
 {
-	if (!fStarted) {
+	if (!fRunning) {
 		return;
 	}
-	IOLog("NX769J KEYS polls %u events %u faults %u pon %02x gpio %02x\n",
-	    fPolls, fEvents, fFaults, fPonState, fGpioState);
+	IOLog("NX769J KEYS polls %u events %u faults %u worst %u ms down %01x pon %02x gpio %02x%s\n",
+	    fPolls, fEvents, fFaults, fWorstTickMs, fDownMask, fPonState, fGpioState,
+	    fParked ? " parked" : "");
 }

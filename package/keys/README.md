@@ -33,14 +33,22 @@ cnfg 0x0c42d000, version 7. An APID is found by scanning the table at
 | Argument | Effect |
 | --- | --- |
 | `nx769j-keys=0` | Default: the driver returns before it maps anything |
-| `nx769j-keys=1` | Sample every 20 ms, forward edges, and log the state every five seconds |
+| `nx769j-keys=1` | Sample every 100 ms on its own kernel thread, forward edges, and log the state every five seconds |
 
 ## Behaviour
 
-Each 20 ms sample reads two bytes. An edge is forwarded as
+Each sample reads two bytes. An edge is forwarded as
 `sweet_hid_key(0 power, 1 volume up, 2 volume down, down)`, so iOS sees the same
 consumer-control usages `AppleM68Buttons` publishes. `nx769j_keys_report()` prints
-`NX769J KEYS polls N events M faults K pon XX gpio XX` from the heartbeat, which
-keeps a silent screen from hiding a stalled timer. A failed PON read increments
-`faults` and reports nothing pressed, so a wedged arbiter cannot produce a
-stuck key.
+`NX769J KEYS polls N events M faults K worst W ms down X pon XX gpio XX` from the
+heartbeat, which keeps a silent screen from hiding a stalled sampler.
+
+The sampler runs on a kernel thread, not a thread call. `sweet_hid_key()` takes
+`SweetHIDButtons`'s client lock and runs a command gate, and the console worker
+drains its queue from another thread; both can sleep, so the sampler must be
+schedulable like any other kernel thread. A sample that fails backs off for a
+second the way `Nx769jKeysDxe.c` does, releases any key it is still reporting
+down after three failures, and after sixteen consecutive faults parks itself and
+touches the arbiter no more. Parking is reported in the five-second line and in
+the heartbeat, so a wedged bus shows up as `parked` instead of as a stuck key or
+a silently dead timer.

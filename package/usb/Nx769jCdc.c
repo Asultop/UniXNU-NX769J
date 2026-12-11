@@ -29,6 +29,16 @@ static uint32_t saved_clock, saved_vbus, init_timeout;
 static volatile uint32_t *usb2_refclk;
 static uint32_t inherited_refclk, inherited_phy_reset;
 static uint64_t counter_hz;
+/* Liveness guard. A host can stop consuming without telling us: DTR stays up,
+ * dwc3_poll keeps returning zero events and the console quietly turns into a
+ * drop counter. Watch the transmit queue so a byte that never leaves it is
+ * noticed inside three seconds instead of never. An idle console has an empty
+ * queue, so silence alone never trips this. */
+#define GUARD_STALL_SECONDS 3
+#define GUARD_REARM_TRIES 8
+#define GUARD_DROP_LOG_SECONDS 15
+static uint32_t cdc_rx_bytes, cdc_stalls, cdc_rearms;
+static uint64_t cdc_dropped, cdc_last_drop_log;
 /* Last completed check for the panic screen, including failures before enumeration. */
 volatile uint32_t nx769j_cdc_stage;
 char nx769j_cdc_panic_text[2048];
@@ -451,8 +461,11 @@ static void shot_send(struct shot_state *s)
     }
 }
 
-/* A host that asks and then stops talking must not strand the console. */
-#define EDL_REQUEST_IDLE_SECONDS 20
+/* A host that asks and then stops talking must not strand the console. The
+ * idle window is short because one request line is all the exchange needs, and
+ * the absolute cap keeps a wedged handshake from holding the controller. */
+#define EDL_REQUEST_IDLE_SECONDS 5
+#define EDL_WINDOW_MAX_SECONDS 30
 static void edl_console(unsigned idle_seconds);
 
 /* The normal console is not a command interpreter: it recognises only the EDL
@@ -462,9 +475,35 @@ static void edl_byte(uint8_t c)
     if (nx_edl_request_byte(&edl_line, c)) __atomic_store_n(&edl_wanted, 1, __ATOMIC_RELEASE);
 }
 
+/* One re-arm, retried with backoff. A failed start used to be a single log
+ * line and a console that stayed dead for the rest of the boot; retry it and
+ * report the state through nx769j_cdc_stage instead. */
+static void cdc_rearm(const char *why)
+{
+    printf("NX769J CDC %s; re-arming the controller\n", why);
+    cdc_stalls++;
+    shot_cancel(&shot);
+    shot.used = shot.discard = 0;
+    nx_edl_request_reset(&edl_line);
+    __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
+    for (unsigned attempt = 0; attempt < GUARD_REARM_TRIES; attempt++) {
+        dwc3_stop(dev);
+        if (dwc3_start(dev) == 0) {
+            cdc_rearms++;
+            nx769j_cdc_stage = 0xc00 | attempt;
+            return;
+        }
+        IOSleep(250);
+    }
+    nx769j_cdc_stage = 0xcff;
+    printf("NX769J CDC re-arm is still failing; retrying every two seconds\n");
+}
+
 static void worker(void *unused, wait_result_t result)
 {
     unsigned failures = 0;
+    uint64_t progress = counter_ticks(), last_drop = dwc3_dropped(dev);
+    size_t last_queued = dwc3_queued(dev);
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
             int rc = poll_console();
@@ -473,15 +512,14 @@ static void worker(void *unused, wait_result_t result)
              * enumerated but could not configure it until the next boot. Drop the
              * exchange state, retry briefly and re-arm the controller instead. */
             if (rc < 0) {
-                shot_cancel(&shot);
-                shot.used = shot.discard = 0;
-                nx_edl_request_reset(&edl_line);
-                __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
                 if (++failures > 64) {
-                    printf("NX769J CDC poll failed %d; re-arming the controller\n", rc);
-                    dwc3_stop(dev);
-                    if (dwc3_start(dev) < 0) printf("NX769J CDC re-arm failed\n");
+                    cdc_rearm("poll failed");
                     failures = 0;
+                } else {
+                    shot_cancel(&shot);
+                    shot.used = shot.discard = 0;
+                    nx_edl_request_reset(&edl_line);
+                    __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
                 }
                 __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
                 IOSleep(2);
@@ -492,6 +530,7 @@ static void worker(void *unused, wait_result_t result)
                 uint8_t bytes[64];
                 shot_session(&shot);
                 size_t n = dwc3_read(dev, bytes, sizeof(bytes));
+                cdc_rx_bytes += (uint32_t)n;
                 for (size_t i = 0; i < n; ++i) {
                     if (shot_enabled) shot_byte(&shot, bytes[i]);
                     if (edl_request) edl_byte(bytes[i]);
@@ -508,6 +547,30 @@ static void worker(void *unused, wait_result_t result)
                 edl_console(EDL_REQUEST_IDLE_SECONDS);
             }
             __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+            /* Liveness guard: a byte that stays in the queue means the host
+             * stopped consuming. Silence alone is not a fault, so an empty
+             * queue never trips this. */
+            size_t queued = dwc3_queued(dev);
+            uint64_t dropped = dwc3_dropped(dev);
+            uint64_t now = counter_ticks();
+            if (queued != last_queued) {
+                last_queued = queued;
+                progress = now;
+            } else if (queued && now - progress > (uint64_t)GUARD_STALL_SECONDS * counter_hz) {
+                printf("NX769J CDC transmit queue stalled at %u bytes\n", (unsigned)queued);
+                cdc_rearm("transmit queue stalled");
+                last_queued = dwc3_queued(dev);
+                progress = counter_ticks();
+            }
+            if (dropped != last_drop) {
+                if (dropped - last_drop > 4096 &&
+                    now - cdc_last_drop_log > (uint64_t)GUARD_DROP_LOG_SECONDS * counter_hz) {
+                    cdc_last_drop_log = now;
+                    printf("NX769J CDC host is slow: dropped %llu bytes\n", (unsigned long long)dropped);
+                }
+                last_drop = dropped;
+                cdc_dropped = dropped;
+            }
         }
         IOSleep(2);
     }
@@ -572,6 +635,7 @@ static void edl_console(unsigned idle_seconds)
     uint8_t bytes[64];
     uint32_t generation = dwc3_rx_generation(dev);
     uint64_t overflow = dwc3_rx_overflow(dev), offered = 0, idle_deadline = 0;
+    uint64_t window_deadline = idle_seconds ? counter_ticks() + (uint64_t)EDL_WINDOW_MAX_SECONDS * counter_hz : 0;
     int pending = 0;
     if (shot_enabled) { shot_cancel(&shot); shot.used = shot.discard = 0; }
     while (dwc3_read(dev, bytes, sizeof(bytes))) {} /* Discard pre-panic data. */
@@ -613,9 +677,23 @@ static void edl_console(unsigned idle_seconds)
             }
         }
         if (shot_enabled && !pending && !input.challenge) shot_send(&shot);
+        if (window_deadline && counter_ticks() > window_deadline) {
+            printf("NX769J CDC EDL window expired after %d s\n", EDL_WINDOW_MAX_SECONDS);
+            return;
+        }
         if (idle_deadline && !pending && counter_ticks() > idle_deadline) return;
         delay_us(NULL, 100);
     }
+}
+
+/* Console health for the heartbeat. Counters are written by the worker and
+ * read from another thread, so everything crosses a release/acquire pair. */
+void nx769j_cdc_stats(uint32_t *rx, uint64_t *dropped, uint32_t *stalls, uint32_t *rearms)
+{
+    if (rx) *rx = __atomic_load_n(&cdc_rx_bytes, __ATOMIC_ACQUIRE);
+    if (dropped) *dropped = __atomic_load_n(&cdc_dropped, __ATOMIC_ACQUIRE);
+    if (stalls) *stalls = __atomic_load_n(&cdc_stalls, __ATOMIC_ACQUIRE);
+    if (rearms) *rearms = __atomic_load_n(&cdc_rearms, __ATOMIC_ACQUIRE);
 }
 
 /* Called by the panic screen after it has rendered the message and frames.
