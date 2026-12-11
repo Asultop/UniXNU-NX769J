@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Run every power-side check that does not need the handset.
+
+The four scripts below decide whether a capture means anything: the report ranks
+the gauge and checks the sweep coverage, the scanner ranks what the sweep found,
+the decoder owns the register rule and the boot driver owns the console order.
+running them together is the gate before a hardware round, because a capture read
+through a broken checker produces a confident wrong answer.
+
+Usage: nx769j-power-gate.py
+"""
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CHECKS = [
+    ('capture report', ['nx769j-capture-report.py', '--selftest']),
+    ('bus scan', ['nx769j-spmi-scan.py', '--selftest']),
+    ('decoder', ['nx769j-batt-decode.py', '--selftest']),
+    ('rule agreement', ['nx769j-batt-rule-agree.py']),
+    ('boot capture', ['nx769j-boot-capture.py', '--selftest']),
+]
+
+
+def main():
+    failed = []
+    for name, args in CHECKS:
+        done = subprocess.run([sys.executable, str(HERE / args[0])] + args[1:],
+                              capture_output=True, text=True)
+        first = (done.stdout.strip().splitlines() or [''])[0]
+        print('%-16s %s' % (name, first if done.returncode == 0 else 'FAILED (exit %d)' % done.returncode))
+        if done.returncode:
+            failed.append((name, done.stdout + done.stderr))
+    for name, output in failed:
+        print('\n-- %s --\n%s' % (name, output.strip()))
+    print('gate: %d checks, %d failed' % (len(CHECKS), len(failed)))
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
