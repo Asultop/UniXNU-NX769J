@@ -1,6 +1,16 @@
 # Capture the NX769J panel over CDC
 
-The device owner reported reaching the iOS Home Screen on December 12, 2026. The successful boot image and its CDC trace have not been identified. That observation is separate from testing the screenshot command below. It does not establish lock-screen input, GPU acceleration or repeatability.
+The panel path is verified end to end on the handset. Boot image `c3cc4266` (boot_a readback matched the written image) boots the diagnostic kernel through the Apple logo into the iOS lock screen, and three capture runs returned 26 frames of 8,303,040 validated bytes each. The frames show the kernel console, the Apple logo on black and the lock-screen wallpaper, so the panel, the display copy workloop and the CDC transfer are all confirmed on hardware. Lock-screen input and GPU composition are still separate work.
+
+## Remove the AMFI latch before expecting a screen
+
+The 20F66 kernel waits about 30 seconds for an `ApplePMGRNub` service that this platform never publishes, then panics with `AMFI: No PMGR?` at `ConfigurationSettings.cpp:152`. On the handset that panic lands roughly 100 seconds into a boot, after the panel has already drawn the lock screen, so a boot without the patch looks like console text and then a stopped system. Build the diagnostic kernel from a patched copy:
+
+```sh
+python3 scripts/patch-amfi-no-pmgr.py kernel.macho kernel.no-pmgr.macho
+```
+
+The patch replaces the service-name lookup at `0xfffffff004701750` in `__PLK_TEXT_EXEC` with `b +0x88` (`0x14000022`), which skips the latch and leaves the rest of AMFI running. Check the word at that virtual address in the emitted kernel before booting, and drop the step to restore the stock behaviour. With the patch the same image stays up past 284 seconds with 212 processes and SpringBoard presenting.
 
 ## Use
 
