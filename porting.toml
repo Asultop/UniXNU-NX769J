@@ -476,6 +476,13 @@ next_action = ["Build the board input archive against the resolved iOS 16.5 kern
 
 [[area.evidence]]
 kind = "device"
+reference = "package/keys/README.md"
+revision = "1c2d0fffd01e2619de2dfc9b44bfb34b0628d02d"
+command = "Boot boot_a ac3d1573 with nx769j-keys=1, then run out/cdc-shot-host/inject-key.py --key 2 --hold 0.9 with the lock screen up and diff the pair against a control pair captured with no injection."
+result = "The injection logged NX769J KEYS inject 2 down and up with no button-service warning, so the edge reached the HID service. The held frame differed from the baseline in 18,696 of 1,383,840 sampled pixels inside one 530x218 box at x 292..822 y 408..626 (the volume HUD); the frame after the release differed from the held frame in the same box, and a control pair captured with no injection differed by zero samples."
+
+[[area.evidence]]
+kind = "device"
 reference = "docs/IOS-ROOT-STORAGE.md"
 revision = "b1d9504a70e43eeb632c5e2e82d733864e4c2f6e"
 command = "Capture Goodix initialization during the default boot."
@@ -574,6 +581,13 @@ findings = ["The arbiter map is now readable from the kernel: nx769j_spmi_dump()
 completion = ["Observe the bound platform power provider, its published nub and an independent boot milestone after the previous AMFI panic.", "Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
 limits = ["Regulator ownership, battery units and sleep transitions are unimplemented. No power data is sourced for this board."]
 next_action = ["Verify the installed firmware reset provider and its post-handoff mapping before using the stock platform-specific EDL interface.", "Qualify a board-owned backend for the 20F66 always-on state interface and verify its ownership and reset lifetime before publishing the nub.", "Record the PMIC regulator inventory and the firmware ownership boundary from the vendor device tree."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/PMIC-ARBITER.md"
+revision = "1c2d0fffd01e2619de2dfc9b44bfb34b0628d02d"
+command = "Boot boot_a ac3d1573 with nx769j-keys=1, capture the console, and deduplicate the NX769J SPMI lines."
+result = "Arbiter 70010000 reported 896 APIDs and 597 configured peripherals across slaves 0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 13 and 14: slave 0 with 148 including PON 0x13, slaves 2, 3, 4 and 6 with an identical 49-address layout, slave 7 with 58, slave 8 with 57, slave 10 with 26, slaves 12 and 13 with 19 each and slave 14 with one. PON 0x0013 answered at APID 533 and the PM8550 GPIO block 0x018d at APID 559, matching what the UEFI key driver uses."
 
 [[area.evidence]]
 kind = "device"
