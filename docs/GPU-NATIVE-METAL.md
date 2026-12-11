@@ -548,6 +548,22 @@ word, and a base with content - because they fail differently: a zero base means
 CP was never pointed anywhere, a zero word means the copy did not land, and a base
 with content leaves the fault elsewhere.
 
+**One protect entry too many.** `a730_protect_regs[]` has 48 entries and
+`a6xx_set_cp_protect` writes only the first 47: the last one is the span that
+CP_PROTECT_CNTL bit 3 stretches to the end of the register space, so writing it as a
+bounded range moves the infinite span. Positions 45 and 46 are zero on purpose -
+the catalog says so - and the shipped table carries neither, correctly.
+
+It also carried position 47. Writing that makes 0x1f8c0 the start of the infinite
+span instead of 0x1f8a3, and leaves everything between them unprotected where the
+catalog protects it. The kernel now skips any entry at or past the span, with the
+count pinned as 48 and the reason written beside it.
+
+This does not explain a stalled CP: protection that is too weak does not stop
+anything. It is recorded because it is a difference from the catalog that a
+comparison can prove, and because the next reader of that table deserves to know
+which entry is the span.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

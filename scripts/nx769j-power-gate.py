@@ -26,6 +26,7 @@ CHECKS = [
     ('iogpu abi', ['nx769j-iogpu-abi.py', '--selftest']),
     ('adrenometal abi', ['nx769j-adrenometal-abi.py', '--selftest']),
     ('cpint bits', ['nx769j-cpint-bits.py', '--selftest']),
+    ('cp protect', ['nx769j-cp-protect.py', '--selftest']),
     ('pmic diff', ['nx769j-pmic-diff.py', '--selftest']),
     ('battery keys', ['nx769j-battery-keys.py', '--selftest']),
     ('hid events', ['nx769j-hid-events.py', '--selftest']),
