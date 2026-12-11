@@ -138,8 +138,11 @@ def sweep_section(text):
     return out
 
 KEYS_EDGE = re.compile(r"NX769J KEYS (power|volume up|volume down) (down|up)")
-KEYS_INJECT = re.compile(r"NX769J KEYS inject (\d) (down|up)")
-KEYS_STATE = re.compile(r"NX769J KEYS (?:polls (\d+) )?events (\d+) faults (\d+) worst (\d+) ms")
+KEYS_INJECT = re.compile(r"NX769J KEYS inject (\d) (down|up)(?: (delivered|refused))?")
+KEYS_SELFTEST = re.compile(r"NX769J KEYS selftest volume up down (delivered|refused) up (delivered|refused)")
+KEYS_STATE = re.compile(r"NX769J KEYS (?:polls (\d+) )?(?:pon [0-9a-f]{2} gpio [0-9a-f]{2} )?"
+                        r"events (\d+) faults (\d+) worst (\d+) ms"
+                        r"(?: delivered (\d+) refused (\d+))?")
 
 
 def keys_section(text):
@@ -173,15 +176,34 @@ def keys_section(text):
     else:
         out.append("presses: none in this capture")
     if injects:
-        out.append("synthetic: %d edge(s) accepted: %s" % (len(injects), ", ".join(
-            "key %s %s" % pair for pair in injects)))
+        accepted = [edge for edge in injects if edge[2] != "refused"]
+        out.append("synthetic: %d edge(s), %d accepted: %s" % (
+            len(injects), len(accepted),
+            ", ".join("key %s %s %s" % tuple(edge) for edge in injects)))
+    # A boot self-test proves the delivery path without a press: the same entry
+    # point a button uses, called once by the sampler, and its answer recorded.
+    selftest = KEYS_SELFTEST.search(joined)
+    if selftest:
+        out.append("selftest: volume up down %s, up %s" % selftest.groups())
     if states:
-        _polls, events, faults, worst = states[-1]
-        out.append("sampler: %s events, %s faults, worst %s ms%s"
-                   % (events, faults, worst, ", parked" if "parked" in joined else ""))
+        _polls, events, faults, worst = states[-1][:4]
+        counters = states[-1][4:]
+        park = ", parked" if "parked" in joined else ""
+        tail = ""
+        if counters[0] is not None:
+            tail = ", delivered %s refused %s" % counters
+        out.append("sampler: %s events, %s faults, worst %s ms%s%s"
+                   % (events, faults, worst, park, tail))
         if int(events) == 0 and not edges:
-            out.append("verdict: the bus answered and nothing was pressed, so this capture "
-                       "cannot show a button working")
+            if selftest and "delivered" in selftest.groups():
+                out.append("verdict: the delivery path works and nothing was pressed, so this "
+                           "capture tests HID delivery rather than the bus")
+            elif selftest:
+                out.append("verdict: the button service refused the edge, so the press never "
+                           "reached HID")
+            else:
+                out.append("verdict: the bus answered and nothing was pressed, so this capture "
+                           "cannot show a button working")
     return out
 
 RING = re.compile(r"NX769J GPU ring base ([0-9a-f]+) words (\d+):((?: [0-9a-f]{8})+)")
@@ -402,6 +424,21 @@ def selftest():
                                                                                "00000001", "00000002"]) + chr(10))
     clipped = "\n".join(ring_decode(short, 0x67))
     assert "overruns the window by 6 words" in clipped, clipped
+    # A boot self-test separates delivery from the bus: the edges were accepted by
+    # the button service, so nothing was pressed and the capture still proves the
+    # path that a press takes.
+    tested = ("NX769J KEYS selftest volume up down delivered up delivered\n"
+              "NX769J KEYS pon 00 gpio 01 events 0 faults 0 worst 101 ms delivered 2 refused 0\n")
+    keys_tested = "\n".join(keys_section(tested))
+    assert "selftest: volume up down delivered, up delivered" in keys_tested, keys_tested
+    assert "delivered 2 refused 0" in keys_tested, keys_tested
+    assert "the delivery path works and nothing was pressed" in keys_tested, keys_tested
+    # A refusal is the other half: the service was missing, so the edge never
+    # reached HID and no press could have either.
+    refused = ("NX769J KEYS selftest volume up down refused up refused\n"
+               "NX769J KEYS pon 00 gpio 01 events 0 faults 0 worst 101 ms delivered 0 refused 2\n")
+    keys_refused = "\n".join(keys_section(refused))
+    assert "the button service refused the edge" in keys_refused, keys_refused
     keys = "\n".join(keys_section(pressed))
     assert "presses: power 1 down and 1 up" in keys, keys
     assert "cannot show a button working" not in keys, keys

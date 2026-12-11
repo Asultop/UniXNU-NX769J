@@ -34,6 +34,8 @@
 #include <stdint.h>
 
 extern "C" void sweet_hid_key(int key, int down);
+extern "C" int sweet_hid_key_ex(int key, int down);
+extern "C" void sweet_hid_button_stats(uint32_t *delivered, uint32_t *refused);
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -215,15 +217,36 @@ sample(void)
 	}
 }
 
+/* Defined below the sampler; the self test asks for its boot argument here. */
+int bootArg(const char *name);
+
 void
 loop(void *, wait_result_t)
 {
 	uint64_t last = mach_absolute_time();
 	uint32_t reported = 0;
+	/* A synthetic edge ahead of any real press separates the delivery path from
+	 * the read path: with nx769j-keyinject=2 the sampler pushes volume up down and
+	 * up through the same entry point a button uses, once the button service has
+	 * had a tick to match, and the log says whether it was accepted. */
+	static int selftest = -1;
+	if (selftest < 0) {
+		selftest = bootArg("nx769j-keyinject") >= 2 ? 0 : 3;
+	}
 	while (fRunning) {
 		if (!fParked) {
 			sample();
 			fPolls++;
+			if (selftest == 1) {
+				int down = sweet_hid_key_ex(kKeyVolumeUp, 1);
+				IOSleep(50);
+				int up = sweet_hid_key_ex(kKeyVolumeUp, 0);
+				IOLog("NX769J KEYS selftest volume up down %s up %s\n",
+				    down ? "delivered" : "refused", up ? "delivered" : "refused");
+				selftest = 3;
+			} else if (selftest == 0) {
+				selftest = 1;
+			}
 		}
 		uint32_t period = fStreak ? kRetryMs : kTickMs;
 		IOSleep(period);
@@ -238,8 +261,11 @@ loop(void *, wait_result_t)
 		reported += period;
 		if (reported >= kReportMs) {
 			reported = 0;
-			IOLog("NX769J KEYS pon %02x gpio %02x events %u faults %u worst %u ms%s\n",
-			    fPonState, fGpioState, fEvents, fFaults, fWorstTickMs,
+			uint32_t delivered = 0, refused = 0;
+			sweet_hid_button_stats(&delivered, &refused);
+			IOLog("NX769J KEYS pon %02x gpio %02x events %u faults %u worst %u ms"
+			    " delivered %u refused %u%s\n",
+			    fPonState, fGpioState, fEvents, fFaults, fWorstTickMs, delivered, refused,
 			    fParked ? " parked" : "");
 		}
 	}
@@ -518,8 +544,9 @@ nx769j_keys_inject(int key, int down)
 	if (key < 0 || key > 3) {
 		return;
 	}
-	IOLog("NX769J KEYS inject %d %s\n", key, down ? "down" : "up");
-	sweet_hid_key(key, down ? 1 : 0);
+	int delivered = sweet_hid_key_ex(key, down ? 1 : 0);
+	IOLog("NX769J KEYS inject %d %s %s\n", key, down ? "down" : "up",
+	    delivered ? "delivered" : "refused");
 }
 
 /* Every mapped peripheral of one slave, in address order. The board carries

@@ -530,9 +530,15 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 	collection->release();
 }
 
+/* Delivered and refused edges. A press that the service swallowed and a press
+ * that never reached it look the same from the PMIC side, so both are counted
+ * and reported instead of being assumed. */
+static uint32_t gEdgesDelivered;
+static uint32_t gEdgesRefused;
+
 /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
-extern "C" void
-sweet_hid_key(int key, int down)
+extern "C" int
+sweet_hid_key_ex(int key, int down)
 {
 	static const UInt32 usages[] = {
 		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
@@ -541,14 +547,34 @@ sweet_hid_key(int key, int down)
 
 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
 		gSweetButtons->key(usages[key], down != 0);
-		return;
+		gEdgesDelivered++;
+		return 1;
 	}
+	gEdgesRefused++;
 	/* An edge that arrives before the service matches would otherwise vanish
 	 * without a trace, which is indistinguishable from a key that never read. */
 	static bool warned;
 	if (!warned) {
 		warned = true;
 		IOLog("NX769J KEYS edge %d %d has no button service yet\n", key, down);
+	}
+	return 0;
+}
+
+extern "C" void
+sweet_hid_key(int key, int down)
+{
+	(void)sweet_hid_key_ex(key, down);
+}
+
+extern "C" void
+sweet_hid_button_stats(uint32_t *delivered, uint32_t *refused)
+{
+	if (delivered) {
+		*delivered = gEdgesDelivered;
+	}
+	if (refused) {
+		*refused = gEdgesRefused;
 	}
 }
 
