@@ -33,10 +33,10 @@ run() {
 : >"$out"
 printf '# NX769J device inputs, collected %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >>"$out"
 
-# 1. userdata GPT extents. These become board.toml [userdata] first_lba/last_lba
+# 1. Read the dedicated unixnu GPT extent for board.toml [userdata]
 #    together with lba_bytes. A wrong range overwrites an unrelated partition,
 #    so read them from the live GPT and never guess.
-run "GPT: userdata extents" adb shell "sgdisk --print /dev/block/sda"
+run "GPT: unixnu and userdata extents" adb shell "sgdisk --print /dev/block/sda"
 run "GPT: block sizes" adb shell "cat /proc/partitions"
 run "GPT: logical block size" adb shell "blockdev --getss /dev/block/sda"
 

@@ -19,7 +19,7 @@ import fdt
 ROOT = Path(__file__).resolve().parents[1]
 REC = runpy.run_path(str(ROOT / 'scripts/build-recovery-menu-image.py'))
 PINS = dict(runpy.run_path(str(ROOT / 'scripts/build-ram-probe-payload.py'))['KERNEL_CDC'],
-            **{'kernel.macho': '1acbf5640be3d1e4bf41171380a924a65ddc7cad611d6dc84683466cd9cf0905'})
+            **{'kernel.macho': '8b905a47846bcbbd562d6fe3b4129b09c8524b034f5c4176c02f3db971c0ff82'})
 BASE, INFO, ENTRY, SHIM, FAT = 0xa8000000, 0x02800000, 0x02801000, 0x02820000, 0x02b21000
 END = FAT + REC['FAT_SIZE']
 GZIP_LOAD_OFFSET = 0x80000
@@ -28,7 +28,7 @@ SIGNATURE = 0x315257504a36374e
 require = REC['require']
 
 
-def checked_fat(source, dest):
+def checked_fat(source, dest, kernel_sha256):
     shutil.copyfile(source, dest)
     require(dest.stat().st_size == REC['FAT_SIZE'], 'Unexpected FAT size')
     with PyFatFS(str(dest)) as volume:
@@ -37,8 +37,12 @@ def checked_fat(source, dest):
         volume.writebytes(menu, (ROOT / 'firmware/menu/power-on.toml').read_bytes())
     with PyFatFS(str(dest), read_only=True) as volume:
         require(volume.readbytes(menu) == (ROOT / 'firmware/menu/power-on.toml').read_bytes(), 'FAT menu readback')
-        for name, pin in PINS.items():
-            require(hashlib.sha256(volume.readbytes('/EFI/UniXNU/Payloads/' + name)).hexdigest() == pin, name)
+        for name, pin in {**PINS, 'kernel.macho': kernel_sha256}.items():
+            data = volume.readbytes('/EFI/UniXNU/Payloads/' + name)
+            require(hashlib.sha256(data).hexdigest() == pin, name)
+            if name == 'kernel.macho':
+                require(b'no unixnu partition' in data and b'no userdata partition' not in data,
+                        'Expected the dedicated unixnu GPT root driver')
     return dest.read_bytes()
 
 
@@ -84,7 +88,7 @@ def build(args, work):
     names = {e['name'] for e in extract['flatten'](extract['collect'](fd))}
     require(len(fd) == 0x300000 and {'Nx769jPowerOnFatDxe', 'UniXNU', 'DarwinBoot'} <= names and
             not {'Nx769jRecoveryFatDxe', 'UniXNURamDiskDxe'} & names, 'Expected the normal-entry board FD')
-    fat = checked_fat(args.fat, work / 'menu.fat')
+    fat = checked_fat(args.fat, work / 'menu.fat', args.root_kernel_sha256)
     entry = args.entry.read_bytes()
     require(0 < len(entry) <= 0xf000 and SHIM + len(shim) + len(fd) <= FAT, 'Overlapping firmware input')
     bundle = bytearray(END)
@@ -120,6 +124,8 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     for key in ('boot', 'entry', 'shim', 'dtb', 'abl-fdt', 'fd', 'fat', 'avbtool', 'out'):
         cli.add_argument('--' + key, type=Path, required=True)
+    cli.add_argument('--root-kernel-sha256', default=PINS['kernel.macho'],
+                     help='pin the linked kernel containing the owner-signed root policies')
     cli.add_argument('--fdt-address', type=lambda s: int(s, 0), required=True)
     args = cli.parse_args()
     with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:

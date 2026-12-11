@@ -2,7 +2,7 @@
 
 ## Boot behavior
 
-A normal power-on in slot A must show Android and UniXNU without a recovery key, a PC or an Android reboot request. Volume up and down move the selection. Power confirms it. Keep the current eight-second Android default. A key press cancels the countdown. Android must reach the existing HyperOS installation. UniXNU selects the existing 20F66 CDC payload and DarwinBoot. Reaching the iOS lock screen is a separate checkpoint.
+A normal power-on in slot A must show Android and UniXNU without a recovery key, a PC or an Android reboot request. Volume up and down move the selection. Power confirms it. List UniXNU first and boot it after eight seconds. List Android second. A key press cancels the countdown. Android must reach the existing HyperOS installation. UniXNU selects DarwinBoot and the 20F66 kernel with CDC and a dedicated UFS root. Reaching the iOS lock screen is a separate checkpoint.
 
 ## Normal boot image
 

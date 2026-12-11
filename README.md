@@ -85,7 +85,7 @@ device over read-only adb and recorded in
 
 | Value | Status | Recorded in |
 | --- | --- | --- |
-| `userdata` first/last LBA, block size | **measured** 3302184 / 124002298 / 4096 | `board.toml` `[userdata]` |
+| `userdata` first/last LBA, block size | **dedicated unixnu** 115613440 / 124002047 / 4096 | `board.toml` `[userdata]` |
 | Splash reservation | **measured** `0xe3940000` / `0x2b00000`, `cont_splash_region` | `dts/nx769j.dts`, `board.toml` `[[bootimg.dtb_node]]` |
 | Panel geometry | **measured** 1116x2480 | `porting.toml` display area |
 | DRAM base and SKU | **measured** base `0x80000000`, 16 GiB unit | `dts/nx769j.dts` `memory` |
@@ -236,7 +236,9 @@ source overrides.
 
 ## Installing alongside Android
 
-Writing the OS images into the `[userdata]` windows destroys Android's `/data`,
+The test phone now has a dedicated 32 GiB `unixnu` partition. The board uses it for the OS and SystemOS image. See [the root storage report](docs/IOS-ROOT-STORAGE.md#nx769j-dedicated-root-partition). The shared image builder may still print `fastboot flash userdata`. That command would target Android.
+
+On a phone with the original GPT, writing the OS images into Android `userdata` destroys `/data`,
 which is its user data partition. Android keeps its system images but no longer
 boots to a usable state. To keep the stock system bootable, install into a
 separate `unixnu` partition instead, using the

@@ -28,3 +28,18 @@ The iPhone X D22AP BuildManifest for 20F66 identifies two `RestoreRamDisk` membe
 1. Qualify USB reception during normal XNU startup. Reserve a bounded image buffer, receive a 1 MiB test pattern in acknowledged chunks and verify its hash. A disconnect or overflow should discard the partial image. The tested revision 21 console consumes incoming commands during panic. [CDC implementation](../package/usb/Nx769jCdc.c) · [RX capacity](../package/usb/Dwc3.h)
 2. Bring up the board's PMGR path and repeat with one recovery image and its matching trust cache. Budget the kernel, ramdisk, VM working memory and reserved regions before choosing the handoff window. Publish the completed image as a plain `RAMDisk` in `/chosen/memory-map` before BSD root selection. XNU's `rd=md0` path can consume this mapping. Verify the APFS mount and the running recovery `launchd` (PID 1) over CDC. Exclude handset UFS and persistent Data callbacks from this test build. [XNU BSD root selection](https://github.com/apple-oss-distributions/xnu/blob/xnu-8796.101.5/iokit/bsddev/IOKitBSDInit.cpp) · [Current PMGR checkpoint](UEFI-FIRMWARE.md#pmgr-and-the-reference-lock-screen)
 3. For a full system test, a proposed PC-backed driver would serve OS and SystemOS as read-only disks over USB while XNU is running. Limit requests to the two image files and use a disposable writable Data volume in RAM or a separate host image. Preserve the APFS volume UUIDs, root verification and cryptex mounting used by the reference. Record a known root-file read, both mounts, a Data write/read, system `launchd`, backboardd and a visible SpringBoard lock screen with a responding input event. Use host-side logs for I/O and CDC for boot evidence. The board's measured OS and SystemOS images total about 7.78 GiB. A run of this USB-backed root on NX769J remains outstanding. [Root volumes](../device-inputs.md) · [Reference device milestones](https://github.com/xwsjjctz/UniXNU-NX769J/blob/841a86ace1caa36c0528fbf6133df36acc41b516/docs/DEVICE-EVIDENCE.md#L134-L162)
+
+## NX769J dedicated root partition
+
+On December 11, 2026 the handset GPT placed `unixnu` at LUN 0, entry 13, LBA 115613440 through 124002047. Android `userdata` ends at 115613439. Each logical block is 4096 bytes. The first 8,357,150,720 bytes of `unixnu` read as zero before installation. The OS and SystemOS image and its subsequent table and header updates were read back through Firehose. SHA-256 of the resulting 8,423,211,008 bytes is `d9560a7b719a7781047e64676620e97964bb01ca8273ad22c1685434ad9882cd`.
+
+| Manifest entry | Offset in unixnu | Bytes |
+| --- | ---: | ---: |
+| OS | 1048576 | 5628790272 |
+| SystemOS | 5630853120 | 2726297600 |
+| OS.vroot | 8357150720 | 43974944 |
+| SystemOS.vroot | 8401190912 | 21299200 |
+
+The board archive stages ShengUfs and requires the exact GPT label `unixnu`. Build the two policy headers with `scripts/make-root-policies.py` against the same OS and SystemOS windows. OS uses UUID `97A3EB1A-5218-4936-BC85-9574EC2C8CC9` and SystemOS uses `556915A0-5005-4DE5-B3E4-6B489DBB4C1A`. Rebuild the image with `--object OS.vroot=.cache/verified-root/OS.vroot --object SystemOS.vroot=.cache/verified-root/SystemOS.vroot` and link the matching policy headers into the kernel. Pass its packaged digest to `--root-kernel-sha256` when assembling the power-on image.
+
+In the first signed-root trial COM7 reported both volumes ready, BSD root on `disk3s1`, and a mount of `SydneyF20F66.D22D221OS`. XNU accepted the owner-verified read-only root. The CPU frequency governor then passed a missing processor to `processor_cpu_load_info`. The fault PC resolved to `recount_rollup+0xb4` with fault address `0x4a8`. CDC capture SHA-256 was `52234a0187c62a041510e1fe8fa2acf7c21aeef568993dc3ccf33087e053d83e`.

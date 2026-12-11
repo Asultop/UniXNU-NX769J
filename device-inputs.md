@@ -49,21 +49,7 @@ Number  Start (sector)    End (sector)    Size       Code  Name
   12      3302184       124002298      460.4 GiB    A03A  userdata
 ```
 
-`userdata` is `/dev/block/sda12`. These are the values `board.toml` records in
-`[userdata]`:
-
-| Key | Value |
-| --- | --- |
-| `first_lba` | `3302184` |
-| `last_lba` | `124002298` |
-| `lba_bytes` | `4096` |
-
-`userdata` ends exactly on the last usable sector, so it is the last occupied
-partition and no `unixnu` partition exists yet. The GPT table can hold 32
-entries and uses 12. Both are preconditions of the
-[dual-system partition](https://unixnu.com/porting/dual-system-partition) tool,
-so a `unixnu` partition can be carved from the end of `userdata` without
-touching any other entry.
+The capture above describes the original GPT. On December 11 the live LUN 0 GPT placed Android `userdata` at LBA 3302184 through 115613439 and the separate `unixnu` partition at LBA 115613440 through 124002047. Each logical block is 4096 bytes. The image capacity in `board.toml` follows `unixnu` on this 512 GB handset. See [dedicated root storage](docs/IOS-ROOT-STORAGE.md#nx769j-dedicated-root-partition).
 
 `super` is 12.0 GiB. The `BOARD_SUPER_PARTITION_SIZE := 9126805504` in the
 public NX769J board configurations is marked `TODO: Fix hardcoded value` there

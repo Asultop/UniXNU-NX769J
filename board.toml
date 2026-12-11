@@ -85,7 +85,7 @@ archives = [
   "build-nx769j-software-aes.py",
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
-  "component:ShengUfs",
+  "build-nx769j-sheng-ufs.py",
   "build-verified-root.py",
   "component:VirtioMmioBlock",
   "component:AppleKeyStoreState",
@@ -117,6 +117,7 @@ patch_series = ["device:patches/xnu/series"]
 # the catalog recipe when the selected source handles the nonce selector itself.
 [kernel.embedded_components]
 SoftwareAES = "build-nx769j-software-aes.py"
+ShengUfs = "build-nx769j-sheng-ufs.py"
 
 # kernel.prelink is inherited from the selected OS profile
 # (os-profiles/ios-16.5-20F66/profile.toml): tool scripts/emit-prelink-nx769j.py,
@@ -136,16 +137,11 @@ SoftwareAES = "build-nx769j-software-aes.py"
 # field in the profile, so the values are edited in one file, not two.
 
 [userdata]
-# Measured on the device with `sgdisk --print /dev/block/sda`; see
-# device-inputs.md. userdata is /dev/block/sda12 and ends on the last usable
-# sector, so it is the last occupied partition and no unixnu partition exists
-# yet. The GPT holds 32 entries and uses 12.
-#
-# Writing the OS windows into these extents overwrites Android's /data. To keep
-# the stock system bootable, carve a separate unixnu partition first; see
-# README.md and https://unixnu.com/porting/dual-system-partition.
-first_lba = 3302184
-last_lba = 124002298
+# The image builder uses this table for capacity. These are the dedicated
+# unixnu partition bounds on the measured 512 GB handset. Confirm the GPT
+# label on each device before installation. See docs/IOS-ROOT-STORAGE.md.
+first_lba = 115613440
+last_lba = 124002047
 lba_bytes = 4096
 windows = [
   { name = "OS", component = "OS" },
