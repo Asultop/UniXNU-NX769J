@@ -30,6 +30,9 @@ struct dwc3 {
     uint32_t event_offset, tx_head, tx_tail, tx_used, in_length;
     uint32_t rx_head, rx_tail, rx_used, rx_generation;
     uint64_t rx_overflow;
+    const uint8_t *session;
+    uint32_t session_left;
+    uint8_t session_in;
     uint32_t packet_size;
     uint32_t resource[EP_COUNT];
     uint8_t active[EP_COUNT];
@@ -123,6 +126,8 @@ static void rx_reset(struct dwc3 *d)
 {
     zero(d->rx, sizeof(d->rx));
     d->rx_head = d->rx_tail = d->rx_used = 0;
+    d->session = NULL;
+    d->session_left = d->session_in = 0;
     d->rx_generation++;
 }
 static void rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
@@ -316,7 +321,10 @@ static int setup_request(struct dwc3 *d)
     } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < 2 && length == 0) {
         ok = 1;
     } else if (s[0] == 0x21 && s[1] == 0x22 && index == 0 && length == 0 && value <= 3) {
-        if (d->dtr && !(value & 1)) rx_reset(d);
+        if (d->dtr && !(value & 1)) {
+            if (d->session_in && end_transfer(d, EP_IN)) return -4;
+            rx_reset(d);
+        }
         d->dtr = (uint8_t)(value & 1);
         trace(d, DWC3_TRACE_READY, d->configured, d->dtr); ok = 1;
     } else if (s[0] == 0xa1 && s[1] == 0x21 && index == 0 && value == 0 && length == 7) {
@@ -392,6 +400,13 @@ static int pump(struct dwc3 *d)
      * finite RX ring by handle_event before this function rearms it. */
     if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
     if (!d->dtr || d->active[EP_IN]) return 0;
+    if (d->session_left) {
+        copy(buffer(d, EP_IN), d->session, d->session_left);
+        if (transfer(d, EP_IN, DWC3_TRBCTL_NORMAL, d->session_left)) return -4;
+        d->in_length = d->session_left;
+        d->session_in = 1;
+        return 0;
+    }
     n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
     if (!n && !d->zlp_pending) return 0;
     for (i = 0; i < n; i++) buffer(d, EP_IN)[i] = d->tx[(d->tx_tail + i) % TX_BYTES];
@@ -465,8 +480,15 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         }
         if (ep == EP_IN) {
             if (residual > d->in_length) return -8;
-            d->tx_tail = (d->tx_tail + d->in_length - residual) % TX_BYTES;
-            d->tx_used -= d->in_length - residual;
+            if (d->session_in) {
+                d->session += d->in_length - residual;
+                d->session_left = residual;
+                d->session_in = 0;
+                if (!residual) d->session = NULL;
+            } else {
+                d->tx_tail = (d->tx_tail + d->in_length - residual) % TX_BYTES;
+                d->tx_used -= d->in_length - residual;
+            }
             d->zlp_pending = d->in_length != 0 && residual == 0 &&
                              (d->in_length % d->packet_size) == 0;
         }
@@ -626,6 +648,14 @@ size_t dwc3_queue(struct dwc3 *d, const void *bytes, size_t count)
     d->dropped += count - n;
     return n;
 }
+int dwc3_session_offer(struct dwc3 *d, const void *bytes, size_t count)
+{
+    if (!dwc3_ready(d) || !bytes || !count || count > EP_BUFFER_BYTES || d->session_left) return 0;
+    d->session = bytes;
+    d->session_left = (uint32_t)count;
+    return 1;
+}
+int dwc3_session_pending(const struct dwc3 *d) { return d && d->session_left; }
 size_t dwc3_read(struct dwc3 *d, void *bytes, size_t count)
 {
     uint8_t *to = bytes;

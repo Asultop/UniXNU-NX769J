@@ -30,6 +30,7 @@
  * first swap) switches the console to serial, which also hides panics.
  */
 #include "SweetSurface.h"
+#include "../usb/Nx769jScreenshot.h"
 extern "C" void houji_surface_use_report(void);
 #include "HoujiSurfaceAcquire.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -236,9 +237,48 @@ public:
 	IOReturn swap(const uint8_t *rec);
 	IOReturn waitSwap(uint32_t id,uint64_t timeoutRaw);
 	bool present(const HoujiDisplayFrame &frame);
+    IOReturn copyPanel(void *pixels);
 };
 
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+
+/* This board installs one boot-lifetime panel. Retain it only in a capture boot. */
+static AppleCLCD *capturePanel;
+
+static IOReturn copyPanelRGB(OSObject *owner, void *destination, void *, void *, void *)
+{
+    AppleCLCD *fb = static_cast<AppleCLCD *>(owner);
+    if (!__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED) ||
+        fb->fWidth != NX_SHOT_WIDTH || fb->fHeight != NX_SHOT_HEIGHT ||
+        (fb->fPixels & 3u) || (fb->fRowBytes & 3u) || fb->fRowBytes < NX_SHOT_WIDTH * 4u ||
+        (uint64_t)fb->fRowBytes * (NX_SHOT_HEIGHT - 1u) + NX_SHOT_WIDTH * 4u > fb->fScanout->allocSize)
+        return kIOReturnNotReady;
+    uint8_t *out = static_cast<uint8_t *>(destination);
+    for (unsigned y = 0; y < NX_SHOT_HEIGHT; ++y) {
+        const volatile uint32_t *row = reinterpret_cast<const volatile uint32_t *>(
+            fb->fPixels + (size_t)y * fb->fRowBytes);
+        nx_shot_rgb_row(out, row, NX_SHOT_WIDTH);
+        out += NX_SHOT_WIDTH * 3u;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn AppleCLCD::copyPanel(void *pixels)
+{
+    return fCopyWorkLoop->runAction(copyPanelRGB, this, pixels);
+}
+
+extern "C" uint8_t *nx769j_copy_panel_rgb(void)
+{
+    AppleCLCD *fb = __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE);
+    if (!fb || !__atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED)) return nullptr;
+    uint8_t *rgb = static_cast<uint8_t *>(IOMallocData(NX_SHOT_BYTES));
+    if (rgb && fb->copyPanel(rgb) != kIOReturnSuccess) {
+        IOFreeData(rgb, NX_SHOT_BYTES);
+        return nullptr;
+    }
+    return rgb;
+}
 
 class IOMobileFramebufferUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -397,6 +437,13 @@ AppleCLCD::start(IOService *provider)
 	if(modeOK){modeOK=setProperty("TimingElements",timings)&&setProperty("IOMFBDisplayRefresh",refresh);}
 	OSSafeReleaseNULL(horizontal);OSSafeReleaseNULL(vertical);OSSafeReleaseNULL(timing);OSSafeReleaseNULL(refresh);OSSafeReleaseNULL(timings);
 	if(!modeOK)return false;
+    unsigned shot = 0;
+    if (PE_parse_boot_argn("nx769j-shot", &shot, sizeof(shot)) && shot == 1) {
+        AppleCLCD *expected = nullptr;
+        retain();
+        if (!__atomic_compare_exchange_n(&capturePanel, &expected, this, false,
+                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) release();
+    }
 	registerService();
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);

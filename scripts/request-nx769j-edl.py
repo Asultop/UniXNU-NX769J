@@ -8,34 +8,12 @@ import time
 import serial
 from serial.tools import list_ports
 
-CDC = (0x1209, 0x316D)
+from nx769j_console_port import CDC, identity, is_console
+
 EDL = (0x05C6, 0x9008)
 READY = re.compile(rb'(?:^|\n)NX769J EDL READY ([0-9a-f]{16})\r\n')
 ERROR = re.compile(rb'NX769J EDL ERROR ([A-Z0-9 ]+)\r')
 TRACE = re.compile(rb'NX769J EDL (CALL|SMC) ([0-9a-f]{16}) ([0-9a-f]{16})\r')
-
-
-def identity(port):
-    return port.vid, port.pid
-
-
-def is_console(port):
-    if identity(port) != CDC:
-        return False
-    if port.serial_number == 'NX769J-20F66':
-        return True
-    if sys.platform == 'win32':
-        # pyserial can discard USB serial strings containing a hyphen. Match
-        # the PnP instance's PortName to the currently present CDC port.
-        import winreg
-        path = r'SYSTEM\CurrentControlSet\Enum\USB\VID_1209&PID_316D\NX769J-20F66\Device Parameters'
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
-                name, _ = winreg.QueryValueEx(key, 'PortName')
-            return name.casefold() == port.device.casefold()
-        except OSError:
-            return False
-    return False
 
 
 def location(port):

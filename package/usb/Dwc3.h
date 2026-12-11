@@ -63,6 +63,10 @@ int dwc3_start(struct dwc3 *dev);
 int dwc3_poll(struct dwc3 *dev, unsigned int budget);
 /* Nonblocking ring; accepts early messages before the host opens the port. */
 size_t dwc3_queue(struct dwc3 *dev, const void *bytes, size_t count);
+/* A session record is not part of the replayable console ring. The caller keeps
+ * bytes immutable until session_pending clears. DTR drop/reset cancels it. */
+int dwc3_session_offer(struct dwc3 *dev, const void *bytes, size_t count);
+int dwc3_session_pending(const struct dwc3 *dev);
 /* Nonblocking bulk-OUT receive ring. The caller must serialize this with poll
  * on the same CPU. A device reset/disconnect clears pending RX bytes and
  * advances rx_generation so a protocol parser can invalidate its state. */

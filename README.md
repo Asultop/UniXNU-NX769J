@@ -29,14 +29,15 @@ The base board description and image build chain have host evidence at the
 revisions recorded in [`docs/HOST-VERIFY.md`](docs/HOST-VERIFY.md). CPU, display,
 HID/touch, KeyStore and Adreno 750 sources have since been imported from the
 reference NX769J repository. The macOS QEMU build compiled the archives, linked XNU
-and emitted a 20F66 prelink candidate. Device bring-up remains unverified.
+and emitted a 20F66 prelink candidate. The device owner reported reaching the
+iOS Home Screen on December 12, 2026; the exact image for that run is not yet pinned.
 
 | Milestone | State |
 | --- | --- |
 | Board and image chain | host-verified at the revisions in `docs/HOST-VERIFY.md` |
 | CPU, display, HID/touch, KeyStore and SoftwareAES archives | compiled and linked on macOS QEMU |
 | Adreno 750 kernel and iOS userland | 37 kernel objects compiled and linked on macOS QEMU. Userland and GPU execution remain unverified |
-| Device bring-up from this checkout | UEFI-only image transferred over Fastboot. The bootloader returned `unknown command` at `boot`. See [the device observation](docs/FLASHING.md#3-temporary-boot-test). |
+| NX769J display | Home Screen reported by the device owner. For the opt-in capture procedure and its verification limits, see [CDC panel capture](docs/CDC-SCREENSHOT.md). |
 
 Reference-repository hardware runs reached the iOS 16.5 lock screen, started
 all eight CPUs, and exercised Goodix touch and Adreno 750 command processing.
