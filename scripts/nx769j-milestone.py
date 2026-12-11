@@ -53,6 +53,18 @@ def verdicts(text):
     else:
         out.append(("side keys", "FAIL", "no key line in the capture"))
 
+    scan = [line for line in text.splitlines() if "BATT scan:" in line]
+    if not scan:
+        out.append(("gauge scan", "FAIL", "no scan line in the capture"))
+    elif any("candidate(s) from" in line for line in scan):
+        summary = scan[-1].split("NX769J BATT scan: ", 1)[-1]
+        if " 0 candidate" in scan[-1]:
+            out.append(("gauge scan", "PARTIAL", "the range was read and no window ranks: " + summary))
+        else:
+            out.append(("gauge scan", "PASS", summary))
+    else:
+        out.append(("gauge scan", "PARTIAL", "the scan stopped after " + scan[-1].split("NX769J BATT scan: ", 1)[-1]))
+
     gauge = "\n".join(report.gauge_section(text, 1))
     sweep = "\n".join(report.sweep_section(text))
     if "gauge candidate: ppid" in gauge and "gauge candidate: none" not in gauge:
@@ -130,6 +142,15 @@ def selftest():
     assert rows["side keys"] == "PASS", rows
     assert rows["power gauge"] == "PASS", rows
     assert rows["gpu stream"] == "PASS", rows
+    plain = "\n".join(line for line in FULL.splitlines() if "BATT scan:" not in line)
+    rows = {name: state for name, state, _why in verdicts(plain)}
+    assert rows["gauge scan"] == "FAIL", rows
+    scanned = FULL + "NX769J BATT scan: 1 candidate(s) from 4 window(s)\n"
+    rows = {name: state for name, state, _why in verdicts(scanned)}
+    assert rows["gauge scan"] == "PASS", rows
+    empty = FULL + "NX769J BATT scan: 0 candidate(s) from 4 window(s)\n"
+    rows = {name: state for name, state, _why in verdicts(empty)}
+    assert rows["gauge scan"] == "PARTIAL", rows
     quiet = FULL.replace("NX769J SHOT1 00000010\n", "")
     rows = {name: state for name, state, _why in verdicts(quiet)}
     assert rows["cdc frames"] == "FAIL", rows

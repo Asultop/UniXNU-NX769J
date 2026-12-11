@@ -100,6 +100,25 @@ compares the scales, the plausibility window and the shadow offset between the
 kernel and `scripts/nx769j-batt-decode.py`, because one rule written twice drifts
 unless something compares the numbers.
 
+## One command for the fuel gauge
+
+The arbiter map says which peripherals answer; the gauge question is narrower:
+which of them holds a cell voltage. `NX769J BATT scan <slave> <first> <count>`
+walks a peripheral range and applies the identification rule to the four window
+starts it accepts, so the answer is one line instead of a dump to read:
+
+```
+NX769J BATT scan: candidate ppid 0060 r 0a raw 0ce4 direct 4008 uV 78%
+NX769J BATT scan: 1 candidate(s) from 4 window(s)
+```
+
+The rule is the one the host scripts already use: the shadow pair in the window
+must agree with the value, and exactly one of the two decoders must land inside
+the 3.0-4.5 V cell window. An absent peripheral answers zeros, and zeros fail
+both decoders, so "no candidate" and "not there" are the same observation — which
+is why the milestone verdict separates a scan that ran from a scan that found
+something.
+
 ## One capture, a verdict per milestone
 
 `scripts/nx769j-milestone.py CAPTURE` reads the same capture and says what it

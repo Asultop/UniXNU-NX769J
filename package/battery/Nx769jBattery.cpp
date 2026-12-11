@@ -772,6 +772,56 @@ identify(const char * args)
 	IOLog("NX769J BATT id: gauge at ppid %04x r %02x, %s decoder, %d uV, %d%% from voltage\n",
 	    (unsigned) ppid, (unsigned) first, ok_direct ? "direct" : "sram", uv, percent);
 }
+/* "NX769J BATT scan <slave> <first> <count>" on the console: walk a peripheral
+ * range of one SPMI slave and apply the gauge rule to the four window starts the
+ * identification needs. The sweep prints raw bytes and leaves the ranking to the
+ * reader; this prints only the peripherals whose shadow pair agrees and whose
+ * decoders disagree about plausibility, which is the reading identification asks
+ * for. A peripheral that is absent answers zeros, and zeros fail both decoders, so
+ * an empty range and an absent peripheral read the same way: no candidate. */
+static void
+scan(const char * args)
+{
+	static const uint32_t bases[] = { 0x00, 0x08, 0x0a, 0x10 };
+	const char * p = args;
+	int slave = hexadecimal(&p), first = hexadecimal(&p), count = hexadecimal(&p);
+
+	if (slave < 0 || first < 0 || count <= 0 || count > 0x40) {
+		IOLog("Nx769jBattery: usage: NX769J BATT scan <slave> <first> <count>\n");
+		return;
+	}
+	if (nx769j_spmi_window == 0) {
+		IOLog("Nx769jBattery: no register reader in this kernel, nothing to scan\n");
+		return;
+	}
+	unsigned hits = 0, windows = 0;
+
+	for (int i = 0; i < count; i++) {
+		uint32_t ppid = ((uint32_t) slave << 8) | (uint32_t) (first + i);
+		for (unsigned k = 0; k < sizeof(bases) / sizeof(bases[0]); k++) {
+			uint8_t window[16];
+			uint32_t n = nx769j_spmi_window(ppid, bases[k], window, sizeof(window));
+
+			if (n < 8) {
+				continue;
+			}
+			windows++;
+			uint16_t value = (uint16_t) (window[0] | window[1] << 8);
+			uint16_t copy = (uint16_t) (window[6] | window[7] << 8);
+			int32_t direct = microvolts_from(value, 0), sram = microvolts_from(value, 1);
+			bool ok_direct = plausible_cell(direct), ok_sram = plausible_cell(sram);
+
+			if (value != copy || ok_direct == ok_sram) {
+				continue;
+			}
+			hits++;
+			IOLog("NX769J BATT scan: candidate ppid %04x r %02x raw %04x %s decoder %d uV %d%%\n",
+			    (unsigned) ppid, (unsigned) bases[k], value, ok_direct ? "direct" : "sram",
+			    ok_direct ? direct : sram, percent_from_voltage(ok_direct ? direct : sram));
+		}
+	}
+	IOLog("NX769J BATT scan: %u candidate(s) from %u window(s)\n", hits, windows);
+}
 extern "C" void
 Nx769jBatteryCommand(const char * args)
 {
@@ -779,6 +829,10 @@ Nx769jBatteryCommand(const char * args)
 	const char * p = args;
 	int percent, millivolts, milliamps, external, status;
 
+	if (p[0] == 's' && p[1] == 'c' && p[2] == 'a' && p[3] == 'n' && p[4] == ' ') {
+		scan(p + 5);
+		return;
+	}
 	if (p[0] == 'i' && p[1] == 'd' && p[2] == ' ') {
 		identify(p + 3);
 		return;
@@ -786,6 +840,7 @@ Nx769jBatteryCommand(const char * args)
 	if (p[0] != 'p' || p[1] != 'u' || p[2] != 'b') {
 		IOLog("Nx769jBattery: usage: NX769J BATT pub <percent> <millivolts> <milliamps> <external> <status>\n");
 		IOLog("Nx769jBattery: usage: NX769J BATT id <ppid> <register>\n");
+		IOLog("Nx769jBattery: usage: NX769J BATT scan <slave> <first> <count>\n");
 		return;
 	}
 	p += 3;
