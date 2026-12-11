@@ -60,7 +60,7 @@ def vm_command(image, qemu, variables):
             '-nic', 'none', '-no-reboot']
 
 
-def exercise(image, qemu, work, branch):
+def exercise(image, qemu, work, branch, *, recovery=False):
     log = work / f'{branch}.log'
     command = vm_command(image, qemu, work / f'{branch}.fd')
     command += ['-display', 'none', '-serial', f'file:{log}', '-monitor', 'stdio']
@@ -69,7 +69,9 @@ def exercise(image, qemu, work, branch):
     keys = [('menu: shown 2 entries', 'down'), ('menu: focus xnu', 'up'),
             ('menu: focus android', 'down' if branch == 'xnu' else 'ret')]
     if branch == 'xnu':
-        keys += [('menu: focus xnu', 'ret'), ('menu: enter, booting 1', 'ret')]
+        keys.append(('menu: focus xnu', 'ret'))
+        if not recovery:
+            keys.append(('menu: enter, booting 1', 'ret'))
     cursor = 0
     screenshot = work / f'{branch}.png'
     image_saved = False
@@ -103,13 +105,17 @@ def exercise(image, qemu, work, branch):
             vm.wait(timeout=10)
     data = log.read_bytes() if log.exists() else b''
     required = [b"menu: shown 2 entries, default 0 'android'", b'timeout 8000 ms']
-    required += [b"boot: entry 'selector'", b'selector.toml', b'GOP 800x600  /  Loader v2']
+    required.append(b'GOP 800x600  /  Loader v2')
+    if not recovery:
+        required += [b"boot: entry 'selector'", b'selector.toml']
     if branch == 'default':
         required += [b'menu: timeout', b"boot: entry 'android'", b'action: reset']
     elif branch == 'android':
         required += [b'menu: focus xnu', b'menu: focus android', b'menu: enter, booting 0', b'action: reset']
     else:
-        required += [b"menu: confirmed 'xnu'", b"boot: entry 'xnu'", end_marker]
+        required += [b"boot: entry 'xnu'", end_marker]
+        if not recovery:
+            required.append(b"menu: confirmed 'xnu'")
     if any(marker not in data for marker in required) or (branch != 'xnu' and not exited_on_reset):
         raise RuntimeError(f'{branch} did not reach the expected state:\n{data[-1200:].decode(errors="replace")}')
     if branch != 'default' and (keys or not screenshot.is_file() or not screenshot.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')):
@@ -126,7 +132,15 @@ def main():
     parser.add_argument('--out', type=Path, default=ROOT / 'out/qemu/menu64-lab')
     parser.add_argument('--qemu', type=Path, default=Path(r'C:\Program Files\qemu'))
     parser.add_argument('--seven-zip', type=Path, default=Path(r'C:\Program Files\7-Zip\7z.exe'))
+    parser.add_argument('--recovery-esp', type=Path, help='Exercise an existing dedicated recovery menu ESP')
     args = parser.parse_args()
+    if args.recovery_esp:
+        work = args.out.resolve()
+        work.mkdir(parents=True, exist_ok=False)
+        for branch in ('default', 'android', 'xnu'):
+            exercise(args.recovery_esp.resolve(), args.qemu, work, branch, recovery=True)
+        print('Verified timeout, manual Android selection and XNU handoff')
+        return
     if args.preview:
         image = args.out.resolve() / 'qemu64-esp.img'
         if not image.is_file():

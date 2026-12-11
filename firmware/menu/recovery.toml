@@ -1,0 +1,25 @@
+version = 1
+
+[boot]
+default = "android"
+timeout = 8
+fallback_timeout = 8
+
+[ui]
+theme = "oc-like"
+
+[kits]
+autoload = false
+
+[[entry]]
+id = "android"
+title = "Android"
+type = "action"
+action = "reset"
+
+[[entry]]
+id = "xnu"
+title = "UniXNU - iOS 16.5"
+type = "xnu"
+path = "Payloads/kernel.macho"
+args = "-v debug=0x8 nx769j-cdc=1 nx769j-pmgr=1 nx769j-panic-edl=1"

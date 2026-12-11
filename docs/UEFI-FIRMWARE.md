@@ -10,6 +10,71 @@ open. The machine-readable part lives in [`board.toml`](../board.toml)
 Read it alongside [UEFI firmware](https://unixnu.com/porting/uefi-firmware),
 which specifies the integration contract this design has to satisfy.
 
+## Android entry from dedicated recovery
+
+Normal power-on on the restored NX769J selects slot A. The HyperOS4 firmware
+contains `LinuxLoader` in `abl.img` (SHA-256
+`670c302f8059926626efc4ad5c88c82bec76a7de92ae2c385a5590243b04b1d5`).
+The saved Tango `boot_a` has a 37,089,200-byte arm64 kernel and an empty
+ramdisk. `init_boot` supplies the generic ramdisk and `vendor_boot` supplies
+the vendor ramdisk and DTBs. The stock and TWRP v4 recovery images have a
+zero kernel size. In the extracted LinuxLoader, RVA `0x1a128` checks for a
+v3 or later header, then `0x1a130` reads the kernel size at offset 8. A zero
+size enters the path that logs `Recovery partition has no kernel`. This
+explains why the installed TWRP previously used Tango from `boot_a`.
+
+The recovery menu uses a v4 `recovery_a` image containing BootShim, the board
+FD and a 64 MiB framed FAT. A recovery-only DXE driver finds that FAT within
+the FDT initrd range and publishes its sectors as read-only Block I/O. The
+normal probe profile still consumes its existing vendor ramdisk. On the
+menu, **Android** is the default after eight seconds. Selecting it calls
+`ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL)`. With the recovery keys
+released and an empty bootloader command in `misc`, ABL can follow its
+ordinary active-slot boot path. A persistent `boot-recovery` request would
+select recovery again. Use the physical recovery keys for the first trial,
+with no pending OTA or wipe request. **UniXNU** selects the 20F66 CDC kernel.
+
+Build the primary FV application in the board firmware workspace. It uses the
+phone icon for Android and keeps the volume and power key hints on screen.
+
+```sh
+UNIXNU_EDK2="$EDK2" bash firmware/menu/build-selector.sh --recovery \
+  "$UNIXNU" "$UEFI/Binaries/nx769j"
+```
+
+Build the board FD using the probe configuration with
+`-D NX769J_RAM_PROBE=1 -D NX769J_RECOVERY_MENU=1`. The following commands
+use that FD, the existing NX769J BootShim and transport DTB, and a directory
+of three verified CDC payload files. `KERNEL_SHA` identifies `kernel.macho`.
+
+```sh
+uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/build-ram-probe-payload.py \
+  --mode recovery-menu --payloads "$PAYLOADS" --cdc-kernel-sha256 "$KERNEL_SHA" \
+  --out stage-recovery --qemu-fd "$FD"
+uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/build-recovery-menu-image.py \
+  --fd "$FD" --shim "$SHIM" --dtb "$TRANSPORT_DTB" --fat stage-recovery/initrd.fat \
+  --avbtool "$AVBTOOL" --out stage-recovery/recovery-menu.img
+uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/verify-menu64-payload.py \
+  --recovery-esp stage-recovery/qemu-esp.img --out recovery-qemu-check
+```
+
+The resulting 100 MiB image targets `recovery_a` on this unlocked handset.
+Installing it would replace the A-slot TWRP entry. Keep a verified copy of the
+installed TWRP for restoration. Leave the working Android boot image set in
+place. Installing this menu in the normal boot path would cause a reset loop.
+The physical acceptance test is recovery-key entry, menu selection, a fresh
+ADB connection to the same NX769J, `sys.boot_completed=1`, `_a`, the Tango
+kernel and a read-write F2FS `/data`. The return from this new menu still
+requires that handset test.
+
+The host-built candidate on December 11, 2026 was 104,857,600 bytes, SHA-256
+`b67a8acaa3da3255c9877fc64bbf680de0a9c7e32cd40f9c26b9097053b3ad1f`. The Windows QEMU run used the primary application from
+that FD and the matching menu. Volume-key equivalents moved focus from Android
+to UniXNU and back. Enter selected Android and requested a reset. The timeout
+selected Android and the UniXNU entry reached DarwinBoot `ExitBootServices`.
+QEMU loaded its own ESP. ABL recovery selection and the framed recovery
+ramdisk handoff are handset checkpoints.
+
 ## Installed A-slot entry probe
 
 `NX769J_RAM_PROBE=1` selects the reduced DXE volume by default. The list in

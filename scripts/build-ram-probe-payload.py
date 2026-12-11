@@ -27,6 +27,7 @@ MODES = {
     'entry-hold': (ENTRY_HOLD, 'ram-probe.toml'),
     'kernel-progress': (KERNEL_PROGRESS, 'ram-progress.toml'),
     'kernel-cdc': (KERNEL_CDC, 'ram-cdc.toml'),
+    'recovery-menu': (KERNEL_CDC, 'recovery.toml'),
 }
 
 
@@ -38,12 +39,12 @@ def main():
     parser.add_argument('--qemu-fd', type=Path, help='Also build a host ESP using EFI binaries from this board FD')
     parser.add_argument('--seven-zip', default='7z')
     parser.add_argument('--cdc-kernel-sha256', metavar='SHA256',
-                        help='pin a newly built kernel for kernel-cdc mode')
+                        help='pin a newly built kernel for the CDC or recovery menu')
     args = parser.parse_args()
     if args.cdc_kernel_sha256 is not None:
         digest = args.cdc_kernel_sha256.lower()
-        if args.mode != 'kernel-cdc' or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
-            parser.error('--cdc-kernel-sha256 requires kernel-cdc mode and a 64-digit hexadecimal digest')
+        if args.mode not in ('kernel-cdc', 'recovery-menu') or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+            parser.error('--cdc-kernel-sha256 requires kernel-cdc or recovery-menu mode and a 64-digit hexadecimal digest')
     lab = runpy.run_path(str(ROOT / 'scripts/verify-menu64-payload.py'))
     args.out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
@@ -60,7 +61,7 @@ def main():
             content = source.read_bytes()
             if hashlib.sha256(content).hexdigest() != expected:
                 raise ValueError(f'Unexpected probe input: {source}')
-            if args.mode == 'kernel-cdc' and name == 'kernel.macho' and b'NX769J EDL READY ' in content:
+            if args.mode in ('kernel-cdc', 'recovery-menu') and name == 'kernel.macho' and b'NX769J EDL READY ' in content:
                 check_edl_text(content)
             (payloads / name).write_bytes(content)
         shutil.copyfile(MENUS / menu, package / 'unixnu.toml')
