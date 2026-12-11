@@ -9,13 +9,13 @@ static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m)
     return n && m && (a <= b ? b - a < n : a - b < m);
 }
 
-static int board_uses(uint64_t base, uint64_t size)
+static int board_uses(uint64_t base, uint64_t size, uint64_t bundle_end)
 {
     /* SEC, stack and FV scratch occupy this range below the kernel. */
-    return overlaps(base, size, NX_FD_ADDRESS, NX_BASE - NX_FD_ADDRESS + NX_END);
+    return overlaps(base, size, NX_FD_ADDRESS, bundle_end - NX_FD_ADDRESS);
 }
 
-static int check_memory(const void *fdt)
+static int check_memory(const void *fdt, uint64_t bundle_end)
 {
     int memory = fdt_path_offset(fdt, "/memory");
     int reserved = fdt_path_offset(fdt, "/reserved-memory");
@@ -35,14 +35,14 @@ static int check_memory(const void *fdt)
     if (!covered) return 0;
     for (int i = 0; i < count; i++) {
         uint64_t base, size;
-        if (fdt_get_mem_rsv(fdt, i, &base, &size) || board_uses(base, size)) return 0;
+        if (fdt_get_mem_rsv(fdt, i, &base, &size) || board_uses(base, size, bundle_end)) return 0;
     }
     fdt_for_each_subnode(node, fdt, reserved) {
         reg = fdt_getprop(fdt, node, "reg", &len);
         if (!reg) continue;
         if (len <= 0 || len % 16) return 0;
         for (int i = 0; i < len / 8; i += 2)
-            if (board_uses(fdt64_ld(reg+i), fdt64_ld(reg+i+1))) return 0;
+            if (board_uses(fdt64_ld(reg+i), fdt64_ld(reg+i+1), bundle_end)) return 0;
     }
     return node == -FDT_ERR_NOTFOUND;
 }
@@ -75,31 +75,37 @@ static uint32_t crc32(const void *buf, size_t bytes)
     return ~crc;
 }
 
-void *validate_abl(void *fdt, unsigned long long el)
+void *validate_abl(void *fdt, unsigned long long el, uintptr_t base)
 {
-    struct nx_boot_info *info = (void *)(uintptr_t)(NX_BASE + NX_INFO);
+    struct nx_boot_info *info = (void *)(uintptr_t)(base + NX_INFO);
     uint64_t phys = (uintptr_t)fdt, size, start, end;
     int chosen;
     if (info->signature != NX_SIGNATURE || info->file_size < 64 || info->file_size > NX_INFO || (el != 4 && el != 8)) return NULL;
+    if (base != NX_BASE) {
+        uint64_t control;
+        if (el == 8) __asm__("mrs %0, sctlr_el2" : "=r"(control));
+        else __asm__("mrs %0, sctlr_el1" : "=r"(control));
+        if (control & 5) return NULL;
+    }
     nx_mark_stage(4);
     size = fdt_totalsize(fdt);
     if (size < 40 || size > 0x200000 || size > NX_LIMIT - phys ||
         fdt_check_full(fdt, size)) return NULL;
     nx_mark_stage(5);
-    if (!check_memory(fdt)) return NULL;
+    if (!check_memory(fdt, base + NX_END)) return NULL;
     nx_mark_stage(6);
     chosen = fdt_path_offset(fdt, "/chosen");
     if (chosen < 0) return NULL;
     start = address(fdt, chosen, "linux,initrd-start");
     end = address(fdt, chosen, "linux,initrd-end");
-    if ((start & 7) || start < NX_BASE + NX_END || end <= start || end > NX_LIMIT ||
+    if ((start & 7) || start < base + NX_END || end <= start || end > NX_LIMIT ||
         overlaps(start, end-start, phys, size)) return NULL;
     nx_mark_stage(7);
     info->fdt = phys;
     info->fdt_size = size;
     info->initrd = start;
     info->initrd_size = end-start;
-    info->kernel_crc = crc32((const void *)(uintptr_t)NX_BASE, info->file_size);
+    info->kernel_crc = crc32((const void *)base, info->file_size);
     info->fdt_crc = crc32(fdt, size);
     info->initrd_crc = crc32((const void *)(uintptr_t)start, end-start);
     info->entry_el = el;

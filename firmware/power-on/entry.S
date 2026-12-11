@@ -9,13 +9,17 @@ _start:
     bl nx_mark_stage
     adr x9, _start
     ldr x10, =(NX_BASE + NX_ENTRY)
-    cmp x9, x10
+    sub x20, x9, x10
+    cbz x20, placement_ok
+    cmp x20, #NX_ABL_GZIP_OFFSET
     b.ne halt
+placement_ok:
     mov w0, #2
     bl nx_mark_stage
     mov x0, x19
     // The stack is in bundle padding, above the entry and below the stock shim.
     ldr x10, =(NX_BASE + NX_END)
+    add x10, x10, x20
     cmp x0, x10
     b.lo halt
     ldr x10, =(NX_LIMIT - 40)
@@ -24,15 +28,39 @@ _start:
     tst x0, #7
     b.ne halt
     ldr x10, =(NX_BASE + NX_SHIM)
+    add x10, x10, x20
     mov sp, x10
     mov w0, #3
     bl nx_mark_stage
     mov x0, x19
     mrs x1, CurrentEL
+    ldr x2, =NX_BASE
+    add x2, x2, x20
     bl validate_abl
     cbz x0, halt
-    ldr x9, =(NX_BASE + NX_SHIM)
-    br x9
+    ldr x4, =(NX_BASE + NX_SHIM)
+    cbz x20, enter_bootshim
+    // The stock gzip loader adds 512 KiB. Run the downward copy from the
+    // validated FD destination so it cannot overwrite its own instructions.
+    // BootShim replaces this scratch code with the real FD immediately after.
+    ldr x2, =NX_BASE
+    add x1, x2, x20
+    ldr x3, =(NX_BASE + NX_END)
+    adr x9, copy_bundle
+    adr x10, copy_bundle_end
+    ldr x11, =NX_FD_ADDRESS
+    mov x12, x11
+1:  ldr x13, [x9], #8
+    str x13, [x12], #8
+    cmp x9, x10
+    b.lo 1b
+    dsb sy
+    ic iallu
+    dsb sy
+    isb
+    br x11
+enter_bootshim:
+    br x4
 halt:
     wfe
     b halt
@@ -60,3 +88,19 @@ nx_mark_stage:
     b.ne 1b
     dsb sy
     ret
+
+// x0 stays the validated FDT. The ARM64 Linux entry contract requires M=C=0.
+// This detached code has no stack, literal pool, or external PC-relative branch.
+.p2align 3
+copy_bundle:
+1:  ldp x5, x6, [x1], #16
+    stp x5, x6, [x2], #16
+    cmp x2, x3
+    b.lo 1b
+    dsb sy
+    ic iallu
+    dsb sy
+    isb
+    br x4
+.p2align 3
+copy_bundle_end:

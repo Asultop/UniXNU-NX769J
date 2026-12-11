@@ -1275,14 +1275,22 @@ The next `boot_a` readback matched `b573e33955856ad7d7e6bf6153f16898f75c76639cda
 | --- | --- |
 | 0 | No visible entry evidence. Panel visibility and execution before the first store remain unresolved. |
 | 1 | Board entry ran at the address selected by ABL. |
-| 2 | Runtime entry address matched the linked address. |
+| 2 | The runtime entry address passed the placement check. The b573e339 build accepted only the linked address. |
 | 3 | Incoming FDT address passed bounds and alignment checks. |
 | 4 | Bundle signature, file size and exception level passed. |
 | 5 | The live FDT passed the full structural check. |
 | 6 | DRAM coverage and firmware reservations passed. |
 | 7 | The Android initrd extent passed. CRC calculation follows. |
-| 8 | All three CRCs were recorded. The next branch enters BootShim. |
+| 8 | All three CRCs were recorded. The fixed placement enters BootShim directly. The gzip placement first copies the bundle to its canonical address. |
 
 The QEMU fixture enables strict alignment, reads back the emulated splash pixels for the four rejection cases, and checks all eight tile positions on the successful Android trampoline path. The firmware CRC loop uses aligned eight-byte loads for the kernel, FDT and initrd. The FDT and initrd alignment checks precede those loads.
 
 After reset, the owner saw white tiles on the left of the physical panel and the device stalled before the menu. The exact tile count was not reported. The host observed the EDL disconnect at 19:21:52 +08:00 and no ADB or CDC during the capture. This establishes execution of the board entry on ordinary power-on.
+
+### ABL gzip placement
+
+The stock `LinuxLoader.efi` used for this comparison has SHA-256 `cc6f7f171b5a199ad8fd97c4da222128a4a94289eff591b3cb5cca101f61d202`. Its gzip test at RVA `0x6fe90` sets the boot parameter flag at offset `0xd2` through the caller at `0x9ffc`. On the 64-bit path the branch at `0xa240` takes gzip images to the `+0x80000` addition at `0xa27c`. A raw Image with a nonzero runtime size supplies its own text offset at `0xa25c`. The original Tango Image has text offset zero. The old host fixture loaded the already-decompressed image at the raw Tango base.
+
+A QEMU replay of the stock gzip placement reproduced the entry halt with the b573e339 image. The corrected entry accepts `0xa8000000` and `0xa8080000`. It validates the live FDT, reservations and initrd against the entire source and destination region before relocation. Under the shifted placement, a small stackless copy routine runs from the checked FD destination at `0xa7100000`. BootShim then replaces it with the real FD. The emulator executed the handoff for both placements, checked the last word of the copied FAT, and rejected an initrd placed only in the shifted source tail. The real load address still requires direct handset evidence.
+
+The full `boot_a` readback for this revision matched `5cd9af4c7e12eac50669e29d4c1991c83e14175e9583f22d3f2719c5f0c70460`. The toolbox sent an ordinary reset.

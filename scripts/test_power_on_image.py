@@ -28,6 +28,7 @@ def check(args, folder):
     def abl_image(name, *defines):
         return assemble(name, 0x40400000, 'START_ABL', *defines)
     abl = abl_image('abl')
+    gzip_abl = abl_image('gzip-abl', '-DTEST_BASE=0xa8080000')
     shifted = abl_image('shifted', '-DTEST_BASE=0xa8200000')
     bad_pointer = abl_image('bad-pointer', '-DTEST_FDT=0xa8000000')
     kernel = assemble('android', BASE+0x1000, 'CHECK_ANDROID').read_bytes()
@@ -42,33 +43,45 @@ def check(args, folder):
     struct.pack_into('<I', bundle, INFO+16, 0x14000400)  # diagnostic original entry, b +0x1000
     bundle[0x1000:0x1000+len(kernel)] = kernel
     bundle[SHIM+192:SHIM+192+len(fw)] = fw
+    struct.pack_into('<I', bundle, len(bundle) - 4, 0x6e785546)  # Last word of the emulated FAT.
     raw = folder/'bundle.bin'; raw.write_bytes(bundle)
     template = args.abl_fdt.read_bytes()
-    expected_tiles = {'shifted': 1, 'bad-pointer': 2, 'truncated': 4, 'overlap': 6}
-    for mode in ('valid', *expected_tiles):
+    expected_tiles = {'shifted': 1, 'bad-pointer': 2, 'truncated': 4, 'overlap': 6, 'gzip-overlap': 6}
+    for mode in ('valid', 'gzip', *expected_tiles):
+        offset = {'gzip': 0x80000, 'gzip-overlap': 0x80000, 'shifted': 0x200000}.get(mode, 0)
         fdt = folder/'abl.dtb'; dt = bytearray(template)
-        if mode == 'overlap':
+        if mode in ('overlap', 'gzip-overlap'):
             value = (0xb7591000).to_bytes(8, 'big')
             if dt.count(value) != 1: raise ValueError('Expected a unique observed initrd-start')
-            dt = dt.replace(value, (BASE+INFO).to_bytes(8,'big'))
+            address = BASE + (len(bundle) if mode == 'gzip-overlap' else INFO)
+            dt = dt.replace(value, address.to_bytes(8,'big'))
+            if mode == 'gzip-overlap':
+                old_end = (0xb7ffe780).to_bytes(8, 'big')
+                if dt.count(old_end) != 1: raise ValueError('Expected the observed initrd-end')
+                dt = dt.replace(old_end, (address + 4096).to_bytes(8, 'big'))
         elif mode == 'truncated': struct.pack_into('>I',dt,4,24)
         fdt.write_bytes(dt)
         def load(file, addr): return ['-device', f'loader,file={file},addr={addr:#x},force-raw=on']
         trace = folder/(mode+'.log')
         cmd = [args.qemu,'-M','virt,virtualization=on','-cpu','max','-m','3G','-smp','1','-nic','none',
                '-display','none','-serial','none','-monitor','stdio','-semihosting-config','enable=on,target=native',
-               *load(raw, BASE + (0x200000 if mode == 'shifted' else 0)), *load(fdt,0xb7390000),
-               *load({'shifted': shifted, 'bad-pointer': bad_pointer}.get(mode, abl),0x40400000),
+               *load(raw, BASE + offset), *load(fdt,0xb7390000),
+               *load({'shifted': shifted, 'bad-pointer': bad_pointer, 'gzip': gzip_abl, 'gzip-overlap': gzip_abl}.get(mode, abl),0x40400000),
                '-device','loader,addr=0xb7591000,data=0x12345678,data-len=4',
                '-device','loader,addr=0x40400000,cpu-num=0','-d','in_asm','-D',trace]
         with subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE) as proc:
             try:
-                if mode == 'valid':
-                    data = proc.communicate(timeout=20)[1]
+                if mode in ('valid', 'gzip'):
+                    try:
+                        data = proc.communicate(timeout=20)[1]
+                    except subprocess.TimeoutExpired as exc:
+                        log = trace.read_text(errors='replace')
+                        if re.search(rf'0x{BASE+offset+halt_offset:x}:.*\bwfe\b', log, re.I):
+                            raise RuntimeError(mode + ': entry halted before BootShim') from exc
+                        raise
                     if proc.returncode or b'PASS restored header' not in data: raise RuntimeError(data[-600:])
                 else:
-                    offset = 0x200000 if mode == 'shifted' else 0
                     halt = re.compile(rf'0x{BASE+offset+halt_offset:x}:.*\bwfe\b', re.I)
                     deadline = time.monotonic()+12
                     while time.monotonic()<deadline and proc.poll() is None:

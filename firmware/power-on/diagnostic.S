@@ -38,6 +38,11 @@ _start:
     add x4, x4, #(104 * 4)
     subs w6, w6, #1
     b.ne 4b
+    ldr x4, =(NX_BASE + NX_END - 4)
+    ldr w5, [x4]
+    ldr w6, =0x6e785546
+    cmp w5, w6
+    b.ne fail
     ldr x4, =0xb7390000
     cmp x0, x4
     b.ne fail

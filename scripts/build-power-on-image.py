@@ -22,6 +22,7 @@ PINS = dict(runpy.run_path(str(ROOT / 'scripts/build-ram-probe-payload.py'))['KE
             **{'kernel.macho': '1acbf5640be3d1e4bf41171380a924a65ddc7cad611d6dc84683466cd9cf0905'})
 BASE, INFO, ENTRY, SHIM, FAT = 0xa8000000, 0x02800000, 0x02801000, 0x02820000, 0x02b21000
 END = FAT + REC['FAT_SIZE']
+GZIP_LOAD_OFFSET = 0x80000
 ORIGINAL = '5934e1c72fdf76a24cf6ebf85ba3bdfde0584e8bbd27c0e02b0eb7a4170d5110'
 SIGNATURE = 0x315257504a36374e
 require = REC['require']
@@ -45,7 +46,8 @@ def verify_layout(abl, phys):
     props = dict(fdt.walk(abl))['/chosen']
     start, end = [int.from_bytes(props['linux,initrd-' + key], 'big') for key in ('start', 'end')]
     require(len(abl) == int.from_bytes(abl[4:8], 'big') and 40 <= len(abl) <= 2 << 20, 'Invalid ABL FDT length')
-    require(BASE + END <= phys and phys % 8 == 0 and phys + len(abl) <= start < end <= 0xb8000000,
+    bundle_end = BASE + GZIP_LOAD_OFFSET + END
+    require(bundle_end <= phys and phys % 8 == 0 and phys + len(abl) <= start < end <= 0xb8000000,
             'Bundle exceeds the observed ABL load bounds')
     # Check the FDT header's reservation map as well as /reserved-memory nodes.
     rsv = struct.unpack_from('>I', abl, 16)[0]
@@ -55,12 +57,12 @@ def verify_layout(abl, phys):
         rsv += 16
         if (addr, length) == (0, 0):
             break
-        require(length == 0 or addr >= BASE + END or addr + length <= 0xa7100000,
+        require(length == 0 or addr >= bundle_end or addr + length <= 0xa7100000,
                 'ABL FDT reservation table collision')
     else:
         raise ValueError('Unterminated FDT reservation table')
     for reg in fdt.reservations(abl):
-        require(not reg.fixed or reg.address >= BASE + END or reg.address + reg.size <= 0xa7100000,
+        require(not reg.fixed or reg.address >= bundle_end or reg.address + reg.size <= 0xa7100000,
                 'ABL reserved-memory collision: ' + reg.name)
 
 

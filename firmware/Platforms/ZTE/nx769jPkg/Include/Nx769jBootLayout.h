@@ -1,5 +1,6 @@
 /* Normal boot layout, relative to the ABL kernel window. */
 #define NX_BASE       0xa8000000
+#define NX_ABL_GZIP_OFFSET 0x00080000
 #define NX_LIMIT      0xb8000000
 #define NX_INFO       0x02800000
 #define NX_ENTRY      0x02801000
