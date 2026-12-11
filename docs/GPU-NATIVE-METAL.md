@@ -247,6 +247,22 @@ attach, `RBBM_SECVID_TRUST_CNTL` belongs to the zap path the port replaces with
 APRIV, and `CP_ROQ_THRESHOLDS_*` and `CP_MEM_POOL_SIZE` are skipped for a7xx by
 their own branch.
 
+**The UBWC values are recomputed, not remembered.** Six registers are written from
+`a6xx_set_ubwc_config()`, and every field in them comes from the a740 branch of
+`a6xx_calc_ubwc_config()`: highest bank bit 16, `amsbc` 1, `rgb565_predicator`
+1, `uavflagprd_inv` 2, `macrotile_mode` 1, with `min_acc_len` 0 and `ubwc_swizzle`
+0x6 left at their defaults. That gives
+
+```
+RB_NC_MODE_CNTL   0x816      SP_NC_MODE_CNTL   0x26     TPL1_NC_MODE_CNTL 0x6
+GRAS_NC_MODE_CNTL 0x60       UCHE_MODE_CNTL    0x600000 RBBM_NC_MODE_CNTL  0x1
+```
+
+and `scripts/nx769j-ubwc-check.py` derives those six values from the fields and
+evaluates the shift expressions the port actually contains, so a transposed field
+fails the gate instead of surfacing as a tiled-texture fault on hardware. All six
+match; the check is part of the gate now (8 checks).
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
