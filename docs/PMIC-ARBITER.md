@@ -18,6 +18,20 @@ slave 1 peripheral 0x8d (the PM8550 GPIO block, where volume up is GPIO 6).
 Those two addresses are also what the board's UEFI key driver uses, which is
 why the key sampler was the first consumer of this path.
 
+## Reading registers without rebooting
+
+The console carries three requests once `nx769j-keys=1` (or `nx769j-spmi`)
+enables the debug path:
+
+    NX769J SPMI id 0060              identity of one peripheral
+    NX769J SPMI r 0060 0 40         0x00 to 0x3f of one peripheral, sixteen a line
+    NX769J SPMI r 0013 10 20        any window, up to 256 bytes
+
+`out/cdc-shot-host/spmi-probe.py` drives them from the host. The same dump runs
+once at boot for the power candidates - PON plus the single-instance block at
+`0x0050`, `0x0051` and `0x0060`-`0x0063` - so a single captured boot console
+already contains the registers that identify the charger and the fuel gauge.
+
 ## What the handset reports
 
 Captured from \`NX769J SPMI\` lines of the boot console on boot_a \`ac3d1573\`

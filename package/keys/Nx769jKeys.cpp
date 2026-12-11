@@ -396,6 +396,38 @@ hexField(const char **cursor)
 	return digits ? value : 0xffffffffu;
 }
 
+/* One register window of one peripheral, sixteen bytes a line. Every console
+ * request and the boot-time power probe go through this, so a captured console
+ * always has the same shape. */
+static void
+dumpWindow(uint32_t ppid, uint32_t first, uint32_t count)
+{
+	static const char digits[] = "0123456789abcdef";
+	int apid = findApid(ppid);
+	if (apid < 0) {
+		IOLog("NX769J SPMI ppid %04x is not mapped\n", ppid);
+		return;
+	}
+	if (count > 256) {
+		count = 256;
+	}
+	for (uint32_t row = 0; row < count; row += 16) {
+		char text[3 * 16 + 1];
+		unsigned used = 0;
+		for (uint32_t i = row; i < row + 16 && i < count; i++) {
+			uint8_t value = 0;
+			readStatus status = read8(apid, first + i, &value);
+			text[used++] = digits[(value >> 4) & 0xf];
+			text[used++] = status == READ_OK ? digits[value & 0xf] : '?';
+			if ((i - row) != 15 && (i + 1) != count) {
+				text[used++] = ' ';
+			}
+		}
+		text[used] = 0;
+		IOLog("NX769J SPMI p %04x r %02x: %s\n", ppid, first + row, text);
+	}
+}
+
 extern "C" void
 nx769j_spmi_command(const char *line)
 {
@@ -412,29 +444,10 @@ nx769j_spmi_command(const char *line)
 			IOLog("NX769J SPMI usage: r <ppid> <reg> <count>\n");
 			return;
 		}
-		if (count == 0xffffffffu || count == 0 || count > 64) {
+		if (count == 0xffffffffu || count == 0) {
 			count = 16;
 		}
-		int apid = findApid(ppid);
-		if (apid < 0) {
-			IOLog("NX769J SPMI ppid %04x is not mapped\n", ppid);
-			return;
-		}
-		for (uint32_t row = 0; row < count; row += 16) {
-			char text[3 * 16 + 1];
-			unsigned used = 0;
-			for (uint32_t i = row; i < row + 16 && i < count; i++) {
-				uint8_t value = 0;
-				readStatus status = read8(apid, reg + i, &value);
-				text[used++] = "0123456789abcdef"[(value >> 4) & 0xf];
-				text[used++] = status == READ_OK ? "0123456789abcdef"[value & 0xf] : '?';
-				if ((i - row) != 15 && (i + 1) != count) {
-					text[used++] = ' ';
-				}
-			}
-			text[used] = 0;
-			IOLog("NX769J SPMI p %04x r %02x: %s\n", ppid, reg + row, text);
-		}
+		dumpWindow(ppid, reg, count);
 		return;
 	}
 	if (p[0] == 'i' && p[1] == 'd' && p[2] == ' ') {
@@ -473,6 +486,24 @@ nx769j_keys_inject(int key, int down)
 	}
 	IOLog("NX769J KEYS inject %d %s\n", key, down ? "down" : "up");
 	sweet_hid_key(key, down ? 1 : 0);
+}
+
+/* Candidate power peripherals: the single-instance types slave 0 reported next
+ * to PON, which is where a charger and a fuel gauge have to be. The window is
+ * the first 64 bytes of each, enough to see the common block and the first
+ * function registers. */
+extern "C" void
+nx769j_spmi_power_probe(void)
+{
+	static const uint32_t candidates[] = { 0x0013, 0x0050, 0x0051, 0x0060, 0x0061, 0x0062, 0x0063 };
+	int mode = bootArg("nx769j-spmi");
+	if (mode < 2 && !bootArg("nx769j-keys")) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+		dumpWindow(candidates[i], 0, 64);
+	}
+	IOLog("NX769J SPMI power probe done\n");
 }
 
 extern "C" void
