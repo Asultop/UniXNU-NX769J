@@ -41,6 +41,7 @@
   FLASH_DEFINITION               = nx769jPkg/nx769j.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
   DEFINE NX769J_RAM_PROBE         = 1
+  DEFINE NX769J_POWER_ON_MENU     = 0
   DEFINE NX769J_RECOVERY_MENU     = 0
   DEFINE NX769J_CDC_HAL           = 0
 
@@ -171,7 +172,9 @@
   UniXNUPkg/Application/UniXNU/UniXNU.inf
   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
   UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
-!if $(NX769J_RECOVERY_MENU) == 1
+!if $(NX769J_POWER_ON_MENU) == 1
+  nx769jPkg/Drivers/Nx769jRecoveryFatDxe/Nx769jPowerOnFatDxe.inf
+!elseif $(NX769J_RECOVERY_MENU) == 1
   nx769jPkg/Drivers/Nx769jRecoveryFatDxe/Nx769jRecoveryFatDxe.inf
 !endif
   DarwinBootPkg/Driver/DarwinBoot.inf

@@ -1,0 +1,100 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include <libfdt.h>
+#include "Nx769jBootLayout.h"
+
+static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m)
+{
+    return n && m && (a <= b ? b - a < n : a - b < m);
+}
+
+static int board_uses(uint64_t base, uint64_t size)
+{
+    /* SEC, stack and FV scratch occupy this range below the kernel. */
+    return overlaps(base, size, NX_FD_ADDRESS, NX_BASE - NX_FD_ADDRESS + NX_END);
+}
+
+static int check_memory(const void *fdt)
+{
+    int memory = fdt_path_offset(fdt, "/memory");
+    int reserved = fdt_path_offset(fdt, "/reserved-memory");
+    int len, node, count = fdt_num_mem_rsv(fdt);
+    const fdt64_t *reg;
+    int covered = 0;
+    if (memory < 0 || reserved < 0 || count < 0 ||
+        fdt_address_cells(fdt, 0) != 2 || fdt_size_cells(fdt, 0) != 2 ||
+        fdt_address_cells(fdt, reserved) != 2 || fdt_size_cells(fdt, reserved) != 2 ||
+        !fdt_getprop(fdt, reserved, "ranges", &len) || len != 0) return 0;
+    reg = fdt_getprop(fdt, memory, "reg", &len);
+    if (!reg || len <= 0 || len % 16) return 0;
+    for (int i = 0; i < len / 8; i += 2) {
+        uint64_t base = fdt64_ld(reg+i), size = fdt64_ld(reg+i+1);
+        if (base <= NX_FD_ADDRESS && (uint64_t)NX_LIMIT - base <= size) covered = 1;
+    }
+    if (!covered) return 0;
+    for (int i = 0; i < count; i++) {
+        uint64_t base, size;
+        if (fdt_get_mem_rsv(fdt, i, &base, &size) || board_uses(base, size)) return 0;
+    }
+    fdt_for_each_subnode(node, fdt, reserved) {
+        reg = fdt_getprop(fdt, node, "reg", &len);
+        if (!reg) continue;
+        if (len <= 0 || len % 16) return 0;
+        for (int i = 0; i < len / 8; i += 2)
+            if (board_uses(fdt64_ld(reg+i), fdt64_ld(reg+i+1))) return 0;
+    }
+    return node == -FDT_ERR_NOTFOUND;
+}
+
+static uint64_t address(const void *fdt, int node, const char *name)
+{
+    int len;
+    const void *p = fdt_getprop(fdt, node, name, &len);
+    if (!p) return 0;
+    if (len == 4) return fdt32_ld(p);
+    if (len == 8) return fdt64_ld(p);
+    return 0;
+}
+
+/* SM8650 implements the Arm CRC32 extension. Inputs are eight-byte aligned. */
+static uint32_t crc32(const void *buf, size_t bytes)
+{
+    const uint8_t *p = buf;
+    uint32_t crc = ~0u;
+    while (bytes >= 8) {
+        uint64_t word;
+        __builtin_memcpy(&word, p, sizeof(word));
+        __asm__("crc32x %w0, %w0, %1" : "+r"(crc) : "r"(word));
+        p += 8;
+        bytes -= 8;
+    }
+    while (bytes--) {
+        __asm__("crc32b %w0, %w0, %w1" : "+r"(crc) : "r"(*p++));
+    }
+    return ~crc;
+}
+
+void *validate_abl(void *fdt, unsigned long long el)
+{
+    struct nx_boot_info *info = (void *)(uintptr_t)(NX_BASE + NX_INFO);
+    uint64_t phys = (uintptr_t)fdt, size, start, end;
+    int chosen;
+    if (info->signature != NX_SIGNATURE || info->file_size < 64 || info->file_size > NX_INFO || (el != 4 && el != 8)) return NULL;
+    size = fdt_totalsize(fdt);
+    if (size < 40 || size > 0x200000 || size > NX_LIMIT - phys ||
+        fdt_check_full(fdt, size) || !check_memory(fdt)) return NULL;
+    chosen = fdt_path_offset(fdt, "/chosen");
+    if (chosen < 0) return NULL;
+    start = address(fdt, chosen, "linux,initrd-start");
+    end = address(fdt, chosen, "linux,initrd-end");
+    if ((start & 7) || start < NX_BASE + NX_END || end <= start || end > NX_LIMIT ||
+        overlaps(start, end-start, phys, size)) return NULL;
+    info->fdt = phys;
+    info->fdt_size = size;
+    info->initrd = start;
+    info->initrd_size = end-start;
+    info->kernel_crc = crc32((const void *)(uintptr_t)NX_BASE, info->file_size);
+    info->fdt_crc = crc32(fdt, size);
+    info->initrd_crc = crc32((const void *)(uintptr_t)start, end-start);
+    info->entry_el = el;
+    return fdt;
+}

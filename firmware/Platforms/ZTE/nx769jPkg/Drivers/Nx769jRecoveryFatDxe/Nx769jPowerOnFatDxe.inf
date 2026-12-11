@@ -1,0 +1,36 @@
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = Nx769jPowerOnFatDxe
+  FILE_GUID = D63EB96B-AA98-4908-B913-498820499504
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = RecoveryFatEntry
+
+[Sources]
+  Nx769jRecoveryFatDxe.c
+  AndroidBoot.c
+  Trampoline.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  CacheMaintenanceLib
+  FdtLib
+  HobLib
+
+[Protocols]
+  gEfiCpuArchProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiDevicePathProtocolGuid
+
+[Depex]
+  TRUE
+
+[BuildOptions]
+  *_*_*_CC_FLAGS = -DNX_NORMAL_BOOT

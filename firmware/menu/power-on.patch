@@ -1,0 +1,79 @@
+--- a/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -200,6 +200,7 @@
+
+ typedef enum {
+   UniXNUActionNone,
++  UniXNUActionBootAndroid,
+   UniXNUActionReset,
+   UniXNUActionShutdown,
+   UniXNUActionExit,
+--- a/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1144,6 +1144,8 @@
+     Action      = TomlGetString (Table, "action", "");
+     if (AsciiStrCmp (Action, "reset") == 0) {
+       Entry->Action = UniXNUActionReset;
++    } else if (AsciiStrCmp (Action, "boot-android") == 0) {
++      Entry->Action = UniXNUActionBootAndroid;
+     } else if (AsciiStrCmp (Action, "shutdown") == 0) {
+       Entry->Action = UniXNUActionShutdown;
+     } else if (AsciiStrCmp (Action, "exit") == 0) {
+--- a/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -6,6 +6,7 @@
+ **/
+
+ #include "Internal.h"
++#include "Nx769jAndroidBoot.h"
+
+ #include <Guid/Fdt.h>
+ #include <Protocol/UniXNULoader.h>
+@@ -13,10 +14,18 @@
+ STATIC
+ EFI_STATUS
+ RunAction (
++  IN EFI_HANDLE    ImageHandle,
+   IN UNIXNU_ENTRY  *Entry
+   )
+ {
+   switch (Entry->Action) {
++    case UniXNUActionBootAndroid: {
++      EFI_GUID Guid = NX_ANDROID_BOOT_GUID;
++      NX_ANDROID_BOOT_PROTOCOL *Android;
++      EFI_STATUS Status = gBS->LocateProtocol (&Guid, NULL, (VOID **)&Android);
++      UniXNULog ("action: boot-android: %r", Status);
++      return EFI_ERROR (Status) ? Status : Android->Boot (ImageHandle);
++    }
+     case UniXNUActionReset:
+       UniXNULog ("action: reset");
+       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+@@ -123,7 +132,7 @@
+   }
+
+   if (Entry->Type == UniXNUEntryAction) {
+-    return RunAction (Entry);
++    return RunAction (ImageHandle, Entry);
+   }
+
+   Fdt          = NULL;
+--- a/UniXNUPkg/Library/UniXNULib/UiOcLike.c
++++ b/UniXNUPkg/Library/UniXNULib/UiOcLike.c
+@@ -1037,6 +1037,8 @@
+   }
+ }
+
++#define NX_ANDROID_DESCRIPTION L"Start HyperOS"
++#define NX_ANDROID_DETAIL L"Tango kernel  /  active Android slot"
+ #include "Nx769jMenu.inc"
+
+ VOID
+@@ -1090,7 +1092,7 @@
+     return;
+   }
+   mNxMenu = (Config->EntryCount == 2) && (Ui->Width >= 340) && (Ui->Height >= 245) &&
+-            (Config->Entries[0].Action == UniXNUActionReset) && (Config->Entries[1].Type == UniXNUEntryXnu);
++            (Config->Entries[0].Action == UniXNUActionBootAndroid) && (Config->Entries[1].Type == UniXNUEntryXnu);
+   if (mNxMenu) {
+     mNxUnit = MAX ((UINTN)1, MIN (Ui->Width / 340, Ui->Height / 245));
+     NxFrame (Ui);

@@ -1,0 +1,127 @@
+/** Same-session Linux Image handoff for the normal NX769J boot image.
+    SPDX-License-Identifier: BSD-2-Clause-Patent **/
+#include <Uefi.h>
+#include <Protocol/Cpu.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
+#include <Library/FdtLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include "../../Include/Nx769jBootLayout.h"
+#include "../../Include/Nx769jAndroidBoot.h"
+
+extern UINT8 NxTrampoline[], NxTrampolineEnd[];
+STATIC EFI_GUID mBootGuid = NX_ANDROID_BOOT_GUID;
+STATIC struct nx_boot_info *mInfo = (VOID *)(UINTN)(NX_BASE + NX_INFO);
+
+
+typedef VOID (EFIAPI *LINUX_JUMP)(UINTN Fdt, UINTN Kernel, VOID *Header);
+
+STATIC BOOLEAN InTail(UINT64 Base, UINT64 Length)
+{
+  return Base >= NX_BASE + NX_END && Base < NX_LIMIT && Length && Length <= NX_LIMIT - Base;
+}
+
+STATIC BOOLEAN OutsideKernelWindow(UINTN Base, UINTN Bytes)
+{
+  return Bytes && (Base >= NX_LIMIT || (Base <= NX_BASE && Bytes <= NX_BASE - Base));
+}
+
+STATIC UINTN CurrentEl(VOID)
+{
+  UINTN El;
+  __asm__ volatile ("mrs %0, CurrentEL" : "=r" (El));
+  return El;
+}
+
+STATIC BOOLEAN IdentityMapped(UINTN Address)
+{
+  UINTN Par;
+  if (CurrentEl() == 8) {
+    __asm__ volatile ("at s1e2r, %1\nisb\nmrs %0, par_el1" : "=r" (Par) : "r" (Address) : "memory");
+  } else {
+    __asm__ volatile ("at s1e1r, %1\nisb\nmrs %0, par_el1" : "=r" (Par) : "r" (Address) : "memory");
+  }
+  return !(Par & 1) && ((Par ^ Address) & 0x0000fffffffff000ULL) == 0;
+}
+
+STATIC BOOLEAN InputCrc(UINT32 *Kernel, UINT32 *Fdt, UINT32 *Initrd)
+{
+  return !EFI_ERROR(gBS->CalculateCrc32((VOID *)(UINTN)NX_BASE, mInfo->file_size, Kernel)) &&
+    !EFI_ERROR(gBS->CalculateCrc32((VOID *)(UINTN)mInfo->fdt, mInfo->fdt_size, Fdt)) &&
+    !EFI_ERROR(gBS->CalculateCrc32((VOID *)(UINTN)mInfo->initrd, mInfo->initrd_size, Initrd));
+}
+
+STATIC EFI_STATUS EFIAPI BootAndroid(EFI_HANDLE ImageHandle)
+{
+  EFI_STATUS Status;
+  EFI_PHYSICAL_ADDRESS Page = 0;
+  EFI_MEMORY_DESCRIPTOR *Map = NULL;
+  UINTN Capacity = 0, Size = 0, Key, DescSize, Sp;
+  UINTN CodeSize = (UINTN)NxTrampolineEnd - (UINTN)NxTrampoline;
+  UINT32 Version, Kernel, Fdt, Initrd;
+  if (!InputCrc(&Kernel, &Fdt, &Initrd) || Kernel != mInfo->kernel_crc || Fdt != mInfo->fdt_crc || Initrd != mInfo->initrd_crc)
+    return EFI_CRC_ERROR;
+  if (CurrentEl() != mInfo->entry_el || CodeSize == 0 || CodeSize > EFI_PAGE_SIZE) return EFI_UNSUPPORTED;
+  Status = gBS->AllocatePages(AllocateAnyPages, EfiLoaderCode, 1, &Page);
+  if (EFI_ERROR(Status)) return Status;
+  __asm__ volatile ("mov %0, sp" : "=r" (Sp));
+  if (!OutsideKernelWindow(Page, EFI_PAGE_SIZE) || !OutsideKernelWindow(Sp, 1) || !IdentityMapped(Page)) {
+    Status = EFI_UNSUPPORTED;
+    goto Failed;
+  }
+  // CpuDxe can source LoaderCode from the NX769J execute-never DXE heap.
+  EFI_CPU_ARCH_PROTOCOL *Cpu;
+  Status = gBS->LocateProtocol(&gEfiCpuArchProtocolGuid, NULL, (VOID **)&Cpu);
+  if (EFI_ERROR(Status)) goto Failed;
+  Status = Cpu->SetMemoryAttributes(Cpu, Page, EFI_PAGE_SIZE, EFI_MEMORY_WB);
+  if (EFI_ERROR(Status)) goto Failed;
+  CopyMem((VOID *)(UINTN)Page, NxTrampoline, CodeSize);
+  InvalidateInstructionCacheRange((VOID *)(UINTN)Page, CodeSize);
+  WriteBackDataCacheRange((VOID *)(UINTN)NX_BASE, mInfo->file_size);
+  WriteBackDataCacheRange((VOID *)(UINTN)mInfo->fdt, mInfo->fdt_size);
+  WriteBackDataCacheRange((VOID *)(UINTN)mInfo->initrd, mInfo->initrd_size);
+  Status = gBS->GetMemoryMap(&Size, NULL, &Key, &DescSize, &Version);
+  if (Status != EFI_BUFFER_TOO_SMALL || !DescSize || Size > MAX_UINTN - 2*EFI_PAGE_SIZE) {
+    Status = EFI_DEVICE_ERROR;
+    goto Failed;
+  }
+  Capacity = Size + 2*EFI_PAGE_SIZE;
+  Status = gBS->AllocatePool(EfiLoaderData, Capacity, (VOID **)&Map);
+  if (EFI_ERROR(Status)) goto Failed;
+  if (!OutsideKernelWindow((UINTN)Map, Capacity)) { Status = EFI_UNSUPPORTED; goto Failed; }
+  Size = Capacity;
+  Status = gBS->GetMemoryMap(&Size, Map, &Key, &DescSize, &Version);
+  if (EFI_ERROR(Status)) goto Failed;
+  for (UINTN Attempt = 0; Attempt < 3; ++Attempt) {
+    Status = gBS->ExitBootServices(ImageHandle, Key);
+    if (Status == EFI_SUCCESS) {
+      ((LINUX_JUMP)(UINTN)Page)(mInfo->fdt, NX_BASE, mInfo->linux_header);
+      break;
+    }
+    if (Status != EFI_INVALID_PARAMETER) break;
+    Size = Capacity;
+    Status = gBS->GetMemoryMap(&Size, Map, &Key, &DescSize, &Version);
+    if (EFI_ERROR(Status)) break;
+  }
+  CpuDeadLoop();
+  return EFI_ABORTED;
+Failed:
+  if (Map) gBS->FreePool(Map);
+  gBS->FreePages(Page, 1);
+  return Status;
+}
+
+STATIC NX_ANDROID_BOOT_PROTOCOL mAndroid = { BootAndroid };
+
+EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 **Fat)
+{
+  UINT64 Runtime = ReadUnaligned64((UINT64 *)(mInfo->linux_header + 16));
+  if (mInfo->signature != NX_SIGNATURE || mInfo->fdt != (UINTN)Fdt ||
+      !InTail(mInfo->fdt, mInfo->fdt_size) || mInfo->fdt_size != FdtTotalSize(Fdt) ||
+      !InTail(mInfo->initrd, mInfo->initrd_size) || mInfo->file_size < 64 ||
+      mInfo->file_size > Runtime || Runtime > NX_INFO ||
+      CompareMem(mInfo->linux_header + 56, "ARM\x64", 4)) return EFI_COMPROMISED_DATA;
+  *Fat = (CONST UINT8 *)(UINTN)(NX_BASE + NX_FAT);
+  return gBS->InstallProtocolInterface(Handle, &mBootGuid, EFI_NATIVE_INTERFACE, &mAndroid);
+}

@@ -1,3 +1,7 @@
+#ifndef NX_ANDROID_DESCRIPTION
+#define NX_ANDROID_DESCRIPTION L"Restart to HyperOS"
+#define NX_ANDROID_DETAIL L"Firmware reset  /  current boot slot"
+#endif
 // NX769J's one-shot selector uses the fonts and GOP primitives from UiOcLike.c.
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <Protocol/UniXNULoader.h>
@@ -73,7 +77,7 @@ NxEntry (UNIXNU_UI *Ui, UNIXNU_CONFIG *Config, UINTN Index, BOOLEAN Selected)
   }
   DrawMenuText (Ui, X+35*S, Y+3*S, Entry->Title, 2*S, mText, Bg, W-40*S);
   DrawBodyText (Ui, X+35*S, Y+20*S,
-                IsXnu ? L"iOS 16.5 / 20F66 kernel probe" : L"Restart to HyperOS",
+                IsXnu ? L"iOS 16.5 / 20F66 kernel probe" : NX_ANDROID_DESCRIPTION,
                 S, mNxQuiet, Bg, W-40*S);
   if (Selected) {
     Y = Ui->FooterTop + 80*S;
@@ -81,7 +85,7 @@ NxEntry (UNIXNU_UI *Ui, UNIXNU_CONFIG *Config, UINTN Index, BOOLEAN Selected)
     if (IsXnu) {
       UnicodeSPrint (Detail, sizeof (Detail), L"DarwinBoot  /  args: %s", Entry->Args ? Entry->Args : L"");
     } else {
-      StrCpyS (Detail, ARRAY_SIZE (Detail), L"Firmware reset  /  current boot slot");
+      StrCpyS (Detail, ARRAY_SIZE (Detail), NX_ANDROID_DETAIL);
     }
     DrawBodyText (Ui, X, Y, Detail, S, mNxQuiet, mNxInk, W);
   }

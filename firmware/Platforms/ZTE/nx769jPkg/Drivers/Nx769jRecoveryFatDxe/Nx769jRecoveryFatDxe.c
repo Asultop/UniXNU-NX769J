@@ -64,6 +64,9 @@ Flush (EFI_BLOCK_IO_PROTOCOL *This)
 
 STATIC EFI_BLOCK_IO_PROTOCOL mBlockIo = { EFI_BLOCK_IO_PROTOCOL_REVISION, &mMedia, Reset, Read, Write, Flush };
 
+#ifdef NX_NORMAL_BOOT
+EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 **Fat);
+#else
 STATIC UINT64
 InitrdAddress (CONST VOID *Fdt, INT32 Chosen, CONST CHAR8 *Name)
 {
@@ -75,20 +78,30 @@ InitrdAddress (CONST VOID *Fdt, INT32 Chosen, CONST CHAR8 *Name)
   return 0;
 }
 
+#endif
+
 EFI_STATUS EFIAPI
 RecoveryFatEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
   EFI_HOB_GUID_TYPE *Hob = GetFirstGuidHob (&mEntryArg);
   CONST VOID *Fdt;
+  EFI_HANDLE Handle = NULL;
+#ifndef NX_NORMAL_BOOT
   CONST UINT8 *Cursor, *Last;
   UINT64 Start, End;
   INT32 Chosen;
-  EFI_HANDLE Handle = NULL;
   STATIC CONST CHAR8 Magic[] = "NX769J-REC-FAT01";
+#endif
 
   if (Hob == NULL || GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (UINT64)) { return EFI_NOT_FOUND; }
   Fdt = (VOID *)(UINTN)ReadUnaligned64 (GET_GUID_HOB_DATA (Hob));
   if (Fdt == NULL || ((UINTN)Fdt & 3) != 0 || FdtCheckHeader (Fdt) != 0) { return EFI_NOT_FOUND; }
+#ifdef NX_NORMAL_BOOT
+  EFI_STATUS Status = NxPublishNormalBoot(&Handle, Fdt, &mFat);
+  if (EFI_ERROR(Status)) return Status;
+  return gBS->InstallMultipleProtocolInterfaces (&Handle, &gEfiBlockIoProtocolGuid, &mBlockIo,
+               &gEfiDevicePathProtocolGuid, &mPath, NULL);
+#else
   Chosen = FdtPathOffset (Fdt, "/chosen");
   if (Chosen < 0) { return EFI_NOT_FOUND; }
   Start = InitrdAddress (Fdt, Chosen, "linux,initrd-start");
@@ -116,4 +129,5 @@ RecoveryFatEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
   }
   DEBUG ((DEBUG_ERROR, "NX769J recovery FAT absent from initrd\n"));
   return EFI_NOT_FOUND;
+#endif
 }

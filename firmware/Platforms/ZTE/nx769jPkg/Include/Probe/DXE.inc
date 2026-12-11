@@ -39,7 +39,12 @@
   # which only this driver installs; without it the entry returns Unsupported.
   INF DarwinBootPkg/Driver/DarwinBoot.inf
   INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
-!if $(NX769J_RECOVERY_MENU) == 1
+!if $(NX769J_POWER_ON_MENU) == 1
+  FILE APPLICATION = 9B665204-A133-47A2-9396-9E2B370A4E25 {
+    SECTION PE32 = Binaries/nx769j/Nx769jPowerOnMenu.efi
+    SECTION UI = "UniXNU"
+  }
+!elseif $(NX769J_RECOVERY_MENU) == 1
   # Keep the application GUID used by UniXNUDxe's FV boot option.
   FILE APPLICATION = 9B665204-A133-47A2-9396-9E2B370A4E25 {
     SECTION PE32 = Binaries/nx769j/Nx769jRecoveryMenu.efi
@@ -50,7 +55,9 @@
 !endif
 
   # Select the ramdisk layout used by this entry point.
-!if $(NX769J_RECOVERY_MENU) == 1
+!if $(NX769J_POWER_ON_MENU) == 1
+  INF nx769jPkg/Drivers/Nx769jRecoveryFatDxe/Nx769jPowerOnFatDxe.inf
+!elseif $(NX769J_RECOVERY_MENU) == 1
   INF nx769jPkg/Drivers/Nx769jRecoveryFatDxe/Nx769jRecoveryFatDxe.inf
 !else
   INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
