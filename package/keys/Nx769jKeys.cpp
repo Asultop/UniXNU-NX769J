@@ -540,9 +540,88 @@ nx769j_spmi_power_probe(void)
 	}
 	if (mode >= 3) {
 		nx769j_spmi_sweep(1, 32);
+		/* Slave 2 carries a dense run at 0x99 to 0xac, which is where a
+		 * charger's function block sits on this family. */
+		nx769j_spmi_sweep(2, 32);
 		nx769j_spmi_sweep(7, 32);
 	}
 	IOLog("NX769J SPMI power probe done\n");
+}
+
+/* The gauge window. A fuel gauge answers the batt-info registers at 0xa0 with
+ * the same value shadowed six bytes later, and the pair only agrees when the
+ * gauge did not update between the two bus reads; a decode from a disagreeing
+ * pair is a torn read. Both documented decoders are printed beside the raw
+ * count, because one and the same count 0x4000 means 2 V through the direct
+ * registers and 4 V through the SRAM path, and only a plausible voltage says
+ * which path this block uses. */
+static int
+pairAt(uint32_t apid, uint32_t first, uint32_t *value, uint32_t *copy)
+{
+	uint8_t low = 0, high = 0, shadowLow = 0, shadowHigh = 0;
+	if (read8(apid, first, &low) != READ_OK || read8(apid, first + 1, &high) != READ_OK ||
+	    read8(apid, first + 6, &shadowLow) != READ_OK || read8(apid, first + 7, &shadowHigh) != READ_OK) {
+		return 0;
+	}
+	*value = (uint32_t)low | (uint32_t)high << 8;
+	*copy = (uint32_t)shadowLow | (uint32_t)shadowHigh << 8;
+	return *value == *copy && *value != 0 && *value != 0xffff;
+}
+
+/* Counts to microvolts and microamps. 122.070 uV and 488.281 uA per count are
+ * the direct register scales, 244.141 and 488.282 the SRAM scales. */
+static unsigned
+microVolts(uint32_t count, int sram)
+{
+	return (unsigned)(((uint64_t)count * (sram ? 244141u : 122070u)) / 1000u);
+}
+
+static int
+microAmps(uint32_t count, int sram)
+{
+	int32_t signedCount = (count & 0x8000u) ? (int32_t)count - 0x10000 : (int32_t)count;
+	return (int)(((int64_t)signedCount * (sram ? 488282 : 488281)) / 1000);
+}
+
+/* Read the batt-info window of every mapped peripheral of the three PMICs that
+ * can carry a gauge, and report the pairs that agree. Silence for a peripheral
+ * means its window did not answer a consistent pair, which is the answer for a
+ * block that is not a gauge. */
+extern "C" void
+nx769j_batt_probe(void)
+{
+	static const uint32_t slaves[] = { 1, 2, 7 };
+	unsigned scanned = 0, agreed = 0;
+	if (!bootArg("nx769j-batt")) {
+		return;
+	}
+	for (unsigned s = 0; s < sizeof(slaves) / sizeof(slaves[0]); s++) {
+		for (uint32_t peripheral = 0; peripheral < 0x100; peripheral++) {
+			uint32_t ppid = (slaves[s] << 8) | peripheral;
+			int apid = findApid(ppid);
+			if (apid < 0) {
+				continue;
+			}
+			scanned++;
+			uint32_t voltage = 0, voltageCopy = 0;
+			if (!pairAt(apid, 0xa0, &voltage, &voltageCopy)) {
+				continue;
+			}
+			agreed++;
+			(void)voltageCopy;   /* pairAt already proved the two agree */
+			uint32_t current = 0, currentCopy = 0;
+			int currentPair = pairAt(apid, 0xa2, &current, &currentCopy);
+			IOLog("NX769J BATT p %04x v %04x d %u uV s %u uV%s\n",
+			    ppid, voltage, microVolts(voltage, 0), microVolts(voltage, 1),
+			    currentPair ? " current follows" : "");
+			if (currentPair) {
+				(void)currentCopy;
+				IOLog("NX769J BATT p %04x i %04x d %d uA s %d uA\n",
+				    ppid, current, microAmps(current, 0), microAmps(current, 1));
+			}
+		}
+	}
+	IOLog("NX769J BATT scanned %u mapped peripherals, %u consistent voltage pairs\n", scanned, agreed);
 }
 
 extern "C" void

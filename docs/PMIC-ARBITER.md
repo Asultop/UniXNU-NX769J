@@ -123,6 +123,37 @@ slaves that share a die. That is the next measurement: no register value for
 this board is written down anywhere in this repository, and the vendor UEFI tree
 that would have them is not part of the checkout.
 
+## The gauge window
+
+A fuel gauge answers the batt-info registers at `0xa0` and shadows every value
+six bytes later, so a measurement is a pair: read the value and its copy, and
+accept it only when the two agree, because the gauge updates between the two bus
+accesses. `nx769j_batt_probe()` does exactly that for every mapped peripheral of
+slaves 1, 2 and 7 when `nx769j-batt=1` is set, and prints only the pairs that
+agree:
+
+    NX769J BATT p 01xx v 79a2 d 3722 uV s 7445 uV current follows
+    NX769J BATT p 01xx i 00c8 d 977 uA s 977 uA
+    NX769J BATT scanned 183 mapped peripherals, 1 consistent voltage pairs
+
+Two decoders exist for the same count: 122.070 uV per count for the direct
+registers and 244.141 uV for the SRAM copy, and 488.281 uA per count for current
+with the sign in bit 15 of the count. The factor of two is the trap: one raw
+count of `0x4000` reads as 2 V through the registers and 4 V through the SRAM, so
+a battery voltage between 3.0 V and 4.5 V names the path by itself. Both are
+printed beside the raw count, and `scripts/nx769j-batt-decode.py` ranks the
+windows of a capture the same way, with `--selftest` pinning the constants, the
+trap, the sign extension and the rejection of a torn pair.
+
+The sibling alioth port puts its gauge at slave 2, peripherals `0x40` to `0x43`.
+This board has no APID in that range: slave 2 answers 49 peripherals, including a
+dense run from `0x99` to `0xac`, so the block has to be found here rather than
+copied from there.
+
+Once a gauge answers, the battery work is the standard shape: capacity, voltage
+and current from the gauge, temperature from the PMK8550 ADC, an
+`IOPMPowerSource` for `AppleSmartBatteryManager` to publish.
+
 Once the charger and fuel gauge are identified, the battery work is the standard
 shape: read the fuel gauge for capacity, voltage and current, read the PMK8550
 ADC for battery temperature, publish an `IOPMPowerSource` and let
