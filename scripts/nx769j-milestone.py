@@ -16,6 +16,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SHOT_FRAME = re.compile(r"NX769J SHOT1 ")
 SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
+POWERUP_COUNT = re.compile(r"pwrup list: (\d+) registers")
+RING_BASE = re.compile(r"cp ring: base ([0-9a-fA-F]{8})")
 
 
 def report_module():
@@ -73,6 +75,23 @@ def verdicts(text):
         out.append(("gpu stream", "FAIL", "no execution line: the GPU path reached no ring"))
     else:
         out.append(("gpu stream", "PARTIAL", "no ring window in the capture"))
+
+    packed = POWERUP_COUNT.search(text)
+    if not packed:
+        out.append(("gpu power-up list", "PARTIAL", "no power-up line: the CP path did not run"))
+    elif int(packed.group(1)) == 17:
+        out.append(("gpu power-up list", "PASS", "17 registers reached CP_ME_INIT"))
+    else:
+        out.append(("gpu power-up list", "FAIL",
+                    "the CP got %s registers and the pinned list has 17" % packed.group(1)))
+
+    base = RING_BASE.search(text)
+    if not base:
+        out.append(("gpu ring base", "PARTIAL", "no ring line: the ring was never attached"))
+    elif int(base.group(1), 16) == 0:
+        out.append(("gpu ring base", "FAIL", "CP_RB_BASE reads 0: the CP has no ring"))
+    else:
+        out.append(("gpu ring base", "PASS", "CP_RB_BASE %s" % base.group(1)))
     return out
 
 
@@ -99,6 +118,8 @@ FULL = ("NX769J SHOT1 00000010\n"
         "NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "
         "opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n"
         "NX769J GPU pm4 header 70660001 word 00000000\n"
+        "pwrup list: 17 registers\n"
+        "cp ring: base 03050000 cntl 00140000\n"
         "NX769J GPU ring base 11c words 8: "
         + " ".join(["00000000"] * 4 + ["70670000"] + ["00000000"] * 3) + "\n")
 
@@ -116,6 +137,12 @@ def selftest():
                         " ".join(["00000000"] * 4 + ["70660001", "12345678", "deadbeef", "00000000"]))
     rows = {name: (state, why) for name, state, why in verdicts(lost)}
     assert rows["gpu stream"][0] == "FAIL" and "[6]" in rows["gpu stream"][1], rows
+    short = FULL.replace("pwrup list: 17 registers", "pwrup list: 16 registers")
+    rows = {name: state for name, state, _why in verdicts(short)}
+    assert rows["gpu power-up list"] == "FAIL", rows
+    unringed = FULL.replace("cp ring: base 03050000", "cp ring: base 00000000")
+    rows = {name: state for name, state, _why in verdicts(unringed)}
+    assert rows["gpu ring base"] == "FAIL", rows
     print("selftest ok")
 
 

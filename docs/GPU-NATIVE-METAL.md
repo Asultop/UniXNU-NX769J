@@ -280,6 +280,21 @@ has to appear in the pinned `a6xx.xml` or `a6xx_gmu.xml`. It reads 51 constants,
 51 mapped, 0 unmapped — after teaching it that `<array>` defines registers too
 (`CP_PROTECT`) and that the GMU clock-gating registers live in the second map.
 
+**The next capture answers all three questions.** One boot costs a power cycle, so
+the questions the last three rounds raised are answered from the same capture
+instead of one per round:
+`scripts/nx769j-milestone.py` now also reads `pwrup list: N registers` (PASS at
+17, FAIL at the old 16) and `cp ring: base …` (FAIL when the base reads zero,
+which would mean the commands go to a ring the CP never attached). The ring line
+needs a readback, because the base and control registers are written by the ring
+attach and the port cannot see that write from its own code; `hw_init` now reads
+`CP_RB_BASE`/`CP_RB_CNTL` (map offsets `0x0800`/`0x0802`) right after `CP_SQE_CNTL`
+and prints both.
+
+Packing caveat: the packer's `--root-kernel-sha256` has to match the kernel it is
+handing to `--lockscreen-kernel`, otherwise it refuses with `Unexpected Data
+kernel`. Two packs were lost to a stale hash before that was written down.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

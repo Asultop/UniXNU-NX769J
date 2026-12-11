@@ -504,6 +504,12 @@ commandStart(bool zap)
 	}
 	wr64(A740_CP_BV_RB_RPTR_ADDR, gBuffers[2].iova + 8);
 	gpuWrite(A740_CP_SQE_CNTL, 1);
+	// Diagnostic only: CP_RB_BASE/CP_RB_CNTL (a6xx.xml offsets 0x0800 and 0x0802)
+	// are written by the ring attach, so reading them back is the only way to see
+	// whether the ring the component parked is the ring the CP is policing. A base
+	// of zero means the commands go to a ring the CP never attached.
+	constexpr uint32_t kCpRbBase = 0x0800, kCpRbCntl = 0x0802;
+	say("cp ring: base %08x cntl %08x", gpuRead(kCpRbBase), gpuRead(kCpRbCntl));
 	// 5. Power-up list (preemption registers; IFPC off) and CP_INIT.
 	progress(0xb5);
 	size_t written = 0;
