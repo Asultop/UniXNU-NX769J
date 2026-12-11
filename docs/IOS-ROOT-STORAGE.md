@@ -77,3 +77,25 @@ The experimental kernel was relinked from the signed-root handset build using th
 The FAT contains the seed at `EFI/UniXNU/Payloads/scratch-data.img`. The menu supplies it as `initrd`, and the ADT reserves a 16-byte `PackedRAMDisk` property in `/chosen/memory-map`. This ShengUfs build reads `data-persist=2`. Its default 1024 MiB tail reservation puts the expected overlay at LUN 0 LBAs 122691295 through 123739903, within `unixnu`. This is calculated geometry. The extent still needs inspection and first-time initialization before writable use. The ordinary menu omits `data-reset` so subsequent boots can resume a matching overlay. RamBlock matches this seed using the `SHNGSEED2` identity `a332d7a8e920f54045d3ebede2fba43127392fa72bc503a2410230cb6541c01b`.
 
 The QEMU fixture used a copy of the candidate FAT with its EFI test drivers. The selector chose UniXNU after eight seconds and DarwinBoot reached `inputs validated; exiting boot services`. The device deployment boundary is earlier. Inspection of the FD inside the `dd3a36a8` handset readback found `Nx769jPowerOnFatDxe`, `DiskIoDxe` and `Fat`. The block driver publishes the in-memory FAT from the A-slot boot bundle. The FD has no UFS or GPT partition driver. The installed menu loads its kernel from this embedded volume. A supported way to deliver the candidate through RAM or the dedicated partition is still required for a handset trial under the Android partition constraint. Device acceptance requires a read-write mount of the measured Data UUID, keybag initialization, backboardd frame swaps and an observed SpringBoard lock screen.
+
+## Power-on candidate for the 20F66 lock screen
+
+The power-on bundle carries a 64 MiB FAT with the 4 GiB OwnerData seed, the 20F66 kernel, its original trust cache and the handset ADT. `firmware/menu/lockscreen.toml` selects UniXNU after eight seconds and offers Android as its second entry. ArmCpu in this build reads `smp=1 armcpu-spi-ipi=1`. The display hands the framebuffer to userspace at the first swap with `sweetfb_noconsole=1`. Goodix uses `nx769j-touch=1`. The reference lock screen uses CPU composition.
+
+The measured ABL trees expose 5 GiB at `0x8c0000000`. The firmware describes the first 4 GiB as conventional memory. The payload requests a contiguous 3 GiB from DarwinBoot. In the linked kernel, `arm_init` selects 4 KiB pages. The ADT carries the eight CPU registers, display scale 3, rotation 0 and a `PackedRAMDisk` slot.
+
+Use the regular `nx769j_defconfig` kernel build with the two installation policies and public anchor in `.cache/verified-root/policies/ios-16.5-20F66`. The Data seed is bound to `69971F45-B35F-4712-9051-376F36B9DDBC`. The build applies the XNU 8796 compatibility change to a temporary copy of RamBlock. Supply the linked and prelinked kernel with the board's existing entry and panic instrumentation to the power-on image builder. `UNION_FAT` is the 64 MiB embedded FAT from the verified `dd3a36a8` normal-boot readback. Firmware and Linux inputs are described in [UEFI firmware](UEFI-FIRMWARE.md).
+
+```sh
+python scripts/build-power-on-image.py \
+  --boot "$ORIGINAL_BOOT" --entry "$ENTRY" --shim "$SHIM" --dtb "$TRANSPORT_DTB" \
+  --abl-fdt "$ANDROID_FDT" --fdt-address 0xb7390000 --fd "$HIGH_RAM_FD" \
+  --fat "$UNION_FAT" --lockscreen-kernel "$DATA_KERNEL" --data-seed "$OWNER_DATA_DBR" \
+  --root-kernel-sha256 "$DATA_KERNEL_SHA256" --avbtool "$AVBTOOL" --out boot-lockscreen.img
+```
+
+The builder verifies the signed OS and SystemOS policies, public key, seed digest, final ADT, trust cache and high bank against its inputs. It reopens the FAT and reconstructs the Android kernel from the completed boot image. The ordinary menu passes `data-persist=2 nx769j-data-init=1`. ShengUfs restricts the store to the `unixnu` GPT entry. On first use RamBlock reads the entire proposed overlay, checks the GPT again, then writes the empty bitmap and header only if every block was zero. Later boots resume the matching overlay. A read failure, foreign page or damaged header leaves the window intact.
+
+On December 11, 2026, a CDC EDL request moved the handset from COM7 to COM10 on the same USB port. Read-only Firehose commands matched both GPTs, the signed root manifest and the installed Android-capable `boot_a` backup. All 1,048,609 blocks at LUN 0 LBAs 122691295 through 123739903 were zero. The SHA-256 of that extent was `e4ebe0ec96793842bd8732a091d04efe4f65f8436324cde4e2d9def3ef2a31e4`.
+
+The incrementally linked candidate `87fa4eed3b8c2ce36fefbf48c6d8ce5a1aa4f48b57a64957787c00cb0f57a462` passed the eight packed-entry cases. With the candidate selector and DarwinBoot, the QEMU fixture logged `owned=0xC0000000` and `inputs validated; exiting boot services`. A manual Android selection passed the test kernel's original-header, FDT, initrd, DAIF, MMU and register checks. The handset still needs to demonstrate writable Data, system keybag creation, SpringBoard frame swaps and Goodix input on the lock screen. Installing this bundle with the current firmware requires replacing the custom `boot_a`.
