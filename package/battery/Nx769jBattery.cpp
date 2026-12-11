@@ -12,6 +12,9 @@
 
 
 #include <IOKit/IOLib.h>
+#include <kern/thread.h>
+extern "C" kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+extern "C" void thread_deallocate(thread_t);
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
@@ -822,6 +825,123 @@ scan(const char * args)
 	}
 	IOLog("NX769J BATT scan: %u candidate(s) from %u window(s)\n", hits, windows);
 }
+/* "NX769J BATT auto <ppid> <register>" on the console: read the identified gauge
+ * every two seconds and publish what it says. Identification is a one-shot answer;
+ * this is the path that makes the status bar follow the cell. The rule is the one
+ * identify() applies: the shadow pair must agree and exactly one decoder must be
+ * plausible. A rejected read publishes nothing and is counted, so a torn or absent
+ * gauge reads as "N reject(s)" instead of a stale number. The charger fields keep
+ * whatever the last typed reading set, because charger detection is a separate
+ * input this path does not own. */
+static const uint32_t kAutoPeriodMs = 2000;
+static volatile uint32_t gAutoPpid, gAutoReg;
+static volatile bool gAutoRunning;
+static volatile uint32_t gAutoReports, gAutoRejects;
+static int gAutoExternal = 1, gAutoStatus, gAutoMilliamps;
+
+static bool
+autoRead(int32_t * uv)
+{
+	uint8_t window[16];
+
+	if (nx769j_spmi_window == 0) {
+		return false;
+	}
+	uint32_t n = nx769j_spmi_window(gAutoPpid, gAutoReg, window, sizeof(window));
+	if (n < 8) {
+		return false;
+	}
+	uint16_t value = (uint16_t) (window[0] | window[1] << 8);
+	uint16_t copy = (uint16_t) (window[6] | window[7] << 8);
+	if (value != copy) {
+		return false;
+	}
+	int32_t direct = microvolts_from(value, 0), sram = microvolts_from(value, 1);
+	bool ok_direct = plausible_cell(direct), ok_sram = plausible_cell(sram);
+	if (ok_direct == ok_sram) {
+		return false;
+	}
+	*uv = ok_direct ? direct : sram;
+	return true;
+}
+
+static void
+autoPublish(int32_t uv)
+{
+	struct nx769j_battery_state b = {};
+	int percent = percent_from_voltage(uv);
+
+	b.size = sizeof(b);
+	b.percent_hundredths = percent * 100;
+	b.voltage_uv = uv;
+	b.current_ua = gAutoMilliamps * 1000;
+	b.temperature_hundredths = 2500;
+	b.present = 1;
+	b.external = gAutoExternal;
+	b.status = gAutoStatus;
+	b.charge_uah = (int32_t) (5000000LL * percent / 100);
+	b.full_uah = 5000000;
+	b.design_uah = 5000000;
+	b.usb_type = gAutoExternal ? 1 : 0;
+	b.usb_voltage_uv = gAutoExternal ? 5000000 : 0;
+	b.usb_current_ua = b.current_ua > 0 ? b.current_ua : 0;
+	b.usb_volt_max_uv = gAutoExternal ? 5000000 : 0;
+	b.usb_curr_max_ua = gAutoExternal ? 3000000 : 0;
+	b.usb_icl_ua = b.usb_curr_max_ua;
+	b.usb_adap_type = gAutoExternal ? 1 : 0;
+	b.usb_real_type = b.usb_adap_type;
+	b.usb_typec_compliant = 1;
+	gAutoReports++;
+	if (gAutoReports == 1 || gAutoReports % 15 == 0) {
+		IOLog("NX769J BATT auto: %d%% %d mV, %u report(s), %u reject(s)\n",
+		    percent, (int) (uv / 1000), gAutoReports, gAutoRejects);
+	}
+	Nx769jBatteryReport(&b, sizeof(b));
+}
+
+static void
+autoWorker(void * parameter, wait_result_t result)
+{
+	(void) parameter;
+	(void) result;
+	for (;;) {
+		IOSleep(kAutoPeriodMs);
+		if (!gAutoRunning) {
+			continue;
+		}
+		int32_t uv;
+		if (!autoRead(&uv)) {
+			if (++gAutoRejects % 15 == 0) {
+				IOLog("NX769J BATT auto: %u reject(s), the gauge is not answering\n", gAutoRejects);
+			}
+			continue;
+		}
+		autoPublish(uv);
+	}
+}
+
+static void
+autoArm(uint32_t ppid, uint32_t reg)
+{
+	gAutoPpid = ppid;
+	gAutoReg = reg;
+	if (gAutoRunning) {
+		IOLog("NX769J BATT auto: now ppid %04x r %02x\n", (unsigned) ppid, (unsigned) reg);
+		return;
+	}
+	thread_t thread = 0;
+
+	gAutoRunning = true;
+	if (kernel_thread_start(autoWorker, NULL, &thread) != KERN_SUCCESS) {
+		gAutoRunning = false;
+		IOLog("Nx769jBattery: no thread for the automatic reading\n");
+		return;
+	}
+	thread_deallocate(thread);
+	IOLog("NX769J BATT auto: ppid %04x r %02x every %u ms\n",
+	    (unsigned) ppid, (unsigned) reg, kAutoPeriodMs);
+}
+
 extern "C" void
 Nx769jBatteryCommand(const char * args)
 {
@@ -831,6 +951,22 @@ Nx769jBatteryCommand(const char * args)
 
 	if (p[0] == 's' && p[1] == 'c' && p[2] == 'a' && p[3] == 'n' && p[4] == ' ') {
 		scan(p + 5);
+		return;
+	}
+	if (p[0] == 'a' && p[1] == 'u' && p[2] == 't' && p[3] == 'o') {
+		p += 4;
+		if (p[0] == ' ' && p[1] == 'o' && p[2] == 'f') {
+			gAutoRunning = false;
+			IOLog("NX769J BATT auto: off after %u report(s), %u reject(s)\n",
+			    gAutoReports, gAutoRejects);
+			return;
+		}
+		int ppid = hexadecimal(&p), first = hexadecimal(&p);
+		if (ppid < 0 || first < 0) {
+			IOLog("Nx769jBattery: usage: NX769J BATT auto <ppid> <register> | auto off\n");
+			return;
+		}
+		autoArm((uint32_t) ppid, (uint32_t) first);
 		return;
 	}
 	if (p[0] == 'i' && p[1] == 'd' && p[2] == ' ') {
@@ -879,6 +1015,9 @@ Nx769jBatteryCommand(const char * args)
 	b.typec_cc_orient = 0;
 	IOLog("Nx769jBattery: typed reading %d%%, %d mV, %d mA, external %d, status %d\n",
 	    percent, millivolts, milliamps, b.external, b.status);
+	gAutoExternal = external ? 1 : 0;
+	gAutoStatus = b.status;
+	gAutoMilliamps = milliamps;
 	Nx769jBatteryReport(&b, sizeof(b));
 }
 

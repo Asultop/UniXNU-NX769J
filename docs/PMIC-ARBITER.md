@@ -119,6 +119,18 @@ both decoders, so "no candidate" and "not there" are the same observation — wh
 is why the milestone verdict separates a scan that ran from a scan that found
 something.
 
+## From an identified gauge to a battery reading
+
+Identification answers "which peripheral holds the cell voltage" once.
+`NX769J BATT auto <ppid> <register>` is what makes the answer visible: a kernel
+thread reads that window every two seconds, applies the same rule as
+`NX769J BATT id` — shadow pair agrees, exactly one decoder plausible — and
+publishes through `Nx769jBatteryReport`. A read that fails the rule publishes
+nothing and increments a reject counter, so a torn or absent gauge shows up as
+`N reject(s)` rather than as a stale percentage. Charger state is not this path's
+input: `NX769J BATT pub` sets the external/status fields and `auto` keeps them, so
+voltage refresh and charger detection stay separate.
+
 ## One capture, a verdict per milestone
 
 `scripts/nx769j-milestone.py CAPTURE` reads the same capture and says what it

@@ -65,6 +65,14 @@ def verdicts(text):
     else:
         out.append(("gauge scan", "PARTIAL", "the scan stopped after " + scan[-1].split("NX769J BATT scan: ", 1)[-1]))
 
+    auto = [line for line in text.splitlines() if "BATT auto:" in line]
+    if not auto:
+        out.append(("gauge auto", "FAIL", "no automatic reading line in the capture"))
+    elif any("report(s)" in line and "reject(s)" in line for line in auto):
+        out.append(("gauge auto", "PASS", auto[-1].split("NX769J BATT auto: ", 1)[-1]))
+    else:
+        out.append(("gauge auto", "PARTIAL", auto[-1].split("NX769J BATT auto: ", 1)[-1]))
+
     gauge = "\n".join(report.gauge_section(text, 1))
     sweep = "\n".join(report.sweep_section(text))
     if "gauge candidate: ppid" in gauge and "gauge candidate: none" not in gauge:
@@ -151,6 +159,13 @@ def selftest():
     empty = FULL + "NX769J BATT scan: 0 candidate(s) from 4 window(s)\n"
     rows = {name: state for name, state, _why in verdicts(empty)}
     assert rows["gauge scan"] == "PARTIAL", rows
+    assert rows["gauge auto"] == "FAIL", rows
+    arming = FULL + "NX769J BATT auto: ppid 0060 r 0a every 2000 ms\n"
+    rows = {name: state for name, state, _why in verdicts(arming)}
+    assert rows["gauge auto"] == "PARTIAL", rows
+    reading = arming + "NX769J BATT auto: 78% 4008 mV, 1 report(s), 0 reject(s)\n"
+    rows = {name: state for name, state, _why in verdicts(reading)}
+    assert rows["gauge auto"] == "PASS", rows
     quiet = FULL.replace("NX769J SHOT1 00000010\n", "")
     rows = {name: state for name, state, _why in verdicts(quiet)}
     assert rows["cdc frames"] == "FAIL", rows
