@@ -542,6 +542,13 @@ next_action = ["Measure the AppleMobileFileIntegrity early security initializer 
 [[area.evidence]]
 kind = "host"
 reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "df0a658089e16fad9400b8091c267b24299d4ed1"
+command = "Run unixnu build kernel with the 20F66 kernelcache and installation policies, apply the CDC panic instrumentation, build the lockscreen power-on image, exercise its two menu entries in QEMU and run test_power_on_image.py."
+result = "The standard kernel build completed all archive and prelink stages. The final 40ff683d boot image passed AVB hash and FAT readback, eight packed-entry cases, the 3 GiB DarwinBoot handoff and the Android trampoline fixture. Handset lock screen and touch are pending."
+
+[[area.evidence]]
+kind = "host"
+reference = "docs/IOS-ROOT-STORAGE.md"
 revision = "48bc13176f964d34942e81d2a2574c93f2ccac4f"
 command = "Relink the 20F66 kernel with RamBlock 8732b3e and the seed UUID, read back all FAT inputs, and boot the selector and DarwinBoot fixture on QEMU virt."
 result = "The e9468ede 64 MiB host FAT contains the owner-corrected Data seed. The QEMU fixture selected xnu and DarwinBoot validated its inputs before ExitBootServices. Device delivery and a writable mount remain pending."
