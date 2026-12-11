@@ -207,6 +207,13 @@ kind = "source"
 reference = "firmware/Platforms/ZTE/nx769jPkg/Include/APRIORI.inc"
 result = "Orders NoCapsuleRuntimeDxe in the board APRIORI list instead of the generic CapsuleRuntimeDxe; the firmware has not been rebuilt after this change."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/UEFI-FIRMWARE.md"
+command = "EDL LUN 4 GPT and full boot/recovery read, recovery_a program and full readback, EDL reset, adb shell getprop, uname -r, /proc/mounts, am get-started-user-state 0 and sha256sum of three existing samples"
+revision = "08d2717c51cc3cbc9b888172375639ba56e2a66f"
+result = "The dedicated recovery image matched its full 100 MiB handset readback. Ordinary reset entered HyperOS directly. ADB confirmed slot A, Tango 6.1.118, completed boot, unlocked user 0, read-write F2FS data and three matching sample hashes. Menu selection during ordinary startup remains open."
+
 [[area]]
 id = "cpu"
 status = "implemented"

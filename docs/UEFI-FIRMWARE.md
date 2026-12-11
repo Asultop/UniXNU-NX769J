@@ -75,6 +75,14 @@ selected Android and the UniXNU entry reached DarwinBoot `ExitBootServices`.
 QEMU loaded its own ESP. ABL recovery selection and the framed recovery
 ramdisk handoff are handset checkpoints.
 
+## Ordinary power-on after the recovery installation
+
+On December 11, 2026 the handset's LUN 4 primary GPT matched the previous EDL read. The active `boot_a` hash was `5934e1c72fdf76a24cf6ebf85ba3bdfde0584e8bbd27c0e02b0eb7a4170d5110`. The original `recovery_a` occupied 25,600 sectors of 4,096 bytes at LBA 313990. Its full backup had SHA-256 `75b30836a9d16a105e7648f9f4e8ff39c822a6b83ebd7b0a4fa0a2b615c6361a`. The bootloader command in `misc` was empty. The toolbox wrote the dedicated recovery candidate and its full 100 MiB readback matched `b67a8acaa3da3255c9877fc64bbf680de0a9c7e32cd40f9c26b9097053b3ad1f`.
+
+After an ordinary EDL reset the owner observed the phone start Android directly. ADB reported `sys.boot_completed=1`, slot `_a`, HyperOS `OS4.0.0.10.XPACNXM` and kernel `6.1.118-Tango-Dragon-AsulTop-1.1.4`. User 0 reached `RUNNING_UNLOCKED`, `/data` was read-write F2FS, and three previously recorded file hashes matched. The recovery-key path and the Android menu action still require independent observations. The original recovery backup matches the host file `twrp/recovery.img`.
+
+The [ordinary power-on menu design](superpowers/specs/2026-12-11-nx769j-power-on-menu.md) uses the active boot entry and preserves the Android initrd for a direct kernel handoff. The recovery menu's cold reset would return to the ordinary boot entry and show the menu again if installed there.
+
 ## Installed A-slot entry probe
 
 `NX769J_RAM_PROBE=1` selects the reduced DXE volume by default. The list in
