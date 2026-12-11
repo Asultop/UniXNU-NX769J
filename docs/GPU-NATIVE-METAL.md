@@ -211,6 +211,17 @@ The port now appends it and prints `pwrup list: 17 registers`, and
 `scripts/nx769j-pwrup-list.py` prints both counts plus the a7xx-only name, so the
 next capture shows whether the seventeenth entry survives `CP_ME_INIT`.
 
+**The GBIF QSB sides were never started.** The a7xx `hw_init` writes
+`GBIF_QSB_SIDE0..3` to `0x00071620` before the GBIF client QOS value; the port
+wrote the QOS alone. Both are now written in that order, so the four sides reach
+the state the firmware-side handshake expects.
+
+The method is worth keeping: the pinned `a6xx_gpu.c` is the authority for what an
+a7xx GPU needs, and comparing its a7xx-gated writes with `package/gpu` by register
+name found both this gap and the short power-up list. Two writes that look like
+gaps are correct omissions: `CP_ROQ_THRESHOLDS_*` and `CP_MEM_POOL_SIZE` are
+explicitly skipped for a7xx.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

@@ -40,6 +40,12 @@ namespace {
 constexpr uint32_t kRbbmClockCntlGlobal = 0x000ad, kRbbmCgcGlobalLoadCmd = 0x0011e, kRbbmCgcP2sTrigCmd = 0x0011f;
 constexpr uint32_t kRbbmCgcP2sStatus = 0x00122, kTpl1DbgEcoCntl1 = 0x0b602;
 constexpr uint32_t kGmuCgcMode = 0x00020202;   // a6xx_catalog.c A750 gmu_cgc_mode
+// GBIF_QSB_SIDE0..3, offsets 0x3c03..0x3c06 of the pinned a6xx.xml. The a7xx
+// hw_init writes all four to 0x00071620 before the GBIF client QOS value; the port
+// set the QOS alone, which leaves the four QSB sides unstarted.
+// Registers: A740_GBIF_QSB_SIDE0, A740_GBIF_QSB_SIDE1, A740_GBIF_QSB_SIDE2,
+// A740_GBIF_QSB_SIDE3 (consecutive, so one base plus an index).
+constexpr uint32_t kGbifQsbSide0 = 0x03c03, kGbifQsbSideValue = 0x00071620;
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...)
@@ -167,6 +173,9 @@ bool hwInit()
 	unsigned nocgc = 0;
 	PE_parse_boot_argn("nx769j-gpu-nocgc", &nocgc, sizeof(nocgc));
 	const bool cgc = nocgc ? true : setHwcg(&polls);
+	for (uint32_t side = 0; side < 4; side++) {
+		gpuWrite(kGbifQsbSide0 + side, kGbifQsbSideValue);
+	}
 	gpuWrite(A740_RBBM_GBIF_CLIENT_QOS_CNTL, 0x2120212);
 	gpuWrite(A740_UCHE_GBIF_GX_CONFIG, 0x10240e0);
 	gpuWrite(A740_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
