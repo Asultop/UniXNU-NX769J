@@ -67,6 +67,23 @@ dumper with the boot probe, so a host script parses either source the same way.
 `nx769j-spmi=2` runs that dump for the power candidates at boot, which is what
 turns "somewhere on slave 0" into a named charger and fuel gauge.
 
+## Proving a button
+
+Three different things look like a working button, so keep them apart:
+
+| Evidence | Proves |
+| --- | --- |
+| `NX769J KEYS power down` / `up` | the sampler read the PMIC and forwarded an edge |
+| `NX769J KEYS inject 2 down` | the HID delivery path works, nothing about the bus |
+| `NX769J KEYS polls N events M …` | the bus answered at all, and `events` counts only real edges |
+
+`scripts/nx769j-capture-report.py CAPTURE` prints all three from one console
+capture and says what the capture can and cannot show. On the recorded
+`keysproof-1` capture it answers `presses: none in this capture`, `synthetic: 2
+edge(s) accepted`, and therefore that the capture cannot show a button working:
+the bus answered, the injection path was exercised, and nobody pressed anything
+while the console was recording.
+
 The sampler runs on a kernel thread, not a thread call. `sweet_hid_key()` takes
 `SweetHIDButtons`'s client lock and runs a command gate, and the console worker
 drains its queue from another thread; both can sleep, so the sampler must be

@@ -123,6 +123,53 @@ def sweep_section(text):
         out.append("every mapped APID is owned by the AP channel")
     return out
 
+KEYS_EDGE = re.compile(r"NX769J KEYS (power|volume up|volume down) (down|up)")
+KEYS_INJECT = re.compile(r"NX769J KEYS inject (\d) (down|up)")
+KEYS_STATE = re.compile(r"NX769J KEYS (?:polls (\d+) )?events (\d+) faults (\d+) worst (\d+) ms")
+
+
+def keys_section(text):
+    """What a capture proves about the side keys.
+
+    Three different things can look like a working button, so they are counted
+    apart: a press the sampler saw (an edge line), an edge the console injected
+    (which tests delivery rather than the bus), and the sampler state line, which
+    says whether the bus answered at all. The kernel log and the console echo print
+    each line twice, so consecutive duplicates are folded first.
+    """
+    seen, previous = [], None
+    for line in text.splitlines():
+        bare = line.split("]: ", 1)[-1].strip()
+        if bare and bare != previous:
+            seen.append(bare)
+        previous = bare or previous
+    joined = "\n".join(seen)
+    edges = KEYS_EDGE.findall(joined)
+    injects = KEYS_INJECT.findall(joined)
+    states = KEYS_STATE.findall(joined)
+    out = []
+    if not states and not edges:
+        return ["no sampler line in the capture: run with nx769j-keys=1"]
+    if edges:
+        pairs = {}
+        for name, direction in edges:
+            pairs.setdefault(name, {"down": 0, "up": 0})[direction] += 1
+        out.append("presses: " + ", ".join(
+            "%s %d down and %d up" % (name, c["down"], c["up"]) for name, c in sorted(pairs.items())))
+    else:
+        out.append("presses: none in this capture")
+    if injects:
+        out.append("synthetic: %d edge(s) accepted: %s" % (len(injects), ", ".join(
+            "key %s %s" % pair for pair in injects)))
+    if states:
+        _polls, events, faults, worst = states[-1]
+        out.append("sampler: %s events, %s faults, worst %s ms%s"
+                   % (events, faults, worst, ", parked" if "parked" in joined else ""))
+        if int(events) == 0 and not edges:
+            out.append("verdict: the bus answered and nothing was pressed, so this capture "
+                       "cannot show a button working")
+    return out
+
 def gauge_section(text, limit):
     found = decoder().analyse(text)
     # The same pair arrives from the register window and from the kernel's own
@@ -149,8 +196,8 @@ def gauge_section(text, limit):
 
 
 def report(text, limit):
-    sections = [('GPU', gpu_section(text)), ('sweep', sweep_section(text)),
-                ('gauge', gauge_section(text, limit))]
+    sections = [('GPU', gpu_section(text)), ('keys', keys_section(text)),
+                ('sweep', sweep_section(text)), ('gauge', gauge_section(text, limit))]
     width = max(len(name) for name, _ in sections)
     lines = []
     for i, (name, body) in enumerate(sections):
@@ -209,6 +256,19 @@ def selftest():
     # A block owned by another arbiter channel is reported, not swept as ours.
     theirs = ('NX769J SPMI api 533 ppid 0013 owner 0\n'
               'NX769J SPMI api 534 ppid 0712 owner 2\n')
+    # A press the sampler saw is what proves the button, and the same line arrives
+    # twice (kernel log and console echo), so it must count once.
+    pressed = ("[   40.1]: NX769J KEYS power down\n"
+               "NX769J KEYS power down\n"
+               "[   40.3]: NX769J KEYS power up\n"
+               "NX769J KEYS power up\n"
+               "[   45.0]: NX769J KEYS polls 40 events 2 faults 0 worst 101 ms down 0 pon 00 gpio 01\n")
+    keys = "\n".join(keys_section(pressed))
+    assert "presses: power 1 down and 1 up" in keys, keys
+    assert "cannot show a button working" not in keys, keys
+    parked = "[   90.0]: NX769J KEYS polls 900 events 0 faults 16 worst 900 ms down 0 pon 10 gpio 01 parked\n"
+    stopped = "\n".join(keys_section(parked))
+    assert "parked" in stopped and "cannot show a button working" in stopped, stopped
     other = '\n'.join(sweep_section(theirs))
     assert 'owned by another channel: owner 2 has 1 APID(s) starting 0712' in other, other
     assert 'covers every mapped peripheral' in covered, covered
