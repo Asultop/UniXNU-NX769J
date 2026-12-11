@@ -265,6 +265,16 @@ extern "C" const uint8_t *nx769j_shot_result(void)
     return __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE)->fCaptureRGB;
 }
 
+extern "C" unsigned nx769j_shot_state(void)
+{
+    return __atomic_load_n(&captureState, __ATOMIC_ACQUIRE);
+}
+
+extern "C" unsigned long long nx769j_shot_frames(void)
+{
+    return __atomic_load_n(&houji_fb_retired, __ATOMIC_RELAXED);
+}
+
 extern "C" void nx769j_shot_release(void)
 {
     unsigned state = __atomic_load_n(&captureState, __ATOMIC_ACQUIRE);

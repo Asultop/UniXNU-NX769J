@@ -25,6 +25,9 @@ extern "C" {
 int nx769j_shot_request(void);
 const uint8_t *nx769j_shot_result(void);
 void nx769j_shot_release(void);
+/* Diagnostics only: the capture state and the retired frame count. */
+unsigned nx769j_shot_state(void);
+unsigned long long nx769j_shot_frames(void);
 #ifdef __cplusplus
 }
 #endif

@@ -403,6 +403,9 @@ static void shot_byte(struct shot_state *s, uint8_t c)
     s->last_request = s->progress = now;
     s->offset = 0;
     s->phase = nx769j_shot_request() ? SHOT_REQUESTED : SHOT_SENDING;
+    if (s->phase == SHOT_SENDING)
+        printf("NX769J SHOT %s request refused state %u retired %llu\n", s->token,
+               nx769j_shot_state(), nx769j_shot_frames());
 }
 
 static void shot_session(struct shot_state *s)
@@ -430,6 +433,8 @@ static void shot_send(struct shot_state *s)
     if (counter_ticks() - s->progress > 15 * counter_hz) { shot_cancel(s); return; }
     if (dwc3_session_pending(dev)) return;
     if (!s->rgb) {
+        printf("NX769J SHOT %s no frame state %u retired %llu\n", s->token,
+               nx769j_shot_state(), nx769j_shot_frames());
         int h = snprintf((char *)shot_record, sizeof(shot_record), "\r\nNXSHOT1 %s NOTREADY\r\n", s->token);
         dwc3_session_offer(dev, shot_record, (size_t)h);
         shot_cancel(s);
