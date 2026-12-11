@@ -29,6 +29,7 @@ extern const uint64_t native_adreno_zap_image_size;
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoCpInit.h"
 #include "NativeAdrenoPwrup.h"
+#include "NativeAdrenoPwrupRegs.h"
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoA740HwInit.h"
 #include "GpuBridge.h"
@@ -123,6 +124,34 @@ bool setHwcg(uint32_t *polls)
 }
 
 // hw_init (a6xx_gpu.c v6.16), A750 branches, up to CP_SQE_INSTR_BASE; OOB GPU_SET is held by GpuPower.cpp.
+// The pinned a7xx_pwrup_reglist_regs[] carries seventeen registers; the component
+// derives sixteen because it keeps only A6XX-prefixed entries and so drops
+// REG_A7XX_GRAS_NC_MODE_CNTL. The CP restores this list across a context switch,
+// which leaves the rasteriser NC mode unset on A750, so the seventeenth entry is
+// appended here and the count follows the array. scripts/nx769j-pwrup-list.py
+// compares the two lists and prints the difference.
+IOReturn buildPwrupA750(uint8_t *out, size_t capacity, size_t *written)
+{
+	constexpr size_t base = NATIVE_ADRENO_A740_PWRUP_COUNT;
+	static uint32_t regs[base + 1];
+	static uint32_t values[base + 1];
+	for (size_t i = 0; i < base; i++) {
+		regs[i] = NativeAdrenoA740PwrupRegs[i];
+	}
+	regs[base] = A740_GRAS_NC_MODE_CNTL;
+	for (size_t i = 0; i <= base; i++) {
+		if (gpuRead32(nullptr, regs[i], &values[i])) {
+			return kIOReturnIOError;
+		}
+	}
+	const NativeAdrenoPwrupCounts counts{0, (uint32_t)(base + 1), 0};
+	const IOReturn packed = NativeAdrenoPwrupList::pack(counts, nullptr, nullptr, regs, values,
+	    nullptr, out, capacity, written);
+	if (packed == kIOReturnSuccess) {
+		say("pwrup list: %u registers", (uint32_t)(base + 1));
+	}
+	return packed;
+}
 bool hwInit()
 {
 	gpuWrite(A740_GBIF_HALT, 0);
@@ -469,8 +498,7 @@ commandStart(bool zap)
 	// 5. Power-up list (preemption registers; IFPC off) and CP_INIT.
 	progress(0xb5);
 	size_t written = 0;
-	const IOReturn list = NativeAdrenoPwrupList::buildA740(gpuRead32, nullptr, const_cast<uint8_t *>(gCpu[3]),
-	    gBuffers[3].bytes, &written);
+	const IOReturn list = buildPwrupA750(const_cast<uint8_t *>(gCpu[3]), gBuffers[3].bytes, &written);
 	if (list) {
 		say("pwrup list: %x", unsigned(list));
 		return false;

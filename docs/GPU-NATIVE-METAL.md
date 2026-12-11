@@ -203,6 +203,14 @@ a payload word where the next header was due (the stream lost alignment earlier)
 and a window whose leading and trailing zeros are simply unused ring space. Only
 the second is a decode fault, and it names the word that broke the walk.
 
+**The power-up list was one register short.** The CP restores the list handed to
+`CP_ME_INIT` across every context switch. The pinned catalog lists seventeen
+registers for a7xx; the port shipped sixteen, because the derivation keeps
+A6XX-prefixed entries and `REG_A7XX_GRAS_NC_MODE_CNTL` carries the other prefix.
+The port now appends it and prints `pwrup list: 17 registers`, and
+`scripts/nx769j-pwrup-list.py` prints both counts plus the a7xx-only name, so the
+next capture shows whether the seventeenth entry survives `CP_ME_INIT`.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
