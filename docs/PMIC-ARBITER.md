@@ -131,6 +131,11 @@ nothing and increments a reject counter, so a torn or absent gauge shows up as
 input: `NX769J BATT pub` sets the external/status fields and `auto` keeps them, so
 voltage refresh and charger detection stay separate.
 
+A parked sampler is not a partial result: parking stops the poll loop, so a
+delivered boot self-test edge no longer means a press can reach iOS. The verdict
+table therefore reads `KEYS parked after N faults` as a failure of the side keys
+row, not as a quiet boot.
+
 ## One capture, a verdict per milestone
 
 `scripts/nx769j-milestone.py CAPTURE` reads the same capture and says what it

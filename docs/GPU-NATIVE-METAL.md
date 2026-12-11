@@ -295,6 +295,11 @@ Packing caveat: the packer's `--root-kernel-sha256` has to match the kernel it i
 handing to `--lockscreen-kernel`, otherwise it refuses with `Unexpected Data
 kernel`. Two packs were lost to a stale hash before that was written down.
 
+**A refused CP_INIT is its own verdict.** `cp init: refused <status>` means no
+command stream started, which is a different failure from a stream that started
+and stopped. The verdict table checks that line before it reads the ring, so a
+future capture names the refusal instead of reporting an empty window.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

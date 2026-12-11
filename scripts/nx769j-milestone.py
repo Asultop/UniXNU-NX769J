@@ -44,7 +44,12 @@ def verdicts(text):
         out.append(("cdc frames", "FAIL", "no SHOT traffic in the capture"))
 
     keys = "\n".join(report.keys_section(text))
-    if "presses:" in keys and "none in this capture" not in keys:
+    parked = re.search(r'KEYS parked after (\d+) faults', text)
+    if parked:
+        # Parking is the sampler's last-line defence: it stops polling, so a
+        # delivered self test edge no longer means a press can be delivered.
+        out.append(("side keys", "FAIL", "the sampler parked after %s faults" % parked.group(1)))
+    elif "presses:" in keys and "none in this capture" not in keys:
         out.append(("side keys", "PASS", keys.splitlines()[0].replace("presses: ", "")))
     elif "the delivery path works" in keys:
         out.append(("side keys", "PARTIAL", "the boot self test was delivered and nothing was pressed"))
@@ -84,7 +89,11 @@ def verdicts(text):
 
     gpu = "\n".join(report.gpu_section(text))
     ring = "\n".join(report.ring_decode(text, 0x67))
-    if "desync at" in ring:
+    refused_init = re.search(r'cp init: refused ([0-9a-f]+)', text)
+    if refused_init:
+        out.append(("gpu stream", "FAIL", "CP_INIT refused with %s: no command stream started" %
+                    refused_init.group(1)))
+    elif "desync at" in ring:
         out.append(("gpu stream", "FAIL", "lost alignment: " + ring.split("desync at ", 1)[1].splitlines()[0]))
     elif "overruns the window" in ring:
         out.append(("gpu stream", "PARTIAL", "window too short: " +
@@ -166,6 +175,12 @@ def selftest():
     reading = arming + "NX769J BATT auto: 78% 4008 mV, 1 report(s), 0 reject(s)\n"
     rows = {name: state for name, state, _why in verdicts(reading)}
     assert rows["gauge auto"] == "PASS", rows
+    parked = FULL + "NX769J KEYS parked after 5 faults\n"
+    rows = {name: state for name, state, _why in verdicts(parked)}
+    assert rows["side keys"] == "FAIL", rows
+    refused = FULL + "NX769J GPU cp init: refused e00002bc\n"
+    rows = {name: state for name, state, _why in verdicts(refused)}
+    assert rows["gpu stream"] == "FAIL", rows
     quiet = FULL.replace("NX769J SHOT1 00000010\n", "")
     rows = {name: state for name, state, _why in verdicts(quiet)}
     assert rows["cdc frames"] == "FAIL", rows
