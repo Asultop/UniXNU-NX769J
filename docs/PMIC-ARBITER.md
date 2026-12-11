@@ -2,9 +2,9 @@
 
 The PMIC side of this board is reachable from XNU with four frames of state: the
 arbiter's APID table says which peripheral exists where, and a single-byte read
-through one APID is the whole of the access path. \`package/keys/Nx769jKeys.cpp\`
-implements both, and \`nx769j_spmi_dump()\` prints the map once at boot when
-\`nx769j-spmi=1\` is set (it defaults to the value of \`nx769j-keys\`).
+through one APID is the whole of the access path. `package/keys/Nx769jKeys.cpp`
+implements both, and `nx769j_spmi_dump()` prints the map once at boot when
+`nx769j-spmi=1` is set (it defaults to the value of `nx769j-keys`).
 
     NX769J SPMI arbiter 70010000 apids 896
     NX769J SPMI api 533 ppid 0013 owner 0
@@ -12,8 +12,8 @@ implements both, and \`nx769j_spmi_dump()\` prints the map once at boot when
     ...
     NX769J SPMI end
 
-A PPID is \`slave << 8 | peripheral\`, so \`0013\` is PM8550 slave 0 peripheral
-0x13 (the PON block the side button and volume down live in) and \`018d\` is
+A PPID is `slave << 8 | peripheral`, so `0013` is PM8550 slave 0 peripheral
+0x13 (the PON block the side button and volume down live in) and `018d` is
 slave 1 peripheral 0x8d (the PM8550 GPIO block, where volume up is GPIO 6).
 Those two addresses are also what the board's UEFI key driver uses, which is
 why the key sampler was the first consumer of this path.
@@ -27,14 +27,15 @@ enables the debug path:
     NX769J SPMI r 0060 0 40         0x00 to 0x3f of one peripheral, sixteen a line
     NX769J SPMI r 0013 10 20        any window, up to 256 bytes
 
-`out/cdc-shot-host/spmi-probe.py` drives them from the host. The same dump runs
-once at boot for the power candidates - PON plus the single-instance block at
-`0x0050`, `0x0051` and `0x0060`-`0x0063` - so a single captured boot console
-already contains the registers that identify the charger and the fuel gauge.
+`out/cdc-shot-host/spmi-probe.py` drives them from the host, and the console
+path needs `nx769j-keys=1`. With `nx769j-spmi=2` the boot itself dumps the power
+candidates once - PON plus the single-instance block at `0x0050`, `0x0051` and
+`0x0060`-`0x0063` - so one captured boot console already carries the registers
+that identify the charger and the fuel gauge, without a single request.
 
 ## What the handset reports
 
-Captured from \`NX769J SPMI\` lines of the boot console on boot_a \`ac3d1573\`
+Captured from `NX769J SPMI` lines of the boot console on boot_a `ac3d1573`
 (2026-12-11), deduplicated:
 
 | Slave | Peripherals |
@@ -57,37 +58,37 @@ fuel gauge and PON of this board are all on slave 0:
     21 22 23 24 25 26 27 28 29 2b 2c 2d 2e 36 39 3d 50 51 54 55 56 57 58 59 5a
     5b 5c 5e 60 61 62 ... bd e8 e9 fe
 
-Slave 1 carries the PM8550 GPIO bank (\`88\` to \`93\`) and the \`c1\`-to-\`d1\`
-block, and slave 2 is the PMK8550 with the \`99\`-\`ac\` block that holds the ADC
+Slave 1 carries the PM8550 GPIO bank (`88` to `93`) and the `c1`-to-`d1`
+block, and slave 2 is the PMK8550 with the `99`-`ac` block that holds the ADC
 channels.
 
 ## What the peripherals answer
 
-\`nx769j-spmi=2\` (the value the keys switch selects) reads the QPNP common
-registers of every mapped APID: the 32-bit peripheral type at \`0x00\` and the
-revision at \`0x04\`. All 597 peripherals answered. The types cluster exactly the
+`nx769j-spmi=2` (the value the keys switch selects) reads the QPNP common
+registers of every mapped APID: the 32-bit peripheral type at `0x00` and the
+revision at `0x04`. All 597 peripherals answered. The types cluster exactly the
 way the address map suggested:
 
 | Type | Count | What it is |
 | --- | --- | --- |
-| \`0x00000100\` | 160 | the most common block on every die |
-| \`0x00000000\` | 87 | answer zero, so they have no QPNP common block |
-| \`0x01000300\` | 54 | GPIO - the block volume up lives in (\`0x018d\` is in it) |
-| \`0x01010400\` | 38 | |
-| \`0x01000100\` | 35 | |
-| \`0x00000001\` | 28 | |
-| \`0x00000200\` | 18 | |
-| \`0x01000000\` | 16 | |
-| \`0x01000200\` | 10 | PON/RTC - one per die, and PON \`0x0013\` belongs to it |
-| \`0x00000101\` | 9 | |
-| \`0x00000104\`, \`0x01060000\`, \`0x02010300\`, \`0x06020d01\`, \`0x02010200\` | 8 each | one peripheral on each of the eight siblings |
-| \`0x02000020\`, \`0x00010000\` | 7 each | |
-| \`0x00000300\` | 6 | |
-| \`0x03000300\` | 5 | includes \`0x000d\` |
+| `0x00000100` | 160 | the most common block on every die |
+| `0x00000000` | 87 | answer zero, so they have no QPNP common block |
+| `0x01000300` | 54 | GPIO - the block volume up lives in (`0x018d` is in it) |
+| `0x01010400` | 38 | |
+| `0x01000100` | 35 | |
+| `0x00000001` | 28 | |
+| `0x00000200` | 18 | |
+| `0x01000000` | 16 | |
+| `0x01000200` | 10 | PON/RTC - one per die, and PON `0x0013` belongs to it |
+| `0x00000101` | 9 | |
+| `0x00000104`, `0x01060000`, `0x02010300`, `0x06020d01`, `0x02010200` | 8 each | one peripheral on each of the eight siblings |
+| `0x02000020`, `0x00010000` | 7 each | |
+| `0x00000300` | 6 | |
+| `0x03000300` | 5 | includes `0x000d` |
 
-Two labels are anchored by evidence rather than by guessing: \`0x0013\` (the PON
-the UEFI key driver reads) sits in the \`0x01000200\` group, and \`0x018d\` (the
-PM8550 GPIO block that drives volume up) sits in the \`0x01000300\` group.
+Two labels are anchored by evidence rather than by guessing: `0x0013` (the PON
+the UEFI key driver reads) sits in the `0x01000200` group, and `0x018d` (the
+PM8550 GPIO block that drives volume up) sits in the `0x01000300` group.
 
 Slave 0 has eleven peripherals whose type appears exactly once across the whole
 system, which is the shape a charger or a fuel gauge has:
@@ -99,14 +100,14 @@ system, which is the shape a charger or a fuel gauge has:
     ppid 0061 api 609 type 00000501 rev 07     ppid 0062 api 536 type 00000502 rev 07
     ppid 0063 api 537 type 00000102 rev 07
 
-The \`0x0060\`-\`0x0063\` run shares a revision family and sits together, which is
+The `0x0060`-`0x0063` run shares a revision family and sits together, which is
 where a charger block and its fuel gauge usually are.
 
 ## Probing at run time
 
-\`NX769J SPMI r <ppid> <reg> <count>\` reads bytes of one peripheral and prints
-them sixteen to a line; \`NX769J SPMI id <ppid>\` prints one type and revision.
-\`out/cdc-shot-host/spmi-probe.py\` drives both over the console, so identifying a
+`NX769J SPMI r <ppid> <reg> <count>` reads bytes of one peripheral and prints
+them sixteen to a line; `NX769J SPMI id <ppid>` prints one type and revision.
+`out/cdc-shot-host/spmi-probe.py` drives both over the console, so identifying a
 peripheral no longer needs a reboot:
 
     NX769J SPMI p 0060 r 00: 05 00 00 00 ...
@@ -114,7 +115,7 @@ peripheral no longer needs a reboot:
 ## Reading the identity of every peripheral
 
 Every QPNP peripheral answers the same two registers through its APID: the
-peripheral type at \`0x00\` and the revision at \`0x04\`, both in the common
+peripheral type at `0x00` and the revision at `0x04`, both in the common
 register space. Reading those two for each mapped APID turns the address list
 into a table of what each address is, and identical types cluster across the
 slaves that share a die. That is the next measurement: no register value for
@@ -123,6 +124,6 @@ that would have them is not part of the checkout.
 
 Once the charger and fuel gauge are identified, the battery work is the standard
 shape: read the fuel gauge for capacity, voltage and current, read the PMK8550
-ADC for battery temperature, publish an \`IOPMPowerSource\` and let
-\`AppleSmartBatteryManager\` pick it up. Do not guess the register layout: read
-\`0x00\` and \`0x04\` first and record what the handset answers.
+ADC for battery temperature, publish an `IOPMPowerSource` and let
+`AppleSmartBatteryManager` pick it up. Do not guess the register layout: read
+`0x00` and `0x04` first and record what the handset answers.
