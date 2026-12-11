@@ -25,6 +25,10 @@ reports 597 mapped peripherals. Grouped by slave:
 | 13 | 19 | pm8010 |
 | 14 | 1 | (unnamed) |
 
+`scripts/nx769j-pmic-inventory.py` prints the right column from any board or
+vendor tree; `scripts/nx769j-spmi-map.py` prints the left one from a capture.
+The tree names eleven PMICs and slave 14 answers without a name in it.
+
 The right column is read from `out/a-probe-20261211-002813/nx769j.dtb`: every
 `qcom,spmi-pmic` child carries its slave number in `reg`, and the node names
 give the part. The two agree on the topology, so the arbiter map is the
