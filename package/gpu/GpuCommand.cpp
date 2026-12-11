@@ -375,9 +375,12 @@ void execReport()
 	    "fence %x smmu-fsr %x\n",
 	    gpuRead(A740_RBBM_STATUS), gpuRead(A740_RBBM_INT_0_STATUS), gpuRead(A740_CP_INTERRUPT_STATUS), gpuRead(0x824),
 	    opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0, fsr());
+	// Sixteen words around the read pointer: an opcode error stops the CP at the packet it could not decode, so the
+	// header and enough of the payload have to be in the capture to identify it afterwards without another boot. The
+	// window is a power of two below the ring size, so the mask works for either pointer value.
 	if (ring && rwords) {
-		printf("NX769J GPU ring@%x:", rptr);
-		for (int i = -2; i <= 5; ++i) {
+		printf("NX769J GPU ring@%x window 16:", rptr);
+		for (int i = -8; i <= 7; ++i) {
 			printf(" %08x", ring[(rptr + i) & (rwords - 1)]);
 		}
 		printf("\n");

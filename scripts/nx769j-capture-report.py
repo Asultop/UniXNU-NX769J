@@ -56,6 +56,8 @@ def gpu_section(text):
             out.append('  protected register %s was written' % protect)
         out.append('  ring rptr %x wptr %x (%d words pending) shadow %s fence %s smmu-fsr %s'
                    % (r, w, (w - r) & 0xfffff, shadow, fence, fsr))
+        if bits & 1:
+            out.extend('  ' + line for line in ring_decode(text, int(opcode, 16)))
     if not execs:
         out.append('no NX769J GPU exec line: the heartbeat did not reach a submitted ring')
     return out
@@ -170,6 +172,33 @@ def keys_section(text):
                        "cannot show a button working")
     return out
 
+RING = re.compile(r"NX769J GPU ring@([0-9a-f]+) window (\d+):((?: [0-9a-f]{8})+)")
+
+
+def ring_decode(text, opcode):
+    """Where the rejected packet sits in the captured ring window.
+
+    A type 7 header has bits 31:30 set to 11 with bit 29 clear, the opcode in bits
+    23:16 and the payload count in bits 13:0. The CP stops at the packet it could not
+    decode, so if the captured window contains a type 7 header with the recorded
+    opcode, that word is the packet and its count says how much of the stream to
+    keep next time.
+    """
+    match = RING.search(text)
+    if not match:
+        return []
+    words = [int(word, 16) for word in match.group(3).split()]
+    out = ["ring at %s, %d words captured" % (match.group(1), len(words))]
+    for index, word in enumerate(words):
+        if (word >> 30) != 3 or (word & 0x20000000):
+            continue
+        found, payload = (word >> 16) & 0x7F, word & 0x3FFF
+        mark = " <- rejected" if found == opcode else ""
+        out.append("  [%d] type 7 opcode %02x payload %d%s" % (index, found, payload, mark))
+    if len(out) == 1:
+        out.append("  no type 7 header in the window: widen the dump before the next run")
+    return out
+
 def gauge_section(text, limit):
     found = decoder().analyse(text)
     # The same pair arrives from the register window and from the kernel's own
@@ -263,6 +292,16 @@ def selftest():
                "[   40.3]: NX769J KEYS power up\n"
                "NX769J KEYS power up\n"
                "[   45.0]: NX769J KEYS polls 40 events 2 faults 0 worst 101 ms down 0 pon 00 gpio 01\n")
+    # The ring window is what identifies a rejected packet offline: a type 7
+    # header with the recorded opcode is the packet itself, and its payload count
+    # says how much of the stream the next capture has to keep.
+    ring = ("NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "
+            "opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n"
+            "NX769J GPU ring@120 window 16: 00000000 c0670020 00000000 00000000 00000000 00000000 "
+            "00000000 00000000 c0000034 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n")
+    decoded = "\n".join(ring_decode(ring, 0x67))
+    assert "type 7 opcode 67 payload 32 <- rejected" in decoded, decoded
+    assert "type 7 opcode 00 payload 52" in decoded, decoded
     keys = "\n".join(keys_section(pressed))
     assert "presses: power 1 down and 1 up" in keys, keys
     assert "cannot show a button working" not in keys, keys
