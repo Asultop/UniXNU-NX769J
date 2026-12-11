@@ -321,6 +321,13 @@ next_action = ["Confirm the SCSI capacity reported by the controller matches the
 [[area.evidence]]
 kind = "device"
 reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "88c40b3893ab8aa2176af54a1e218912c688c7ec"
+command = "Shrink a host copy of the 4 GiB template to 128 MiB, retain its UUID, and boot the same traced kernel with data-persist=0. Compare the opens against the original RAM run."
+result = "The small RAM disk mounted. Both systembag.kb reads and the .writing fallback still returned ENOENT, followed by kb_load and recovery. The panic console accepted the EDL request and COM10 returned. CDC SHA-256 6998d1e4671b6c2e2990c63e2467ae17183505aca0eb16c1cdd7ffd1e8741ac3."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
 revision = "c82e3fa72834498e7296f870a13036c7bfbb1c97"
 command = "Use the traced 20F66 kernel and a RAM-only copy of its 4 GiB Data seed. Add the unprotected 20H392 development plist, verify the host remount and boot_a readback, then capture CDC before reset."
 result = "Two opens of systembag.kb succeeded. Stock keybagd reported missing wipeID, tried the absent .writing fallback and requested recovery. No first present or lock screen. CDC SHA-256 4f4b944525a8cb8ef2fcf983ccadb0895047dc158655645099eef3e97ac7242f."
