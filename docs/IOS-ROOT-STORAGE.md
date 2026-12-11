@@ -121,3 +121,17 @@ On first use RamBlock initialized the previously blank `unixnu` Data window. Aft
 On both boots `keybagd` reported missing `systembag.kb` and `systembag.kb.writing` under `/private/var/keybags`, then requested recovery. The reconstructed volume contained the parent directory owned by `0:0` with mode `0755`. Both filenames were absent. The trace identifies the failed reads. It does not show whether first-boot creation was attempted or what it returned. The next diagnostic should capture creation and rename results for these two paths and compare them with an unmodified first-boot 20F66 Data seed before changing the storage layout.
 
 The first capture reported all eight CPUs available, AppleCLCD at 1116 by 2480 with stride 4464, and Goodix 9916R identification followed by touch polling. It reported GPU speed bin 6. User frame presentation, lock-screen touch input and GPU rendering remain unverified.
+
+## December 11 panel and first-boot file trace
+
+The operator saw scrolling text throughout the boot, with no Apple logo, progress bar or lock screen. The late CDC attachment recorded `NX769J alive 1918s nprocs 2` after the keybag failure and recovery unmount. The stream also reported dropped bytes. SweetFramebuffer logs `HOUJI FB: first present` when the first user frame arrives and `sweetfb_noconsole=1` mutes the panel. The reference device first showed the Apple logo after backboardd presented a surface. The full diagnostic captures below ended before that checkpoint.
+
+The lock-screen menu sets `nx769j-keybag-io=1`. The arm64 syscall trace prints only the operation, recognized basename, flags and return code for keybagd opens, directory creation and renames. An early diagnostic build passed a null length pointer to `copyinstr` and panicked on its first pathname. The corrected build supplies the length pointer required by XNU 8796. Its full `boot_a` readback was `e9b0ffb281c58dcf68e20fd65439ff4db4449faa8c578e2eec34da4e5adb495f`.
+
+| Data supplied to the corrected kernel | Handset result | CDC SHA-256 |
+| --- | --- | --- |
+| Existing persistent OwnerData, first-boot preferences applied | Two read-only opens of `systembag.kb` and one of `systembag.kb.writing` returned `ENOENT` before `kb_load`. | `9aa9354db360a00a16ac59432c166c8784d92754fe80041fc1c7b63c6cd7a0e5` |
+| Original 4 GiB board template before preference and ownership edits, RAM only | The same three opens returned `ENOENT`. User FIPS tests passed. Keybagd requested recovery. | `2ddfdc7a67c33748c5fdfa9fe66a34abadfc8cdff146b61a7cbfb543609fb72a` |
+| Same RAM template and kernel, with the APFS Data role applied on a host copy | APFS reported an ungrouped OwnerData and panicked during mount at `apfs_vfsops.c:2669` with `unencrypted data volume is not allowed`. | `868d02d1490c74b4f03e552a2092632bc57d1e88853cc9b31b2a072151e1ef1a` |
+
+The first two traces recorded no create or rename for either bag filename before the recovery request. The read-only 20F66 OS image also lacked `private/var/keybags`. The board template creates that directory. The origin and provisioning step for a valid on-disk system bag on this board remain open. The two RAM controls used `data-persist=0`. After the controls, Firehose restored the persistent diagnostic boot image and verified its full readback. The Android-capable pre-trial backup remains available.

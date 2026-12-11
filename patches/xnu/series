@@ -82,3 +82,4 @@ kernel-compile-records.patch
 nx769j-platform-sleep.patch
 nx769j-cdc.patch
 nx769j-pmgr.patch
+nx769j-keybag-io.patch

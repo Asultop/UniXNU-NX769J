@@ -1,0 +1,71 @@
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -79,6 +79,57 @@
+ extern int mach_trap_count;
+ #endif
+ 
++/* Report only operation metadata for first-boot keybag files. */
++static const char *
++nx769j_keybag_name(user_addr_t address)
++{
++	char path[128];
++	size_t copied;
++	if (address == USER_ADDR_NULL || copyinstr(address, path, sizeof(path), &copied) != 0) {
++		return NULL;
++	}
++	const char *slash = strrchr(path, '/');
++	const char *name = slash ? slash + 1 : path;
++	if (strcmp(name, "systembag.kb") == 0) return "systembag.kb";
++	if (strcmp(name, "systembag.kb.writing") == 0) return "systembag.kb.writing";
++	if (strcmp(name, "keybags") == 0) return "keybags";
++	return NULL;
++}
++
++static void
++nx769j_keybag_io(unsigned short code, const struct uthread *ut, int error)
++{
++	user_addr_t first = ut->uu_arg[0], second = USER_ADDR_NULL;
++	unsigned flags = 0;
++	const char *op;
++	switch (code) {
++	case SYS_open: case SYS_open_nocancel: case SYS_open_extended: case SYS_open_dprotected_np:
++		op = "open"; flags = (unsigned)ut->uu_arg[1]; break;
++	case SYS_openat: case SYS_openat_nocancel: case SYS_openat_dprotected_np:
++		op = "openat"; first = ut->uu_arg[1]; flags = (unsigned)ut->uu_arg[2]; break;
++	case SYS_guarded_open_np: case SYS_guarded_open_dprotected_np:
++		op = "guarded_open"; flags = (unsigned)ut->uu_arg[3]; break;
++	case SYS_rename:
++		op = "rename"; second = ut->uu_arg[1]; break;
++	case SYS_renameat: case SYS_renameatx_np:
++		op = "renameat"; first = ut->uu_arg[1]; second = ut->uu_arg[3]; break;
++	case SYS_mkdir: case SYS_mkdir_extended:
++		op = "mkdir"; break;
++	case SYS_mkdirat:
++		op = "mkdirat"; first = ut->uu_arg[1]; break;
++	default:
++		return;
++	}
++	int enabled = 0;
++	if (!PE_parse_boot_argn("nx769j-keybag-io", &enabled, sizeof(enabled)) || enabled != 1) return;
++	const char *from = nx769j_keybag_name(first);
++	const char *to = nx769j_keybag_name(second);
++	if (from || to) {
++		printf("NX769J keybag-io %s %s %s flags=%#x errno=%d\n",
++		    op, from ? from : "-", to ? to : "-", flags, error);
++	}
++}
++
+ /*
+  * Function:	unix_syscall
+  *
+@@ -184,6 +235,10 @@
+ #if CONFIG_MACF
+ skip_syscall:
+ #endif /* CONFIG_MACF */
++
++	if (proc->p_comm[0] == 'k' && strcmp(proc->p_comm, "keybagd") == 0) {
++		nx769j_keybag_io(code, uthread, error);
++	}
+ 
+ 	unix_syscall_kprintf("code %d, error %d, results %x, %x (pid %d - %s, tid %lld)\n", code, error,
+ 	    uthread->uu_rval[0], uthread->uu_rval[1],
