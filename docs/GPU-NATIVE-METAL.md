@@ -326,9 +326,30 @@ slot count and on `abiSlot170`, because the return type of that slot is
 the parser was fixed, which is why the record is worth keeping as data.
 
 So the 16.5 question is not "does the cache have the class" — it does — but "is the
-16.5 `IOGPU` extent 736, and do those tail slots carry the same meaning". The cache
-is stripped of symbols, so that measurement needs vtable and metaclass data rather
-than names, and it is the next ⑤ step that can be taken offline. Until then SpringBoard composites through the framebuffer, and the Adreno 750
+16.5 `IOGPU` extent 736, and do those tail slots carry the same meaning".
+
+`scripts/nx769j-iogpu-measure.py --kernelcache …` answers how far the cache goes:
+
+```
+image 50888704 bytes, 16 segment(s)
+  __PRELINK_TEXT   vm 0xfffffff004dd0000 size 0x7c4000 file 0x978000
+  __PRELINK_DATA   vm 0xfffffff007a04000 size 0x1b4000 file 0x2bac000
+  __PLK_TEXT_EXEC  vm 0xfffffff005594000 size 0x16cc000 file 0x113c000
+  __PLK_DATA_CONST vm 0xfffffff006c60000 size 0x3a4000 file 0x2808000
+standalone b'IOGPU\x00' strings: 1
+  file 0x10f5eeb vm 0xfffffff00554deeb refs 0
+no absolute reference: prelinked arm64e reaches strings through adrp/add, so the
+  metaclass is not reachable by a byte scan
+```
+
+One standalone class name, zero absolute pointers to it. That zero is the finding:
+the string reference is an `adrp`/`add` pair, so following the name to the metaclass
+needs a disassembler, and the port does not carry one. The prelinked kext that owns
+the class is `com.apple.iokit.IOGPUFamily`, and its data lives in
+`__PLK_DATA_CONST`, which is the region a disassembler would have to walk. Until
+then the extent stays a runtime question, and the runtime answer is one capture
+away: `sizeof` is compiled in, so a mismatched kernel shows up as a fault on the
+first vtable call rather than as a silent wrong number. Until then SpringBoard composites through the framebuffer, and the Adreno 750
 bring-up ladder in this document is what has to work first anyway.
 
 **A refused CP_INIT is its own verdict.** `cp init: refused <status>` means no
