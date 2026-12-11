@@ -73,7 +73,11 @@ walked every mapped peripheral of every slave at `0x00` and `0xa0`, and which
 address is plausible as the gauge under exactly one decoder. A slave that the
 arbiter map lists but the sweep never walked is reported as a gap, because an
 unidentified gauge from an incomplete sweep is a capture problem rather than a
-hardware one. `--selftest` pins the gap, the short walk and the coverage.
+hardware one. It also prints the arbiter ownership: every one of the 1296 mapped
+APIDs in the recorded capture reports `owner 0`, the AP's channel, which is the
+evidence that direct access is available while the ADSP is down. A block owned by
+another channel is listed instead of being treated as ours. `--selftest` pins the
+gap, the short walk, the coverage and the foreign owner.
 
 ## What the handset reports
 

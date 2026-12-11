@@ -87,10 +87,12 @@ def sweep_section(text):
     or with fewer peripherals than the map, leaves the gauge unidentified, and
     that is a capture problem rather than a hardware one.
     """
-    mapped = {}
-    for _api, ppid, _owner in ARBITER.findall(text):
+    mapped, owned = {}, {}
+    for _api, ppid, owner in ARBITER.findall(text):
         slave = int(ppid, 16) >> 8
         mapped[slave] = mapped.get(slave, 0) + 1
+        if int(owner) != 0:
+            owned.setdefault(int(owner), []).append(ppid)
     swept = {}
     for slave, first, declared, walked in SWEEP.findall(text):
         swept[(int(slave), int(first, 16))] = (int(declared), int(walked))
@@ -111,6 +113,14 @@ def sweep_section(text):
                             % (slave, swept[(slave, first)][1], mapped[slave], first))
     out.append("sweep covers every mapped peripheral" if not gaps
                else "gaps: " + "; ".join(gaps))
+    # Owner 0 is the AP's arbiter channel. A block owned elsewhere belongs to
+    # another subsystem, so it must not be swept for a driver's own use.
+    if owned:
+        out.append("owned by another channel: " + ", ".join(
+            "owner %d has %d APID(s) starting %s" % (o, len(p), p[0])
+            for o, p in sorted(owned.items())))
+    else:
+        out.append("every mapped APID is owned by the AP channel")
     return out
 
 def gauge_section(text, limit):
@@ -196,6 +206,11 @@ def selftest():
     # A slave the device tree does not describe is named as such rather than guessed.
     strange = 'NX769J SPMI api 900 ppid 0e02 owner 0\n'
     assert 'slave 14 (undescribed)' in '\n'.join(sweep_section(strange))
+    # A block owned by another arbiter channel is reported, not swept as ours.
+    theirs = ('NX769J SPMI api 533 ppid 0013 owner 0\n'
+              'NX769J SPMI api 534 ppid 0712 owner 2\n')
+    other = '\n'.join(sweep_section(theirs))
+    assert 'owned by another channel: owner 2 has 1 APID(s) starting 0712' in other, other
     assert 'covers every mapped peripheral' in covered, covered
     short = ('NX769J SPMI api 533 ppid 0013 owner 0\n'
              'NX769J SPMI api 534 ppid 0014 owner 0\n'
