@@ -715,6 +715,14 @@ controller. This requires working CDC and an available poll owner at the time
 of panic. Earlier failures still require the hardware keys. The host can close
 the capture handle and reopen the same console later.
 
+The same flag also accepts the request from a running system, and
+`nx769j-edl-request=1` enables it without the panic console. The normal CDC
+worker recognises the exact line `NX769J EDL PREPARE`, drops any display
+request it holds and hands the controller to the same exchange, so a handset
+sitting on the Home Screen reaches EDL without the hardware keys. The console
+still interprets only that line. A host that asks and then stops talking gets
+the controller back after 20 seconds and the system keeps running.
+
 After saving the panic log, run the following with Python and pyserial:
 
 ```sh

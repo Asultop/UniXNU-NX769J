@@ -7,6 +7,7 @@
 #include "Dwc3.h"
 #include "Nx769jEdl.h"
 #include "Nx769jScreenshot.h"
+#include "Nx769jEdlRequest.h"
 #include "Dwc3Regs.h"
 #include "QcomUsbDmaDomain.h"
 
@@ -18,8 +19,10 @@ static uint8_t tables[QUSB_DOMAIN_PT_BYTES] __attribute__((aligned(QUSB_DOMAIN_P
 static QUSB_DOMAIN_LEASE domain;
 static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
 static volatile uint8_t *gcc, *usb, *smmu;
-static unsigned active, busy, line_size, panic_edl;
+static unsigned active, busy, line_size, panic_edl, edl_request;
 static unsigned shot_enabled;
+static struct nx_edl_request_state edl_line;
+static unsigned edl_wanted;
 static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
@@ -443,17 +446,40 @@ static void shot_send(struct shot_state *s)
     }
 }
 
+/* A host that asks and then stops talking must not strand the console. */
+#define EDL_REQUEST_IDLE_SECONDS 20
+static void edl_console(unsigned idle_seconds);
+
+/* The normal console is not a command interpreter: it recognises only the EDL
+ * request line, and the worker hands the controller over when it sees it. */
+static void edl_byte(uint8_t c)
+{
+    if (nx_edl_request_byte(&edl_line, c)) __atomic_store_n(&edl_wanted, 1, __ATOMIC_RELEASE);
+}
+
 static void worker(void *unused, wait_result_t result)
 {
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
             if (poll_console() < 0) __atomic_store_n(&active, 0, __ATOMIC_RELEASE);
-            else if (shot_enabled && !__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE)) {
+            else if (!__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE) && (shot_enabled || edl_request)) {
                 uint8_t bytes[64];
                 shot_session(&shot);
                 size_t n = dwc3_read(dev, bytes, sizeof(bytes));
-                for (size_t i = 0; i < n; ++i) shot_byte(&shot, bytes[i]);
-                shot_send(&shot);
+                for (size_t i = 0; i < n; ++i) {
+                    if (shot_enabled) shot_byte(&shot, bytes[i]);
+                    if (edl_request) edl_byte(bytes[i]);
+                }
+                if (shot_enabled) shot_send(&shot);
+            }
+            /* The worker already owns the controller, so the request goes to the
+             * same exchange the panic screen uses. It returns if the host stops
+             * talking, and that leaves the system running. */
+            if (__atomic_load_n(&edl_wanted, __ATOMIC_ACQUIRE) && edl_request &&
+                !__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
+                nx_edl_request_reset(&edl_line);
+                edl_console(EDL_REQUEST_IDLE_SECONDS);
             }
             __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
         }
@@ -510,13 +536,16 @@ static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, 
 }
 
 /* Called with exclusive controller ownership. USB reset, DTR drop or lost
- * bytes invalidate the exchange. EDL takes priority over an opt-in display request. */
-static void panic_edl_console(void)
+ * bytes invalidate the exchange. EDL takes priority over an opt-in display request.
+ * idle_seconds 0 keeps the console until the controller dies, which is what the
+ * panic screen wants; a normal-boot request returns to the worker when the host
+ * stops talking. */
+static void edl_console(unsigned idle_seconds)
 {
     struct nx_edl_input input = {0};
     uint8_t bytes[64];
     uint32_t generation = dwc3_rx_generation(dev);
-    uint64_t overflow = dwc3_rx_overflow(dev), offered = 0;
+    uint64_t overflow = dwc3_rx_overflow(dev), offered = 0, idle_deadline = 0;
     int pending = 0;
     if (shot_enabled) { shot_cancel(&shot); shot.used = shot.discard = 0; }
     while (dwc3_read(dev, bytes, sizeof(bytes))) {} /* Discard pre-panic data. */
@@ -537,6 +566,7 @@ static void panic_edl_console(void)
         } else if (!pending && DWC3_TX_BYTES - dwc3_queued(dev) >= 128) {
             if (input.challenge && counter_ticks() - offered > counter_hz * 15) input.challenge = 0;
             size_t count = dwc3_read(dev, bytes, sizeof(bytes));
+            if (count && idle_seconds) idle_deadline = counter_ticks() + (uint64_t)idle_seconds * counter_hz;
             for (size_t i = 0; i < count; i++) {
                 if (shot_enabled && !input.challenge) shot_byte(&shot, bytes[i]);
                 enum nx_edl_request request = nx_edl_byte(&input, bytes[i]);
@@ -557,6 +587,7 @@ static void panic_edl_console(void)
             }
         }
         if (shot_enabled && !pending && !input.challenge) shot_send(&shot);
+        if (idle_deadline && !pending && counter_ticks() > idle_deadline) return;
         delay_us(NULL, 100);
     }
 }
@@ -573,7 +604,7 @@ void nx769j_cdc_panic(const char *message, unsigned length)
     do {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
             if (panic_edl) {
-                panic_edl_console();
+                edl_console(0);
                 __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
                 return;
             }
@@ -601,6 +632,8 @@ void nx769j_cdc_start(void)
     nx769j_cdc_stage = 0x100;
     PE_parse_boot_argn("nx769j-panic-edl", &panic_edl, sizeof(panic_edl));
     panic_edl = panic_edl == 1;
+    PE_parse_boot_argn("nx769j-edl-request", &edl_request, sizeof(edl_request));
+    edl_request = edl_request == 1 || panic_edl;
     PE_parse_boot_argn("nx769j-shot", &shot_enabled, sizeof(shot_enabled));
     shot_enabled = shot_enabled == 1;
     gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);

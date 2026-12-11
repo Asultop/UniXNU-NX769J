@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Request EDL from the panic console and verify a fresh Qualcomm USB attachment."""
+"""Request EDL from the NX769J CDC console and verify a fresh Qualcomm USB attachment.
+
+The exchange is the same in the panic console and in the normal worker; the
+normal worker needs nx769j-panic-edl=1 or nx769j-edl-request=1 in the boot
+arguments. It returns to the running system if no GO arrives within 20 seconds.
+"""
 import argparse
 import re
 import sys
@@ -26,7 +31,7 @@ def request_edl(port_name=None, timeout=45):
     consoles = [p for p in ports if is_console(p)
                 and (not port_name or p.device.casefold() == port_name.casefold())]
     if len(consoles) != 1:
-        raise RuntimeError('Expected one NX769J-20F66 panic console (1209:316d).')
+        raise RuntimeError('Expected one NX769J-20F66 CDC console (1209:316d).')
     target = consoles[0]
     existing = {p.device for p in ports if identity(p) == EDL}
     cable = location(target)
@@ -51,7 +56,7 @@ def request_edl(port_name=None, timeout=45):
             if offer:
                 break
         else:
-            raise RuntimeError('No panic EDL handshake before timeout. Check the image and release any capture handle.')
+            raise RuntimeError('No EDL handshake before timeout. Check that the boot arguments enable EDL and that no capture handle owns the port.')
         link.write(b'NX769J EDL GO ' + offer[1] + b'\n')
         print(f'{target.device} accepted the handshake. Waiting for 05c6:9008 at USB {cable}.', flush=True)
         received = b''
