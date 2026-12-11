@@ -57,6 +57,27 @@ copy once, under the register it shadows, and treats a zero shadow address as
 absence rather than as a torn read - the distinction that decides between "this
 block has no gauge" and "the gauge updated mid-read".
 
+## Naming the charger bit
+
+The charger is not in the register map the way the keys are. QPNP fixes where each
+block sits, but which real-time-status bit means "a cable is in" belongs to the
+charger firmware, and the vendor kernel on this board never describes it: the
+charger sits behind ADSP. So the bit is measured rather than read out of a
+datasheet. `scripts/nx769j-pmic-diff.py` takes two boot consoles, one with the
+cable out and one with it in, and ranks what moved:
+
+    $ nx769j-pmic-diff.py unplugged.txt plugged.txt
+    2 byte(s) moved
+      0060 03  bit   bit 7 0->1
+      0060 11  bit   bit 0 0->1
+    summary: 2 bit flip(s), 0 value change(s)
+
+A single-bit change is a status latch, the kind a plug flips; a numeric move is a
+measurement and cannot be a presence flag by itself; a byte that was `?` on one
+side is reported and says nothing. That ordering is the whole tool: it turns the
+question "which bit is the charger" into one cable pull instead of one flash cycle
+per guess, and it cannot invent an answer the captures do not contain.
+
 One image enables every probe at once:
 
     nx769j-keys=1 nx769j-spmi=4 nx769j-batt=1 nx769j-gpu=11
