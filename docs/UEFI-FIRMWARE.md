@@ -1242,3 +1242,25 @@ vendor DXE drivers — is described above with the command that closed it.
 - [`docs/FLASHING.md`](FLASHING.md) — assembling and starting the boot image
 - [`porting.toml`](../porting.toml) — the firmware area's scope, evidence and completion criteria
 - [`README.md`](../README.md) — board overview and the non-destructive install path
+
+## Ordinary power-on trial on December 11, 2026
+
+The normal menu uses `boot_a` on the active A slot. ABL supplies its ordinary Android FDT and initrd on each boot. The firmware exposes a separate 64 MiB FAT from the kernel image. Volume up and down select an entry, power confirms, and an idle menu selects Android after eight seconds. The Android action exits boot services and jumps directly to the installed Tango kernel. The XNU action loads the existing 20F66 CDC probe through DarwinBoot. Its menu arguments leave native UFS and persistent Data disabled. A successful probe can still stop before iOS userspace.
+
+This implementation keeps the Tango Image in place. Its saved 64-byte header, the entry shim, FD and FAT follow its full `0x02720000` runtime extent. The bundle ends at `0xaeb21000`. In the original Android boot, `/proc/iomem` reported reservations starting at `0xaffff000`, `0xb7390000` and `0xb7591000`. The latter two match the page extents of the 854,803-byte FDT and the live initrd. The shim checks the actual incoming FDT and CRCs the kernel, FDT and initrd before starting SEC. The Android action checks the CRCs again before exit. It restores the original Image header from a separate executable page after exiting boot services.
+
+Build the primary FV application with `firmware/menu/build-selector.sh --power-on` and use `-D NX769J_RAM_PROBE=1 -D NX769J_CDC_HAL=1 -D NX769J_POWER_ON_MENU=1` for the board FD. The shim build takes the NDK LLVM `bin` directory and the `libfdt` directory from dtc v1.7.2. Use a fresh output path for each build. The following host commands use the verified recovery FAT, stock BootShim, transport DTB and active-slot backup.
+
+```sh
+python scripts/build-power-on-entry.py --llvm-bin "$NDK_BIN" --libfdt "$LIBFDT" --out entry.bin
+uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/build-power-on-image.py \
+  --boot "$ORIGINAL_BOOT" --entry entry.bin --shim "$SHIM" --dtb "$TRANSPORT_DTB" \
+  --abl-fdt "$ANDROID_FDT" --fdt-address 0xb7390000 --fd "$NORMAL_FD" \
+  --fat "$RECOVERY_FAT" --avbtool "$AVBTOOL" --out boot-menu.img
+python scripts/test_power_on_image.py --boot boot-menu.img --abl-fdt "$ANDROID_FDT" \
+  --llvm-bin "$NDK_BIN" --qemu "$QEMU_AARCH64"
+```
+
+Windows AArch64 QEMU executed the packed shim against the handset FDT and rejected overlapping and truncated fixtures before FD entry. The diagnostic Android Image checked the restored header, FDT, initrd sentinel, x0 through x3, interrupt mask and MMU state. In the EFI menu test, manual Android selection and timeout both entered the production handoff. A host-only DXE fixture forced a stale map key. The retry exited boot services and the diagnostic Image ran. Selecting XNU reached DarwinBoot's input validation and exit from boot services.
+
+The toolbox wrote `boot_a` at LUN 4, LBA 112006, for 24576 sectors of 4096 bytes. The full readback matched `06dee008c2891894408f78d8ddbf2892072b59a5bd01c685f933fcfc6739fb0d`. The immediately preceding backup matched the running Tango image `5934e1c72fdf76a24cf6ebf85ba3bdfde0584e8bbd27c0e02b0eb7a4170d5110`. The toolbox then sent an ordinary reset. The handset stayed at the first splash. The owner saw no UEFI menu and used the hardware keys to enter EDL. Windows enumerated COM10 (05c6:9008) at 19:10:58 +08:00. The host saw no Android ADB or XNU CDC between ordinary reset and EDL. The halt stage is unknown.
