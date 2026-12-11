@@ -1256,7 +1256,8 @@ python scripts/build-power-on-entry.py --llvm-bin "$NDK_BIN" --libfdt "$LIBFDT" 
 uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/build-power-on-image.py \
   --boot "$ORIGINAL_BOOT" --entry entry.bin --shim "$SHIM" --dtb "$TRANSPORT_DTB" \
   --abl-fdt "$ANDROID_FDT" --fdt-address 0xb7390000 --fd "$NORMAL_FD" \
-  --fat "$RECOVERY_FAT" --avbtool "$AVBTOOL" --out boot-menu.img
+  --fat "$ROOT_RECOVERY_FAT" --root-kernel-sha256 "$ROOT_KERNEL_SHA256" \
+  --avbtool "$AVBTOOL" --out boot-menu.img
 python scripts/test_power_on_image.py --boot boot-menu.img --abl-fdt "$ANDROID_FDT" \
   --llvm-bin "$NDK_BIN" --qemu "$QEMU_AARCH64"
 ```
@@ -1318,3 +1319,5 @@ The manual, timeout and stale-map-key EFI tests passed with the range writebacks
 On December 11, 2026 the reconnected COM10 handset accepted the candidate. The toolbox read back all 96 MiB of `boot_a` with SHA-256 `4d6578778c2335fef397d0b6565095a798196fbd1eb22ef8f12c6c657dbbe59f` and issued an ordinary reset at 19:50:03 +08:00. ADB enumerated at 19:50:42 and reported `sys.boot_completed=1` at 19:50:59. Slot `_a` ran HyperOS `OS4.0.0.10.XPACNXM` with `6.1.118-Tango-Dragon-AsulTop-1.1.4`. Its new boot ID was `3fd8a391-71a1-412d-b1d6-23f338ec1eb2`. Android mounted `/data` read-write as f2fs on `/dev/block/dm-50`. The owner also confirmed entry into Android.
 
 The ordinary power-on menu lists UniXNU first and Android second. An eight-second timeout selects UniXNU. Volume down and Power select Android. The 20F66 entry opens the dedicated `unixnu` root with `native-ufs-root=1`. With boot image `14df0b8f`, CDC recorded both volumes and the OS root mount. See [dedicated root storage](IOS-ROOT-STORAGE.md#nx769j-dedicated-root-partition).
+
+The dd3a36a8 boot image uses the same Android entry, shim, board FD and Tango kernel as the Android-verified 4d657877 image. The FAT carries the 20F66 kernel that mounts both signed root windows and runs launchd. The latest handset run exercised the UniXNU timeout. The earlier handset run verified HyperOS boot.

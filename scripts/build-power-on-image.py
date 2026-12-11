@@ -19,7 +19,7 @@ import fdt
 ROOT = Path(__file__).resolve().parents[1]
 REC = runpy.run_path(str(ROOT / 'scripts/build-recovery-menu-image.py'))
 PINS = dict(runpy.run_path(str(ROOT / 'scripts/build-ram-probe-payload.py'))['KERNEL_CDC'],
-            **{'kernel.macho': '0129b1e9f425f894bb40bf930d5c749320bcfa1fb4544fb0979b13e2f989b9e4'})
+            **{'kernel.macho': 'c8f459b910861a4ccac528abcb1bb94cc6748fe0a7f6c8e5e35a55917ef8cbe9'})
 BASE, INFO, ENTRY, SHIM, FAT = 0xa8000000, 0x02800000, 0x02801000, 0x02820000, 0x02b21000
 END = FAT + REC['FAT_SIZE']
 GZIP_LOAD_OFFSET = 0x80000

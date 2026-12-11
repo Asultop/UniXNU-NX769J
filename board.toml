@@ -88,6 +88,7 @@ archives = [
   "build-nx769j-sheng-ufs.py",
   "build-verified-root.py",
   "component:VirtioMmioBlock",
+  "build-arm-driver.py VirtioMmioBlock --verified-root --verified-root-bundle",
   "component:AppleKeyStoreState",
   "build-nx769j-keystore.py",
   "build-nx769j-display.py",

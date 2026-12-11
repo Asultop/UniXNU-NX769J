@@ -65,11 +65,13 @@ CONFIG_XNU_NATIVE_ADRENO=n
 # security init path on this SoC family.
 # CONFIG_XNU_SHENG_PMGR is not set
 
-# Owner chain knobs stay off until the block driver's volume keys are confirmed.
-# The SystemOS window's APFS volume UUID is 556915A0-5005-4DE5-B3E4-6B489DBB4C1A
-# (scripts/extract-root-volume-uuid.py reads it out of the built userdata
-# image), and the Data seed reports a new Data volume UUID on every build, so
-# neither is a value to pin here yet. Set CONFIG_XNU_OWNER_DATA_VOLUME_UUID and
-# CONFIG_XNU_OWNER_CACHE_VOLUME_UUID together with the matching
-# CONFIG_XNU_OWNER_* paths once the driver that publishes those windows
-# documents which key it reads.
+# Authenticate the mounted OS and SystemOS against their signed UFS media.
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="556915A0-5005-4DE5-B3E4-6B489DBB4C1A"
+CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="97A3EB1A-5218-4936-BC85-9574EC2C8CC9"

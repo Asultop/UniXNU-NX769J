@@ -63,7 +63,6 @@ linux-clang-kalloc-pointee-type.patch
 linux-clang-iorpc-kernel-content.patch
 xnu-8796-arm64-kpc-backend.patch
 nx769j-verbose-text-console.patch
-nx769j-owner-verified-root.patch
 nx769j-userland-trace.patch
 nx769j-launchd-sampler.patch
 nx769j-irq-sampler.patch
