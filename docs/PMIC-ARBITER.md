@@ -79,6 +79,15 @@ evidence that direct access is available while the ADSP is down. A block owned b
 another channel is listed instead of being treated as ours. `--selftest` pins the
 gap, the short walk, the coverage and the foreign owner.
 
+## Publishing a battery before the gauge is known
+
+The service that powerd reads does not depend on where the numbers come from.
+`NX769J BATT pub <percent> <millivolts> <milliamps> <external> <status>` fills
+the reading struct with typed values and hands it to
+`Nx769jBatteryReport()`, which creates the `IOPMPowerSource` on first use. A
+capacitor-sized reading typed once is enough to see the status bar, so the
+publisher can be proven on its own and the later work is only the decode.
+
 ## What the handset reports
 
 Captured from the `NX769J SPMI` lines of
