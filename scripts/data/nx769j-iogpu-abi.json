@@ -84,5 +84,29 @@
   "IOGPUWeakResourceSet",
   "IOGPUWorkQueue",
   "IOGPUWorkQueueState"
- ]
+ ],
+ "provider": {
+  "class": "IOGPU",
+  "declared_in": "UniXNU drivers/AdrenoMetal OriginalGPUProviderABI.h",
+  "superclass": "IOAcceleratorES",
+  "io_service_size": 136,
+  "private_state": 600,
+  "io_gpu_size": 736,
+  "first_slot": 168,
+  "last_slot": 214,
+  "slot_count": 47,
+  "required_slots": [
+   170,
+   174,
+   189,
+   192,
+   195,
+   196,
+   197,
+   200,
+   202,
+   205
+  ],
+  "note": "The probe subclasses the kernel's own IOGPU class and re-declares its vtable, so this path opens no user client by name. It requires the kernel to carry IOGPU, IOGPUFamily, IOGPUDevice and the two device user clients, all of which the 16.5 cache has. What remains version bound is the extent (736) and which tail slots mean what."
+ }
 }

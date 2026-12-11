@@ -302,10 +302,33 @@ kernel`. Two packs were lost to a stale hash before that was written down.
 kernelcache carries 79 `IOGPU*` class names, `scripts/data/nx769j-iogpu-abi.json`
 records them with the cache hash, and `scripts/nx769j-iogpu-abi.py` prints the
 surface next to the declared ABIs and the profile's own `IOGPUFamily` claim. The
-frontend therefore needs a 16.5 binding of the classes it opens —
-`IOGPUDeviceUserClient`, `IOGPUDeviceUserClientPrivate`, `IOGPUCommandQueue`,
-`IOGPUResource`, `IOGPUIOCommandQueue` among them — before this board can select
-it. Until then SpringBoard composites through the framebuffer, and the Adreno 750
+frontend therefore needs a 16.5 binding before this board can select it.
+
+The binding is narrower than a class list, because the frontend does not open a
+user client by name at all. `NativeIOGPUProviderProbe` subclasses the kernel's own
+`IOGPU` class and re-declares its vtable, so what it requires of the running kernel
+is three numbers and a set of slots:
+
+```
+IOGPU extent 736 = base 136 + private state 600
+slots 168..214 (47 declared), required: 170, 174, 189, 192, 195, 196, 197, 200, 202, 205
+kernel names the path needs, present in the 16.5 cache: IOGPU, IOGPUFamily,
+  IOGPUDevice, IOGPUDeviceUserClient, IOGPUDeviceUserClientPrivate
+```
+
+The ten required slots are the pure-virtual ones: those are the calls the probe
+captures with their register frame rather than implementing. Everything else in
+168..214 is bound to the original entry address. `scripts/nx769j-adrenometal-abi.py`
+prints these numbers and, given the component sources, re-derives them from the
+headers — the first run of that re-derivation disagreed with the record on the
+slot count and on `abiSlot170`, because the return type of that slot is
+`IOMemoryDescriptor *` and the pattern assumed one token. The record was right and
+the parser was fixed, which is why the record is worth keeping as data.
+
+So the 16.5 question is not "does the cache have the class" — it does — but "is the
+16.5 `IOGPU` extent 736, and do those tail slots carry the same meaning". The cache
+is stripped of symbols, so that measurement needs vtable and metaclass data rather
+than names, and it is the next ⑤ step that can be taken offline. Until then SpringBoard composites through the framebuffer, and the Adreno 750
 bring-up ladder in this document is what has to work first anyway.
 
 **A refused CP_INIT is its own verdict.** `cp init: refused <status>` means no
