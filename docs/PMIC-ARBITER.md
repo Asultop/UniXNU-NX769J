@@ -88,6 +88,13 @@ the reading struct with typed values and hands it to
 capacitor-sized reading typed once is enough to see the status bar, so the
 publisher can be proven on its own and the later work is only the decode.
 
+`NX769J BATT id <ppid> <register>` closes that gap on the device: it reads the
+window through the keys archive, applies the shadow-pair rule and names the
+decoder when exactly one is plausible. `scripts/nx769j-batt-rule-agree.py`
+compares the scales, the plausibility window and the shadow offset between the
+kernel and `scripts/nx769j-batt-decode.py`, because one rule written twice drifts
+unless something compares the numbers.
+
 ## What the handset reports
 
 Captured from the `NX769J SPMI` lines of
