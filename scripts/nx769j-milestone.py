@@ -148,7 +148,7 @@ FULL = ("NX769J SHOT1 00000010\n"
         "opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n"
         "NX769J GPU pm4 header 70660001 word 00000000\n"
         "pwrup list: 17 registers\n"
-        "cp ring: base 03050000 cntl 00140000\n"
+        "cp ring: base 03050000 cntl 0000020a\n"
         "NX769J GPU ring base 11c words 8: "
         + " ".join(["00000000"] * 4 + ["70670000"] + ["00000000"] * 3) + "\n")
 

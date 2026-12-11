@@ -497,6 +497,23 @@ stop used to fall through to the fallback text. That fallback said `no bit set`,
 which asserts the status word was zero when it was not; it now prints
 `unnamed bit(s) 00008` style masks, and the case has its own selftest fixture.
 
+**The ring readback had never been looked at.** `GpuCommand.cpp` prints
+`cp ring: base %08x cntl %08x` from real reads of 0x0800/0x0802, so the line is
+evidence rather than assumption. The decoder that consumed it was not: the milestone
+fixture carried `cntl 00140000`, and under the component's own formula
+(`ilog2(bytes/8) | ilog2(32/8) << 8`, ring 8 KiB..1 MiB) that reads as an
+8-byte ring with an 8-byte block. No capture ever produced that value; it was a
+placeholder that no run could contradict.
+
+The report now decodes the line into bytes and block size and says when the size
+cannot be read at face value, and the fixture is the value the formula gives for an
+8 KiB ring: `0000020a` (8192 B, block 32 B). One question stays open and is
+recorded as open: the component divides bytes by 8 while the pinned Linux writes
+`MSM_GPU_RB_CNTL_DEFAULT`, and that macro lives in `adreno_gpu.h`, which this
+checkout does not pin, so the convention the CP expects in bits 0..5 is not settled
+here. The readback tells us what the port wrote; it does not yet tell us what the CP
+wanted.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP

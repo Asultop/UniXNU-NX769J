@@ -61,6 +61,45 @@ def decoder():
     return module
 
 
+
+RING_LINE = re.compile(r"NX769J cp ring: base ([0-9a-fA-F]{8}) cntl ([0-9a-fA-F]{8})")
+
+
+def ring_size_decode(cntl):
+    """(ring_bytes, block_bytes) under the ring component formula, or None."""
+    value = int(cntl, 16) if isinstance(cntl, str) else cntl
+    if value == 0:
+        return None
+    bufsz, blksz = value & 0x3f, (value >> 8) & 0x3f
+    return (1 << bufsz) * 8, (1 << blksz) * 8
+
+
+def ring_section(text):
+    """What the readback of CP_RB_BASE/CP_RB_CNTL says about the ring."""
+    found = RING_LINE.search(text)
+    if not found:
+        return []
+    base, cntl = found.group(1), found.group(2)
+    out = ["cp ring base %s cntl %s" % (base, cntl)]
+    if base == "00000000":
+        out.append("  base reads 0: the CP has no ring address")
+    sizes = ring_size_decode(cntl)
+    if sizes is None:
+        out.append("  CP_RB_CNTL reads 0: the ring has no size and no block size")
+        return out
+    ring_bytes, block_bytes = sizes
+    out.append("  ring %d B, block %d B" % (ring_bytes, block_bytes))
+    if ring_bytes < 8192:
+        out.append("  %d B is smaller than one 8 KiB ring, so the size field cannot be read at face value" % ring_bytes)
+    return out
+    ring_bytes, block_bytes = sizes
+    out.append("  ring %d B, block %d B" % (ring_bytes, block_bytes))
+    if ring_bytes < 8192:
+        out.append("  %d B is smaller than one 8 KiB ring, so the size field cannot be read at face value" % ring_bytes)
+    if base == "00000000":
+        out.append("  base reads 0: the CP has no ring address")
+    return out
+
 def gpu_section(text):
     out = []
     stage = GPU_STAGE.findall(text)
@@ -351,7 +390,8 @@ def gauge_section(text, limit):
 
 
 def report(text, limit):
-    sections = [('GPU', gpu_section(text)), ('regs', regs_section(text)),
+    sections = [('GPU', gpu_section(text)), ('ring', ring_section(text)),
+                ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
     width = max(len(name) for name, _ in sections)
@@ -382,6 +422,17 @@ SAMPLE = (
 
 
 def selftest():
+    # CP_RB_CNTL carries ilog2(bytes/8) in bits 0..5 and ilog2(block/8) in 8..13,
+    # so an 8 KiB ring with a 32-byte block reads 0x020a and 0x00140000 is not a ring.
+    assert ring_size_decode('0000020a') == (8192, 32), ring_size_decode('0000020a')
+    assert ring_size_decode('00000000') is None
+    assert ring_size_decode('00140000') == (8, 8), ring_size_decode('00140000')
+    small = '\n'.join(ring_section('NX769J cp ring: base 03050000 cntl 00140000'))
+    assert 'smaller than one 8 KiB ring' in small, small
+    empty = '\n'.join(ring_section('NX769J cp ring: base 00000000 cntl 00000000'))
+    assert 'reads 0' in empty and 'no ring address' in empty, empty
+    good = '\n'.join(ring_section('NX769J cp ring: base 03050000 cntl 0000020a'))
+    assert 'ring 8192 B, block 32 B' in good, good
     lines = gpu_section(SAMPLE)
     joined = '\n'.join(lines)
     assert 'cp-int 00005' in joined and 'opcode error' in joined and 'hardware fault' in joined, joined
