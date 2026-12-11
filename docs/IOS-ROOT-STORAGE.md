@@ -100,4 +100,24 @@ On December 11, 2026, a CDC EDL request moved the handset from COM7 to COM10 on 
 
 The macOS build ran `unixnu defconfig`, `status`, `tree` and `build kernel` with cached source checkouts and the iPhone 20F66 kernelcache. Prelink produced SHA-256 `8604de6fb93b58e0b04406e4f90543d49729751b02023343f7a9fb4c16e56603`. The board CDC panic instrumentation produced `2ec15759afc2213c371ef66a75244597f17c3314a51742fdd017cfc977a34c51`. The resulting 96 MiB `boot-lockscreen.img` has SHA-256 `40ff683d6f64068fca5b460f61f74278dba2cb62316b4dd4d56e93213f07d35f`.
 
-The final image passed all eight packed-entry cases. With the selector and DarwinBoot extracted from its FD, the QEMU fixture logged `owned=0xC0000000` and `inputs validated; exiting boot services`. A manual Android selection passed the test kernel's original-header, FDT, initrd, DAIF, MMU and register checks. The handset still needs to demonstrate writable Data, system keybag creation, SpringBoard frame swaps and Goodix input on the lock screen. Installing this bundle with the current firmware requires replacing the custom `boot_a`.
+The final image passed all eight packed-entry cases. With the selector and DarwinBoot extracted from its FD, the QEMU fixture logged `owned=0xC0000000` and `inputs validated; exiting boot services`. A manual Android selection passed the test kernel's original-header, FDT, initrd, DAIF, MMU and register checks. Installing this bundle with the current firmware requires replacing the custom `boot_a`. The handset results follow below.
+
+## December 11 handset trials with the 4 GiB Data volume
+
+Firehose programmed `boot_a` at LUN 4, LBA 112006 for 24576 sectors of 4096 bytes. The complete pre-flash read matched the saved `dd3a36a8` Android-capable boot image. The complete post-flash read matched `40ff683d6f64068fca5b460f61f74278dba2cb62316b4dd4d56e93213f07d35f`. The same image booted twice through the default UniXNU entry. Both panics accepted a CDC EDL request and returned from COM7 to COM10 at USB `1-2.2`. Android was last tested on the preceding image.
+
+| CDC observation | First boot | Second boot |
+| --- | --- | --- |
+| APFS checkpoint selected on `disk1` | XID 10 | XID 11 |
+| Mounted volumes | OS `disk5s1`, SystemOS `disk3s1`, OwnerData `disk1s1` | Same three volumes |
+| User boot | PID 1 ran `launchd`, user FIPS tests passed | Same result |
+| `keybagd` | `System Keybag loaded`, then `FATAL KEYBAG ERROR: kb_load` | Same sequence |
+| Recovery shutdown | `vnode_rele_ext` panic at `vfs_subr.c:2679` during unmount | Same panic |
+| Raw CDC bytes | 42,899 | 48,632 |
+| CDC SHA-256 | `c6649e42874a82a18c2652d9c701b86dffd3de237dcb021b681b27b6f370b3bf` | `3af8e3c9ee163ab17920c7967840199a15e5a7fbd8e8449130a786e56d82d0b9` |
+
+On first use RamBlock initialized the previously blank `unixnu` Data window. After the first reset to EDL, both GPTs and the signed root manifest matched their pre-flash reads. The overlay header matched the seed and its CRC, with generation 1 and 13 modified 4 KiB pages. Applying exactly those pages to the packed seed and mounting the result read-only on macOS yielded UUID `69971F45-B35F-4712-9051-376F36B9DDBC` and 4,276,625,408 free bytes. The second boot selected XID 11 without a reflash or overlay reset.
+
+On both boots `keybagd` reported missing `systembag.kb` and `systembag.kb.writing` under `/private/var/keybags`, then requested recovery. The reconstructed volume contained the parent directory owned by `0:0` with mode `0755`. Both filenames were absent. The trace identifies the failed reads. It does not show whether first-boot creation was attempted or what it returned. The next diagnostic should capture creation and rename results for these two paths and compare them with an unmodified first-boot 20F66 Data seed before changing the storage layout.
+
+The first capture reported all eight CPUs available, AppleCLCD at 1116 by 2480 with stride 4464, and Goodix 9916R identification followed by touch polling. It reported GPU speed bin 6. User frame presentation, lock-screen touch input and GPU rendering remain unverified.

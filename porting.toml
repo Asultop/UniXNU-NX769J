@@ -242,6 +242,13 @@ limits = ["The EPSS governor and SMP reporting code are source implementations o
 next_action = ["Build the CPU probe archive against the resolved iOS 16.5 kernel tree, then record per-CPU entry, timer and IPI observations on hardware."]
 
 [[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "b1d9504a70e43eeb632c5e2e82d733864e4c2f6e"
+command = "Capture the 20F66 kernel console during the default boot."
+result = "All seven secondary CPUs came online. The SMP report counted eight available CPUs."
+
+[[area.evidence]]
 kind = "source"
 reference = "dts/nx769j.dts"
 result = "SM8650 CPU topology, MPIDR affinities, cluster types and GIC handoff described in this section"
@@ -310,6 +317,13 @@ findings = ["The macOS seed finalizer restores the numeric owners and modes from
 completion = ["Host: register, clock, link and SMMU facts match the board inventory.", "Reads: SCSI capacity, GPT and known blocks are correct; OS/SystemOS windows stay within userdata.", "Root: the matching owner policies and .vroot tables validate, the configured volume mounts and launchd starts. Persistence: writes survive reboot within the allocated Data region.", "Observe writable OwnerData at /private/var and successful system keybag initialization over CDC."]
 limits = ["payload.adt.root_match_volume_uuid is read out of the built userdata image rather than measured on a device, so it is correct for the image that gets flashed and does not follow a repartitioned or differently imaged device.", "ShengUfs contains sheng Data and log policy that is board specific and is not reused here.", "The GPT extents are measured on one unit. Re-read them before writing, since a different SKU or a repartitioned device has different bounds."]
 next_action = ["Confirm the SCSI capacity reported by the controller matches the measured GPT before the first write.", "Run scripts/make-root-policies.py for the exact userdata image and volume UUIDs that will be flashed, then pass the generated .vroot objects to the userdata builder so the populated table is linked and verified on the target image."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "b1d9504a70e43eeb632c5e2e82d733864e4c2f6e"
+command = "Read the overlay header, bitmap and 13 marked pages after the first boot. Reconstruct the Data seed read-only on macOS and boot the same image again."
+result = "OwnerData retained writes across reset. APFS selected checkpoint 10 and then 11. Both boots reached the system keybag load and failed to find the two persistent bag files. The reconstructed keybags directory was root-owned with 4276625408 bytes free on the volume."
 
 [[area.evidence]]
 kind = "host"
@@ -384,6 +398,13 @@ limits = ["The display implementation has not been exercised on this checkout's 
 next_action = ["Capture the GOP geometry from the firmware and record a known frame with correct geometry and colors."]
 
 [[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "b1d9504a70e43eeb632c5e2e82d733864e4c2f6e"
+command = "Capture the AppleCLCD geometry during the default boot."
+result = "AppleCLCD reported 1116 by 2480 pixels and stride 4464. The device stopped before a SpringBoard frame was observed."
+
+[[area.evidence]]
 kind = "source"
 reference = "configs/nx769j_defconfig"
 result = "GopFramebuffer selection and the native legacy display flag described in this section"
@@ -410,6 +431,13 @@ findings = ["The initial continuing kernel registered the built-in HID classes a
 completion = ["Touches map to the display, simultaneous contacts keep stable IDs, release events arrive, and buttons produce expected HID reports."]
 limits = ["The Goodix/HID implementation is source-only in this checkout; bus timing, coordinates, contact IDs and interrupt behavior have not been hardware verified here.", "Haptics and SAR sensing are out of scope for the first input milestone."]
 next_action = ["Build the board input archive against the resolved iOS 16.5 kernel tree, then verify touch and button reports on hardware."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "b1d9504a70e43eeb632c5e2e82d733864e4c2f6e"
+command = "Capture Goodix initialization during the default boot."
+result = "The kernel identified the BERLIN 9916R controller and started polling. A lock-screen gesture remains untested."
 
 [[area.evidence]]
 kind = "source"
@@ -776,6 +804,13 @@ findings = ["The panic console handles the stock yielding SCM32 RAM dump call an
 completion = ["A host request after a captured panic removes the NX769J console and produces a fresh 05c6:9008 attachment at the recorded CDC USB location.", "Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["The handset requires a forced reset into EDL. CDC starts on the XNU bootstrap thread. Pre-handoff UEFI output and panic before controller startup require separate observation."]
 next_action = ["Use the same CDC attachment to identify the next IOKit, PMGR and root-volume checkpoints."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/IOS-ROOT-STORAGE.md"
+revision = "b1d9504a70e43eeb632c5e2e82d733864e4c2f6e"
+command = "Run scripts/request-nx769j-edl.py --port COM7 after closing the CDC capture on each panic."
+result = "Both boots acknowledged the EDL request and enumerated as 05c6:9008 on COM10 at USB location 1-2.2."
 
 [[area.evidence]]
 kind = "device"
