@@ -875,7 +875,9 @@ autoPublish(int32_t uv)
 	b.percent_hundredths = percent * 100;
 	b.voltage_uv = uv;
 	b.current_ua = gAutoMilliamps * 1000;
-	b.temperature_hundredths = 2500;
+	/* No temperature field: this path reads a voltage, not a sensor, and a plausible
+	 * 25.00 C would be published as a measurement iOS can act on. An omitted key
+	 * reads as "not reported", which is what this path knows. */
 	b.present = 1;
 	b.external = gAutoExternal;
 	b.status = gAutoStatus;
