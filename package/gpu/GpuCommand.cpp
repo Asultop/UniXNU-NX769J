@@ -406,7 +406,7 @@ bool zapAndSecure()
 void execReport()
 {
 	const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gCpu[2]);
-	// CP_INTERRUPT_STATUS 0x823: bit 0 opcode error, 1 ucode error, 2 hw fault, 3 register protection (0x824 holds the
+	// CP_INTERRUPT_STATUS 0x823: bit 0 opcode error, 1 ucode error, 2 hw fault, 4 register protection (0x824 holds the
 	// register). On an opcode error CP_SQE_STAT_ADDR=1 then CP_SQE_STAT_DATA reads the offending opcode (a6xx_gpu.c).
 	gpuWrite(A740_CP_SQE_STAT_ADDR, 1);
 	const uint32_t opcode = gpuRead(A740_CP_SQE_STAT_DATA);

@@ -203,6 +203,22 @@ a payload word where the next header was due (the stream lost alignment earlier)
 and a window whose leading and trailing zeros are simply unused ring space. Only
 the second is a decode fault, and it names the word that broke the walk.
 
+**Packing the image: --root-kernel-sha256 is the Data kernel's own hash.** The
+builder compares it with sha256 of the file passed as --lockscreen-kernel and
+rejects the pair with 'Unexpected Data kernel' when they differ. Taking the value
+from the kernel build log instead of from the file is the mistake worth recording:
+it packs nothing and the error names the wrong side.
+
+```
+kernel   d5d2205a6bcc37b4d2a04457c9706349186637e58296cf7e32a444a8d9e1aa57
+trace    2d33bd1fdfb23b828b744ddabe325cd7f71ceb964eddb784d5681a631b855cd4
+image    a89ead38cc75521b16e356841cd41b45803957e1fa195909bc6059de66a7cde1
+```
+
+The image carries the seventeenth power-up register, the four GBIF QSB sides and the
+ring window, so one capture answers all three: 'pwrup list: 17 registers', a
+non-zero 'cp ring: base', and where the CP stopped.
+
 **The interrupt decoder had the wrong protection bit.** CP_INTERRUPT_STATUS 0x823
 names bit 4 as CP_REGISTER_PROTECTION_ERROR; the report decoded bit 3, which the
 pinned bitset leaves unassigned, so a real protection error would have been reported
