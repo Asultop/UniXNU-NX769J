@@ -302,6 +302,58 @@ nx769j_keys_start(void)
 	    fMode, fPonApid, fPonState, fGpioApid, fGpioState, kTickMs);
 }
 
+/* Dump the arbiter's APID to PPID map. The table is what the firmware
+ * configured before ExitBootServices, so it is the device's own answer to
+ * "which PMIC peripheral is at which address" - the only in-repo way to find
+ * the charger, fuel gauge and ADC PPIDs on this board. */
+extern "C" void
+nx769j_spmi_dump(void)
+{
+	/* One block at boot, so it rides the keys bring-up switch unless
+	 * nx769j-spmi overrides it. */
+	int mode = bootArg("nx769j-spmi");
+	if (mode == 0) {
+		mode = bootArg("nx769j-keys");
+	}
+	if (mode == 0) {
+		return;
+	}
+	volatile uint32_t *core =
+	    reinterpret_cast<volatile uint32_t *>(ml_io_map(kSpmiCore, 0x10000));
+	if (!core) {
+		IOLog("NX769J SPMI no arbiter mapping\n");
+		return;
+	}
+	uint32_t version = readReg(core, 0);
+	uint32_t apids = readReg(core, kFeaturesOffset) & kApidMask;
+	IOLog("NX769J SPMI arbiter %08x apids %u\n", version, apids);
+	if (apids > 1024) {
+		return;
+	}
+	for (uint32_t apid = 0; apid < apids; apid++) {
+		uint32_t map = readReg(core, kApidMapOffset + 4 * apid);
+		if (!map) {
+			continue;
+		}
+		IOLog("NX769J SPMI api %u ppid %04x owner %u\n",
+		    apid, (map >> 8) & 0xfff, map & 0x7);
+	}
+	IOLog("NX769J SPMI end\n");
+}
+
+/* Injected edges for the console: the PMIC read path and the HID delivery path
+ * can then be checked separately, which is the difference between a key that
+ * was never pressed and a press that never reached SpringBoard. */
+extern "C" void
+nx769j_keys_inject(int key, int down)
+{
+	if (key < 0 || key > 3) {
+		return;
+	}
+	IOLog("NX769J KEYS inject %d %s\n", key, down ? "down" : "up");
+	sweet_hid_key(key, down ? 1 : 0);
+}
+
 extern "C" void
 nx769j_keys_report(void)
 {

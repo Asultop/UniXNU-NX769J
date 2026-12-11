@@ -23,6 +23,11 @@ static unsigned active, busy, line_size, panic_edl, edl_request;
 static unsigned shot_enabled;
 static struct nx_edl_request_state edl_line;
 static unsigned edl_wanted;
+/* Console-driven key injection, for telling a key that was never pressed from a
+ * press that never reached SpringBoard. Gated by nx769j-keyinject. */
+static unsigned keyinject, key_used, key_dropped;
+static char key_line[16];
+extern void nx769j_keys_inject(int key, int down);
 static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
@@ -499,6 +504,42 @@ static void cdc_rearm(const char *why)
     printf("NX769J CDC re-arm is still failing; retrying every two seconds\n");
 }
 
+/* "NX769J KEY <key> <0|1>" on its own line. */
+static void key_command(void)
+{
+	static const char prefix[] = "NX769J KEY ";
+	char *p = key_line;
+	if (key_dropped || key_used < sizeof(prefix) - 1 + 3 ||
+	    __builtin_memcmp(p, prefix, sizeof(prefix) - 1)) {
+		return;
+	}
+	p += sizeof(prefix) - 1;
+	int key = p[0] - '0', down = p[2] - '0';
+	if (p[0] < '0' || p[0] > '9' || p[1] != ' ' || (p[2] != '0' && p[2] != '1')) {
+		printf("NX769J KEY unparsed %s\n", key_line);
+		return;
+	}
+	printf("NX769J KEY inject %d %d\n", key, down);
+	nx769j_keys_inject(key, down);
+}
+
+static void key_byte(uint8_t c)
+{
+	if (c == '\r') return;
+	if (c != '\n') {
+		if (key_used < sizeof(key_line) - 1) {
+			key_line[key_used++] = (char)c;
+			key_line[key_used] = 0;
+		} else {
+			key_dropped = 1;
+		}
+		return;
+	}
+	key_command();
+	key_used = 0;
+	key_dropped = 0;
+}
+
 static void worker(void *unused, wait_result_t result)
 {
     unsigned failures = 0;
@@ -533,6 +574,7 @@ static void worker(void *unused, wait_result_t result)
                 cdc_rx_bytes += (uint32_t)n;
                 for (size_t i = 0; i < n; ++i) {
                     if (shot_enabled) shot_byte(&shot, bytes[i]);
+                    if (keyinject) key_byte(bytes[i]);
                     if (edl_request) edl_byte(bytes[i]);
                 }
                 if (shot_enabled) shot_send(&shot);
@@ -739,6 +781,15 @@ void nx769j_cdc_start(void)
     PE_parse_boot_argn("nx769j-edl-request", &edl_request, sizeof(edl_request));
     edl_request = edl_request == 1 || panic_edl;
     PE_parse_boot_argn("nx769j-shot", &shot_enabled, sizeof(shot_enabled));
+    PE_parse_boot_argn("nx769j-keyinject", &keyinject, sizeof(keyinject));
+    if (keyinject != 1 && keyinject != 2) {
+        unsigned keys = 0;
+        PE_parse_boot_argn("nx769j-keys", &keys, sizeof(keys));
+        keyinject = keys == 1 ? 1 : 0;
+    } else {
+        keyinject = keyinject == 1;
+    }
+    printf("NX769J CDC key injection %s\n", keyinject ? "on" : "off");
     shot_enabled = shot_enabled == 1;
     gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);
     usb = (void *)ml_io_map(QUD_DWC3_BASE, 0x10000);

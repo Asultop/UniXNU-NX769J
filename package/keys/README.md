@@ -33,6 +33,8 @@ cnfg 0x0c42d000, version 7. An APID is found by scanning the table at
 | Argument | Effect |
 | --- | --- |
 | `nx769j-keys=0` | Default: the driver returns before it maps anything |
+| `nx769j-spmi=1` | Print the arbiter APID to PPID map once at boot; defaults to the value of `nx769j-keys` |
+| `nx769j-keyinject=1` | Accept `NX769J KEY <key> <0|1>` lines on the console; defaults to the value of `nx769j-keys` |
 | `nx769j-keys=1` | Sample every 100 ms on its own kernel thread, forward edges, and log the state every five seconds |
 
 ## Behaviour
@@ -42,6 +44,17 @@ Each sample reads two bytes. An edge is forwarded as
 consumer-control usages `AppleM68Buttons` publishes. `nx769j_keys_report()` prints
 `NX769J KEYS polls N events M faults K worst W ms down X pon XX gpio XX` from the
 heartbeat, which keeps a silent screen from hiding a stalled sampler.
+
+Two diagnostics live in the same archive because they need the same arbiter
+reader. `nx769j_spmi_dump()` prints one `NX769J SPMI api A ppid PPPP owner O`
+line per mapped APID, which is the device's own answer to which PMIC peripheral
+sits at which slave and peripheral address - the starting point for the charger,
+fuel gauge and ADC work, since nothing in this repository records those PPIDs.
+`nx769j_keys_inject()` is reached from the console line
+`NX769J KEY <key> <0|1>` (`out/cdc-shot-host/inject-key.py`), so a synthetic
+edge can be pushed through `sweet_hid_key()` without touching the phone. That
+separates "the key was never pressed" from "the press never reached
+SpringBoard", which the PMIC reads alone cannot distinguish.
 
 The sampler runs on a kernel thread, not a thread call. `sweet_hid_key()` takes
 `SweetHIDButtons`'s client lock and runs a command gate, and the console worker
