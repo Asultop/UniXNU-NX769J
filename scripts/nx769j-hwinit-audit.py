@@ -28,9 +28,9 @@ A7XX = re.compile(r'adreno_is_(?:a7xx|a740_family|a730|a750)\(')
 # that the port performs under another name, or that a7xx deliberately skips. A new
 # kernel pin that writes a register absent from this table shows up as unexplained.
 DISPOSITION = {
-    'CP_RB_BASE': 'written by the ring attach, not by board code',
-    'CP_RB_CNTL': 'written by the ring attach, not by board code',
-    'CP_RB_RPTR_ADDR': 'written by the ring attach, not by board code',
+    'CP_RB_BASE': 'NativeAdrenoRing::program writes it (0x0800, rare by design)',
+    'CP_RB_CNTL': 'NativeAdrenoRing::program writes BUFSZ from ring_bytes/8 and BLKSZ from RingBlockBytes/8',
+    'CP_RB_RPTR_ADDR': 'NativeAdrenoRing::program writes it and starts from the value read back',
     'RBBM_SECVID_TRUST_CNTL': 'zap fallback; the port takes the APRIV path instead',
     'CP_ROQ_THRESHOLDS_1': 'a7xx skips it (the branch tests the negation)',
     'CP_ROQ_THRESHOLDS_2': 'a7xx skips it (the branch tests the negation)',

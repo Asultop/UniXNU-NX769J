@@ -229,7 +229,24 @@ absent from package/gpu: 44, reviewed: 44, unexplained: 0
 ```
 
 so a kernel pin that introduces a new a7xx write fails the check instead of
-waiting to be noticed. Passing `--also` scans another tree, which is how the
+waiting to be noticed.
+
+Three of those absences are ring registers, and the disposition "written by the ring
+attach" was a claim until now. The component source settles it:
+`NativeAdrenoRing::program()` writes `RingBase`, `RingControl`, `RingRptrAddress`,
+`RingWptr` and `RingScratch` — `0x0800`, `0x0802`, `0x0804`, `0x0803` and the
+scratch pair — then reads back the read pointer the CP reports and starts from it.
+`RingControl` is `ilog2(ring_bytes/8)` in BUFSZ with `ilog2(RingBlockBytes/8)` in
+BLKSZ, and `RingRptrAddress` points at the cache page the board passes in.
+
+That also retires a hypothesis from an earlier round: the board does not leave
+`CP_RB_BASE` at zero. The open question is not whether the code writes it but
+whether the attach ran, and the capture answers that with one line.
+
+The one register the board writes itself is `CP_BV_RB_RPTR_ADDR`, at `+8` of the
+same page the component gives `CP_RB_RPTR_ADDR`. Linux keeps both in ring 0's
+memstore instead, so the layout is the same idea with a different page owner, and
+`+8` is the only slot left after the read pointer. Passing `--also` scans another tree, which is how the
 component's own writes are accounted for:
 
 ```
