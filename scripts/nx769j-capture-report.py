@@ -227,22 +227,50 @@ def ring_decode(text, opcode):
         head = "ring base %s, %d words captured, layout uncalibrated: no pm4 header line" % (
             match.group(1), len(words))
     out = [head]
-    for index, word in enumerate(words):
+
+    def header(word):
+        """(type, opcode, count) when the word can start a packet, else None."""
         if layout:
             if word >> 28 != layout["type"]:
-                continue
-            found = (word >> layout["shift"]) & 0x7F
-            payload = word & ((1 << layout["shift"]) - 1)
-            kind = layout["type"]
-        else:
-            if (word >> 30) != 3 or (word & 0x20000000):
-                continue
-            found, payload, kind = (word >> 16) & 0x7F, word & 0x3FFF, 7
+                return None
+            return layout["type"], (word >> layout["shift"]) & 0x7F, word & ((1 << layout["shift"]) - 1)
+        if (word >> 30) != 3 or (word & 0x20000000):
+            return None
+        return 7, (word >> 16) & 0x7F, word & 0x3FFF
+
+    # Walk the window the way the CP does: a header says how many words follow
+    # it, so a word that is not a header where one is due means the stream lost
+    # its alignment earlier, not that the CP stopped for an unknown reason.
+    index, packets, desync = 0, 0, None
+    # Unused ring space is zero, and the window starts before the read pointer, so
+    # leading zeros are padding rather than a desync.
+    while index < len(words) and words[index] == 0:
+        index += 1
+    if index:
+        out.append("  %d leading zero word(s): unused ring space" % index)
+    while index < len(words):
+        parsed = header(words[index])
+        if parsed is None:
+            if not any(words[index:]):
+                out.append("  %d trailing zero word(s): unused ring space" % (len(words) - index))
+                index = len(words)
+                break
+            desync = index
+            out.append("  desync at [%d] word %08x: not a type %x header where packet %d expected one"
+                       % (index, words[index], (layout or {"type": 7})["type"], packets))
+            break
+        kind, found, count = parsed
         mark = " <- the CP refused this packet" if found == opcode else ""
         where = " [rptr]" if index == 4 else ""
-        out.append("  [%d]%s type %x opcode %02x payload %d%s" % (index, where, kind, found, payload, mark))
-    if len(out) == 1:
-        out.append("  no header with the recorded opcode in the window: the stop point is outside it")
+        out.append("  [%d]%s type %x opcode %02x payload %d%s" % (index, where, kind, found, count, mark))
+        packets += 1
+        index += 1 + count
+    if packets and desync is None and index > len(words):
+        out.append("  walk overruns the window by %d words: the last packet is truncated" % (index - len(words)))
+    elif packets and desync is None:
+        out.append("  walk: %d packet(s), aligned to the end of the window" % packets)
+    if packets == 0 and desync is None:
+        out.append("  no packet header in the window: the stop point is outside it")
     return out
 
 def gauge_section(text, limit):
@@ -344,12 +372,13 @@ def selftest():
     # says how much of the stream the next capture has to keep.
     ring = ("NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "
             "opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n"
-            "NX769J GPU ring@120 window 16: 00000000 c0670020 00000000 00000000 00000000 00000000 "
-            "00000000 00000000 c0000034 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n")
+            "NX769J GPU ring@120 window 35: 00000000 c0670020 "
+            + " ".join(["00000000"] * 32) + " c0000000\n")
     decoded = "\n".join(ring_decode(ring, 0x67))
     assert "layout uncalibrated" in decoded, decoded
     assert "opcode 67 payload 32 <- the CP refused this packet" in decoded, decoded
-    assert "opcode 00 payload 52" in decoded, decoded
+    assert "opcode 00 payload 0" in decoded, decoded
+    assert "2 packet(s)" in decoded and "aligned to the end of the window" in decoded, decoded
     # With the builder line the field positions come from the device: a header of
     # 0x70660001 is CP_SET_SECURE_MODE with a one-word payload, so opcode sits at
     # bits 22:16 and the count below it. The same reading then names the refused
@@ -360,6 +389,19 @@ def selftest():
     found = "\n".join(ring_decode(calibrated, 0x67))
     assert "calibrated from the builder: type 7, opcode bits 22:16" in found, found
     assert "[4] [rptr] type 7 opcode 67 payload 0 <- the CP refused this packet" in found, found
+    # A payload word that is not a header where the next packet is due means the
+    # stream lost alignment; the walk names the word and how far it got.
+    lost = ("NX769J GPU pm4 header 70660001 word 00000000" + chr(10) +
+            "NX769J GPU ring base 11c words 8: " + " ".join(["00000000"] * 4 + ["70660001", "12345678",
+                                                                              "deadbeef", "00000000"]) + chr(10))
+    broke = "\n".join(ring_decode(lost, 0x67))
+    assert "desync at [6] word deadbeef" in broke and "packet 1 expected one" in broke, broke
+    # A packet whose count runs past the window is truncated, not a desync.
+    short = ("NX769J GPU pm4 header 70660001 word 00000000" + chr(10) +
+             "NX769J GPU ring base 11c words 8: " + " ".join(["00000000"] * 4 + ["70660009", "00000000",
+                                                                               "00000001", "00000002"]) + chr(10))
+    clipped = "\n".join(ring_decode(short, 0x67))
+    assert "overruns the window by 6 words" in clipped, clipped
     keys = "\n".join(keys_section(pressed))
     assert "presses: power 1 down and 1 up" in keys, keys
     assert "cannot show a button working" not in keys, keys
