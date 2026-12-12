@@ -632,6 +632,9 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
         _lastEventTime = mach_continuous_time();
         _lastEventType = event->getType();
         Boolean result = _queue->enqueueEvent(event);
+        if (event->getType() == kIOHIDEventTypeKeyboard) {
+            IOLog("NX769J KEYS HID queue %s event %u\n", result ? "accepted" : "dropped", (unsigned)_eventCount);
+        }
         if (result == false) {
             _lastDroppedEventTime = _lastEventTime;
             ++_droppedEventCount;

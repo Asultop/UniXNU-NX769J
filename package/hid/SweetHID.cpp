@@ -205,6 +205,13 @@ IOHIDEventService::handleIsOpen(const IOService *client) const
 void
 IOHIDEventService::dispatchEvent(IOHIDEvent *event, IOOptionBits options)
 {
+	(void)dispatchToClients(event, options);
+}
+
+unsigned int
+IOHIDEventService::dispatchToClients(IOHIDEvent *event, IOOptionBits options)
+{
+	unsigned int called = 0;
 	OSArray *clients;
 
 	event->setSenderID(getRegistryEntryID());
@@ -217,9 +224,11 @@ IOHIDEventService::dispatchEvent(IOHIDEvent *event, IOOptionBits options)
 		IOHIDEventServiceClient *data = (IOHIDEventServiceClient *)clients->getObject(i);
 		if (data->action) {
 			(*data->action)(data->client, this, data->context, event, options);
+			called++;
 		}
 	}
 	clients->release();
+	return called;
 }
 
 IOHIDEvent *
@@ -329,7 +338,8 @@ class SweetHIDButtons : public IOHIDEventService {
 	OSDeclareDefaultStructors(SweetHIDButtons);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-	void key(UInt32 usage, bool down);
+	bool key(UInt32 usage, bool down);
+	bool ready() const { return handleIsOpen(nullptr); }
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
@@ -394,17 +404,23 @@ SweetHIDButtons::start(IOService *provider)
 	return true;
 }
 
-void
+bool
 SweetHIDButtons::key(UInt32 usage, bool down)
 {
 	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
-
-	if (event) {
-		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
-		    _clients ? _clients->getCount() : 0);
-		dispatchEvent(event);
-		event->release();
+	if (!event) {
+		return false;
 	}
+	const unsigned int clients = dispatchToClients(event, 0);
+	event->release();
+	IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up", clients);
+	return clients != 0;
+}
+
+extern "C" int
+sweet_hid_buttons_ready(void)
+{
+	return gSweetButtons && gSweetButtons->ready();
 }
 
 void
@@ -545,18 +561,17 @@ sweet_hid_key_ex(int key, int down)
 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
 	};
 
-	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
-		gSweetButtons->key(usages[key], down != 0);
-		gEdgesDelivered++;
+	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0])) &&
+	    gSweetButtons->key(usages[key], down != 0)) {
+		__atomic_add_fetch(&gEdgesDelivered, 1, __ATOMIC_RELAXED);
 		return 1;
 	}
-	gEdgesRefused++;
+	__atomic_add_fetch(&gEdgesRefused, 1, __ATOMIC_RELAXED);
 	/* An edge that arrives before the service matches would otherwise vanish
 	 * without a trace, which is indistinguishable from a key that never read. */
 	static bool warned;
-	if (!warned) {
-		warned = true;
-		IOLog("NX769J KEYS edge %d %d has no button service yet\n", key, down);
+	if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED)) {
+		IOLog("NX769J KEYS edge %d %d reached no HID client\n", key, down);
 	}
 	return 0;
 }
@@ -571,10 +586,10 @@ extern "C" void
 sweet_hid_button_stats(uint32_t *delivered, uint32_t *refused)
 {
 	if (delivered) {
-		*delivered = gEdgesDelivered;
+		*delivered = __atomic_load_n(&gEdgesDelivered, __ATOMIC_RELAXED);
 	}
 	if (refused) {
-		*refused = gEdgesRefused;
+		*refused = __atomic_load_n(&gEdgesRefused, __ATOMIC_RELAXED);
 	}
 }
 

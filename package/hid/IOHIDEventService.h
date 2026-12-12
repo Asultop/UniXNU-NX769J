@@ -58,6 +58,7 @@ protected:
 
 	bool                    handleIsOpenLocked(const IOService *client) const;
 	virtual void            dispatchEvent(IOHIDEvent *event, IOOptionBits options = 0);
+	unsigned int            dispatchToClients(IOHIDEvent *event, IOOptionBits options);
 
 	/* Published as HID properties by start(). */
 	virtual OSString *      getTransport();

@@ -34,6 +34,7 @@
 #include <stdint.h>
 
 extern "C" void sweet_hid_key(int key, int down);
+extern "C" int sweet_hid_buttons_ready(void);
 extern "C" int sweet_hid_key_ex(int key, int down);
 extern "C" void sweet_hid_button_stats(uint32_t *delivered, uint32_t *refused);
 
@@ -76,6 +77,7 @@ constexpr int kKeyPower = 0;
 constexpr int kKeyVolumeUp = 1;
 constexpr int kKeyVolumeDown = 2;
 
+IOLock *fBusLock;
 volatile uint32_t *fCore;
 volatile uint32_t *fObs;
 bool fRunning;
@@ -103,6 +105,7 @@ readReg(volatile uint32_t *base, uint32_t offset)
 int
 findApid(uint32_t ppid)
 {
+	if (!fCore) return -1;
 	uint32_t version = readReg(fCore, 0);
 	uint32_t apids = readReg(fCore, kFeaturesOffset) & kApidMask;
 	if (version < 0x70000000u || version >= 0x80000000u || !apids || apids > 1024) {
@@ -125,22 +128,27 @@ enum readStatus { READ_OK, READ_TIMEOUT, READ_ERROR };
 readStatus
 read8(int apid, uint32_t reg, uint8_t *value)
 {
-	if (apid < 0 || !fObs) {
+	if (apid < 0 || !fObs || !fBusLock) {
 		return READ_ERROR;
 	}
 	volatile uint32_t *channel = fObs + (uint32_t)apid * (kObsChannelStride / 4);
+	// Boot sweeps, CDC and the sampler share the observer. Hold the lock only for one transaction.
+	readStatus result = READ_TIMEOUT;
+	IOLockLock(fBusLock);
 	channel[kRegCmd / 4] = (kOpExtReadLong | ((reg & 0xff) << 4));
 	for (uint32_t poll = 0; poll < kPolls; poll++) {
-		uint32_t status = channel[kRegStatus / 4];
+		const uint32_t status = channel[kRegStatus / 4];
+		if (!(status & kStatusDone)) continue;
 		if (status & kStatusErrors) {
-			return READ_ERROR;
-		}
-		if (status & kStatusDone) {
+			result = READ_ERROR;
+		} else {
 			*value = (uint8_t)(channel[kRegRdata / 4] & 0xff);
-			return READ_OK;
+			result = READ_OK;
 		}
+		break;
 	}
-	return READ_TIMEOUT;
+	IOLockUnlock(fBusLock);
+	return result;
 }
 
 void
@@ -237,28 +245,22 @@ loop(void *, wait_result_t)
 {
 	uint64_t last = mach_absolute_time();
 	uint32_t reported = 0;
-	/* A synthetic edge ahead of any real press separates the delivery path from
-	 * the read path: with nx769j-keyinject=2 the sampler pushes volume up down and
-	 * up through the same entry point a button uses, once the button service has
-	 * had a tick to match, and the log says whether it was accepted. */
-	static int selftest = -1;
-	if (selftest < 0) {
-		selftest = bootArg("nx769j-keyinject") >= 2 ? 0 : 3;
-	}
+	// The user client opens well after the service registers. Allow one more tick for its queue.
+	bool pending = bootArg("nx769j-keyinject") >= 2;
+	bool ready = false;
 	while (fRunning) {
 		if (!fParked) {
 			sample();
 			fPolls++;
-			if (selftest == 1) {
+			if (pending && ready && !fDownMask && !fStreak && sweet_hid_buttons_ready()) {
 				int down = sweet_hid_key_ex(kKeyVolumeUp, 1);
 				IOSleep(50);
 				int up = sweet_hid_key_ex(kKeyVolumeUp, 0);
 				IOLog("NX769J KEYS selftest volume up down %s up %s\n",
 				    down ? "delivered" : "refused", up ? "delivered" : "refused");
-				selftest = 3;
-			} else if (selftest == 0) {
-				selftest = 1;
+				pending = false;
 			}
+			ready = pending && sweet_hid_buttons_ready();
 		}
 		uint32_t period = fStreak ? kRetryMs : kTickMs;
 		IOSleep(period);
@@ -302,6 +304,11 @@ nx769j_keys_start(void)
 	}
 	fMode = bootArg("nx769j-keys");
 	if (fMode == 0) {
+		return;
+	}
+	if (!fBusLock) fBusLock = IOLockAlloc();
+	if (!fBusLock) {
+		IOLog("NX769J KEYS no observer lock\n");
 		return;
 	}
 	fCore = reinterpret_cast<volatile uint32_t *>(ml_io_map(kSpmiCore, 0x10000));

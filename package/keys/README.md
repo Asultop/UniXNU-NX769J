@@ -26,7 +26,9 @@ Arbiter windows come from `sm8650.dtsi`: core 0x0c400000, obsrvr 0x0c440000,
 cnfg 0x0c42d000, version 7. An APID is found by scanning the table at
 `core + 0x2000` for `(map >> 8) & 0xfff == ppid`; a register byte is read from the
 0x20-byte observer channel of that APID with `(1 << 27) | (reg << 4)`, polling
-`0x8` for bit 0 and rejecting the error bits in 0x0e.
+`0x8` for bit 0 and checking the error bits in 0x0e on completion. The sampler,
+CDC and power probes hold one shared lock from command write through result read.
+No log, sleep or HID callback runs under that lock.
 
 ## Boot arguments
 
@@ -37,7 +39,7 @@ cnfg 0x0c42d000, version 7. An APID is found by scanning the table at
 | `nx769j-spmi=2` | Also dump 64 register bytes of each power candidate (PON, 0x0050, 0x0051, 0x0060-0x0063) once at boot |
 | `nx769j-spmi=3` | Also sweep every mapped peripheral of PM8550 (slave 1) and PM8550B (slave 7), 32 bytes each |
 | `nx769j-keyinject=1` | Accept `NX769J KEY <key> <0|1>` lines on the console; defaults to the value of `nx769j-keys` |
-| `nx769j-keyinject=2` | Also push volume up down and up through `sweet_hid_key_ex()` once at boot and log whether the service took it |
+| `nx769j-keyinject=2` | Send a single volume-up press and release once a HID client has opened and no physical key is held |
 | `nx769j-keys=1` | Sample every 100 ms on its own kernel thread, forward edges, and log the state every five seconds |
 
 ## Behaviour
@@ -85,12 +87,12 @@ edge(s) accepted`, and therefore that the capture cannot show a button working:
 the bus answered, the injection path was exercised, and nobody pressed anything
 while the console was recording.
 
-Every edge carries its outcome. `sweet_hid_key_ex()` returns whether the button
-service accepted it, `NX769J KEYS inject <key> <down|up> <delivered|refused>` prints
-that answer, and the five-second line ends with `delivered N refused M`. A press
-the PMIC saw and a press HID never received are therefore counted apart, and the
-boot self test (`nx769j-keyinject=2`) exercises the second half without anyone
-touching the phone.
+`sweet_hid_key_ex()` counts an edge as delivered when at least one callback ran
+on the retained client snapshot. `NX769J KEYS HID queue accepted` or `dropped`
+reports the next step. Neither count proves an application handled the key.
+With `nx769j-keyinject=2` expect the button client open, two queue accepts and
+`selftest volume up down delivered up delivered`. A physical press is a separate
+check against the sampler's event counter and a visible UI change.
 
 The sampler runs on a kernel thread, not a thread call. `sweet_hid_key()` takes
 `SweetHIDButtons`'s client lock and runs a command gate, and the console worker
