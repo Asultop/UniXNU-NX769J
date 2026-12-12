@@ -1,8 +1,8 @@
-//! Pixel formats the rotation worker names, and what each becomes on Vulkan.
-//!
-//! Four of the twelve are extended range: Metal has 10-bit XR, Vulkan has no such format, so the
-//! nearest pack is UNORM and the range has to be undone in the shader. Keeping that as a method
-//! rather than a comment means a caller that forgets it fails a test instead of shipping a tint.
+// Pixel formats the rotation worker names, and what each becomes on Vulkan.
+//
+// Four of the twelve are extended range: Metal has 10-bit XR, Vulkan has no such format, so the
+// nearest pack is UNORM and the range has to be undone in the shader. Keeping that as a method
+// rather than a comment means a caller that forgets it fails a test instead of shipping a tint.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {

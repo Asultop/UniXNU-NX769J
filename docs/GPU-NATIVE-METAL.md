@@ -1472,3 +1472,30 @@ rust module covers 8 of 12 format(s), 4 drift(s)
 ```
 
 The Rust was right and the parser was blind: those arms group three variants and wrap across lines, so a single-line pattern saw nothing. Flattening the text first gives twelve of twelve and zero drift. The reading was wrong in the direction that never fails loudly, which is why the drift count is printed instead of only the verdict.
+## The copy geometry is arithmetic, so it is tested as arithmetic
+
+package/gpu/metal/bridge/rotation_extent.rs answers the three questions a blit asks: how wide is a row, how many bytes is the copy, and what are the sides after a quarter turn. Alignment is a parameter rather than a constant, because what a device requires for a linear row pitch depends on the device and the tiling, and a constant here would make a wrong copy look like a right one.
+
+Six tests pin the parts that fail quietly:
+
+```
+align_up(257, 256) == 512        rounding happens only when needed
+row_pitch(1260, BGRA8Unorm, 256) == 5120     4 bytes per pixel pull 1260 up to 5120
+row_pitch(1260, RGBA16Float, 256) == 10240   8 bytes per pixel land on 10240
+extent(u64::MAX, 2, ...) is None  overflow is refused, not wrapped
+rotated_dimensions(1260, 2800, 1) == (2800, 1260)      and 5 turns read as 1
+turned != straight                padding per row changes with the row length
+```
+
+The last one is the point: a rotated copy of a 1260 by 2800 surface is not the same byte count, because the padded row length changes when the sides swap. A cached extent reused across a rotation is therefore wrong, and the test says so.
+
+scripts/nx769j-rust-tests.py compiles every tested module into one crate, because they import each other as crate:: paths and a module compiled alone cannot resolve those:
+
+```
+pixel_format + rotation_extent   ok     11 passed, 0 failed
+NativeMetalRotation.rs           held   needs CARGO_MANIFEST_DIR, NMB_ROTATE_AIR at build time
+```
+
+A module that reads a build variable is reported as waiting for it rather than as broken: the air shader path comes from the build, and inventing one here would prove nothing.
+
+One constraint came out of the work: a file that starts with //! inner comments cannot be included as a module, so both new files open with outer comments instead.
