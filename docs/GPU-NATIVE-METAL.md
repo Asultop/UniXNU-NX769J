@@ -1292,3 +1292,21 @@ entry source exists                      failed NativeAdrenoMetalPlugin.mm absen
 The one failure is the honest part: the plist names an executable that the import could not rebuild, because that file is one of the seventeen whose hunks need the base tree. A plist naming a binary that does not exist is the same silence one step later.
 
 The selftest pins three failure modes rather than one: a bundle named after a different plugin, a missing plist, and a plist whose entry source is gone must each be reported by name and only by name.
+## The gap has a size, and it is uneven
+
+For each file the split report separates the body the creating patch still carries from the amendments that expect a base tree:
+
+```
+file                                          creation    final conflicts
+bridge/NativeMetalBufferArena.rs                    32       32        20
+bridge/scheduled_host.mm                            44       44        18
+NativeBridgeMetalFrontend.h                          3       15        24
+bridge/NativeMetalRotation.rs                      431     1293         0
+shaders/rotate_surface.ll                          116      348         0
+22 file(s): 1680 line(s) recoverable from the creating patches, 7028 line(s) after amendments
+5 file(s) need no hand work, 3919 conflict(s) remain
+```
+
+Two numbers matter. Rotation recovers 431 lines from its creating patch and reaches 1293 after amendments with no conflict at all, so the biggest file is also the cleanest. The frontend header is the opposite shape: three lines of body and twenty-four conflicts, which means almost everything it needs lives in lines this repository does not have.
+
+So the hand work is concentrated in the frontend and the bridge arena rather than spread evenly across twenty-two files, which is a different plan from the one a file count suggested.
