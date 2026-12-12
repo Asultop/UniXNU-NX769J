@@ -128,7 +128,7 @@ def sqe_decode(text):
     return out
 
 
-WPTR_FENCE = re.compile(r"wptr (\d+)/(\d+)/(\d+)/(\d+)")
+WPTR_FENCE = re.compile(r"wptr (\d+)/(\d+)/(\d+)/(\d+)(?: fencepolls (\d+))?")
 
 
 def wptr_decode(text):
@@ -136,7 +136,7 @@ def wptr_decode(text):
     found = WPTR_FENCE.findall(text)
     if not found:
         return []
-    writes, dropped, repeated, stuck = (int(v) for v in found[-1])
+    writes, dropped, repeated, stuck, polls = (int(v or 0) for v in found[-1])
     out = ["doorbell: %d write(s), %d answered only after a drop, %d repeat(s), %d given up"
            % (writes, dropped, repeated, stuck)]
     if writes == 0:
@@ -145,9 +145,11 @@ def wptr_decode(text):
         out.append("  the last write was still dropped after 200 tries and success was returned")
     elif dropped or repeated:
         out.append("  the GMU dropped a write while the GPU domain was not ready, and the ring gave it again")
+    elif polls:
+        out.append("  the first write was taken and the fence hook was read %d time(s)" % polls)
     else:
-        out.append("  no drop and no repeat: the ring was handed no fence hook, so this is what an unchecked"
-                   " write looks like, not proof the CP took it")
+        out.append("  no drop and no repeat with no poll: the ring's fence hook was never reached, so a"
+                   " dropped write would read the same way")
     return out
 
 
@@ -569,8 +571,10 @@ def selftest():
         else:
             assert "did not run" not in said and "no iova" not in said, said
     assert sqe_decode("nothing here") == []
+    said = chr(10).join(wptr_decode("wptr 4/0/0/0 fencepolls 4"))
+    assert 'hook was read 4 time' in said, said
     said = chr(10).join(wptr_decode("wptr 4/0/0/0"))
-    assert 'no fence hook' in said, said
+    assert 'never reached' in said, said
     said = chr(10).join(wptr_decode("wptr 4/1/3/0"))
     assert 'gave it again' in said, said
     said = chr(10).join(wptr_decode("wptr 2/0/0/1"))

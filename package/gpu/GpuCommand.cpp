@@ -39,8 +39,9 @@ namespace {
 // a6xx.xml (Linux v6.16), A7XX-only registers the A750 path uses beyond NativeAdrenoA740HwInit.h.
 constexpr uint32_t kRbbmClockCntlGlobal = 0x000ad, kRbbmCgcGlobalLoadCmd = 0x0011e, kRbbmCgcP2sTrigCmd = 0x0011f;
 constexpr uint32_t kRbbmCgcP2sStatus = 0x00122, kTpl1DbgEcoCntl1 = 0x0b602;
-/* The component counts the write-pointer writes its fence loop had to repeat. The ring was
- * handed a null fence_status here, so the loop never runs and the counters say so. */
+/* The component counts the write-pointer writes its fence loop had to repeat. The ring gets
+ * nubFenceStatus below, so those counts mean what the component says they mean; the poll
+ * counter beside them proves the hook was reached rather than assumed. */
 extern "C" volatile uint32_t native_adreno_wptr_fence[4];
 
 constexpr uint32_t kGmuCgcMode = 0x00020202;   // a6xx_catalog.c A750 gmu_cgc_mode
@@ -144,9 +145,14 @@ bool setHwcg(uint32_t *polls)
  * bit 0 says the GMU dropped a write to a fenced GPU register because the GPU domain was not
  * ready. The ring retries the write-pointer on that bit, up to two hundred times, and keeps
  * the count - which is why the hook has to exist for the count to mean anything. */
+static uint32_t gFencePolls;
+
 static int
 nubFenceStatus(void *, int clear, uint32_t *status)
 {
+	if (!clear) {
+		gFencePolls++;
+	}
 	if (clear) {
 		gmuWrite(0x23b14, 7);
 		return 0;
@@ -448,14 +454,14 @@ void execReport()
 	// (a6xx.xml: RBBM_INT_0_MASK 0x00038, RBBM_INTERFACE_HANG_INT_CNTL 0x0001f). Recorded here so the decoder
 	// needs no second boot (scripts/nx769j-gpu-regs.py).
 	printf("NX769J GPU exec: RBBM_STATUS %08x INT %08x cp-int %05x protect %08x stat %x opcode %08x rptr/wptr %x/%x "
-	    "shadow %x fence %x rptraddr %llx sqe %llx smmu-fsr %x intmask %08x ifh %08x wptr %u/%u/%u/%u\n",
+	    "shadow %x fence %x rptraddr %llx sqe %llx smmu-fsr %x intmask %08x ifh %08x wptr %u/%u/%u/%u fencepolls %u\n",
 	    gpuRead(A740_RBBM_STATUS), gpuRead(A740_RBBM_INT_0_STATUS), gpuRead(A740_CP_INTERRUPT_STATUS), gpuRead(0x824),
 	    statAddr, opcode, rptr, wptr, mem ? mem[0] : 0, mem ? mem[1] : 0,
 	    ((unsigned long long) gpuRead(0x805) << 32) | gpuRead(0x804),
 	    ((unsigned long long) gpuRead(0x831) << 32) | gpuRead(0x830), fsr(),
 	    gpuRead(0x00038), gpuRead(0x0001f),
 	    native_adreno_wptr_fence[0], native_adreno_wptr_fence[1],
-	    native_adreno_wptr_fence[2], native_adreno_wptr_fence[3]);
+	    native_adreno_wptr_fence[2], native_adreno_wptr_fence[3], gFencePolls);
 	// The microcode the CP is pointed at, read back from the buffer the port fills:
 	// a base without content, or content at a zero base, are different failures.
 	if (gCpu[0]) {

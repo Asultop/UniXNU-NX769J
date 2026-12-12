@@ -637,20 +637,21 @@ be given again. The give-up counter is the one to watch: it returns success afte
 dropped writes, so a positive value there is a ring that reports success and tells the CP
 nothing.
 
-**The doorbell nobody checks.** A ring publishes work by writing CP_RB_WPTR. The component
-fences that write because the GMU drops it while the GPU domain is not ready, retries up to
-200 times and counts what happened in native_adreno_wptr_fence[4]: writes, writes dropped at
-least once, repeats, and writes still dropped after the last try. The loop only runs when the
-ring is given a fence_status hook, and this port passes a null one, so every one of those
-counters but the first has been zero by construction.
+**The doorbell and who checks it.** A ring publishes work by writing CP_RB_WPTR, and the
+component fences that write because the GMU drops it while the GPU domain is not ready: it
+retries up to 200 times and counts writes, writes dropped at least once, repeats and writes
+still dropped after the last try in native_adreno_wptr_fence[4]. The loop only runs when the
+ring is handed a fence_status hook.
 
-The counters are printed now, and the report says which reading is which: writes with no drops
-and no repeats is what an unchecked write looks like, not proof the CP took it; a repeat means
-the GMU dropped the write and the ring gave it again; a give-up means the last write was
-dropped 200 times and success was returned anyway, which would leave the CP never told.
+This port hands it nubFenceStatus, which reads GMU_AHB_FENCE_STATUS (0x23b13) and clears it
+through 0x23b14, so all four counters mean what the component says they mean. A previous
+round recorded the opposite - that the hook was null and three counters were zero by
+construction - from the shape of the constructor rather than from the line, and the line
+passes the function. The counters and the doc were corrected.
 
-Wiring the hook needs the GMU core window: GMU_AHB_FENCE_STATUS is 0x23b13 and its clear is
-0x23b14, both at word offset times four minus 0x6a000 in that window.
+The report still had a reading it could not separate: no drops with no repeats looks the same
+whether the hook answered or never ran. The hook now counts its own polls and the exec line
+prints them, so a capture says which it was instead of inviting the reader to assume.
 
 **The packet that starts the CP.** Nothing runs until the CP consumes CP_ME_INIT, so the two
 streams are compared word for word instead of by reading. Reduced to the same symbols both
