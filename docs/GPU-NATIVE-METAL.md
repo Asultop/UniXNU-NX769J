@@ -2648,3 +2648,21 @@ The plugin takes two paths to a file. `turnipLibraryPath` looks for the driver a
 Reading this cost the judge two corrections, both the same shape as the ones before it. The first match of each lookup is its definition, so the driver was classified by the body of `turnipLibraryPath`, where a failed snprintf returns false, rather than by the call site where the failure is fatal. Told apart by the first parameter, since a declaration begins with a type and a call does not, the offset landed on the parenthesis rather than after it, which classified nothing and left the definition in place. Both are the same mistake: a definition is not a use.
 
 One of the three is a gap and it is the one that stops the device. The other two are absences the plugin is built to accept.
+## The driver cannot be produced on this machine, and the recipe says exactly what is missing
+
+```
+the Mesa patch this build applies              ok   g23-v58-turnip-bda-preamble-ir3.patch
+the Mesa source tree                           gap  /root/hakios-nx789j-gpu/mesa-gpu
+the meson from its venv                        gap  /root/hakios-nx789j/mesa-venv/bin/meson
+the build directory                            gap  /root/hakios-nx789j-gpu/out
+the output name matches what the plugin opens  gap  libvulkan_freedreno_gpu23.dylib vs libvulkan_freedreno.dylib
+1 of 5 input(s) present; recipe from apply_build_turnip_g23.py
+```
+
+The plugin refuses to open the device without `libvulkan_freedreno.dylib` beside its image, and that library is built, not linked. The sibling port builds it in WSL from a Mesa tree with its own patch series; the twenty-three builders are numbered and each builds on the last, so the newest one is the recipe. Read from that script rather than from its prose, the recipe needs a Mesa tree, a meson kept in a virtual environment beside the tree, a build directory, and the patch that this step applies.
+
+Of the five, one is here: the patch. The Mesa tree, the meson and the build directory are all under `/root` in a WSL tree that does not exist on this machine, which is why the paths are asked of WSL rather than mapped onto a drive letter, where `/root` would silently become `D:/root` and a missing tree would look present.
+
+The fifth row is not about presence at all. The builder names its output `libvulkan_freedreno_gpu23.dylib`, and the loader asks for `libvulkan_freedreno.dylib`. A build that succeeds and lands under the suffixed name still fails the lookup, and the failure reads in the log as a device that would not open. Whatever produces the bundle has to rename it, and the row exists so that this is stated once instead of rediscovered after a build.
+
+A gap stated with the exact path it looked at is worth more than a gap stated as a name: the first can be closed by putting the tree there, the second only by guessing.
