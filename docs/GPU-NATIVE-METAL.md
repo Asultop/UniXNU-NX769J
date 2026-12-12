@@ -566,6 +566,19 @@ anything. It is recorded because it is a difference from the catalog that a
 comparison can prove, and because the next reader of that table deserves to know
 which entry is the span.
 
+**What the aperture actually selects.** CP_APERTURE_CNTL_HOST is a bitset in the pinned
+XML, so the sequence can be read instead of guessed. Its PIPE field sits at bits 12..13 and
+the port writes pipe << 12, which is that field; the enum names 0 A7XX_PIPE_NONE, 1 BR, 2 BV
+and 3 LPAC. Decoding the loop bound rather than the write itself gives the coverage: the port
+selects NONE, BR and BV, and never LPAC.
+
+Two of those facts settle something and one does not. The encoding is right, which retires
+the suspicion that the write targets a wrong field. LPAC is not selected, which is a note
+rather than a defect while nothing queues work on that pipe. And the XML marks no register as
+apertured at all, so it cannot say whether the GRAS_NC_MODE_CNTL written after each selection
+lands per pipe - that needs a boot, and a check that guessed either way would be inventing a
+result.
+
 **The audit only ran one way.** Walking the pinned hw_init asks what the port does about
 each write the driver makes; it cannot see a register the port writes and the driver never
 touches. That direction is a check now, and it reports one register: CP_APERTURE_CNTL_HOST.

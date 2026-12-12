@@ -30,6 +30,7 @@ CHECKS = [
     ('keys baseline', ['nx769j-keys-baseline.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
     ('cpinit words', ['nx769j-cpinit-words.py', '--selftest']),
+    ('aperture', ['nx769j-aperture.py', '--selftest']),
     ('pmic diff', ['nx769j-pmic-diff.py', '--selftest']),
     ('battery keys', ['nx769j-battery-keys.py', '--selftest']),
     ('hid events', ['nx769j-hid-events.py', '--selftest']),
