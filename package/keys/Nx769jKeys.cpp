@@ -91,6 +91,7 @@ uint32_t fWorstTickMs;
 uint8_t fPonState;
 uint8_t fGpioState;
 bool fParked;
+bool fBaselined;
 
 static inline uint32_t
 readReg(volatile uint32_t *base, uint32_t offset)
@@ -208,6 +209,17 @@ sample(void)
 	fPonState = pon;
 	if (haveGpio) {
 		fGpioState = gpio;
+	}
+	/* The first sample says what relaxed looks like. Deciding a press from it would
+ * turn a wrong polarity or a floating line into three presses at boot, which is
+ * the one moment nothing can tell them apart from a hand on the phone. The raw
+ * values go to the log so the polarity can be read off a capture. */
+	if (!fBaselined) {
+		fBaselined = true;
+		IOLog("NX769J KEYS baseline pon %02x gpio %02x -> power %d volume-down %d volume-up %d\n",
+		    pon, gpio, (pon & kPonKpdpwr) != 0, (pon & kPonResin) != 0,
+		    haveGpio ? (gpio & 1) == 0 : 0);
+		return;
 	}
 	/* PON bits set mean pressed; the PM8550 GPIO is active low. */
 	edge(kKeyPower, (pon & kPonKpdpwr) != 0, "power");

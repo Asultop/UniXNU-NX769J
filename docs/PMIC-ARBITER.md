@@ -314,6 +314,28 @@ slaves that share a die. That is the next measurement: no register value for
 this board is written down anywhere in this repository, and the vendor UEFI tree
 that would have them is not part of the checkout.
 
+**A press decided from the first sample.** [object Object]edge()[object Object] compares a decoded
+state against a mask that starts empty - all released. That is right for the second
+sample and wrong for the first: a PON bit with the opposite sense, or a GPIO line
+that floats, reads as pressed on the only sample where nothing distinguishes it from
+a hand on the phone, and three presses reach iOS before the console has printed
+anything.
+
+The first sample now decides nothing. It records what relaxed looks like and logs
+the raw bytes beside the decoded states:
+
+```
+NX769J KEYS baseline pon 00 gpio 01 -> power 0 volume-down 0 volume-up 0
+```
+
+kPonKpdpwr is bit 7 and kPonResin is bit 6, so both are testable from that line; the
+volume-up line is active low, so it reads pressed when bit 0 is clear.
+[object Object]nx769j-keys-baseline.py[object Object] recomputes all three fields from the bytes and
+reports [object Object]INCONSISTENT[object Object] when a field disagrees with its own raw value - a
+printf that prints the raw bit instead of the decoded state - [object Object]PRESSED[object Object] when a
+line reads pressed at boot, and [object Object]RELAXED[object Object] otherwise. That turns the polarity
+question into something a capture answers instead of something the comment claims.
+
 ## The gauge, armed from boot
 
 Identification settled the pair on this board: ppid 0060, register a0, the shadow pair
