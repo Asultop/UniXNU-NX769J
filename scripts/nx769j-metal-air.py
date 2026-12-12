@@ -54,6 +54,12 @@ def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
     checks.append(('kernel name matches the worker',
                    bool(defined) and defined[0] == requested,
                    '%s vs %s' % (defined[0] if defined else None, requested)))
+    worker_text = Path(worker).read_text(encoding='utf-8', errors='replace')
+    calls = worker_text.count('from_air(')
+    cached = 'LoadCache' in worker_text
+    checks.append(('from_air call site', calls > 0, '%d call(s)' % calls))
+    checks.append(('call site goes through the cache', cached,
+                   'LoadCache::open' if cached else 'from_air is called directly, so each rotation decodes again'))
     return checks
 
 
@@ -63,7 +69,9 @@ def selftest():
             + 'target datalayout = "e-p:64:64:64"' + chr(10)
             + 'target triple = "air64_v28-apple-ios16.5.0"' + chr(10)
             + 'define void @rotate_surface(ptr %a) {' + chr(10) + '  ret void' + chr(10) + '}' + chr(10))
-    worker = 'let f = lib.new_function_with_name("rotate_surface");' + chr(10)
+    worker = ('let mut cache: LoadCache<_> = LoadCache::new();' + chr(10)
+              + 'let lib = cache.open(AIR, |b| Library::from_air(b));' + chr(10)
+              + 'let f = lib.new_function_with_name("rotate_surface");' + chr(10))
     with tempfile.TemporaryDirectory() as room:
         room = Path(room)
         (room / 'worker.rs').write_text(worker, encoding='utf-8')
@@ -83,6 +91,11 @@ def selftest():
         shader.write_text(good.replace('@rotate_surface', '@rotate'), encoding='utf-8')
         failed = [name for name, ok, _ in judge(shader, room / 'worker.rs') if not ok]
         assert failed == ['kernel name matches the worker'], failed
+
+        shader.write_text(good, encoding='utf-8')
+        (room / 'worker.rs').write_text('Library::from_air(AIR)' + chr(10), encoding='utf-8')
+        failed = [name for name, ok, _ in judge(shader, room / 'worker.rs') if not ok]
+        assert failed == ['kernel name matches the worker', 'call site goes through the cache'], failed
     print('selftest ok')
 
 

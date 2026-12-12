@@ -43,33 +43,60 @@ pub fn cache_key(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Remembers which keys have been decoded, so the caller knows whether to parse.
-#[derive(Default)]
-pub struct LoadCache {
-    decoded: HashMap<u64, u32>,
+/// Decoded libraries, keyed by their bytes, so a second rotation does not decode again.
+///
+/// The library type is a parameter because it belongs to the driver: this module knows keys and
+/// counts, and nothing about what a library is.
+pub struct LoadCache<L> {
+    decoded: HashMap<u64, L>,
+    builds: usize,
+    hits: usize,
 }
 
-impl LoadCache {
-    pub fn new() -> LoadCache {
-        LoadCache { decoded: HashMap::new() }
+impl<L> Default for LoadCache<L> {
+    fn default() -> Self {
+        LoadCache::new()
+    }
+}
+
+impl<L> LoadCache<L> {
+    pub fn new() -> LoadCache<L> {
+        LoadCache { decoded: HashMap::new(), builds: 0, hits: 0 }
     }
 
-    /// Returns the key and whether this is the first time it was seen.
-    pub fn observe(&mut self, bytes: &[u8]) -> (u64, bool) {
+    /// The library for these bytes, building it once. A failed build is not remembered.
+    pub fn open<E, F>(&mut self, bytes: &[u8], build: F) -> Result<&L, E>
+    where
+        F: FnOnce(&[u8]) -> Result<L, E>,
+    {
         let key = cache_key(bytes);
-        let seen = self.decoded.entry(key).or_insert(0);
-        *seen += 1;
-        (key, *seen == 1)
+        if self.decoded.contains_key(&key) {
+            self.hits += 1;
+        } else {
+            let library = build(bytes)?;
+            self.decoded.insert(key, library);
+            self.builds += 1;
+        }
+        Ok(self.decoded.get(&key).expect("inserted above"))
     }
 
+    /// How many times a library was actually built.
+    pub fn builds(&self) -> usize {
+        self.builds
+    }
+
+    /// How many times a request was answered from the cache.
     pub fn hits(&self) -> usize {
-        self.decoded.values().filter(|count| **count > 1).count()
+        self.hits
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{cache_key, classify, Container, LoadCache};
+
+    fn build_counter() {
+    }
 
     #[test]
     fn a_metallib_is_recognised() {
@@ -83,8 +110,8 @@ mod tests {
 
     #[test]
     fn text_and_empty_are_told_apart() {
-        assert_eq!(classify(b"; SPDX-License-Identifier: MIT\ntarget triple = \"x\""), Container::LlvmText);
-        assert_eq!(classify(b"target datalayout = \"e\""), Container::LlvmText);
+        assert_eq!(classify(b"; SPDX\n"), Container::LlvmText);
+        assert_eq!(classify(b"target datalayout\n"), Container::LlvmText);
         assert_eq!(classify(b""), Container::Empty);
         assert_eq!(classify(b"\x7fELF"), Container::Unknown);
     }
@@ -98,21 +125,32 @@ mod tests {
     }
 
     #[test]
-    fn the_first_look_is_fresh_and_the_second_is_not() {
-        let mut cache = LoadCache::new();
-        let (first_key, first) = cache.observe(b"MTLB\x00");
-        let (second_key, second) = cache.observe(b"MTLB\x00");
-        assert_eq!(first_key, second_key);
-        assert!(first);
-        assert!(!second);
+    fn the_same_bytes_are_decoded_once() {
+        let mut cache: LoadCache<&'static str> = LoadCache::new();
+        let first = cache.open(b"MTLB\x00", |_| Ok::<_, ()>("library"));
+        assert_eq!(*first.unwrap(), "library");
+        let second = cache.open(b"MTLB\x00", |_| Ok::<_, ()>("rebuilt"));
+        assert_eq!(*second.unwrap(), "library", "the cache answered, not the closure");
+        assert_eq!(cache.builds(), 1);
         assert_eq!(cache.hits(), 1);
     }
 
     #[test]
-    fn two_shaders_are_two_entries() {
-        let mut cache = LoadCache::new();
-        cache.observe(b"MTLB a");
-        cache.observe(b"MTLB b");
-        assert_eq!(cache.hits(), 0, "neither key repeats");
+    fn different_bytes_are_built_separately() {
+        let mut cache: LoadCache<u32> = LoadCache::new();
+        cache.open(b"MTLB a", |_| Ok::<_, ()>(1)).unwrap();
+        cache.open(b"MTLB b", |_| Ok::<_, ()>(2)).unwrap();
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(cache.hits(), 0);
+    }
+
+    #[test]
+    fn a_failed_build_is_not_remembered() {
+        let mut cache: LoadCache<u32> = LoadCache::new();
+        let failed: Result<&u32, &str> = cache.open(b"MTLB bad", |_| Err("no driver"));
+        assert!(failed.is_err());
+        assert_eq!(cache.builds(), 0, "a failed build must not count as built");
+        cache.open(b"MTLB bad", |_| Ok::<_, &str>(7)).unwrap();
+        assert_eq!(cache.builds(), 1);
     }
 }

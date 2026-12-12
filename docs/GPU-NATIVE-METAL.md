@@ -1546,3 +1546,37 @@ build step                     ok     NMB_ROTATE_AIR must point at the compiled 
 So the file in the tree is text, which is correct and still not loadable: the build has to compile it into the metallib that NMB_ROTATE_AIR names. The two failures remain the platform and version of the triple.
 
 One compile error came out of writing it: the last expression of classify carried the trailing comma that the enum above it needs, so the module would not build until the comma went.
+## The cache belongs to the caller, not to this module
+
+LoadCache is generic over the library type, because what a library is belongs to the driver and this module only knows keys and counts:
+
+```
+pub fn open<E, F>(&mut self, bytes: &[u8], build: F) -> Result<&L, E>
+where F: FnOnce(&[u8]) -> Result<L, E>
+```
+
+So the call site becomes one line and stays driver-agnostic:
+
+```
+let lib = cache.open(AIR, |b| Library::from_air(b));
+```
+
+Three behaviours are worth their own test rather than one general test:
+
+```
+the same bytes are decoded once      builds 1, hits 1, and the second answer is not the rebuilt value
+different bytes are built separately  builds 2, hits 0
+a failed build is not remembered     builds stays 0, so a retry really retries
+```
+
+The middle one is the quiet bug: a cache that stores the bytes rather than the result would pass a hash check and still decode every time. The third is worse, because remembering a failure turns a transient driver error into a permanent one for the life of the process.
+
+The judge now reads the call site too:
+
+```
+from_air call site             ok     2 call(s)
+call site goes through the cache failed from_air is called directly, so each rotation decodes again
+10 check(s), 3 failed
+```
+
+Three failures, all named and all real: the platform and version of the triple, and the worker decoding the metallib on every rotation instead of once. Wiring the cache into the worker needs a build to compile it, so the check stays red rather than the edit landing unverified.
