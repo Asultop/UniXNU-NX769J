@@ -1945,3 +1945,48 @@ An odd character count is a gap on its own: half of it is not a whole number of 
 Three fixtures hold the judge to failing: the real pair agrees, a packager reading 32 characters produces 16 bytes and is not among the writer widths, and an odd width is flagged without needing a second file.
 
 What this does not check: whether the code that consumes the cache agrees with the record size it reads. That reader is on the iOS side, so the pair checked here is the half that exists in this repository.
+## The record sizes now come from the header, and the table was wrong
+
+The writer stamps version 2 and appends four bytes to a twenty-byte digest, which is twenty-four. That part was right. The table that decodes records was not:
+
+```python
+ENTRY = {1: 20, 2: 24}   # v2 adds a four-byte hash type to the same 20-byte digest
+```
+
+From `TrustCache/RawTypes.h`:
+
+```c
+typedef struct _TrustCacheEntry1 {
+    uint8_t CDHash[kTCEntryHashSize];
+    uint8_t hashType;
+    uint8_t flags;
+} TrustCacheEntry1_t;                 /* 22 */
+
+typedef struct _TrustCacheEntry2 {
+    uint8_t CDHash[kTCEntryHashSize];
+    uint8_t hashType;
+    uint8_t flags;
+    uint8_t constraintCategory;
+    uint8_t reserved0;
+} TrustCacheEntry2_t;                 /* 24 */
+```
+
+Version 1 already carried the hash type and the flags; version 2 adds two more bytes, not four. The table said a version 1 record was twenty bytes, which would have placed every record after the first two bytes early, and the comment explained the wrong thing in a way that made it look considered.
+
+Nothing read version 1, so nothing failed. That is the failure mode this check exists for:
+
+```
+header entry sizes: {1: 22, 2: 24, 0: 20}, module header: {0: 24, 1: 24, 2: 24}
+the header defines entry sizes             ok     {1: 22, 2: 24, 0: 20}
+every judged version is in the header      ok     header: [0, 1, 2]
+the header module header is 4 + uuid + 4   ok     v2: 24
+the judge table is read                    ok     {0: 20, 1: 22, 2: 24}
+the judge table matches the header         ok     all versions agree
+the writer stamps a version                ok     2
+the writer tail completes the header record ok     digest 20 + tail 4 vs header v2 24
+7 check(s), 0 gap(s)
+```
+
+Sizes are derived by parsing the structs, not remembered: each field counts its width, an array counts its macro resolved through however many names it takes, and version 0 counts its array typedef because it is not a struct. The hash-size macro is not defined in this tree, so the width codesign prints is supplied and the substitution is named in the source rather than hidden.
+
+Two things the check refuses to guess: a table entry naming a version the header never defined is reported instead of compared against nothing, and a header field whose macro never resolves is a gap rather than a zero.

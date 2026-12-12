@@ -12,8 +12,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ADDON = ROOT / 'scripts/make-nx769j-gpu-addon.py'
-RECORD = 20          # a v1 entry: one 20-byte cdhash
-ENTRY = {1: 20, 2: 24}   # v2 adds a four-byte hash type to the same 20-byte digest
+RECORD = 20          # the digest every entry begins with
+# From TrustCache/RawTypes.h: v0 is a bare hash, v1 adds hashType and flags, v2 adds constraintCategory
+# and a reserved byte. The sizes are derived, not remembered: scripts/nx769j-trust-cache-layout.py.
+ENTRY = {0: 20, 1: 22, 2: 24}
 DIGEST = 20          # codesign prints CDHash as 40 hex characters, which is 20 bytes
 
 def parse(data):
