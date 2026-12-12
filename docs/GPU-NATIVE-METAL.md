@@ -2666,3 +2666,24 @@ Of the five, one is here: the patch. The Mesa tree, the meson and the build dire
 The fifth row is not about presence at all. The builder names its output `libvulkan_freedreno_gpu23.dylib`, and the loader asks for `libvulkan_freedreno.dylib`. A build that succeeds and lands under the suffixed name still fails the lookup, and the failure reads in the log as a device that would not open. Whatever produces the bundle has to rename it, and the row exists so that this is stated once instead of rediscovered after a build.
 
 A gap stated with the exact path it looked at is worth more than a gap stated as a name: the first can be closed by putting the tree there, the second only by guessing.
+## The toolchain is not a package, and WSL is empty of it
+
+```
+the Mesa patch this build applies              ok   g23-v58-turnip-bda-preamble-ir3.patch
+the Mesa source tree                           gap  /root/hakios-nx789j-gpu/mesa-gpu
+the meson from its venv                        gap  /root/hakios-nx789j/mesa-venv/bin/meson
+the build directory                            gap  /root/hakios-nx789j-gpu/out
+the output name matches what the plugin opens  gap  libvulkan_freedreno_gpu23.dylib vs libvulkan_freedreno.dylib
+the CLT_BIN the build calls                    gap  /opt/unixnu-linux/CommandLineTools/usr/bin
+the CODESIGN the build calls                   gap  /root/hakios-nx789j/host-bin/codesign
+the INT the build calls                        gap  /opt/unixnu-linux/CommandLineTools/usr/bin/install_name_tool
+the NM the build calls                         gap  /opt/unixnu-linux/CommandLineTools/usr/bin/nm
+the STRIP the build calls                      gap  /opt/unixnu-linux/CommandLineTools/usr/bin/strip
+1 of 10 input(s) present; recipe from apply_build_turnip_g23.py
+```
+
+The builder shells out to `install_name_tool`, `strip` and `nm` from `/opt/unixnu-linux/CommandLineTools/usr/bin`, and to a `codesign` kept beside the tree. None of those is in a distribution package: they are Apple's CommandLineTools for Linux, installed at that path, and the driver is linked with them rather than with the host compiler. Installing `clang` and `meson` from apt would satisfy the names and not the build.
+
+WSL itself is in better shape than the paths suggest. The distro runs, `git` and `python3` are there, `sudo` is passwordless, sixteen cores and 954 GB free, and the network answers through a proxy. What is missing is `meson`, `ninja`, every compiler, `cmake`, `make`, and the whole `/opt/unixnu-linux` tree. So the gap is not a broken environment; it is an environment that was never set up for this build.
+
+Which makes the remaining work on the driver a setup rather than a repair: fetch CommandLineTools for Linux into `/opt/unixnu-linux`, clone Mesa, create the virtual environment the builder expects `meson` in, apply the numbered patches up to `g23`, build, and rename the output. Each of those steps writes down a path this table already names, which is the point of reading the recipe out of the builder instead of out of its prose.

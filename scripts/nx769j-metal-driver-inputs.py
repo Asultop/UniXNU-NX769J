@@ -47,6 +47,23 @@ def recipe(script):
             'meson': value('MESON'), 'out_name': value('OUT_NAME'), 'patch': value('PATCH_NAME')}
 
 
+def toolchain(script):
+    """The binaries the builder shells out to, read from its own constants."""
+    text = Path(script).read_text(encoding='utf-8', errors='replace')
+    found = {}
+    for name in ('CLT_BIN', 'INT', 'STRIP', 'NM', 'CODESIGN', 'MESON'):
+        value = (re.search(r'^%s\s*=\s*f?["\']([^"\']+)["\']' % name, text, re.M) or [None, None])[1]
+        if value:
+            found[name] = value
+    # CLT_BIN is a directory the other three are joined onto with an f-string.
+    base = found.get('CLT_BIN')
+    for name in ('INT', 'STRIP', 'NM'):
+        value = found.get(name)
+        if base and value and value.startswith('{'):
+            tail = value.split('}', 1)[1].lstrip('/')
+            found[name] = base.rstrip('/') + '/' + tail
+    return found
+
 def in_wsl(path, distro):
     """Whether an absolute Linux path exists, asked of WSL rather than of a Windows drive letter."""
     try:
@@ -70,6 +87,13 @@ def judge(rec, distro='Ubuntu-24.04'):
     rows.append(('the output name matches what the plugin opens',
                  rec['out_name'] == RUNTIME_NAME,
                  '%s vs %s' % (rec['out_name'], RUNTIME_NAME)))
+    # The toolchain is not a package: the builder calls Apple's CommandLineTools installed inside WSL.
+    seen = {path for _, _, path in rows}
+    for name, path in sorted(toolchain(newest_builder(SCRIPTS)).items()):
+        # meson is already an input row; naming it twice would double the count without adding a fact.
+        if path in seen:
+            continue
+        rows.append(('the %s the build calls' % name, in_wsl(path, distro), path))
     return rows
 
 
@@ -85,9 +109,17 @@ def selftest():
     real = recipe(newest_builder(SCRIPTS))
     assert real['out_name'] and real['out_name'].startswith('libvulkan_freedreno'), real
     assert real['mesa'] and real['mesa'].startswith('/'), real
+    # A builder that names no toolchain must produce no toolchain rows, rather than an empty path.
+    with tempfile.TemporaryDirectory() as bare:
+        (Path(bare) / 'apply_build_turnip_g1.py').write_text('ROOT = "/root/t"\n', encoding='utf-8')
+        assert toolchain(newest_builder(bare)) == {}, toolchain(newest_builder(bare))
+    tool = toolchain(newest_builder(SCRIPTS))
+    assert tool['CLT_BIN'].endswith('/usr/bin'), tool
+    assert tool['NM'] == tool['CLT_BIN'] + '/nm', tool
     rec = real
     rows = judge(rec, 'no-such-distro')
-    assert len(rows) == 5, rows
+    assert len(rows) == 10, rows
+    assert any(what.endswith('CLT_BIN the build calls') for what, _, _ in rows), rows
     assert rows[2][1] is False, rows
     assert rows[-1][1] is False, rows
     print('selftest ok')
