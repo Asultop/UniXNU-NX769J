@@ -139,3 +139,23 @@ servicing its USB endpoints at all, rather than choosing to print nothing.
 
 That closes the question the previous reading left open. A device that enumerates is not
 thereby alive, and only a reboot can put a new image in front of the driver.
+
+## One capture, one table
+
+A boot is expensive to arrange, so the capture it produces should be answered in one pass.
+Three judges already exist and each reads the same text: the milestone rows, the crossing
+verdict and the key baseline. Scripts/nx769j-boot-runbook.py runs them together and prints
+one row per objective item with the line that decided it, then a verdict sentence.
+
+Read against the only stored capture, which never reached the GPU path:
+
+```
+3 side keys  FAIL  side keys: no key line in the capture
+4 battery    FAIL  gauge auto: no automatic reading line in the capture
+5 gpu ring   FAIL  gpu stream: no execution line: the GPU path reached no ring | the capture carries no execution line
+still open: 3 side keys, 4 battery, 5 gpu ring
+```
+
+That is the correct reading of a capture carrying none of those lines, and the third column
+says which line would have decided each row. When a boot produces them the same command
+answers all three items without a second pass over the log.
