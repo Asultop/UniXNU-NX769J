@@ -79,9 +79,14 @@ def run_stored(src, dst, params):
                 dst[widx + word] = src[ridx + word]
     return dst
 
+def is_quarter_turn(rot):
+    """The same set the Rust side uses; a half turn keeps the axes where they were."""
+    return rot in (1, 3, 4)
+
+
 def stored_shape(w, h, rot):
     """Rows and columns of the stored image for a rotation."""
-    return (h, w) if rot == 2 else (w, h)
+    return (w, h) if is_quarter_turn(rot) else (h, w)
 
 
 def round_trip(w, h, rot, wpt=1):

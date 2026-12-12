@@ -2179,3 +2179,32 @@ A load reads the surface coordinate that the store wrote, so on both sides the s
 Changing the one operand makes rotation 4 round trip, and it also makes rotation 4 equal to rotation 1 in both directions. That is the interesting part of the finding: as written, the rotation table has three distinct quarter-turn behaviours and one value that is either a fourth behaviour with a broken load or a duplicate of the first. Nothing in this repository decides which; the kernel's `rotate_surface` defines the mode, and the shader is written to match it.
 
 So the shader is not changed here. What changed is that the defect is now a check with a strict mode, so a build that wants it enforced exits non-zero, and anyone using rotation 4 for a load direction has a named failure instead of a mirrored picture.
+## Mode 0 is a trap with a guard, not a live bug
+
+```
+modes named in the sibling patches: 0 (4 times), 3 (8 times)
+rot 0 store extent 2688x1216 mapping 1216x2688 WRITES PAST THE ALLOCATION
+rot 0 load  extent 2688x1216 mapping 1216x2688 WRITES PAST THE ALLOCATION
+rot 3 store extent 1216x2688 mapping 1216x2688 fits
+rot 3 load  extent 1216x2688 mapping 1216x2688 fits
+mode 0 is named 4 time(s), and a plan is built only when the descriptor rotation is not 0: g1-adrenometal-nx789j.patch
+```
+
+The mapping treats zero like a quarter turn: stored column becomes `h-1-y`, stored row becomes `x`. The extent the Rust side allocates for zero is the unrotated one, 2688 by 1216, while the mapping touches 1216 by 2688. That is 1472 rows past the end of the plane, a factor of 2.2.
+
+And zero is named four times in the sibling tree, so the overflow is not hypothetical in the text. It is unreachable in the code because of one line:
+
+```rust
+if descriptor.rotation != 0 {
+    let plan = crate::rotation::plan_rotated_surface(...)?;
+    let mut twin_desc = descriptor.clone();
+    twin_desc.rotation = 0;      // the twin is a plain texture, not a second rotation
+```
+
+Zero is the descriptor saying the surface is not rotated, so no plan is built and the kernel is never dispatched. The zero on the twin is the same statement for the destination: it must not be rotated twice. The guard is the contract, and the mapping's behaviour at zero is the price of removing it.
+
+## The reference was wrong before the finding could appear
+
+The Python reference decided the stored shape with `(h, w) if rot == 2 else (w, h)`, which makes every value except two a quarter turn, including zero. The Rust side uses `is_quarter_turn(rotation)`, which is one, three and four. The two disagreed only at zero, so the disagreement never showed in a grid that ran one to four. With the reference corrected to the same predicate, the extent judge still reports four shapes and no mismatch, and the mode judge can now see the overflow.
+
+Two lessons, both already paid for once. A reference that is right for the cases under test and wrong for the neighbouring case is still wrong. And a finding that needs two files to disagree will not appear while one of them is the thing being trusted.
