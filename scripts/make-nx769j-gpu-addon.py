@@ -3,6 +3,7 @@
 that lets AMFI run it.
 
   make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT [--clients NAME,...]
+  make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT --vktest-only SIGNED_DIR
 
 The addon is UniXNU's NGPUADD2 file (scripts/make-gpu-addon.py layout: "NGPUADD2", u32 count, u32 0, u64 total bytes; per file
 u32 path bytes with its NUL, u32 mode, u64 size, u64 compressed size, the path padded to 8, the zlib stream padded to 8). The
@@ -15,11 +16,11 @@ kernel (zzy-native-gpu-addon-mount, boot-arg sheng-gpu-addon=1) writes each file
 
 TRUST_OUT is TRUST_IN (the owner trust bundle the payload already uses) with one more version-2 module holding the CDHashes of
 the four executables (UniXNU scripts/trust-append-module.py layout)."""
+import argparse
 import plistlib
 import re
 import struct
 import subprocess
-import sys
 import uuid
 import zlib
 from pathlib import Path
@@ -37,16 +38,13 @@ def cdhash(path):
     return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
 
 
-def main():
-    args = sys.argv[1:]
-    clients = 'vktest,mtltest'
-    if '--clients' in args:
-        at = args.index('--clients')
-        clients = args[at + 1]
-        del args[at:at + 2]
-    if len(args) != 3:
-        sys.exit(__doc__)
-    trust_in, addon_out, trust_out = (Path(a) for a in args)
+def inline(name, mode, data):
+    encoded = name.encode() + b'\0'
+    packed = zlib.compress(data, 9)
+    return struct.pack('<IIQQ', len(encoded), mode, len(data), len(packed)) + pad(encoded) + pad(packed)
+
+
+def metal_files(clients):
     missing = [p for p in ('backboardd', 'SpringBoard') if p not in clients.split(',')]
     if missing:
         print('clients list leaves %s without a device: the system boots and every window is composed '
@@ -56,7 +54,7 @@ def main():
     executables = [bundle / 'NativeAdrenoMetal', bundle / 'libvulkan_freedreno.dylib', OUT / 'vktest', OUT / 'mtltest']
     for path in executables + [bundle / 'Info.plist']:
         if not path.is_file():
-            sys.exit(f'missing {path}: run scripts/build-nx769j-metal.sh first')
+            raise SystemExit(f'missing {path}: run scripts/build-nx769j-metal.sh first')
     files = [
         ('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', 0o755, executables[0]),
         ('addons/NativeAdrenoMetal.bundle/Info.plist', 0o644, bundle / 'Info.plist'),
@@ -66,15 +64,7 @@ def main():
     ]
     body = b''
     for name, mode, path in files:
-        data = path.read_bytes()
-        encoded = name.encode() + b'\0'
-        packed = zlib.compress(data, 9)
-        body += struct.pack('<IIQQ', len(encoded), mode, len(data), len(packed)) + pad(encoded) + pad(packed)
-    def inline(name, mode, data):
-        encoded = name.encode() + b'\0'
-        packed = zlib.compress(data, 9)
-        return struct.pack('<IIQQ', len(encoded), mode, len(data), len(packed)) + pad(encoded) + pad(packed)
-
+        body += inline(name, mode, path.read_bytes())
     body += inline('addons/NativeAdrenoMetal.clients', 0o644, (clients.replace(',', '\n') + '\n').encode())
     # The package carries its own description so a later reader can tell what it was built with
     # without the build log.
@@ -82,6 +72,39 @@ def main():
                    ('format NGPUADD2\nbundle NativeAdrenoMetal\nclients %s\ncompositor %s\n'
                     % (clients, 'missing' if missing else 'present')).encode())
     count = len(files) + 2
+    return body, count, executables
+
+
+def vulkan_files(directory):
+    client = directory / 'vktest'
+    library = directory / 'libvulkan_freedreno.dylib'
+    for binary in (client, library):
+        subprocess.run(['codesign', '--verify', '--strict', str(binary)], check=True)
+    label = 'org.unixnu.nx769j.vktest'
+    job = plistlib.dumps(dict(Label=label, ProgramArguments=['/private/var/ngpu/bin/vktest'],
+                              RunAtLoad=True, UserName='mobile', StandardOutPath='/dev/console',
+                              StandardErrorPath='/dev/console'))
+    entries = [('bin/vktest', 0o755, client.read_bytes()),
+               ('lib/libvulkan_freedreno.dylib', 0o755, library.read_bytes()),
+               (f'daemons/{label}.plist', 0o644, job)]
+    return b''.join(inline(*entry) for entry in entries), len(entries), [client, library]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('trust_in', type=Path)
+    parser.add_argument('addon_out', type=Path)
+    parser.add_argument('trust_out', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    clients = 'vktest,mtltest'
+    mode.add_argument('--clients', default=clients)
+    mode.add_argument('--vktest-only', type=Path, metavar='SIGNED_DIR')
+    args = parser.parse_args()
+    trust_in, addon_out, trust_out = args.trust_in, args.addon_out, args.trust_out
+    if args.vktest_only is None:
+        body, count, executables = metal_files(args.clients)
+    else:
+        body, count, executables = vulkan_files(args.vktest_only)
     Path(addon_out).write_bytes(b'NGPUADD2' + struct.pack('<IIQ', count, 0, 24 + len(body)) + body)
 
     data = trust_in.read_bytes()

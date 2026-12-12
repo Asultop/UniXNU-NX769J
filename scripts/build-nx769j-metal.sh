@@ -11,7 +11,7 @@
 #   .cache/gpu-user/AdrenoPM4            UniXNU kits/AdrenoPM4 at 445f8fe6d115738352b9d78dc70af6d61aa7f62f
 #   .cache/gpu-user/NativeMobileDisplay  NativeGOPWire.h of UniXNU drivers/GopFramebuffer at 8666a9950c9699b368931d18cac92c0fdb2ce9c0
 #   $UNIXNU/.cache/mesa-work             Mesa 85fda3b with UniXNU's patches (Vulkan headers)
-#   $UNIXNU/build/mesa-tu-ios16          Turnip from UniXNU scripts/build-turnip-darwin.py --target ios16
+#   $UNIXNU/build/mesa-tu-ios16          Turnip built with patches/unixnu/turnip-ios16-target.patch (package/gpu/README.md)
 #   $UNIXNU/drivers/Adreno740            NativeAdrenoABI.h (version 2, what the kernel's NativeAdrenoPublish serves)
 #
 #   scripts/build-nx769j-metal.sh [UNIXNU]
@@ -128,48 +128,9 @@ TU=$OUT/libvulkan_freedreno.dylib
 cp "$U/build/mesa-tu-ios16/src/freedreno/vulkan/libvulkan_freedreno.dylib" "$TU"
 install_name_tool -id /usr/lib/libvulkan_freedreno.dylib "$TU"
 xcrun strip -x "$TU"
-glslangValidator -V --target-env vulkan1.1 --vn fill_spv -o "$B/fill_spv.h" "$TP/vktest/fill.comp" > /dev/null
-glslangValidator -V --target-env vulkan1.1 --vn tri_vert_spv -o "$B/tri_vert_spv.h" "$TP/vktest/tri.vert" > /dev/null
-glslangValidator -V --target-env vulkan1.1 --vn tri_frag_spv -o "$B/tri_frag_spv.h" "$TP/vktest/tri.frag" > /dev/null
-# NX769J: Turnip inside the plugin bundle (/usr/lib is on the sealed system volume), mtltest from the GPU addon, and extra
-# TU_DEBUG flags from the boot-arg nx769j-tudebug=<csv> so a Turnip debug flag can be tried without rebuilding the userland.
-python3 - "$TP/vktest/vktest.c" "$B/vktest.c" <<'PY'
-import sys
-s = open(sys.argv[1]).read()
-s = s.replace('#define DRIVER "/usr/lib/libvulkan_freedreno.dylib"',
-              '#define DRIVER "/System/Library/Extensions/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib"')
-s = s.replace('#define MTLTEST "/usr/libexec/mtltest"', '#define MTLTEST "/private/var/ngpu/bin/mtltest"')
-old = '\tsetenv("TU_DEBUG", "sysmem,nocb", 1);     /* no GMEM binning, no concurrent binning yet */'
-new = ('\t{\n'
-       '\t\tchar td[256] = "sysmem,nocb";   /* no GMEM binning, no concurrent binning yet */\n'
-       '\t\tconst char *extra = strstr(args, "nx769j-tudebug=");\n'
-       '\t\tif (extra) {\n'
-       '\t\t\textra += sizeof("nx769j-tudebug=") - 1;\n'
-       '\t\t\tsize_t k = strlen(td); td[k++] = \',\';\n'
-       '\t\t\twhile (*extra && *extra != \' \' && k < sizeof(td) - 1) td[k++] = *extra++;\n'
-       '\t\t\ttd[k] = 0;\n'
-       '\t\t}\n'
-       '\t\tsetenv("TU_DEBUG", td, 1);\n'
-       '\t\tsay("VKTEST: TU_DEBUG=%s", td);\n'
-       '\t}')
-assert s.count(old) == 1, 'TU_DEBUG anchor not found'
-open(sys.argv[2], 'w').write(s.replace(old, new))
-PY
-grep -q 'NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib' "$B/vktest.c" && grep -q 'ngpu/bin/mtltest' "$B/vktest.c" && grep -q 'nx769j-tudebug' "$B/vktest.c"
-xcrun clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -I "$U/.cache/mesa-work/include" -I "$B" \
-	"$B/vktest.c" -o "$OUT/vktest"
-# The test programs open the accelerator's user client: the grant UniXNU's probe daemon carries (adrenoprobed-entitlements).
-cat > "$B/test-entitlements.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>com.apple.private.security.no-container</key><true/>
-<key>com.apple.security.iokit-user-client-class</key><array><string>AGXDeviceUserClient</string></array>
-</dict></plist>
-PLIST
+bash "$D/scripts/build-nx769j-vktest.sh" "$U/.cache/mesa-work/include" "$OUT"
 cp "$TU" "$BUNDLE/libvulkan_freedreno.dylib"
 codesign -s - -f --pagesize 4096 "$TU" "$BUNDLE/libvulkan_freedreno.dylib"
-codesign -s - -f --pagesize 4096 --entitlements "$B/test-entitlements.plist" "$OUT/vktest"
 
 if xcrun -sdk iphoneos metal -v > /dev/null 2>&1; then
 	echo "== mtltest"

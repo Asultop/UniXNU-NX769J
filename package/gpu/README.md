@@ -1,11 +1,5 @@
 # GPU
 
-The hardware observations below are transcribed from the reference repository
-`UniXNU-NX769J` at commit `841a86ace1caa36c0528fbf6133df36acc41b516`. This
-checkout contains the corresponding source, but has not been built or run on an
-NX769J device. Treat those observations as reference-port findings, not evidence
-for the current branch.
-
 Adreno 750 (`qcom,adreno-43051401`, gen7_9_1) bring-up on SM8650. The code runs in the kernel because the minimal UEFI
 firmware has none of the vendor clock, RPMh or SCM drivers that houji's handoff path relies on.
 
@@ -56,7 +50,39 @@ firmware has none of the vendor clock, RPMh or SCM drivers that houji's handoff 
 The GPU userland (iOS 16 Turnip, the `NativeAdrenoMetal` plugin, `vktest`, `mtltest`) is built on a Mac by
 `scripts/build-nx769j-metal.sh` and packed by `scripts/make-nx769j-gpu-addon.py`; see `third_party/data-a-live`.
 
-## Status and known issues
+## Standalone Vulkan probe for iOS 16.5 (20F66)
+
+The mode 11 kernel uses Adreno740 `c6cb924f630e3ce5e173192e29b132400fe9f828`.
+Build Turnip in a separate UniXNU checkout at `b04f131da9151182dbb26ce4e638fa8acc2933ac`.
+Its 26 Mesa patches target `85fda3b36405bcaea8bffc64aa4f2651dc90770d`.
+Use the kernel build's `tree/build/nx769j-gpu/adreno740/NativeAdrenoABI.h` to verify the user client ABI.
+
+In that checkout, prepare `.cache/mesa-work` at the pinned revision with the ordered `patches` in
+`scripts/data/adreno-compiler-inputs.json`. Install `scripts/requirements-adreno-compiler.txt` into
+`.cache/mesa-venv`. The build also needs the iPhoneOS SDK, Ninja, glslangValidator and Bison 3.7 or later.
+Set `BOARD` to this board checkout, `KERNEL_ABI` to the kernel's header, `SIGNED_DIR` to an output directory,
+and `TRUST_IN` to the 20F66 payload trust bundle. Run on macOS from the matched UniXNU checkout.
+
+```sh
+cmp "$KERNEL_ABI" drivers/Adreno740/NativeAdrenoABI.h
+git apply "$BOARD/patches/unixnu/turnip-ios16-target.patch"
+python3 scripts/build-turnip-darwin.py --target ios16 --configure-only
+ninja -C build/mesa-tu-ios16 src/freedreno/vulkan/libvulkan_freedreno.dylib
+bash "$BOARD/scripts/build-nx769j-vktest.sh" --direct .cache/mesa-work/include "$SIGNED_DIR"
+cp build/mesa-tu-ios16/src/freedreno/vulkan/libvulkan_freedreno.dylib "$SIGNED_DIR/"
+codesign -f -s - --pagesize 4096 "$SIGNED_DIR/libvulkan_freedreno.dylib"
+python3 "$BOARD/scripts/make-nx769j-gpu-addon.py" "$TRUST_IN" kernel.macho.gpuaddon kernel.macho.trustcache --vktest-only "$SIGNED_DIR"
+```
+
+The payload uses `sheng-gpu-addon=1`, a `GpuAddon` memory-map entry and `data-persist=0`.
+The one-shot job requests `mobile` and runs `/private/var/ngpu/bin/vktest`. The client opens
+`NativeAdrenoGpuPublished` with type 0 and loads the library from `/private/var/ngpu/lib`.
+Capture `VKTEST:` on CDC to follow device enumeration, buffer update, image clear, compute and draw.
+
+## Reference port results
+
+The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
+
 
 On the device Turnip enumerates the Adreno 750 and client connections work. **Image clear and compute dispatch render
 correctly** (`vktest` part 3 and part 4, 0 of 4096 words wrong). Two things do not work yet:
