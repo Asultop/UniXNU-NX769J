@@ -1227,3 +1227,18 @@ and worth knowing before the next rebuild.
 Nothing here is a hardware result. The image is new and the phone has not run it, so the
 CP still stands where the last capture left it: stopped inside CP_ME_INIT with the read
 pointer at zero.
+
+## One reading answers whether the CP moved
+
+The stall has a shape that makes the next capture cheap to judge. The engine is enabled, the
+ring is attached, and the packet at the stop point is the initialisation packet, so two
+readings from one line decide it: a read pointer that is no longer zero, or a stop opcode
+that is no longer 48.
+
+Scripts/nx769j-cp-crossing.py prints one of three verdicts. Crossed, when either reading
+shows movement; stopped at CP_ME_INIT, when the opcode is 48 and the read pointer is zero;
+and no evidence, when the capture carries no execution line at all.
+
+The third verdict is the one that matters for the stored captures. The only capture kept in
+the tree reports no evidence, which is true and says nothing about the phone: a session that
+never reached the GPU path cannot answer a GPU question.

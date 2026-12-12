@@ -37,6 +37,7 @@ CHECKS = [
     ('bundle plan', ['nx769j-metal-bundle-plan.py', '--selftest']),
     ('aperture scope', ['nx769j-aperture-scope.py', '--selftest']),
     ('cp start', ['nx769j-cp-start.py', '--selftest']),
+    ('cp crossing', ['nx769j-cp-crossing.py', '--selftest']),
     ('cp fault', ['nx769j-cp-fault.py', '--selftest']),
     ('buffer mapping', ['nx769j-buffer-mapping.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
