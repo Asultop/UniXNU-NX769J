@@ -390,3 +390,22 @@ The programmer lives two directories deeper than the flash tool:
 ```
 Firmware/Firmware/prog_ufs_firehose_sm8650_ddr.elf    1553396 bytes
 ```
+
+## The window is taken by listening, not by resetting
+
+Every packet is answered with silence once the one HELLO of a power state has been consumed,
+at 115200 and at 460800, 921600, 38400 and 57600, and firehose XML gets the same nothing. So
+the client defaults to writing nothing at all: it opens the port and waits for the HELLO the
+device sends on its own after enumeration, then echoes it, serves the programmer and closes the
+run by configuring the firehose session and printing the answer.
+
+```
+python scripts/nx769j-edl-sahara.py --port COM10 --listen-seconds 20 --programmer
+    Firmware/Firmware/prog_ufs_firehose_sm8650_ddr.elf
+no hello within 12 second(s)
+```
+
+Reset is now opt in, because resetting a device that has already lost its HELLO gains nothing
+and resetting one that is about to send it can lose the window. The selftest also pins the
+quiet case: a device that never asks for anything is reported as not accepted, and the
+configure step survives a device that answers nothing.
