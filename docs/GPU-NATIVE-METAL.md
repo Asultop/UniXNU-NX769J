@@ -566,6 +566,27 @@ anything. It is recorded because it is a difference from the catalog that a
 comparison can prove, and because the next reader of that table deserves to know
 which entry is the span.
 
+**The packet that starts the CP.** Nothing runs until the CP consumes CP_ME_INIT, so the two
+streams are compared word for word instead of by reading. Reduced to the same symbols both
+sides are identical:
+
+```
+port   0x17/1  BIT27
+port   0x48/7  331 3 536870912 2 PWRUP_LO PWRUP_HI BIT31
+linux  0x17/1  BIT27
+linux  0x48/7  331 3 536870912 2 PWRUP_LO PWRUP_HI BIT31
+```
+
+331 is BIT(0)|BIT(1)|BIT(3)|BIT(6)|BIT(8), the a7xx mask, and the trailing BIT(31) tells the CP
+to read the power-up list. So the stall is not in this packet, not in CP_THREAD_CONTROL and
+not in the list address: whatever stops the CP sits before the ring is consumed or after this
+command was rejected.
+
+The comparison also caught its own two mistakes. The port first looked one bit ahead of the
+source because the parser read only the or-ed mask bits and missed the assigned first one, and
+the port side wrote BIT31 as 1u<<31, which the comparer had to learn to read. A difference
+that a parser invents is worth as much attention as one the code invents.
+
 **M2, where the CP stopped.** Read `CP_INTERRUPT_STATUS` as a full word, `CP_HW_FAULT`, the
 protection register at 0x824, `CP_SQE_STAT_ADDR` set to 1 followed by `CP_SQE_STAT_DATA` (the
 offending opcode), `CP_RB_RPTR` and `CP_RB_WPTR`, and the memptr pair. Evidence: whether the CP
