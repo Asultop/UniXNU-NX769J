@@ -40,6 +40,32 @@ def identity(path):
     }
 
 
+def packet(command, body=b''):
+    """The Sahara framing: a command word and a length that includes the header."""
+    import struct
+    return struct.pack('<II', command, 8 + len(body)) + body
+
+
+def probe(link, seconds=3.0):
+    """Ask the device at each layer it could answer on, counting what comes back."""
+    import time
+    def hear():
+        end = time.time() + seconds
+        heard = b''
+        while time.time() < end:
+            chunk = link.read(64)
+            if chunk:
+                heard += chunk
+        return len(heard)
+    result = {}
+    result['listen'] = hear()
+    link.write(packet(7))
+    result['after reset'] = hear()
+    link.write(b'<configure MemoryName="ufs" Verbose="0" AlwaysValidate="0" '
+              b'MaxPayloadSizeToTargetInBytes="1048576" ZlpAwareHost="1" />')
+    result['after configure'] = hear()
+    return result
+
 def judge(found, known, ident, port=PORT):
     """Each fact on its own line, because they fail for different reasons."""
     rows = []
@@ -79,6 +105,22 @@ def selftest():
     failed = [what for what, ok, _ in rows if not ok]
     assert failed == ['COM10 is enumerated', 'it is a Qualcomm download port', 'the programmer is readable'], failed
     assert judge(None, None, ident)[0][0] == 'pyserial is installed'
+    class Quiet:
+        """A device that says nothing, which is the state this round measured."""
+        def __init__(self):
+            self.written = b''
+        def read(self, count):
+            return b''
+        def write(self, data):
+            self.written += data
+            return len(data)
+
+    quiet = Quiet()
+    heard = probe(quiet, 0.01)
+    assert set(heard) == {'listen', 'after reset', 'after configure'}, heard
+    assert sum(heard.values()) == 0, heard
+    assert quiet.written.startswith(packet(7)), quiet.written[:8]
+    assert b'<configure' in quiet.written
     print('selftest ok')
 
 
@@ -86,9 +128,24 @@ def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--selftest', action='store_true')
     ap.add_argument('--port', default=PORT)
+    ap.add_argument('--probe', action='store_true')
+    ap.add_argument('--seconds', type=float, default=3.0)
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
+        return 0
+    if args.probe:
+        import serial
+        link = serial.Serial(args.port, 115200, timeout=0.5)
+        try:
+            heard = probe(link, args.seconds)
+        finally:
+            link.close()
+        silent = 0
+        for layer, count in heard.items():
+            print('%-18s %s' % (layer, '%d byte(s)' % count if count else 'silent'))
+            silent += 0 if count else 1
+        print('%d layer(s), %d silent' % (len(heard), silent))
         return 0
     known = ports()
     rows = judge(None, known, identity(PROGRAMMER), args.port)

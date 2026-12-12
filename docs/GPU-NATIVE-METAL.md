@@ -2451,3 +2451,28 @@ its hash is pinned here              ok   01e4f38fd9ffff20
 The programmer is identified from its own header rather than its filename, because the file is chosen by a path that a tool wrote: an ELF magic, a 32-bit class and little-endian byte order are what the Sahara client needs to serve it, and the hash is what makes a second attempt comparable to the first.
 
 The judge reports the port and the port type separately for the same reason: a serial port at that name that is not `05C6:9008` would be a Bluetooth link, and treating it as a download port would produce a handshake timeout that looks like a dead phone.
+## Three layers, measured in one command
+
+The phone sits in EDL and says nothing. Rather than re-derive that every round, the state is now one command:
+
+```
+listen             silent
+after reset        silent
+after configure    silent
+3 layer(s), 3 silent
+```
+
+Each layer is a place the device could answer and does not. Listening covers the bootrom announcing itself. The Sahara reset covers the case where it is waiting to be re-armed by the host. The configure request covers the case where the programmer already loaded and it is waiting for XML. All three wrote nothing to flash: a listen, a five-byte reset packet, and a configure string.
+
+The firehose client agreed, in its own words: it reached the point of sending a read request and got an empty response after ten seconds, which is a timeout rather than a refusal. That distinction matters, because `read refused:` with nothing after the colon reads like the device said no, and what happened is that it said nothing.
+
+Two host-side routes were tried and are now closed with evidence rather than memory. `fastboot devices` is empty, so the download port is not a fastboot interface. Restarting the device node is refused:
+
+```
+pnputil /restart-device "USB\VID_05C6&PID_9008\7&2E3FCB7B&0&2"
+无法重新启动设备: 拒绝访问
+```
+
+which is the same missing administrator token seen before, and the reason no software re-enumeration can substitute for the physical power cycle.
+
+The port itself opens and its modem lines all read low, which is normal for a download interface and is not the phone being absent: the device node is present under `USB\VID_05C6&PID_9008`, the port opens, and writes are accepted. What is absent is the answer.
