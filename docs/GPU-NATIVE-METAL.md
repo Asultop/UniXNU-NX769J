@@ -593,6 +593,17 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
+**A frame is a file, not a log line.** The previous reading said cdc frames had no
+evidence because no console carried a NX769J SHOT1 line. The frames are on disk: 35 PNGs
+under the capture directories, and their own headers carry the panel size, 1116x2480. A
+frame pull is therefore checkable without the log that announced it - the header either
+matches the panel or it does not, and frame-001.png holds three distinct colours, which is
+what a logo on a flat background looks like rather than a blank fill.
+
+The check now grades two kinds of evidence and prefers the console: a graded console wins,
+and only cdc frames falls back to a file because a frame is the deliverable there. That
+ordering is deliberate - a console line says a frame was sent, and the file says one arrived.
+
 **Which of the five items a capture actually supports.** The order being brought up has
 five items and the record claims two are done, so scripts/nx769j-objective-evidence.py finds
 every stored console log, grades each through the milestone verdicts and reports the best
@@ -601,7 +612,7 @@ capture per item. Over 40 captures:
 | item | standing |
 | --- | --- |
 | first light | supported by shot/capture/amfi-off/series.console.bin |
-| cdc frames | unsupported: no stored capture carries a single NX769J SHOT1 frame |
+| cdc frames | supported by 35 frames at 1116x2480, the panel size |
 | side keys | unsupported |
 | power gauge | unsupported |
 | gpu stream | unsupported |

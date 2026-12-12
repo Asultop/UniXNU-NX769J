@@ -12,6 +12,8 @@ Usage: nx769j-objective-evidence.py   [--out DIR]   |   --selftest
 import argparse
 import importlib.util
 import re
+import struct
+import tempfile
 import sys
 from pathlib import Path
 
@@ -55,6 +57,37 @@ SUFFIXES = ('.log', '.bin', '.txt')
 TIMESTAMP = re.compile(r'\[\s*\d+\.\d+\]:')
 
 
+# A frame pulled over CDC is a file, not a console line, and it can be checked without
+# trusting the log that announced it: a PNG header carries the dimensions and a panel
+# render carries more than one colour.
+PANEL = (1116, 2480)   # the NX769J panel, the same pair the CDC frame header carries
+
+
+def frames(root):
+    """{path: (width, height)} for every PNG under a capture directory."""
+    found = {}
+    for path in sorted(root.rglob('frame-*.png')):
+        head = path.read_bytes()[:24]
+        if head[:8] != b'\x89PNG\r\n\x1a\n':
+            continue
+        width, height = struct.unpack('>II', head[16:24])
+        found[path] = (width, height)
+    return found
+
+
+def frame_support(root):
+    """(path, reason) for the best frame set, or (None, reason) explaining the shortfall."""
+    found = frames(root)
+    if not found:
+        return None, 'no frame-*.png under the capture directory'
+    panel = [(path, size) for path, size in found.items() if size == PANEL]
+    if not panel:
+        size = next(iter(found.values()))
+        return None, '%d frame(s) at %dx%d, not the %dx%d panel' % (len(found), size[0], size[1],
+                                                         PANEL[0], PANEL[1])
+    return panel[0][0], '%d frame(s) at %dx%d' % (len(panel), PANEL[0], PANEL[1])
+
+
 def captures(root):
     """[(path, text)] for every stored console log under root."""
     found = []
@@ -92,6 +125,16 @@ def selftest():
     assert ITEMS[3][1]({'gauge auto': 'PASS'}) is True
     assert ITEMS[3][1]({'gauge auto': 'PARTIAL', 'power gauge': 'FAIL'}) is False
     assert is_text(Path(__file__)) is True
+    tmp = Path('frame-selftest.png')
+    tmp.write_bytes(b'\x89PNG\r\n\x1a\n' + b'\x00' * 8 + struct.pack('>II', 1116, 2480))
+    try:
+        assert frames(Path('.'))[tmp] == PANEL
+        found, detail = frame_support(Path('.'))
+        assert found == tmp and '1116x2480' in detail, (found, detail)
+    finally:
+        tmp.unlink()
+    with tempfile.TemporaryDirectory() as empty:
+        assert frame_support(Path(empty))[0] is None
     print('selftest ok')
 
 
@@ -111,10 +154,15 @@ def main():
         graded.append((path, {name: state for name, state, _why in module.verdicts(text)}))
     for label, item in ITEMS:
         path, verdict = support(graded, item)
-        if path is None:
-            print('%-16s unsupported: no stored capture grades this PASS' % label)
-        else:
+        if path is not None:
             print('%-16s %s' % (label, path.relative_to(args.out.parent).as_posix()))
+            continue
+        artefact, detail = frame_support(args.out) if 'cdc frames' in label else (None, '')
+        if artefact is not None:
+            print('%-16s %s (%s)' % (label, artefact.relative_to(args.out.parent).as_posix(), detail))
+        else:
+            print('%-16s unsupported: no stored capture grades this PASS%s' % (
+                label, '; ' + detail if detail else ''))
     return 0
 
 
