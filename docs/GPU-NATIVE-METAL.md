@@ -1095,3 +1095,25 @@ The milestone had no row for it, so this capture read as a list of unrelated fai
 one now: a panic anywhere outranks a UI that appeared before it, the row reports the code,
 and userland lines are what make it a pass rather than a banner.
 
+## The aperture question is closed: a plain GRAS write lands
+
+Two questions turned out to be one. The port writes GRAS_NC_MODE_CNTL once inside a loop
+that selects a pipe through CP_APERTURE_CNTL_HOST, and once more as an ordinary entry in
+the power-up register list; and CP_APERTURE_CNTL_HOST is the one write the pinned driver
+never makes.
+
+The driver answers both. Its only aperture encoding is the triplet form of the third list
+in the preemption save buffer, built by a7xx_patch_pwrup_reglist, where the CP has to
+restore virtualised perfcounter registers for a pipe. The driver mentions the aperture
+control register zero times and writes registers plainly in 104 places.
+
+```
+triplet sites              1
+inside                     ['a7xx_patch_pwrup_reglist']
+aperture register mentions 0
+plain write sites          104
+```
+
+So a plain write to a GRAS register lands, and the appended power-up entry is the write
+that matters. The gated loop is a second, redundant write of the same register and is not
+the reason the command processor stalls.
