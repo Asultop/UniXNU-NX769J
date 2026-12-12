@@ -2233,3 +2233,47 @@ The selftest guards the alarm from the other side: it asserts that rotation four
 selftest ok
 strict exit: 0
 ```
+## Conflict counts measured revisions, not survival
+
+Sorting the twenty-two rebuilt files by conflict count puts a four-line header first, because twenty-one conflicting lines on four lines of text is not a small file, it is a file replaced twenty-one times. The count says how often a patch series touched something. It does not say whether a file came out the other end.
+
+Five structural facts do better, each one cheap and each one checked against a fixture:
+
+```
+starts    the first non-empty line opens a file, not a block
+closes    the last line closes and the brackets balance
+balanced  no prefix of the file closes more than it opens
+repeats   no run of three identical consecutive lines
+distinct  no name is declared twice
+```
+
+```
+22 file(s), 3 importable, 17 fragment(s), 2 not judged
+```
+
+Two of the files that pass the first four fail the fifth, and that is the finding:
+
+```
+NativeBridgeMetalFrontend.h   11 decl(s), duplicates native_bridge_metal_set_surface_note x4,
+                                        native_bridge_metal_set_lost_reason x4,
+                                        native_bridge_metal_set_host_touch x3
+bridge/NativeMetalObjects.h   10 decl(s), duplicates nmb_set_surface_note x3,
+                                        nmb_buffer_new_no_copy_surface x3,
+                                        nmb_buffer_host_alias x3
+```
+
+Both are several revisions of one header in one file. Each revision is legal C. Together they are not a file, and the declaration that exists in one revision only is the tell.
+
+The same criterion checks something already landed and passes it for the right reason:
+
+```
+rebuilt shaders/rotate_surface.ll define count: 3
+landed  shaders/rotate_surface.ll define count: 1
+rebuilt 348 lines, landed 116 lines
+```
+
+The rebuild concatenated three revisions of the kernel. What is in the tree is one of them, so the import step collapsed it and the structural judge agrees with the artifact rather than with the rebuild.
+
+An earlier version of this criterion counted any `name(` at line start and flagged the rotation module, which compiles and passes eighteen tests. A call is not a declaration. The fixtures now pin that: `fn f(){ f(); f(); }` is one function used twice, and `Err(e)` on two lines is not a duplicate declaration.
+
+The honest limit: a file can pass all five and still be wrong inside a conflicted hunk. What the score answers is whether the text is a file at all, which is the question that decides whether importing it is worth anything.
