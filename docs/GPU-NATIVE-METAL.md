@@ -2514,3 +2514,16 @@ A field decoded and dropped is invisible in a boot: the battery appears, the per
 The judge took four corrections before it could say that, and each was the same mistake in a different place. It matched a publish call on the same line as the field, so a call whose argument sits on the next line looked unpublished. It then tracked the local a field is read into, and published nothing because it had located the wrong function: the extern C `Nx769jBatteryReport` unwraps the state, and the method that publishes is `Nx769jBattery::report`. It chose the first publish marker in the file, which is a wrapper definition rather than a call site. And it counted a brace-balanced body from a point after the opening brace, which returned a fragment.
 
 A judge that reports eleven dead fields in a driver that publishes eleven derived ones is not finding a bug, it is failing to read. The fixtures now pin the two shapes that mattered: a field read into a local and published from the local, and a field whose publish call spans lines.
+## Two copies of the programmer are the same bytes, and COM10 needs its extended name
+
+```
+prog_ufs_firehose_sm8650_ddr.elf   1553396  01e4f38fd9ffff20
+firehose.elf                       1553396  01e4f38fd9ffff20
+7 check(s), 0 gap(s)
+```
+
+The vendor tree carries the programmer twice, once beside the firmware and once inside the flash tool. They are byte identical, so the flasher's path is a preference and not a different upload: the device receives the same 1553396 bytes either way. `nx769j-edl-ready.py` now compares the two hashes instead of assuming it, because two files with one name and different bytes would be the kind of thing that shows up as a build that works only from one directory.
+
+The uncommitted change in `nx769j-flash-boot.py` was the port name. Both vendor tools take a bare COM name and pass it to `CreateFile`, which resolves a single digit and fails for two, so `COM10` has to arrive as `\\.\COM10`. The tools report that failure as a port that could not be opened, which reads exactly like a device that stopped answering, and it cost a round of chasing the phone instead of the string.
+
+`scripts/nx769j-sahara.py` passes its own selftest and predates the EDL client that is now maintained; it is committed so a passing harness stops sitting outside version control. The two vendor logs moved under `out/sahara-attempts/`, where the scratch tree keeps evidence without cluttering the root.

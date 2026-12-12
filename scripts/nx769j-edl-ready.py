@@ -14,6 +14,8 @@ ROOT = HERE.parent
 PORT = 'COM10'
 QDL = 'VID:PID=05C6:9008'
 PROGRAMMER = 'D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/prog_ufs_firehose_sm8650_ddr.elf'
+# The vendor flash tool ships its own copy under a different name; the two are compared, not assumed.
+TOOL_PROGRAMMER = 'D:/FastBOOT/NX769J/HyperOS4/Firmware/FlashTool/res/firehose.elf'
 
 
 def ports():
@@ -66,7 +68,15 @@ def probe(link, seconds=3.0):
     result['after configure'] = hear()
     return result
 
-def judge(found, known, ident, port=PORT):
+def same_as_tool(ident, tool):
+    """The vendor tool ships its own copy; whether it is the same bytes decides if the path matters."""
+    if not tool or 'sha256' not in tool or not ident or 'sha256' not in ident:
+        return None
+    return ('the flash tool copy is the same file', tool['sha256'] == ident['sha256'],
+            '%s vs %s' % (ident['sha256'][:16], tool['sha256'][:16]))
+
+
+def judge(found, known, ident, port=PORT, tool=None):
     """Each fact on its own line, because they fail for different reasons."""
     rows = []
     if known is None:
@@ -88,6 +98,9 @@ def judge(found, known, ident, port=PORT):
     rows.append(('it is a 32-bit little-endian ELF', ident['class'] == '32' and ident['endian'] == 'le',
                  '%s-bit %s' % (ident['class'], ident['endian'])))
     rows.append(('its hash is pinned here', True, ident['sha256'][:16]))
+    same = same_as_tool(ident, tool)
+    if same:
+        rows.append(same)
     return rows
 
 
@@ -95,6 +108,11 @@ def selftest():
     known = [('COM10', 'USB VID:PID=05C6:9008 SER= LOCATION=1-2.2')]
     ident = {'size': 1553396, 'class': '32', 'endian': 'le', 'sha256': '01e4f38f' * 8}
     rows = judge(None, known, ident)
+    # Two copies of a programmer are only interchangeable when the bytes match, so say so.
+    tool = {'sha256': 'a' * 64}
+    assert same_as_tool({'sha256': 'a' * 64}, tool)[1] is True
+    assert same_as_tool({'sha256': 'b' * 64}, tool)[1] is False
+    assert same_as_tool({'sha256': 'a' * 64}, None) is None
     assert all(ok for _, ok, _ in rows), rows
     # A port that is present but is not a download port has to be reported as such.
     other = [('COM10', 'BTHENUM\\{00001101}')]
@@ -148,7 +166,7 @@ def main(argv):
         print('%d layer(s), %d silent' % (len(heard), silent))
         return 0
     known = ports()
-    rows = judge(None, known, identity(PROGRAMMER), args.port)
+    rows = judge(None, known, identity(PROGRAMMER), args.port, identity(TOOL_PROGRAMMER))
     gaps = 0
     for what, ok, detail in rows:
         print('%-36s %-4s %s' % (what, 'ok' if ok else 'gap', detail))

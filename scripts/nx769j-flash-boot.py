@@ -16,11 +16,19 @@ import time
 from pathlib import Path
 
 TOOLS = Path('D:/FastBOOT/NX769J/HyperOS4/Firmware/FlashTool')
-PROGRAMMER = Path('D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/prog_ufs_firehose_sm8650_ddr.elf')
+PROGRAMMER = TOOLS / 'res' / 'firehose.elf'
 SECTOR = 112006
 LUN = 4
 SECTOR_BYTES = 4096
 
+
+def port_arg(name):
+    """The name the vendor tools can actually open.
+
+    Both take a bare COM name and pass it to CreateFile, which resolves a single-digit name
+    and fails for two digits: COM10 needs the extended form. The tools report that as a
+    port that could not be opened, which reads like a vanished device."""
+    return "\\\\.\\" + name
 
 def port_9008():
     from serial.tools import list_ports
@@ -61,6 +69,26 @@ def run(args, label):
     return done.returncode == 0
 
 
+def run_capture(args, label):
+
+    print('$ %s' % ' '.join(args), flush=True)
+
+    done = subprocess.run(args, capture_output=True, text=True, timeout=180)
+
+    text = (done.stdout or '') + (done.stderr or '')
+
+    for line in text.splitlines()[-6:]:
+
+        print('  %s' % line, flush=True)
+
+    print('  %s exit %d' % (label, done.returncode), flush=True)
+
+    return done.returncode == 0, text
+
+
+
+
+
 def selftest():
     assert port_9008() is None or port_9008().startswith('COM')
     assert SECTOR * SECTOR_BYTES == 112006 * 4096
@@ -89,41 +117,92 @@ def main():
     # was taken, and only a retry tells those apart.
     deadline = time.time() + args.wait
     port = None
+
     while True:
+
         port = port_9008()
+
         if not port:
+
             if time.time() >= deadline:
+
                 print('no 9008 port appeared')
+
                 return 3
-            time.sleep(1)
+
+            time.sleep(0.3)
+
             continue
+
         print('9008 on %s (%s)' % (port, hwid_9008()), flush=True)
-        time.sleep(0.4)
+
+        time.sleep(0.1)
+
         if port_9008() != port:
+
             print('  the port went away before the programmer could use it', flush=True)
-            time.sleep(1)
+
+            time.sleep(0.5)
+
             continue
+
         if args.dry_run:
+
             print('dry run: would upload %s and write %s' % (PROGRAMMER.name, image.name if image else 'no image'))
+
             return 0
-        if run([str(TOOLS / 'QSaharaServer.exe'), '-p', port, '-s', '13:%s' % PROGRAMMER], 'sahara'):
-            break
-        if time.time() >= deadline:
-            return 4
-        print('  sahara did not open the port; waiting for it again', flush=True)
-        time.sleep(1)
+
+        ok, said = run_capture([str(TOOLS / 'QSaharaServer.exe'), '-v', '3', '-t', '25', '-p', port_arg(port), '-s',
+                                 '13:%s' % PROGRAMMER], 'sahara')
+
+        if not ok and ('port_connect' in said or 'Could not connect' in said):
+            # A local open failure never reached the device, so the hello it sent is
+            # still waiting: retry at once instead of asking for a replug.
+            print('  the port could not be opened; retrying at once', flush=True)
+            time.sleep(0.5)
+            continue
+        if not ok:
+
+            # The device sends one hello, at enumeration. A second attempt against the same
+
+            # enumeration can only race a hello that is already gone, so wait for the port to
+
+            # disappear - which is what a replug looks like - before trying again.
+
+            print('  no hello: waiting for the device to be replugged', flush=True)
+
+            while port_9008() is not None:
+
+                if time.time() >= deadline:
+
+                    print('the device stayed enumerated; no fresh hello')
+
+                    return 4
+
+                time.sleep(0.5)
+
+            continue
+
+        subprocess.run(['taskkill', '/F', '/IM', 'QSaharaServer.exe'], capture_output=True)
+
+        time.sleep(1.0)
+
+        print('  programmer stopped, port released', flush=True)
+
+        break
+
     if not image:
         return 0
     if image.stat().st_size % SECTOR_BYTES:
         print('image is not a whole number of sectors')
         return 5
     sectors = image.stat().st_size // SECTOR_BYTES
-    if not run([str(TOOLS / 'fh_loader.exe'), '--port=%s' % port, '--sendimage=%s' % image,
+    if not run([str(TOOLS / 'fh_loader.exe'), '--port=%s' % port_arg(port), '--memoryname=ufs', '--sendimage=%s' % image,
                 '--start_sector=%d' % SECTOR, '--lun=%d' % LUN, '--noprompt', '--zlpawarehost=1'],
                'sendimage'):
         return 6
     print('%s written: %d sector(s) at %d, sha256 %s' % (image.name, sectors, SECTOR, digest(image)), flush=True)
-    run([str(TOOLS / 'fh_loader.exe'), '--port=%s' % port, '--reset', '--noprompt'], 'reset')
+    run([str(TOOLS / 'fh_loader.exe'), '--port=%s' % port_arg(port), '--reset', '--noprompt'], 'reset')
     return 0
 
 
