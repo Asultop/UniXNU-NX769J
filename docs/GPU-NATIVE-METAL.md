@@ -593,6 +593,18 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
+**A check that cannot fail.** Several defects in the checks themselves looked exactly
+like the thing they were checking: a label compared against the wrong spelling, a path
+that resolved elsewhere, a set cleared once per file. None of them could be caught by the
+check passing, so scripts/nx769j-gate-mutations.py breaks what a check reads and requires
+the check to say so.
+
+Four cases, each a copy of the artefact with one specific change: a mask bit moved in the
+CP init builder, a pipe loop stopped one early, one offset removed from the power-up list,
+and a documentation offset made wrong by one. All four are noticed. The harness rejects a
+mutation whose anchor is missing, because a swap that silently does nothing would report a
+check as toothless when the fault was the mutation.
+
 **A frame is a file, not a log line.** The previous reading said cdc frames had no
 evidence because no console carried a NX769J SHOT1 line. The frames are on disk: 35 PNGs
 under the capture directories, and their own headers carry the panel size, 1116x2480. A
