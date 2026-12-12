@@ -1688,3 +1688,29 @@ Rotation four belongs in the quarter turns, which is the half of the earlier ano
 The span check is the interesting one. A bound that is merely present can be wrong in both directions: too small writes past the buffer, too large refuses a valid surface. Here stored_end equals the last byte the kernel touches plus one in all sixteen cases, so the check refuses exactly the surfaces it should.
 
 The selftest removes four from the quarter turns, which is the real mistake, and requires that rotation to be reported alone. Without that, the comparison could agree for a reason that has nothing to do with the code.
+## The short-pitch flag is half a guard, and nothing reads it
+
+Two questions about row_pitch_short, which its comment describes as the reason direct row access must be refused. First, does the condition catch every rotation whose rows cannot be copied as one run:
+
+```
+2688x1216 rot 3 pitch 10748  rows strided True  flag True   agree
+2688x1216 rot 3 pitch  4864  rows strided True  flag True   agree
+1216x2688 rot 3 pitch 10752  rows strided True  flag False  disagree
+2688x1216 rot 1 pitch 10748  rows strided True  flag True   agree
+2688x1216 rot 1 pitch  4864  rows strided True  flag True   agree
+1216x2688 rot 1 pitch 10752  rows strided True  flag False  disagree
+ 640x480  rot 2 pitch  2560  rows strided False flag False  agree
+7 case(s), 2 disagree
+```
+
+The condition is bytes_per_row < logical_width * bytes_per_pixel, and the constructor also requires bytes_per_row >= stored_width * bytes_per_pixel. Both can hold at once only when the stored width is the smaller one, so the flag is true only for a landscape logical over a portrait surface. Turn that around and a portrait logical over a landscape surface is equally strided with the flag false.
+
+Second, whether anything acts on the flag:
+
+```
+flag is read in 0 place(s) outside its own definition and test
+```
+
+So the documented refusal does not exist in code. A caller reading the flag today would be the first one, and in the portrait case it would be told rows are fine when they are not.
+
+A half turn is a different shape and the flag gets it right: stepping x walks the stored row backwards, so a row is still one run, only reversed, and a copy with reversal works. That is why the reference distinguishes ascending, descending and strided rather than testing contiguity one way only.
