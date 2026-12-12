@@ -2044,3 +2044,25 @@ The two uncovered steps are the two that need hardware, and they are the two the
 Covered is also not green. Four judges examine a step and still name an open check: no toolchain here, a triple that disagrees with the source, an executable that is not built, and a flag that misses two cases. The table prints those reasons in the row, and the uncovered reasons and the open reasons are both declared constants, so a step cannot become uncovered silently: a missing script or a script without a selftest downgrades the row.
 
 Three fixtures hold the table: a present judge covers, a judge without a selftest covers nothing and is named, and a name that is not there is uncovered rather than assumed present. A fourth assertion keeps the open notes attached to scripts the table lists, so a note cannot outlive the row it describes.
+## The check that asked for something the design cannot give
+
+The AIR judge had a red row saying the call site does not go through the cache. The row was mine, and it was wrong in a way worth recording: the worker holds a locked cell and decodes inside it on first use, so a cache above the worker could not hand out a borrow that outlives the lock. The cache is for a caller that loads per call, not for a worker that loads once per instance.
+
+What is true, and what the row says now:
+
+```
+from_air call site             ok     1 call(s) outside tests
+one library per worker         ok     1 load(s) outside tests
+the load sits behind a guard   ok     inside pipeline
+11 check(s), 2 failed
+```
+
+The two remaining red rows are the triple: the shader is `air64_v28-apple-macosx26.0.0` where the target is iOS 16.5, and nothing here can recompile it.
+
+Three things make the row able to fail, and all three are fixtures rather than readings:
+
+- test code is cut at `#[cfg(test)]` before counting, so a fixture load in a test module does not make the count two, and a second production load after the first does;
+- a decode on the draw path is named as such, because that is the failure the row exists for: one decode per frame instead of one per worker;
+- a worker that never loads anything fails three rows instead of passing quietly.
+
+The lesson is the row itself: a check that encodes my idea of the design will keep failing a design that is fine, and a permanently red row teaches everyone to ignore the colour. The row should encode the property the code needs, which here is one decode per worker behind a guard.

@@ -21,6 +21,17 @@ REQUESTED = re.compile(r'new_function_with_name\("([A-Za-z0-9_]+)"\)')
 DEFINED = re.compile(r'^define [^@]*@([A-Za-z0-9_]+)\(', re.M)
 
 
+def enclosing_fn(text, needle):
+    """(the function holding the first occurrence of needle, whether it locks before reaching it)."""
+    at = text.find(needle)
+    if at < 0:
+        return None, False
+    start = text.rfind('fn ', 0, at)
+    body = text[start:at] if start >= 0 else ''
+    name = re.search(r'fn\s+([A-Za-z0-9_]+)', body)
+    return (name.group(1) if name else None), 'lock(' in body
+
+
 def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
     text = Path(shader).read_text(encoding='utf-8', errors='replace')
     checks = []
@@ -55,11 +66,13 @@ def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
                    bool(defined) and defined[0] == requested,
                    '%s vs %s' % (defined[0] if defined else None, requested)))
     worker_text = Path(worker).read_text(encoding='utf-8', errors='replace')
-    calls = worker_text.count('from_air(')
-    cached = 'LoadCache' in worker_text
-    checks.append(('from_air call site', calls > 0, '%d call(s)' % calls))
-    checks.append(('call site goes through the cache', cached,
-                   'LoadCache::open' if cached else 'from_air is called directly, so each rotation decodes again'))
+    production = worker_text.split('#[cfg(test)]')[0]
+    calls = production.count('from_air(')
+    checks.append(('from_air call site', calls > 0, '%d call(s) outside tests' % calls))
+    checks.append(('one library per worker', calls == 1, '%d load(s) outside tests' % calls))
+    holder, guarded = enclosing_fn(production, 'from_air(')
+    checks.append(('the load sits behind a guard', guarded,
+                   ('inside %s' % holder if holder else 'no enclosing fn') if guarded else 'no lock before the decode'))
     return checks
 
 
@@ -69,9 +82,15 @@ def selftest():
             + 'target datalayout = "e-p:64:64:64"' + chr(10)
             + 'target triple = "air64_v28-apple-ios16.5.0"' + chr(10)
             + 'define void @rotate_surface(ptr %a) {' + chr(10) + '  ret void' + chr(10) + '}' + chr(10))
-    worker = ('let mut cache: LoadCache<_> = LoadCache::new();' + chr(10)
-              + 'let lib = cache.open(AIR, |b| Library::from_air(b));' + chr(10)
-              + 'let f = lib.new_function_with_name("rotate_surface");' + chr(10))
+    worker = ('impl Worker {' + chr(10)
+              + '    fn pipeline(&self) {' + chr(10)
+              + '        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());' + chr(10)
+              + '        let library = Library::from_air(AIR).unwrap();' + chr(10)
+              + '        library.new_function_with_name("rotate_surface");' + chr(10)
+              + '    }' + chr(10)
+              + '}' + chr(10)
+              + '#[cfg(test)]' + chr(10)
+              + 'mod tests { fn fixture() { Library::from_air(AIR); } }' + chr(10))
     with tempfile.TemporaryDirectory() as room:
         room = Path(room)
         (room / 'worker.rs').write_text(worker, encoding='utf-8')
@@ -93,9 +112,27 @@ def selftest():
         assert failed == ['kernel name matches the worker'], failed
 
         shader.write_text(good, encoding='utf-8')
-        (room / 'worker.rs').write_text('Library::from_air(AIR)' + chr(10), encoding='utf-8')
+        # A second load outside tests is one decode per rotation, which is the failure this row exists for.
+        twice = worker.replace('let library = Library::from_air(AIR).unwrap();',
+                               'let library = Library::from_air(AIR).unwrap(); Library::from_air(AIR).unwrap();')
+        (room / 'worker.rs').write_text(twice, encoding='utf-8')
         failed = [name for name, ok, _ in judge(shader, room / 'worker.rs') if not ok]
-        assert failed == ['kernel name matches the worker', 'call site goes through the cache'], failed
+        assert failed == ['one library per worker'], failed
+
+        # A decode on the draw path happens once per frame, and the row names it.
+        late = ('fn render(&self) {' + chr(10)
+                + '    let library = Library::from_air(AIR).unwrap();' + chr(10)
+                + '    library.new_function_with_name("rotate_surface");' + chr(10) + '}' + chr(10))
+        (room / 'worker.rs').write_text(late, encoding='utf-8')
+        failed = [name for name, ok, _ in judge(shader, room / 'worker.rs') if not ok]
+        assert failed == ['the load sits behind a guard'], failed
+
+        # A worker with no load at all has nothing to run, and the rows say so rather than passing silently.
+        silent = ('fn pipeline(&self) {' + chr(10) + '    self.pipeline.new_function_with_name("rotate_surface");'
+                  + chr(10) + '}' + chr(10))
+        (room / 'worker.rs').write_text(silent, encoding='utf-8')
+        failed = [name for name, ok, _ in judge(shader, room / 'worker.rs') if not ok]
+        assert failed == ['from_air call site', 'one library per worker', 'the load sits behind a guard'], failed
     print('selftest ok')
 
 

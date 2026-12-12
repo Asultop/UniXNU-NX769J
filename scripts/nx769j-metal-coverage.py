@@ -33,7 +33,7 @@ STEPS = [
 # open check, so a covered step is not read as a green one.
 OPEN = {
     'nx769j-shader-toolchain.py': 'no toolchain here, so compilation is unmeasured',
-    'nx769j-metal-air.py': 'the triple and the call site still disagree with the source',
+    'nx769j-metal-air.py': 'the shader triple is macosx26.0.0 where the target is ios16.5',
     'nx769j-metal-bundle-tree.py': 'the executable is absent, which is the entry binary step',
     'nx769j-rotate-rows.py': 'the flag misses two cases until a caller uses the new predicate',
 }
