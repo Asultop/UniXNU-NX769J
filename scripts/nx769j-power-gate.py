@@ -36,6 +36,7 @@ CHECKS = [
     ('plugin audit', ['nx769j-metal-plugin-audit.py', '--selftest']),
     ('bundle plan', ['nx769j-metal-bundle-plan.py', '--selftest']),
     ('aperture scope', ['nx769j-aperture-scope.py', '--selftest']),
+    ('cp start', ['nx769j-cp-start.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
     ('cpinit words', ['nx769j-cpinit-words.py', '--selftest']),
     ('aperture', ['nx769j-aperture.py', '--selftest']),

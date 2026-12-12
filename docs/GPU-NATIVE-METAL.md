@@ -1117,3 +1117,29 @@ plain write sites          104
 So a plain write to a GRAS register lands, and the appended power-up entry is the write
 that matters. The gated loop is a second, redundant write of the same register and is not
 the reason the command processor stalls.
+
+## The engine is enabled, so the stall is not a missing start
+
+Reading the driver suggests an obvious fault: the comment next to one write says it enables
+the SQE to start the CP engine, and a port that omits it would look complete in a capture -
+the microcode base reads back, the ring base reads back - while nothing ever executes.
+
+The port writes it. The order in the port is microcode base, ring attach, then the enable,
+and then the initialisation packet:
+
+```
+order: sqe base in hw init -> ring attached -> sqe enabled -> init packet queued
+the init component rewrites the microcode base: yes
+the init component queues its packet: yes
+driver order: sqe base -> ring base -> sqe enabled
+```
+
+The initialisation packet travels through the ring, so it can only be executed after the
+engine is enabled. That is why the port enables first and queues second while the driver
+queues into a ring it has already attached; both reach the same state, and the difference
+is not a fault.
+
+Two consequences. The stall is not a missing start, so the next place to look is what the
+engine does with the first packet it executes. And the microcode base is written twice, in
+the port and again by the initialisation component; the second write is redundant but
+harmless, and a capture that shows one base cannot say which write produced it.
