@@ -220,7 +220,10 @@ def gpu_section(text):
                 out.append('  SQE stat word %s: the capture carries no selector, so the word is not proven to be '
                            'the offending opcode' % opcode)
             elif selector == '1':
-                out.append('  offending opcode %s (CP_SQE_STAT_DATA with selector 1)' % opcode)
+                out.append('  CP_SQE_STAT_DATA %s with selector 1: a possible offending opcode' % opcode)
+                if int(opcode, 16) == 0x48:
+                    out.append('  0x48 is also the opcode of the CP_ME_INIT packet this port sends,'
+                               ' so the word names either that packet or a coincidence')
             else:
                 out.append('  SQE stat word %s with selector %s, not 1: the word is not the offending opcode'
                            % (opcode, selector))
@@ -601,7 +604,7 @@ def selftest():
     line = ("NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "
             "%sopcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 "
             "smmu-fsr 00000000 intmask 00000000 ifh 00000000\n")
-    for prefix, expect in (("stat 1 ", "offending opcode 00000067 (CP_SQE_STAT_DATA with selector 1)"),
+    for prefix, expect in (("stat 1 ", "a possible offending opcode"),
                            ("stat 0 ", "with selector 0, not 1: the word is not the offending opcode"),
                            ("", "not proven to be the offending opcode")):
         text = "\n".join(gpu_section(line % prefix))

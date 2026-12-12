@@ -566,6 +566,20 @@ anything. It is recorded because it is a difference from the catalog that a
 comparison can prove, and because the next reader of that table deserves to know
 which entry is the span.
 
+**A word that was never a verdict.** The report used to print "offending opcode 48" when
+CP_SQE_STAT_DATA happened to read 0x48 with selector 1. Linux has the same pair of reads and
+calls the result a *possible* opcode, which is the whole difference: 0x48 is also the opcode of
+the CP_ME_INIT packet this port submits, so the same word can mean "the CP rejected the packet
+that starts it" or nothing at all, and the register cannot tell them apart on its own.
+
+It reads as a hedge and a coincidence now, with both facts printed. That matters more than
+the wording: an unhedged label here would have sent the next round hunting a fault in a packet
+that had just been compared word for word against the pinned source and found identical.
+
+**The preemption slot is not a mistake.** The power-up page puts all seventeen registers in
+preemption_list_len and leaves ifpc_list_len at zero, which looks like the wrong list until
+a7xx_patch_pwrup_reglist is read: that is exactly what it writes before a7xx_cp_init.
+
 **Three fields, one reading.** A zero write pointer is a write that did not land or one that
 was never made; a zero read pointer is an idle CP or one that was never told. Read apart,
 each is half an answer. The report now combines the register pair, the shadow word and the
