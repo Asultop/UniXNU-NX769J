@@ -43,20 +43,30 @@ def split_patch(text):
 
 
 def apply_hunks(base, hunks):
-    """Apply unified hunks, counting the ones whose context does not match."""
+    """Apply unified hunks, counting missing context and context on an empty base.
+
+    A hunk that carries context lines has to be matching lines that exist. When the base
+    is empty there is nothing to match, so the hunk is not an edit at all: it is a fragment
+    being appended. That is not a conflict, but it is not a faithful file either, so the
+    count is kept separate instead of being folded into either verdict.
+    """
     out = list(base)
     delta = 0
     conflicts = 0
+    appended = 0
     for hunk in hunks:
         index = max(hunk['start'] - 1, 0) + delta
         net = 0
+        if not out and any(line[:1] in (' ', '-') for line in hunk['lines']):
+            appended += 1
         for line in hunk['lines']:
             tag, body = line[:1], line[1:]
             if tag == ' ':
                 if index < len(out) and out[index] == body:
                     index += 1
                 else:
-                    conflicts += 1
+                    if out:
+                        conflicts += 1
                     index += 1
             elif tag == '-':
                 if index < len(out) and out[index] == body:
@@ -70,7 +80,7 @@ def apply_hunks(base, hunks):
                 index += 1
                 net += 1
         delta += net
-    return out, conflicts
+    return out, conflicts, appended
 
 
 def draft_of(path, patch_dir):
@@ -98,14 +108,18 @@ def build(patch_dir):
             path = path[2:] if path[:2] in ('a/', 'b/') else path
             if 'dev/null' in path:
                 continue
-            text, created, amended, conflicts = files.get(path, ('', 0, 0, 0))
+            text, created, amended, conflicts, appended = files.get(path, ('', 0, 0, 0, 0))
             lines = text.splitlines() if text else []
-            lines, found = apply_hunks(lines, hunks)
+            lines, found, glued = apply_hunks(lines, hunks)
+            if is_new and text:
+                # A second creation of the same path is a concatenation, not an edit.
+                glued += 1
             fresh = is_new or not text
             files[path] = (''.join(line + chr(10) for line in lines),
                            created + (1 if fresh else 0),
                            amended + (0 if fresh else 1),
-                           conflicts + found)
+                           conflicts + found,
+                           appended + glued)
     return files
 
 
@@ -120,10 +134,11 @@ def selftest():
             (room / ('%02d-adrenometal.patch' % index)).write_text(body, encoding='utf-8')
         files = build(room)
     assert 'two.txt' in files, files
-    text, created, amended, conflicts = files['two.txt']
+    text, created, amended, conflicts, appended = files['two.txt']
     assert created == 1, created
     assert amended == 1, amended
     assert conflicts == 0, conflicts
+    assert appended == 0, appended
     assert text == 'alpha\nmiddle\nbeta\n', repr(text)
     print('selftest ok')
 
@@ -145,19 +160,21 @@ def main(argv):
     total = 0
     present = 0
     for path in sorted(files):
-        text, created, amended, conflicts = files[path]
+        text, created, amended, conflicts, appended = files[path]
         target = DEST / path
         exists = target.exists()
         present += 1 if exists else 0
         total += 1
         print('%-44s %5d line(s) %d create %d amend  %s'
               % (path, text.count(chr(10)), created, amended,
-               ('conflict %d' % conflicts) if conflicts else ('present' if exists else 'absent')))
+               ('conflict %d' % conflicts) if conflicts else
+               ('glued %d' % appended) if appended else
+               ('present' if exists else 'absent')))
         if args.draft_dir and conflicts:
             room = Path(args.draft_dir) / path
             room.parent.mkdir(parents=True, exist_ok=True)
             room.write_text(text, encoding='utf-8')
-        if args.write and (not args.only_clean or not conflicts):
+        if args.write and (not args.only_clean or not (conflicts or appended)):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding='utf-8')
     print('%d file(s) rebuildable, %d already present' % (total, present))

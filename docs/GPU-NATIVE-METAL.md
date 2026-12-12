@@ -1349,3 +1349,25 @@ recovered arena test passes: 9 statement(s) compiled from the series
 The test asserts that after a reverse scan hits index one, the promoted chunk sits at the back and a reverse iteration reaches it first. That is the invariant a newest-first scan needs, and it now has a result here instead of a claim.
 
 The tool only extracts the body of the first #[test] function and compiles it: if the assertion were wrong the run would say so, which the selftest pins by compiling a deliberately failing assertion and requiring the tool to report failure.
+## Correction: a clean plan is not a compiling file
+
+The rotation bridge was written because its hunks reported no conflict. Compiling it says something else:
+
+```
+NativeMetalRotation.rs        fails  error[E0753]: expected outer doc comment
+   --> package/gpu/metal/bridge/NativeMetalRotation.rs:433:1
+   433 | //! Consumer-side rotated framebuffer IOSurface support for runtime v2
+```
+
+An inner doc comment cannot follow items. Two module headers ended up in one file, so what landed is material, not a source that builds.
+
+The importer counted no conflict because its rule asked only whether a hunk found its context. A hunk made purely of added lines always finds it, and a second creation of a path that already had text was appended without complaint. Both are fragments, not edits, and neither is a faithful file. They are now counted separately:
+
+```
+bridge/NativeMetalRotation.rs                1293 line(s) 1 create 2 amend  present
+shaders/rotate_surface.ll                     348 line(s) 3 create 0 amend  glued 2
+```
+
+So the honest reading of the earlier table changes: rotation is 1293 lines of the right material in an order that does not compile, and the shader is three creations spliced together, which is why it is flagged. Both stay in the tree because they are the best material there is, and neither counts as a bundle file until it builds.
+
+The compile step is now part of the report: --present builds every Rust file the repository has and says which do not.
