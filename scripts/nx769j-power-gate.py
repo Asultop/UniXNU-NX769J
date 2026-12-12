@@ -33,6 +33,7 @@ CHECKS = [
     ('console read', ['nx769j-console-read.py', '--selftest']),
     ('shot probe', ['nx769j-shot-probe.py', '--selftest']),
     ('status table', ['nx769j-status.py', '--selftest']),
+    ('plugin audit', ['nx769j-metal-plugin-audit.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
     ('cpinit words', ['nx769j-cpinit-words.py', '--selftest']),
     ('aperture', ['nx769j-aperture.py', '--selftest']),

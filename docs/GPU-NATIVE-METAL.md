@@ -593,7 +593,32 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
-**## A capture cannot tell a missing component from a quiet one
+**## The chain to a GPU plugin breaks in the payload
+
+Metal discovery asks the accelerator service for a plugin name and loads the bundle
+that name. The kernel side is complete: the source sets MetalPluginName to
+NativeAdrenoMetal and MetalPluginClassName to NativeAdrenoMetalDevice, and the packed
+kernel carries both strings. The installed payload carries no bundle whose name holds
+either.
+
+```
+source names a plugin            PASS  NativeAdrenoMetal
+source names a class             PASS  NativeAdrenoMetalDevice
+kernel carries both strings      PASS  both present
+payload carries the plugin       FAIL  no bundle whose name carries NativeAdrenoMetal
+```
+
+So the fifth item needs the plugin installed as well as the command processor started,
+and the console cannot report the difference: a kernel that publishes a name for a bundle
+that is not there looks exactly like one whose bundle failed to load.
+
+The first reading of this audit was wrong in a way worth keeping: it paired the property
+key with the bytes that followed it in the kernel binary and reported the plugin name as
+NativeAdrenoGpu, which is the neighbouring symbol. A string table stores strings in
+whatever order the linker liked, so the names are read from the source and the binary is
+only asked whether both strings are present.
+
+## A capture cannot tell a missing component from a quiet one
 
 No stored capture carries a keys, gauge or GPU line, and that says nothing about the
 phone: an image built before those components existed produces the same silence as one
