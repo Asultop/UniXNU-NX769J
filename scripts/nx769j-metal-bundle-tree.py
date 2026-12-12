@@ -18,6 +18,10 @@ SOURCE = ROOT / 'package/gpu/GpuPublish.cpp'
 OUT = ROOT / 'out/gpu-bundle'
 
 PROPERTY = re.compile(r'setProperty\("MetalPluginName",\s*"([^"]+)"\)')
+# The names the plugin resolves at runtime, checked against its source in the same judge.
+DRIVER = 'libvulkan_freedreno.dylib'
+CLIENTS = 'NativeAdrenoMetal.clients'
+PLUGIN_SOURCE = ROOT / '3rds/nx789j-hakios-ios26/patches/gpu2/t125-RedwoodMetalPlugin.mm'
 
 
 def plugin_name(source):
@@ -29,6 +33,8 @@ def judge(root, plist_path, name):
     """Return (rows, bundle_dir) for the layout under root."""
     rows = []
     rows.append(('the kernel names a plugin', bool(name), name or 'missing'))
+    source = PLUGIN_SOURCE.read_text(encoding='utf-8', errors='replace') if PLUGIN_SOURCE.is_file() else ''
+    rows.append(('the source asks for the driver by this name', DRIVER in source, DRIVER))
     if not name:
         return rows, None
     bundle = Path(root) / (name + '.bundle')
@@ -53,6 +59,14 @@ def judge(root, plist_path, name):
     rows.append(('identifier is reverse dns',
                  identifier.count('.') >= 2 and identifier.endswith(name),
                  identifier or 'missing'))
+    # The plugin opens its device through a Vulkan driver it looks for beside its own image, so a
+    # bundle without the library loads and then finds no GPU.
+    driver = bundle / DRIVER
+    rows.append(('the Vulkan driver sits beside the plugin', driver.exists(),
+                 '%s %s' % (DRIVER, 'present' if driver.exists() else 'absent')))
+    clients = bundle / CLIENTS
+    rows.append(('the client allowlist is optional', True,
+                 '%s %s' % (CLIENTS, 'present' if clients.exists() else 'absent, so every client is allowed')))
     return rows, bundle
 
 
@@ -67,6 +81,7 @@ def selftest():
                  'CFBundleIdentifier': 'com.unixnu.NativeAdrenoMetal', 'CFBundlePackageType': 'BNDL'}
         (bundle / 'Info.plist').write_bytes(plistlib.dumps(table))
         (bundle / 'NativeAdrenoMetalPlugin').write_bytes(b'\x00')
+        (bundle / DRIVER).write_bytes(b'\x00')
         rows, _ = judge(room, bundle / 'Info.plist', name)
         assert all(ok for _, ok, _ in rows), [row for row in rows if not row[1]]
 
@@ -82,9 +97,17 @@ def selftest():
         # And a bundle without its binary loads as a name with nothing behind it.
         bundle.mkdir()
         shutil.copy(wrong / 'Info.plist', bundle / 'Info.plist')
+        (bundle / DRIVER).write_bytes(b'\x00')
         rows, _ = judge(room, bundle / 'Info.plist', name)
         failed = [row[0] for row in rows if not row[1]]
         assert failed == ['executable is built'], failed
+
+        # The driver is required on its own: a bundle with the binary and no driver loads and finds nothing.
+        (bundle / 'NativeAdrenoMetalPlugin').write_bytes(b'\x00')
+        (bundle / DRIVER).unlink()
+        rows, _ = judge(room, bundle / 'Info.plist', name)
+        failed = [row[0] for row in rows if not row[1]]
+        assert failed == ['the Vulkan driver sits beside the plugin'], failed
 
         rows, _ = judge(room, bundle / 'Info.plist', None)
         assert rows[0][0] == 'the kernel names a plugin' and not rows[0][1], rows

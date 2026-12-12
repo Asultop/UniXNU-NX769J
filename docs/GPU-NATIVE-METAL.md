@@ -2610,3 +2610,24 @@ One hundred and two bridge symbols are called and defined nowhere in the patch s
 The number did not start at zero conflicts. Three separate readings produced conflicts that were all artifacts. A declaration read as a call gave `nmb_buffer_new_no_copy_releasing` an arity of 1 next to the six its call site passes; the fix distinguishes a body from a call by whether a type word precedes the name, with the control keywords kept on the call side so `return nmb_new(...)` stays a call. A Rust call written one argument per line with a trailing comma counted seven for six arguments; a trailing comma is punctuation. And the first corpus read only the added lines of patches, missing every symbol that ships as a whole source file beside them, which reported nothing at all.
 
 What is left is honest and useful: 102 names, each with the arity it is called with and the file and line to read its types from. The plugin cannot be linked from the patch set, but the surface a stub has to cover is now enumerated rather than guessed.
+## The bundle has to carry the Vulkan driver beside the plugin
+
+```
+the kernel names a plugin                    ok   NativeAdrenoMetal
+the source asks for the driver by this name  ok   libvulkan_freedreno.dylib
+bundle directory exists                      ok   out/gpu-bundle/NativeAdrenoMetal.bundle
+bundle carries a plist                       ok   .../Info.plist
+plist name matches the directory             ok   'NativeAdrenoMetal' vs 'NativeAdrenoMetal'
+executable name is a plain file name         ok   NativeAdrenoMetalPlugin
+executable is built                          gap  NativeAdrenoMetalPlugin absent
+identifier is reverse dns                    ok   com.unixnu.NativeAdrenoMetal
+the Vulkan driver sits beside the plugin     gap  libvulkan_freedreno.dylib absent
+the client allowlist is optional             ok   NativeAdrenoMetal.clients absent, so every client is allowed
+10 check(s), 2 gap(s)
+```
+
+The plugin does not link a Vulkan driver, it finds one at runtime. `turnipLibraryPath` tries `/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib` first and then the directory of its own image, and returns false if neither is readable, which the caller logs as `no-turnip` before there is any device at all. A bundle with a correct plist, a correct directory name and a built executable still composites nothing if the library is not beside it, and nothing about that failure mentions the missing file.
+
+So the layout check now asks for the driver, and the driver name is checked against the source in the same pass rather than trusted from a constant. The second new row is deliberately not a gap: `NativeAdrenoMetal.clients` is an allowlist read through `requestedPath`, and its absence means every client is allowed, so a missing file is the permissive default rather than a fault.
+
+Two gaps stand where one did. Neither is a new defect; one was invisible because the layout check only knew about the executable.
