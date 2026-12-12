@@ -13,7 +13,7 @@ def is_console(port):
         return False
     if port.serial_number == 'NX769J-20F66':
         return True
-    if sys.platform == 'win32':
+    if sys.platform == 'win32' and not port.serial_number:
         # pyserial can discard USB serial strings containing a hyphen. Match
         # the PnP instance's PortName to the currently present CDC port.
         import winreg

@@ -52,6 +52,64 @@ The patch replaces the service-name lookup at `0xfffffff004701750` in `__PLK_TEX
 
 Offset (from byte zero) and IEEE CRC-32 of the chunk are eight lowercase hex digits. V1 is fixed at 1116 x 2480, RGB888, top row first, with no alpha or row padding. Completion requires exactly 8,303,040 validated bytes at consecutive offsets. The panel copy runs under the display copy workloop gate, including when the desktop is idle, and it reads the scanout directly, so a panel that still shows the firmware console is captured as it appears. The USB worker sends the resulting immutable RAM snapshot without holding the display gate. Console text may appear **between** records. Session records do not enter the replayable log ring. Disconnect, bus reset or DTR drop invalidates the request. An idle transfer releases its snapshot after 15 seconds without progress. One request per second is accepted, and a request that arrives while a snapshot is still copying, or whose snapshot was released mid-copy, answers `NOTREADY` instead of being queued; repeat it. Panic still uses its own EDL interpreter; a panic or interrupted capture is not a PNG.
 
+## Development watchdog
+
+For a tethered development image only, append `nx769j-cdc-wd=1` to the XNU
+entry with `nx769j-cdc=1`. Leave the Android action intact. The normal menu
+does not enable the watchdog. Start the reader before booting the handset:
+
+```sh
+python scripts/probe-usb-console.py --usb-id 1209:316d --watchdog --seconds 120 --require-xnu-marker --out boot.cdc
+```
+
+The time budget includes enumeration. Only one tool may own the port. Close
+the reader and immediately run `python scripts/capture-nx769j-screen.py --watchdog
+--out screen.png` to keep the lease during a screenshot, or run
+`python scripts/request-nx769j-edl.py` for an immediate, confirmed EDL request.
+Stopping the last reader, including at its time limit, lets the lease expire.
+
+The host sends `NX769J WD FEED `, eight lowercase hex digits and LF every
+three seconds. It allows one outstanding request and waits at most six seconds
+for CRLF, `NX769J WD ACK `, the same digits and CRLF. Only the current console
+can renew the lease. Neither log activity, DTR, a USB restart nor a screenshot
+does this. The screenshot reader excludes RGB bytes from ACK matching.
+
+The kernel arms a 45-second deadline at CDC startup, before USB initialization.
+Each accepted FEED replaces it with a 15-second deadline. A separate thread
+checks every 200 ms. The panic CPU checks the same deadline after saving panic
+information. Expiry invokes the board EDL sequence without waiting for the USB
+poller or trying a normal reboot. A returned reset is retried after five seconds.
+This is a software timer. It cannot cover a hang before arming, a stopped system
+counter, a total CPU lockup or firmware that never returns. Verify a new
+`05c6:9008` attachment on the same cable, not just a disappearing console.
+
+### NX769J checks, December 13, 2026
+
+The macOS guest built 20F66 kernel `e612e27fb1bcbd9d9f264d0db7990482f9e69754967ebb6dbeba0d125eb4c35b`.
+Both 96 MiB images passed the eight `scripts/test_power_on_image.py` cases,
+including the original Tango entry. Each `boot_a` readback matched its image.
+The selector kept UniXNU first, Android second and the eight-second timeout.
+Both boots used RAM Data (`data-persist=0`). No other partition was programmed.
+
+| Development image | Observation at USB 1-2.2 |
+| --- | --- |
+| `77c02837687fd8a37fdde4e576a90b6b9f25c844e877716134f8a23ff3ee4f5d` | 339,101 log bytes and 30 console ACKs in 90 seconds. After stopping feeds without requesting a reset, COM7 disappeared and COM10 returned as 05c6:9008 15.544 seconds after the last ACK. |
+| `d3492b0b5eeef178c1c2a9185a10145b2132c4891ae498409af7d0a5f44e71b2` | 298,980 log bytes and 25 console ACKs. The manual EDL handshake returned REQUESTED and firmware call traces, followed by a new 05c6:9008 attachment. |
+| Same second image, no CDC open | The host only watched enumeration. The console appeared after boot and 05c6:9008 returned 45.156 seconds after the console appeared. |
+
+Both active sessions also acknowledged a feed on the screenshot link and
+returned a verified 1116 x 2480 RGB console frame. The captures show the
+console, not SpringBoard. XNU reported eight available CPUs, Goodix 9916R,
+key initialization, the 20F66 system volume, SystemCryptex and RAM OwnerData.
+Two synthetic HID events do not prove physical key or touch delivery.
+Kernel IB fences 4 and 5 completed, but both `nx769j-gpu-ccu=0` and `=1`
+reported `VKTEST: FAIL (4 failures)`. Do not infer user GPU rendering from
+the kernel transfers. Panic and a fully wedged USB controller were not induced.
+
+Local artifacts are in `out/cdc-wd-20261213/` and its `ccu1/` directory:
+`verified.json`, `boot.cdc`, `screen.png`, `trial.log` and `ccu1/no-feed.log`.
+Keep the images, logs and personal screenshots off Git.
+
 ## Keep the console alive
 
 The console is polled: one worker thread owns the controller, drains a ring in
@@ -63,12 +121,12 @@ no panic line and a frame in flight; the sampler is now a kernel thread at
 100 ms with a one-second backoff, and the worker has a guard for the same class
 of failure from the host side:
 
-- A queued byte that does not move for three seconds means the host stopped
-  consuming while DTR stayed up. The worker logs
-  `NX769J CDC transmit queue stalled at N bytes`, re-arms with eight 250 ms
-  retries, and counts both events.
-- A failed `dwc3_start()` is retried rather than logged once, so a controller
-  that refuses a re-arm is retried every two seconds instead of staying dead.
+- A pending console or screenshot transfer with no completed bytes for three
+  seconds while DTR is up triggers `NX769J CDC stall`. Idle links do not stall.
+- A failed poll or stall triggers up to eight restart attempts 250 ms apart.
+  The driver checks HALT before reusing the DMA arena. It keeps unconfirmed
+  log bytes and discards the screenshot and partial commands on session loss.
+  A failed batch backs off two seconds without extending the watchdog lease.
 - The EDL handover window is five idle seconds with a thirty-second absolute
   cap, so a host that asks and stops talking cannot hold the controller.
 - The heartbeat prints `NX769J CDC rx N dropped M stalls S rearms R`, which is

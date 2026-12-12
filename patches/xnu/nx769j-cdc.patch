@@ -1,5 +1,19 @@
 Start the board diagnostic CDC probe on the bootstrap thread as soon as interrupts
-are enabled. MMIO mapping and starting its worker require normal thread context.
+are enabled. Keep the opt-in host deadline alive after saving panic information
+even when there is no out-of-tree screen renderer or scheduler.
+
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1306,3 +1306,7 @@
+-		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options);
+-
++		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options);
++		{
++			extern void nx769j_cdc_panic_wait(void);
++			nx769j_cdc_panic_wait();
++		}
++
+ #if DEVELOPMENT || DEBUG
 
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c

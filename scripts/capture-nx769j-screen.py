@@ -12,24 +12,42 @@ import time
 import zlib
 
 from nx769j_console_port import is_console
+from nx769j_cdc_watchdog import HostWatchdog
 
 WIDTH, HEIGHT, CHUNK = 1116, 2480, 3072
 
 
 class Stream:
-    def __init__(self, link, deadline):
+    def __init__(self, link, deadline, wd=None):
         self.link, self.deadline, self.buf = link, deadline, bytearray()
+        self.wd = wd
 
-    def more(self):
+    def more(self, feed=True):
         if time.monotonic() >= self.deadline:
             raise TimeoutError('No complete screenshot before timeout. Check the diagnostic image, boot flags and COM owner.')
+        if self.wd and feed:
+            self.wd.tick()
         self.buf.extend(self.link.read(min(max(1, self.link.in_waiting), 65536)))
+
+    def console(self, length):
+        if self.wd:
+            self.wd.observe(self.buf[:length])
+        del self.buf[:length]
+
+    def wait_ack(self):
+        while self.wd.pending:
+            self.console(len(self.buf))
+            if self.wd.pending:
+                self.more(feed=False)
 
     def seek(self, marker):
         while (pos := self.buf.find(marker)) < 0:
-            del self.buf[:max(0, len(self.buf) - len(marker) + 1)]
+            self.console(max(0, len(self.buf) - len(marker) + 1))
             self.more()
-        del self.buf[:pos + len(marker)]
+        self.console(pos)
+        del self.buf[:len(marker)]
+        if self.wd:
+            self.wd.tail = b''  # Never match across a binary record.
 
     def take(self, n):
         while len(self.buf) < n:
@@ -39,11 +57,15 @@ class Stream:
         return result
 
 
-def receive(link, token, timeout=90):
+def receive(link, token, timeout=90, watchdog=False):
+    wd = HostWatchdog(link) if watchdog else None
+    stream = Stream(link, time.monotonic() + timeout, wd)
+    if wd:
+        wd.tick()
+        stream.wait_ack()
     request = b'NX769J SHOT1 ' + token + b'\n'
     if link.write(request) != len(request):
         raise OSError('Incomplete screenshot request')
-    stream = Stream(link, time.monotonic() + timeout)
     pixels = bytearray()
     total = WIDTH * HEIGHT * 3
     while len(pixels) < total:
@@ -60,6 +82,8 @@ def receive(link, token, timeout=90):
         if zlib.crc32(data) != int(rest[1:9], 16):
             raise ValueError('Screenshot CRC mismatch')
         pixels.extend(data)
+    if wd:
+        stream.wait_ack()
     return pixels
 
 
@@ -87,6 +111,7 @@ def save_png(path, pixels):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', help='restrict auto-detection to this COM port')
+    parser.add_argument('--watchdog', action='store_true', help='feed and check the watchdog on this same link')
     parser.add_argument('--out', type=Path, required=True, help='destination PNG, replaced only after validation')
     args = parser.parse_args()
     import serial
@@ -96,7 +121,7 @@ def main():
     if len(ports) != 1:
         raise RuntimeError('Expected one NX769J-20F66 CDC device (1209:316d), not an EDL port.')
     with serial.Serial(ports[0].device, 115200, timeout=0.15, write_timeout=2) as link:
-        pixels = receive(link, secrets.token_hex(4).encode('ascii'))
+        pixels = receive(link, secrets.token_hex(4).encode('ascii'), watchdog=args.watchdog)
     save_png(args.out, pixels)
     print(f'{args.out}: {WIDTH} x {HEIGHT} RGB, all records verified')
 

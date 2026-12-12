@@ -8,9 +8,9 @@
 #define DWC3_DMA_BYTES 32768u
 #define DWC3_DMA_ALIGNMENT 4096u
 #define DWC3_CONTEXT_ALIGNMENT 8u
-#define DWC3_CONTEXT_BYTES 20480u
+#define DWC3_CONTEXT_BYTES 24576u
 #define DWC3_TX_BYTES 16384u
-#define DWC3_RX_BYTES 512u
+#define DWC3_RX_BYTES 4096u
 
 /* Copied at init; no SoC configuration, OS headers or platform IDs here.
  * Each string must contain 1..31 printable ASCII characters. */
@@ -73,6 +73,8 @@ int dwc3_session_pending(const struct dwc3 *dev);
 size_t dwc3_read(struct dwc3 *dev, void *bytes, size_t count);
 int dwc3_ready(const struct dwc3 *dev);
 size_t dwc3_queued(const struct dwc3 *dev);
+/* Payload bytes actually retired by bulk IN, including session records. */
+uint64_t dwc3_tx_completed(const struct dwc3 *dev);
 uint64_t dwc3_dropped(const struct dwc3 *dev);
 size_t dwc3_rx_pending(const struct dwc3 *dev);
 uint64_t dwc3_rx_overflow(const struct dwc3 *dev);
@@ -89,6 +91,8 @@ struct dwc3_snapshot {
 void dwc3_snapshot(struct dwc3 *dev, struct dwc3_snapshot *snapshot);
 /* Stops DMA. Do not release mapping until this succeeds. */
 int dwc3_stop(struct dwc3 *dev);
+/* Exclusive poll owner only. Keep the existing DMA lease and descriptors. */
+int dwc3_restart(struct dwc3 *dev);
 
 /* Descriptor view for host conformance tests and the firmware USB backend.
  * type uses USB descriptor IDs; full_speed selects bulk wMaxPacketSize=64. */

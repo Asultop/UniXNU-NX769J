@@ -31,6 +31,32 @@ class Link(io.BytesIO):
 
 
 class ScreenTest(unittest.TestCase):
+    def test_feed_on_same_link_not_in_pixels(self):
+        ack = b'\r\nNX769J WD ACK 1234abcd\r\n'
+        pixels = ack + b'X' * (60 - len(ack))
+        with patch.object(screen, 'WIDTH', 20), patch.object(screen, 'HEIGHT', 1), \
+                patch.object(screen, 'CHUNK', 30), patch('secrets.token_hex', return_value='1234abcd'), \
+                patch('time.monotonic', return_value=1) as clock:
+            class Slow(Link):
+                def write(self, data):
+                    if b'SHOT1' in data:
+                        clock.return_value = 5
+                    return super().write(data)
+
+                def read(self, n):
+                    data = super().read(n)
+                    if not data:
+                        clock.return_value += 10
+                    return data
+
+            link = Slow(ack + record(0, pixels[:30]) + ack + record(30, pixels[30:]), block=1)
+            self.assertEqual(screen.receive(link, TOKEN, watchdog=True), pixels)
+            self.assertEqual([r.split()[1] for r in link.requests], [b'WD', b'SHOT1', b'WD'])
+            clock.return_value = 1
+            link = Slow(ack + record(0, pixels[:30]) + record(30, pixels[30:]), block=1)
+            with self.assertRaises(TimeoutError):
+                screen.receive(link, TOKEN, watchdog=True)
+
     @unittest.skipUnless(shutil.which('cc') or shutil.which('gcc'), 'C compiler required for board encoder')
     def test_board_encoder_to_host(self):
         root = Path(__file__).resolve().parents[1]

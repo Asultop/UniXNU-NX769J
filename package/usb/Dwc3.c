@@ -42,12 +42,15 @@ struct dwc3 {
     uint8_t zlp_pending, running, initialized, full_speed, usb31;
     int failed;
     uint32_t events, commands, last_event;
-    uint64_t dropped;
+    uint64_t dropped, tx_completed;
     uint8_t device_descriptor[18], manufacturer[64], product[64], serial[64];
 };
 
 _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
                "DWC3 context exceeds the public storage budget");
+_Static_assert(DWC3_RX_BYTES >= EP_BUFFER_BYTES, "RX must hold one OUT transfer");
+_Static_assert(BUFFER_OFFSET + EP_COUNT * EP_BUFFER_BYTES <= DWC3_DMA_BYTES,
+               "Endpoint buffers exceed the USB DMA lease");
 
 static const uint8_t device_descriptor[] = {
     18, 1, 0, 2, 2, 0, 0, 64, 0, 0, 0, 0,
@@ -396,9 +399,9 @@ static int pump(struct dwc3 *d)
 {
     uint32_t n, i;
     if (!d->configured) return 0;
-    /* Keep one bulk-OUT transfer armed. Completed bytes are copied into the
-     * finite RX ring by handle_event before this function rearms it. */
-    if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
+    /* Backpressure the host until another full OUT will fit. */
+    if (!d->active[EP_OUT] && DWC3_RX_BYTES - d->rx_used >= EP_BUFFER_BYTES &&
+        transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
     if (!d->dtr || d->active[EP_IN]) return 0;
     if (d->session_left) {
         copy(buffer(d, EP_IN), d->session, d->session_left);
@@ -480,6 +483,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         }
         if (ep == EP_IN) {
             if (residual > d->in_length) return -8;
+            d->tx_completed += d->in_length - residual;
             if (d->session_in) {
                 d->session += d->in_length - residual;
                 d->session_left = residual;
@@ -498,6 +502,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
     return 0;
 }
 
+static int controller_init(struct dwc3 *d);
 size_t dwc3_context_bytes(void) { return sizeof(struct dwc3); }
 int dwc3_init(void *context, size_t context_bytes,
                   const struct dwc3_platform *platform,
@@ -505,8 +510,6 @@ int dwc3_init(void *context, size_t context_bytes,
                   void *dma_cpu, uint64_t dma_device, size_t dma_bytes)
 {
     struct dwc3 *d = context;
-    unsigned ep, interrupts, total_eps, in_eps;
-    uint32_t id, params;
     size_t manufacturer_chars, product_chars, serial_chars;
     if (!context || ((uintptr_t)context & 7u) || context_bytes < sizeof(*d) ||
         !platform || !platform->read32 || !platform->write32 || !platform->delay_us ||
@@ -529,6 +532,16 @@ int dwc3_init(void *context, size_t context_bytes,
     string_descriptor(d->product, identity->product, product_chars);
     string_descriptor(d->serial, identity->serial, serial_chars);
     d->dma_cpu = dma_cpu; d->dma_device = dma_device;
+    return controller_init(d);
+}
+
+static int controller_init(struct dwc3 *d)
+{
+    unsigned ep, interrupts, total_eps, in_eps;
+    uint32_t id, params;
+    void *dma_cpu = d->dma_cpu;
+    uint64_t dma_device = d->dma_device;
+    d->initialized = 0;
     d->packet_size = 512;
     d->line_coding[0] = 0; d->line_coding[1] = 0xc2;
     d->line_coding[2] = 1; d->line_coding[6] = 8;
@@ -671,6 +684,7 @@ size_t dwc3_read(struct dwc3 *d, void *bytes, size_t count)
 }
 int dwc3_ready(const struct dwc3 *d) { return d && d->running && !d->failed && d->configured && d->dtr; }
 size_t dwc3_queued(const struct dwc3 *d) { return d ? d->tx_used : 0; }
+uint64_t dwc3_tx_completed(const struct dwc3 *d) { return d ? d->tx_completed : 0; }
 uint64_t dwc3_dropped(const struct dwc3 *d) { return d ? d->dropped : 0; }
 size_t dwc3_rx_pending(const struct dwc3 *d) { return d ? d->rx_used : 0; }
 uint64_t dwc3_rx_overflow(const struct dwc3 *d) { return d ? d->rx_overflow : 0; }
@@ -703,4 +717,24 @@ int dwc3_stop(struct dwc3 *d)
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
     d->running = 0; return 0;
+}
+
+int dwc3_restart(struct dwc3 *d)
+{
+    if (!d || !d->dma_cpu) return -1;
+    if (d->running) {
+        int rc = dwc3_stop(d);
+        if (rc) return rc;
+    }
+    /* Only forget the old resources after HALT. Keep unacknowledged console
+     * bytes, but never replay a screenshot or carry RX across this reset. */
+    d->failed = 0;
+    d->event_offset = 0;
+    d->zlp_pending = d->full_speed = 0;
+    d->in_length = 0;
+    zero(d->active, sizeof(d->active));
+    zero(d->resource, sizeof(d->resource));
+    zero(d->line_coding, sizeof(d->line_coding));
+    int rc = controller_init(d);
+    return rc ? rc : dwc3_start(d);
 }

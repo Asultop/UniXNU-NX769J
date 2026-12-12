@@ -80,11 +80,13 @@ static void session_test(struct dwc3 *dev)
     assert(!dwc3_session_offer(dev, shot, sizeof(shot)));
     assert(dwc3_poll(dev, 1) == 0 && !memcmp(bulk, shot, sizeof(shot)));
     complete(dev, 5, 4);
+    assert(dwc3_tx_completed(dev) == sizeof(shot) - 4);
     assert(dwc3_session_pending(dev) && !memcmp(bulk, shot + sizeof(shot) - 4, 4));
     complete(dev, 5, 0);
     assert(!dwc3_session_pending(dev) && dwc3_queued(dev) == 3 && !memcmp(bulk, "log", 3));
     complete(dev, 5, 0);
     assert(dwc3_queued(dev) == 0);
+    assert(dwc3_tx_completed(dev) == sizeof(shot) + 3);
     assert(dwc3_session_offer(dev, shot, sizeof(shot)) && dwc3_poll(dev, 1) == 0);
     control(dev, 0x21, 0x22, 0);
     assert(!dwc3_session_pending(dev) && !dwc3_ready(dev));
@@ -93,6 +95,46 @@ static void session_test(struct dwc3 *dev)
     assert(dwc3_session_offer(dev, shot, sizeof(shot)) && dwc3_poll(dev, 1) == 0);
     device_event(dev, DWC3_DEVT_USBRST);
     assert(!dwc3_session_pending(dev) && !dwc3_ready(dev));
+}
+
+static void restart_test(struct dwc3 *dev)
+{
+    struct dwc3_snapshot state;
+    uint8_t bytes[4096];
+    uint8_t *out = arena + 8192 + 4 * 4096;
+    control(dev, 0, 9, 1);
+    control(dev, 0x21, 0x22, 1);
+    for (unsigned i = 0; i < sizeof(bytes); i++) out[i] = (uint8_t)i;
+    complete(dev, 4, 0);
+    assert(dwc3_rx_pending(dev) == sizeof(bytes) && !dwc3_rx_overflow(dev));
+    dwc3_snapshot(dev, &state);
+    assert(!(state.active_endpoints & (1u << 4)));
+    assert(dwc3_read(dev, bytes, sizeof(bytes)) == sizeof(bytes));
+    assert(!memcmp(bytes, out, sizeof(bytes)) && dwc3_poll(dev, 1) == 0);
+    dwc3_snapshot(dev, &state);
+    assert(state.active_endpoints & (1u << 4));
+    assert(dwc3_queue(dev, "kept", 4) == 4);
+    assert(dwc3_session_offer(dev, "old", 3));
+    assert(!dwc3_poll(dev, 1));
+    uint32_t overflow = (DWC3_DEVT_EVNTOVERFLOW << 8) | 1;
+    memcpy(arena + event_offset, &overflow, 4);
+    regs[DWC3_GEVNTCOUNT(0) / 4] = 4;
+    assert(dwc3_poll(dev, 1) == -7);
+    regs[DWC3_DSTS / 4] = 0;
+    arena[1024] = 0xab;
+    assert(dwc3_restart(dev) == -3 && arena[1024] == 0xab);
+    regs[DWC3_DSTS / 4] = DWC3_DSTS_DEVCTRLHLT;
+    assert(!dwc3_restart(dev) && !arena[1024]);
+    event_offset = 0;
+    assert(!dwc3_ready(dev) && !dwc3_session_pending(dev) && !dwc3_rx_pending(dev));
+    device_event(dev, DWC3_DEVT_USBRST);
+    device_event(dev, DWC3_DEVT_CONNECTDONE);
+    control(dev, 0, 9, 1);
+    control(dev, 0x21, 0x22, 1);
+    assert(dwc3_ready(dev) && dwc3_queued(dev) == 4);
+    assert(!memcmp(arena + 8192 + 5 * 4096, "kept", 4));
+    complete(dev, 5, 0);
+    assert(!dwc3_queued(dev));
 }
 
 int main(void)
@@ -115,6 +157,7 @@ int main(void)
     device_event(dev, DWC3_DEVT_CONNECTDONE);
     assert(ep0_starts == 2);
     session_test(dev);
+    restart_test(dev);
     puts("EP0 attach/reset, session data, partial IN, console, DTR drop and bus reset passed");
     return 0;
 }

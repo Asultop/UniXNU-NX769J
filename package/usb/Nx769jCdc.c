@@ -8,6 +8,7 @@
 #include "Nx769jEdl.h"
 #include "Nx769jScreenshot.h"
 #include "Nx769jEdlRequest.h"
+#include "Nx769jCdcWatchdog.h"
 #include "Dwc3Regs.h"
 #include "QcomUsbDmaDomain.h"
 
@@ -39,12 +40,9 @@ static uint32_t saved_clock, saved_vbus, init_timeout;
 static volatile uint32_t *usb2_refclk;
 static uint32_t inherited_refclk, inherited_phy_reset;
 static uint64_t counter_hz;
-/* Liveness guard. A host can stop consuming without telling us: DTR stays up,
- * dwc3_poll keeps returning zero events and the console quietly turns into a
- * drop counter. Watch the transmit queue so a byte that never leaves it is
- * noticed inside three seconds instead of never. An idle console has an empty
- * queue, so silence alone never trips this. */
-#define GUARD_STALL_SECONDS 3
+static struct nx_wd watchdog;
+static struct nx_wd_line feed_line;
+static struct nx_tx_watch tx_watch;
 #define GUARD_REARM_TRIES 8
 #define GUARD_DROP_LOG_SECONDS 15
 static uint32_t cdc_rx_bytes, cdc_stalls, cdc_rearms;
@@ -334,6 +332,11 @@ static void drain_console(void)
 {
     if (!dwc3_ready(dev)) return;
     size_t room = DWC3_TX_BYTES - dwc3_queued(dev);
+    /* Keep space for ACK and EDL replies even under continuous logging. */
+    if (nx_wd_enabled(&watchdog)) {
+        if (room <= 256) return;
+        room -= 256;
+    }
     unsigned tail = __atomic_load_n(&console_tail, __ATOMIC_RELAXED);
     while (room) {
         unsigned idx = tail % CONSOLE_BYTES;
@@ -478,6 +481,16 @@ static void shot_send(struct shot_state *s)
 #define EDL_WINDOW_MAX_SECONDS 30
 static void edl_console(unsigned idle_seconds);
 
+static void feed_byte(uint8_t byte)
+{
+    if (!nx_wd_enabled(&watchdog) || !nx_wd_byte(&feed_line, byte)) return;
+    char reply[] = "\r\nNX769J WD ACK 00000000\r\n";
+    if (DWC3_TX_BYTES - dwc3_queued(dev) < sizeof(reply) - 1 ||
+        !nx_wd_feed(&watchdog, counter_ticks(), counter_hz)) return;
+    __builtin_memcpy(reply + sizeof("\r\nNX769J WD ACK ") - 1, feed_line.token, NX_WD_TOKEN);
+    dwc3_queue(dev, reply, sizeof(reply) - 1);
+}
+
 /* The normal console is not a command interpreter: it recognises only the EDL
  * request line, and the worker hands the controller over when it sees it. */
 static void edl_byte(uint8_t c)
@@ -485,28 +498,41 @@ static void edl_byte(uint8_t c)
     if (nx_edl_request_byte(&edl_line, c)) __atomic_store_n(&edl_wanted, 1, __ATOMIC_RELEASE);
 }
 
-/* One re-arm, retried with backoff. A failed start used to be a single log
- * line and a console that stayed dead for the rest of the boot; retry it and
- * report the state through nx769j_cdc_stage instead. */
-static void cdc_rearm(const char *why)
+static void reset_input(void)
 {
-    printf("NX769J CDC %s; re-arming the controller\n", why);
-    cdc_stalls++;
     shot_cancel(&shot);
     shot.used = shot.discard = 0;
+    key_used = key_dropped = 0;
+    key_line[0] = 0;
+    feed_line = (struct nx_wd_line){0};
     nx_edl_request_reset(&edl_line);
     __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
+}
+
+/* Only the poll owner may stop DMA or rebuild the event ring. A restarted
+ * controller is not proof of a live host and does not extend the lease. */
+static int cdc_rearm(int rc)
+{
+    struct dwc3_snapshot state;
+    dwc3_snapshot(dev, &state);
+    printf("NX769J CDC stall rc=%d failed=%d cfg=%u dtr=%u queued=%u completed=%llu\n",
+           rc, state.failed, state.configured, state.dtr, state.queued, dwc3_tx_completed(dev));
+    __atomic_fetch_add(&cdc_stalls, 1, __ATOMIC_RELAXED);
+    reset_input();
+    tx_watch = (struct nx_tx_watch){0};
     for (unsigned attempt = 0; attempt < GUARD_REARM_TRIES; attempt++) {
-        dwc3_stop(dev);
-        if (dwc3_start(dev) == 0) {
-            cdc_rearms++;
+        rc = dwc3_restart(dev);
+        if (!rc) {
+            __atomic_fetch_add(&cdc_rearms, 1, __ATOMIC_RELAXED);
             nx769j_cdc_stage = 0xc00 | attempt;
-            return;
+            printf("NX769J CDC restarted attempt=%u; waiting for host\n", attempt + 1);
+            return 1;
         }
         IOSleep(250);
     }
     nx769j_cdc_stage = 0xcff;
-    printf("NX769J CDC re-arm is still failing; retrying every two seconds\n");
+    printf("NX769J CDC restart failed rc=%d\n", rc);
+    return 0;
 }
 
 /* "NX769J KEY <key> <0|1>" and "NX769J SPMI ..." on their own lines. */
@@ -516,14 +542,14 @@ static void key_command(void)
 	static const char spmi[] = "NX769J SPMI ";
 	static const char batt[] = "NX769J BATT ";
 	char *p = key_line;
-	if (key_dropped) {
+	if (key_dropped || !key_used) {
 		return;
 	}
-	if (!__builtin_memcmp(p, spmi, sizeof(spmi) - 1)) {
+	if (key_used >= sizeof(spmi) - 1 && !__builtin_memcmp(p, spmi, sizeof(spmi) - 1)) {
 		nx769j_spmi_command(key_line + sizeof(spmi) - 1);
 		return;
 	}
-	if (!__builtin_memcmp(p, batt, sizeof(batt) - 1)) {
+	if (key_used >= sizeof(batt) - 1 && !__builtin_memcmp(p, batt, sizeof(batt) - 1)) {
 		if (Nx769jBatteryCommand != NULL) {
 			Nx769jBatteryCommand(key_line + sizeof(batt) - 1);
 		} else {
@@ -563,42 +589,33 @@ static void key_byte(uint8_t c)
 
 static void worker(void *unused, wait_result_t result)
 {
-    unsigned failures = 0;
-    uint64_t progress = counter_ticks(), last_drop = dwc3_dropped(dev);
-    size_t last_queued = dwc3_queued(dev);
+    uint64_t last_drop = 0;
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
         if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
             int rc = poll_console();
-            /* A bus reset or a lost event buffer used to end this thread, which
-             * left the controller unserviced: the host then kept the port
-             * enumerated but could not configure it until the next boot. Drop the
-             * exchange state, retry briefly and re-arm the controller instead. */
-            if (rc < 0) {
-                if (++failures > 64) {
-                    cdc_rearm("poll failed");
-                    failures = 0;
-                } else {
-                    shot_cancel(&shot);
-                    shot.used = shot.discard = 0;
-                    nx_edl_request_reset(&edl_line);
-                    __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
-                }
+            unsigned pending = dwc3_ready(dev) && (dwc3_queued(dev) || dwc3_session_pending(dev));
+            if (rc < 0 || nx_tx_stalled(&tx_watch, counter_ticks(), counter_hz,
+                                        pending, dwc3_tx_completed(dev))) {
+                int restarted = cdc_rearm(rc);
                 __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
-                IOSleep(2);
+                IOSleep(restarted ? 2 : 2000);
                 continue;
             }
-            failures = 0;
             /* Console input is consumed whenever any console feature is on.
              * Gating it on the frame and EDL requests alone left a host that
              * wrote a debug line with no reader, and the OUT endpoint then
              * wedged for the rest of the boot. */
-            if (!__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE) &&
-                (shot_enabled || edl_request || keyinject)) {
+            if (!__atomic_load_n(&panic_length, __ATOMIC_ACQUIRE)) {
                 uint8_t bytes[64];
+                if (shot.generation != dwc3_rx_generation(dev) || shot.overflow != dwc3_rx_overflow(dev))
+                    reset_input();
                 shot_session(&shot);
-                size_t n = dwc3_read(dev, bytes, sizeof(bytes));
-                cdc_rx_bytes += (uint32_t)n;
-                for (size_t i = 0; i < n; ++i) {
+                /* At most three complete FEED lines in one 64-byte read. */
+                size_t n = nx_wd_enabled(&watchdog) && DWC3_TX_BYTES - dwc3_queued(dev) < 128 ?
+                    0 : dwc3_read(dev, bytes, sizeof(bytes));
+                __atomic_fetch_add(&cdc_rx_bytes, (uint32_t)n, __ATOMIC_RELAXED);
+                for (size_t i = 0; dwc3_ready(dev) && i < n; ++i) {
+                    feed_byte(bytes[i]);
                     if (shot_enabled) shot_byte(&shot, bytes[i]);
                     if (keyinject) key_byte(bytes[i]);
                     if (edl_request) edl_byte(bytes[i]);
@@ -614,22 +631,8 @@ static void worker(void *unused, wait_result_t result)
                 nx_edl_request_reset(&edl_line);
                 edl_console(EDL_REQUEST_IDLE_SECONDS);
             }
-            __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
-            /* Liveness guard: a byte that stays in the queue means the host
-             * stopped consuming. Silence alone is not a fault, so an empty
-             * queue never trips this. */
-            size_t queued = dwc3_queued(dev);
             uint64_t dropped = dwc3_dropped(dev);
             uint64_t now = counter_ticks();
-            if (queued != last_queued) {
-                last_queued = queued;
-                progress = now;
-            } else if (queued && now - progress > (uint64_t)GUARD_STALL_SECONDS * counter_hz) {
-                printf("NX769J CDC transmit queue stalled at %u bytes\n", (unsigned)queued);
-                cdc_rearm("transmit queue stalled");
-                last_queued = dwc3_queued(dev);
-                progress = counter_ticks();
-            }
             if (dropped != last_drop) {
                 if (dropped - last_drop > 4096 &&
                     now - cdc_last_drop_log > (uint64_t)GUARD_DROP_LOG_SECONDS * counter_hz) {
@@ -637,8 +640,9 @@ static void worker(void *unused, wait_result_t result)
                     printf("NX769J CDC host is slow: dropped %llu bytes\n", (unsigned long long)dropped);
                 }
                 last_drop = dropped;
-                cdc_dropped = dropped;
+                __atomic_store_n(&cdc_dropped, dropped, __ATOMIC_RELEASE);
             }
+            __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
         }
         IOSleep(2);
     }
@@ -662,9 +666,11 @@ static void edl_trace_call(uint32_t fid, uint64_t arg1)
 }
 
 /* SMCCC 1.x, including the Qualcomm interrupted-call continuation in x6. */
-static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+static struct nx_edl_result edl_smc_call(uint32_t fid, uint64_t arg1, uint64_t arg2, uint64_t arg3, int trace_usb)
 {
-    edl_trace_call(fid, arg1);
+    /* A timed-out poller can be holding busy in MMIO. The watchdog must
+     * never touch the controller, not even to print the reset trace. */
+    if (trace_usb) edl_trace_call(fid, arg1);
     register uint64_t x0 __asm__("x0") = fid, x1 __asm__("x1") = arg1;
     register uint64_t x2 __asm__("x2") = arg2, x3 __asm__("x3") = arg3;
     register uint64_t x4 __asm__("x4") = 0, x5 __asm__("x5") = 0;
@@ -681,7 +687,7 @@ static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, 
             char trace[] = "\r\nNX769J EDL SMC 0000000000000000 0000000000000000\r\n";
             nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC ") - 1, fid);
             nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC 0000000000000000 ") - 1, x0);
-            dwc3_queue(dev, trace, sizeof(trace) - 1);
+            if (trace_usb) dwc3_queue(dev, trace, sizeof(trace) - 1);
             return (struct nx_edl_result){(int32_t)x0, x1};
         }
         x1 = arg1;
@@ -690,6 +696,51 @@ static struct nx_edl_result edl_smc(uint32_t fid, uint64_t arg1, uint64_t arg2, 
         x4 = x5 = x7 = 0;
     }
     return (struct nx_edl_result){-1, 0};
+}
+
+static struct nx_edl_result edl_smc(uint32_t fid, uint64_t a, uint64_t b, uint64_t c)
+{
+    return edl_smc_call(fid, a, b, c, 1);
+}
+
+static struct nx_edl_result edl_smc_quiet(uint32_t fid, uint64_t a, uint64_t b, uint64_t c)
+{
+    return edl_smc_call(fid, a, b, c, 0);
+}
+
+static const char *reset_to_edl(nx_edl_call call)
+{
+    if (!nx_wd_claim(&watchdog)) return "RESET IN PROGRESS";
+    const char *failure = nx_edl_reset(call);
+    nx_wd_release(&watchdog);
+    return failure;
+}
+
+/* Never acquire busy, wait for a USB reply, or fall back to a normal restart.
+ * If firmware returns, nx_edl_reset has attempted to restore the old cookie. */
+static void watchdog_check(void)
+{
+    static uint64_t retry_at;
+    uint64_t now = counter_ticks();
+    if (!nx_wd_expired(&watchdog, now)) return;
+    uint64_t retry = __atomic_load_n(&retry_at, __ATOMIC_ACQUIRE);
+    if (now < retry || !__atomic_compare_exchange_n(&retry_at, &retry, now + 5 * counter_hz,
+                                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    nx769j_cdc_stage = 0xe01;
+    const char *failure = reset_to_edl(edl_smc_quiet);
+    nx769j_cdc_stage = 0xeff;
+    static const char prefix[] = "\r\nNX769J WD EDL ERROR ";
+    nx769j_cdc_console(prefix, sizeof(prefix) - 1);
+    nx769j_cdc_console(failure, (unsigned)__builtin_strlen(failure));
+    nx769j_cdc_console("\r\n", 2);
+}
+
+static void watchdog_worker(void *unused, wait_result_t result)
+{
+    for (;;) {
+        watchdog_check();
+        IOSleep(200);
+    }
 }
 
 /* Called with exclusive controller ownership. USB reset, DTR drop or lost
@@ -702,21 +753,24 @@ static void edl_console(unsigned idle_seconds)
     struct nx_edl_input input = {0};
     uint8_t bytes[64];
     uint32_t generation = dwc3_rx_generation(dev);
-    uint64_t overflow = dwc3_rx_overflow(dev), offered = 0, idle_deadline = 0;
+    uint64_t overflow = dwc3_rx_overflow(dev), offered = 0;
+    uint64_t idle_deadline = idle_seconds ? counter_ticks() + idle_seconds * counter_hz : 0;
     uint64_t window_deadline = idle_seconds ? counter_ticks() + (uint64_t)EDL_WINDOW_MAX_SECONDS * counter_hz : 0;
     int pending = 0;
-    if (shot_enabled) { shot_cancel(&shot); shot.used = shot.discard = 0; }
+    reset_input();
     while (dwc3_read(dev, bytes, sizeof(bytes))) {} /* Discard pre-panic data. */
     while (poll_console() >= 0) {
+        if (nx_wd_enabled(&watchdog)) watchdog_check();
         if (shot_enabled) shot_session(&shot);
         if (!dwc3_ready(dev) || generation != dwc3_rx_generation(dev) || overflow != dwc3_rx_overflow(dev)) {
             input = (struct nx_edl_input){0};
+            feed_line = (struct nx_wd_line){0};
             pending = 0;
             generation = dwc3_rx_generation(dev);
             overflow = dwc3_rx_overflow(dev);
             while (dwc3_read(dev, bytes, sizeof(bytes))) {}
         } else if (pending && !dwc3_queued(dev)) {
-            const char *failure = nx_edl_reset(edl_smc);
+            const char *failure = reset_to_edl(edl_smc);
             dwc3_queue(dev, "\r\nNX769J EDL ERROR ", sizeof("\r\nNX769J EDL ERROR ") - 1);
             dwc3_queue(dev, failure, __builtin_strlen(failure));
             dwc3_queue(dev, "\r\n", 2);
@@ -726,6 +780,7 @@ static void edl_console(unsigned idle_seconds)
             size_t count = dwc3_read(dev, bytes, sizeof(bytes));
             if (count && idle_seconds) idle_deadline = counter_ticks() + (uint64_t)idle_seconds * counter_hz;
             for (size_t i = 0; i < count; i++) {
+                if (!input.challenge) feed_byte(bytes[i]);
                 if (shot_enabled && !input.challenge) shot_byte(&shot, bytes[i]);
                 enum nx_edl_request request = nx_edl_byte(&input, bytes[i]);
                 if (request == NX_EDL_PREPARE) {
@@ -764,6 +819,22 @@ void nx769j_cdc_stats(uint32_t *rx, uint64_t *dropped, uint32_t *stalls, uint32_
     if (rearms) *rearms = __atomic_load_n(&cdc_rearms, __ATOMIC_ACQUIRE);
 }
 
+/* Other CPUs may already be parked. Keep the deadline live on the panic CPU
+ * even when the interrupted worker still owns busy or USB never came up. */
+void nx769j_cdc_panic_wait(void)
+{
+    if (!nx_wd_enabled(&watchdog)) return;
+    if (__atomic_load_n(&active, __ATOMIC_ACQUIRE) &&
+        !__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+        edl_console(0);
+        __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    }
+    for (;;) {
+        watchdog_check();
+        delay_us(NULL, 1000);
+    }
+}
+
 /* Called by the panic screen after it has rendered the message and frames.
  * Never wait for a lock held on an interrupted CPU or allocate in this path. */
 void nx769j_cdc_panic(const char *message, unsigned length)
@@ -771,6 +842,7 @@ void nx769j_cdc_panic(const char *message, unsigned length)
     uint64_t deadline;
     if (message != nx769j_cdc_panic_text || !length || length > sizeof(nx769j_cdc_panic_text)) return;
     __atomic_store_n(&panic_length, length, __ATOMIC_RELEASE);
+    nx769j_cdc_panic_wait();
     if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE)) return;
     clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
     do {
@@ -802,10 +874,25 @@ void nx769j_cdc_start(void)
     }
     PE_parse_boot_argn("nx769j-fw", &nx769j_cdc_fw, sizeof(nx769j_cdc_fw));
     nx769j_cdc_stage = 0x100;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(counter_hz));
+    if (!counter_hz || counter_hz > UINT32_MAX) return;
+    unsigned wd = 0;
+    PE_parse_boot_argn("nx769j-cdc-wd", &wd, sizeof(wd));
+    if (wd == 1) {
+        nx_wd_arm(&watchdog, counter_ticks(), counter_hz);
+        if (kernel_thread_start(watchdog_worker, NULL, &thread) != KERN_SUCCESS) {
+            nx769j_cdc_stage = 0xe02;
+            __atomic_store_n(&watchdog.deadline, NX_WD_EXPIRED, __ATOMIC_RELEASE);
+            nx769j_cdc_panic_wait();
+            return;
+        }
+        thread_deallocate(thread);
+        printf("NX769J WD armed boot=%u feed=%u\n", NX_WD_BOOT_SECONDS, NX_WD_FEED_SECONDS);
+    }
     PE_parse_boot_argn("nx769j-panic-edl", &panic_edl, sizeof(panic_edl));
     panic_edl = panic_edl == 1;
     PE_parse_boot_argn("nx769j-edl-request", &edl_request, sizeof(edl_request));
-    edl_request = edl_request == 1 || panic_edl;
+    edl_request = edl_request == 1 || panic_edl || wd == 1;
     PE_parse_boot_argn("nx769j-shot", &shot_enabled, sizeof(shot_enabled));
     PE_parse_boot_argn("nx769j-keyinject", &keyinject, sizeof(keyinject));
     if (keyinject != 1 && keyinject != 2) {
@@ -854,9 +941,7 @@ void nx769j_cdc_start(void)
     nx769j_cdc_stage = 0x500;
     uint64_t ctr, pa = contiguous_pa(dma, sizeof(dma));
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(counter_hz));
     nx769j_cdc_stage = 0x501;
-    if (!counter_hz || counter_hz > UINT32_MAX) return;
     line_size = 4u << ((ctr >> 16) & 15);
     /* The DWC3 transport keeps CPU and DMA ownership on separate 64-byte lines. */
     nx769j_cdc_stage = 0x502;
@@ -920,8 +1005,9 @@ void nx769j_cdc_start(void)
     while (counter_ticks() - start < 12 * counter_hz) {
         if (poll_console() < 0) {
             log_enumeration("poll failed");
-            return;
+            break; /* The worker owns retries; the original lease still applies. */
         }
+        if (nx_wd_enabled(&watchdog) && dwc3_ready(dev) && dwc3_rx_pending(dev)) break;
         if (!sampled && counter_ticks() - start >= counter_hz) {
             sampled = 1;
             log_enumeration("poll 1s");

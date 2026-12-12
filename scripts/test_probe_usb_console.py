@@ -6,9 +6,68 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from nx769j_cdc_watchdog import HostWatchdog
+
+
+class HeartbeatTest(unittest.TestCase):
+    def test_one_outstanding_fragmented_ack_and_timeout(self):
+        sent = []
+        def write(data):
+            sent.append(data)
+            return len(data)
+        wd = HostWatchdog(SimpleNamespace(write=write), lambda _: None)
+        with patch('nx769j_cdc_watchdog.time.monotonic', return_value=10) as clock:
+            wd.tick()
+            self.assertRegex(sent[0], rb'^NX769J WD FEED [a-f0-9]{8}\n$')
+            clock.return_value = 13
+            wd.tick()
+            self.assertEqual(len(sent), 1)
+            wd.observe(b'\r\nNX769J WD ACK stale000\r\n')
+            self.assertIsNone(wd.last_ack)
+            for byte in wd.pending:
+                wd.observe(bytes([byte]))
+            self.assertEqual((wd.last_ack, wd.count), (13, 1))
+            wd.tick()
+            clock.return_value = 19
+            with self.assertRaises(TimeoutError):
+                wd.observe(wd.pending)
+            self.assertEqual(len(sent), 2)
+
+    def test_short_write(self):
+        with self.assertRaises(OSError):
+            HostWatchdog(SimpleNamespace(write=lambda _: 0)).tick()
+
 
 @unittest.skipUnless(importlib.util.find_spec('serial'), 'pyserial is required for CDC capture')
 class MarkerCaptureTest(unittest.TestCase):
+    def test_never_feed_edl_or_unknown_serial(self):
+        capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
+        port = SimpleNamespace(device='COM1', vid=0x1209, pid=0x316d, serial_number='other')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capture.__globals__, usb_ports=lambda: [port]), \
+                patch.object(capture.__globals__['serial'], 'Serial') as opened:
+            path = Path(tmp) / 'capture.bin'
+            for identity in [(0x05c6, 0x9008), (1, 2)]:
+                with self.assertRaises(ValueError):
+                    capture(identity, 'COM1', path, 1, watchdog=True)
+            self.assertEqual(capture((port.vid, port.pid), None, path, 0.02, watchdog=True), 1)
+            opened.assert_not_called()
+            self.assertFalse(path.exists())
+
+    def test_disconnect_fails_even_with_marker_and_ack(self):
+        capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
+        serial = capture.__globals__['serial']
+        port = SimpleNamespace(device='COM3', vid=0x1209, pid=0x316d, serial_number='NX769J-20F66')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(capture.__globals__, usb_ports=lambda: [port]), \
+                patch.object(serial, 'Serial') as opened, patch('secrets.token_hex', return_value='abc12345'):
+            path = Path(tmp) / 'capture.bin'
+            data = capture.__globals__['XNU_MARKER'] + b'\r\nNX769J WD ACK abc12345\r\n'
+            opened.return_value.write.side_effect = len
+            opened.return_value.in_waiting = 100
+            opened.return_value.read.side_effect = [data, serial.SerialException('disconnected')]
+            self.assertEqual(capture((port.vid, port.pid), None, path, 1, True, True), 1)
+            self.assertEqual(path.read_bytes(), data)
+            opened.return_value.write.assert_called_once_with(b'NX769J WD FEED abc12345\n')
+
     def test_windows_open_purge_precedes_first_transmit(self):
         capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
         serial = capture.__globals__['serial']

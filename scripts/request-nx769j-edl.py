@@ -2,8 +2,8 @@
 """Request EDL from the NX769J CDC console and verify a fresh Qualcomm USB attachment.
 
 The exchange is the same in the panic console and in the normal worker; the
-normal worker needs nx769j-panic-edl=1 or nx769j-edl-request=1 in the boot
-arguments. It returns to the running system if no GO arrives within 20 seconds.
+normal worker accepts nx769j-panic-edl=1, nx769j-edl-request=1 or nx769j-cdc-wd=1.
+The normal exchange ends after five idle seconds or thirty seconds total.
 """
 import argparse
 import re
