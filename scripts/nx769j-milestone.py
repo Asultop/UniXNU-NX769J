@@ -44,13 +44,33 @@ def verdicts(text):
         out.append(("cdc frames", "FAIL", "no SHOT traffic in the capture"))
 
     keys = "\n".join(report.keys_section(text))
+    base = report.keys_baseline_module().verdicts(text)
+    wrong = [(name, why) for name, state, why in base if state == "INCONSISTENT"]
+    phantom = [(name, why) for name, state, why in base if state == "PRESSED"]
+    clean = base and all(state == "RELAXED" for _n, state, _w in base)
     parked = re.search(r'KEYS parked after (\d+) faults', text)
-    if parked:
+    if wrong:
+        # A field that disagrees with its own raw bytes means the line cannot be
+        # read as evidence for anything, so it is settled before the rest.
+        out.append(("side keys", "FAIL",
+                    "the baseline line contradicts itself: %s %s" % wrong[0]))
+    elif phantom:
+        out.append(("side keys", "FAIL",
+                    "%s reads pressed at boot: that line's sense is wrong or floats" % phantom[0][0]))
+    elif parked:
         # Parking is the sampler's last-line defence: it stops polling, so a
         # delivered self test edge no longer means a press can be delivered.
         out.append(("side keys", "FAIL", "the sampler parked after %s faults" % parked.group(1)))
     elif "presses:" in keys and "none in this capture" not in keys:
-        out.append(("side keys", "PASS", keys.splitlines()[0].replace("presses: ", "")))
+        # The keys section now opens with the boot baseline, so the press line has to be
+        # selected by name: taking the first line would report the baseline as a press.
+        press = next((line for line in keys.splitlines() if line.startswith("presses: ")), "")
+        out.append(("side keys", "PASS", press.replace("presses: ", "")))
+    elif clean:
+        # The bus answered and every line read relaxed at boot. That is the state a
+        # press has to change, so it is progress without being the milestone.
+        out.append(("side keys", "PARTIAL",
+                    "the sampler answered and every line read relaxed at boot"))
     elif "the delivery path works" in keys:
         out.append(("side keys", "PARTIAL", "the boot self test was delivered and nothing was pressed"))
     elif "refused the edge" in keys:
@@ -154,6 +174,24 @@ FULL = ("NX769J SHOT1 00000010\n"
 
 
 def selftest():
+
+    # A baseline decides nothing by itself, so its three states are separate rows:
+    # relaxed is progress, phantom is a polarity or floating-line fault, and a field
+    # that disagrees with its own bytes cannot be evidence at all.
+    relaxed = "NX769J KEYS baseline pon 00 gpio 01 -> power 0 volume-down 0 volume-up 0"
+    phantom = "NX769J KEYS baseline pon 80 gpio 01 -> power 1 volume-down 0 volume-up 0"
+    lying = "NX769J KEYS baseline pon 00 gpio 01 -> power 0 volume-down 0 volume-up 1"
+    rows = {name: state for name, state, _why in verdicts(relaxed)}
+    assert rows["side keys"] == "PARTIAL", rows
+    rows = {name: state for name, state, _why in verdicts(phantom)}
+    assert rows["side keys"] == "FAIL", rows
+    rows = {name: state for name, state, _why in verdicts(lying)}
+    assert rows["side keys"] == "FAIL", rows
+    pressed = relaxed + chr(10) + "NX769J KEYS volume up down"
+    rows = {name: state for name, state, _why in verdicts(pressed)}
+    assert rows["side keys"] == "PASS", rows
+    why = [w for name, state, w in verdicts(pressed) if name == "side keys"][0]
+    assert "volume up" in why and "RELAXED" not in why, why
     rows = {name: state for name, state, _why in verdicts(FULL)}
     assert rows["cdc frames"] == "PASS", rows
     assert rows["side keys"] == "PASS", rows

@@ -336,6 +336,23 @@ printf that prints the raw bit instead of the decoded state - [object Object]PRE
 line reads pressed at boot, and [object Object]RELAXED[object Object] otherwise. That turns the polarity
 question into something a capture answers instead of something the comment claims.
 
+**The baseline line and its three readers.** The boot baseline is one line and three
+questions: is it there at all, does each field agree with the byte it came from, and
+does a line read pressed while nobody is touching the phone. [object Object]nx769j-keys-baseline.py[object Object]
+answers those; [object Object]keys_section[object Object] in the capture report prints them per key, and
+the milestone turns them into the side-keys row.
+
+The row order matters more than it looks. A press must outrank a relaxed baseline -
+otherwise a capture that delivered a key reads as merely clean - and a self-
+contradicting line must outrank everything, because a field that disagrees with its
+own bytes is not evidence for anything downstream. Phantom presses rank above clean
+for the same reason a fault outranks a success. The first attempt had the clean branch
+ahead of the press branch and reported a real press as [object Object]PARTIAL[object Object].
+
+The PASS reason is selected by name rather than by position, since the section now
+opens with the baseline. The selftest pins both the state and the reason, which is
+what caught the first line being reported as a press.
+
 ## The gauge, armed from boot
 
 Identification settled the pair on this board: ppid 0060, register a0, the shadow pair

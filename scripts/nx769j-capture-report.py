@@ -261,6 +261,16 @@ KEYS_STATE = re.compile(r"NX769J KEYS (?:polls (\d+) )?(?:pon [0-9a-f]{2} gpio [
                         r"(?: delivered (\d+) refused (\d+))?")
 
 
+def keys_baseline_module():
+    """The sibling decoder for the boot baseline line, loaded by path: the file name
+    has a dash, so it cannot be imported by name."""
+    path = Path(__file__).resolve().parent / "nx769j-keys-baseline.py"
+    spec = importlib.util.spec_from_file_location("keys_baseline", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def keys_section(text):
     """What a capture proves about the side keys.
 
@@ -280,8 +290,12 @@ def keys_section(text):
     edges = KEYS_EDGE.findall(joined)
     injects = KEYS_INJECT.findall(joined)
     states = KEYS_STATE.findall(joined)
+    base = keys_baseline_module().verdicts(joined)
     out = []
-    if not states and not edges:
+    for name, state, why in base:
+        if state != "MISSING":
+            out.append("baseline %s: %s (%s)" % (name, state, why))
+    if not states and not edges and all(state == "MISSING" for _n, state, _w in base):
         return ["no sampler line in the capture: run with nx769j-keys=1"]
     if edges:
         pairs = {}
