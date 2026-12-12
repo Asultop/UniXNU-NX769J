@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """Compare the shipped CP protect table with a730_protect in the pinned catalog.
 
-CP_PROTECT_CNTL bit 3 makes the last span reach the end of the register space, so the
-table's tail decides what stays writable for the CP. a730_protect has 48 entries, of
-which positions 45 and 46 are zero on purpose and position 47 is the final span the
-kernel never writes. The component ships a {index, value} table instead, so the check
-is that every nonzero catalog position appears with that index and that nothing at or
-past the span is written.
+Linux a6xx_set_cp_protect writes the final span at count_max - 1 after
+the loop. The generated component table is sparse: omit slots 45 and 46
+but retain the last span at 47. Check every value as well as its index.
 
-Usage: nx769j-cp-protect.py   |   --selftest
+Usage: nx769j-cp-protect.py --header PATH/NativeAdrenoA740HwInit.h | --selftest
 """
 import argparse
 import re
@@ -38,48 +35,69 @@ def catalog_entries(path):
     return out
 
 
-def compare(pinned, shipped):
-    """(agreed, missing, span_written) between the catalog and the shipped indices."""
-    nonzero = [(pos, value) for pos, value in pinned if value is not None]
-    indices = [index for index, _value in shipped]
-    agreed = [pos for pos, _value in nonzero if pos in indices]
-    missing = [pos for pos, _value in nonzero if pos not in indices]
-    span_written = [index for index in indices if index + 1 >= SPAN]
-    return agreed, missing, span_written
+def expected(pinned):
+    if not pinned or len(pinned) != SPAN or [i for i, v in pinned if v is None] != [45, 46]:
+        raise ValueError('Unexpected a730_protect_regs layout')
+    result = []
+    for index, span in pinned:
+        if span is None:
+            continue
+        kind, start, length = span
+        if kind not in ('NORDWR', 'RDONLY') or start > 0x3ffff or length > 0x3fff:
+            raise ValueError(f'Invalid catalog span {index}')
+        # Linux a6xx_gpu.h: A6XX_PROTECT_NORDWR / A6XX_PROTECT_RDONLY.
+        result.append((index, ((kind == 'NORDWR') << 31) | (length << 18) | start))
+    return result
+
+
+def check_header(text, wanted):
+    table = re.search(r'NativeAdrenoA740Protect\[\]\[2\]\s*=\s*\{(.*?)\};', text, re.S)
+    count = re.search(r'#define\s+NATIVE_ADRENO_A740_PROTECT_COUNT\s+(\d+)', text)
+    if not table or not count or int(count[1]) != len(wanted):
+        raise ValueError('Missing sparse table or incorrect component count')
+    rows = [s.strip() for s in table[1].splitlines() if s.strip()]
+    if len(rows) != len(wanted):
+        raise ValueError('Unexpected number of CP protect rows')
+    for row, (index, value) in zip(rows, wanted):
+        entry = re.fullmatch(r'\{\s*(\d+)\s*,\s*(0x[0-9a-fA-F]+)\s*\},?', row)
+        if not entry or (int(entry[1]), int(entry[2], 16)) != (index, value):
+            raise ValueError(f'Expected CP protect slot {index} = {value:#010x}, got {row}')
 
 
 def selftest():
-    pinned = [(0, ('RDONLY', 0, 1)), (1, ('NORDWR', 2, 0)), (2, None), (3, ('NORDWR', 9, 0))]
-    agreed, missing, span_written = compare(pinned, [(0, 1), (1, 2)])
-    assert agreed == [0, 1] and missing == [3] and span_written == [], (agreed, missing, span_written)
-    agreed, missing, span_written = compare(pinned, [(0, 1), (1, 2), (3, 9)])
-    assert agreed == [0, 1, 3] and missing == [] and span_written == [], span_written
-    # The span is the last position of a 48-entry array, so an index of 47 must be
-    # reported as written and 46 must not.
-    late = [(46, ('NORDWR', 1, 0)), (47, ('NORDWR', 2, 0))]
-    _a, _m, span_written = compare(late, [(46, 1)])
-    assert span_written == [], span_written
-    _a, _m, span_written = compare(late, [(46, 1), (47, 2)])
-    assert span_written == [47], span_written
+    pinned = [(i, ('RDONLY', i, 1)) for i in range(45)]
+    pinned.extend([(45, None), (46, None), (47, ('NORDWR', 0x1f8c0, 0))])
+    wanted = expected(pinned)
+    assert wanted[0] == (0, 0x40000) and wanted[-1] == (47, 0x8001f8c0)
+    header = 'NativeAdrenoA740Protect[][2]={\n' + ''.join(
+        '{%d,%#x},\n' % row for row in wanted) + '};\n#define NATIVE_ADRENO_A740_PROTECT_COUNT 46'
+    check_header(header, wanted)
+    for error in ('', '{45,0x8001f8c0},', '{44,0x8001f8c0},', '{47,0x1f8c0},'):
+        try:
+            check_header(header.replace('{47,0x8001f8c0},', error), wanted)
+        except ValueError:
+            continue
+        raise AssertionError(f'Accepted invalid tail: {error}')
     print('selftest ok')
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--selftest', action='store_true')
+    cli.add_argument('--header', type=Path, help='generated Adreno740 component header')
     args = cli.parse_args()
     if args.selftest:
         selftest()
         return 0
-    pinned = catalog_entries(CATALOG)
-    if pinned is None:
-        print('no a730_protect_regs[] in %s' % CATALOG)
+    try:
+        wanted = expected(catalog_entries(CATALOG))
+        if args.header:
+            check_header(args.header.read_text(), wanted)
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
         return 1
-    print('catalog: %d entries, %d nonzero' % (len(pinned), sum(1 for _pos, v in pinned if v)))
-    zeros = [pos for pos, value in pinned if value is None]
-    print('zero entries left untouched: %s' % (' '.join(str(pos) for pos in zeros) or 'none'))
-    print('span entry the kernel must not write: %d' % (SPAN - 1))
-    print('shipped table: checked by scripts/nx769j-cp-protect.py against the component header')
+    print(f'catalog: {len(wanted)} spans, skip 45 and 46, final slot 47 = {wanted[-1][1]:#010x}')
+    print('component header matches' if args.header else 'catalog only; use --header to check the component')
     return 0
 
 

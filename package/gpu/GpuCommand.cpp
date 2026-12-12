@@ -228,16 +228,9 @@ bool hwInit()
 	gpuWrite(A740_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffff);
 	gpuWrite(A740_UCHE_CLIENT_PF, (1u << 7) | 0x1);
 	gpuWrite(A740_CP_PROTECT_CNTL, (1u << 0) | (1u << 1) | (1u << 3));
-	// a6xx_set_cp_protect writes CP_PROTECT(i) for i < count - 1 only: the last entry of
-	// a730_protect is the span that LAST_SPAN_INF_RANGE stretches to the end of the
-	// register space, so writing it as a bounded range would move the infinite span and
-	// leave everything between the previous entry and it unprotected. a730_protect has
-	// 48 entries, so index 47 is that span.
-	constexpr uint32_t kProtectSpans = 48;
+	// Linux a6xx_set_cp_protect writes the final span separately at count_max - 1.
+	// The generated table already places it at slot 47 and omits holes 45 and 46.
 	for (unsigned i = 0; i < NATIVE_ADRENO_A740_PROTECT_COUNT; ++i) {
-		if (NativeAdrenoA740Protect[i][0] + 1 >= kProtectSpans) {
-			continue;
-		}
 		gpuWrite(A740_CP_PROTECT + NativeAdrenoA740Protect[i][0], NativeAdrenoA740Protect[i][1]);
 	}
 	gpuWrite(A740_UCHE_CMDQ_CONFIG, (6u << 16) | (6u << 12) | (9u << 8) | (1u << 3) | (1u << 2) | 2u);

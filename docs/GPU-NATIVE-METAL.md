@@ -566,21 +566,17 @@ with content leaves the fault elsewhere.
 
 **The power-up list is complete, and the check was not.** buildPwrupA750() writes sixteen offsets from the component and appends REG_A7XX_GRAS_NC_MODE_CNTL seventeenth; the count comparison saw the header and not the builder, so it reported a one-entry difference for as long as the append existed. Resolved through the register XML the two sides hold the same seventeen offsets. The constant that supplies the seventeenth is defined only in the component headers, #define A740_GRAS_NC_MODE_CNTL 0x08602, which is the pinned offset at position thirteen; the builder writes it last instead. A sequence of independent register restores does not depend on their order, so the difference is a reading aid, not a defect, and it is now printed as such rather than as a gap.
 
-**One protect entry too many.** `a730_protect_regs[]` has 48 entries and
-`a6xx_set_cp_protect` writes only the first 47: the last one is the span that
-CP_PROTECT_CNTL bit 3 stretches to the end of the register space, so writing it as a
-bounded range moves the infinite span. Positions 45 and 46 are zero on purpose -
-the catalog says so - and the shipped table carries neither, correctly.
+**CP protection spans.** Linux v6.16 `a6xx_set_cp_protect` skips empty slots
+in the loop and writes the final entry separately at `count_max - 1`. The
+generated table already has the correct indices: 0 through 44, then 47. Write
+all 46 rows. With `CP_PROTECT_CNTL` bit 3 set, slot 47 (`0x8001f8c0`) covers
+the remaining registers starting at `0x1f8c0`. Leave slots 45 and 46 alone.
 
-It also carried position 47. Writing that makes 0x1f8c0 the start of the infinite
-span instead of 0x1f8a3, and leaves everything between them unprotected where the
-catalog protects it. The kernel now skips any entry at or past the span, with the
-count pinned as 48 and the reason written beside it.
-
-This does not explain a stalled CP: protection that is too weak does not stop
-anything. It is recorded because it is a difference from the catalog that a
-comparison can prove, and because the next reader of that table deserves to know
-which entry is the span.
+Run `python scripts/nx769j-cp-protect.py --header PATH/NativeAdrenoA740HwInit.h`
+against the header used by the kernel build. This checks indices and values,
+not GPU execution. On the 20F66 `gpu-tail` run both kernel IBs completed, but
+the first Turnip job (fence 7) stalled with fence 6 still visible. A zero
+protection status alone does not establish a successful submit or readback.
 
 **What the aperture actually selects.** CP_APERTURE_CNTL_HOST is a bitset in the pinned
 XML, so the sequence can be read instead of guessed. Its PIPE field sits at bits 12..13 and
