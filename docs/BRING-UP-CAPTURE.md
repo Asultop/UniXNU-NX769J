@@ -241,3 +241,23 @@ waits for the console gadget, using the hardware identity the USB component decl
 a fixed window, and then prints the same table and milestone the judges produce. A phone that
 never boots leaves no file and says so, instead of writing an empty capture that would later
 read as a silent kernel.
+
+### The download loop alternates and cannot be driven
+
+Reading the port directly shows why the programmer keeps failing:
+
+```
+idle read            0 byte(s)
+write cmd 5          48 bytes  cmd 1 (HELLO)  version 3  min 1  max_cmd 0x400
+write cmd 7 (reset)  8 bytes   cmd 8
+write cmd 2 (resp)   16 bytes  cmd 4 (DONE)  image 13  status 1
+write cmd 5 again    16 bytes  cmd 4 (DONE)  image 13  status 1
+```
+A hello appears once, then every write is answered with the same completed-image
+acknowledgement. That is not a handshake a host can complete: the device answers as though
+the transfer finished, so a client that sends the hello response is told the image is done
+and a client that waits for a read request waits forever.
+
+Its own reset command does not reset it either, and the vendor programmer offers a forced
+command mode that produces no output on this target. The loop is broken outside the protocol:
+by removing power, or by re-enumerating the device, which on Windows needs elevation.
