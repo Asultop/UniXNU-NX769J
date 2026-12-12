@@ -1143,3 +1143,39 @@ Two consequences. The stall is not a missing start, so the next place to look is
 engine does with the first packet it executes. And the microcode base is written twice, in
 the port and again by the initialisation component; the second write is redundant but
 harmless, and a capture that shows one base cannot say which write produced it.
+
+## The packet the CP stops on is the initialisation packet
+
+The recorded exec line reads:
+
+```
+RBBM_STATUS 00000003 cp-int 00005 opcode 00000048 rptr/wptr 00000000/00000040
+shadow 0 smmu-fsr 0 rptraddr 00000008ff000010 sqe 08ff00c000
+```
+
+Three of those numbers settle the reading. The bus reported no fault, so the addresses
+are translatable. The write pointer holds 0x40 words and the read pointer never left zero,
+so the engine consumed nothing. And the status register names opcode 0x48, which is
+CP_ME_INIT itself:
+
+```
+stopped on the packet
+the read pointer never left zero and the status register names CP_ME_INIT, so the CP began
+that packet and did not finish it
+```
+
+So the engine starts, fetches the first packet and stops inside it. That rules out the
+three faults worth ruling out: a ring the CP never attached, a microcode base of zero, and
+a bus translation fault. What remains is the packet contents or the memory it points at.
+
+The packet points at exactly one thing. Its last payload word is BIT(31), which tells the CP
+to read the power-up register list, and the driver shows that list is not a bare run of
+offset and value pairs. Its first six words are a lock header: gpu_req, cpu_req, turn,
+ifpc_list_len, preemption_list_len and dynamic_list_len, and only then the pairs, with the
+counts written as the number of pairs and of triplets.
+
+If the packer omits that header, the lengths the CP reads are the first registers and their
+values, and the fault lands inside CP_ME_INIT with the read pointer still at zero - the
+signature in the capture. The packer lives in the guest component tree, not in this
+repository, so the next check is to read NativeAdrenoPwrupList::pack and confirm it writes
+those six words before the first pair.
