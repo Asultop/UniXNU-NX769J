@@ -64,14 +64,27 @@ def toolchain(script):
             found[name] = base.rstrip('/') + '/' + tail
     return found
 
-def in_wsl(path, distro):
-    """Whether an absolute Linux path exists, asked of WSL rather than of a Windows drive letter."""
+def probe(path, distro, sudo=False):
+    """One existence question asked inside WSL, as the user or as root."""
+    args = ['wsl.exe', '-d', distro, '-e']
+    args += ['sudo', '-n'] if sudo else []
     try:
-        done = subprocess.run(['wsl.exe', '-d', distro, '-e', 'test', '-e', path],
-                              capture_output=True, timeout=60)
+        done = subprocess.run(args + ['test', '-e', path], capture_output=True, timeout=60)
         return done.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def in_wsl(path, distro):
+    """'present', 'root-only' or 'absent' for an absolute Linux path, asked of WSL.
+
+    The venv and the build tree live under /root, which the login user cannot traverse, so a plain test
+    says absent for a file that is there. Those are different findings and are reported apart."""
+    if probe(path, distro):
+        return 'present'
+    if probe(path, distro, sudo=True):
+        return 'root-only'
+    return 'absent'
 
 
 def judge(rec, distro='Ubuntu-24.04'):
@@ -82,18 +95,23 @@ def judge(rec, distro='Ubuntu-24.04'):
                  rec['patch'] or 'unnamed'))
     for key, what in (('mesa', 'the Mesa source tree'), ('meson', 'the meson from its venv'),
                       ('out', 'the build directory')):
-        rows.append((what, in_wsl(rec[key], distro) if rec[key] else False, rec[key] or 'unnamed'))
+        state = in_wsl(rec[key], distro) if rec[key] else 'absent'
+        detail = (rec[key] or 'unnamed') + (' (root only)' if state == 'root-only' else '')
+        rows.append((what, state != 'absent', detail))
     # The loader asks for the bare name, so the suffixed output has to be renamed on the way in.
     rows.append(('the output name matches what the plugin opens',
                  rec['out_name'] == RUNTIME_NAME,
                  '%s vs %s' % (rec['out_name'], RUNTIME_NAME)))
     # The toolchain is not a package: the builder calls Apple's CommandLineTools installed inside WSL.
-    seen = {path for _, _, path in rows}
+    # Compare bare paths, since the row detail carries a note that is not part of the path.
+    seen = {rec[key] for key in ('mesa', 'meson', 'out') if rec[key]}
     for name, path in sorted(toolchain(newest_builder(SCRIPTS)).items()):
         # meson is already an input row; naming it twice would double the count without adding a fact.
         if path in seen:
             continue
-        rows.append(('the %s the build calls' % name, in_wsl(path, distro), path))
+        state = in_wsl(path, distro)
+        rows.append(('the %s the build calls' % name, state != 'absent',
+                     path + (' (root only)' if state == 'root-only' else '')))
     return rows
 
 
@@ -122,6 +140,9 @@ def selftest():
     assert any(what.endswith('CLT_BIN the build calls') for what, _, _ in rows), rows
     assert rows[2][1] is False, rows
     assert rows[-1][1] is False, rows
+    # Three states, because a path under /root exists for the builder and not for the login user.
+    assert probe('/definitely/not/here', 'no-such-distro') is False
+    assert in_wsl('/definitely/not/here', 'no-such-distro') == 'absent'
     print('selftest ok')
 
 

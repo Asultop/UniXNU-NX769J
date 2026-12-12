@@ -2706,3 +2706,21 @@ After `apt-get install clang lld llvm ninja-build meson`, the recipe's five unbu
 Two readings cost time on the way there, both of the same kind. Quoting a shell line through `wsl.exe` mangled it, so every probe came back empty and the table said 0 of 6 while `clang` was installed. Writing the probe to a file under the repository and running that file by its mount path fixed it. Then the probe script itself contained a literal `command -v %s`, because the format string was never applied: the same zero, from a different mistake. What settled it was the shortest possible question, `wsl -- bash -c "which clang"`, answered with a path.
 
 The absent one is `codesign`. The recipe keeps its own beside the tree, and `ldid` is not in the distribution, so it has to be built from source. Everything else the nine remaining rows need is now a clone, a virtual environment, a build, and one rename.
+## The compiler half works, and the linker half does not
+
+```
+clang emits an arm64e object           ok   cpusubtype 2
+and names iOS 16.5 as its target       ok   ios 16.5.0
+ld64 links a dylib at all              ok   ftype 6
+and keeps the arm64e subtype           gap  object 2, linked dylib 0
+lld even names arm64e                  gap  0 mention(s) in ld64 --help
+5 check(s), 2 gap(s)
+```
+
+The recipe compiles arm64e and then asserts that the linked dylib is arm64e. Those are two different claims, and measuring them apart turns a guess into a boundary. Ubuntu clang 18 emits a genuine arm64e Mach-O object whose `LC_BUILD_VERSION` names `ios 16.5.0`, which is the half that had to be assumed before. The linker accepts `-arch arm64e` without complaint and emits a dylib with cpusubtype 0: plain arm64. `ld64 --help` never mentions arm64e at all.
+
+So `libvulkan_freedreno.dylib` cannot be produced on this host by this toolchain, no matter how many of the recipe's inputs are filled in. The numbers come from the file headers rather than from a tool's opinion: the object carries cpusubtype 2, the dylib carries 0, both read out of the Mach-O header at offset 8.
+
+Filling in the inputs meanwhile went from five of ten to six. The venv now exists at the exact path the recipe names and reports meson 1.12.1, and that exposed a defect in the table itself. The venv lives under `/root`, which the login user cannot traverse, so a plain existence test said absent for a file that is there. Asked as root, it answers present. The row now carries three states and prints `(root only)`, because a path the builder can read and the login user cannot is neither missing nor the same as one everybody can read.
+
+Two other things were of the same kind and are worth naming. Shell quoting sent through `wsl.exe` produced nothing three times, including one probe that reported zero tools while clang was installed; every probe that survived is now a file in the repository run by its mount path. And a `try` loop that ran five linker flag combinations reported `no output` for the two that failed, which is the right answer only because the loop asked whether the file existed rather than what the linker said.
