@@ -593,7 +593,27 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
-**## The chain to a GPU plugin breaks in the payload
+**## What the missing bundle is made of
+
+The sibling port patches the bundle into existence, so its patch headers name every file
+the bundle is built from: an entry object, four frontend headers, thirteen files of the
+Rust bridge, a worker scheduling pair and a shader. Against that list this repository has
+none of the twenty-two:
+
+```
+0 of 22 file(s) present
+Info.plist: absent, and a bundle needs one
+```
+
+So the fifth item is not a matter of starting the command processor and watching Metal
+appear. The plugin is a port of its own, and until some of it exists a capture can only
+show the kernel publishing a name that nothing loads.
+
+The first count said one of twenty-two, because our own package/gpu/README.md has the
+same name as the sibling README and matched by name alone. The search root is now the one
+directory a bundle would live in, and the count is zero.
+
+## The chain to a GPU plugin breaks in the payload
 
 Metal discovery asks the accelerator service for a plugin name and loads the bundle
 that name. The kernel side is complete: the source sets MetalPluginName to
