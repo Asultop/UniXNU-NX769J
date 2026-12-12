@@ -113,6 +113,22 @@ source plist under `/private/var/ngpu/daemons` with its mounted path in `/System
 The older stage-5 mount check looks for `org.blu-sharky.adrenoprobed.plist`. Use the exact `vktest` plist
 lookup for this addon. `VKTEST: start` is the first client-side checkpoint.
 
+### December 13 addon diagnostics
+
+Revision `9aeac21` booted the guarded client package on slot A. The 96 MiB readback matched
+`65fd719a98233d152bc1edabd348db068c2e4d7629d7e0307b50e8c6241a4e71`.
+The local capture directory is `out/gpu-hardware-20261213/`. `boot.cdc` contains 930,333 bytes.
+`late.cdc` adds 155,233 bytes. The verified `panel.png` shows the 1116 x 2480 iOS lock screen.
+
+- APFS mounted the OS, SystemCryptex and RAM OwnerData. All three files were written. Both plist
+  paths, the executable and the dylib resolved with errno 0 before launchd started.
+- The CP wrote `05e9a750`. The idle ring reached fence 3 with FSR `0x400`. The client counters
+  were still zero at 498.80 seconds. Neither capture contained `VKTEST:`. Path lookup leaves
+  job discovery, execution and library loading unconfirmed.
+- Both HID services opened. The Goodix 9916R recorded no contacts or resets in the boot capture.
+  Two injected key edges preceded the HID open. Three key sampling faults and a 1,172 ms worst
+  interval need investigation. The battery scan found no consistent voltage pair in 180 peripherals.
+
 ## Reference port results
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
