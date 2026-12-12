@@ -5,6 +5,7 @@ adds a definition, the symbol lives in a file this tree does not carry, and anyt
 patches alone will fail to link at that name rather than at a line someone can read.
 """
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -85,6 +86,7 @@ def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--selftest', action='store_true')
     ap.add_argument('--top', type=int, default=20)
+    ap.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
@@ -94,6 +96,9 @@ def main(argv):
     text = chr(10).join(split(Path(p).read_text(encoding='utf-8', errors='replace'))[0] + chr(10) +
                         split(Path(p).read_text(encoding='utf-8', errors='replace'))[1] for p in paths)
     called = [name for name in missing if re.search(r'\b%s\s*\(' % re.escape(name.split('::')[-1]), text)]
+    if args.json:
+        print(json.dumps({'patches': len(paths), 'used': len(used), 'missing': missing, 'called': called}))
+        return 0
     print('%d patch(es): %d name(s) used, %d never defined in added text, %d of them called'
           % (len(paths), len(used), len(missing), len(called)))
     print('-- called, so a rebuild fails at the link:')

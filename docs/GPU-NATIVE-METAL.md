@@ -2527,3 +2527,33 @@ The vendor tree carries the programmer twice, once beside the firmware and once 
 The uncommitted change in `nx769j-flash-boot.py` was the port name. Both vendor tools take a bare COM name and pass it to `CreateFile`, which resolves a single digit and fails for two, so `COM10` has to arrive as `\\.\COM10`. The tools report that failure as a port that could not be opened, which reads exactly like a device that stopped answering, and it cost a round of chasing the phone instead of the string.
 
 `scripts/nx769j-sahara.py` passes its own selftest and predates the EDL client that is now maintained; it is committed so a passing harness stops sitting outside version control. The two vendor logs moved under `out/sahara-attempts/`, where the scratch tree keeps evidence without cluttering the root.
+## Where the plugin's missing symbols actually live: 74 in the patch base, 9 unseeable
+
+```
+85 name(s) the plugin needs and its own patches do not define, across 416 candidate file(s)
+  0 have a body elsewhere in the tree, so the build is missing an object
+  2 are declared somewhere but no body exists
+  74 appear in patch context, so the tree the patches apply to owns them
+  9 appear in no vendored text and no patch context, so only the base tree can settle them
+-- declared here, body expected from the upstream tree:
+  native_bridge_metal_open
+  nmb_function_attribute_count
+-- unseen here, with the line that uses it:
+  gNoAnswerCache                    g29-v58-frontend.patch: if(!gNoAnswerCache && family>=1000 && family<1128)
+  gPipelines                        g35-v58-frontend.patch: gPipelines++;if(error)*error=nil
+  gSurfaceImportsReleased           adrenometal-cc0a4e8-nx789j.patch: static void releaseSurface(
+  gTileDispatches                   g24-v58-adrenometal.patch: const std::array<uint64_t,3> threads=
+  nmb_command_buffer_signal_event   g24-v58-adrenometal.patch: nmb_command_buffer_signal_event(cb->_handle)
+  nmb_command_buffer_wait_event     g24-v58-adrenometal.patch: nmb_command_buffer_wait_event(cb->_handle)
+  nmb_sampler_gpu_resource_id       g9-adrenometal-srgb-rt.patch: MTLResourceID rid={nmb_sampler_gpu_resource_id(
+  nmb_texture_get_bytes             g10-m2v-lenient-attachment-usage.patch: nmb_texture_get_bytes(
+  nmb_texture_gpu_resource_id       g9-adrenometal-srgb-rt.patch: MTLResourceID rid={nmb_texture_gpu_resource_id(
+```
+
+"The plugin cannot be linked" was true and useless. It is four different statements, and only one of them is about missing code.
+
+Nothing in this repository defines any of the 85, which is expected: the patches are a delta and the tree they apply to is fetched at build time, pinned in the sibling docs at `UniXNU/AdrenoMetal cc0a4e8` and `metal2vulkan 46e7cc96`. Seventy-four of the names show up in a patch's context lines, meaning the base file was already using them, so those are owned by that pinned tree. Two are the plugin's own C entry points, declared and never defined here, which is what a stable ABI looks like from the caller's side.
+
+The nine that remain are not provably missing. A definition in a base file that no patch touches leaves no trace in a patch set, so this repository cannot decide them either way. What can be said is narrower and still worth saying: no vendored text defines them, no patch context shows them, and each one has a line that would fail to link if the base does not have it.
+
+The judge also scanned 130 more files than before, because the first version only globbed `*.patch` under the vendored tree and skipped the standalone `.mm` sources sitting beside them. That is the third time this port has caught the same mistake in a different judge: the search space was narrower than the claim drawn from it.
