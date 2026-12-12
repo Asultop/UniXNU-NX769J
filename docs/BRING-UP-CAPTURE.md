@@ -409,3 +409,24 @@ Reset is now opt in, because resetting a device that has already lost its HELLO 
 and resetting one that is about to send it can lose the window. The selftest also pins the
 quiet case: a device that never asks for anything is reported as not accepted, and the
 configure step survives a device that answers nothing.
+
+## Partition access no longer needs a name typed by hand
+
+scripts/nx769j-firehose.py talks firehose directly. It reads the GPT of the requested LUN,
+maps a partition name to its start sector and sector count, and then reads or writes it, so no
+sector argument is ever typed by hand:
+
+```
+python scripts/nx769j-firehose.py --list
+python scripts/nx769j-firehose.py --read boot_b --file b.img
+python scripts/nx769j-firehose.py --program boot_b --file boot-shot.img
+python scripts/nx769j-firehose.py --devinfo
+```
+
+The selftest builds a synthetic GPT, resolves three names out of it, reads a partition and
+programs one, and asserts the program payload is exactly one partition long and padded. It
+caught its own ordering bug on the first run: the fake device handed the payload out before the
+acknowledgement, which a real device never does, so the fixture now sends the ACK first.
+
+Both EDL tools are ready before the device is. The phone stays silent at every baud rate and to
+XML as well until it is power cycled, which is the only remaining input.
