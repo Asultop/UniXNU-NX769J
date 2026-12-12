@@ -12,8 +12,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ADDON = ROOT / 'scripts/make-nx769j-gpu-addon.py'
-RECORD = 20
-
+RECORD = 20          # a v1 entry: one 20-byte cdhash
+ENTRY = {1: 20, 2: 24}   # v2 adds a four-byte hash type to the same 20-byte digest
+DIGEST = 20          # codesign prints CDHash as 40 hex characters, which is 20 bytes
 
 def parse(data):
     """Return (modules, problems) for a v1 trust cache: a count, an offset table, then modules."""
@@ -41,10 +42,13 @@ def module_hashes(module):
     if len(module) < 24:
         return None
     version, ident, count = struct.unpack_from('<I16sI', module)
-    body = module[24:]
-    if len(body) < count * RECORD:
+    entry = ENTRY.get(version)
+    if entry is None:
         return None
-    return [body[i * RECORD:i * RECORD + 16] for i in range(count)]
+    body = module[24:]
+    if len(body) < count * entry:
+        return None
+    return [body[i * entry:i * entry + DIGEST] for i in range(count)]
 
 
 def judge(data, wanted):
@@ -81,22 +85,29 @@ def simulate(hashes):
         h + bytes([2, 0, 0, 0]) for h in hashes)
 
 
+def digest20(n):
+    """A stand-in for codesign output: 40 hex characters, which is how a cdhash arrives."""
+    return bytes(range(n, n + DIGEST))
+
+
 def layout_row(module):
-    """A v1 record is one 20-byte cdhash. Four bytes of flags inside that field cannot be right."""
+    """The version has to pick the record size, and each record has to hold a full 20-byte digest."""
     if module is None or len(module) < 24:
         return ('records carry a full digest', False, 'no module to read')
-    count = struct.unpack_from('<I', module, 20)[0]
+    version, ident, count = struct.unpack_from('<I16sI', module)
+    entry = ENTRY.get(version)
+    if entry is None:
+        return ('records carry a full digest', False, 'version %d has no known record size' % version)
     body = module[24:]
-    records = [body[i * RECORD:i * RECORD + RECORD] for i in range(count)]
-    if len(records) < 2:
-        return ('records carry a full digest', True, 'one record cannot show a pattern')
-    trailing = {r[16:20] for r in records}
-    distinct = len({r[:16] for r in records})
-    ok = len(trailing) == distinct
-    return ('records carry a full digest', ok,
-            '%d record(s), %d distinct tail(s): the last four bytes are %s'
-            % (len(records), len(trailing),
-               'the same in every record' if len(trailing) == 1 else 'per record'))
+    if len(body) != count * entry:
+        return ('records carry a full digest', False,
+                'version %d wants %d-byte records, %d bytes hold %d of them'
+                % (version, entry, len(body), count))
+    digests = [body[i * entry:i * entry + DIGEST] for i in range(count)]
+    distinct = len(set(digests))
+    return ('records carry a full digest', distinct == count,
+            'version %d, %d record(s) of %d bytes, %d distinct digest(s)'
+            % (version, count, entry, distinct))
 
 def writer_coverage(text):
     executables = re.search(r'executables = \[([^\]]+)\]', text)
@@ -108,25 +119,34 @@ def writer_coverage(text):
 
 def selftest():
     def module(hashes, version=2):
+        tail = bytes([2, 0, 0, 0]) if ENTRY.get(version) == 24 else b''
         return struct.pack('<I16sI', version, b'x' * 16, len(hashes)) + b''.join(
-            h + bytes([2, 0, 0, 0]) for h in hashes)
+            h + tail for h in hashes)
     def cache(modules):
         cursor, offsets = 4 + 4 * len(modules), []
         for m in modules:
             offsets.append(cursor)
             cursor += len(m)
         return struct.pack('<I', len(modules)) + struct.pack('<%dI' % len(modules), *offsets) + b''.join(modules)
-    a, b = bytes(range(16)), bytes(range(16, 32))
+    a, b = digest20(0), digest20(20)
     rows = judge(cache([module([b]), module([a])]), [a])
     assert all(ok for _, ok, _ in rows), [r for r in rows if not r[1]]
 
-    # The writer packs four flag bytes into the last four bytes of a 20-byte field, which a reader of
-    # 20-byte cdhashes would read as part of the digest.
-    packed = simulate([bytes(range(16)), bytes(range(16, 32)), bytes(range(32, 48))])
+    # The writer takes a 40-hex-character cdhash, which is 20 bytes, and adds four bytes of hash type:
+    # a version 2 module of 24-byte records. Built that way the layout has to come out consistent.
+    packed = simulate([digest20(0), digest20(20), digest20(40)])
     row = layout_row(packed)
-    assert not row[1] and 'the same in every record' in row[2], row
-    proper = struct.pack('<I16sI', 2, b's' * 16, 2) + bytes(range(20)) + bytes(range(20, 40))
-    assert layout_row(proper)[1], layout_row(proper)
+    assert row[1], row
+    assert 'version 2, 3 record(s) of 24 bytes, 3 distinct digest(s)' == row[2], row[2]
+
+    # Declaring version 2 and writing 20-byte records is the mistake worth catching: every digest after
+    # the first is read four bytes off.
+    wrong = struct.pack('<I16sI', 2, b's' * 16, 3) + b''.join(digest20(n) for n in (0, 20, 40))
+    row = layout_row(wrong)
+    assert not row[1] and 'version 2 wants 24-byte records' in row[2], row
+
+    # And a version nobody has a record size for is not silently guessed at.
+    assert not layout_row(struct.pack('<I16sI', 3, b's' * 16, 0))[1]
 
     # A hash missing from the cache is the failure that only shows up when that binary runs.
     rows = judge(cache([module([a])]), [a, b])
@@ -175,8 +195,7 @@ def main(argv):
         rows.append(('the cache has records', total >= 4, '%d record(s) in %d module(s)' % (total, len(modules))))
     else:
         rows.append(('the cache was inspected', False, 'no --trust given, so only the writer was read'))
-        rows.append(layout_row(simulate([bytes(range(16)), bytes(range(16, 32)),
-                                         bytes(range(32, 48)), bytes(range(48, 64))])))
+        rows.append(layout_row(simulate([digest20(0), digest20(20), digest20(40), digest20(60)])))
     failed = 0
     for check, ok, detail in rows:
         print('%-42s %-6s %s' % (check, 'ok' if ok else 'gap', detail))

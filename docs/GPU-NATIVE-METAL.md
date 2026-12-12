@@ -1902,3 +1902,24 @@ Two readings are live and this repository cannot settle which one applies. If th
 What the search established: there is no trust cache reader in this repository. The packager writes the file and nothing here parses it, so the consumer is in another component and the answer has to come from there. The search itself is the evidence, not a conclusion.
 
 The tripwire is worth keeping because the failure is otherwise invisible: a trust cache that trusts nothing installs cleanly, and the refusal arrives later as an exec that dies with no argument attached to it.
+## Correction: the trust cache layout was consistent, and the judge was wrong
+
+The previous entry said the module declared a v1 header while writing 16-byte digests and four flag bytes, so a v1 reader would take the flags as part of a cdhash. That was measured against a stand-in hash that was 16 bytes long. The real hash is not:
+
+```python
+def cdhash(path):
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', str(path)], ...).stderr
+    return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+```
+
+Forty hex characters is twenty bytes. The record is therefore a 20-byte cdhash followed by a four-byte hash type, and the module declares version 2:
+
+```
+records carry a full digest                ok     version 2, 4 record(s) of 24 bytes, 4 distinct digest(s)
+```
+
+Version 2 with 24-byte records is self-consistent. The writer was right and the judge was measuring a shape the writer never produces.
+
+The judge is now version aware: the version picks the record size, one is 20 bytes and two is 24, and a body whose length does not equal the count times the entry size is a gap. Three fixtures hold it there: the writer's own shape passes, a version 2 module holding 20-byte records fails with the arithmetic named, and a version with no known record size fails rather than being guessed at.
+
+What the false reading teaches: a stand-in has to be the same size as the real value, or the check measures the stand-in. The 16-byte hash came from an earlier entry where the flag bytes were assumed to sit inside a 20-byte field, and every later reading inherited that assumption.
