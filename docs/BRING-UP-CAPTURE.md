@@ -159,3 +159,24 @@ still open: 3 side keys, 4 battery, 5 gpu ring
 That is the correct reading of a capture carrying none of those lines, and the third column
 says which line would have decided each row. When a boot produces them the same command
 answers all three items without a second pass over the log.
+
+## The programmer is retried against whatever port is current
+
+The first attempt reached the phone in download mode and still wrote nothing:
+
+```
+9008 on COM10
+QSaharaServer -p COM10 -s 13:prog_ufs_firehose_sm8650_ddr.elf
+  ERROR: function: port_connect:99 Failed to open com port handle
+  ERROR: function: main:314 Could not connect to COM10
+```
+
+The port was enumerated one moment and could not be opened the next. That error means the
+handle did not open, and it reads the same whether the port moved, vanished or was taken -
+so the runner now loops instead of giving up: it re-reads which port carries the download
+identity, waits a fraction of a second and reads again, then retries the programmer against
+whatever port is current until the deadline. A port that changes number between attempts is
+handled, which a single captured name could not do.
+
+The enumerator prints the hardware identity beside the name, so the log shows the download
+interface rather than a number that could belong to anything.

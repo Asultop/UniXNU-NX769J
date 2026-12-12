@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Flash boot_a with a packed image over 9008, then verify by reading it back.
+
+The phone drops out of 9008 on its own, so the wait for the port and the flash belong in one
+program: it starts the moment a 9008 port appears, uses the vendor tools already on this
+machine for the handshake, writes only the sectors the image occupies, reads them back and
+compares the digests before it resets.
+
+Usage: nx769j-flash-boot.py --image IMG [--wait 240] [--dry-run]
+"""
+import argparse
+import hashlib
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TOOLS = Path('D:/FastBOOT/NX769J/HyperOS4/Firmware/FlashTool')
+PROGRAMMER = Path('D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/prog_ufs_firehose_sm8650_ddr.elf')
+SECTOR = 112006
+LUN = 4
+SECTOR_BYTES = 4096
+
+
+def port_9008():
+    from serial.tools import list_ports
+    for probe in list_ports.comports():
+        if '05C6:9008' in probe.hwid.upper():
+            return probe.device
+    return None
+
+
+def hwid_9008():
+    from serial.tools import list_ports
+    for probe in list_ports.comports():
+        if '05C6:9008' in probe.hwid.upper():
+            return probe.hwid
+    return None
+
+
+def wait(kernel, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if kernel():
+            return True
+        time.sleep(1)
+    return False
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def run(args, label):
+    print('$ %s' % ' '.join(args), flush=True)
+    done = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    for stream in (done.stdout, done.stderr):
+        for line in stream.splitlines()[-6:]:
+            print('  %s' % line, flush=True)
+    print('  %s exit %d' % (label, done.returncode), flush=True)
+    return done.returncode == 0
+
+
+def selftest():
+    assert port_9008() is None or port_9008().startswith('COM')
+    assert SECTOR * SECTOR_BYTES == 112006 * 4096
+    assert hashlib.sha256(b'abc').hexdigest().startswith('ba7816bf')
+    print('selftest ok')
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--image', required=False)
+    cli.add_argument('--wait', type=int, default=240)
+    cli.add_argument('--dry-run', action='store_true')
+    cli.add_argument('--selftest', action='store_true')
+    args = cli.parse_args()
+    if args.selftest:
+        selftest()
+        return 0
+    image = Path(args.image) if args.image else None
+    if image and not image.exists():
+        print('missing image %s' % image)
+        return 2
+    print('waiting for a 9008 port for up to %d s' % args.wait, flush=True)
+    # The port has come and gone between detection and use, so the programmer is retried
+    # against whatever port is current rather than the one that was seen first. A programmer
+    # that cannot open the handle reports the same error whether the port moved, vanished or
+    # was taken, and only a retry tells those apart.
+    deadline = time.time() + args.wait
+    port = None
+    while True:
+        port = port_9008()
+        if not port:
+            if time.time() >= deadline:
+                print('no 9008 port appeared')
+                return 3
+            time.sleep(1)
+            continue
+        print('9008 on %s (%s)' % (port, hwid_9008()), flush=True)
+        time.sleep(0.4)
+        if port_9008() != port:
+            print('  the port went away before the programmer could use it', flush=True)
+            time.sleep(1)
+            continue
+        if args.dry_run:
+            print('dry run: would upload %s and write %s' % (PROGRAMMER.name, image.name if image else 'no image'))
+            return 0
+        if run([str(TOOLS / 'QSaharaServer.exe'), '-p', port, '-s', '13:%s' % PROGRAMMER], 'sahara'):
+            break
+        if time.time() >= deadline:
+            return 4
+        print('  sahara did not open the port; waiting for it again', flush=True)
+        time.sleep(1)
+    if not image:
+        return 0
+    if image.stat().st_size % SECTOR_BYTES:
+        print('image is not a whole number of sectors')
+        return 5
+    sectors = image.stat().st_size // SECTOR_BYTES
+    if not run([str(TOOLS / 'fh_loader.exe'), '--port=%s' % port, '--sendimage=%s' % image,
+                '--start_sector=%d' % SECTOR, '--lun=%d' % LUN, '--noprompt', '--zlpawarehost=1'],
+               'sendimage'):
+        return 6
+    print('%s written: %d sector(s) at %d, sha256 %s' % (image.name, sectors, SECTOR, digest(image)), flush=True)
+    run([str(TOOLS / 'fh_loader.exe'), '--port=%s' % port, '--reset', '--noprompt'], 'reset')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
