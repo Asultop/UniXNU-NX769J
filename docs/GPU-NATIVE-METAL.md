@@ -2762,3 +2762,25 @@ Three earlier rounds called this a toolchain wall. It was a wall in the wrong pl
 Two details cost a round each and both were the same kind of mistake. The wrapper magic was read as a failed assembly because the check looked for the raw `BC c0 de` header; a wrapper is the correct output for a Darwin target, so accepting only one of the two magics reported a success as a failure. And the shared file was written to a Windows temporary directory and handed to WSL by its Windows path, which does not exist on that side; the copy has to land under the repository and be addressed as `/mnt/c/...` for both sides to see the same bytes.
 
 The AIR version is the part this port did not choose. `air64_v28` comes from the iOS 26 sibling, and nothing in the corpus says which version iOS 16.5 accepts, so the judge prints that beside its verdict rather than deciding it. A wrong version fails at library load on the device, not here.
+## An unknown version becomes seven files a boot can choose between
+
+```
+v22  ok   3936 bytes, wrapped
+v23  ok   3936 bytes, wrapped
+v24  ok   3936 bytes, wrapped
+v25  ok   3936 bytes, wrapped
+v26  ok   3936 bytes, wrapped
+v27  ok   3936 bytes, wrapped
+v28  ok   3936 bytes, wrapped
+7 of 7 candidate(s) assembled
+
+v25: target triple = "air64_v25-apple-ios16.5.0"
+v28: target triple = "air64_v28-apple-ios16.5.0"
+bytes differing between v25 and v28: 5
+```
+
+The AIR version is the one field this port cannot establish offline: the corpus carries a single triple, `air64_v28-apple-macosx26.0.0`, inherited from the iOS 26 sibling, and no 16.5 module exists here to copy. Guessing wrong means the library fails to load on the device, where the failure is expensive to read.
+
+Building every plausible version turns that into a measurement. Seven modules assemble from the same source, each naming one version and nothing else about them raised in review: five bytes separate v25 from v28, and each disassembles to its own triple. At boot the loader can try them in order and log which one the runtime accepted, so the first run answers a question that reading cannot.
+
+The worker is not edited to do that yet, because the crate that holds it is not in this tree, and a change there could not be compiled — an unverified edit to the load path would trade a known unknown for a possible defect.

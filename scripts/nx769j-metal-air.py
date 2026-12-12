@@ -105,6 +105,32 @@ def assembles(shader):
         head = Path(str(source) + '.bc').read_bytes()[:4]
         return bitcode(head), 'wrapped bitcode' if head == WRAPPER else 'bitcode'
 
+def candidates(shader, versions, outdir):
+    """One module per AIR version, assembled, so the version becomes something a boot can measure."""
+    import subprocess
+    text = Path(shader).read_text(encoding='utf-8', errors='replace')
+    tool = assembler()
+    if not tool:
+        return [], 'llvm-as is not reachable'
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    built = []
+    for version in versions:
+        body = re.sub(r'air' + r'(\d+)' + r'(_v' + r'\d+)?-apple-[a-z0-9.]+',
+                      lambda m: 'air%s_v%s-apple-ios%s.0' % (m.group(1), version, TARGET_VERSION), text, count=1)
+        source = outdir / ('rotate_surface.v%s.bc.ll' % version)
+        source.write_text(body, encoding='utf-8')
+        target = outdir / ('rotate_surface.v%s.air' % version)
+        if tool[0] == 'wsl.exe':
+            done = subprocess.run(tool + [wsl_path(source), '-o', wsl_path(target)], capture_output=True, timeout=90)
+        else:
+            done = subprocess.run(tool + [str(source), '-o', str(target)], capture_output=True, timeout=90)
+        head = target.read_bytes()[:4] if target.is_file() else b''
+        built.append((version, done.returncode == 0 and bitcode(head),
+                      '%d bytes, %s' % (target.stat().st_size if target.is_file() else 0,
+                                        'wrapped' if head == WRAPPER else 'other')))
+    return built, 'assembled with %s' % ' '.join(tool)
+
 def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
     text = Path(shader).read_text(encoding='utf-8', errors='replace')
     checks = []
@@ -215,12 +241,19 @@ def selftest():
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--selftest', action='store_true')
+    ap.add_argument('--candidates', metavar='DIR', help='assemble one module per AIR version into DIR')
     ap.add_argument('--shader', default=str(SHADER))
     ap.add_argument('--worker', default=str(WORKER))
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
         return 0
+    if args.candidates:
+        built, said = candidates(SHADER, range(22, 29), args.candidates)
+        for version, ok, detail in built:
+            print('v%s  %-4s %s' % (version, 'ok' if ok else 'gap', detail))
+        print('%d of %d candidate(s) assembled; %s' % (sum(1 for _, ok, _ in built if ok), len(built), said))
+        return 0 if built and all(ok for _, ok, _ in built) else 1
     checks = judge(args.shader, args.worker)
     failed = 0
     for name, ok, detail in checks:
