@@ -17,12 +17,10 @@ Two signals, strongest first:
 """
 import argparse
 import importlib.util
-import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SPMI = re.compile(r"NX769J SPMI p ([0-9a-f]{4}) r ([0-9a-f]{2}):((?: [0-9a-f?]{2})+)")
 SHADOW = 6
 
 
@@ -36,13 +34,7 @@ def decoder():
 
 def windows(text):
     """ppid -> {register: byte} over every dump line in the capture."""
-    out = {}
-    for ppid, base, body in SPMI.findall(text):
-        registers = out.setdefault(int(ppid, 16), {})
-        for offset, cell in enumerate(body.split()):
-            if cell != "??":
-                registers[int(base, 16) + offset] = int(cell, 16)
-    return out
+    return decoder().windows(text)
 
 
 def words(registers):

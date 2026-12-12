@@ -60,16 +60,24 @@ def pairs(windows):
             yield ppid, register, value, copy
 
 
-def analyse(text):
-    windows = {}
+def windows(text):
+    """Keep the last observed byte at each register. A failed read invalidates that byte."""
+    parsed = {}
     for ppid, register, body in SPMI.findall(text):
+        registers = parsed.setdefault(int(ppid, 16), {})
         base = int(register, 16)
-        for offset, byte in enumerate(body.split()):
-            if byte == "??":
-                continue
-            windows.setdefault(int(ppid, 16), {})[base + offset] = int(byte, 16)
+        for offset, cell in enumerate(body.split()):
+            address = base + offset
+            if "?" in cell:
+                registers.pop(address, None)
+            else:
+                registers[address] = int(cell, 16)
+    return parsed
+
+
+def analyse(text):
     found = []
-    for ppid, register, value, copy in pairs(windows):
+    for ppid, register, value, copy in pairs(windows(text)):
         if value != copy or value in (0, 0xFFFF):
             continue
         direct, sram = microvolts(value, 0), microvolts(value, 1)
@@ -110,6 +118,10 @@ def main():
         assert rows and rows[0]["raw"] == 0x792A and rows[0]["path"] == ["direct"], rows
         torn = "NX769J SPMI p 0241 r a0: 2a 79 10 00 00 00 2b 79\n"
         assert analyse(torn) == [], analyse(torn)
+        # dumpWindow prints the high nibble followed by '?' on a failed read.
+        unread = "NX769J SPMI p 0241 r a1: 0? ?? f?\n"
+        assert windows(sample + unread)[0x0241] == {0xa0: 0x2a, 0xa4: 0, 0xa5: 0, 0xa6: 0x2a, 0xa7: 0x79}
+        assert not analyse(sample + unread)
         print("selftest ok")
         return 0
     if not args.capture:
