@@ -39,7 +39,11 @@ def verdicts(text):
     panic = PANIC_LINE.findall(text)
     userland = text.count("memorystatus_update") + text.count("/System/Library/")
     if panic:
-        out.append(("first light", "FAIL", "the boot panicked: " + panic[-1].strip()))
+        why = panic[-1].strip()
+        if "No PMGR" in text:
+            why += (" - AMFI's PMGR latch at ConfigurationSettings.cpp:152: "
+                    "this kernel does not carry the latch patch")
+        out.append(("first light", "FAIL", "the boot panicked: " + why))
     elif userland:
         out.append(("first light", "PASS",
                     "kernel handed over and userland ran (%d userland line(s))" % userland))
@@ -217,6 +221,9 @@ def selftest():
     assert rows["first light"] == "PARTIAL", rows
     rows = {name: state for name, state, _why in verdicts("nothing")}
     assert rows["first light"] == "FAIL", rows
+    named = "NX769J panic: cdc=0x906" + chr(10) + chr(10) + '"AMFI: No PMGR?\n" @ConfigurationSettings.cpp:152'
+    why = [w for name, state, w in verdicts(named) if name == "first light"][0]
+    assert "PMGR latch" in why, why
     rows = {name: state for name, state, _why in verdicts(FULL)}
     assert rows["cdc frames"] == "PASS", rows
     assert rows["side keys"] == "PASS", rows

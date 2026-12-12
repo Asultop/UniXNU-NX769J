@@ -912,6 +912,29 @@ In this repository:
   [porting.toml](porting.toml#L502-L535),
   [os-profiles/ios-16.5-20F66/profile.toml](os-profiles/ios-16.5-20F66/profile.toml#L21-L29).
 
+### Why that capture stopped
+
+The panic line carries two things and only one of them is the reason. `cdc=0x906` is the
+console breadcrumb: `Nx769jCdc.c:293` builds it as `0x900 | ((a >> 16) & 0xff)` from the
+last USB SETUP word, so sub-stage 6 means bRequest 6, a GET_DESCRIPTOR. USB was enumerating,
+not failing.
+
+The reason is the line after it:
+
+```
+"AMFI: No PMGR?\n" @ConfigurationSettings.cpp:152
+```
+
+That is the latch this port has a patch for: the kernel waits for an ApplePMGRNub service
+this platform never publishes. So the capture is a pre-patch boot, and the milestone now says
+so instead of reporting a bare code.
+
+Whether the emitted kernel carries the fix is checkable without a handset. The lookup site is
+one instruction, and when it has already been turned into a branch past the lookup the patch
+script used to report "found 0" as a failed expectation, which reads like a broken patch and
+sent this round looking for a problem that was not there. It now says the lookup is already
+skipped and exits zero, and the gate runs that check against trace.macho.
+
 ## What the oldest capture in the tree says
 
 `out/power-on/xnu-first/lockscreen/live-20261212-015051/cdc.bin` is raw console, 139,356

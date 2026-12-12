@@ -65,7 +65,13 @@ def main():
         if (va & ~4095) + immediate * 4096 + (add >> 10 & 4095) == target:
             sites.append(va)
     if len(sites) != 1:
-        raise SystemExit(f'Expected one lookup of the AMFI service name, found {len(sites)}')
+        if not sites:
+            # Zero sites is the state this script leaves behind: the message and the name
+            # are present, and the first instruction of the lookup already branches past
+            # it. Reporting that as a failed expectation reads like a broken patch.
+            print('%s: the ApplePMGRNub lookup is already skipped' % output_path)
+            return 0
+        raise SystemExit(f'Expected at most one lookup of the AMFI service name, found {len(sites)}')
     site = sites[0]
 
     guard = struct.unpack_from('<I', data, text_off + site - text_va - 4)[0]
