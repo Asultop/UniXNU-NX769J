@@ -1310,3 +1310,20 @@ shaders/rotate_surface.ll                          116      348         0
 Two numbers matter. Rotation recovers 431 lines from its creating patch and reaches 1293 after amendments with no conflict at all, so the biggest file is also the cleanest. The frontend header is the opposite shape: three lines of body and twenty-four conflicts, which means almost everything it needs lives in lines this repository does not have.
 
 So the hand work is concentrated in the frontend and the bridge arena rather than spread evenly across twenty-two files, which is a different plan from the one a file count suggested.
+## The frontend surface is four declarations and seven names
+
+The frontend header cannot be recovered whole, because its base lives outside this repository. What is recoverable is its symbol list: every native_bridge_metal_ name in the sibling patches, and whether a declaration exists here.
+
+```
+native_bridge_metal_open                  14 use(s)  NativeBridgeMetalFrontend.h
+native_bridge_metal_set_lost_reason       11 use(s)  NativeBridgeMetalFrontend.h
+native_bridge_metal_set_surface_note      11 use(s)  NativeBridgeMetalFrontend.h
+native_bridge_metal_set_host_touch         8 use(s)  NativeBridgeMetalFrontend.h
+native_bridge_metal_system_cache           3 use(s)  undeclared
+native_bridge_metal_recent_commits         2 use(s)  undeclared
+11 symbol(s), 7 undeclared
+```
+
+The four declared ones were copied from patch lines rather than guessed: open takes a loader path, a cache directory, a registry id and a missing-call hook; the three setters install a surface note, a lost reason and a host touch callback. The header says that in a comment so the next reader knows which lines are evidence and which are still absent.
+
+The seven undeclared ones are left undeclared on purpose. A guessed signature compiles and then fails at the ABI, which is the same silence the bundle already produces when its name does not match MetalPluginName.

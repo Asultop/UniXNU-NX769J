@@ -73,6 +73,24 @@ def apply_hunks(base, hunks):
     return out, conflicts
 
 
+def draft_of(path, patch_dir):
+    """Every line the patches show for a path, context included, in order."""
+    seen = []
+    for patch in sorted(Path(patch_dir).glob('*adrenometal*.patch')):
+        for name, _is_new, hunks in split_patch(patch.read_text(encoding='utf-8', errors='replace')):
+            name = name[2:] if name[:2] in ('a/', 'b/') else name
+            if name != path:
+                continue
+            for hunk in hunks:
+                for line in hunk['lines']:
+                    body = line[1:]
+                    if line[:1] == '-':
+                        continue
+                    if not seen or seen[-1] != body:
+                        seen.append(body)
+    return chr(10).join(seen) + chr(10)
+
+
 def build(patch_dir):
     files = {}
     for patch in sorted(Path(patch_dir).glob('*adrenometal*.patch')):
@@ -114,6 +132,7 @@ def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--write', action='store_true')
     ap.add_argument('--only-clean', action='store_true')
+    ap.add_argument('--draft-dir', default=None)
     ap.add_argument('--selftest', action='store_true')
     args = ap.parse_args(argv)
     if args.selftest:
@@ -134,6 +153,10 @@ def main(argv):
         print('%-44s %5d line(s) %d create %d amend  %s'
               % (path, text.count(chr(10)), created, amended,
                ('conflict %d' % conflicts) if conflicts else ('present' if exists else 'absent')))
+        if args.draft_dir and conflicts:
+            room = Path(args.draft_dir) / path
+            room.parent.mkdir(parents=True, exist_ok=True)
+            room.write_text(text, encoding='utf-8')
         if args.write and (not args.only_clean or not conflicts):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding='utf-8')
