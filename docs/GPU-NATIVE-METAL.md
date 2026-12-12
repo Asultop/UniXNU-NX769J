@@ -1327,3 +1327,25 @@ native_bridge_metal_recent_commits         2 use(s)  undeclared
 The four declared ones were copied from patch lines rather than guessed: open takes a loader path, a cache directory, a registry id and a missing-call hook; the three setters install a surface note, a lost reason and a host touch callback. The header says that in a comment so the next reader knows which lines are evidence and which are still absent.
 
 The seven undeclared ones are left undeclared on purpose. A guessed signature compiles and then fails at the ABI, which is the same silence the bundle already produces when its name does not match MetalPluginName.
+## The arena fragment proves itself
+
+bridge/NativeMetalBufferArena.rs cannot be rebuilt: twenty of its hunks name lines the base tree had. But the fragment that survives contains the test which pins its invalidation order, and that test needs nothing from the rest of the module:
+
+```
+for idx in (0..chunks.len()).rev() {
+    let last = chunks.len() - 1;
+    if idx != last {
+        chunks.swap(idx, last);
+    }
+}
+```
+
+Compiled and run on its own:
+
+```
+recovered arena test passes: 9 statement(s) compiled from the series
+```
+
+The test asserts that after a reverse scan hits index one, the promoted chunk sits at the back and a reverse iteration reaches it first. That is the invariant a newest-first scan needs, and it now has a result here instead of a claim.
+
+The tool only extracts the body of the first #[test] function and compiles it: if the assertion were wrong the run would say so, which the selftest pins by compiling a deliberately failing assertion and requiring the tool to report failure.
