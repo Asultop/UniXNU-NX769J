@@ -2362,3 +2362,31 @@ Eight boot arguments switch behaviour from the kernel command line. `gpu-prime=0
 Ten of the eleven variables appear nowhere in this tree. The one that does is `TU_DEBUG`, and it is named in a document rather than read by code, so even that is a note about a knob and not a consumer of it.
 
 Reading all sixteen plugin patches newest first matters: the current default is the one the latest patch states, and reading only the newest file missed every variable and both boot arguments that earlier patches introduce.
+## What the patch set cannot supply, counted
+
+The prime path was the question: `primeEnabled` is computed in three patches and never used in any of them, because the file that consumes it is not here. That is not one missing file, so it is worth counting:
+
+```
+65 patch(es): 182 name(s) used, 85 never defined in added text, 49 of them called
+-- called, so a rebuild fails at the link:
+  gConstruct
+  gDestruct
+  gMissing
+  native_bridge_metal_open
+  native_bridge_metal_quiet_problems
+  native_bridge_metal_recent_commits
+  native_bridge_metal_system_cache
+  nmb_binary_archive_release
+  nmb_buffer_gpu_address
+  nmb_buffer_length
+  nmb_buffer_new_no_copy
+  nmb_buffer_new_no_copy_releasing
+```
+
+Forty-nine symbols are called and defined nowhere in the added text of any patch. A patch that edits around a name proves the name exists in the file being edited; it says nothing about the file being available. Rebuilt from these patches alone, the plugin fails at the link on forty-nine names, and `native_bridge_metal_open` is the first of them, which is the entry point the whole device creation hangs on.
+
+The other thirty-six are globals referenced without a call: counters, frame numbers, a commit lock, a device object. They fail at the same place for the same reason, one compilation unit earlier.
+
+So the earlier statement that seventeen files cannot be imported was the smaller half of the problem. The larger half is that the files which import cleanly still reference a base this tree does not carry, which is why `primeEnabled` has a gate and no consumer and why the plugin log line exists without a call site.
+
+This makes the remaining offline work a boundary rather than a task. What can be built here is the rotation path, its formats, its parameters, its dispatch, its bundle layout and its contracts with the compositor; what cannot is the plugin that would call them, because forty-nine of its dependencies are missing rather than unmerged.
