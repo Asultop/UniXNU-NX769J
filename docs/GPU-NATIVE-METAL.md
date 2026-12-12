@@ -1735,3 +1735,23 @@ including the two the flag misses and the half turn both call safe. The one shap
 The flag itself is left alone. It answers a narrower question, whether the pitch covers a logical row, and changing its meaning in place would quietly change a published field. What the caller needs is a different predicate, named for what it decides.
 
 Nothing consumes either predicate yet, so this stays a specification until the frontend that copies rows is written.
+## The bundle is a directory name before it is anything else
+
+Metal discovery looks for a bundle whose directory is named after MetalPluginName. A plist that agrees with the kernel is not enough if the directory around it is named something else, and that failure is silent: nothing is found and nothing is logged. The layout is now laid out and judged:
+
+```
+the kernel names a plugin              ok     NativeAdrenoMetal
+bundle directory exists                ok     out/gpu-bundle/NativeAdrenoMetal.bundle
+bundle carries a plist                 ok     .../NativeAdrenoMetal.bundle/Info.plist
+plist name matches the directory       ok     NativeAdrenoMetal vs NativeAdrenoMetal
+executable name is a plain file name   ok     NativeAdrenoMetalPlugin
+executable is built                    gap    NativeAdrenoMetalPlugin absent
+identifier is reverse dns              ok     com.unixnu.NativeAdrenoMetal
+7 check(s), 1 gap(s)
+```
+
+The one gap is the same file the import could not rebuild. Before this, the plist judge could pass while the bundle was never assembled, which would have been a green check on a directory that did not exist.
+
+Two failure modes come with fixtures: a bundle directory named after something else, which reports the directory and the plist because the path moved with it, and a bundle present without its binary, which reports only the executable. The first fixture taught the assertion: expecting one failed check when the judged path disappears is wrong, and the two are separate facts.
+
+The layout lives under out/ because it is a build product, not a source tree. What is checked in is the plist and the name.
