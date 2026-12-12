@@ -70,11 +70,18 @@ def main():
         encoded = name.encode() + b'\0'
         packed = zlib.compress(data, 9)
         body += struct.pack('<IIQQ', len(encoded), mode, len(data), len(packed)) + pad(encoded) + pad(packed)
-    listed = ('addons/NativeAdrenoMetal.clients', 0o644, (clients.replace(',', '\n') + '\n').encode())
-    encoded = listed[0].encode() + b'\0'
-    packed = zlib.compress(listed[2], 9)
-    body += struct.pack('<IIQQ', len(encoded), listed[1], len(listed[2]), len(packed)) + pad(encoded) + pad(packed)
-    count = len(files) + 1
+    def inline(name, mode, data):
+        encoded = name.encode() + b'\0'
+        packed = zlib.compress(data, 9)
+        return struct.pack('<IIQQ', len(encoded), mode, len(data), len(packed)) + pad(encoded) + pad(packed)
+
+    body += inline('addons/NativeAdrenoMetal.clients', 0o644, (clients.replace(',', '\n') + '\n').encode())
+    # The package carries its own description so a later reader can tell what it was built with
+    # without the build log.
+    body += inline('addons/NativeAdrenoMetal.manifest', 0o644,
+                   ('format NGPUADD2\nbundle NativeAdrenoMetal\nclients %s\ncompositor %s\n'
+                    % (clients, 'missing' if missing else 'present')).encode())
+    count = len(files) + 2
     Path(addon_out).write_bytes(b'NGPUADD2' + struct.pack('<IIQ', count, 0, 24 + len(body)) + body)
 
     data = trust_in.read_bytes()

@@ -1,0 +1,165 @@
+"""Read a packed GPU addon back and check it against its own manifest.
+
+The addon is a binary the build produced; the build log is not shipped with it. Everything here is read
+from the artifact: the magic, the declared count and byte total, the file names, and the contents of the
+clients file and the manifest. A package that disagrees with itself is found here rather than on a phone.
+"""
+import argparse
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+PACKER = ROOT / 'scripts/make-nx769j-gpu-addon.py'
+MAGIC = b'NGPUADD2'
+
+
+def align8(data):
+    return data + bytes(-len(data) % 8)
+
+
+def parse(blob):
+    """Return (declared count, declared total, files) or raise ValueError."""
+    if blob[:8] != MAGIC:
+        raise ValueError('magic is %r' % blob[:8])
+    count, zero, total = struct.unpack_from('<IIQ', blob, 8)
+    files = []
+    at = 24
+    while at < len(blob):
+        name_len, mode, size, packed = struct.unpack_from('<IIQQ', blob, at)
+        at += 24
+        name = blob[at:at + name_len].rstrip(b'\0').decode()
+        at += (name_len + 7) // 8 * 8
+        data = zlib.decompress(blob[at:at + packed])
+        at += (packed + 7) // 8 * 8
+        files.append((name, mode, size, data))
+    return (count, zero, total), files
+
+
+def pack(entries):
+    """Fixture-side writer with the same layout, so the parser is tested against something."""
+    body = b''
+    for name, mode, data in entries:
+        encoded = name.encode() + b'\0'
+        packed = zlib.compress(data, 9)
+        body += struct.pack('<IIQQ', len(encoded), mode, len(data), len(packed))
+        body += align8(encoded) + align8(packed)
+    return MAGIC + struct.pack('<IIQ', len(entries), 0, 24 + len(body)) + body
+
+
+def manifest_fields(data):
+    fields = {}
+    for line in data.decode().splitlines():
+        if ' ' in line:
+            key, value = line.split(' ', 1)
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def judge(header, files):
+    count, zero, total = header
+    names = [name for name, *_ in files]
+    by_name = {name: data for name, _, _, data in files}
+    rows = [('declared count matches the files', count == len(files), '%d vs %d' % (count, len(files)))]
+    rows.append(('the format has one reserved word', zero == 0, str(zero)))
+    bundle = [name for name in names if name.startswith('addons/NativeAdrenoMetal.bundle/')]
+    rows.append(('the bundle travels in the addon', len(bundle) >= 2, ', '.join(bundle) or 'none'))
+    clients = by_name.get('addons/NativeAdrenoMetal.clients')
+    rows.append(('the clients file is present', clients is not None, 'present' if clients else 'missing'))
+    manifest = by_name.get('addons/NativeAdrenoMetal.manifest')
+    rows.append(('the manifest is present', manifest is not None, 'present' if manifest else 'missing'))
+    if clients is None or manifest is None:
+        return rows
+    listed = [line.strip() for line in clients.decode().splitlines() if line.strip()]
+    fields = manifest_fields(manifest)
+    rows.append(('the manifest names the same clients',
+                 fields.get('clients', '').split(',') == listed,
+                 '%r vs %r' % (fields.get('clients'), ','.join(listed))))
+    composer = 'present' if 'backboardd' in listed else 'missing'
+    rows.append(('the manifest agrees about the compositor',
+                 fields.get('compositor') == composer,
+                 '%r vs %r' % (fields.get('compositor'), composer)))
+    rows.append(('the manifest names the format it is in',
+                 fields.get('format') == MAGIC.decode(), fields.get('format') or 'missing'))
+    return rows
+
+
+def packer_writes_manifest(path):
+    """A source-level stand-in for running the packer, tied to the call that emits the entry."""
+    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    # Assembled from parts so this function does not match its own source.
+    emits = ('inline(' + "'addons/NativeAdrenoMetal.manifest'") in text
+    counted = ('count = len(files) + ' + '2') in text
+    return emits and counted
+
+
+def selftest():
+    entries = [
+        ('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', 0o755, b'\xca\xfe'),
+        ('addons/NativeAdrenoMetal.bundle/Info.plist', 0o644, b'<plist/>'),
+        ('addons/NativeAdrenoMetal.clients', 0o644, b'vktest\nmtltest\n'),
+        ('addons/NativeAdrenoMetal.manifest', 0o644,
+         b'format NGPUADD2\nbundle NativeAdrenoMetal\nclients vktest,mtltest\ncompositor missing\n'),
+    ]
+    blob = pack(entries)
+    header, files = parse(blob)
+    rows = judge(header, files)
+    assert all(ok for _, ok, _ in rows), [row for row in rows if not row[1]]
+    assert header[2] == len(blob), (header[2], len(blob))
+
+    # A manifest that disagrees with the list it describes is the failure this exists for.
+    lying = list(entries)
+    lying[3] = (lying[3][0], 0o644, b'format NGPUADD2\nclients vktest,mtltest,backboardd\ncompositor present\n')
+    rows = judge(*parse(pack(lying)))
+    failed = [row[0] for row in rows if not row[1]]
+    assert failed == ['the manifest names the same clients', 'the manifest agrees about the compositor'], failed
+
+    # A count that does not match the body means the writer lost track of a file.
+    wrong = bytearray(pack(entries))
+    struct.pack_into('<I', wrong, 8, len(entries) + 1)
+    rows = judge(*parse(bytes(wrong)))
+    assert not dict((name, ok) for name, ok, _ in rows)['declared count matches the files'], rows
+
+    # And a body that is not this format at all is refused rather than half-read.
+    try:
+        parse(b'NGPUADD1' + blob[8:])
+        raise AssertionError('a wrong magic was accepted')
+    except ValueError:
+        pass
+    assert not packer_writes_manifest(Path(__file__))
+    print('selftest ok')
+
+
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--selftest', action='store_true')
+    ap.add_argument('--addon', default=None)
+    args = ap.parse_args(argv)
+    if args.selftest:
+        selftest()
+        return 0
+    packed = packer_writes_manifest(PACKER)
+    print('%-46s %-6s %s' % ('the packer writes a manifest', 'ok' if packed else 'gap',
+                             'manifest entry and count both present' if packed else 'missing'))
+    if not args.addon:
+        print('no addon given, so nothing was read back')
+        print('1 check(s), %d gap(s)' % (0 if packed else 1))
+        return 0
+    addon = Path(args.addon)
+    if not addon.is_file():
+        print('%-46s %-6s %s' % ('the addon was built', 'gap', 'missing %s' % addon))
+        print('1 check(s), 1 gap(s)')
+        return 0
+    header, files = parse(addon.read_bytes())
+    rows = judge(header, files)
+    for check, ok, detail in rows:
+        print('%-46s %-6s %s' % (check, 'ok' if ok else 'gap', detail))
+    failed = sum(0 if ok else 1 for _, ok, _ in rows)
+    print('%d check(s), %d gap(s)' % (len(rows), failed))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1795,3 +1795,27 @@ fix: --clients vktest,mtltest,backboardd,SpringBoard
 The default itself is unchanged. Turning the compositor on is a decision that needs a boot behind it, and a default that silently makes that decision for whoever runs the script would be the same mistake in the other direction.
 
 Three fixtures hold the judge to the plugin rather than to a wish: the current default reports both names, a list with backboardd reports only SpringBoard, and a list with both reports nothing. Two more pin the reading of the packaging script itself, that the default is read from its single-quoted form and that a double-quoted one would be missed rather than guessed.
+## The package now describes itself
+
+An addon is a binary the build produced, and the build log does not travel with it. Whoever picks up the file later has to be able to tell what is inside without trusting a transcript, so the packer writes one more entry, addons/NativeAdrenoMetal.manifest:
+
+```
+format NGPUADD2
+bundle NativeAdrenoMetal
+clients vktest,mtltest
+compositor missing
+```
+
+The reader parses the artifact and checks it against that description:
+
+```
+the packer writes a manifest                   ok     manifest entry and count both present
+the addon was built                            gap    missing .cache/gpu-user/gpu-addon.bin
+1 check(s), 1 gap(s)
+```
+
+With an addon present the same reader reports the magic, the declared count against the files it found, whether the bundle travels in the addon, whether the clients file and the manifest are both there, and whether the manifest describes the list it is next to. A package that disagrees with itself is then found here instead of on a phone.
+
+Three fixtures: a manifest that claims a client the list does not contain, which reports both the list and the compositor line; a count one too high, which reports the count; and a foreign magic, which is refused rather than half-read.
+
+Writing the reader exposed a weakness in how it checks the packer. The first version looked for the entry name anywhere in the packer source, which the reader's own source also contains, so the negative fixture failed: a source-level stand-in cannot tell a file that writes the entry from a file that mentions it. The check now looks for the emitting call itself, assembled from parts so it does not match its own text, and the fixture passes.
