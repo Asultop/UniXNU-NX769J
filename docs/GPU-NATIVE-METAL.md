@@ -11,6 +11,22 @@ Reference-port note: the eight sources under `package/gpu` are byte-identical to
 below are therefore reference-port findings, not evidence produced by this branch. This checkout has
 no `docs/DEVICE-EVIDENCE.md`; the GPU rows live in `3rd/UniXNU-NX769J/docs/DEVICE-EVIDENCE.md`.
 
+## A750 command processor on the handset, December 12, 2026
+
+The mode 11 kernel from `37bfa6b` published 17 power-up registers (152 bytes) to the uncached GPU buffer. It packs the register list in normal RAM before transferring the words. The previous image faulted while `_bzero` cleared this GPU mapping. The active slot A readback matched the new image, `4894bccd7efced6f31f24e69d642a6e037f48279e3d8a1b99ae7c267874ca068`. The boot menu and RAM Data settings were the same for both images.
+
+| Handset observation | Result |
+| --- | --- |
+| CP initialization | `rptr/wptr 11/11`, shadow `11`, fence `1`, `HW_FAULT 0` |
+| GPU writes the scratch page | Read back `05e9a750`, fence `2` seen, `rptr/wptr 1c/1c` |
+| Zap and service publication | `auth 0/0`, `secure-mode-off 0`, `IOAcceleratorES/AGXAccelerator registered`, stage `fc` |
+| Idle heartbeat | `rptr/wptr 25/25`, shadow `25`, fence `3`, `smmu-fsr 400`, zero opened clients |
+| Display | CDC returned the Apple logo and later an iOS lock screen, both 1116 x 2480 |
+
+User-space submission and Metal rendering still need a client that opens the service and produces a checked result. The SMMU status read `0x400` both at CP init and after the successful scratch write.
+
+The local artifacts are under `out/gpu-pwrup-20261212/`. The `boot.cdc` SHA-256 is `85626189551ca1ed152bdeab73b692d244f10ee8ec412adc57d54339f7c0d692` and the lock screen `panel-followup.png` SHA-256 is `3204109806c43ce8a0ddffcdeecfc163dcada97775c24ada8df032f9cbad4e3e`. `verified.json` contains the before and after hashes for the full `boot_a` partition.
+
 ## 1. Current state
 
 ### 1.1 What `package/gpu` implements
