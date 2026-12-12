@@ -345,3 +345,24 @@ reading that this image replaces the UEFI firmware directly.
 Unlocking is not yet possible either: ro.oem_unlock_supported is 1, but
 settings get global oem_unlock_allowed returns null, so the developer option has never been
 switched on and a flashing unlock request would be refused before it started.
+
+## The unlock flag can be set from root
+
+The developer option does not have to be tapped. The OEM lock service is present on this
+build, and its device-side setter takes the same value the toggle writes:
+
+```
+service list                     260 oem_lock: [android.service.oemlock.IOemLockService]
+service call oem_lock 4 i32 1    Result: Parcel(00000000 ....)
+service call oem_lock 5          Result: Parcel(00000000 00000001 ....)
+service call oem_lock 3          Result: Parcel(00000000 00000001 ....)
+```
+
+Transaction 4 is setOemUnlockAllowedByDevice, and reads 5 and 3 come back as one, so the
+device and carrier states both allow an unlock now. settings get global oem_unlock_allowed
+still returns null because the framework property is only recomputed at boot, which is why the
+service answer and not the setting is the one that matters.
+
+What did not follow: adb reboot bootloader on this ABL lands in the download mode instead of
+fastboot, and that port still refuses line control, so fh_loader reports an error setting com
+port timeouts before it can talk firehose. No fastboot interface enumerated at any point.
