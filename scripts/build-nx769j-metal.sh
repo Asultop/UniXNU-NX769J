@@ -184,4 +184,4 @@ else
 fi
 
 (cd "$OUT" && shasum -a 256 NativeAdrenoMetal.bundle/NativeAdrenoMetal NativeAdrenoMetal.bundle/Info.plist \
-	NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib vktest $( [ -e mtltest ] && echo mtltest ) > SHA256SUMS && cat SHA256SUMS)
+	NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib vktest PROVENANCE $( [ -e mtltest ] && echo mtltest ) > SHA256SUMS && cat SHA256SUMS)

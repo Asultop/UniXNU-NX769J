@@ -1843,3 +1843,22 @@ What the build can do is write down what it actually used, which it now does: ou
 Enforcing a digest for the three trees needs a value taken from a machine that has them; no such value can be invented here. Until then the record is the honest half of the promise, and the judge says which half is missing rather than reporting the header as if it had been verified.
 
 Checking the edit itself: no shell parser is installed on this host, and the shell shim executes rather than parses, so the block is held to balance checks on its own text, three fixtures, and the fact that the real script is read back at nine points. That is weaker than running it, and it is labelled as such.
+## The record of the inputs was the one product nothing checked
+
+The build writes SHA256SUMS over its products, and PROVENANCE was not in it. That file is the claim about which inputs produced everything else, so of all the files in the output directory it is the one where an edit matters most, and it was the one an edit could pass unnoticed:
+
+```
+the build writes one digest file               ok     SHA256SUMS
+every product is covered by the digest         ok     all 4 product(s) covered, 6 entries in the digest
+a skipped product is only skipped when absent  ok     the list is built at run time
+the output directory was inspected             gap    no --out given, so only the script was read
+4 check(s), 1 gap(s)
+```
+
+Before the change the first verdict read not covered: PROVENANCE, and it was right. The fix is one word on the shasum line, and the judge holds it there: a fixture with the word removed reports exactly that check failing and nothing else.
+
+The second fact the judge records is that mtltest joins the list only when it exists, so a machine without Xcode's Metal toolchain produces a digest over five products instead of six. The judge reads the run-time substitute as an optional product rather than as a missing one, which is the distinction that keeps the verdict honest: skipped and omitted are different, and only one of them is a gap.
+
+Three dynamic checks run against an output directory when one is given: every entry in the sums matches its file, the record is present, and the record is itself listed. A product edited after the build is caught by the digest and by nothing else, which the fixture demonstrates by doing it.
+
+Writing this judge also produced a bug in the judge: the conditional-product check searched from the shasum line to the first occurrence of the word SHA256SUMS in the file, which is in the header comment above it, so the search range was empty and the check reported a gap that did not exist. A wrong reading in the direction that looks like diligence.
