@@ -140,6 +140,20 @@ bool setHwcg(uint32_t *polls)
 // which leaves the rasteriser NC mode unset on A750, so the seventeenth entry is
 // appended here and the count follows the array. scripts/nx769j-pwrup-list.py
 // compares the two lists and prints the difference.
+/* GMU_AHB_FENCE_STATUS (0x23b13) and its clear (0x23b14) in the window gmuRead reaches:
+ * bit 0 says the GMU dropped a write to a fenced GPU register because the GPU domain was not
+ * ready. The ring retries the write-pointer on that bit, up to two hundred times, and keeps
+ * the count - which is why the hook has to exist for the count to mean anything. */
+static int
+nubFenceStatus(void *, int clear, uint32_t *status)
+{
+	if (clear) {
+		gmuWrite(0x23b14, 7);
+		return 0;
+	}
+	return gmuRead(0x23b13, status) ? 1 : 0;
+}
+
 IOReturn buildPwrupA750(uint8_t *out, size_t capacity, size_t *written)
 {
 	constexpr size_t base = NATIVE_ADRENO_A740_PWRUP_COUNT;
@@ -521,7 +535,7 @@ commandStart(bool zap)
 	hwInit();
 	// 4. Ring 0 (32 KiB), memptrs, BV rptr shadow, SQE start.
 	progress(0xb4);
-	const NativeAdrenoRingIo rio{nullptr, gpuWrite32, gpuRead32, ringBarrier, nullptr, nullptr};
+	const NativeAdrenoRingIo rio{nullptr, gpuWrite32, gpuRead32, ringBarrier, nullptr, nubFenceStatus};
 	const NativeAdrenoRingCache cache{nullptr, ringPublish, ringAcquire};
 	const IOReturn attached = gRing.attach(&rio, &cache, const_cast<uint8_t *>(gCpu[1]), gBuffers[1].bytes, gBuffers[1].iova,
 	    const_cast<uint8_t *>(gCpu[2]), gBuffers[2].bytes, gBuffers[2].iova);

@@ -13,6 +13,7 @@ int gpuWrite32(void *, uint32_t dword, uint32_t value);
 uint32_t gpuRead(uint32_t dword);
 void gpuWrite(uint32_t dword, uint32_t value);
 void gmuWrite(uint32_t gpuDword, uint32_t value);    // a GMU register numbered from the GPU base (0x23b09 style)
+int gmuRead(uint32_t gpuDword, uint32_t *value);    // the same numbering, read side
 volatile uint8_t *smmu();                            // the whole adreno SMMU window, mapped by stage 4
 size_t smmuBytes();
 uint64_t nowUs();

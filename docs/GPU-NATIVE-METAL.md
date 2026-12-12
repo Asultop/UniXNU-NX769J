@@ -566,6 +566,19 @@ anything. It is recorded because it is a difference from the catalog that a
 comparison can prove, and because the next reader of that table deserves to know
 which entry is the span.
 
+**Wiring the hook.** The ring asks for GMU_AHB_FENCE_STATUS through a callback, and the port
+now supplies one: the register is 0x23b13 in the window gmuRead already reaches, its clear
+is 0x23b14 and taking the clear means writing 7, and bit 0 is the drop flag the retry loop
+waits on. The window is the same one the CGC writes use before the ring is attached, so it is
+live by the time a doorbell rings.
+
+What this changes is what a capture can say. Before, three of the four counters were zero
+because nothing asked them; now a zero means the ring rang the doorbell and the GMU took it on
+the first try, and a non-zero repeat count means the domain was not ready and the write had to
+be given again. The give-up counter is the one to watch: it returns success after two hundred
+dropped writes, so a positive value there is a ring that reports success and tells the CP
+nothing.
+
 **The doorbell nobody checks.** A ring publishes work by writing CP_RB_WPTR. The component
 fences that write because the GMU drops it while the GPU domain is not ready, retries up to
 200 times and counts what happened in native_adreno_wptr_fence[4]: writes, writes dropped at

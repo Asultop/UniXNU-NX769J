@@ -509,6 +509,15 @@ void gmuWrite(uint32_t gpuDword, uint32_t value)
 {
 	gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(gpuDword), value);
 }
+int gmuRead(uint32_t gpuDword, uint32_t *value)
+{
+	uint32_t v = 0;
+	if (!value || gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(gpuDword), &v)) {
+		return 1;
+	}
+	*value = v;
+	return 0;
+}
 volatile uint8_t *smmu() { return gSmmuMap ? reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()) : nullptr; }
 size_t smmuBytes() { return kSmmuWindow; }
 uint64_t nowUs()
