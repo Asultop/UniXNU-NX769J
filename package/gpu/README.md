@@ -32,6 +32,21 @@ firmware has none of the vendor clock, RPMh or SCM drivers that houji's handoff 
   CP_INIT, then has the GPU write 0x05e9a750 into a scratch page. Completion is polled; no interrupt is attached.
 - `GpuBridge.h`: the accessors `GpuPower.cpp` hands to `GpuCommand.cpp` after the GMU cold start.
 
+### Guarded indirect transfer
+
+Set `nx769j-gpu=11 nx769j-gpu-ib=1` to run two small jobs before service publication.
+The test uses the pinned `NativeAdrenoUserClient` core on the kernel VM. Each pass allocates
+a single 4 KiB BO, maps it at `GpuClientVaStart`, and submits a `CP_MEM_WRITE` indirect buffer
+through the normal framed ring. It writes a 16 x 16 gradient at byte 2048. The blue channel changes
+on the second pass to detect stale data at the reused address.
+
+The CPU publishes the BO before submission and acquires it after a successful 200 ms fence wait.
+Each `ib` result must have `correct 256 untouched 0 wrong 0 guard_changed 0`. The test unmaps
+and frees each completed BO, then requires `close 0 live 0`. A failed submit or wait leaves the
+mapping owned by the kernel client and stops publication. This transfer exercises the command
+processor, buffer lifetime and fence handling. Shader execution, user page tables, IOServiceOpen
+and Metal presentation each need separate tests.
+
 `scripts/build-nx769j-gpu.py` does the following:
 
 - Generates the GMU registers, the RSC/PDC setup, the OPP and BCM tables and the firmware arrays from

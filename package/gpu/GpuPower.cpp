@@ -47,7 +47,7 @@ void nx769j_gpu_report(void);
 #include "GpuBridge.h"
 
 namespace {
-constexpr unsigned kLines = 32, kWidth = 168, kMaxMode = 11;
+constexpr unsigned kLines = 40, kWidth = 168, kMaxMode = 11;
 char gLines[kLines][kWidth];
 unsigned gCount, gMode;
 unsigned gVerified;   // line index of the last mode 9 line once the GPU wrote memory; nx769j-quiet=1 prints from there
