@@ -275,3 +275,45 @@ The three skips are scripts that take a capture or a device tree instead of a se
 is a property of the tool rather than a fault. The sweep also fixed its own first reading: it
 called one script failed because success there ends on a summary line rather than the phrase
 selftest ok, so a clean exit is now accepted when the last word agrees.
+
+## The phone cannot boot this image in its current state
+
+The phone was reachable over wireless debugging with root, which made the partition state
+readable without the download mode that is stuck. Both boot partitions are 100663296 bytes,
+the exact size of the packed image, and the active slot is b:
+
+```
+boot_a -> /dev/block/sdc17
+boot_b -> /dev/block/sdc46      active, ro.boot.slot_suffix = _b
+```
+
+Both were copied off the phone before anything else, so a write can be undone with the same
+command that performs it:
+
+```
+boot_a.orig.img  4b9dde5899810f5cf08460441151779af49f0414b74376a405f75d8013beb331
+boot_b.orig.img  ed207321139883dfcfae36a7f0b56ec2be8050ebef9984e0f38aa1c411a9ae91
+```
+
+Neither carries a component marker, and boot_b starts with ANDROID!, so the phone runs a
+stock Android image in both slots.
+
+Then the part that decides the whole plan:
+
+```
+ro.boot.verifiedbootstate      green
+ro.boot.veritymode             enforcing
+ro.secureboot.lockstate        locked
+vbmeta_b header                magic AVB0, flags 0x0
+```
+
+Flags zero means neither hashtree verification nor verification itself is disabled, and the
+packer builds the image footer with --algorithm NONE, which carries a hash and no signature.
+A locked bootloader with verification enabled refuses exactly that combination, and vbmeta
+cannot be patched to allow it because vbmeta is itself signed with a key this project does not
+hold.
+
+So writing the image now would most likely leave a phone that does not start. The captures of
+the panels exist, but this device state cannot reproduce them: either the phone was unlocked
+when they were taken, or the image was signed differently then. Unlocking is supported
+(ro.oem_unlock_supported = 1) and costs a data wipe.
