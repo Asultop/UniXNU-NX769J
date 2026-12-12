@@ -1923,3 +1923,25 @@ Version 2 with 24-byte records is self-consistent. The writer was right and the 
 The judge is now version aware: the version picks the record size, one is 20 bytes and two is 24, and a body whose length does not equal the count times the entry size is a gap. Three fixtures hold it there: the writer's own shape passes, a version 2 module holding 20-byte records fails with the arithmetic named, and a version with no known record size fails rather than being guessed at.
 
 What the false reading teaches: a stand-in has to be the same size as the real value, or the check measures the stand-in. The 16-byte hash came from an earlier entry where the flag bytes were assumed to sit inside a 20-byte field, and every later reading inherited that assumption.
+## The width that was wrong now has a check
+
+The mistake last round was a number: a 40-character cdhash read as a 16-byte digest. Two things can be checked without running anything, and both are now checks:
+
+```
+packager->writer: writer DIGEST 20, packager widths [20]
+0 hex width(s) read, 4 check(s), 0 gap(s)
+```
+
+The packager is where the cdhash comes from:
+
+```python
+return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+```
+
+and the writer is where its width turns into a record size. Forty characters is twenty bytes, the writer stores twenty, and the record is that plus a four-byte tail for version two. The judge reads the character count out of the packager, halves it, and requires the writer constant to be one of the widths it produces. The two files never agreed by construction; they agree because something now compares them.
+
+An odd character count is a gap on its own: half of it is not a whole number of bytes, so no digest can be stored in it. The judge reported one while it was still reading itself, which is the argument for excluding the reading script from its own scan.
+
+Three fixtures hold the judge to failing: the real pair agrees, a packager reading 32 characters produces 16 bytes and is not among the writer widths, and an odd width is flagged without needing a second file.
+
+What this does not check: whether the code that consumes the cache agrees with the record size it reads. That reader is on the iOS side, so the pair checked here is the half that exists in this repository.
