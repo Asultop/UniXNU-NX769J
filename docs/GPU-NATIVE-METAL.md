@@ -2127,3 +2127,29 @@ dispatch_threads takes threads, not threadgroups, so the grid lands on the logic
 The second reason the split matters is the guard. The shader opens with two unsigned compares and an and, on x against the logical width and y against the logical height, so threads outside the logical rectangle do nothing. That is what makes a rounded dispatch safe on a driver without non-uniform threadgroups: the same kernel, a threadgroup-sized grid, and the extra threads retire immediately. The guard is not redundancy to be removed for speed.
 
 What is not established here: whether the Metal implementation on this device supports non-uniform threadgroups at all. The call used depends on it. If it does not, the change is one line, rounding the extent up to whole threadgroups, and the guard already covers the remainder. Recorded as an open risk rather than resolved, because resolving it needs the device.
+## The plane offset has one home, and it is the shader
+
+```
+bindings carry no offset of their own  ok   4 binding(s), offsets [0], indices [0, 1]
+the surface index adds the plane offset ok   poff + srel
+the logical index does not             ok   add i64 %lrow, %lx
+both indices swap on direction         ok   %sidx/%lidx vs %lidx/%sidx
+the offset is in words                 ok   rust /4 True, gep i32 True
+staging is exactly the logical texels  ok   4 shape(s), staging == logical in all
+6 check(s), 0 gap(s)
+```
+
+The question was whether the staging view and the surface view share the same base. They do not share it, and there is nothing to share: both bindings are at offset zero, on slot zero and slot one, so the only base shift in the system is the one the shader applies.
+
+```llvm
+%sidx = add i64 %poff64, %srel        ; surface: plane offset included
+%lidx = add i64 %lrow, %lx            ; staging: no plane offset
+%ridx = select i1 %is_load, i64 %sidx, i64 %lidx
+%widx = select i1 %is_load, i64 %lidx, i64 %sidx
+```
+
+Both directions get it right for a structural reason: the two indices are one select pair, so a store reads the logical index and writes the surface index, a load does the reverse, and the plane offset travels with the surface by construction. Two separate code paths could drift here. One pair cannot.
+
+The staging buffer is exactly the logical texels, `width * height * bytes_per_pixel`, so the largest staging index, `(height - 1) * logical_stride + (width - 1) * wpt` words plus one texel, lands on the last word and not past it. Slack would hide an off-by-one row; there is none to hide in.
+
+A note on how the judge got here: its first version read the binding numbers in the wrong order and reported offsets `[0, 1]`, which looked like a second base shift. The signature is buffer, offset, index, so the pair was offset zero with index one. The wrong reading of a correct file is the same failure as the earlier width error, in the harmless direction.
