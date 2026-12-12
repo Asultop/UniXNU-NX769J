@@ -2557,3 +2557,24 @@ Nothing in this repository defines any of the 85, which is expected: the patches
 The nine that remain are not provably missing. A definition in a base file that no patch touches leaves no trace in a patch set, so this repository cannot decide them either way. What can be said is narrower and still worth saying: no vendored text defines them, no patch context shows them, and each one has a line that would fail to link if the base does not have it.
 
 The judge also scanned 130 more files than before, because the first version only globbed `*.patch` under the vendored tree and skipped the standalone `.mm` sources sitting beside them. That is the third time this port has caught the same mistake in a different judge: the search space was narrower than the claim drawn from it.
+## The GPU work is four stages behind a missing executable, and one shader of ours names the wrong target
+
+```
+the 3/4 image exists and is 96 MiB             ok    c0b158e788587258
+the bundle carries its Info.plist              ok    Info.plist
+the bundle carries its executable              gap   absent: the plugin cannot be installed yet
+every entry in the kernel series resolves      ok    85 entries, 0 missing
+the GPU patch set is here                      ok    65 patches
+the symbol split is measured, not assumed      ok    base 74 / unseeable 9
+every AIR target is text, so none is frozen    ok    4 editable / 0 frozen
+the shader toolchain is absent, so the retarget waits ok    2 gap(s) recorded by its own judge
+7 of 8 precondition(s) met; stages S0 and S1 are reachable; S2 to S4 need the plugin executable
+```
+
+Five stages, ordered by what each can prove: the device reaches iOS, the Metal stack appears in the log, the frames advance (which software compositing cannot fake), rotation lands on the stored surface, and the boot arguments took effect. Only the first two are reachable while the bundle has an `Info.plist` and no executable, and the plan says so instead of listing five stages as if all five could run tonight.
+
+Each stage names the command, what to see, and what a wrong result means. The third stage is the one that separates the two worlds: two captures taken during an animation must differ, because a stalled or software compositor cannot produce two different frames. That is a cheaper discriminator than reading a driver log, and it does not depend on the log's wording.
+
+Two things the plan caught about its own preconditions. It required 82 entries in the kernel series because `AGENTS.md` said 82; the file has 85, so the count was stale and the record now says 85. A count is the wrong shape for that check anyway, since it drifts the moment the order grows: what has to hold is that every entry resolves to a patch file, which is what it now measures.
+
+The second: the AIR retarget is four sites, all text, and none frozen in a compiled module. One of the four is ours, `package/gpu/metal/shaders/rotate_surface.ll`, which declares `air64_v28-apple-macosx26.0.0` because it was copied byte for byte from the sibling port that targets iOS 26. Editing the platform in that line is a name change; the air version is the compiler's statement about language features and cannot be chosen by editing, so the retarget stays open until a toolchain that targets iOS 16.5 is present. The judge prints that distinction rather than a confident replacement line.

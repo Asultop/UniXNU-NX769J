@@ -51,7 +51,7 @@ statements and ordinary punctuation.
   by `scripts/extract-ipsw-pins.py`; never copy those values from another
   profile, they are version bound.
 - The shared arch, soc and os series still target `xnu-10063.141.1`. This port
-  carries the whole rebased order in `patches/xnu/series` (82 entries) and
+  carries the whole rebased order in `patches/xnu/series` (85 entries) and
   selects `device:patches/xnu/series` alone. Referencing the shared series
   would make `unixnu status` abort with `patch missing`; restore the four-series
   form only after those series are rebased.
