@@ -2333,3 +2333,32 @@ The cache order is worth reading as a decision rather than a list. Index 1 is th
 Two things follow that are easy to miss. The pack is imported once per cache directory, marked by an `imported` file created with `O_CREAT | O_EXCL`, and the compositor imports it immediately while other clients wait for the marker. And a device can exist with no usable cache at all: the fallback sets `METAL2VULKAN_SHADER_CACHE_OPTIONAL=1` and opens anyway, so a failure to write a cache directory is slower, not fatal.
 
 The failure message distinguishes the two reasons, `no-cachedir` and `no-device`, which is why a nil device has a readable cause instead of none.
+## The knobs, read from the line that prints them
+
+The plugin announces itself once, when the render server opens the device, and that line is an inventory:
+
+```
+16 patch(es), 22 knob(s) printed, 11 variable(s) read
+M2V_BLOCK_MB                         default 4          not recorded
+METAL2VULKAN_DYN_FEEDBACK_LOOP       default 1          not recorded
+METAL2VULKAN_INLINE_ENCODE           default 0          not recorded
+METAL2VULKAN_PASS_FUSION             default 0          not recorded
+NATIVE_METAL_PRIME_YIELD             default 1          not recorded
+NATIVE_METAL_RS_SYNC_WAIT            default 0          not recorded
+NATIVE_METAL_SURFACE_FLUSH           default 0          not recorded
+TU_AUTOTUNE_ALGO                     default bw         not recorded
+TU_AUTOTUNE_LOCAL_READ_GMEM          default 1          not recorded
+TU_DARWIN_CLOCK_UPTIME               default 0          not recorded
+TU_DEBUG                             default (empty)    recorded
+boot arguments: gpu-prime=0, gpu-rs-sync=0, gpu-rs-sync=1, gpu-surface-flush=1,
+                m2v-mac-family=0, m2v-msaa=0, m2v-msaa=1, tu-clock-uptime=1
+11 variable(s), 10 not recorded in this tree
+```
+
+Pairing a printed label to its argument by position looked right for the first three and then drifted, because some arguments are expressions rather than `getenv` calls. The variables do not need pairing: every one is read through `getenv` with a literal fallback, so the fallback is the default, and the fallback is what a port needs to copy.
+
+Eight boot arguments switch behaviour from the kernel command line. `gpu-prime=0` turns priming off; the rest are the same pattern for sync waits, surface flushes, MSAA and clock source. A bring-up that does not know they exist cannot tell a driver bug from a default the image chose.
+
+Ten of the eleven variables appear nowhere in this tree. The one that does is `TU_DEBUG`, and it is named in a document rather than read by code, so even that is a note about a knob and not a consumer of it.
+
+Reading all sixteen plugin patches newest first matters: the current default is the one the latest patch states, and reading only the newest file missed every variable and both boot arguments that earlier patches introduce.
