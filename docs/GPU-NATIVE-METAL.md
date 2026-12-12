@@ -2495,3 +2495,22 @@ The fourth slot is a different fact, and the judge reports it as `unreached` rat
 The fixtures hold the two failure directions apart. Swapping the two volume usages in the service makes both indices disagree. Naming `VolumeUp` at index 2 in the driver, where the table has `VolumeDecrement`, makes exactly that index disagree while power stays agreed. And a README that promises `0x31` for power while the header says `0x30` is a disagreement with the mapping intact, which is the case that reads as documentation drift rather than a bug.
 
 The driver's own fault handling is worth noting beside this: after a sample fails it releases held keys through the same entry point, and it parks after a fault budget. A key that stays down across a failed read would otherwise look like a stuck volume button, and the release path exists because of it.
+## Every battery reading reaches the service, and two of them through a rating
+
+```
+percent_hundredths      1 use(s)   1 publish(es)  published
+voltage_uv              2 use(s)   1 publish(es)  published
+current_ua              1 use(s)   2 publish(es)  published
+temperature_hundredths  4 use(s)   2 publish(es)  published
+present                 1 use(s)   1 publish(es)  published
+charge_uah              2 use(s)   1 publish(es)  published
+usb_type .. typec_cc_orient (11)   0 publish(es)  in a helper
+6 field(s) reach a publish call, 11 reach one through a helper that publishes a rating
+17 field(s), 0 never read
+```
+
+A field decoded and dropped is invisible in a boot: the battery appears, the percentage is right, and one number is simply never published. The eleven `usb_*` fields are not dropped, they take a longer path: `compute_adapter_rating` turns them into a rating and the publisher publishes that as `kIOPMPSAdapterDetailsKey`. Raw USB voltage is not something iOS displays, so publishing the derivation instead is the right shape.
+
+The judge took four corrections before it could say that, and each was the same mistake in a different place. It matched a publish call on the same line as the field, so a call whose argument sits on the next line looked unpublished. It then tracked the local a field is read into, and published nothing because it had located the wrong function: the extern C `Nx769jBatteryReport` unwraps the state, and the method that publishes is `Nx769jBattery::report`. It chose the first publish marker in the file, which is a wrapper definition rather than a call site. And it counted a brace-balanced body from a point after the opening brace, which returned a fragment.
+
+A judge that reports eleven dead fields in a driver that publishes eleven derived ones is not finding a bug, it is failing to read. The fixtures now pin the two shapes that mattered: a field read into a local and published from the local, and a field whose publish call spans lines.
