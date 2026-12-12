@@ -1433,3 +1433,22 @@ PixelFormat               BGR10A2Unorm BGR10XR BGR10XRSRGB BGRA10XR BGRA10XRSRGB
 Twelve formats is the real size of the contract: the rotation worker converts a surface between them, so whichever implementation arrives has to blit every one of those pairs on Adreno 750. That is a format-conversion table, not a stub.
 
 Method names are kept apart from this table and labelled candidates, because a call on a receiver does not name the receiver type. Reporting them together would have invented a contract the source does not state.
+## Four of the twelve formats have no Vulkan counterpart
+
+The format set is read from the worker, so adding one there fails the check until it is mapped:
+
+```
+BGRA8Unorm       32 bit  VK_FORMAT_B8G8R8A8_UNORM
+BGRA8UnormSRGB   32 bit  VK_FORMAT_B8G8R8A8_SRGB
+RGBA8Unorm       32 bit  VK_FORMAT_R8G8B8A8_UNORM
+RGBA8UnormSRGB   32 bit  VK_FORMAT_R8G8B8A8_SRGB
+RGB10A2Unorm     32 bit  VK_FORMAT_A2B10G10R10_UNORM_PACK32
+BGR10A2Unorm     32 bit  VK_FORMAT_A2R10G10B10_UNORM_PACK32
+RGBA16Unorm      64 bit  VK_FORMAT_R16G16B16A16_UNORM
+RGBA16Float      64 bit  VK_FORMAT_R16G16B16A16_SFLOAT
+12 format(s) used, 12 mapped, 0 unmapped
+```
+
+The four extended-range variants are the interesting part: BGR10XR, BGR10XRSRGB, BGRA10XR and BGRA10XRSRGB have no 10-bit extended-range Vulkan format at all. The nearest is the UNORM pack, so the range and gamma have to be handled in the shader rather than by the format. Naming the nearest format and stopping there is how a conversion layer gets a colour bug nobody can find later.
+
+The selftest fails an unmapped format and requires the extended-range entries to carry a note, so the table cannot quietly round them.
