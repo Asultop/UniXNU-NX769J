@@ -1,0 +1,30 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7870,6 +7870,27 @@
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);
++	uint32_t gpu_addon = 0;
++	if (PE_parse_boot_argn("sheng-gpu-addon", &gpu_addon, sizeof(gpu_addon)) && gpu_addon == 1) {
++		printf("NX769J GPU addon: data stage %d errno %d files %d written %d same %d failed %d errno %d\n",
++		    native_owner_data_stage, error, native_gpu_addon_files, native_gpu_addon_written,
++		    native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error);
++		printf("NX769J GPU addon: daemons stage %d errno %d\n", native_gpu_addon2_stage, native_gpu_addon2_status);
++		if (native_owner_data_stage == 4) {
++			static const char *const paths[] = {
++				"/private/var/ngpu/bin/vktest",
++				"/private/var/ngpu/lib/libvulkan_freedreno.dylib",
++				"/private/var/ngpu/daemons/org.unixnu.nx769j.vktest.plist",
++				"/System/Library/LaunchDaemons/org.unixnu.nx769j.vktest.plist",
++			};
++			for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++				vnode_t file = NULLVP;
++				int lookup = vnode_lookup(paths[i], 0, &file, vfs_context_current());
++				if (!lookup) vnode_put(file);
++				printf("NX769J GPU addon: lookup %s errno %d\n", paths[i], lookup);
++			}
++		}
++	}
+ 	native_owner_data_status = error;
+ 	return error;
+ }

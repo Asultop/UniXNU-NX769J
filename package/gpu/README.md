@@ -88,6 +88,13 @@ in the 986,919-byte CDC capture reported stage `fc` and zero client opens at 165
 Client launch, `dlopen` and Vulkan submission still need device evidence on this build.
 Local artifacts are `out/gpu-turnip-20f66/boot.cdc` and `out/gpu-turnip-20f66/verified.json`.
 
+The diagnostic kernel prints `NX769J GPU addon:` before starting launchd. Data stage 4 indicates that
+XNU verified the writable APFS mount. For a fresh seed, the three entries should add up across `written`
+and `same`, with `failed 0`. A lookup errno of 0 means the kernel resolved that exact path. Compare the
+source plist under `/private/var/ngpu/daemons` with its mounted path in `/System/Library/LaunchDaemons`.
+The older stage-5 mount check looks for `org.blu-sharky.adrenoprobed.plist`. Use the exact `vktest` plist
+lookup for this addon. `VKTEST: start` is the first client-side checkpoint.
+
 ## Reference port results
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
