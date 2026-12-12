@@ -1880,3 +1880,25 @@ The build-only name is PROVENANCE, which is the record itself and stays in the o
 Reading the two files took three corrections. The entry table names a source either by index into the executables list or by a literal bundle path, and the first version of the reader split on the slash and kept a stray quote, so every binary read as bin/ 'vktest. The digest spans a shell line continuation, and anchoring the pattern on a closing parenthesis stopped it inside the run-time substitute, so the optional product was read as two names. And the file has an earlier shasum pipeline that hashes one file into the record, so the first match in the file is not the sums line: the pattern now refuses to cross a second shasum keyword, and the last match is the sums file.
 
 The negative fixture had to be rebuilt once as well. Renaming an entry did not break the link, because the entry still pointed at the same source; removing the source from the digest is what reproduces the failure, and it reports exactly one check.
+## The trust cache records are 16 bytes of digest and 4 bytes of flags in a 20-byte field
+
+The packager appends a module whose entries are laid out as a 16-byte digest followed by four bytes of flags:
+
+```
+struct.pack('<I16sI', 2, ident, len(hashes)) + b''.join(h + bytes([2, 0, 0, 0]) for h in hashes)
+```
+
+The module header is the v1 shape, a version, a uuid and a count. The record is not: a v1 record is one 20-byte cdhash, so a reader of that format takes the four flag bytes as part of the digest. Every entry then ends in the same four bytes, which no set of real digests does:
+
+```
+the writer names its executables           ok     4 executable(s)
+every executable is hashed                 ok     bytes.fromhex(cdhash(p)) for p in executables
+the module is appended and written         ok     append and write
+records carry a full digest                gap    4 record(s), 1 distinct tail(s): the last four bytes are the same in every record
+```
+
+Two readings are live and this repository cannot settle which one applies. If the loader reads 16 bytes of digest and 4 of flags, the writer is right and the shared tail is a version field. If it reads one 20-byte cdhash, as v1 does, then no lookup can ever match and the package trusts nothing. The judge reports the property that separates the two readings rather than picking one.
+
+What the search established: there is no trust cache reader in this repository. The packager writes the file and nothing here parses it, so the consumer is in another component and the answer has to come from there. The search itself is the evidence, not a conclusion.
+
+The tripwire is worth keeping because the failure is otherwise invisible: a trust cache that trusts nothing installs cleanly, and the refusal arrives later as an exec that dies with no argument attached to it.
