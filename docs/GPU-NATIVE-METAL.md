@@ -911,3 +911,20 @@ In this repository:
 - [board.toml](board.toml#L34-L107), [configs/nx769j_defconfig](configs/nx769j_defconfig),
   [porting.toml](porting.toml#L502-L535),
   [os-profiles/ios-16.5-20F66/profile.toml](os-profiles/ios-16.5-20F66/profile.toml#L21-L29).
+
+## What the oldest capture in the tree says
+
+`out/power-on/xnu-first/lockscreen/live-20261212-015051/cdc.bin` is raw console, 139,356
+bytes and 1,588 lines once the binary framing is dropped. It is the only real boot capture in
+the tree, and it shows more than a banner: launchd, XPC services and memorystatus run for
+1,277 seconds, and SweetHID reports 38 edges, so the kernel handed over and the UI was up.
+
+It also ends in `NX769J panic: cdc=0x0000000000000906`. `Nx769jCdc.c:293` builds that value as
+`0x900 | ((a >> 16) & 0xff)`, so the code names the sixth label on the panic panel. A boot
+that ran twenty-one minutes and then panicked in the console path is what the first milestone
+has to survive, and every later row in the milestone list assumes it did.
+
+The milestone had no row for it, so this capture read as a list of unrelated failures. It has
+one now: a panic anywhere outranks a UI that appeared before it, the row reports the code,
+and userland lines are what make it a pass rather than a banner.
+

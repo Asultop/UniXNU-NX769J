@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 SHOT_FRAME = re.compile(r"NX769J SHOT1 ")
 SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
 POWERUP_COUNT = re.compile(r"pwrup list: (\d+) registers")
+PANIC_LINE = re.compile(r"NX769J panic: ([^\n]+)")
 RING_BASE = re.compile(r"cp ring: base ([0-9a-fA-F]{8})")
 
 
@@ -32,6 +33,20 @@ def verdicts(text):
     report = report_module()
     out = []
 
+    # The first milestone is the one every later row assumes: a kernel that hands the
+    # boot to userland and stays up. A panic anywhere outranks a UI that appeared before
+    # it, so the panic is read first.
+    panic = PANIC_LINE.findall(text)
+    userland = text.count("memorystatus_update") + text.count("/System/Library/")
+    if panic:
+        out.append(("first light", "FAIL", "the boot panicked: " + panic[-1].strip()))
+    elif userland:
+        out.append(("first light", "PASS",
+                    "kernel handed over and userland ran (%d userland line(s))" % userland))
+    elif "Darwin Kernel Version" in text:
+        out.append(("first light", "PARTIAL", "the kernel banner printed and nothing after it"))
+    else:
+        out.append(("first light", "FAIL", "no kernel output in the capture"))
     frames = len(SHOT_FRAME.findall(text))
     refused = len(SHOT_REFUSED.findall(text))
     if frames and not refused:
@@ -192,6 +207,16 @@ def selftest():
     assert rows["side keys"] == "PASS", rows
     why = [w for name, state, w in verdicts(pressed) if name == "side keys"][0]
     assert "volume up" in why and "RELAXED" not in why, why
+    rows = {name: state for name, state, _why in verdicts("NX769J panic: cdc=0x906" + chr(10) + "memorystatus_update")}
+    assert rows["first light"] == "FAIL", rows
+    why = [w for name, state, w in verdicts("NX769J panic: cdc=0x906") if name == "first light"][0]
+    assert "cdc=0x906" in why, why
+    rows = {name: state for name, state, _why in verdicts("memorystatus_update: x")}
+    assert rows["first light"] == "PASS", rows
+    rows = {name: state for name, state, _why in verdicts("Darwin Kernel Version 22.4.0")}
+    assert rows["first light"] == "PARTIAL", rows
+    rows = {name: state for name, state, _why in verdicts("nothing")}
+    assert rows["first light"] == "FAIL", rows
     rows = {name: state for name, state, _why in verdicts(FULL)}
     assert rows["cdc frames"] == "PASS", rows
     assert rows["side keys"] == "PASS", rows
