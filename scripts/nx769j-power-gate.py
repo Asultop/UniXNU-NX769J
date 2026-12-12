@@ -38,6 +38,7 @@ CHECKS = [
     ('aperture scope', ['nx769j-aperture-scope.py', '--selftest']),
     ('cp start', ['nx769j-cp-start.py', '--selftest']),
     ('cp fault', ['nx769j-cp-fault.py', '--selftest']),
+    ('buffer mapping', ['nx769j-buffer-mapping.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
     ('cpinit words', ['nx769j-cpinit-words.py', '--selftest']),
     ('aperture', ['nx769j-aperture.py', '--selftest']),

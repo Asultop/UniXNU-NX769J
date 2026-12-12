@@ -384,7 +384,7 @@ bool zapAndSecure()
 		IODeviceMemory *m = IODeviceMemory::withRange(kZapPhys, kZapBytes);
 		OSSharedPtr<IOMemoryMap> map;
 		if (m) {
-			map = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+			map = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
 			m->release();
 		}
 		if (!map) {
@@ -510,7 +510,7 @@ commandStart(bool zap)
 	for (unsigned i = 0; i < GpuBufferCount; ++i) {
 		IODeviceMemory *m = IODeviceMemory::withRange(gBuffers[i].physical, gBuffers[i].bytes);
 		if (m) {
-			gMaps[i] = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+			gMaps[i] = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
 			m->release();
 		}
 		if (!gMaps[i]) {

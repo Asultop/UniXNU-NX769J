@@ -1179,3 +1179,27 @@ values, and the fault lands inside CP_ME_INIT with the read pointer still at zer
 signature in the capture. The packer lives in the guest component tree, not in this
 repository, so the next check is to read NativeAdrenoPwrupList::pack and confirm it writes
 those six words before the first pair.
+
+## The command buffers were mapped write-combining
+
+The CP reads the ring, the microcode and the power-up list straight out of memory, so
+whatever the CPU wrote has to be visible to a device that never runs the CPU cache
+protocol. Every barrier in this path is a dsb, which orders accesses and does not drain
+write-combine buffers.
+
+```
+package/gpu/GpuCommand.cpp     387  write-combining   <- command buffers
+package/gpu/GpuCommand.cpp     513  write-combining   <- command buffers
+package/gpu/GpuPower.cpp       137  uncached
+package/gpu/GpuPower.cpp       174  uncached
+package/gpu/GpuPower.cpp       341  write-combining   <- payload, where it is intended
+```
+
+Two mappings held every buffer the CP reads and wrote them write-combining, while the same
+package maps its other device memory uncached. Both are now uncached, and only the payload
+mapping keeps the combining mode.
+
+This is a test, not a conclusion. The CP did decode the first packet header, which means
+the ring at least partially drained, so the change cannot be credited with fixing anything
+until a boot shows the CP reaching a later packet than CP_ME_INIT. The image currently
+packed predates the change, so the next step is a rebuild, a fresh hash and a new capture.
