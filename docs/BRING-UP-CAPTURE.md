@@ -366,3 +366,27 @@ service answer and not the setting is the one that matters.
 What did not follow: adb reboot bootloader on this ABL lands in the download mode instead of
 fastboot, and that port still refuses line control, so fh_loader reports an error setting com
 port timeouts before it can talk firehose. No fastboot interface enumerated at any point.
+
+## Reset revives Sahara once per power state
+
+The port answers nothing at rest, and a plain packet is answered with END_OF_IMAGE for image
+thirteen and status one, which is the programmer marked failed. A reset packet instead brings
+back a real HELLO:
+
+```
+cmd5 -> 04 00 00 00 10 00 00 00 0d 00 00 00 01 00 00 00    END_OF_IMAGE 13, status 1
+cmd7 -> 01 00 00 00 30 00 00 00 03 00 00 00 01 00 00 00    HELLO, version 3, min 1
+        00 04 00 00 00 00 00 00                            max command 1024, mode 0
+```
+
+That HELLO lasts one shot. The first probe consumed it and never replied, so the device stopped
+answering, and every later reset is met with silence. scripts/nx769j-edl-sahara.py exists for
+that single window: it resets, skips any RESET_RESP that arrives first, echoes the HELLO, serves
+each READ_DATA request out of the programmer ELF and finishes with DONE. Its selftest drives a
+scripted device through two read requests and asserts the echo and the done packet.
+
+The programmer lives two directories deeper than the flash tool:
+
+```
+Firmware/Firmware/prog_ufs_firehose_sm8650_ddr.elf    1553396 bytes
+```
