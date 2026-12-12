@@ -1862,3 +1862,21 @@ The second fact the judge records is that mtltest joins the list only when it ex
 Three dynamic checks run against an output directory when one is given: every entry in the sums matches its file, the record is present, and the record is itself listed. A product edited after the build is caught by the digest and by nothing else, which the fixture demonstrates by doing it.
 
 Writing this judge also produced a bug in the judge: the conditional-product check searched from the shasum line to the first occurrence of the word SHA256SUMS in the file, which is in the header comment above it, so the search range was empty and the check reported a gap that did not exist. A wrong reading in the direction that looks like diligence.
+## The entry table and the digest describe the same five files
+
+Two lists decide what reaches the device: the shasum line in the build, and the entry table in the packager. A file in the table and not in the digest is installed without a recorded hash, so it can be replaced later and nothing notices. A digest entry that never ships is a hash that buys nothing. Cross-checked:
+
+```
+the build writes a digest                  ok     6 name(s)
+the packager has an entry table            ok     5 entry(s)
+every shipped file is digested             ok     all covered
+digest entries that never ship are named   ok     PROVENANCE
+entry names are distinct                   ok     5 distinct of 5
+5 check(s), 0 gap(s)
+```
+
+The build-only name is PROVENANCE, which is the record itself and stays in the output directory. The two generated entries, the clients list and the manifest, are counted as generated rather than as gaps, because they are produced inside the packager and have no file to hash.
+
+Reading the two files took three corrections. The entry table names a source either by index into the executables list or by a literal bundle path, and the first version of the reader split on the slash and kept a stray quote, so every binary read as bin/ 'vktest. The digest spans a shell line continuation, and anchoring the pattern on a closing parenthesis stopped it inside the run-time substitute, so the optional product was read as two names. And the file has an earlier shasum pipeline that hashes one file into the record, so the first match in the file is not the sums line: the pattern now refuses to cross a second shasum keyword, and the last match is the sums file.
+
+The negative fixture had to be rebuilt once as well. Renaming an entry did not break the link, because the entry still pointed at the same source; removing the source from the digest is what reproduces the failure, and it reports exactly one check.
