@@ -2110,3 +2110,20 @@ The comparison only has teeth if it can fail, so the fixtures tamper with the fi
 Two facts about the IR that the reading confirms rather than assumes. First, rotation 4 is not symmetric: its stored column is y when loading and the mirror of y when storing, while the reference carries the same asymmetry. That is the borrowed kernel's behaviour, not a slip in either direction. Second, the word loop is a separate basic block guarded by words-per-texel greater than one, so a one-word format never touches the second load and store.
 
 What this still cannot say: whether the AIR this machine cannot compile runs on the Adreno 750. The arithmetic is checked; the target is not.
+## The grid is the logical extent, and the guard is why the fallback is free
+
+```
+the call names its extent                    ok   self.plan.logical_width self.plan.logical_height 1
+the extent is the logical one                ok   logical
+the threadgroup fits the device              ok   256 thread(s)
+the shader guards both axes                  ok   2 compare(s)
+the grid reaches every logical texel         ok   2688x1216 over 2688x1216 texels
+the grid does not reach every stored texel   ok   stored 1216x2688 needs 1216x2688
+6 check(s), 0 gap(s)
+```
+
+dispatch_threads takes threads, not threadgroups, so the grid lands on the logical extent exactly and nothing is rounded. That is the right call, and it is worth naming why: for a quarter turn the stored extent is the transpose, so a grid built from it would be short in one axis and over-long in the other. The fixture proves the judge sees that, by passing a stored-extent grid and watching the coverage check fail.
+
+The second reason the split matters is the guard. The shader opens with two unsigned compares and an and, on x against the logical width and y against the logical height, so threads outside the logical rectangle do nothing. That is what makes a rounded dispatch safe on a driver without non-uniform threadgroups: the same kernel, a threadgroup-sized grid, and the extra threads retire immediately. The guard is not redundancy to be removed for speed.
+
+What is not established here: whether the Metal implementation on this device supports non-uniform threadgroups at all. The call used depends on it. If it does not, the change is one line, rounding the extent up to whole threadgroups, and the guard already covers the remainder. Recorded as an open risk rather than resolved, because resolving it needs the device.
