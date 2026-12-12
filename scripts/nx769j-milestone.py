@@ -14,6 +14,10 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+GAUGE_AUTO = re.compile(r"ppid ([0-9a-f]+) r ([0-9a-f]+)")
+# The pair a live scan identified on this board: PON-class ppid 0x0060, register 0xa0.
+GAUGE_PPID = "0060"
+GAUGE_REGISTER = "a0"
 SHOT_FRAME = re.compile(r"NX769J SHOT1 ")
 SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
 POWERUP_COUNT = re.compile(r"pwrup list: (\d+) registers")
@@ -112,10 +116,20 @@ def verdicts(text):
     auto = [line for line in text.splitlines() if "BATT auto:" in line]
     if not auto:
         out.append(("gauge auto", "FAIL", "no automatic reading line in the capture"))
-    elif any("report(s)" in line and "reject(s)" in line for line in auto):
-        out.append(("gauge auto", "PASS", auto[-1].split("NX769J BATT auto: ", 1)[-1]))
     else:
-        out.append(("gauge auto", "PARTIAL", auto[-1].split("NX769J BATT auto: ", 1)[-1]))
+        # The pair was identified on this board by a live scan, so a capture that reports a
+        # different one is not progress: either the identification was wrong or the phone
+        # changed. Reading any ppid as success is what made this row toothless.
+        pair = GAUGE_AUTO.search(auto[-1])
+        said = auto[-1].split("NX769J BATT auto: ", 1)[-1]
+        if pair and pair.group(1) != GAUGE_PPID:
+            out.append(("gauge auto", "FAIL",
+                        "reads ppid %s r %s, the identified pair is %s/%s"
+                        % (pair.group(1), pair.group(2), GAUGE_PPID, GAUGE_REGISTER)))
+        elif any("report(s)" in line and "reject(s)" in line for line in auto):
+            out.append(("gauge auto", "PASS", said))
+        else:
+            out.append(("gauge auto", "PARTIAL", said))
 
     gauge = "\n".join(report.gauge_section(text, 1))
     sweep = "\n".join(report.sweep_section(text))
@@ -242,6 +256,11 @@ def selftest():
     arming = FULL + "NX769J BATT auto: ppid 0060 r 0a every 2000 ms\n"
     rows = {name: state for name, state, _why in verdicts(arming)}
     assert rows["gauge auto"] == "PARTIAL", rows
+    wrong = FULL + "NX769J BATT auto: ppid 0034 r a0 every 2000 ms\n"
+    rows = {name: state for name, state, _why in verdicts(wrong)}
+    assert rows["gauge auto"] == "FAIL", rows
+    why = [w for n, _s, w in verdicts(wrong) if n == "gauge auto"][0]
+    assert "0034" in why and "0060/a0" in why, why
     reading = arming + "NX769J BATT auto: 78% 4008 mV, 1 report(s), 0 reject(s)\n"
     rows = {name: state for name, state, _why in verdicts(reading)}
     assert rows["gauge auto"] == "PASS", rows

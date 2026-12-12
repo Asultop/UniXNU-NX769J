@@ -314,6 +314,18 @@ slaves that share a die. That is the next measurement: no register value for
 this board is written down anywhere in this repository, and the vendor UEFI tree
 that would have them is not part of the checkout.
 
+**A pair that cannot be wrong.** The gauge row used to pass on any ppid, which made it
+toothless: a capture reporting a different peripheral read as progress even though the
+pair had been identified on this board by a live scan and nothing else.
+
+The milestone now carries the identified pair, ppid 0060 and register a0, and fails a
+capture that reports another one, naming both. That is a regression guard rather than an
+authority: the identification transcript is not in the tree, so if a future capture says
+0034 the honest reading is that the two disagree, not that either is right.
+
+No stored capture carries the sweep that identified the pair. That is the gap this row
+cannot close on its own - the next boot should keep the sweep, not just the verdict.
+
 **The addresses and the senses come from the UEFI driver.** A capture can confirm a press,
 but it cannot confirm an address: if the sampler reads the wrong peripheral, nothing is
 pressed and the log looks like a working sampler on an idle phone. The board ships its own
