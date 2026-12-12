@@ -79,6 +79,15 @@ The one-shot job requests `mobile` and runs `/private/var/ngpu/bin/vktest`. The 
 `NativeAdrenoGpuPublished` with type 0 and loads the library from `/private/var/ngpu/lib`.
 Capture `VKTEST:` on CDC to follow device enumeration, buffer update, image clear, compute and draw.
 
+### NX769J device capture
+
+The standalone probe booted from slot A with RAM Data on iOS 16.5. The full 96 MiB `boot_a` readback
+matched SHA-256 `cc5c1c69d5aecf7fb5dcf5729d75422c5e8ff9e92dc1346390d006ba79104594`.
+XNU loaded three external trust modules and APFS logged the OwnerData mount. The final GPU heartbeat
+in the 986,919-byte CDC capture reported stage `fc` and zero client opens at 165.37 seconds.
+Client launch, `dlopen` and Vulkan submission still need device evidence on this build.
+Local artifacts are `out/gpu-turnip-20f66/boot.cdc` and `out/gpu-turnip-20f66/verified.json`.
+
 ## Reference port results
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
