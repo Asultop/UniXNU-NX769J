@@ -2476,3 +2476,22 @@ pnputil /restart-device "USB\VID_05C6&PID_9008\7&2E3FCB7B&0&2"
 which is the same missing administrator token seen before, and the reason no software re-enumeration can substitute for the physical power cycle.
 
 The port itself opens and its modem lines all read low, which is normal for a download interface and is not the phone being absent: the device node is present under `USB\VID_05C6&PID_9008`, the port opens, and writes are accepted. What is absent is the answer.
+## The side keys agree in four places, and the fourth key has no producer
+
+Three files each hold a copy of the key mapping and the header holds the numbers. A key can be wired and still do nothing in iOS if they disagree, and no boot log would say so: the edge is delivered, the usage is wrong, and the window server ignores it.
+
+```
+0  kHIDUsage_Csmr_Power             0x30   readme kHIDUsage_Csmr_Power             agree
+1  kHIDUsage_Csmr_VolumeIncrement   0xE9   readme kHIDUsage_Csmr_VolumeIncrement   agree
+2  kHIDUsage_Csmr_VolumeDecrement   0xEA   readme kHIDUsage_Csmr_VolumeDecrement   agree
+3  kHIDUsage_Csmr_Menu              0x40   readme kHIDUsage_Csmr_Menu              unreached
+4 key(s) mapped, 0 disagreement(s), 1 never sent by the driver
+```
+
+The chain runs from the driver's `constexpr int kKeyPower = 0; kKeyVolumeUp = 1; kKeyVolumeDown = 2;` through `sweet_hid_key_ex`'s usage array to the header's numbers, and every index the driver sends carries the usage its name promises. Volume up is `VolumeIncrement` at index 1, not `VolumeDecrement`: that is the mistake the table exists to catch, because both would deliver an edge and only one scrolls the slider the right way.
+
+The fourth slot is a different fact, and the judge reports it as `unreached` rather than a disagreement: `kHIDUsage_Csmr_Menu` is in the service array and in the documented table, and the driver never sends index 3 because it has no home key. Nothing is wrong. What is wrong is calling that documented.
+
+The fixtures hold the two failure directions apart. Swapping the two volume usages in the service makes both indices disagree. Naming `VolumeUp` at index 2 in the driver, where the table has `VolumeDecrement`, makes exactly that index disagree while power stays agreed. And a README that promises `0x31` for power while the header says `0x30` is a disagreement with the mapping intact, which is the case that reads as documentation drift rather than a bug.
+
+The driver's own fault handling is worth noting beside this: after a sample fails it releases held keys through the same entry point, and it parks after a fault budget. A key that stays down across a failed read would otherwise look like a stuck volume button, and the release path exists because of it.
