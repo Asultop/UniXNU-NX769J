@@ -593,7 +593,21 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
-**## What the stream row is allowed to call progress
+**## A capture cannot tell a missing component from a quiet one
+
+No stored capture carries a keys, gauge or GPU line, and that says nothing about the
+phone: an image built before those components existed produces the same silence as one
+whose components ran and found nothing to report.
+
+Scripts/nx769j-image-markers.py reads the kernel the image was packed with and prints how
+often each component marker appears. The packed trace.macho carries all three: keys once,
+the gauge six times because it logs from more than one path, and the GPU ring once.
+
+The check stops at the kernel. An image is compressed, so the same strings are not
+searchable inside the packed file, and a miss there would mean the packer rather than a
+missing component.
+
+## What the stream row is allowed to call progress
 
 The row used to pass when the capture named the packet the CP refused. That is a good
 diagnosis and a bad verdict: the ring had been published and the CP had read none of it.

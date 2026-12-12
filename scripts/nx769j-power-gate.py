@@ -29,6 +29,7 @@ CHECKS = [
     ('cp protect', ['nx769j-cp-protect.py', '--selftest']),
     ('keys baseline', ['nx769j-keys-baseline.py', '--selftest']),
     ('keys pins', ['nx769j-keys-pins.py', '--selftest']),
+    ('image markers', ['nx769j-image-markers.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
     ('cpinit words', ['nx769j-cpinit-words.py', '--selftest']),
     ('aperture', ['nx769j-aperture.py', '--selftest']),
