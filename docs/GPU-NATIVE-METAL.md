@@ -2153,3 +2153,29 @@ Both directions get it right for a structural reason: the two indices are one se
 The staging buffer is exactly the logical texels, `width * height * bytes_per_pixel`, so the largest staging index, `(height - 1) * logical_stride + (width - 1) * wpt` words plus one texel, lands on the last word and not past it. Slack would hide an off-by-one row; there is none to hide in.
 
 A note on how the judge got here: its first version read the binding numbers in the wrong order and reported offsets `[0, 1]`, which looked like a second base shift. The signature is buffer, offset, index, so the pair was offset zero with index one. The wrong reading of a correct file is the same failure as the earlier width error, in the harmless direction.
+## Rotation 4 does not load what it stored, and rotation 1 proves it
+
+```
+rot 1  store bijective True   round trip ok
+rot 2  store bijective True   round trip ok
+rot 3  store bijective True   round trip ok
+rot 4  store bijective True   round trip 20 texel(s) wrong, first (0, 0)
+rotations sharing a store: 1 and 4 yes
+their loads: different
+with the mirror on both sides, rotation 4 round trips: True
+```
+
+The argument does not need a specification, only uniqueness. Rotation 1 and rotation 4 store the same map:
+
+```python
+rot 1 store: (x, y) -> (h-1-y, x)
+rot 4 store: (x, y) -> (h-1-y, x)
+rot 1 load:  (x, y) -> (h-1-y, x)
+rot 4 load:  (x, y) -> (y,     x)
+```
+
+A load reads the surface coordinate that the store wrote, so on both sides the same map is correct, and the inverse of a bijection is unique. Two rotations with the same store cannot have different loads and both be right. Rotation 1 round trips, therefore rotation 4's load is the one that is wrong: it reads stored column `y` where it must read `h-1-y`, which is the store reflected in the stored column.
+
+Changing the one operand makes rotation 4 round trip, and it also makes rotation 4 equal to rotation 1 in both directions. That is the interesting part of the finding: as written, the rotation table has three distinct quarter-turn behaviours and one value that is either a fourth behaviour with a broken load or a duplicate of the first. Nothing in this repository decides which; the kernel's `rotate_surface` defines the mode, and the shader is written to match it.
+
+So the shader is not changed here. What changed is that the defect is now a check with a strict mode, so a build that wants it enforced exits non-zero, and anyone using rotation 4 for a load direction has a named failure instead of a mirrored picture.
