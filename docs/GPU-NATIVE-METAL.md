@@ -1413,3 +1413,23 @@ std              sync::{Arc, Mutex}                    stdlib   3 use(s)
 The weight is in metal2vulkan::metal at fifteen uses: PixelFormat and TextureType are the two types the rotation worker cannot do without, because a rotated surface is defined by its format and its type. The crate:: paths are the runtime the plugin links against, and that runtime is not in this repository either.
 
 So the dependency is not a header that can be stubbed. It is the Vulkan-backed Metal implementation, and the honest next step is to decide whether to vendor it or to define the interface the rotation worker needs.
+## The contract is twelve pixel formats
+
+A missing module is only a name until the consumer says what it uses. Qualified paths are exact, so they are read out of the source rather than guessed:
+
+```
+Library                   from_air
+Buffer                    allocate
+ResourceOptions           private
+TextureDescriptor         texture_2d
+ComputePipelineDescriptor new
+StageSource               Function
+TextureType               Type2D
+PixelFormat               BGR10A2Unorm BGR10XR BGR10XRSRGB BGRA10XR BGRA10XRSRGB BGRA8Unorm
+                          BGRA8UnormSRGB RGB10A2Unorm RGBA16Float RGBA16Unorm
+                          RGBA8Unorm RGBA8UnormSRGB
+```
+
+Twelve formats is the real size of the contract: the rotation worker converts a surface between them, so whichever implementation arrives has to blit every one of those pairs on Adreno 750. That is a format-conversion table, not a stub.
+
+Method names are kept apart from this table and labelled candidates, because a call on a receiver does not name the receiver type. Reporting them together would have invented a contract the source does not state.

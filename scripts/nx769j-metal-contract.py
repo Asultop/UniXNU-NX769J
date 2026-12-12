@@ -1,12 +1,9 @@
-#!/usr/bin/env python3
-"""Report what the Metal plugin has to provide, and how much of the sibling is Rust.
+"""List the symbols the rotation worker takes from each missing path.
 
-The kernel names a plugin and a class and expects a device back. The sibling frontend shows
-what sits behind that name: an Objective-C++ bundle in front of a Rust bridge. Separating the
-two matters because the Objective-C++ half is portable by reading it and the Rust half is a
-Vulkan driver, so the port's cost is the second number and not the first.
-
-Usage: nx769j-metal-contract.py   |   --selftest
+An import line says which module is missing, not what the module has to provide. Qualified paths
+are exact: Type::Variant appears in the source and cannot be confused with anything else. Method
+names are reported separately and labelled as candidates, because a call on a receiver does not
+name the receiver's type.
 """
 import argparse
 import re
@@ -15,89 +12,110 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-PATCH = ROOT / '3rds/nx789j-hakios-ios26/patches/gpu2/g1-adrenometal-nx789j.patch'
-KERNEL = (ROOT / 'package/gpu/GpuPublish.cpp', ROOT / 'package/gpu/GpuCommand.cpp')
+SOURCES = ROOT / 'package/gpu/metal'
 
-ADDED = re.compile(r'^\+\+\+ b/(.+)$', re.M)
-SETPROP = re.compile(r'setProperty\("([^"]+)",\s*"([^"]+)"\)')
-
-
-def files_in(patch_text):
-    """[path] for every file the patch adds."""
-    return ADDED.findall(patch_text)
+USE = re.compile(r'^use\s+([A-Za-z0-9_:{},\s]+?);', re.M)
+QUALIFIED = re.compile(r'\b([A-Z][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)')
+CALL = re.compile(r'\.([a-z_][A-Za-z0-9_]*)\s*\(')
 
 
-def language(path):
-    if path.endswith('.rs'):
-        return 'rust'
-    if path.endswith('.ll'):
-        return 'llvm-ir'
-    if path.endswith(('.mm', '.cpp', '.h')) and 'shaders/' not in path:
-        return 'objc++'
-    return 'other'
+def imports(text):
+    """[(crate, [names])] from the use lines, names without the module path."""
+    found = []
+    for match in USE.finditer(text):
+        path = match.group(1).split(' as ')[0].replace(' ', '').replace(chr(10), '')
+        parts = [part for part in path.split('::') if part]
+        if not parts:
+            continue
+        crate = parts[0]
+        last = parts[-1]
+        if last.startswith('{'):
+            names = [part.strip() for part in last[1:-1].split(',') if part.strip()]
+        elif len(parts) > 1:
+            names = [last]
+        else:
+            names = [crate]
+        found.append((crate, [name for name in names if name]))
+    return found
 
 
-def sizing(paths):
-    """{language: count} for the file list."""
-    counts = {}
-    for path in paths:
-        counts[language(path)] = counts.get(language(path), 0) + 1
-    return counts
+def qualified(text):
+    """type -> sorted variants the source names."""
+    table = {}
+    for kind, name in QUALIFIED.findall(text):
+        table.setdefault(kind, set()).add(name)
+    return {kind: sorted(names) for kind, names in table.items()}
 
 
-def added_lines(patch_text, path):
-    """Added lines in the patch for one file."""
-    body = patch_text.split('+++ b/' + path, 1)[1]
-    end = body.find('+++ b/')
-    body = body if end < 0 else body[:end]
-    return len([line for line in body.splitlines() if line.startswith('+')])
-
-
-def kernel_expectations(texts):
-    """{name the kernel asks for: [where]} from each setProperty call."""
-    wanted = {}
-    for name, text in texts:
-        for key, value in SETPROP.findall(text):
-            wanted.setdefault(value, []).append('%s:%s' % (name, key))
-    return wanted
+def contract(text, skip_stdlib=True):
+    """(type, variants, uses) for each imported type, plus the candidate methods."""
+    table = qualified(text)
+    rows = []
+    for crate, names in imports(text):
+        if skip_stdlib and crate == 'std':
+            continue
+        for name in names:
+            variants = table.get(name, [])
+            rows.append((crate, name, variants, len(variants)))
+    methods = sorted(set(CALL.findall(text)))
+    return rows, methods
 
 
 def selftest():
-    patch = '+++ b/A.mm' + chr(10) + '+++ b/bridge/B.rs' + chr(10) + '+++ b/shaders/c.ll' + chr(10) + '+++ b/D.h' + chr(10)
-    paths = files_in(patch)
-    assert paths == ['A.mm', 'bridge/B.rs', 'shaders/c.ll', 'D.h'], paths
-    assert sizing(paths) == {'objc++': 2, 'rust': 1, 'llvm-ir': 1}, sizing(paths)
-    assert language('shaders/c.ll') == 'llvm-ir'
-    wanted = kernel_expectations([('GpuPublish.cpp', 'x->setProperty("MetalPluginName", "NativeAdrenoMetal");')])
-    assert wanted == {'NativeAdrenoMetal': ['GpuPublish.cpp:MetalPluginName']}, wanted
+    source = chr(10).join([
+        'use crate::resources::{Buffer, ResourceOptions};',
+        'use metal2vulkan::metal::{PixelFormat, TextureType};',
+        'use std::sync::Arc;',
+        'let format = PixelFormat::Bgra8Unorm;',
+        'let kind = TextureType::Type2D;',
+        'let options = ResourceOptions::StorageModePrivate;',
+        'buffer.did_modify_range();',
+    ])
+    rows, methods = contract(source)
+    names = {name for _, name, _, _ in rows}
+    assert names == {'Buffer', 'ResourceOptions', 'PixelFormat', 'TextureType'}, names
+    by_name = {name: variants for _, name, variants, _ in rows}
+    assert by_name['PixelFormat'] == ['Bgra8Unorm'], by_name
+    assert by_name['TextureType'] == ['Type2D'], by_name
+    assert by_name['ResourceOptions'] == ['StorageModePrivate'], by_name
+    assert by_name['Buffer'] == [], by_name
+    assert methods == ['did_modify_range'], methods
+    assert 'Arc' not in names, names
+
+    # A type that only appears on the left of a use line must not borrow another's variants.
+    alone = 'use a::One;' + chr(10) + 'use b::Two;' + chr(10) + 'One::Alpha();'
+    rows, methods = contract(alone, skip_stdlib=False)
+    by_name = {name: variants for _, name, variants, _ in rows}
+    assert by_name['One'] == ['Alpha'], by_name
+    assert by_name['Two'] == [], by_name
     print('selftest ok')
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('--selftest', action='store_true')
-    args = cli.parse_args()
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--source')
+    ap.add_argument('--selftest', action='store_true')
+    args = ap.parse_args(argv)
     if args.selftest:
         selftest()
         return 0
-    text = PATCH.read_text(errors='replace')
-    paths = files_in(text)
-    for name, count in sorted(sizing(paths).items()):
-        print('%-10s %d file(s)' % (name, count))
+    paths = [Path(args.source).resolve()] if args.source else sorted(SOURCES.rglob('*.rs'))
+    missing = 0
     for path in paths:
-        print('  %-42s %s' % (path, language(path)))
-    texts = [(p.name, p.read_text(errors='replace')) for p in KERNEL if p.exists()]
-    for name, where in sorted(kernel_expectations(texts).items()):
-        print('kernel asks for %-24s at %s' % (name, ', '.join(where)))
-    rust = len([p for p in paths if language(p) == 'rust'])
-    by_language = {}
-    for path in paths:
-        by_language[language(path)] = by_language.get(language(path), 0) + added_lines(text, path)
-    for name, count in sorted(by_language.items()):
-        print('%-10s %d added line(s)' % (name, count))
-    print('%d of %d file(s) are Rust: the bridge is the cost, not the bundle' % (rust, len(paths)))
+        text = path.read_text(encoding='utf-8', errors='replace')
+        rows, methods = contract(text)
+        if not rows:
+            continue
+        print(path.name)
+        for crate, name, variants, count in rows:
+            listing = ', '.join(variants) if variants else '-'
+            print('  %-22s %-26s %2d variant(s)  %s' % (crate, name, count, listing))
+            missing += 1 if not variants else 0
+        print('  %d type(s) with no qualified use; %d candidate method(s)' % (missing, len(methods)))
+        if methods:
+            print('    ' + ', '.join(methods[:12]))
     return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
