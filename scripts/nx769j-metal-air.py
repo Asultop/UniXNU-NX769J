@@ -32,6 +32,79 @@ def enclosing_fn(text, needle):
     return (name.group(1) if name else None), 'lock(' in body
 
 
+def retarget(text, platform=TARGET_PLATFORM, version=TARGET_VERSION):
+    """The same module with the triple naming this target, nothing else touched."""
+    return TRIPLE.sub(lambda m: 'target triple = "air%s%s-apple-%s%s"'
+                      % (m.group(1), ('_v' + m.group(2)) if m.group(2) else '', platform, version), text, count=1)
+
+
+def assembler():
+    """llvm-as is enough to turn AIR text into bitcode; clang's Metal frontend is not needed for that."""
+    import shutil
+    import subprocess
+    native = shutil.which('llvm-as')
+    if native:
+        return [native]
+    for candidate in ('/usr/lib/llvm-18/bin/llvm-as', '/usr/bin/llvm-as'):
+        try:
+            found = subprocess.run(['wsl.exe', '--', 'test', '-x', candidate], capture_output=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if found.returncode == 0:
+            return ['wsl.exe', '--', candidate]
+    return None
+
+
+WRAPPER = bytes([0xDE, 0xC0, 0x17, 0x0B])
+
+
+def bitcode(head):
+    """Either magic counts: llvm-as wraps a Darwin module, and the wrapper is what a metallib expects."""
+    return head[:4] in (b'BC' + bytes([0xC0, 0xDE]), WRAPPER)
+
+
+def wsl_path(path):
+    """A Windows path as the same file under /mnt, which is the only name both sides share."""
+    text = str(Path(path).resolve()).replace(chr(92), '/')
+    if len(text) > 2 and text[1] == ':':
+        return '/mnt/' + text[0].lower() + text[2:]
+    return text
+
+
+def assembles(shader):
+    """(whether a retargeted copy becomes bitcode, what the attempt said)."""
+    import subprocess
+    import tempfile
+    tool = assembler()
+    if not tool:
+        return None, 'llvm-as is not reachable'
+    text = retarget(Path(shader).read_text(encoding='utf-8', errors='replace'))
+    with tempfile.TemporaryDirectory() as room:
+        source = Path(room) / 'retargeted.ll'
+        source.write_text(text, encoding='utf-8')
+        if tool[0] == 'wsl.exe':
+            # The file has to live where both sides can see it: a Windows temp path is not a Linux one.
+            shared = ROOT / 'out' / 'air-assemble'
+            shared.mkdir(parents=True, exist_ok=True)
+            beside = shared / 'retargeted.ll'
+            beside.write_text(text, encoding='utf-8')
+            inside = wsl_path(beside)
+            try:
+                done = subprocess.run(tool + [inside, '-o', inside + '.bc'], capture_output=True, timeout=60)
+            except (OSError, subprocess.SubprocessError) as problem:
+                return None, 'the assembler could not be run: %s' % problem
+            if done.returncode != 0:
+                return False, (done.stderr or b'').decode('utf-8', 'replace').strip()[:70]
+            made = Path(str(beside) + '.bc')
+            if not made.is_file():
+                return False, 'no output'
+            return bitcode(made.read_bytes()[:4]), 'wrapped bitcode' if made.read_bytes()[:4] == WRAPPER else 'bitcode'
+        done = subprocess.run(tool + [str(source), '-o', str(source) + '.bc'], capture_output=True, timeout=60)
+        if done.returncode != 0:
+            return False, (done.stderr or b'').decode('utf-8', 'replace').strip()[:70]
+        head = Path(str(source) + '.bc').read_bytes()[:4]
+        return bitcode(head), 'wrapped bitcode' if head == WRAPPER else 'bitcode'
+
 def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
     text = Path(shader).read_text(encoding='utf-8', errors='replace')
     checks = []
@@ -59,6 +132,9 @@ def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
     else:
         container = 'unknown'
     checks.append(('container is readable', container != 'unknown', container))
+    made, said = assembles(shader)
+    checks.append(('a retargeted module assembles to bitcode', made is True,
+                   said if made is not None else 'llvm-as not reachable here'))
     checks.append(('build step', True, 'NMB_ROTATE_AIR must point at the compiled metallib' if container == 'text' else 'compiled'))
     wanted = REQUESTED.findall(Path(worker).read_text(encoding='utf-8', errors='replace'))
     requested = wanted[0] if wanted else None
@@ -150,6 +226,11 @@ def main(argv):
     for name, ok, detail in checks:
         print('%-30s %-6s %s' % (name, 'ok' if ok else 'failed', detail))
         failed += 0 if ok else 1
+    # The version is the one part of the triple this port did not choose, and a reader has to know that.
+    named = TRIPLE.findall(SHADER.read_text(encoding='utf-8', errors='replace'))
+    version = named[0][1] if named else None
+    print('note: air64_v%s comes from the iOS 26 sibling module; nothing in the corpus says which' % (version or '?'))
+    print('      version this iOS accepts, so a version mismatch fails at library load, not here.')
     print('%d check(s), %d failed' % (len(checks), failed))
     return 0 if failed == 0 else 1
 

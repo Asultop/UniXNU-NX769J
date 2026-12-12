@@ -2746,3 +2746,19 @@ The previous round said the linker could not produce an arm64e library. That was
 Signing is also not implied by the triple. `-target arm64e-apple-ios16.5` alone produces plain `stp x29, x30`; `-mbranch-protection=pac-ret` is the flag that turns signing on. Both facts were unmeasured before and are now pinned by a fixture.
 
 What actually fails is one word. `ld64.lld` writes cpusubtype 0 while the object carries 2, so the library is arm64e code wearing an arm64 label, and its help text never mentions arm64e at all. Setting that word to 2 produces a file where exactly one byte differs from the input, the signing instructions are still there, and the header reads arm64e. That is a self-consistent artifact, not a proven loadable one: whether iOS accepts a relabeled library is a runtime question that needs the device.
+## The shader was never waiting on a compiler
+
+```
+target triple = "air64_v28-apple-ios16.5.0"          (was macosx26.0.0)
+llvm-as: exit 0, 3808 bytes
+retargeted.ll.bc: 3904 bytes, header de c0 17 0b      (wrapped bitcode)
+12 check(s), 0 failed
+```
+
+The rotation shader is LLVM IR, not MSL source, so producing its bitcode never needed the Metal frontend that Xcode ships. `llvm-as` from the Ubuntu toolchain assembles it and writes a **wrapped** Darwin module, the `de c0 17 0b` header a metallib expects, and the retarget to `ios16.5.0` survives the round trip with the `air.kernel` metadata intact.
+
+Three earlier rounds called this a toolchain wall. It was a wall in the wrong place: what is missing is a way to compile MSL, and this file has already been compiled. The judge now performs the retarget itself, so the claim is checked rather than asserted, and the module in the tree names the platform this port targets.
+
+Two details cost a round each and both were the same kind of mistake. The wrapper magic was read as a failed assembly because the check looked for the raw `BC c0 de` header; a wrapper is the correct output for a Darwin target, so accepting only one of the two magics reported a success as a failure. And the shared file was written to a Windows temporary directory and handed to WSL by its Windows path, which does not exist on that side; the copy has to land under the repository and be addressed as `/mnt/c/...` for both sides to see the same bytes.
+
+The AIR version is the part this port did not choose. `air64_v28` comes from the iOS 26 sibling, and nothing in the corpus says which version iOS 16.5 accepts, so the judge prints that beside its verdict rather than deciding it. A wrong version fails at library load on the device, not here.
