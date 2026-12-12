@@ -85,3 +85,31 @@ These counts cover the introducing patch only. The remaining frontend patches ad
 of the work, so the skeleton is about thirteen hundred lines and the accumulation is not.
 That distinction is what a plan needs: the first milestone is reachable, the finished
 frontend is a Vulkan driver port.
+
+## The bundle the loader has to find, and the recipe that builds it
+
+A bundle that exists but is named wrong fails the same way as one that is absent: the
+accelerator asks for a plugin, finds nothing it can load, and the screen stays black. Four
+names have to line up - the directory NativeAdrenoMetal.bundle, the executable inside it,
+the class NativeAdrenoMetalDevice the kernel asks for, and the signature identifier.
+Scripts/nx769j-metal-bundle-check.py reads all four from a built bundle and reports each
+one separately, so a mismatch does not hide behind the same symptom as a missing file.
+
+The sibling builds its bundle from four Rust packages and links them into it:
+
+```
+cargo +nightly build --release --offline -Zbuild-std=std,panic_unwind \
+  --target arm64e-apple-ios-pauth -p metal2vulkan-air -p metal2vulkan -p metal2vulkan-runtime
+cargo ... --lib                      -> libnative_metal_bridge.a
+clang++ -bundle pl.o fe.o pm4.o libnative_metal_bridge.a \
+  -framework Foundation -framework Metal -framework IOSurface -framework CoreFoundation \
+  -o RedwoodMetal.bundle/RedwoodMetal
+strip -x; codesign -s - -f --identifier com.apple.RedwoodMetal
+```
+
+The executable that comes out is a Vulkan client: the sibling rewrites its plugin path to
+libvulkan_freedreno.dylib and also looks for the bundle under the name NativeAdrenoMetal,
+which is why the metal2vulkan crates are linked in rather than called out to.
+
+So the first milestone is a bundle carrying these four names, and the work behind it is a
+freedreno Vulkan build for arm64e iOS. Neither half is a wrapper around the other.
