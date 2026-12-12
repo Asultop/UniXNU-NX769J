@@ -593,6 +593,29 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
+**Which of the five items a capture actually supports.** The order being brought up has
+five items and the record claims two are done, so scripts/nx769j-objective-evidence.py finds
+every stored console log, grades each through the milestone verdicts and reports the best
+capture per item. Over 40 captures:
+
+| item | standing |
+| --- | --- |
+| first light | supported by shot/capture/amfi-off/series.console.bin |
+| cdc frames | unsupported: no stored capture carries a single NX769J SHOT1 frame |
+| side keys | unsupported |
+| power gauge | unsupported |
+| gpu stream | unsupported |
+
+The first two readings of this check were its own fault and both are worth keeping. It
+graded nothing at first because it looked for one marker and these consoles carry several;
+then it graded 241 files, because a script that prints a console line and a fixture written
+to exercise the report both count when the test is a substring. It now takes a console suffix,
+a timestamped line and a marker, and rejects a file named as a fixture.
+
+That leaves cdc frames in the position the project rules already describe: the claim that CDC
+pulls frames is plausible and the code is there, but no kept capture shows a frame, so a
+capture carrying one is what would support it.
+
 **Every claim points at a file.** porting.toml asks each area for the evidence its level
 requires, and an entry whose reference no longer exists is a claim with nothing behind it.
 scripts/nx769j-evidence-ledger.py resolves every reference and every capture path named in a
