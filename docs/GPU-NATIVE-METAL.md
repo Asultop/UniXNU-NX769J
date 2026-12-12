@@ -1580,3 +1580,18 @@ call site goes through the cache failed from_air is called directly, so each rot
 ```
 
 Three failures, all named and all real: the platform and version of the triple, and the worker decoding the metallib on every rotation instead of once. Wiring the cache into the worker needs a build to compile it, so the check stays red rather than the edit landing unverified.
+## There is no shader toolchain on this machine at all
+
+The rotation kernel is LLVM IR with an Apple triple, so it has exactly two routes to a GPU: Apple metal or llc produce AIR, or a translator lowers it to SPIR-V for the Adreno. scripts/nx769j-shader-toolchain.py asks which route this machine can actually take:
+
+```
+triple is an AIR target    ok     air64_v28-apple-macosx26.0.0
+AIR toolchain present      gap    none of xcrun, metal, llc, clang
+SPIR-V toolchain present   gap    none of glslangValidator, spirv-as, spirv-val, spirv-cross, dxc
+no shader tool here: air64_v28 cannot be built on this machine
+3 check(s), 2 gap(s)
+```
+
+That closes a question this port had been treating as a version-matching problem. It is not one yet: the only kernel in the tree is air64_v28 built for macOS 26 by the sibling port, and nothing here can turn it into anything a GPU runs. Choosing an AIR version for iOS 16.5 is moot until a compiler exists.
+
+The shader is still useful as documentation: the doc comment above the IR states the kernel signature and the nine parameter words, and the pixel format work already pins what a replacement must handle. A replacement is written as SPIR-V or GLSL, not as AIR, because the Adreno is reached through Vulkan.
