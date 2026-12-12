@@ -2687,3 +2687,22 @@ The builder shells out to `install_name_tool`, `strip` and `nm` from `/opt/unixn
 WSL itself is in better shape than the paths suggest. The distro runs, `git` and `python3` are there, `sudo` is passwordless, sixteen cores and 954 GB free, and the network answers through a proxy. What is missing is `meson`, `ninja`, every compiler, `cmake`, `make`, and the whole `/opt/unixnu-linux` tree. So the gap is not a broken environment; it is an environment that was never set up for this build.
 
 Which makes the remaining work on the driver a setup rather than a repair: fetch CommandLineTools for Linux into `/opt/unixnu-linux`, clone Mesa, create the virtual environment the builder expects `meson` in, apply the numbered patches up to `g23`, build, and rename the output. Each of those steps writes down a path this table already names, which is the point of reading the recipe out of the builder instead of out of its prose.
+## Five of the six tools were already installable, under other names
+
+```
+clang              ok   /usr/bin/clang Ubuntu clang version 18.1.3 (1ubuntu1)
+install_name_tool  ok   /usr/bin/llvm-install-name-tool-18 llvm-install-name-tool, compatible with cctools install_name_tool
+nm                 ok   /usr/bin/llvm-nm llvm-nm, compatible with GNU nm
+strip              ok   /usr/bin/llvm-strip llvm-strip, compatible with GNU strip
+codesign           gap
+ld64               ok   /usr/bin/ld64.lld-18 Ubuntu LLD 18.1.3
+5 of 6 tool(s) answer; the recipe reads them from /opt/unixnu-linux/CommandLineTools/usr/bin
+```
+
+After `apt-get install clang lld llvm ninja-build meson`, the recipe's five unbuilt tools exist on this machine under LLVM names, and `/opt/unixnu-linux/CommandLineTools/usr/bin` now holds symlinks with the names the builder calls: `clang`, `install_name_tool`, `ld64`, `nm`, `strip`. The driver input table went from 1 of 10 present to 5 of 10.
+
+`ld64` is the one that had to be refused a candidate. The first mapping offered `ld`, and GNU ld answers `--version`, so it read as satisfied while being unable to emit Mach-O at all. A tool that answers to the name and cannot do the job is worse than a gap, so the mapping now lists only `ld64.lld` and the fixture asserts that `ld` is not in it.
+
+Two readings cost time on the way there, both of the same kind. Quoting a shell line through `wsl.exe` mangled it, so every probe came back empty and the table said 0 of 6 while `clang` was installed. Writing the probe to a file under the repository and running that file by its mount path fixed it. Then the probe script itself contained a literal `command -v %s`, because the format string was never applied: the same zero, from a different mistake. What settled it was the shortest possible question, `wsl -- bash -c "which clang"`, answered with a path.
+
+The absent one is `codesign`. The recipe keeps its own beside the tree, and `ldid` is not in the distribution, so it has to be built from source. Everything else the nine remaining rows need is now a clone, a virtual environment, a build, and one rename.
