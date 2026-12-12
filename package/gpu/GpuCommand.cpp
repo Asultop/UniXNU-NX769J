@@ -160,7 +160,7 @@ nubFenceStatus(void *, int clear, uint32_t *status)
 	return gmuRead(0x23b13, status) ? 1 : 0;
 }
 
-IOReturn buildPwrupA750(uint8_t *out, size_t capacity, size_t *written)
+IOReturn buildPwrupA750(volatile uint32_t *destination, size_t capacity)
 {
 	constexpr size_t base = NATIVE_ADRENO_A740_PWRUP_COUNT;
 	static uint32_t regs[base + 1];
@@ -175,12 +175,27 @@ IOReturn buildPwrupA750(uint8_t *out, size_t capacity, size_t *written)
 		}
 	}
 	const NativeAdrenoPwrupCounts counts{0, (uint32_t)(base + 1), 0};
-	const IOReturn packed = NativeAdrenoPwrupList::pack(counts, nullptr, nullptr, regs, values,
-	    nullptr, out, capacity, written);
-	if (packed == kIOReturnSuccess) {
-		say("pwrup list: %u registers", (uint32_t)(base + 1));
+	// Four header words followed by one register/value pair per preemption register.
+	// The packer may use DC ZVA to clear normal RAM. The GPU mapping needs scalar stores.
+	uint32_t words[4 + 2 * (base + 1)];
+	if (capacity < sizeof(words)) {
+		return kIOReturnNoResources;
 	}
-	return packed;
+	size_t written = 0;
+	const IOReturn packed = NativeAdrenoPwrupList::pack(counts, nullptr, nullptr, regs, values,
+	    nullptr, reinterpret_cast<uint8_t *>(words), sizeof(words), &written);
+	if (packed != kIOReturnSuccess) {
+		return packed;
+	}
+	if (written != sizeof(words)) {
+		return kIOReturnBadArgument;
+	}
+	for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+		destination[i] = words[i];
+	}
+	__builtin_arm_dsb(0xf);
+	say("pwrup list: %u registers, %u bytes published", (uint32_t)(base + 1), (uint32_t)written);
+	return kIOReturnSuccess;
 }
 bool hwInit()
 {
@@ -564,13 +579,11 @@ commandStart(bool zap)
 	// docs/GPU-NATIVE-METAL.md for why the patch is not in the series yet.
 	// 5. Power-up list (preemption registers; IFPC off) and CP_INIT.
 	progress(0xb5);
-	size_t written = 0;
-	const IOReturn list = buildPwrupA750(const_cast<uint8_t *>(gCpu[3]), gBuffers[3].bytes, &written);
+	const IOReturn list = buildPwrupA750(reinterpret_cast<volatile uint32_t *>(gCpu[3]), gBuffers[3].bytes);
 	if (list) {
 		say("pwrup list: %x", unsigned(list));
 		return false;
 	}
-	__builtin_arm_dsb(0xf);
 	const NativeAdrenoCpInitConfig config{gBuffers[0].iova, gBuffers[3].iova, 1};
 	uint32_t fence = 0, seen = 0;
 	const IOReturn init = gCpInit.run(&rio, &gRing, &config, &fence);
