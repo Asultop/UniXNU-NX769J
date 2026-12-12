@@ -10,6 +10,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 PATCHES = ROOT / '3rds/nx789j-hakios-ios26/patches/gpu2/*.patch'
 REFERENCE = HERE / 'nx769j-rotate-reference.py'
+RUST = ROOT / 'package/gpu/metal/bridge/NativeMetalRotation.rs'
+INVERSE = HERE / 'nx769j-rotate-inverse.py'
 NAMED = re.compile(r'rotation\s*[=:]\s*(\d+)')
 
 
@@ -19,6 +21,20 @@ def reference_module(path):
     spec.loader.exec_module(module)
     return module
 
+
+def quarter_members(text):
+    """The modes the Rust side calls a quarter turn."""
+    match = re.search(r'pub fn is_quarter_turn\(rotation: u8\) -> bool \{([^}]*)\}', text, re.S)
+    if not match:
+        return set()
+    return {int(value) for value in re.findall(r'\d+', match.group(1))}
+
+
+def module_named(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 def named_modes(pattern):
     """Every rotation value a patch or a test spells out, with how often it appears."""
@@ -85,12 +101,20 @@ def selftest():
         rows_used, cols_used = touched(module, 2688, 1216, rotation, False)
         assert rows_used == extent_rows and cols_used <= extent_cols, (rotation, extent_rows, extent_cols, rows_used, cols_used)
     assert named_modes(PATCHES), 'the patches name no mode at all'
+    assert quarter_members('pub fn is_quarter_turn(rotation: u8) -> bool {\n    matches!(rotation, 1 | 3)\n}') == {1, 3}
+    assert quarter_members('no function here') == set()
+    # The alarm has to have something to fire on: if rotation 4 ever starts round tripping this fixture
+    # goes green and the requested-mode check would stop meaning anything.
+    inverse = module_named(INVERSE, 'rotate_inverse_selftest')
+    assert inverse.round_trips(module, 5, 4, 4), 'rotation 4 round trips now, so the alarm is dead'
+    assert not inverse.round_trips(module, 5, 4, 3)
     print('selftest ok')
 
 
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--selftest', action='store_true')
+    ap.add_argument('--strict', action='store_true', help='exit non-zero if a requested mode fails')
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
@@ -108,6 +132,19 @@ def main(argv):
     print('mode 0 is named %d time(s), and a plan is built only when the descriptor rotation is not 0: %s'
           % (modes.get(0, 0), guard[0] if guard else 'NO GUARD FOUND'))
     print('so 0 never reaches the kernel, and the mapping that rotates it is a trap for whoever removes it')
+    inverse = module_named(INVERSE, 'rotate_inverse_for_modes')
+    members = quarter_members(RUST.read_text(encoding='utf-8'))
+    requested = {k for k in modes if k != 0}
+    print('quarter turns in the Rust: %s' % sorted(members))
+    print('requested by a caller: %s' % (sorted(requested) or 'none'))
+    unused = sorted((members | {2}) - requested)
+    print('implemented but never requested: %s' % (unused or 'none'))
+    broken = [rot for rot in sorted(requested) if inverse.round_trips(module, 2688, 1216, rot)]
+    print('requested modes that do not round trip: %s' % (broken or 'none'))
+    if broken:
+        print('a caller has started using a mode the shader cannot round trip; that is the alarm this judge is for')
+    if args.strict and broken:
+        return 1
     return 0
 
 

@@ -2208,3 +2208,28 @@ Zero is the descriptor saying the surface is not rotated, so no plan is built an
 The Python reference decided the stored shape with `(h, w) if rot == 2 else (w, h)`, which makes every value except two a quarter turn, including zero. The Rust side uses `is_quarter_turn(rotation)`, which is one, three and four. The two disagreed only at zero, so the disagreement never showed in a grid that ran one to four. With the reference corrected to the same predicate, the extent judge still reports four shapes and no mismatch, and the mode judge can now see the overflow.
 
 Two lessons, both already paid for once. A reference that is right for the cases under test and wrong for the neighbouring case is still wrong. And a finding that needs two files to disagree will not appear while one of them is the thing being trusted.
+## Which modes exist, and which ones anyone asks for
+
+```
+quarter turns in the Rust: [1, 3, 4]
+requested by a caller: [3]
+implemented but never requested: [1, 2, 4]
+requested modes that do not round trip: none
+```
+
+Three facts, separate on purpose. The kernel implements four mappings and calls three of them quarter turns. The sibling tree asks for exactly one of them, three, and eight times over. The only mode a caller uses is the one mode that round trips.
+
+Rotation four is therefore not a live defect. It is an implemented mode with no caller, and the only way it becomes a problem is somebody starting to use it. That is a condition a check can watch, so it does:
+
+```python
+broken = [rot for rot in sorted(requested) if inverse.round_trips(module, 2688, 1216, rot)]
+```
+
+`requested` is read from the patches, not written down. The day a caller passes four, four joins `requested`, `round_trips` says it fails, and the line becomes an alarm instead of a note. `--strict` then exits non-zero.
+
+The selftest guards the alarm from the other side: it asserts that rotation four still fails to round trip on the current shader. If someone fixes the shader, that assertion turns red and forces the fix to be recorded rather than silently absorbed. A check that can only pass is decoration.
+
+```
+selftest ok
+strict exit: 0
+```
