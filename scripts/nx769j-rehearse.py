@@ -27,11 +27,7 @@ CONTRACT = [
     ("pwrup list: %u registers", "pwrup list: 17 registers"),
     ("cp ring: base %08x", "cp ring: base 03050000"),
     ("NX769J GPU exec: RBBM_STATUS %08x INT %08x", "NX769J GPU exec: RBBM_STATUS"),
-    ("NX769J SHOT1 %08x", "# A fixture of a boot that worked has to carry the lines that make it one: the first
-# milestone reads the kernel banner and the userland handover, not just the GPU rows.
-Darwin Kernel Version 22.4.0
-memorystatus_update: init: limit on pid 1 (6MB NF)
-NX769J SHOT1 00000010"),
+    ("NX769J SHOT1 %08x", "NX769J SHOT1 00000010"),
     ("NX769J SPMI sweep slave %u first %02x count %u", "NX769J SPMI sweep slave 0 first 00 count 32"),
     ("NX769J BATT scan:", "NX769J BATT scan: 1 candidate(s) from 4 window(s)"),
 ]
@@ -39,6 +35,8 @@ NX769J SHOT1 00000010"),
 CAPTURE = """NX769J USB start
 NX769J DISPLAY panel 1080x2400
 NX769J SHOT1 00000010
+Darwin Kernel Version 22.4.0
+memorystatus_update: init: limit on pid 1 (6MB NF)
 NX769J SHOT1 00000020
 NX769J KEYS selftest volume up down delivered volume up
 NX769J KEYS power down
