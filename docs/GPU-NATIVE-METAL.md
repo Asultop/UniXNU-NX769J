@@ -1275,3 +1275,20 @@ What landed, 1849 lines in total: bridge/NativeMetalRotation.rs 1293, shaders/ro
 The rotation bridge is the file composition depends on, and it arrived whole rather than edited. The other seventeen name context this repository does not have, so writing them would produce a bundle that looks complete and is wrong.
 
 None of this is device verified. The bundle still has no Info.plist, so even a complete file set would not load; that is the next item and it is not blocked on hardware.
+## The bundle has a plist, and a judge that reads the kernel
+
+A bundle whose name disagrees with MetalPluginName is never loaded and the failure is silent: discovery simply finds nothing. So the plist is compared against the property strings in GpuPublish.cpp rather than against a copy.
+
+```
+plist parses                             ok     10 key(s)
+CFBundleName matches MetalPluginName     ok     NativeAdrenoMetal vs NativeAdrenoMetal
+MetalPluginClassName matches the kernel  ok     NativeAdrenoMetalDevice vs NativeAdrenoMetalDevice
+package type is a bundle                 ok     BNDL
+identifier names the bundle              ok     com.unixnu.NativeAdrenoMetal
+entry source exists                      failed NativeAdrenoMetalPlugin.mm absent
+6 check(s), 1 failed
+```
+
+The one failure is the honest part: the plist names an executable that the import could not rebuild, because that file is one of the seventeen whose hunks need the base tree. A plist naming a binary that does not exist is the same silence one step later.
+
+The selftest pins three failure modes rather than one: a bundle named after a different plugin, a missing plist, and a plist whose entry source is gone must each be reported by name and only by name.
