@@ -2724,3 +2724,25 @@ So `libvulkan_freedreno.dylib` cannot be produced on this host by this toolchain
 Filling in the inputs meanwhile went from five of ten to six. The venv now exists at the exact path the recipe names and reports meson 1.12.1, and that exposed a defect in the table itself. The venv lives under `/root`, which the login user cannot traverse, so a plain existence test said absent for a file that is there. Asked as root, it answers present. The row now carries three states and prints `(root only)`, because a path the builder can read and the login user cannot is neither missing nor the same as one everybody can read.
 
 Two other things were of the same kind and are worth naming. Shell quoting sent through `wsl.exe` produced nothing three times, including one probe that reported zero tools while clang was installed; every probe that survived is now a file in the repository run by its mount path. And a `try` loop that ran five linker flag combinations reported `no output` for the two that failed, which is the right answer only because the loop asked whether the file existed rather than what the linker said.
+## The linker was never the problem: one byte was
+
+```
+clang emits an arm64e object           ok   cpusubtype 2
+and names iOS 16.5 as its target       ok   ios 16.5.0
+ld64 links a dylib at all              ok   ftype 6
+and the object signs a frame           ok   2 signing instruction(s)
+and the link keeps them                ok   2 in the dylib
+and keeps the arm64e subtype           gap  object 2, linked dylib 0
+lld even names arm64e                  gap  0 mention(s) in ld64 --help
+7 check(s), 2 gap(s)
+
+dem.dylib: subtype 0 -> 2, 65856 bytes, written to dem.dylib.arm64e
+original sub=0  relabeled sub=2
+bytes differing: 1
+```
+
+The previous round said the linker could not produce an arm64e library. That was wrong, and the way it was wrong is worth keeping. The probe counted `pacibsp`, `autibsp` and `retab`, which are the B-key and return-authenticate spellings. Darwin arm64e signs frames with the A key, so the instructions are `paciasp` and `autiasp`, and the count was zero for a reason that had nothing to do with the toolchain. Compiling a function with a live frame and counting the right mnemonics gives two signing instructions in the object and two in the linked dylib: the link preserves them.
+
+Signing is also not implied by the triple. `-target arm64e-apple-ios16.5` alone produces plain `stp x29, x30`; `-mbranch-protection=pac-ret` is the flag that turns signing on. Both facts were unmeasured before and are now pinned by a fixture.
+
+What actually fails is one word. `ld64.lld` writes cpusubtype 0 while the object carries 2, so the library is arm64e code wearing an arm64 label, and its help text never mentions arm64e at all. Setting that word to 2 produces a file where exactly one byte differs from the input, the signing instructions are still there, and the header reads arm64e. That is a self-consistent artifact, not a proven loadable one: whether iOS accepts a relabeled library is a runtime question that needs the device.
