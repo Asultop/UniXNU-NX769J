@@ -23,13 +23,24 @@ C=$D/.cache/gpu-user
 OUT=$C/out
 B=$OUT/build
 TP=$D/third_party/data-a-live
+PROV=$(mktemp)
 for need in "$C/nativemetal" "$C/metal2vulkan/.git" "$C/AdrenoPM4/AdrenoPM4.c" "$C/NativeMobileDisplay/NativeGOPWire.h" \
 	"$U/.cache/mesa-work/include/vulkan" "$U/build/mesa-tu-ios16/src/freedreno/vulkan/libvulkan_freedreno.dylib" \
 	"$U/drivers/Adreno740/NativeAdrenoABI.h"; do
 	[ -e "$need" ] || { echo "missing input: $need" >&2; exit 2; }
+	# Record what was actually used. Three of the pinned inputs are trees rather than repositories, so a
+	# revision is not available for them and a digest is the only thing that can distinguish two trees.
+	where=$need; [ -d "$where" ] || where=$(dirname "$where")
+	if head=$(git -C "$where" rev-parse HEAD 2>/dev/null); then
+		printf 'input %s git %s\n' "$need" "$head" >> "$PROV"
+	else
+		printf 'input %s tree %s\n' "$need" \
+			"$(find "$need" -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -d' ' -f1)" >> "$PROV"
+	fi
 done
 [ "$(git -C "$C/metal2vulkan" rev-parse HEAD)" = 720ef1ce9ae2a2068999a8675717418b9416283e ] || { echo "metal2vulkan pin differs" >&2; exit 2; }
 rm -rf "$OUT"; mkdir -p "$B/gen"
+mv "$PROV" "$OUT/PROVENANCE"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 BASE=(-target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -g -fstack-protector-strong)
 

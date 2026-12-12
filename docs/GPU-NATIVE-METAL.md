@@ -1819,3 +1819,27 @@ With an addon present the same reader reports the magic, the declared count agai
 Three fixtures: a manifest that claims a client the list does not contain, which reports both the list and the compositor line; a count one too high, which reports the count; and a foreign magic, which is refused rather than half-read.
 
 Writing the reader exposed a weakness in how it checks the packer. The first version looked for the entry name anywhere in the packer source, which the reader's own source also contains, so the negative fixture failed: a source-level stand-in cannot tell a file that writes the entry from a file that mentions it. The check now looks for the emitting call itself, assembled from parts so it does not match its own text, and the fixture passes.
+## Three of the four pinned inputs are named, not checked
+
+The build script lists a revision for each input in its header and the body checks that each one exists. Those are different promises, and the judge keeps them apart:
+
+```
+the header pins at least one input             ok     4 pin(s)
+pin nativemetal is enforced                    gap    c6d29caad6d8 named in the header only
+pin metal2vulkan is enforced                   ok     720ef1ce9ae2 checked in the body
+pin AdrenoPM4 is enforced                      gap    445f8fe6d115 named in the header only
+pin NativeMobileDisplay is enforced            gap    8666a9950c96 named in the header only
+the build records what it used                 ok     writes PROVENANCE
+the record survives the output reset           ok     written after the reset
+every pinned input is one the build reads      ok     all 4 pinned input(s) appear in the input list
+the recording loop writes into the record      ok     redirects into the record
+9 check(s), 3 gap(s)
+```
+
+Metal2vulkan is the only input the body compares against a revision. The other three are trees or single headers prepared by hand, so a rev-parse is not available for them and the build cannot refuse a different one. Mesa and Turnip have no revision at all, only a version in prose for Mesa and nothing for Turnip.
+
+What the build can do is write down what it actually used, which it now does: out/PROVENANCE, one line per input, the resolved HEAD where the input sits in a repository and a digest of the tree where it does not. Seven inputs, seven lines. Written after the output directory is cleared, so it describes the run that produced the products rather than a previous one.
+
+Enforcing a digest for the three trees needs a value taken from a machine that has them; no such value can be invented here. Until then the record is the honest half of the promise, and the judge says which half is missing rather than reporting the header as if it had been verified.
+
+Checking the edit itself: no shell parser is installed on this host, and the shell shim executes rather than parses, so the block is held to balance checks on its own text, three fixtures, and the fact that the real script is read back at nine points. That is weaker than running it, and it is labelled as such.
