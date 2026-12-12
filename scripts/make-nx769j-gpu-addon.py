@@ -47,6 +47,11 @@ def main():
     if len(args) != 3:
         sys.exit(__doc__)
     trust_in, addon_out, trust_out = (Path(a) for a in args)
+    missing = [p for p in ('backboardd', 'SpringBoard') if p not in clients.split(',')]
+    if missing:
+        print('clients list leaves %s without a device: the system boots and every window is composed '
+              'on the software renderer. Pass --clients %s to give it one.'
+              % (', '.join(missing), ','.join(clients.split(',') + missing)))
     bundle = OUT / 'NativeAdrenoMetal.bundle'
     executables = [bundle / 'NativeAdrenoMetal', bundle / 'libvulkan_freedreno.dylib', OUT / 'vktest', OUT / 'mtltest']
     for path in executables + [bundle / 'Info.plist']:

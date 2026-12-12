@@ -1776,3 +1776,22 @@ Two rows matter. The packaging default list is built for the test programs and l
 Absence is the other way to allow everyone, and it is the one to be careful with: an empty file is a list that names nobody, while a missing file names everybody. A packaging step that creates the file unconditionally turns a working setup into a silent one.
 
 The sibling notes record that a later generation of the plugin dropped the allow-list entirely. That is a real difference between the two generations rather than an inconsistency in the notes: the patches this port carries still have the reader, so the file has to ship with both names in it.
+## The packaging step now says what it leaves out
+
+The addon step defaults to vktest and mtltest and leaves the compositor out on purpose, which is the right default before the GPU path is trusted: a broken driver then cannot take the interface down with it. What was missing is that the run said nothing about the consequence. It now prints it, with the corrected list in the same line:
+
+```
+addon entry:   addons/NativeAdrenoMetal.clients
+default list:  vktest, mtltest
+composer gap:  backboardd, SpringBoard
+
+the packaging step ships a list that gives the compositor no device, and that failure is silent: the
+system boots, every window is composed on the software renderer.
+fix: --clients vktest,mtltest,backboardd,SpringBoard
+
+0 of 2 compositor processes reach the GPU with the shipped list.
+```
+
+The default itself is unchanged. Turning the compositor on is a decision that needs a boot behind it, and a default that silently makes that decision for whoever runs the script would be the same mistake in the other direction.
+
+Three fixtures hold the judge to the plugin rather than to a wish: the current default reports both names, a list with backboardd reports only SpringBoard, and a list with both reports nothing. Two more pin the reading of the packaging script itself, that the default is read from its single-quoted form and that a double-quoted one would be missed rather than guessed.
