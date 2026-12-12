@@ -44,6 +44,41 @@ def run(src, dst, params):
     return dst
 
 
+
+
+def inverse_xy(sx, sy, w, h, rot, load):
+    """The logical coordinate stored at (sx, sy), derived independently of map_xy."""
+    if rot == 2:
+        return w - 1 - sx, h - 1 - sy
+    if rot == 3:
+        return w - 1 - sy, sx
+    if rot == 1:
+        return sy, h - 1 - sx
+    # rot 4: the store direction flips and the load direction does not, which is the asymmetry
+    # the round trip reports; both inverses are written out rather than assumed equal.
+    if load:
+        return sy, sx
+    return sy, h - 1 - sx
+
+
+def run_stored(src, dst, params):
+    """The same copy, driven by the stored rectangle and an inverse map instead."""
+    w, h, lstride, sstride, rot, direction, wpt, poff = params[:8]
+    load = direction != 0
+    rows, cols = stored_shape(w, h, rot)
+    for sy in range(rows):
+        for sx in range(cols):
+            x, y = inverse_xy(sx, sy, w, h, rot, load)
+            if not (0 <= x < w and 0 <= y < h):
+                raise AssertionError('stored (%d, %d) maps outside the image' % (sx, sy))
+            lidx = y * lstride + x * wpt
+            sidx = poff + sy * sstride + sx * wpt
+            ridx = sidx if load else lidx
+            widx = lidx if load else sidx
+            for word in range(wpt):
+                dst[widx + word] = src[ridx + word]
+    return dst
+
 def stored_shape(w, h, rot):
     """Rows and columns of the stored image for a rotation."""
     return (h, w) if rot == 2 else (w, h)
@@ -81,6 +116,31 @@ def selftest():
     logical, stored, back, rows, cols, sstride = round_trip(5, 3, 4, 1)
     expected = [logical[(2 - y) * 5 + x] for y in range(3) for x in range(5)]
     assert back == expected, (back, expected)
+
+
+    # Two independent index derivations must agree: one driven by the logical rectangle and the
+    # forward map, one by the stored rectangle and the inverse map. A sign error survives tests
+    # that only use one of them.
+    for w, h in ((5, 3), (4, 4), (7, 2), (2, 7)):
+        for rot in (1, 2, 3, 4):
+            for wpt in (1, 2):
+                for direction in (0, 1):
+                    rows, cols = stored_shape(w, h, rot)
+                    lstride = w * wpt
+                    sstride = cols * wpt
+                    params = (w, h, lstride, sstride, rot, direction, wpt, 0)
+                    size = max(w * h * wpt, rows * sstride)
+                    source = [1 + index for index in range(size)]
+                    forward = run(list(source), [0] * size, params)
+                    backward = run_stored(list(source), [0] * size, params)
+                    assert forward == backward, (w, h, rot, wpt, direction)
+
+    # The agreement has to be able to fail, or it proves nothing: the same source through a
+    # different rotation must not come out equal.
+    source = [1 + index for index in range(64)]
+    first = run(list(source), [0] * 64, (5, 3, 5, 3, 1, 0, 1, 0))
+    second = run_stored(list(source), [0] * 64, (5, 3, 5, 5, 2, 0, 1, 0))
+    assert first != second, 'a wrong rotation must not agree'
 
     # A rotation of one row by 90 degrees has to become one column, not stay a row.
     logical, stored, back, rows, cols, sstride = round_trip(4, 1, 2, 1)

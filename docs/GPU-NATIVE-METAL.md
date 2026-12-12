@@ -1622,3 +1622,27 @@ rot 4 rows 5 cols 3 identity False
 Reading back a rotation-four image returns the rows reversed. The store direction flips while the load direction does not, so the two are not inverses. Either the value is unused, or the sibling port has been shipping a vertical flip wherever it appears; this port does not have to guess which, because the reference now asserts the flip explicitly and a replacement kernel can either match it or be written correctly and tested against the reference.
 
 Two more properties are pinned because they are the easy ones to get wrong: the plane offset moves the stored image and leaves everything before it untouched, and threads outside the image write nothing.
+## Two index derivations, and a check that can fail
+
+One pass drives the logical rectangle through the forward map; a second drives the stored rectangle through an inverse map written out separately. A sign error survives a test that only ever uses one of them, so both are run over four shapes, four rotations, both word widths and both directions:
+
+```
+for w, h in ((5, 3), (4, 4), (7, 2), (2, 7))
+    for rot in (1, 2, 3, 4)
+        for wpt in (1, 2)
+            for direction in (0, 1)
+                assert forward == backward
+selftest ok
+```
+
+Rotation four needs two separate inverses for exactly the reason the round trip failed: the store direction flips the rows and the load direction does not. Writing both out means the asymmetry is handled rather than absorbed.
+
+The comparison is then shown to be able to fail, because an assertion that cannot fail is decoration:
+
+```
+first  = run(..., rot 1)
+second = run_stored(..., rot 2)
+assert first != second, a wrong rotation must not agree
+```
+
+Twelve assertions in one file now cover round trip, cross-derivation, non-triviality, the stored shape of a single row, the plane offset, and threads outside the image.
