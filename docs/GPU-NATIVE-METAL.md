@@ -566,6 +566,21 @@ anything. It is recorded because it is a difference from the catalog that a
 comparison can prove, and because the next reader of that table deserves to know
 which entry is the span.
 
+**The doorbell nobody checks.** A ring publishes work by writing CP_RB_WPTR. The component
+fences that write because the GMU drops it while the GPU domain is not ready, retries up to
+200 times and counts what happened in native_adreno_wptr_fence[4]: writes, writes dropped at
+least once, repeats, and writes still dropped after the last try. The loop only runs when the
+ring is given a fence_status hook, and this port passes a null one, so every one of those
+counters but the first has been zero by construction.
+
+The counters are printed now, and the report says which reading is which: writes with no drops
+and no repeats is what an unchecked write looks like, not proof the CP took it; a repeat means
+the GMU dropped the write and the ring gave it again; a give-up means the last write was
+dropped 200 times and success was returned anyway, which would leave the CP never told.
+
+Wiring the hook needs the GMU core window: GMU_AHB_FENCE_STATUS is 0x23b13 and its clear is
+0x23b14, both at word offset times four minus 0x6a000 in that window.
+
 **The packet that starts the CP.** Nothing runs until the CP consumes CP_ME_INIT, so the two
 streams are compared word for word instead of by reading. Reduced to the same symbols both
 sides are identical:

@@ -128,6 +128,29 @@ def sqe_decode(text):
     return out
 
 
+WPTR_FENCE = re.compile(r"wptr (\d+)/(\d+)/(\d+)/(\d+)")
+
+
+def wptr_decode(text):
+    """What the write-pointer counters say about telling the CP there is work."""
+    found = WPTR_FENCE.findall(text)
+    if not found:
+        return []
+    writes, dropped, repeated, stuck = (int(v) for v in found[-1])
+    out = ["doorbell: %d write(s), %d answered only after a drop, %d repeat(s), %d given up"
+           % (writes, dropped, repeated, stuck)]
+    if writes == 0:
+        out.append("  the ring never rang the doorbell: the CP was never told there was work")
+    elif stuck:
+        out.append("  the last write was still dropped after 200 tries and success was returned")
+    elif dropped or repeated:
+        out.append("  the GMU dropped a write while the GPU domain was not ready, and the ring gave it again")
+    else:
+        out.append("  no drop and no repeat: the ring was handed no fence hook, so this is what an unchecked"
+                   " write looks like, not proof the CP took it")
+    return out
+
+
 def gpu_section(text):
     out = []
     stage = GPU_STAGE.findall(text)
@@ -451,7 +474,7 @@ def gauge_section(text, limit):
 
 
 def report(text, limit):
-    sections = [('GPU', gpu_section(text) + sqe_decode(text)), ('ring', ring_section(text)),
+    sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text)), ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -507,6 +530,15 @@ def selftest():
         else:
             assert "did not run" not in said and "no iova" not in said, said
     assert sqe_decode("nothing here") == []
+    said = chr(10).join(wptr_decode("wptr 4/0/0/0"))
+    assert 'no fence hook' in said, said
+    said = chr(10).join(wptr_decode("wptr 4/1/3/0"))
+    assert 'gave it again' in said, said
+    said = chr(10).join(wptr_decode("wptr 2/0/0/1"))
+    assert 'given up' in said and '200 tries' in said, said
+    said = chr(10).join(wptr_decode("wptr 0/0/0/0"))
+    assert 'never rang' in said, said
+    assert wptr_decode("nothing") == []
     lines = gpu_section(SAMPLE)
     joined = '\n'.join(lines)
     # RBBM_STATUS bit 2 is the CP core and bits 0/1 are its AHB masters, so the
