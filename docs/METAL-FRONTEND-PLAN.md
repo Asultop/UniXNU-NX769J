@@ -113,3 +113,34 @@ which is why the metal2vulkan crates are linked in rather than called out to.
 
 So the first milestone is a bundle carrying these four names, and the work behind it is a
 freedreno Vulkan build for arm64e iOS. Neither half is a wrapper around the other.
+
+## What the Vulkan half needs, measured on the two machines that could build it
+
+The frontend is thin; the Vulkan half is not. Measuring both build machines turns that
+statement into a list of things that are missing rather than a worry about scale.
+
+Present on the Mac that builds kernels:
+
+```
+cargo 1.98.0            stable only; rustup lists one toolchain and it is not nightly
+clang++ 21.0.0          Apple clang, x86_64 host
+iPhoneOS26.5.sdk        the SDK the target triple needs
+```
+
+Missing, and each one stops the build before it starts:
+
+```
+nightly toolchain       -Zbuild-std and -Zjson-target-spec are nightly-only flags
+rust-src                build-std compiles std from source
+metal2vulkan sources    pinned 87a869f7 upstream; not on either machine
+a Turnip tree           the device backend the bridge calls into
+```
+
+Network is the second wall. The repository page answers 200 through the harness fetch, so
+the sources exist and the pinned revision is known, but neither machine can clone it: git
+times out on port 443 from Windows and gets a connection reset from the Mac.
+
+So the Vulkan half cannot be finished in this environment. What can be finished here is
+everything that does not need it: the bundle naming contract, the deployment layout, the
+kernel-side publication path, and the checks that will say whether a bundle somebody else
+builds is the one this kernel asks for.
