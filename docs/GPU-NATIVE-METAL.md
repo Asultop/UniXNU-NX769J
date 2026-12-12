@@ -1242,3 +1242,22 @@ and no evidence, when the capture carries no execution line at all.
 The third verdict is the one that matters for the stored captures. The only capture kept in
 the tree reports no evidence, which is true and says nothing about the phone: a session that
 never reached the GPU path cannot answer a GPU question.
+
+## The sibling series cannot be applied on its own
+
+scripts/nx769j-metal-import.py rebuilds the bundle file set in memory by applying the sibling
+patches in order, and reports per file how many hunks found their context. The series is not
+standalone: several hunks expect lines added by a base tree this repository does not have, so
+the plan is a measurement rather than an import.
+
+```
+22 file(s) rebuildable, 0 already present
+bridge/NativeMetalRotation.rs       1293 line(s) 1 create 2 amend  absent
+bridge/NativeMetalObjects.rs         498 line(s) 1 create 4 amend  conflict 422
+bridge/NativeMetalResources.rs        96 line(s) 3 create 0 amend  conflict 201
+```
+
+Rotation and the worker scheduling host rebuild cleanly; the object and texture bridges do
+not, because their hunks name context only the base tree has. Writing a conflicted file would
+produce a bundle that looks complete and is wrong, so the tool reports and never patches: the
+count is the work a port does by hand.

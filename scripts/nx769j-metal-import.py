@@ -1,0 +1,146 @@
+"""Rebuild the sibling Metal bundle file set from its patch series.
+
+The bundle this port needs is not in this repository, and the sibling port carries it as a
+series of patches that create and then amend the same files. Applying them in order in memory
+gives the final content of each file, which is what an import needs. Nothing is written unless
+--write is given, so the default run is a plan.
+"""
+import argparse
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+PATCHES = ROOT / '3rds/nx789j-hakios-ios26/patches/gpu2'
+DEST = ROOT / 'package/gpu/metal'
+
+HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+
+
+def split_patch(text):
+    path = None
+    is_new = False
+    hunks = []
+    current = None
+    for line in text.splitlines():
+        if line.startswith('--- '):
+            is_new = line[4:].strip() == '/dev/null'
+        elif line.startswith('+++ '):
+            new_path = line[4:].strip()
+            if path is not None:
+                yield path, is_new, hunks
+            path, hunks, current = new_path, [], None
+        elif HUNK.match(line):
+            match = HUNK.match(line)
+            current = {'start': int(match.group(1)), 'lines': []}
+            hunks.append(current)
+        elif current is not None and line[:1] in (' ', '+', '-'):
+            current['lines'].append(line)
+    if path is not None:
+        yield path, is_new, hunks
+
+
+def apply_hunks(base, hunks):
+    """Apply unified hunks, counting the ones whose context does not match."""
+    out = list(base)
+    delta = 0
+    conflicts = 0
+    for hunk in hunks:
+        index = max(hunk['start'] - 1, 0) + delta
+        net = 0
+        for line in hunk['lines']:
+            tag, body = line[:1], line[1:]
+            if tag == ' ':
+                if index < len(out) and out[index] == body:
+                    index += 1
+                else:
+                    conflicts += 1
+                    index += 1
+            elif tag == '-':
+                if index < len(out) and out[index] == body:
+                    out.pop(index)
+                    net -= 1
+                else:
+                    conflicts += 1
+                    index += 1
+            else:
+                out.insert(index, body)
+                index += 1
+                net += 1
+        delta += net
+    return out, conflicts
+
+
+def build(patch_dir):
+    files = {}
+    for patch in sorted(Path(patch_dir).glob('*adrenometal*.patch')):
+        for path, is_new, hunks in split_patch(patch.read_text(encoding='utf-8', errors='replace')):
+            path = path[2:] if path[:2] in ('a/', 'b/') else path
+            if 'dev/null' in path:
+                continue
+            text, created, amended, conflicts = files.get(path, ('', 0, 0, 0))
+            lines = text.splitlines() if text else []
+            lines, found = apply_hunks(lines, hunks)
+            fresh = is_new or not text
+            files[path] = (''.join(line + chr(10) for line in lines),
+                           created + (1 if fresh else 0),
+                           amended + (0 if fresh else 1),
+                           conflicts + found)
+    return files
+
+
+def selftest():
+    series = [
+        '--- /dev/null\n+++ b/two.txt\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n',
+        '--- a/two.txt\n+++ b/two.txt\n@@ -1,2 +1,3 @@\n alpha\n+middle\n beta\n',
+    ]
+    with tempfile.TemporaryDirectory() as room:
+        room = Path(room)
+        for index, body in enumerate(series):
+            (room / ('%02d-adrenometal.patch' % index)).write_text(body, encoding='utf-8')
+        files = build(room)
+    assert 'two.txt' in files, files
+    text, created, amended, conflicts = files['two.txt']
+    assert created == 1, created
+    assert amended == 1, amended
+    assert conflicts == 0, conflicts
+    assert text == 'alpha\nmiddle\nbeta\n', repr(text)
+    print('selftest ok')
+
+
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--write', action='store_true')
+    ap.add_argument('--selftest', action='store_true')
+    args = ap.parse_args(argv)
+    if args.selftest:
+        selftest()
+        return 0
+    files = build(PATCHES)
+    if not files:
+        print('no patches found under %s' % PATCHES)
+        return 1
+    total = 0
+    present = 0
+    for path in sorted(files):
+        text, created, amended, conflicts = files[path]
+        target = DEST / path
+        exists = target.exists()
+        present += 1 if exists else 0
+        total += 1
+        print('%-44s %5d line(s) %d create %d amend  %s'
+              % (path, text.count(chr(10)), created, amended,
+               ('conflict %d' % conflicts) if conflicts else ('present' if exists else 'absent')))
+        if args.write:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding='utf-8')
+    print('%d file(s) rebuildable, %d already present' % (total, present))
+    if args.write:
+        print('wrote into %s' % DEST)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
