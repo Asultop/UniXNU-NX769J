@@ -1595,3 +1595,30 @@ no shader tool here: air64_v28 cannot be built on this machine
 That closes a question this port had been treating as a version-matching problem. It is not one yet: the only kernel in the tree is air64_v28 built for macOS 26 by the sibling port, and nothing here can turn it into anything a GPU runs. Choosing an AIR version for iOS 16.5 is moot until a compiler exists.
 
 The shader is still useful as documentation: the doc comment above the IR states the kernel signature and the nine parameter words, and the pixel format work already pins what a replacement must handle. A replacement is written as SPIR-V or GLSL, not as AIR, because the Adreno is reached through Vulkan.
+## The kernel has an executable specification, and one value misbehaves
+
+The IR cannot be compiled here, so its meaning is pinned by reimplementing the index arithmetic in Python and proving the property the descriptor pair exists for: storing a logical image and then reading it back through the same descriptor returns it unchanged.
+
+That holds for rotations one, two and three, over five shapes, both word widths:
+
+```
+for w, h in ((5, 3), (7, 4), (3, 6), (1, 4), (6, 1))
+    for rot in (1, 2, 3)
+        for wpt in (1, 2)
+selftest ok
+```
+
+It does not hold for rotation four, which the kernel comments list as part of the range 1..4:
+
+```
+rot 1 rows 5 cols 3 identity True
+rot 2 rows 3 cols 5 identity True
+rot 3 rows 5 cols 3 identity True
+rot 4 rows 5 cols 3 identity False
+  back    [201, 208, 215, 222, 229, 101, ...]
+  logical [1, 8, 15, 22, 29, 101, ...]
+```
+
+Reading back a rotation-four image returns the rows reversed. The store direction flips while the load direction does not, so the two are not inverses. Either the value is unused, or the sibling port has been shipping a vertical flip wherever it appears; this port does not have to guess which, because the reference now asserts the flip explicitly and a replacement kernel can either match it or be written correctly and tested against the reference.
+
+Two more properties are pinned because they are the easy ones to get wrong: the plane offset moves the stored image and leaves everything before it untouched, and threads outside the image write nothing.
