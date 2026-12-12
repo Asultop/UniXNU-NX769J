@@ -568,18 +568,22 @@ which entry is the span.
 
 **The audit only ran one way.** Walking the pinned hw_init asks what the port does about
 each write the driver makes; it cannot see a register the port writes and the driver never
-touches. That direction is a check now. It reports three registers: CP_APERTURE_CNTL_HOST,
-GPU_GMU_AO_GMU_CGC_DELAY_CNTL and GPU_GMU_AO_GMU_CGC_HYST_CNTL.
+touches. That direction is a check now, and it reports one register: CP_APERTURE_CNTL_HOST.
 
-Two of the three are accounted for outside the check. The clock-gating pair is a catalog
-table (a6xx_catalog.c:504-505) applied later, not a gpu_write, and the check only looks for
-writes and tables; its name-search fallback does not survive the loop over files, so those two
-are still listed. That is a defect in the check and it is written here rather than papered
-over: the number this run prints is three, and the number that is really unexplained is one.
+The check read the pinned side three ways - plain writes, the wider and read-modify-write
+helpers, and the catalog tables - plus a fallback that only asks whether a name appears at
+all. It first reported twelve, then four, then three, and every earlier number was the check
+reading the wrong shape of write. The last correction was its own: the fallback set was
+cleared once per file, so a name found in the first file was forgotten by the last, and two
+table-driven clock-gating registers kept appearing as if the driver ignored them.
 
-The one is CP_APERTURE_CNTL_HOST, written once per pipe as pipe << 12 and then set back to
-zero. The pinned driver never writes it and the last write leaves the reset value, so the
-sequence most likely does nothing - which is a reason to remove it, not to keep it.
+The remaining register is not the same kind of open question. The port sets it to pipe << 12,
+writes that pipe's GRAS_NC_MODE_CNTL, and sets it back to zero, so the register selects which
+pipe the following write lands in. The pinned driver never writes it because it programs the
+register list from the CP side instead. An absent write in the driver is therefore not
+evidence that the port's write is unnecessary - the two reach the same register by different
+paths, and only a boot can say whether the per-pipe selection works. Recording it as
+"probably does nothing" would have been a conclusion the comparison cannot support.
 
 **A word that was never a verdict.** The report used to print "offending opcode 48" when
 CP_SQE_STAT_DATA happened to read 0x48 with selector 1. Linux has the same pair of reads and

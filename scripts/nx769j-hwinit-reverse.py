@@ -38,9 +38,11 @@ def port_writes(folder):
 
 def linux_writes(folder):
     names = set()
+    # One set across every file: re-initialising it inside the loop kept only the last
+    # file's names, which read as two table-driven registers being unexplained.
+    named = set()
     for path in sorted(folder.glob('*.c')):
         text = path.read_text(errors='replace')
-        named = set()
         for match in LINUX_CALL.finditer(text):
             names.add(match.group(match.lastindex))
         # A table entry may also be named inside a struct initialiser or a comment, so the
@@ -66,6 +68,16 @@ def selftest():
     assert unexplained(port, linux) == ['CP_B', 'GPU_CGC']
     assert unexplained({'CP_A'}, {'CP_A'}) == []
     assert unexplained(set(), {'CP_A'}) == []
+    # The union has to survive the file loop: a name that appears only in the first
+    # file is still a name the driver uses.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / 'a_first.c').write_text('REG_A6XX_GPU_GMU_AO_GMU_CGC_DELAY_CNTL', encoding='utf-8')
+        (folder / 'b_last.c').write_text('gpu_write(gpu, REG_A6XX_CP_A, 1);', encoding='utf-8')
+        found = linux_writes(folder)
+    assert 'GPU_GMU_AO_GMU_CGC_DELAY_CNTL' in found, found
+    assert 'CP_A' in found, found
     print('selftest ok')
 
 
