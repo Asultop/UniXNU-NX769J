@@ -2015,3 +2015,32 @@ the sibling v1 record matches the header   ok     header v1 22 vs sibling 20 + 2
 The last one is worth more than the other three. It was derived from the header by counting fields, and it is the correction made last round when the table said twenty for version 1. An independent port writing twenty plus one plus one agrees with the count, which is the difference between a derivation and a guess.
 
 What this still does not prove: that the kernel accepts a version 2 module at all, and that it reads the hash type the same way. Both need the image to boot.
+## Which step has no judge
+
+A green suite says the judges that exist pass. It does not say which steps have no judge at all, and those are the ones that fail quietly later. The pipeline is now a table, and each row names the judge that covers it or the reason nothing does:
+
+```
+the kernel publishes a plugin name and class         covered   nx769j-metal-plist.py
+the bundle sits where discovery looks for it         covered   nx769j-metal-bundle-tree.py
+the client list names the compositor                 covered   nx769j-metal-clients-ship.py
+the sources are rebuilt from the patches             covered   nx769j-metal-import.py
+the entry binary is compiled                         uncovered no macOS toolchain here and the file is one of the conflicts
+the Rust ABI matches the qualified paths             covered   nx769j-metal-contract.py
+every pixel format maps to a Vulkan one              covered   nx769j-metal-formats.py
+the AIR container is recognised and cached           covered   nx769j-metal-air.py
+the rotation kernel maps texels as documented        covered   nx769j-rotate-reference.py
+the rotation parameter words are the kernel words    covered   nx769j-rotate-params.py
+the stored extent ends where the writes end          covered   nx769j-rotate-extent.py
+a row copy is refused where the mapping is strided   covered   nx769j-rotate-rows.py
+the shaders are compiled for the target triple       covered   nx769j-shader-toolchain.py
+the trust cache records match the header             covered   nx769j-trust-cache-layout.py
+the digest width agrees across the files that use it covered   nx769j-digest-width.py
+the device loads the driver and composites           uncovered needs a boot, blocked on a power cycle
+16 step(s), 14 covered (4 with an open check), 2 uncovered
+```
+
+The two uncovered steps are the two that need hardware, and they are the two the whole pipeline exists for. That is worth stating plainly rather than leaving it for a reader to work out from a green count.
+
+Covered is also not green. Four judges examine a step and still name an open check: no toolchain here, a triple that disagrees with the source, an executable that is not built, and a flag that misses two cases. The table prints those reasons in the row, and the uncovered reasons and the open reasons are both declared constants, so a step cannot become uncovered silently: a missing script or a script without a selftest downgrades the row.
+
+Three fixtures hold the table: a present judge covers, a judge without a selftest covers nothing and is named, and a name that is not there is uncovered rather than assumed present. A fourth assertion keeps the open notes attached to scripts the table lists, so a note cannot outlive the row it describes.
