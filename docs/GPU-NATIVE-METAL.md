@@ -593,7 +593,29 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
-**A check that cannot fail.** Several defects in the checks themselves looked exactly
+**## What the stream row is allowed to call progress
+
+The row used to pass when the capture named the packet the CP refused. That is a good
+diagnosis and a bad verdict: the ring had been published and the CP had read none of it.
+
+It now reads the ring pointers first and asks whether the CP ever consumed anything. The
+read pointer is taken from the raw capture, not from the decoded section, and the furthest
+sample wins, because a later period can read zero once the ring goes quiet after the first
+burst.
+
+| capture | verdict |
+| --- | --- |
+| CP_INIT refused | FAIL, no stream started |
+| ring lost alignment | FAIL |
+| window too short | PARTIAL |
+| rptr or shadow moved | PASS, naming how many of the published words were read |
+| rptr zero and a refused packet named | PARTIAL, saying it read none of them |
+| rptr zero, no diagnosis | FAIL |
+
+The last capture still says the third line from the bottom, and now says it about the
+whole ring rather than about one packet.
+
+A check that cannot fail.** Several defects in the checks themselves looked exactly
 like the thing they were checking: a label compared against the wrong spelling, a path
 that resolved elsewhere, a set cleared once per file. None of them could be caught by the
 check passing, so scripts/nx769j-gate-mutations.py breaks what a check reads and requires

@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+RING_POINTERS = re.compile(r"rptr/wptr ([0-9a-f]+)/([0-9a-f]+) shadow ([0-9a-f]+)")
 GAUGE_AUTO = re.compile(r"ppid ([0-9a-f]+) r ([0-9a-f]+)")
 # The pair a live scan identified on this board: PON-class ppid 0x0060, register 0xa0.
 GAUGE_PPID = "0060"
@@ -143,6 +144,14 @@ def verdicts(text):
     gpu = "\n".join(report.gpu_section(text))
     ring = "\n".join(report.ring_decode(text, 0x67))
     refused_init = re.search(r'cp init: refused ([0-9a-f]+)', text)
+    # Any progress counts, so the furthest read pointer in the capture is the one to judge:
+    # a later sample can read zero because the ring went quiet after the first burst.
+    seen = [(int(r, 16), int(w, 16), int(s, 16)) for r, w, s in RING_POINTERS.findall(text)]
+    rptr, wptr, shadow = max(seen) if seen else (None, None, None)
+    # A ring that was published and never read is not progress, so the read pointer is
+    # checked before the diagnosis: naming the refused packet says where the stream
+    # stopped, not that it moved.
+    consumed = rptr is not None and (rptr > 0 or shadow > 0)
     if refused_init:
         out.append(("gpu stream", "FAIL", "CP_INIT refused with %s: no command stream started" %
                     refused_init.group(1)))
@@ -151,13 +160,19 @@ def verdicts(text):
     elif "overruns the window" in ring:
         out.append(("gpu stream", "PARTIAL", "window too short: " +
                     ring.split("overruns the window", 1)[1].splitlines()[0].strip()))
-    elif "opcode error" in gpu and "the CP refused this packet" in ring:
-        out.append(("gpu stream", "PASS", "the stop point names the packet the CP refused"))
+    elif consumed:
+        out.append(("gpu stream", "PASS", "the CP read %d of %d published words (rptr %x, shadow %x)"
+                    % (rptr, wptr, rptr, shadow)))
+    elif rptr is not None and "opcode error" in gpu and "the CP refused this packet" in ring:
+        out.append(("gpu stream", "PARTIAL",
+                    "the CP read none of the %d published words; the stop names the packet it refused" % wptr))
+    elif rptr is not None:
+        out.append(("gpu stream", "FAIL",
+                    "the ring was published and the CP read none of it (rptr 0, shadow %x)" % shadow))
     elif "no NX769J GPU exec line" in gpu:
         out.append(("gpu stream", "FAIL", "no execution line: the GPU path reached no ring"))
     else:
         out.append(("gpu stream", "PARTIAL", "no ring window in the capture"))
-
     packed = POWERUP_COUNT.search(text)
     if not packed:
         out.append(("gpu power-up list", "PARTIAL", "no power-up line: the CP path did not run"))
@@ -243,6 +258,13 @@ def selftest():
     assert rows["side keys"] == "PASS", rows
     assert rows["power gauge"] == "PASS", rows
     assert rows["gpu stream"] == "PASS", rows
+    stalled = FULL.replace('00000120/00000140 shadow 00000000', '00000000/00000140 shadow 00000000')
+    rows = {name: (state, why) for name, state, why in verdicts(stalled)}
+    assert rows["gpu stream"][0] == "PARTIAL", rows
+    assert "read none of the 320" in rows["gpu stream"][1], rows
+    quiet_ring = stalled.replace("cp-int 00005", "cp-int 00000")
+    rows = {name: state for name, state, _why in verdicts(quiet_ring)}
+    assert rows["gpu stream"] == "FAIL", rows
     plain = "\n".join(line for line in FULL.splitlines() if "BATT scan:" not in line)
     rows = {name: state for name, state, _why in verdicts(plain)}
     assert rows["gauge scan"] == "FAIL", rows
