@@ -52,6 +52,17 @@ def catalog_offsets(catalog, xml):
     return out
 
 
+def defines(path):
+    """{name: offset} from #define lines in a header snapshot."""
+    table = {}
+    if path is None:
+        return table
+    for name, value in re.findall(r'#define\s+([A-Z0-9_]+)\s+(0x[0-9a-fA-F]+)',
+                                  path.read_text(errors='replace')):
+        table[name] = int(value, 16)
+    return table
+
+
 def shipped_offsets(component):
     """The component's own entries, without the one the builder appends."""
     text = component.read_text(errors='replace')
@@ -83,13 +94,16 @@ def undefined_constants(port, name):
     return sorted(used - defined), name in used
 
 
-def compare(expected, shipped, name):
+def compare(expected, shipped, name, resolved=False):
     rows = ['catalog: %d offset(s)' % len(expected)]
     want = [offset for offset, _n in expected if offset is not None]
     if shipped is None:
         rows.append('shipped: component header not present; pass --component to compare')
         return rows
-    rows.append('shipped: %d offset(s) plus %s appended by the builder' % (len(shipped), name))
+    if resolved:
+        rows.append('shipped: %d offset(s) including the appended %s' % (len(shipped), name))
+    else:
+        rows.append('shipped: %d offset(s) plus %s appended by the builder' % (len(shipped), name))
     # The builder appends exactly one register, so a complete list may be one short.
     # A shorter list that happens to be a prefix is not complete: that was the first
     # version's mistake, and it read a missing tail as agreement.
@@ -118,6 +132,14 @@ def selftest():
     rows = compare(expected, [0x10], 'GRAS')
     assert 'incomplete' in '\n'.join(rows) and '0x14' in '\n'.join(rows), rows
     assert compare(expected, None, 'GRAS')[1].startswith('shipped: component header not present')
+    tmp = Path('selftest-defines.h')
+    tmp.write_text('#define A740_GRAS_NC_MODE_CNTL 0x08602' + chr(10) + '#define OTHER 0x20', encoding='utf-8')
+    try:
+        table = defines(tmp)
+    finally:
+        tmp.unlink()
+    assert table == {'A740_GRAS_NC_MODE_CNTL': 0x8602, 'OTHER': 0x20}, table
+    assert defines(None) == {}
     print('selftest ok')
 
 
@@ -125,6 +147,8 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--component', type=Path)
     cli.add_argument('--port', type=Path, default=PORT)
+    cli.add_argument('--defines', type=Path,
+                   help='header snapshot the appended constant is defined in')
     cli.add_argument('--selftest', action='store_true')
     args = cli.parse_args()
     if args.selftest:
@@ -135,7 +159,18 @@ def main():
         print('no a7xx_pwrup_reglist_regs[] in %s' % CATALOG)
         return 1
     name = appended_name(args.port)
-    rows = compare(expected, shipped_offsets(args.component) if args.component else None, name)
+    shipped = shipped_offsets(args.component) if args.component else None
+    table = defines(args.defines)
+    if shipped is not None and name in table:
+        # With the appended constant resolved the two lists are comparable in full,
+        # so the shortfall disappears and only the order can differ.
+        rows = compare(expected, shipped + [table[name]], name, resolved=True)
+        where = next((i for i, (offset, _n) in enumerate(expected) if offset == table[name]), None)
+        if where is not None:
+            rows.append('%s is 0x%04x, the pinned offset at position %d; the builder appends it last'
+                        % (name, table[name], where + 1))
+    else:
+        rows = compare(expected, shipped, name)
     for row in rows:
         print(row)
     missing_offsets = [n for offset, n in expected if offset is None]
@@ -143,12 +178,12 @@ def main():
         print('unresolved names: ' + ' '.join(missing_offsets))
     unknown, names_it = undefined_constants(args.port, name)
     unknown = [n for n in unknown if n == name]
-    print('offset constants the port names with no definition in the tree: ' +
-          (' '.join(unknown) if unknown else 'none'))
-    if names_it and name in unknown:
-        offset = next((offset for offset, n in expected if n.endswith(name.split('A740_')[-1])), None)
-        print('  %s is the appended entry, so its value decides whether the list points at the '
-              'pinned register (%s)' % (name, hex(offset) if offset else 'unknown'))
+    if unknown and table:
+        print('the tree defines none of these; the header snapshot resolves %s to 0x%04x'
+              % (unknown[0], table.get(unknown[0], 0)))
+    else:
+        print('offset constants the port names with no definition in the tree: '
+              + (' '.join(unknown) or 'none'))
     return 0
 
 

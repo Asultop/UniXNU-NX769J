@@ -548,6 +548,8 @@ word, and a base with content - because they fail differently: a zero base means
 CP was never pointed anywhere, a zero word means the copy did not land, and a base
 with content leaves the fault elsewhere.
 
+**The power-up list is complete, and the check was not.** buildPwrupA750() writes sixteen offsets from the component and appends REG_A7XX_GRAS_NC_MODE_CNTL seventeenth; the count comparison saw the header and not the builder, so it reported a one-entry difference for as long as the append existed. Resolved through the register XML the two sides hold the same seventeen offsets. The constant that supplies the seventeenth is defined only in the component headers, #define A740_GRAS_NC_MODE_CNTL 0x08602, which is the pinned offset at position thirteen; the builder writes it last instead. A sequence of independent register restores does not depend on their order, so the difference is a reading aid, not a defect, and it is now printed as such rather than as a gap.
+
 **One protect entry too many.** `a730_protect_regs[]` has 48 entries and
 `a6xx_set_cp_protect` writes only the first 47: the last one is the span that
 CP_PROTECT_CNTL bit 3 stretches to the end of the register space, so writing it as a
