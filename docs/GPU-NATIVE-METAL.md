@@ -1670,3 +1670,21 @@ store binds staging as source          ok     dir == 0 -> staging at 0
 Everything the kernel expects is in words, and the caller converts all three byte quantities before handing them over. So the rotation-four anomaly recorded earlier belongs to the kernel and not to this caller: the descriptor it passes is the one the kernel documents.
 
 Two failure modes have their own fixture, both of them things a compiler would accept: swapping the last two words, and leaving the stored stride in bytes. The first names words six and seven, the second names only the stride check, so a failure points at the line rather than at the file.
+## The bound is exact, not merely present
+
+Two sources describe the stored rectangle: stored_extent in the module and the index arithmetic the shader performs. They are compared shape by shape, and then the plan span is compared with the highest byte the kernel actually writes across four shapes:
+
+```
+rotation 1  swapped True  rust width x height 3 x 7  kernel rows x cols 3 x 7  ok
+rotation 2  swapped False rust width x height 7 x 3  kernel rows x cols 7 x 3  ok
+rotation 3  swapped True  rust width x height 3 x 7  kernel rows x cols 3 x 7  ok
+rotation 4  swapped True  rust width x height 3 x 7  kernel rows x cols 3 x 7  ok
+quarter turns [1, 3, 4]
+4 shape(s), 0 mismatch(es); 16 bound(s), 0 loose
+```
+
+Rotation four belongs in the quarter turns, which is the half of the earlier anomaly that is correct: the shader does treat it as a swap, so the extent and the buffer check describe the same rectangle the kernel writes. The remaining rotation-four defect is only the direction asymmetry.
+
+The span check is the interesting one. A bound that is merely present can be wrong in both directions: too small writes past the buffer, too large refuses a valid surface. Here stored_end equals the last byte the kernel touches plus one in all sixteen cases, so the check refuses exactly the surfaces it should.
+
+The selftest removes four from the quarter turns, which is the real mistake, and requires that rotation to be reported alone. Without that, the comparison could agree for a reason that has nothing to do with the code.
