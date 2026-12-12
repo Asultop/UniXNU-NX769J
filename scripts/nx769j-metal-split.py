@@ -25,7 +25,7 @@ def creation_only(patch_dir):
             path = path[2:] if path[:2] in ('a/', 'b/') else path
             if 'dev/null' in path or path in text:
                 continue
-            lines, _ = IMPORT.apply_hunks([], hunks)
+            lines, _conflicts, _appended = IMPORT.apply_hunks([], hunks)
             text[path] = ''.join(line + chr(10) for line in lines)
     return text
 
@@ -35,7 +35,7 @@ def rows(patch_dir):
     full = IMPORT.build(patch_dir)
     out = []
     for path in sorted(full):
-        final_text, created, amended, conflicts = full[path]
+        final_text, created, amended, conflicts, appended = full[path]
         body = first.get(path, '')
         out.append({'path': path,
                     'creation': body.count(chr(10)),
