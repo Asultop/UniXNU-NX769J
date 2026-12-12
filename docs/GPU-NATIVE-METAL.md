@@ -579,6 +579,20 @@ apertured at all, so it cannot say whether the GRAS_NC_MODE_CNTL written after e
 lands per pipe - that needs a boot, and a check that guessed either way would be inventing a
 result.
 
+**Numbers in prose get checked too.** A round asserted that the ring was handed a null
+fence hook, from the shape of the constructor rather than from the line, and wrote it into
+this file. The line passes nubFenceStatus. Prose that states an address is now checked
+against the pinned register files, which is where the claim can be settled without a boot.
+
+It is narrow on purpose: it reads name-and-address pairs, because that is the kind of claim
+that was wrong. Two survive in these documents and both agree.
+
+Getting there took three corrections, all of them the check reading its own subject wrong: it
+read a table of register *values* as a table of addresses, it searched one XML file for a GMU
+register that lives in another, and it compared a GPU-numbered offset (0x23b13) against the
+GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
+two would have produced a documentation edit that made a correct number wrong.
+
 **The audit only ran one way.** Walking the pinned hw_init asks what the port does about
 each write the driver makes; it cannot see a register the port writes and the driver never
 touches. That direction is a check now, and it reports one register: CP_APERTURE_CNTL_HOST.
