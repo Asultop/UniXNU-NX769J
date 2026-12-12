@@ -1646,3 +1646,27 @@ assert first != second, a wrong rotation must not agree
 ```
 
 Twelve assertions in one file now cover round trip, cross-derivation, non-triviality, the stored shape of a single row, the plane offset, and threads outside the image.
+## The call site agrees with the kernel word for word
+
+The module cannot be compiled here, so the parameter block is checked by reading it: order, units, and which buffer is the source in each direction.
+
+```
+word 0 is logical_width                ok     self.plan.logical_width
+word 1 is logical_height               ok     self.plan.logical_height
+word 2 is logical_stride               ok     logical_stride
+word 3 is stored_stride                ok     stored_stride
+word 4 is rotation                     ok     u32::from(self.plan.rotation)
+word 5 is dir                          ok     dir
+word 6 is wpt                          ok     wpt
+word 7 is plane_off                    ok     plane_off
+logical stride is in words             ok     ...checked_mul(wpt)...
+stored stride divides by four          ok     ...bytes_per_row / 4)
+plane offset divides by four           ok     ...offset / 4)
+words per texel divides by four        ok     (bytes_per_pixel / 4) as u32
+store binds staging as source          ok     dir == 0 -> staging at 0
+14 check(s), 0 failed
+```
+
+Everything the kernel expects is in words, and the caller converts all three byte quantities before handing them over. So the rotation-four anomaly recorded earlier belongs to the kernel and not to this caller: the descriptor it passes is the one the kernel documents.
+
+Two failure modes have their own fixture, both of them things a compiler would accept: swapping the last two words, and leaving the stored stride in bytes. The first names words six and seven, the second names only the stride check, so a failure points at the line rather than at the file.
