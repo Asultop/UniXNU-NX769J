@@ -261,3 +261,17 @@ and a client that waits for a read request waits forever.
 Its own reset command does not reset it either, and the vendor programmer offers a forced
 command mode that produces no output on this target. The loop is broken outside the protocol:
 by removing power, or by re-enumerating the device, which on Windows needs elevation.
+
+## The suite is one command
+
+Every judge carries a selftest that pins what its fixtures must produce, and the gate covers
+only the checks that decide an objective item. scripts/nx769j-sweep.py runs the rest:
+
+```
+47 ok, 3 skipped, 0 failed
+```
+
+The three skips are scripts that take a capture or a device tree instead of a selftest, which
+is a property of the tool rather than a fault. The sweep also fixed its own first reading: it
+called one script failed because success there ends on a summary line rather than the phrase
+selftest ok, so a clean exit is now accepted when the last word agrees.
