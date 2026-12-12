@@ -46,18 +46,24 @@ def open_rw(name):
     return handle, k32
 
 
-def verdict(sent, reply):
+def verdict(sent, reply, wrote=None):
+    # Whether the write was accepted decides what silence means. A device that refuses the
+    # write is not servicing its endpoints; one that accepts it and answers nothing is.
+    if wrote == 0:
+        return 'no answer: the write failed, so the device is not taking host data'
     if not reply:
-        return 'no answer: %r and the kernel said nothing' % sent
+        return 'no answer: %r was accepted and the kernel said nothing' % sent
     if b'NX769J' in reply:
-        return 'answered: %d byte(s), %d line(s)' % (reply.count(b'\n') + 1, reply.count(b'NX769J'))
+        return 'answered: %d byte(s), %d NX769J line(s)' % (len(reply), reply.count(b'NX769J'))
     return 'spoke without an NX769J line: %r' % reply[:60]
 
 
 def selftest():
-    assert verdict('X', b'').startswith('no answer'), verdict('X', b'')
-    assert verdict('X', b'NX769J SPMI 13 r 10: 00 40\n').startswith('answered'), 'answered'
-    assert verdict('X', b'noise').startswith('spoke without'), verdict('X', b'noise')
+    assert verdict('X', b'', 0).startswith('no answer: the write failed'), verdict('X', b'', 0)
+    assert verdict('X', b'', 19).startswith('no answer'), verdict('X', b'', 19)
+    assert 'accepted and the kernel said nothing' in verdict('X', b'', 19)
+    assert verdict('X', b'NX769J SPMI 13 r 10: 00 40\n', 19).startswith('answered'), 'answered'
+    assert verdict('X', b'noise', 19).startswith('spoke without'), verdict('X', b'noise', 19)
     print('selftest ok')
 
 
@@ -71,9 +77,12 @@ def main():
     if args.selftest:
         selftest()
         return 0
-    if not args.line:
-        print('nothing to send: pass a command line')
-        return 2
+    if not args.line:
+
+        print('nothing to send: pass a command line')
+
+        return 2
+
     payload = (args.line.rstrip('\r\n') + '\r\n').encode()
     handle, k32 = open_rw(args.port)
     written = wintypes.DWORD(0)
@@ -92,7 +101,7 @@ def main():
         if read.value:
             reply += buffer.raw[:read.value]
     k32.CloseHandle(wintypes.HANDLE(handle))
-    print(verdict(args.line, bytes(reply)))
+    print(verdict(args.line, bytes(reply), written.value))
     if reply:
         sys.stdout.write(reply.decode('ascii', 'replace'))
     return 0 if reply else 1
