@@ -129,6 +129,42 @@ def judge(header_text, writer_text, judge_text, digest):
     return rows
 
 
+SIBLING = ROOT / '3rds/nx789j-hakios-ios26/scripts/userland/mk_commcenter_bb.py'
+HASH_CONSTANT = re.compile(r'^CS_HASHTYPE_SHA256\s*=\s*(\d+)$', re.M)
+CDHASH_CONSTANT = re.compile(r'^CS_CDHASH_LEN\s*=\s*(\d+)$', re.M)
+WRITER_HASH = re.compile(r'bytes\(\[(\d+),')
+
+
+def writer_hash_type(text):
+    match = WRITER_HASH.search(text)
+    return int(match.group(1)) if match else None
+
+
+def sibling_facts(text):
+    """The hash type and cdhash width a sibling port writes into a version 1 module."""
+    hash_type = HASH_CONSTANT.search(text)
+    width = CDHASH_CONSTANT.search(text)
+    return (int(hash_type.group(1)) if hash_type else None,
+            int(width.group(1)) if width else None)
+
+
+def external_rows(writer_text, sibling_text, digest, header_entry):
+    """The hash type is a number nothing here defines, so it is checked against a port that boots."""
+    rows = []
+    sibling_hash, sibling_width = sibling_facts(sibling_text)
+    stamped = writer_hash_type(writer_text)
+    rows.append(('a sibling port names the hash type', sibling_hash is not None,
+                 'CS_HASHTYPE_SHA256 = %s, CS_CDHASH_LEN = %s' % (sibling_hash, sibling_width)))
+    rows.append(('the writer stamps that hash type', stamped == sibling_hash,
+                 'writer %s vs sibling %s' % (stamped, sibling_hash)))
+    rows.append(('the digest width agrees across ports', sibling_width == digest,
+                 'sibling %s vs writer %s' % (sibling_width, digest)))
+    if sibling_width is not None and 1 in header_entry:
+        rows.append(('the sibling v1 record matches the header',
+                     header_entry[1] == sibling_width + 2,
+                     'header v1 %s vs sibling %s + 2' % (header_entry[1], sibling_width)))
+    return rows
+
 SAMPLE = '#define kTCEntryHashSize CCSHA1_OUTPUT_SIZE\n#define CCSHA1_OUTPUT_SIZE 20\n#define kUUIDSize 16\n' + (
     'typedef struct _TrustCacheEntry2 {\n    uint8_t CDHash[kTCEntryHashSize];\n    uint8_t hashType;\n'
     '    uint8_t flags;\n    uint8_t constraintCategory;\n    uint8_t reserved0;\n} __attribute__((packed)) X;\n'
@@ -158,6 +194,17 @@ def selftest():
                  'ENTRY = {2: 26}', 20)
     detail = [row[2] for row in rows if row[0].startswith('the judge table matches')][0]
     assert '26' in detail and 'v2' in detail, detail
+    # The hash type is not defined in this tree, so it is checked against a port that boots.
+    sibling = 'CS_HASHTYPE_SHA256 = 2\nCS_CDHASH_LEN = 20\n'
+    writer = "bytes([2, 0, 0, 0]) for h in hashes"
+    rows = external_rows(writer, sibling, 20, {1: 22})
+    assert all(ok for _, ok, _ in rows), [row for row in rows if not row[1]]
+    rows = external_rows("bytes([3, 0, 0, 0]) for h in hashes", sibling, 20, {1: 22})
+    failed = [row[0] for row in rows if not row[1]]
+    assert failed == ['the writer stamps that hash type'], failed
+    rows = external_rows(writer, 'CS_HASHTYPE_SHA256 = 2\nCS_CDHASH_LEN = 32\n', 20, {1: 22})
+    failed = [row[0] for row in rows if not row[1]]
+    assert failed == ['the digest width agrees across ports', 'the sibling v1 record matches the header'], failed
     print('selftest ok')
 
 
@@ -178,6 +225,9 @@ def main(argv):
     rows = judge(header_text,
                  Path(WRITER).read_text(encoding='utf-8', errors='replace'),
                  Path(JUDGE).read_text(encoding='utf-8', errors='replace'), 20)
+    rows += external_rows(Path(WRITER).read_text(encoding='utf-8', errors='replace'),
+                          Path(SIBLING).read_text(encoding='utf-8', errors='replace') if Path(SIBLING).exists() else '',
+                          20, sizes)
     gaps = 0
     for check, ok, detail in rows:
         print('%-42s %-6s %s' % (check, 'ok' if ok else 'gap', detail))

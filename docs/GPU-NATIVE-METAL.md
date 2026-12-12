@@ -1990,3 +1990,28 @@ the writer tail completes the header record ok     digest 20 + tail 4 vs header 
 Sizes are derived by parsing the structs, not remembered: each field counts its width, an array counts its macro resolved through however many names it takes, and version 0 counts its array typedef because it is not a struct. The hash-size macro is not defined in this tree, so the width codesign prints is supplied and the substitution is named in the source rather than hidden.
 
 Two things the check refuses to guess: a table entry naming a version the header never defined is reported instead of compared against nothing, and a header field whose macro never resolves is a gap rather than a zero.
+## The hash type is a number nothing in this tree defines
+
+The writer stamps two bytes into every record: a hash type and a flags byte, `bytes([2, 0, 0, 0])`, with the four bytes completing a version 2 entry. Version 2 needs the type; nothing here says what two means. The header names the field and stops. Searching the sibling patch tree for the constants returns nothing, so the number cannot be confirmed from the tree it is written against.
+
+It can be confirmed from a port that boots. The NX789J tree builds a version 1 trust cache for its baseband module and names both constants:
+
+```python
+CS_HASHTYPE_SHA256 = 2
+CS_CDHASH_LEN = 20
+body = b''.join(struct.pack('<20sBB', e, CS_HASHTYPE_SHA256, 0) for e in entries)
+```
+
+Four checks follow, and all four pass:
+
+```
+a sibling port names the hash type         ok     CS_HASHTYPE_SHA256 = 2, CS_CDHASH_LEN = 20
+the writer stamps that hash type           ok     writer 2 vs sibling 2
+the digest width agrees across ports       ok     sibling 20 vs writer 20
+the sibling v1 record matches the header   ok     header v1 22 vs sibling 20 + 2
+11 check(s), 0 gap(s)
+```
+
+The last one is worth more than the other three. It was derived from the header by counting fields, and it is the correction made last round when the table said twenty for version 1. An independent port writing twenty plus one plus one agrees with the count, which is the difference between a derivation and a guess.
+
+What this still does not prove: that the kernel accepts a version 2 module at all, and that it reads the hash type the same way. Both need the image to boot.
