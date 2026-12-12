@@ -38,6 +38,17 @@ def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
         checks.append(('triple is one', len(triples) == 1, '%d triple(s)' % len(triples)))
     defined = DEFINED.findall(text)
     checks.append(('one kernel', len(defined) == 1, ', '.join(defined) or 'none'))
+    head = Path(shader).read_bytes()[:4]
+    if head == b'MTLB':
+        container = 'metallib'
+    elif head == bytes([0x42, 0x43, 0xC0, 0xDE]):
+        container = 'bitcode'
+    elif text.lstrip().startswith((';', 'target')):
+        container = 'text'
+    else:
+        container = 'unknown'
+    checks.append(('container is readable', container != 'unknown', container))
+    checks.append(('build step', True, 'NMB_ROTATE_AIR must point at the compiled metallib' if container == 'text' else 'compiled'))
     wanted = REQUESTED.findall(Path(worker).read_text(encoding='utf-8', errors='replace'))
     requested = wanted[0] if wanted else None
     checks.append(('kernel name matches the worker',

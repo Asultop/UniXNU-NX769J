@@ -1520,3 +1520,29 @@ The triple is air64_v28-apple-macosx26.0.0. That is the sibling port, which targ
 Rewriting the triple string to ios16.5.0 would make the check pass and the file wrong, because the AIR version and the metal version in the metadata would still be the newer toolchain. The file has to be compiled from source with the 16.5 SDK, so the mismatch stays visible instead.
 
 scripts/nx769j-metal-air.py checks the three things that make an air file unusable and that no compiler would report: the module concatenated twice, the triple naming another platform, and the kernel name disagreeing with the name the worker requests. The selftest fails each of the three by name.
+## A shader that is not a container fails like a driver error
+
+package/gpu/metal/bridge/air_container.rs names what the bytes are before anything decodes them, and keys them so a second rotation reuses the library:
+
+```
+MTLB...                        metallib
+42 43 C0 DE ...                bitcode
+starts with ; or target ...    text module
+empty / anything else          empty / unknown
+```
+
+The point is the error message. from_air on bytes that are not a container produces an opaque failure after a stall, and the first question anyone asks is which of the three files ended up in the bundle. classify answers that in one line.
+
+The cache is FNV-1a over the bytes rather than a digest dependency, and it counts observations instead of storing libraries, because the library type belongs to the driver and not to this module. Six tests cover the three magics, the empty input, key stability, and that the first look is fresh while the second is not.
+
+The judge now reports the container too:
+
+```
+container is readable          ok     text
+build step                     ok     NMB_ROTATE_AIR must point at the compiled metallib
+8 check(s), 2 failed
+```
+
+So the file in the tree is text, which is correct and still not loadable: the build has to compile it into the metallib that NMB_ROTATE_AIR names. The two failures remain the platform and version of the triple.
+
+One compile error came out of writing it: the last expression of classify carried the trailing comma that the enum above it needs, so the module would not build until the comma went.
