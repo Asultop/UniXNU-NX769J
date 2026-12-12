@@ -59,6 +59,61 @@ check(const char *what, VkResult r)
 	return r != VK_SUCCESS;
 }
 
+/* A fence establishes completion. A canary outside the result range detects a stray write. */
+#define READBACK_CANARY UINT32_C(0xa5a5a5a5)
+enum { OUTPUT_WORDS = 4096, UPDATE_WORD = 8192 };
+static const uint32_t update_words[] = { 0x16161616, 0x26262626, 0x36363636, 0x46464646 };
+enum readback_test { transfer_test, compute_test };
+
+static void
+seed_readback(volatile uint32_t *mapped, unsigned count)
+{
+	for (unsigned i = 0; i < count; i++) {
+		mapped[i] = READBACK_CANARY;
+	}
+}
+
+static unsigned
+check_readback(enum readback_test test, const volatile uint32_t *mapped, unsigned count)
+{
+	unsigned correct = 0, untouched = 0, wrong = 0, guard_changed = 0;
+	unsigned first = count;
+	uint32_t first_expected = 0, first_actual = 0;
+	for (unsigned i = 0; i < count; i++) {
+		uint32_t expected = READBACK_CANARY;
+		if (i < OUTPUT_WORDS) {
+			expected = test == compute_test ? i * 3u + 0x1000u : update_words[0];
+		} else if (test == transfer_test && i >= UPDATE_WORD && i - UPDATE_WORD < sizeof(update_words) / sizeof(update_words[0])) {
+			expected = update_words[i - UPDATE_WORD];
+		}
+		const uint32_t actual = mapped[i];
+		if (actual == expected) {
+			correct += expected != READBACK_CANARY;
+			continue;
+		}
+		if (first == count) {
+			first = i;
+			first_expected = expected;
+			first_actual = actual;
+		}
+		if (expected == READBACK_CANARY) {
+			guard_changed++;
+		} else if (actual == READBACK_CANARY) {
+			untouched++;
+		} else {
+			wrong++;
+		}
+	}
+	unsigned part = test == compute_test ? 4 : 2;
+	say("VKTEST: part %u readback: correct %u untouched %u wrong %u guard_changed %u",
+	    part, correct, untouched, wrong, guard_changed);
+	if (first < count) {
+		say("VKTEST: part %u first mismatch at byte %u expected %08x actual %08x FAIL",
+		    part, first * 4u, first_expected, first_actual);
+	}
+	return first < count;
+}
+
 static PFN_vkGetInstanceProcAddr gipa;
 static VkInstance inst;
 static VkDevice dev;
@@ -152,9 +207,14 @@ main(void)
 	VkQueueFamilyProperties qfp[8];
 	vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qfp);
 	for (uint32_t i = 0; i < nq && qf == UINT32_MAX; i++) {
-		if (qfp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+		if (qfp[i].queueCount && (qfp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+		    (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
 			qf = i;
 		}
+	}
+	if (qf == UINT32_MAX) {
+		say("VKTEST: no graphics and compute queue family FAIL");
+		return 1;
 	}
 	float prio = 1.0f;
 	VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qf, 1, &prio };
@@ -169,6 +229,7 @@ main(void)
 	DFN(vkBindBufferMemory);
 	DFN(vkMapMemory);
 	DFN(vkInvalidateMappedMemoryRanges);
+	DFN(vkFlushMappedMemoryRanges);
 	DFN(vkCreateCommandPool);
 	DFN(vkAllocateCommandBuffers);
 	DFN(vkBeginCommandBuffer);
@@ -193,7 +254,7 @@ main(void)
 	/* ---- part 2: fill and update a host-visible buffer ---- */
 	const VkDeviceSize size = 64 * 1024;
 	VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
 	VkBuffer buf;
 	if (check("part 2: vkCreateBuffer", vkCreateBuffer(dev, &bci, NULL, &buf))) {
 		return 1;
@@ -201,6 +262,10 @@ main(void)
 	VkMemoryRequirements mr;
 	vkGetBufferMemoryRequirements(dev, buf, &mr);
 	uint32_t mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+	if (mt == UINT32_MAX) {
+		say("VKTEST: no host-visible readback memory FAIL");
+		return 1;
+	}
 	VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, mt };
 	VkDeviceMemory mem;
 	if (check("part 2: vkAllocateMemory", vkAllocateMemory(dev, &mai, NULL, &mem)) ||
@@ -231,27 +296,23 @@ main(void)
 		VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
 	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL };
 	VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
-	const uint32_t words[4] = { 0x16161616, 0x26262626, 0x36363636, 0x46464646 };
+	VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE };
+	const unsigned count = (unsigned)(size / sizeof(*p));
+	seed_readback(p, count);
+	if (check("part 2: vkFlushMappedMemoryRanges", vkFlushMappedMemoryRanges(dev, 1, &range))) {
+		return 1;
+	}
 	vkBeginCommandBuffer(cb, &cbi);
-	vkCmdFillBuffer(cb, buf, 0, 16 * 1024, 0x16161616);
-	vkCmdUpdateBuffer(cb, buf, 32 * 1024, sizeof(words), words);
+	vkCmdFillBuffer(cb, buf, 0, OUTPUT_WORDS * sizeof(*p), update_words[0]);
+	vkCmdUpdateBuffer(cb, buf, UPDATE_WORD * sizeof(*p), sizeof(update_words), update_words);
 	vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, NULL, 0, NULL);
 	vkEndCommandBuffer(cb);
-	if (!check("part 2: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) &&
-	    !check("part 2: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull))) {
-		VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE };
-		vkInvalidateMappedMemoryRanges(dev, 1, &range);
-		unsigned bad = 0;
-		for (unsigned i = 0; i < 16 * 1024 / 4; i++) {
-			bad += p[i] != 0x16161616;
-		}
-		for (unsigned i = 0; i < 4; i++) {
-			bad += p[32 * 1024 / 4 + i] != words[i];
-		}
-		say("VKTEST: part 2: fill %08x..%08x update %08x %08x %08x %08x, %u words wrong%s", p[0],
-		    p[16 * 1024 / 4 - 1], p[8192], p[8193], p[8194], p[8195], bad, bad ? " FAIL" : "");
-		failures += bad != 0;
+	if (check("part 2: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) ||
+	    check("part 2: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull)) ||
+	    check("part 2: vkInvalidateMappedMemoryRanges", vkInvalidateMappedMemoryRanges(dev, 1, &range))) {
+		return 1;
 	}
+	failures += check_readback(transfer_test, p, count);
 
 	/* ---- part 3: clear an image, copy it to the buffer ---- */
 	VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
@@ -291,22 +352,22 @@ main(void)
 	vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &copy);
 	vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, NULL, 0, NULL);
 	vkEndCommandBuffer(cb);
-	if (!check("part 3: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) &&
-	    !check("part 3: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull))) {
-		VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE };
-		vkInvalidateMappedMemoryRanges(dev, 1, &range);
-		/* R 0.25 -> 0x40, G 0.5 -> 0x80, B 0.75 -> 0xbf or 0xc0, A 1.0 -> 0xff (little-endian word). */
-		unsigned bad = 0;
-		for (unsigned i = 0; i < 64 * 64; i++) {
-			uint32_t v = p[i];
-			uint32_t blue = (v >> 16) & 0xff;
-			bad += (v & 0xff) != 0x40 || ((v >> 8) & 0xff) != 0x80 || (blue != 0xbf && blue != 0xc0) ||
-			    (v >> 24) != 0xff;
-		}
-		say("VKTEST: part 3: pixels %08x %08x ... %08x, %u of 4096 wrong%s", p[0], p[1], p[4095], bad,
-		    bad ? " FAIL" : "");
-		failures += bad != 0;
+	if (check("part 3: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) ||
+	    check("part 3: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull)) ||
+	    check("part 3: vkInvalidateMappedMemoryRanges", vkInvalidateMappedMemoryRanges(dev, 1, &range))) {
+		return 1;
 	}
+	/* R 0.25 -> 0x40, G 0.5 -> 0x80, B 0.75 -> 0xbf or 0xc0, A 1.0 -> 0xff (little-endian word). */
+	unsigned bad_pixels = 0;
+	for (unsigned i = 0; i < 64 * 64; i++) {
+		uint32_t v = p[i];
+		uint32_t blue = (v >> 16) & 0xff;
+		bad_pixels += (v & 0xff) != 0x40 || ((v >> 8) & 0xff) != 0x80 || (blue != 0xbf && blue != 0xc0) ||
+		    (v >> 24) != 0xff;
+	}
+	say("VKTEST: part 3: pixels %08x %08x ... %08x, %u of 4096 wrong%s", p[0], p[1], p[4095], bad_pixels,
+	    bad_pixels ? " FAIL" : "");
+	failures += bad_pixels != 0;
 	/* ---- part 4: a compute shader (fill.comp), compiled by Turnip on the phone ---- */
 	{
 		DFN(vkCreateShaderModule);
@@ -350,11 +411,15 @@ main(void)
 		if (check("part 4: vkAllocateDescriptorSets", vkAllocateDescriptorSets(dev, &dai, &ds))) {
 			goto done;
 		}
-		VkDescriptorBufferInfo dbi = { buf, 0, 4096 * 4 };
+		VkDescriptorBufferInfo dbi = { buf, 0, OUTPUT_WORDS * sizeof(*p) };
 		VkWriteDescriptorSet wds = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 0, 0, 1,
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &dbi, NULL };
 		vkUpdateDescriptorSets(dev, 1, &wds, 0, NULL);
 		VkMemoryBarrier shToHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+		seed_readback(p, count);
+		if (check("part 4: vkFlushMappedMemoryRanges", vkFlushMappedMemoryRanges(dev, 1, &range))) {
+			return 1;
+		}
 		vkResetFences(dev, 1, &fence);
 		vkResetCommandBuffer(cb, 0);
 		vkBeginCommandBuffer(cb, &cbi);
@@ -364,21 +429,12 @@ main(void)
 		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &shToHost,
 		    0, NULL, 0, NULL);
 		vkEndCommandBuffer(cb);
-		if (!check("part 4: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) &&
-		    !check("part 4: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull))) {
-			VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE };
-			vkInvalidateMappedMemoryRanges(dev, 1, &range);
-			unsigned bad = 0, first = 4096;
-			for (unsigned i = 0; i < 4096; i++) {
-				if (p[i] != i * 3u + 0x1000u) {
-					bad++;
-					first = first < i ? first : i;
-				}
-			}
-			say("VKTEST: part 4: words %08x %08x ... %08x, %u of 4096 wrong (first at %u)%s", p[0], p[1], p[4095],
-			    bad, bad ? first : 0, bad ? " FAIL" : "");
-			failures += bad != 0;
+		if (check("part 4: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) ||
+		    check("part 4: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull)) ||
+		    check("part 4: vkInvalidateMappedMemoryRanges", vkInvalidateMappedMemoryRanges(dev, 1, &range))) {
+			return 1;
 		}
+		failures += check_readback(compute_test, p, count);
 	}
 	/* ---- part 5: a triangle (tri.vert, tri.frag) into a 64x64 render target, copied back ---- */
 	{
@@ -472,39 +528,39 @@ main(void)
 		vkCmdCopyImageToBuffer(cb, timg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &copy);
 		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, NULL, 0, NULL);
 		vkEndCommandBuffer(cb);
-		if (!check("part 5: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) &&
-		    !check("part 5: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull))) {
-			VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE };
-			vkInvalidateMappedMemoryRanges(dev, 1, &range);
-			/* Covered: x + y < 63 (the diagonal from top-right to bottom-left); exact edge pixels
-			 * depend on the rasterizer's rules, so only pixels clearly inside or outside count. */
-			unsigned green = 0, black_px = 0, other = 0, bad = 0;
-			for (unsigned y = 0; y < 64; y++) {
-				for (unsigned x = 0; x < 64; x++) {
-					uint32_t v = p[y * 64 + x];
-					green += v == 0xff00ff00u;
-					black_px += v == 0xff000000u;
-					other += v != 0xff00ff00u && v != 0xff000000u;
-					if (x + y + 2 < 63) {
-						bad += v != 0xff00ff00u;
-					} else if (x + y > 63 + 2) {
-						bad += v != 0xff000000u;
-					}
-				}
-			}
-			say("VKTEST: part 5: pixel (8,8) %08x (56,56) %08x; green %u black %u other %u; %u clearly wrong%s",
-			    p[8 * 64 + 8], p[56 * 64 + 56], green, black_px, other, bad, bad ? " FAIL" : "");
-			for (unsigned y = 0; y < 64; y += 8) {
-				char row[65];
-				for (unsigned x = 0; x < 64; x++) {
-					uint32_t v = p[y * 64 + x];
-					row[x] = v == 0xff00ff00u ? '#' : v == 0xff000000u ? '.' : '?';
-				}
-				row[64] = 0;
-				say("VKTEST: part 5: row %2u %s", y, row);
-			}
-			failures += bad != 0;
+		if (check("part 5: vkQueueSubmit", vkQueueSubmit(queue, 1, &si, fence)) ||
+		    check("part 5: vkWaitForFences", vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull)) ||
+		    check("part 5: vkInvalidateMappedMemoryRanges", vkInvalidateMappedMemoryRanges(dev, 1, &range))) {
+			return 1;
 		}
+		/* Covered: x + y < 63 (the diagonal from top-right to bottom-left); exact edge pixels
+		 * depend on the rasterizer's rules, so only pixels clearly inside or outside count. */
+		unsigned green = 0, black_px = 0, other = 0, bad = 0;
+		for (unsigned y = 0; y < 64; y++) {
+			for (unsigned x = 0; x < 64; x++) {
+				uint32_t v = p[y * 64 + x];
+				green += v == 0xff00ff00u;
+				black_px += v == 0xff000000u;
+				other += v != 0xff00ff00u && v != 0xff000000u;
+				if (x + y + 2 < 63) {
+					bad += v != 0xff00ff00u;
+				} else if (x + y > 63 + 2) {
+					bad += v != 0xff000000u;
+				}
+			}
+		}
+		say("VKTEST: part 5: pixel (8,8) %08x (56,56) %08x; green %u black %u other %u; %u clearly wrong%s",
+		    p[8 * 64 + 8], p[56 * 64 + 56], green, black_px, other, bad, bad ? " FAIL" : "");
+		for (unsigned y = 0; y < 64; y += 8) {
+			char row[65];
+			for (unsigned x = 0; x < 64; x++) {
+				uint32_t v = p[y * 64 + x];
+				row[x] = v == 0xff00ff00u ? '#' : v == 0xff000000u ? '.' : '?';
+			}
+			row[64] = 0;
+			say("VKTEST: part 5: row %2u %s", y, row);
+		}
+		failures += bad != 0;
 	}
 done:
 	say("VKTEST: %s (%u failures)", failures ? "FAIL" : "PASS", failures);

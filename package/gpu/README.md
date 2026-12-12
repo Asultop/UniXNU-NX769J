@@ -79,6 +79,24 @@ The one-shot job requests `mobile` and runs `/private/var/ngpu/bin/vktest`. The 
 `NativeAdrenoGpuPublished` with type 0 and loads the library from `/private/var/ngpu/lib`.
 Capture `VKTEST:` on CDC to follow device enumeration, buffer update, image clear, compute and draw.
 
+### Guarded readback
+
+The board client fills its 64 KiB allocation with `0xa5a5a5a5` and flushes the mapping before each
+transfer or compute test. It waits for the fence and invalidates the mapping before reading. Part 2 expects
+4,096 fill words and four update words at byte offset 32,768. Part 4 expects 4,096 shader outputs.
+The remaining words must retain the canary, including the gap between the two transfer regions.
+
+| CDC field | Meaning |
+| --- | --- |
+| `correct` | Target words with the expected value (4,100 for transfer, 4,096 for compute) |
+| `untouched` | Target words still containing the canary |
+| `wrong` | Target words containing another value |
+| `guard_changed` | Words modified outside the requested output regions |
+
+A clean readback has zero in the last three fields. On failure the client prints the byte offset,
+expected value and observed value of the first mismatch. A submit, wait or invalidate error stops the client
+before the next stage reuses its resources. See [the Arcturus comparison](../../docs/ARCTURUS-GRAPHICS.md).
+
 ### NX769J device capture
 
 The standalone probe booted from slot A with RAM Data on iOS 16.5. The full 96 MiB `boot_a` readback
