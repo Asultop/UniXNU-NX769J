@@ -1261,3 +1261,17 @@ Rotation and the worker scheduling host rebuild cleanly; the object and texture 
 not, because their hunks name context only the base tree has. Writing a conflicted file would
 produce a bundle that looks complete and is wrong, so the tool reports and never patches: the
 count is the work a port does by hand.
+## Five of the twenty-two files land cleanly
+
+The importer can write only the files whose hunks all found their context.
+
+```
+python scripts/nx769j-metal-import.py --write --only-clean
+5 already present
+```
+
+What landed, 1849 lines in total: bridge/NativeMetalRotation.rs 1293, shaders/rotate_surface.ll 348, bridge/patches/0096-consumer-worker-start.patch 133, bridge/scheduled_host.mm 44, bridge/render_worker_scheduling_host.cpp 27, RenderWorkerScheduling.h 4.
+
+The rotation bridge is the file composition depends on, and it arrived whole rather than edited. The other seventeen name context this repository does not have, so writing them would produce a bundle that looks complete and is wrong.
+
+None of this is device verified. The bundle still has no Info.plist, so even a complete file set would not load; that is the next item and it is not blocked on hardware.

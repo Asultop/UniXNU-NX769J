@@ -113,6 +113,7 @@ def selftest():
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--write', action='store_true')
+    ap.add_argument('--only-clean', action='store_true')
     ap.add_argument('--selftest', action='store_true')
     args = ap.parse_args(argv)
     if args.selftest:
@@ -133,7 +134,7 @@ def main(argv):
         print('%-44s %5d line(s) %d create %d amend  %s'
               % (path, text.count(chr(10)), created, amended,
                ('conflict %d' % conflicts) if conflicts else ('present' if exists else 'absent')))
-        if args.write:
+        if args.write and (not args.only_clean or not conflicts):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding='utf-8')
     print('%d file(s) rebuildable, %d already present' % (total, present))
