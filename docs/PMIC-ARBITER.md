@@ -314,6 +314,22 @@ slaves that share a die. That is the next measurement: no register value for
 this board is written down anywhere in this repository, and the vendor UEFI tree
 that would have them is not part of the checkout.
 
+**The addresses and the senses come from the UEFI driver.** A capture can confirm a press,
+but it cannot confirm an address: if the sampler reads the wrong peripheral, nothing is
+pressed and the log looks like a working sampler on an idle phone. The board ships its own
+driver, firmware/Platforms/ZTE/nx769jPkg/Drivers/Nx769jKeysDxe/ShengSpmiKeys.h, and it
+states every number the sampler uses.
+
+Scripts/nx769j-keys-pins.py compares the two sources: PON at 0x13, PM8550 GPIO6 at 0x18d,
+RT_STS at 0x10, the power bit at 7 and the volume-down bit at 6 all agree, and so do the
+senses - both PON bits mean pressed when set, and GPIO bit 0 means pressed when clear,
+which the driver writes as if (!(v & 1)).
+
+The check also caught its own first reading. It reported the kernel senses as clear for
+the PON bits because the pattern read the register name as an inversion flag; with the
+groups in the right order the two tables match, and the comparison now counts a sense
+mismatch as a difference rather than printing it.
+
 **A press decided from the first sample.** [object Object]edge()[object Object] compares a decoded
 state against a mask that starts empty - all released. That is right for the second
 sample and wrong for the first: a PON bit with the opposite sense, or a GPIO line

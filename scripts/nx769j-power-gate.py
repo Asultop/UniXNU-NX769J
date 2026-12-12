@@ -28,6 +28,7 @@ CHECKS = [
     ('cpint bits', ['nx769j-cpint-bits.py', '--selftest']),
     ('cp protect', ['nx769j-cp-protect.py', '--selftest']),
     ('keys baseline', ['nx769j-keys-baseline.py', '--selftest']),
+    ('keys pins', ['nx769j-keys-pins.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
     ('cpinit words', ['nx769j-cpinit-words.py', '--selftest']),
     ('aperture', ['nx769j-aperture.py', '--selftest']),
