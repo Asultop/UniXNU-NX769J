@@ -9,6 +9,30 @@ python scripts/nx769j-capture.py --port COM7 --out out/capture-<stamp>
 python scripts/nx769j-capture.py --selftest
 ```
 
+## The port opens; the phone is not printing
+
+The console port failing to open was read for many rounds as a dead link that needed a
+power cycle. It was neither. The device is present and healthy:
+
+```
+USB\VID_1209&PID_316D\NX769J-20F66   Status OK   class Ports   COM7
+```
+
+Those are the identifiers the USB component declares, so the phone is running the kernel
+with its console gadget up. What fails is the line discipline: reaching for DTR returns
+error 31, the same number behind the error a serial library reports as a permission
+problem, and a library that sets DTR while opening therefore cannot open at all.
+
+Scripts/nx769j-console-read.py opens the port directly, sets only a read timeout and reads
+what arrives. It opens, and nothing arrives:
+
+```
+silent: the port opened and nothing arrived, so the kernel is not printing
+```
+
+That is a different fault from a dead link, and it is the one the next boot has to
+answer: the device enumerates and the kernel does not reach its print paths.
+
 ## The sequence, and why each step is there
 
 | Step | Sent | Answers with | Proves |
