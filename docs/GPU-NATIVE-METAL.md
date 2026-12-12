@@ -2631,3 +2631,20 @@ The plugin does not link a Vulkan driver, it finds one at runtime. `turnipLibrar
 So the layout check now asks for the driver, and the driver name is checked against the source in the same pass rather than trusted from a constant. The second new row is deliberately not a gap: `NativeAdrenoMetal.clients` is an allowlist read through `requestedPath`, and its absence means every client is allowed, so a missing file is the permissive default rather than a fault.
 
 Two gaps stand where one did. Neither is a new defect; one was invisible because the layout check only knew about the executable.
+## Three files the plugin reads at runtime, and only one of them is fatal
+
+```
+NativeAdrenoMetal.clients          optional  ok
+                                             source:128, absent is optional
+libvulkan_freedreno.dylib          fatal     gap: absent in the bundle
+                                             source:327, absent is fatal
+NativeAdrenoMetal.m2vpack          optional  ok
+                                             source:385, absent is optional
+3 runtime file(s), 1 fatal, 1 gap(s)
+```
+
+The plugin takes two paths to a file. `turnipLibraryPath` looks for the driver and refuses when it is not found. `requestedPath` looks in `/redwood/lib/` and then beside its own image, and the two callers disagree about what a miss means: a missing client allowlist allows every client, and a missing pipeline pack skips the import and lets the device open with an empty cache. So the cost of absence is read from the source rather than assumed from the name: the lookup is fatal when a return nil follows it within a dozen lines, and optional otherwise.
+
+Reading this cost the judge two corrections, both the same shape as the ones before it. The first match of each lookup is its definition, so the driver was classified by the body of `turnipLibraryPath`, where a failed snprintf returns false, rather than by the call site where the failure is fatal. Told apart by the first parameter, since a declaration begins with a type and a call does not, the offset landed on the parenthesis rather than after it, which classified nothing and left the definition in place. Both are the same mistake: a definition is not a use.
+
+One of the three is a gap and it is the one that stops the device. The other two are absences the plugin is built to accept.
