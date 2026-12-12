@@ -1395,3 +1395,21 @@ error[E0432]: unresolved import crate::library
 Both remaining errors are about what the file needs, not what it says. Parsing succeeds, which is the first time that can be said about a file from this import: the header and the copies were the syntax problem, and what is left is the AIR blob path and the metal2vulkan module tree.
 
 So the honest level moves from material to parses: 422 lines, one copy, no duplicate items, two dependencies unresolved.
+## The rotation file needs six paths that resolve nowhere
+
+A file that fails on a missing crate is not a file with a typo. scripts/nx769j-metal-needs.py counts which paths are missing and how many symbols the file uses from each, which turns one compile error into a list:
+
+```
+crate            library::Library                     absent   2 use(s)
+crate            pipelines::ComputePipelineState      absent   2 use(s)
+crate            resources::{Buffer, ResourceOptions} absent   6 use(s)
+crate            texture::TextureDescriptor           absent   3 use(s)
+metal2vulkan     metal::{PixelFormat, TextureType}    absent  15 use(s)
+metal2vulkan     pipeline::{ComputePipelineDescriptor, StageSource} absent 4 use(s)
+std              sync::{Arc, Mutex}                    stdlib   3 use(s)
+6 import(s) that resolve nowhere
+```
+
+The weight is in metal2vulkan::metal at fifteen uses: PixelFormat and TextureType are the two types the rotation worker cannot do without, because a rotated surface is defined by its format and its type. The crate:: paths are the runtime the plugin links against, and that runtime is not in this repository either.
+
+So the dependency is not a header that can be stubbed. It is the Vulkan-backed Metal implementation, and the honest next step is to decide whether to vendor it or to define the interface the rotation worker needs.
