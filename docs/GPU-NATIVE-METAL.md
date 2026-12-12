@@ -2277,3 +2277,27 @@ The rebuild concatenated three revisions of the kernel. What is in the tree is o
 An earlier version of this criterion counted any `name(` at line start and flagged the rotation module, which compiles and passes eighteen tests. A call is not a declaration. The fixtures now pin that: `fn f(){ f(); f(); }` is one function used twice, and `Err(e)` on two lines is not a duplicate declaration.
 
 The honest limit: a file can pass all five and still be wrong inside a conflicted hunk. What the score answers is whether the text is a file at all, which is the question that decides whether importing it is worth anything.
+## What the render server needs, and where it is written down
+
+The plugin source cannot be imported, but the part that decides whether a process gets a device can still be read, and it is mostly a list of switches. Read out of the sibling patch:
+
+```
+MESA_LOG_FILE                        every client    /dev/console
+M2V_BLOCK_MB                         every client    big ? 16 : 8
+CA_DISABLE_FRAMEBUFFER_COMPRESSION   render server   1
+CA_DISPLAY_EDR_HEADROOM              render server   1
+CA_FP16_MIN_HEADROOM                 render server   1e30
+CA_ALLOW_EDR_MIRRORING               render server   0
+NB_MIN_COMMIT_MS                     Poster          100
+CAEnableFramebufferCompression       render server   false
+CAEnableIOSurfaceCompression         every client    false
+13 requirement(s), 8 not recorded in this tree
+```
+
+Four of them exist because of what the driver cannot back. CoreAnimation will happily compose into a compressed framebuffer, and an IOSurface compression path, and an EDR headroom it reserves for a display that will never show it; each of those either hands the GPU a surface layout a Vulkan-backed driver does not implement or reserves memory the render server then cannot spare. The switches turn those paths off before the device is created, which is why they are set here and not later.
+
+`M2V_BLOCK_MB` is smaller for a non-compositor because a test client does not need the same block size, and `NB_MIN_COMMIT_MS` slows the Poster board's commit rate, which is a workaround for one process and not a property of the GPU.
+
+Eight of the thirteen appear nowhere in this tree. That is the finding: the checklist exists in a patch this port cannot import, so a plugin written from the imported files alone would create a device and leave all four compression and EDR paths on.
+
+The judge reads the patch, attributes each switch to the process it applies to by finding the innermost enclosing `if`, and reports whether this tree mentions the name at all. The attribution needed a second try: an `if` without braces guards one statement, and a stack keyed on braces alone attributes every later statement to it. The fixture now pins both forms.
