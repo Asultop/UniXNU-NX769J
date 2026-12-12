@@ -2066,3 +2066,27 @@ Three things make the row able to fail, and all three are fixtures rather than r
 - a worker that never loads anything fails three rows instead of passing quietly.
 
 The lesson is the row itself: a check that encodes my idea of the design will keep failing a design that is fine, and a permanently red row teaches everyone to ignore the colour. The row should encode the property the code needs, which here is one decode per worker behind a guard.
+## The kernel is the sibling's file, and now that is a check rather than a sentence
+
+The rotation kernel in this port was copied from the sibling port, which targets iOS 26. That is why its triple says macosx26.0.0, and it is why two rows in the AIR judge are red: they are comparing this target against a file that was never built for it. Provenance is now measured:
+
+```
+the sibling patch carries the kernel           ok        116 line(s)
+this port has a copy                           ok        116 line(s)
+the copy is byte for byte the sibling file     ok        39f5f540af99
+the triple comes with the sibling file         ok        "air64_v28-apple-macosx26.0.0"
+4 check(s), 0 gap(s)
+```
+
+Byte equality is the important part. A copy that has drifted is not the sibling file any more, and the judge says which of the four facts broke rather than reporting a diff nobody reads.
+
+The two AIR rows are renamed to say what they measure and what the target is:
+
+```
+triple platform matches this target failed macosx, this target is ios
+triple version matches this target failed 26.0.0, this target is 16.5
+```
+
+They stay red on purpose. The file cannot match this target until the kernel is compiled with a 16.5 toolchain, and pretending otherwise by relaxing the row would remove the only reminder that the shader is borrowed.
+
+What the row cannot tell: whether the borrowed AIR actually runs on this driver. That needs the device, which is the same power cycle everything else waits for.

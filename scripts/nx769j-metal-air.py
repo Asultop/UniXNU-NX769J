@@ -42,10 +42,10 @@ def judge(shader, worker, platform=TARGET_PLATFORM, version=TARGET_VERSION):
         checks.append(('triple present', False, 'no target triple'))
     else:
         air, minor, found_platform, found_version = triples[0]
-        checks.append(('triple platform', found_platform == platform,
-                       '%s, wanted %s' % (found_platform, platform)))
-        checks.append(('triple version', found_version.startswith(version),
-                       '%s, wanted %s' % (found_version, version)))
+        checks.append(('triple platform matches this target', found_platform == platform,
+                       '%s, this target is %s' % (found_platform, platform)))
+        checks.append(('triple version matches this target', found_version.startswith(version),
+                       '%s, this target is %s' % (found_version, version)))
         checks.append(('triple is one', len(triples) == 1, '%d triple(s)' % len(triples)))
     defined = DEFINED.findall(text)
     checks.append(('one kernel', len(defined) == 1, ', '.join(defined) or 'none'))
@@ -105,7 +105,7 @@ def selftest():
 
         shader.write_text(good.replace('apple-ios16.5.0', 'apple-macosx26.0.0'), encoding='utf-8')
         failed = [name for name, ok, _ in judge(shader, room / 'worker.rs') if not ok]
-        assert failed == ['triple platform', 'triple version'], failed
+        assert failed == ['triple platform matches this target', 'triple version matches this target'], failed
 
         shader.write_text(good.replace('@rotate_surface', '@rotate'), encoding='utf-8')
         failed = [name for name, ok, _ in judge(shader, room / 'worker.rs') if not ok]
