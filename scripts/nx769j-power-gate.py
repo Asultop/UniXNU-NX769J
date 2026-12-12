@@ -33,6 +33,7 @@ CHECKS = [
     ('aperture', ['nx769j-aperture.py', '--selftest']),
     ('doc claims', ['nx769j-doc-claims.py', '--selftest']),
     ('amfi latch', ['patch-amfi-no-pmgr.py', 'out/cdc-shot-host/trace.macho', 'out/cdc-shot-host/trace.amfi-check.macho']),
+    ('evidence ledger', ['nx769j-evidence-ledger.py']),
     ('pmic diff', ['nx769j-pmic-diff.py', '--selftest']),
     ('battery keys', ['nx769j-battery-keys.py', '--selftest']),
     ('hid events', ['nx769j-hid-events.py', '--selftest']),

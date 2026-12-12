@@ -593,6 +593,16 @@ register that lives in another, and it compared a GPU-numbered offset (0x23b13) 
 GMU-local one (0x9313) without knowing the 0x6a000 / 4 delta between them. Each of the first
 two would have produced a documentation edit that made a correct number wrong.
 
+**Every claim points at a file.** porting.toml asks each area for the evidence its level
+requires, and an entry whose reference no longer exists is a claim with nothing behind it.
+scripts/nx769j-evidence-ledger.py resolves every reference and every capture path named in a
+command or a result: 13 areas, 148 entries, 0 unresolved.
+
+It separates two kinds of path on purpose. A capture is kept, so its absence means the claim
+lost its evidence; a build output is regenerated per build, and the first run flagged
+out/nx769j/ios-16.5-20F66/nx769j/boot/boot.img for being gone, which says nothing about whether
+that build ever ran. Only captures are held to existing.
+
 **The audit only ran one way.** Walking the pinned hw_init asks what the port does about
 each write the driver makes; it cannot see a register the port writes and the driver never
 touches. That direction is a check now, and it reports one register: CP_APERTURE_CNTL_HOST.
