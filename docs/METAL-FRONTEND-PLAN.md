@@ -60,3 +60,28 @@ inside the frontend and the bridge.
 
 Step 1 is where this port is: the CP readback, the microcode base and the ring are
 now all printed, and the next capture decides which of the three it is.
+
+## What the bundle is made of, by language
+
+The kernel asks for two names and nothing else: MetalPluginName NativeAdrenoMetal and
+MetalPluginClassName NativeAdrenoMetalDevice, both set on the accelerator in GpuPublish.cpp.
+Everything behind those two strings comes from the sibling frontend, and reading its
+introducing patch separates the part that can be ported by reading it from the part that
+cannot.
+
+```
+objc++     7 file(s)   405 added line(s)
+rust       7 file(s)   751 added line(s)
+llvm-ir    1 file(s)   116 added line(s)
+other      2 file(s)    36 added line(s)
+```
+
+The two halves are the same size in files and the Rust half is larger in lines, which
+inverts the usual expectation: the bundle is the smaller half of its own implementation.
+The Rust files are the bridge to a Vulkan driver, and the Objective-C++ files are the IOKit
+surface that names it.
+
+These counts cover the introducing patch only. The remaining frontend patches add the rest
+of the work, so the skeleton is about thirteen hundred lines and the accumulation is not.
+That distinction is what a plan needs: the first milestone is reachable, the finished
+frontend is a Vulkan driver port.

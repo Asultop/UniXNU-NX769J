@@ -36,6 +36,7 @@ CHECKS = [
     ('status table', ['nx769j-status.py', '--selftest']),
     ('plugin audit', ['nx769j-metal-plugin-audit.py', '--selftest']),
     ('bundle plan', ['nx769j-metal-bundle-plan.py', '--selftest']),
+    ('metal contract', ['nx769j-metal-contract.py', '--selftest']),
     ('aperture scope', ['nx769j-aperture-scope.py', '--selftest']),
     ('cp start', ['nx769j-cp-start.py', '--selftest']),
     ('cp crossing', ['nx769j-cp-crossing.py', '--selftest']),
