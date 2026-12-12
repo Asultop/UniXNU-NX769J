@@ -2,6 +2,23 @@
 
 The panel path is verified end to end on the handset. Boot image `c3cc4266` (boot_a readback matched the written image) boots the diagnostic kernel through the Apple logo into the iOS lock screen, and three capture runs returned 26 frames of 8,303,040 validated bytes each. The frames show the kernel console, the Apple logo on black and the lock-screen wallpaper, so the panel, the display copy workloop and the CDC transfer are all confirmed on hardware. Lock-screen input and GPU composition are still separate work.
 
+## Settings on the mode 11 image, December 12, 2026
+
+The handset booted the image recorded in `852bf5b`. Its 96 MiB `boot_a` readback matched SHA-256 `c0b158e7885872587c7ef11f09878592f81c6b4b9d3a1103542a65142d9a968d`. The live GPT selected slot A. Both boot slots were backed up before programming A. The pre-test `boot_a` SHA-256 was `83cf4086f813d1735f5853b7ecc51e74d8764e15b80d9a4ae4acde32bfab208d`.
+
+The 20F66 OS volume mounted on `disk5s1`. The diagnostic kernel printed `Darwin Kernel Version 22.4.0` and booted with `data-persist=0`. The host received two CRC-checked 1116 x 2480 RGB frames from COM7. The first shows the Apple logo. The second shows the iOS Settings list. The Goodix 9916R reported 14 downs and zero bad frames. The captures do not associate a particular gesture with a screen change.
+
+In GPU mode 11 the driver reached stage `b5`. The boot log recorded an alignment fault at `_bzero + 0x44` (`dc zva, x3`, PC `0xfffffff007a943c4`, ESR `0x96000061`, FAR `0xfffffff90b377040`). The caller was `NativeAdrenoPwrupList::pack + 0xe0` (LR `0xfffffff0079df6ec`) from `buildPwrupA750`. The matching `trace.macho` SHA-256 is `ea341f0a0c9c2d6f8858be9b004d616050f6483b5489960a70f75c3508fb9afb`. CDC continued to report activity beyond 260 seconds. CP fence completion and Metal presentation have no result on this image.
+
+Local evidence is under `out/deepseek-device-20261212-183830/`. Images and console logs stay on the test host.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `boot.cdc` | `f1f7ffb0f5eee0bb5be95d7b2459d600872061d987a02603fde4602b1a1987ff` |
+| `panel.png` (Apple logo) | `133871edca3199653cb650c3eedb08ab8ca0a31b4f0cac284ef558e8f3c794df` |
+| `panel-followup.png` (Settings) | `6beb4dc32925aa204c9b12f9fe8a5d278cb59fb98d4775981f2478123f2e5de0` |
+| `followup.cdc` | `39ac5b22f3a5d932ada508ba81bcf64464fd2990f09cd803da3d967dcb52a029` |
+
 ## Remove the AMFI latch before expecting a screen
 
 The 20F66 kernel waits about 30 seconds for an `ApplePMGRNub` service that this platform never publishes, then panics with `AMFI: No PMGR?` at `ConfigurationSettings.cpp:152`. On the handset that panic lands roughly 100 seconds into a boot, after the panel has already drawn the lock screen, so a boot without the patch looks like console text and then a stopped system. Build the diagnostic kernel from a patched copy:
