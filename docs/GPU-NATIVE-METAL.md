@@ -2578,3 +2578,19 @@ Each stage names the command, what to see, and what a wrong result means. The th
 Two things the plan caught about its own preconditions. It required 82 entries in the kernel series because `AGENTS.md` said 82; the file has 85, so the count was stale and the record now says 85. A count is the wrong shape for that check anyway, since it drifts the moment the order grows: what has to hold is that every entry resolves to a patch file, which is what it now measures.
 
 The second: the AIR retarget is four sites, all text, and none frozen in a compiled module. One of the four is ours, `package/gpu/metal/shaders/rotate_surface.ll`, which declares `air64_v28-apple-macosx26.0.0` because it was copied byte for byte from the sibling port that targets iOS 26. Editing the platform in that line is a name change; the air version is the compiler's statement about language features and cannot be chosen by editing, so the retarget stays open until a toolchain that targets iOS 16.5 is present. The judge prints that distinction rather than a confident replacement line.
+## The frame comparison passed before the change, so it attests nothing
+
+```
+frame-001.png against frame-002.png: 13.9999% of pixels moved, largest channel difference 255
+S2 reading: advanced
+frame-002.png against frame-003.png: 14.3964% of pixels moved, largest channel difference 255
+frame-003.png against frame-007.png: 14.0638% of pixels moved, largest channel difference 255
+```
+
+Those are three pairs from the capture set of the image that already boots. The plugin executable is absent, the compositor is the software path, and the picture still moves fourteen percent of its pixels between consecutive captures - because it is a lock screen with a clock and a caret, and it redraws.
+
+The bring-up plan said S2 was the stage where software compositing could not follow: two captures during an animation must differ. Measured against the images on hand, that expectation is already met by the build that has no GPU path at all. **A check that passes before the change cannot attest the change.** S2 now asks for both halves: pixels moved above the threshold, and the console naming Metal as the compositor's renderer. The pixel half alone is the baseline, and the baseline is what the printout now calls it.
+
+The instrument had to be built to see that. Comparing file bytes would have answered a different question, since two encoders can differ in metadata while the picture is the same; so `nx769j-frame-delta.py` decodes both PNGs with zlib and no image library, the same way the capture writer builds them, and reports the fraction of pixels that moved plus the largest channel difference. Three readings, because 'a few pixels moved' is neither a redraw nor a stall: identical, static, advanced. Different geometry is reported as a mispaired capture rather than as a difference.
+
+The fixtures pin what the thresholds mean: a single pixel out of forty-eight is 2.08 percent of the picture and reads as advanced at a threshold of 0.001, and the same pair reads as static at 0.5. That is the whole point of asking for a fraction instead of an opinion.

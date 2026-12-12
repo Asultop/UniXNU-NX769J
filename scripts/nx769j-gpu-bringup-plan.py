@@ -75,10 +75,13 @@ def stages(bundle_ready):
                  'grep -cE "AGXAccelerator|IOGPU|MetalPlugin|AGXG" <captured console text>',
                  'a non-zero count with no \'failed to load\' beside it',
                  'zero matches: the plugin never entered the image, so S2 cannot be read'))
-    rows.append(('S2 the frames advance, which software compositing cannot fake',
-                 'python scripts/capture-nx769j-screen.py twice during an animation and compare bytes',
-                 'the two captures differ',
-                 'identical captures: either nothing redrew or the compositor is stalled'))
+    # Measured, not assumed: the software composited build already moves 14 percent of the pixels between
+    # consecutive captures, so a pixel difference alone cannot attest the GPU path.
+    rows.append(('S2 the frames advance under the Metal renderer, both halves measured',
+                 'capture twice, run scripts/nx769j-frame-delta.py A.png B.png, and grep the console for the renderer',
+                 'pixels moved above the threshold and the log names Metal as the compositor renderer',
+                 'pixels still: nothing redrew; pixels moving but no renderer line: the software path is still'
+                 ' the one drawing, which is what the baseline measures for this image'))
     rows.append(('S3 rotation lands on the stored surface',
                  'rotate to landscape, capture, look for stripes at the plane offset',
                  'one continuous image',
