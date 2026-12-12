@@ -232,3 +232,12 @@ elevation - the attempt here failed with a CIM error rather than doing anything:
 Disable-PnpDevice -InstanceId 'USB\VID_05C6&PID_9008\7&2E3FCB7B&0&2' -Confirm:$false
 Enable-PnpDevice  -InstanceId 'USB\VID_05C6&PID_9008\7&2E3FCB7B&0&2' -Confirm:$false
 ```
+
+## The capture starts itself when the console appears
+
+The expensive part is the boot, and the window in which the kernel prints is short, so the
+capture should not wait for someone to notice and type a command. scripts/nx769j-after-boot.py
+waits for the console gadget, using the hardware identity the USB component declares, records
+a fixed window, and then prints the same table and milestone the judges produce. A phone that
+never boots leaves no file and says so, instead of writing an empty capture that would later
+read as a silent kernel.

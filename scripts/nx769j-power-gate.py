@@ -41,6 +41,7 @@ CHECKS = [
     ('cp start', ['nx769j-cp-start.py', '--selftest']),
     ('cp crossing', ['nx769j-cp-crossing.py', '--selftest']),
     ('boot runbook', ['nx769j-boot-runbook.py', '--selftest']),
+    ('after boot', ['nx769j-after-boot.py', '--selftest']),
     ('cp fault', ['nx769j-cp-fault.py', '--selftest']),
     ('buffer mapping', ['nx769j-buffer-mapping.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
