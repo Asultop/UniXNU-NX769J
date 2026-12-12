@@ -599,11 +599,18 @@ that resolved elsewhere, a set cleared once per file. None of them could be caug
 check passing, so scripts/nx769j-gate-mutations.py breaks what a check reads and requires
 the check to say so.
 
-Four cases, each a copy of the artefact with one specific change: a mask bit moved in the
+Seven cases now. Four break a copy of an artefact: a mask bit moved in the
 CP init builder, a pipe loop stopped one early, one offset removed from the power-up list,
-and a documentation offset made wrong by one. All four are noticed. The harness rejects a
-mutation whose anchor is missing, because a swap that silently does nothing would report a
-check as toothless when the fault was the mutation.
+and a documentation offset made wrong by one. Three write a capture and flip one field,
+because the report and the milestone read text rather than files: the fence poll dropped
+from a checked write, the microcode buffer made zero under a live base, and a relaxed key
+baseline turned into a phantom press. Each capture case asserts the clean reading first,
+so the pair pins both directions and a consumer that says the same thing either way is
+caught.
+
+All seven are noticed. The harness rejects a mutation whose anchor is missing, because a
+swap that silently does nothing would report a check as toothless when the fault was the
+mutation.
 
 **A frame is a file, not a log line.** The previous reading said cdc frames had no
 evidence because no console carried a NX769J SHOT1 line. The frames are on disk: 35 PNGs

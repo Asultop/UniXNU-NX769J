@@ -4,7 +4,9 @@
 Thirty checks pass, and several of them had defects that looked exactly like the thing
 they were checking - a label compared against the wrong spelling, a path that silently
 resolved elsewhere. A check that cannot fail is worse than no check, so each entry here
-copies the artefact a check reads, breaks it in one specific way, and requires the check
+copies the artefact a check reads - or writes a capture - breaks one specific thing, and
+requires the check to say so. The capture cases assert both readings: the clean one must
+produce the good phrase before the broken one is allowed to produce the bad one.
 to say so.
 
 Usage: nx769j-gate-mutations.py   |   --selftest
@@ -86,11 +88,64 @@ def doc_number(work):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def capture_case(lines, consumer):
+    """(exit code, output) for one consumer run over a written capture."""
+    folder = Path(tempfile.mkdtemp())
+    try:
+        path = folder / 'fixture.log'
+        path.write_text(chr(10).join(lines) + chr(10), encoding='utf-8')
+        return run([str(HERE / consumer), str(path)])
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+EXEC = ('NX769J GPU exec: RBBM_STATUS 00000003 INT 00000000 cp-int 00005 protect 00000000 '
+        'stat 0 opcode 00000000 rptr/wptr 0/4 shadow 0 fence 1 rptraddr 03051000 sqe 03050000 '
+        'smmu-fsr 0 intmask 33d283c2 ifh 0 wptr 4/0/0/0 fencepolls 4')
+
+
+def wptr_poll(_work):
+    """A read that was checked must stop reading as checked when the poll disappears."""
+    code, before = capture_case([EXEC, 'NX769J GPU sqe: base 03050000 first f0d1f003'],
+                               'nx769j-capture-report.py')
+    if 'hook was read 4 time' not in before:
+        return False, before
+    code, after = capture_case([EXEC.replace('fencepolls 4', 'fencepolls 0'),
+                               'NX769J GPU sqe: base 03050000 first f0d1f003'],
+                              'nx769j-capture-report.py')
+    return 'never reached' in after and 'hook was read' not in after, after
+
+
+def sqe_content(_work):
+    """A base with content must stop reading as fine when the content is zero."""
+    code, before = capture_case([EXEC, 'NX769J GPU sqe: base 03050000 first f0d1f003'],
+                               'nx769j-capture-report.py')
+    if 'did not run or did not land' in before:
+        return False, before
+    code, after = capture_case([EXEC, 'NX769J GPU sqe: base 03050000 first 00000000'],
+                              'nx769j-capture-report.py')
+    return 'did not run or did not land' in after, after
+
+
+def keys_baseline(_work):
+    """A relaxed baseline must become a failure when one line reads pressed."""
+    clean = 'NX769J KEYS baseline pon 00 gpio 01 -> power 0 volume-down 0 volume-up 0'
+    pressed = 'NX769J KEYS baseline pon 80 gpio 01 -> power 1 volume-down 0 volume-up 0'
+    code, before = capture_case([clean], 'nx769j-milestone.py')
+    if 'read relaxed at boot' not in before:
+        return False, before
+    code, after = capture_case([pressed], 'nx769j-milestone.py')
+    return 'reads pressed at boot' in after, after
+
+
 CASES = (
     ('cpinit mask bit', cpinit_mask),
     ('aperture loop bound', aperture_bound),
     ('pwrup list entry', pwrup_short),
     ('doc offset', doc_number),
+    ('wptr poll', wptr_poll),
+    ('sqe content', sqe_content),
+    ('keys baseline', keys_baseline),
 )
 
 
