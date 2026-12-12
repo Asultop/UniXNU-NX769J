@@ -1452,3 +1452,23 @@ RGBA16Float      64 bit  VK_FORMAT_R16G16B16A16_SFLOAT
 The four extended-range variants are the interesting part: BGR10XR, BGR10XRSRGB, BGRA10XR and BGRA10XRSRGB have no 10-bit extended-range Vulkan format at all. The nearest is the UNORM pack, so the range and gamma have to be handled in the shader rather than by the format. Naming the nearest format and stopping there is how a conversion layer gets a colour bug nobody can find later.
 
 The selftest fails an unmapped format and requires the extended-range entries to carry a note, so the table cannot quietly round them.
+## The conversion table now exists twice and agrees with itself
+
+package/gpu/metal/bridge/pixel_format.rs holds the twelve formats with a Vulkan name, a width, an sRGB flag and one method that matters: needs_shader_range, true for exactly the four extended-range variants. That is the flag a caller would otherwise forget, so it is a method with a test rather than a comment.
+
+Its five tests run with rustc alone, no crate dependency and no toolchain of the project:
+
+```
+rustc --test --edition 2021 package/gpu/metal/bridge/pixel_format.rs -o out/rust-check/pixel_format.exe
+./out/rust-check/pixel_format.exe
+test result: ok. 5 passed; 0 failed
+```
+
+The Python table and the Rust module are compared rather than trusted, because two copies of a mapping drift silently. The first run reported four drifts:
+
+```
+drift: RGB10A2Unorm rust says None, table says VK_FORMAT_A2B10G10R10_UNORM_PACK32
+rust module covers 8 of 12 format(s), 4 drift(s)
+```
+
+The Rust was right and the parser was blind: those arms group three variants and wrap across lines, so a single-line pattern saw nothing. Flattening the text first gives twelve of twelve and zero drift. The reading was wrong in the direction that never fails loudly, which is why the drift count is printed instead of only the verdict.

@@ -32,6 +32,28 @@ TABLE = {
 }
 
 
+RUST = ROOT / 'package/gpu/metal/bridge/pixel_format.rs'
+RUST_METAL = re.compile(r'PixelFormat::([A-Za-z0-9]+) => "([A-Za-z0-9]+)"')
+RUST_ARM = re.compile(r'((?:PixelFormat::[A-Za-z0-9_]+ ?\| ?)*PixelFormat::[A-Za-z0-9_]+) => \{? ?"(VK_FORMAT_[A-Z0-9_]+)"')
+
+
+def rust_table(path):
+    """Metal name -> Vulkan name, as the Rust module itself states them."""
+    raw = Path(path).read_text(encoding='utf-8', errors='replace')
+    names = {}
+    for variant, metal in RUST_METAL.findall(raw):
+        names.setdefault(variant, metal)
+    # Arms wrap and group over several lines, so the text is flattened first; the group arm is a
+    # run of variants separated by | followed by the arrow and the string.
+    flat = ' '.join(raw.split())
+    pairs = {}
+    for run, vk in RUST_ARM.findall(flat):
+        for variant in re.findall(r'PixelFormat::([A-Za-z0-9_]+)', run):
+            if variant in names:
+                pairs[names[variant]] = vk
+    return pairs
+
+
 def used_formats(path):
     text = Path(path).read_text(encoding='utf-8', errors='replace')
     found = []
@@ -88,6 +110,19 @@ def main(argv):
     print('%d format(s) used, %d mapped, %d unmapped' % (len(names), len(rows), len(unmapped)))
     for name in unmapped:
         print('  unmapped: %s' % name)
+    mismatch = 0
+    if RUST.exists():
+        pairs = rust_table(RUST)
+        for name in names:
+            want = TABLE[name][1]
+            got = pairs.get(name)
+            if got != want:
+                mismatch += 1
+                print('  drift: %s rust says %s, table says %s' % (name, got, want))
+        covered = len([n for n in names if n in pairs])
+        print('rust module covers %d of %d format(s), %d drift(s)' % (covered, len(names), mismatch))
+    else:
+        print('rust module absent, table not cross-checked')
     spare = sorted(set(TABLE) - set(names))
     if spare:
         print('mapped but unused here: %s' % ', '.join(spare))
