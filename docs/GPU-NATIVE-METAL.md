@@ -2594,3 +2594,19 @@ The bring-up plan said S2 was the stage where software compositing could not fol
 The instrument had to be built to see that. Comparing file bytes would have answered a different question, since two encoders can differ in metadata while the picture is the same; so `nx769j-frame-delta.py` decodes both PNGs with zlib and no image library, the same way the capture writer builds them, and reports the fraction of pixels that moved plus the largest channel difference. Three readings, because 'a few pixels moved' is neither a redraw nor a stall: identical, static, advanced. Different geometry is reported as a mispaired capture rather than as a difference.
 
 The fixtures pin what the thresholds mean: a single pixel out of forty-eight is 2.08 percent of the picture and reads as advanced at a threshold of 0.001, and the same pair reads as static at 0.5. That is the whole point of asking for a fraction instead of an opinion.
+## The bridge is called consistently, so a stub needs one signature per symbol
+
+```
+native_bridge_metal_first_problem      2  adrenometal-cc0a4e8-nx789j.patch:186  (problem, sizeof problem)
+native_bridge_metal_last_commit_age_us 0  g26-v58-adrenometal.patch:163  ()
+native_bridge_metal_recent_commits     1  g26-v58-adrenometal.patch:105  (250000)
+nmb_argument_encoder_alignment         1  g9-adrenometal-srgb-rt.patch:176  (_handle)
+nmb_argument_encoder_constant_data     2  g9-adrenometal-srgb-rt.patch:215  (_handle,index)
+102 called but never defined, 0 with conflicting arity
+```
+
+One hundred and two bridge symbols are called and defined nowhere in the patch set. Every one of them is called with a single arity, which is the property that matters before a stub is written: one signature per symbol satisfies every caller. A symbol called with six arguments in one place and seven in another would mean one of the two callers is already broken, and no stub could satisfy both.
+
+The number did not start at zero conflicts. Three separate readings produced conflicts that were all artifacts. A declaration read as a call gave `nmb_buffer_new_no_copy_releasing` an arity of 1 next to the six its call site passes; the fix distinguishes a body from a call by whether a type word precedes the name, with the control keywords kept on the call side so `return nmb_new(...)` stays a call. A Rust call written one argument per line with a trailing comma counted seven for six arguments; a trailing comma is punctuation. And the first corpus read only the added lines of patches, missing every symbol that ships as a whole source file beside them, which reported nothing at all.
+
+What is left is honest and useful: 102 names, each with the arity it is called with and the file and line to read its types from. The plugin cannot be linked from the patch set, but the surface a stub has to cover is now enumerated rather than guessed.
