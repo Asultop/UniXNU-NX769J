@@ -2390,3 +2390,31 @@ The other thirty-six are globals referenced without a call: counters, frame numb
 So the earlier statement that seventeen files cannot be imported was the smaller half of the problem. The larger half is that the files which import cleanly still reference a base this tree does not carry, which is why `primeEnabled` has a gate and no consumer and why the plugin log line exists without a call site.
 
 This makes the remaining offline work a boundary rather than a task. What can be built here is the rotation path, its formats, its parameters, its dispatch, its bundle layout and its contracts with the compositor; what cannot is the plugin that would call them, because forty-nine of its dependencies are missing rather than unmerged.
+## The flash, checked before the phone is touched
+
+The flash is three commands and one physical action. What goes wrong is never the commands: it is a missing image, a backup whose hash no longer matches what was recorded, or a capture step nobody wrote down, found after the phone is in a state that has to be recovered. All of it is now one check that runs in a second:
+
+```
+the image to flash exists                ok   out/.../shot/boot-shot.img
+it is a whole partition                  ok   100663296 bytes
+it is the image that was built           ok   c0b158e788587258
+boot_a backup exists                     ok   out/boot-backup-20261212/boot_a.orig.img
+boot_a backup is the one recorded        ok   4b9dde5899810f5c
+boot_b backup exists                     ok   out/boot-backup-20261212/boot_b.orig.img
+boot_b backup is the one recorded        ok   ed207321139883df
+nx769j-edl-sahara.py exists              ok   scripts/nx769j-edl-sahara.py
+nx769j-firehose.py exists                ok   scripts/nx769j-firehose.py
+nx769j-after-boot.py exists              ok   scripts/nx769j-after-boot.py
+nx769j-battery-keys.py exists            ok   scripts/nx769j-battery-keys.py
+capture-nx769j-screen.py exists          ok   scripts/capture-nx769j-screen.py
+the programmer is on this machine        ok   /d/FastBOOT/NX769J/.../prog_ufs_firehose_sm8650_ddr.elf
+13 check(s), 0 gap(s)
+```
+
+The order carries the reasoning rather than only the commands: the power cycle comes first because one HELLO exists per power state and the client has to be listening before the phone announces itself; `--devinfo` comes before any write because `is_unlocked` has to read 1; the read-back comes before anything else because an ACK is not a successful write.
+
+Two things about the check itself were wrong first. The programmer was reported missing because the shell maps `/d/` to `D:/` and Python does not, so the path was translated; without that the harness would have refused a flash whose inputs were all present, which is the failure mode that teaches people to ignore harnesses.
+
+The second was an assertion that measured the wrong thing: it required every checklist entry to be three characters long, when the entries are sentences. A check that passes for the wrong reason and fails for the wrong reason in the same line is worth naming, because the fix is not a threshold, it is asking what the entry is.
+
+The observation checklist is the part that decides when items three and four are done, and it asks for more than a keypress: the side keys have to reach iOS as an HID report rather than a GPIO edge, and the battery has to agree with the Android-side decode within one step while no power-supply node reports an error. A lock screen that changes state is not enough on its own.
