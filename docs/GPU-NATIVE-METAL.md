@@ -1755,3 +1755,24 @@ The one gap is the same file the import could not rebuild. Before this, the plis
 Two failure modes come with fixtures: a bundle directory named after something else, which reports the directory and the plist because the path moved with it, and a bundle present without its binary, which reports only the executable. The first fixture taught the assertion: expecting one failed check when the judged path disappears is wrong, and the two are separate facts.
 
 The layout lives under out/ because it is a build product, not a source tree. What is checked in is the plist and the name.
+## Who gets a GPU device is a text file
+
+The plugin hands a device to a process only when the allow-list names it, and an absent list allows everyone. The recovered entry reads it, so the decision can be evaluated instead of guessed:
+
+```
+recovered plugin reads an allow-list: yes
+packaging default list: vktest, mtltest
+
+no file              vktest device  mtltest device  backboardd device  SpringBoard device
+default list         vktest device  mtltest device  backboardd nil     SpringBoard nil
+plus the compositor  vktest device  mtltest device  backboardd device  SpringBoard device
+compositor only      vktest device  mtltest device  backboardd device  SpringBoard nil
+
+SpringBoard reaches the GPU in 2 of 4 setups.
+```
+
+Two rows matter. The packaging default list is built for the test programs and leaves the compositor on the software renderer, which looks exactly like a working boot with no acceleration. And naming backboardd alone is not enough: SpringBoard asks for a device in its own name too, so a list with only the compositor still gives it nil.
+
+Absence is the other way to allow everyone, and it is the one to be careful with: an empty file is a list that names nobody, while a missing file names everybody. A packaging step that creates the file unconditionally turns a working setup into a silent one.
+
+The sibling notes record that a later generation of the plugin dropped the allow-list entirely. That is a real difference between the two generations rather than an inconsistency in the notes: the patches this port carries still have the reader, so the file has to ship with both names in it.
