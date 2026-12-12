@@ -1203,3 +1203,27 @@ This is a test, not a conclusion. The CP did decode the first packet header, whi
 the ring at least partially drained, so the change cannot be credited with fixing anything
 until a boot shows the CP reaching a later packet than CP_ME_INIT. The image currently
 packed predates the change, so the next step is a rebuild, a fresh hash and a new capture.
+
+## The rebuilt image carries the change and waits for a boot
+
+The build host answered, so the mapping change is no longer a source edit waiting for a
+reason. The chain, with what each step proves:
+
+```
+src.tar carries the change        2 inhibit-cache flags, 0 combining in GpuCommand.cpp
+kernel.macho built                sha256 8a1447f7362ea6a4e99dad63c1f22b8e572e10ee78ad4a1ffd0a4c303a521d32
+trace.macho (the Data kernel)     sha256 ea341f0a0c9c2d6f8858be9b004d616050f6483b5489960a70f75c3508fb9afb
+its markers                       keys 1, gauge 6, gpu 1, none absent
+boot-shot.img                     sha256 c0b158e7885872587c7ef11f09878592f81c6b4b9d3a1103542a65142d9a968d
+avb                               footer and vbmeta verified, sha256 of 25903104 bytes
+```
+
+The packer refuses a Data kernel it was not told to expect, so the new hash had to be
+passed explicitly; that refusal is the only reason the image cannot silently keep the
+previous kernel. On Windows the packer then cannot link over an existing output file, so
+the old image has to be removed first - a build error rather than a verification failure,
+and worth knowing before the next rebuild.
+
+Nothing here is a hardware result. The image is new and the phone has not run it, so the
+CP still stands where the last capture left it: stopped inside CP_ME_INIT with the read
+pointer at zero.
