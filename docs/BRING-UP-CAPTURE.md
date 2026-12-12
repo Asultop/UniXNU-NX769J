@@ -118,3 +118,24 @@ reported as a timeout without hanging, and the verdict renderer must produce the
 milestone block. It caught two defects before the phone was ever involved — a
 silent port spun for the sum of every timeout, and joining the already-joined
 verdict block shredded it into one character per line.
+
+## The console enumerates and neither endpoint is serviced
+
+The console is not a passive pipe: it recognises NX769J SPMI, NX769J BATT and NX769J KEY
+lines and answers them, so a command that produces a reply would separate a quiet kernel
+from a wedged one and the reply itself would be evidence.
+
+Three attempts, in three directions, all fail on the device side:
+
+```
+EscapeCommFunction(SETDTR)  error 31    the line discipline is refused
+WriteFile("NX769J SPMI ...")  error 121  the OUT endpoint never drains
+ReadFile, 12 s                0 bytes    the IN endpoint is silent
+```
+
+Error 121 is a semaphore timeout on a port that opened, which means the host accepted the
+write and the device never consumed it. Together the three readings say the kernel is not
+servicing its USB endpoints at all, rather than choosing to print nothing.
+
+That closes the question the previous reading left open. A device that enumerates is not
+thereby alive, and only a reboot can put a new image in front of the driver.

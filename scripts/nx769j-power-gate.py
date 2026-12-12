@@ -31,6 +31,7 @@ CHECKS = [
     ('keys pins', ['nx769j-keys-pins.py', '--selftest']),
     ('image markers', ['nx769j-image-markers.py', '--selftest']),
     ('console read', ['nx769j-console-read.py', '--selftest']),
+    ('console send', ['nx769j-console-send.py', '--selftest']),
     ('shot probe', ['nx769j-shot-probe.py', '--selftest']),
     ('status table', ['nx769j-status.py', '--selftest']),
     ('plugin audit', ['nx769j-metal-plugin-audit.py', '--selftest']),
