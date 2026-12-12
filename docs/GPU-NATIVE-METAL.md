@@ -1499,3 +1499,24 @@ NativeMetalRotation.rs           held   needs CARGO_MANIFEST_DIR, NMB_ROTATE_AIR
 A module that reads a build variable is reported as waiting for it rather than as broken: the air shader path comes from the build, and inventing one here would prove nothing.
 
 One constraint came out of the work: a file that starts with //! inner comments cannot be included as a module, so both new files open with outer comments instead.
+## The shader was three copies, and it targets the wrong platform
+
+The imported rotate_surface.ll was 348 lines of the same module three times: the header marker sits at lines 0, 116 and 232, and the three module bodies are byte identical. Removing the repeats leaves 116 lines with one datalayout, one triple and one kernel.
+
+With that readable, the second problem shows:
+
+```
+one module                     ok     1 module(s)
+triple platform                failed macosx, wanted ios
+triple version                 failed 26.0.0, wanted 16.5
+triple is one                  ok     1 triple(s)
+one kernel                     ok     rotate_surface
+kernel name matches the worker ok     rotate_surface vs rotate_surface
+6 check(s), 2 failed
+```
+
+The triple is air64_v28-apple-macosx26.0.0. That is the sibling port, which targets iOS 26 on a macOS 26 toolchain, and the metadata agrees: Apple metal version 32023.921.
+
+Rewriting the triple string to ios16.5.0 would make the check pass and the file wrong, because the AIR version and the metal version in the metadata would still be the newer toolchain. The file has to be compiled from source with the 16.5 SDK, so the mismatch stays visible instead.
+
+scripts/nx769j-metal-air.py checks the three things that make an air file unusable and that no compiler would report: the module concatenated twice, the triple naming another platform, and the kernel name disagreeing with the name the worker requests. The selftest fails each of the three by name.
