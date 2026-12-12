@@ -566,6 +566,18 @@ anything. It is recorded because it is a difference from the catalog that a
 comparison can prove, and because the next reader of that table deserves to know
 which entry is the span.
 
+**Three fields, one reading.** A zero write pointer is a write that did not land or one that
+was never made; a zero read pointer is an idle CP or one that was never told. Read apart,
+each is half an answer. The report now combines the register pair, the shadow word and the
+doorbell counters into one line, and the fixture that exercises every branch prints:
+
+    land: the register holds wptr 40 and the read pointer is still zero - the CP was told and has not read
+
+That sentence is the case the whole investigation had been unable to state: the write landed,
+the microcode address is set, and the CP has not moved. The other four branches say a write was
+never made, that every write was dropped after the last try, that a write left the register at
+zero, or how many words the CP consumed.
+
 **Wiring the hook.** The ring asks for GMU_AHB_FENCE_STATUS through a callback, and the port
 now supplies one: the register is 0x23b13 in the window gmuRead already reaches, its clear
 is 0x23b14 and taking the clear means writing 7, and bit 0 is the drop flag the retry loop

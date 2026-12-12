@@ -151,6 +151,42 @@ def wptr_decode(text):
     return out
 
 
+DOORBELL_REG = re.compile(r"rptr/wptr ([0-9a-f]+)/([0-9a-f]+)")
+DOORBELL_SHADOW = re.compile(r"shadow ([0-9a-f]+)")
+
+
+def landed_decode(text):
+    """Whether the doorbell reached the CP, from the register, the shadow and the counters.
+
+    Each field alone is ambiguous. A zero write pointer is either a write that did not land
+    or one that was never made, and a zero read pointer is either an idle CP or a CP that was
+    never told anything, so the three are read together instead of one at a time.
+    """
+    counters = WPTR_FENCE.findall(text)
+    pair = DOORBELL_REG.findall(text)
+    shadow = DOORBELL_SHADOW.findall(text)
+    if not counters or not pair:
+        return []
+    writes, stuck = int(counters[-1][0]), int(counters[-1][3])
+    rptr, wptr = (int(value, 16) for value in pair[-1])
+    shadow_words = int(shadow[-1], 16) if shadow else None
+    out = []
+    if writes == 0:
+        out.append("  land: the ring never wrote a pointer, so there is nothing for the CP to read")
+    elif wptr == 0 and stuck:
+        out.append("  land: the ring wrote a pointer %d time(s) and every one was still dropped"
+                   " after the last try, so the register reads zero" % writes)
+    elif wptr == 0:
+        out.append("  land: the ring wrote a pointer and the register still reads zero")
+    elif rptr == 0 and not shadow_words:
+        out.append("  land: the register holds wptr %x and the read pointer is still zero"
+                   " - the CP was told and has not read" % wptr)
+    else:
+        out.append("  land: the CP consumed %d word(s), rptr %x wptr %x"
+                   % ((wptr - rptr) & 0xfffff, rptr, wptr))
+    return out
+
+
 def gpu_section(text):
     out = []
     stage = GPU_STAGE.findall(text)
@@ -474,7 +510,7 @@ def gauge_section(text, limit):
 
 
 def report(text, limit):
-    sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text)), ('ring', ring_section(text)),
+    sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)), ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -539,6 +575,17 @@ def selftest():
     said = chr(10).join(wptr_decode("wptr 0/0/0/0"))
     assert 'never rang' in said, said
     assert wptr_decode("nothing") == []
+    said = chr(10).join(landed_decode("wptr 0/0/0/0 rptr/wptr 00000000/00000000 shadow 0"))
+    assert "never wrote a pointer" in said, said
+    said = chr(10).join(landed_decode("wptr 3/1/200/1 rptr/wptr 00000000/00000000 shadow 0"))
+    assert "every one was still dropped" in said, said
+    said = chr(10).join(landed_decode("wptr 3/0/0/0 rptr/wptr 00000000/00000000 shadow 0"))
+    assert "still reads zero" in said, said
+    said = chr(10).join(landed_decode("wptr 3/0/0/0 rptr/wptr 00000000/00000040 shadow 0"))
+    assert "was told and has not read" in said, said
+    said = chr(10).join(landed_decode("wptr 3/0/0/0 rptr/wptr 00000030/00000040 shadow 30"))
+    assert "consumed 16 word(s)" in said, said
+    assert landed_decode("nothing") == []
     lines = gpu_section(SAMPLE)
     joined = '\n'.join(lines)
     # RBBM_STATUS bit 2 is the CP core and bits 0/1 are its AHB masters, so the
