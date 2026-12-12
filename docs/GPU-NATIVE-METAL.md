@@ -2301,3 +2301,35 @@ Four of them exist because of what the driver cannot back. CoreAnimation will ha
 Eight of the thirteen appear nowhere in this tree. That is the finding: the checklist exists in a patch this port cannot import, so a plugin written from the imported files alone would create a device and leave all four compression and EDR paths on.
 
 The judge reads the patch, attributes each switch to the process it applies to by finding the innermost enclosing `if`, and reports whether this tree mentions the name at all. The attribution needed a second try: an `if` without braces guards one statement, and a stack keyed on braces alone attributes every later statement to it. The fixture now pins both forms.
+## Correction: the patch is not the file
+
+The previous entry read `adrenometal-cc0a4e8-nx789j.patch` as if it were the file it edits. It is not: it carries the removed lines beside the added ones, and both revisions of `clientDevice` were parsed together. Three of the thirteen requirements it reported no longer exist in either revision's result, and the count was wrong.
+
+Filtering to context and added lines gives the honest list:
+
+```
+candidate 0  m2v
+candidate 1  as given
+candidate 2  com.apple.metal/m2v
+candidate 3  m2v
+pack                       NativeAdrenoMetal.m2vpack
+imported once per cache    True
+imported by the compositor True
+fallback sets optional     1
+names why it is nil        no-cachedir, no-device
+7 decision(s) read, 0 missing
+```
+
+The second correction is about the other column. `recorded` counted a name written into a document as a consumer of it, so documenting a requirement made it look implemented. Restricted to code, and excluding the judges themselves, which name variables in order to look for them:
+
+```
+12 requirement(s), 12 not recorded in this tree
+```
+
+Zero, not eight. Nothing in this tree consumes any of them, which is what the first version of the table should have said.
+
+The cache order is worth reading as a decision rather than a list. Index 1 is the shared shader cache directory and takes no `m2v` suffix, because it is already Metal's directory; index 2 gets `com.apple.metal/m2v` inside the per-user cache, because a sandboxed process may be allowed to write there when nothing else is writable; index 0 is the shared read-write path that needs uid 501, a sandbox probe for `file-write-create`, and a writability test before it is tried at all. The loop tries them in order and takes the first that both makes its directory and accepts a write.
+
+Two things follow that are easy to miss. The pack is imported once per cache directory, marked by an `imported` file created with `O_CREAT | O_EXCL`, and the compositor imports it immediately while other clients wait for the marker. And a device can exist with no usable cache at all: the fallback sets `METAL2VULKAN_SHADER_CACHE_OPTIONAL=1` and opens anyway, so a failure to write a cache directory is slower, not fatal.
+
+The failure message distinguishes the two reasons, `no-cachedir` and `no-device`, which is why a nil device has a readable cause instead of none.

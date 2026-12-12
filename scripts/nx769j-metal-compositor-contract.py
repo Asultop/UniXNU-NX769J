@@ -17,6 +17,17 @@ SETENV = re.compile(r'setenv\(\s*"([A-Za-z0-9_]+)"\s*,\s*([^,]+?)\s*,\s*[01]\s*\
 PREF = re.compile(r'CFPreferencesSetAppValue\(\s*CFSTR\("([A-Za-z0-9_]+)"\)\s*,\s*([^,]+?)\s*,')
 
 
+def keep(text):
+    """The file a patch would produce: context and added lines, without the removed ones."""
+    out = []
+    for line in text.splitlines():
+        if line.startswith(('---', '+++', '@@', 'diff ', 'index ')):
+            continue
+        if line.startswith('-'):
+            continue
+        out.append(line[1:] if line.startswith('+') else line)
+    return chr(10).join(out)
+
 def body(text):
     """The clientDevice body, found by name and closed by brace counting."""
     at = text.find('static id clientDevice(unsigned port)')
@@ -113,8 +124,9 @@ def contract(text):
     return [(name, value, scope) for (name, scope), value in unique.items()]
 
 
-SEARCH = ('docs', 'package', 'scripts', 'configs', 'dts')
-TEXTS = ('.md', '.py', '.cpp', '.c', '.h', '.mm', '.rs', '.ll', '.toml', '.plist', '.sh', '.dts', '.dtsi')
+SEARCH = ('package', 'scripts', 'configs', 'dts')
+# Code, not prose: a name written into a document is a note about the requirement, not a consumer of it.
+TEXTS = ('.py', '.cpp', '.c', '.h', '.mm', '.rs', '.ll', '.plist', '.sh', '.dts', '.dtsi', '.toml')
 
 
 def recorded(name, tree):
@@ -130,7 +142,11 @@ def recorded(name, tree):
             try:
                 if path.stat().st_size > 2_000_000:
                     continue
-                if name in path.read_text(encoding='utf-8', errors='ignore'):
+                text = path.read_text(encoding='utf-8', errors='ignore')
+                # A judge is an instrument, not a consumer: it names variables in order to look for them.
+                if '--selftest' in text and path.suffix == '.py':
+                    continue
+                if name in text:
                     found.append(str(path.relative_to(tree)))
             except OSError:
                 continue
@@ -169,7 +185,7 @@ def main(argv):
     if args.selftest:
         selftest()
         return 0
-    rows = contract(PATCH.read_text(encoding='utf-8', errors='replace'))
+    rows = contract(keep(PATCH.read_text(encoding='utf-8', errors='replace')))
     missing = 0
     for name, value, scope in rows:
         plain = name.replace(' (preference)', '')
