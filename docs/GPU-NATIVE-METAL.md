@@ -1714,3 +1714,24 @@ flag is read in 0 place(s) outside its own definition and test
 So the documented refusal does not exist in code. A caller reading the flag today would be the first one, and in the portrait case it would be told rows are fine when they are not.
 
 A half turn is a different shape and the flag gets it right: stepping x walks the stored row backwards, so a row is still one run, only reversed, and a copy with reversal works. That is why the reference distinguishes ascending, descending and strided rather than testing contiguity one way only.
+## The guard that covers the cases the flag misses
+
+The measurement gives a condition instead of an opinion: rows are unsafe whenever a quarter turn makes stepping x walk the stored image. Written as code it is one line, and it needs the width because a single-texel row has no steps to interrupt:
+
+```
+pub fn row_access_unsafe(rotation: u8, width: u32) -> bool {
+    is_quarter_turn(rotation) && width > 1
+}
+```
+
+Checked against the mapping over five shapes and all four rotations, twenty combinations:
+
+```
+proposed guard vs measurement: 0 disagreements
+```
+
+including the two the flag misses and the half turn both call safe. The one shape that needed care is 1x1, where a quarter turn is a no-op: the guard excludes it, and the first version of the guard that did not exclude it disagreed with the measurement on three rotations.
+
+The flag itself is left alone. It answers a narrower question, whether the pitch covers a logical row, and changing its meaning in place would quietly change a published field. What the caller needs is a different predicate, named for what it decides.
+
+Nothing consumes either predicate yet, so this stays a specification until the frontend that copies rows is written.
