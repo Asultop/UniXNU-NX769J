@@ -1371,3 +1371,27 @@ shaders/rotate_surface.ll                     348 line(s) 3 create 0 amend  glue
 So the honest reading of the earlier table changes: rotation is 1293 lines of the right material in an order that does not compile, and the shader is three creations spliced together, which is why it is flagged. Both stay in the tree because they are the best material there is, and neither counts as a bundle file until it builds.
 
 The compile step is now part of the report: --present builds every Rust file the repository has and says which do not.
+## The rotation file was three copies, and now it parses
+
+The compile error said the header appeared twice. Counting the copies said three:
+
+```
+copies start at [22, 444, 866]
+copy 1 lines 422 sha f7a07a466b7b
+copy 2 lines 422 sha f7a07a466b7b
+copy 3 lines 412 sha 01a7e5a32aea
+a==b True b==c False
+```
+
+The first two are identical and the third is the same module with its import block missing, so the longest copy is the whole file. scripts/nx769j-metal-repair.py does both repairs: it drops the repeated header blocks, then keeps the longest copy of a module and says how many it found.
+
+```
+copies found 3 kept lines 422
+rustc ... NativeMetalRotation.rs
+error: environment variable NMB_ROTATE_AIR not defined at compile time
+error[E0432]: unresolved import crate::library
+```
+
+Both remaining errors are about what the file needs, not what it says. Parsing succeeds, which is the first time that can be said about a file from this import: the header and the copies were the syntax problem, and what is left is the AIR blob path and the metal2vulkan module tree.
+
+So the honest level moves from material to parses: 422 lines, one copy, no duplicate items, two dependencies unresolved.
