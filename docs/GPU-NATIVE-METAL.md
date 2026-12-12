@@ -2090,3 +2090,23 @@ triple version matches this target failed 26.0.0, this target is 16.5
 They stay red on purpose. The file cannot match this target until the kernel is compiled with a 16.5 toolchain, and pretending otherwise by relaxing the row would remove the only reminder that the shader is borrowed.
 
 What the row cannot tell: whether the borrowed AIR actually runs on this driver. That needs the device, which is the same power cycle everything else waits for.
+## The shader was read, not remembered
+
+The reference implementation in Python was written from this IR, so comparing the two proves nothing on its own: they agree because the same person wrote both from the same reading. What changes that is reading the IR as a file and running it. The judge does that, evaluating the loads, compares, selects and products in the order the file states them:
+
+```
+8  x4   rot 1 store agree
+8  x4   rot 1 load  agree
+8  x4   rot 2 store agree
+8  x4   rot 2 load  agree
+...
+24 combination(s), 0 disagree
+```
+
+Twenty-four combinations: three shapes, four rotations, both directions. Each one also checks the two word indices, with a word per texel of two, a stored stride of thirteen and a plane offset of five, so the products in the file are exercised rather than reduced to the identity. That part is independent of the reference: the formula comes from the parameter contract, not from the Python.
+
+The comparison only has teeth if it can fail, so the fixtures tamper with the file itself: swapping the operands of the rotation-3 select and of the rotation-2 select each produce disagreements in exactly the rotation that was changed. The rotation-1 select is deliberately not on that list, and the reason is instructive: for a store its two operands hold the same value, so swapping them changes nothing. A fixture built on it would have looked like proof and proven nothing.
+
+Two facts about the IR that the reading confirms rather than assumes. First, rotation 4 is not symmetric: its stored column is y when loading and the mirror of y when storing, while the reference carries the same asymmetry. That is the borrowed kernel's behaviour, not a slip in either direction. Second, the word loop is a separate basic block guarded by words-per-texel greater than one, so a one-word format never touches the second load and store.
+
+What this still cannot say: whether the AIR this machine cannot compile runs on the Adreno 750. The arithmetic is checked; the target is not.
