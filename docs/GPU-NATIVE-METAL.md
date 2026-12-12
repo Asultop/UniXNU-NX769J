@@ -2418,3 +2418,36 @@ Two things about the check itself were wrong first. The programmer was reported 
 The second was an assertion that measured the wrong thing: it required every checklist entry to be three characters long, when the entries are sentences. A check that passes for the wrong reason and fails for the wrong reason in the same line is worth naming, because the fix is not a threshold, it is asking what the entry is.
 
 The observation checklist is the part that decides when items three and four are done, and it asks for more than a keypress: the side keys have to reach iOS as an HID report rather than a GPIO edge, and the battery has to agree with the Android-side decode within one step while no power-supply node reports an error. A lock screen that changes state is not enough on its own.
+## The phone is already in EDL, and that is not the same as reachable
+
+The port list answers a question the earlier rounds could only assume:
+
+```
+COM10  USB VID:PID=05C6:9008 SER= LOCATION=1-2.2
+adb devices: (empty)
+```
+
+`05C6:9008` is the Qualcomm download port, so the phone is sitting in EDL right now, not booted into Android. That is why every adb command in the last rounds returned nothing, and it is a different fact from the one it looks like: the phone is in the state the flash needs, and still silent.
+
+Listening for fifteen seconds produced no HELLO. Sending Sahara `RESET` and listening for twenty-five more produced none either, and the port did not detach, so the phone is exactly where it was. The rule recorded earlier holds and now has a measurement behind it: one HELLO exists per power state, it was consumed, and neither waiting nor a host-side reset creates another.
+
+```
+sent reset
+no hello within 25 second(s)
+```
+
+So the remaining action is unchanged and now precise: a physical power cycle, then listen, and nothing else will do it. The host side is finished and checked:
+
+```
+pyserial is installed                ok   3 port(s)
+COM10 is enumerated                  ok   COM8, COM9, COM10
+it is a Qualcomm download port       ok   USB VID:PID=05C6:9008 SER= LOCATION=1-2.2
+the programmer is readable           ok   1553396 bytes
+it is a 32-bit little-endian ELF     ok   32-bit le
+its hash is pinned here              ok   01e4f38fd9ffff20
+6 check(s), 0 gap(s)
+```
+
+The programmer is identified from its own header rather than its filename, because the file is chosen by a path that a tool wrote: an ELF magic, a 32-bit class and little-endian byte order are what the Sahara client needs to serve it, and the hash is what makes a second attempt comparable to the first.
+
+The judge reports the port and the port type separately for the same reason: a serial port at that name that is not `05C6:9008` would be a Bluetooth link, and treating it as a download port would produce a handshake timeout that looks like a dead phone.
