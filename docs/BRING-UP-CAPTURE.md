@@ -204,3 +204,31 @@ The consequence is that the vendor programmer cannot be driven to success from a
 here: it needs an enumeration it does not get. A tool that owns the whole download
 sequence is the shorter path, with the target pinned: boot_a, physical partition 4, start
 sector 112006, 24576 sectors.
+
+### The receive path into the device is dead, not slow
+
+Four different writes produced the same sixteen bytes:
+
+```
+newline               1 byte   -> (4, 16, 13, 1)
+sahara hello request 12 bytes  -> (4, 16, 13, 1)
+sahara done request  12 bytes  -> (4, 16, 13, 1)
+firehose nop        65 bytes   -> (4, 16, 13, 1)
+```
+
+A device that parses nothing answers nothing specific, so this is not a protocol mismatch
+to work around: the four words are an end-of-transfer acknowledgement for image 13 and the
+device repeats them regardless of what arrives. The driver accepts the writes, so the loss
+is on the device side.
+
+That also revises an earlier reading. A programmer run that reported success did so against
+this same acknowledgement, so the upload may never have happened; the only state that counts
+is a device that has just enumerated.
+
+Re-enumerating without touching the cable needs the device node restarted, which needs
+elevation - the attempt here failed with a CIM error rather than doing anything:
+
+```
+Disable-PnpDevice -InstanceId 'USB\VID_05C6&PID_9008\7&2E3FCB7B&0&2' -Confirm:$false
+Enable-PnpDevice  -InstanceId 'USB\VID_05C6&PID_9008\7&2E3FCB7B&0&2' -Confirm:$false
+```
