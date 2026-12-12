@@ -566,6 +566,21 @@ anything. It is recorded because it is a difference from the catalog that a
 comparison can prove, and because the next reader of that table deserves to know
 which entry is the span.
 
+**The audit only ran one way.** Walking the pinned hw_init asks what the port does about
+each write the driver makes; it cannot see a register the port writes and the driver never
+touches. That direction is a check now. It reports three registers: CP_APERTURE_CNTL_HOST,
+GPU_GMU_AO_GMU_CGC_DELAY_CNTL and GPU_GMU_AO_GMU_CGC_HYST_CNTL.
+
+Two of the three are accounted for outside the check. The clock-gating pair is a catalog
+table (a6xx_catalog.c:504-505) applied later, not a gpu_write, and the check only looks for
+writes and tables; its name-search fallback does not survive the loop over files, so those two
+are still listed. That is a defect in the check and it is written here rather than papered
+over: the number this run prints is three, and the number that is really unexplained is one.
+
+The one is CP_APERTURE_CNTL_HOST, written once per pipe as pipe << 12 and then set back to
+zero. The pinned driver never writes it and the last write leaves the reset value, so the
+sequence most likely does nothing - which is a reason to remove it, not to keep it.
+
 **A word that was never a verdict.** The report used to print "offending opcode 48" when
 CP_SQE_STAT_DATA happened to read 0x48 with selector 1. Linux has the same pair of reads and
 calls the result a *possible* opcode, which is the whole difference: 0x48 is also the opcode of
