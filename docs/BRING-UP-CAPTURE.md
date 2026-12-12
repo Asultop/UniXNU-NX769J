@@ -317,3 +317,31 @@ So writing the image now would most likely leave a phone that does not start. Th
 the panels exist, but this device state cannot reproduce them: either the phone was unlocked
 when they were taken, or the image was signed differently then. Unlocking is supported
 (ro.oem_unlock_supported = 1) and costs a data wipe.
+
+## What the backup proves, and which partition the image is for
+
+The backup was checked against the device rather than trusted because the copy completed:
+
+```
+dd if=/dev/block/by-name/boot_b bs=1M | sha256sum
+ed207321139883dfcfae36a7f0b56ec2be8050ebef9984e0f38aa1c411a9ae91  -
+```
+
+That is the same hash as the pulled file, so the copy is faithful and the same command in
+reverse is a real restore path.
+
+The image header settles the target:
+
+```
+boot-shot.img     414e44524f494421  ANDROID!, version 1 header
+boot_a / boot_b   100663296 bytes, the image size
+uefi_a / uefi_b   6291456 bytes, a firmware volume, not this image
+```
+
+So the partition is boot, and on the active slot that is boot_b. The two uefi partitions are
+six mebibytes of firmware volume and cannot hold a 96 MiB boot image, which rules out the
+reading that this image replaces the UEFI firmware directly.
+
+Unlocking is not yet possible either: ro.oem_unlock_supported is 1, but
+settings get global oem_unlock_allowed returns null, so the developer option has never been
+switched on and a flashing unlock request would be refused before it started.
