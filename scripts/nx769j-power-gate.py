@@ -30,6 +30,8 @@ CHECKS = [
     ('keys baseline', ['nx769j-keys-baseline.py', '--selftest']),
     ('keys pins', ['nx769j-keys-pins.py', '--selftest']),
     ('image markers', ['nx769j-image-markers.py', '--selftest']),
+    ('console read', ['nx769j-console-read.py', '--selftest']),
+    ('shot probe', ['nx769j-shot-probe.py', '--selftest']),
     ('metalfront plan', ['nx769j-metalfront-plan.py', '--selftest']),
     ('cpinit words', ['nx769j-cpinit-words.py', '--selftest']),
     ('aperture', ['nx769j-aperture.py', '--selftest']),

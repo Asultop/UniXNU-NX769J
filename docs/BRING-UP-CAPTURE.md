@@ -9,6 +9,34 @@ python scripts/nx769j-capture.py --port COM7 --out out/capture-<stamp>
 python scripts/nx769j-capture.py --selftest
 ```
 
+## The device enumerates and cannot be driven
+
+Enumerating is not the same as running. The console gadget is present with status OK, and
+every operation below the enumeration fails:
+
+```
+CreateFile on COM7                     ok
+EscapeCommFunction(SETDTR)             failed, error 31
+read for 12 s                          0 byte(s)
+write "NX769J SHOT1 0badc0de"          failed, 0 of 22 byte(s), one second per write
+devices with VID 05C6 or 18D1          none
+```
+
+A working console answers a write immediately - earlier captures write the request line and
+read the record stream in the same second - so a write that does not complete says the
+endpoint is not being drained. The read says nothing is being produced. The DTR failure
+says the control endpoint is not answering either. Strings and descriptors were built by a
+kernel that then stopped servicing the device, which is what the stall at the command
+processor looks like from this side.
+
+Scripts/nx769j-shot-probe.py performs that exchange: it writes the request line, waits for
+the token, and reports one line. Its verdict distinguishes an answer from silence, and its
+selftest pins both, along with a token from someone else.
+
+No reboot request can be delivered through a data path that does not drain, so the board
+has to be power cycled by hand. That is a measured conclusion rather than an assumption:
+the console is reachable and its endpoints are dead.
+
 ## The port opens; the phone is not printing
 
 The console port failing to open was read for many rounds as a dead link that needed a
