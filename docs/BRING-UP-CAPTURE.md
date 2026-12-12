@@ -180,3 +180,27 @@ handled, which a single captured name could not do.
 
 The enumerator prints the hardware identity beside the name, so the log shows the download
 interface rather than a number that could belong to anything.
+
+## Three download states, told apart by reading the port
+
+The vendor programmer kept reporting a failure that could mean three different things,
+so the port was read directly instead of through it:
+
+```
+idle 2 s                0 bytes     the device does not speak first
+ready packet            16 bytes    a canned reply: (4, 16, 13, 1)
+line toggles            0 bytes     DTR and RTS both work, and nothing follows
+```
+
+The reply is identical for two completely different writes, so it is canned rather than
+parsed. Its first word is the packet command, which makes it a device message and not an
+echo of what was sent.
+
+That rules out the reading that mattered: the device is not waiting for a hello to be
+collected, because it never sends one in this state. Only a replug produces a fresh hello,
+and since both modem-line toggles succeed, the limit is on the device side.
+
+The consequence is that the vendor programmer cannot be driven to success from a script
+here: it needs an enumeration it does not get. A tool that owns the whole download
+sequence is the shorter path, with the target pinned: boot_a, physical partition 4, start
+sector 112006, 24576 sectors.
