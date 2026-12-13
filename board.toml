@@ -31,10 +31,9 @@ kit = "nx769j"
 "ios-27.0.1-24A446" = "nx769j_ios27_defconfig"
 "ios-16.5-20F66" = "nx769j_defconfig"
 
-# The initial ARM64e kernel brings up the CPU, interrupt controller and USB
-# console before any storage driver is allowed to attach.
+# The ARM64e diagnostic uses the ShengUfs transport without publishing disks.
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs"]
 
 [kernel]
 defconfig = "nx769j_ios27_defconfig"
@@ -53,7 +52,11 @@ archives = [
   "build-libpthread-kernel.py",
   "build-nx769j-cdc.py",
   "build-nx769j-fileset-reference.py",
+  "build-nx769j-sheng-ufs.py",
 ]
+
+[kernel.embedded_components]
+ShengUfs = "build-nx769j-sheng-ufs.py"
 
 [os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
@@ -272,6 +275,7 @@ kernel_args = [
   "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic",
   "use_contiguous_hint=0", "cpus=1", "nx769j-cdc=1", "nx769j-cdc-wd=1", "nx769j-cdc-early=1",
   "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
+  "nx769j-ufs-ro=1",
 ]
 
 [payload.adt]

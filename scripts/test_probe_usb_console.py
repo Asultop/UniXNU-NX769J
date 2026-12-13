@@ -102,6 +102,23 @@ class BootProgressTest(unittest.TestCase):
                 stream.console(b'X' * 20000)
                 self.assertLessEqual(len(stream.progress.tail), 1024)
 
+    def test_read_only_ufs_samples_are_not_publication(self):
+        samples = ['begin', 'HC cap=12', 'SMMU slot=106 bank=69', 'LUN0 last=124002303 bytes=4096 power=11',
+                   'unixnu first=115613440 last=124002047', 'manifest lba=115613440 sha256=' + '1' * 64,
+                   'SHNGROOT status=0 windows=2 objects=2 bytes=8423211008',
+                   'OS lba=115634373 sha256=' + '2' * 64, 'SystemOS lba=116991705 sha256=' + '3' * 64,
+                   'complete commands=9']
+        records = ['NX769J UFS RO ' + entry for entry in samples]
+        raw = ''.join(f'[ 34.1] {line}\r\n{line}\n' for line in records).encode()
+        raw = raw.replace(b'sha256=', b'sha25\r\nNX769J WD ACK 1234abcd\r\n6=')
+        for size in (1, 51, len(raw)):
+            stream = ObserverText()
+            for i in range(0, len(raw), size):
+                stream.console(raw[i:i+size])
+            self.assertEqual(list(stream.progress.events.values()), records)
+            self.assertFalse(stream.progress.ready)
+            self.assertIsNone(stream.progress.requested_uuid)
+
     def test_ufs_publication_and_mount_are_separate_checkpoints(self):
         system = '556915A0-5005-4DE5-B3E4-6B489DBB4C1A'
         os = '97A3EB1A-5218-4936-BC85-9574EC2C8CC9'

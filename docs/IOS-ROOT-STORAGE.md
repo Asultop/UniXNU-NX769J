@@ -40,10 +40,38 @@ The read sampled the partition. Preserve and verify a full 34,359,738,368-byte
 backup before replacing it. The 8,423,211,008-byte 20F66 image covers only
 its declared windows and tables. Keep Android `userdata` outside every range.
 
-For the next test, check read-only UFS capacity, GPT and the manifest against
-these measurements over CDC. Verify both decrypted D94AP windows against the
-[profile](../os-profiles/ios-27.0.1-24A446/profile.toml) and generate matching
-root policies before installation. Keep logs on USB and persistence disabled.
+### ARM64e read-only UFS on NX769J
+
+`ufs01` runs `nx769j-ufs-ro=1` after `vfsinit()` on DEVELOPMENT kernels.
+It uses one polled DMA slot and checks every UPIU before submission. It
+allows LUN 0 reads of GPT sectors 1 and 2 and the measured `unixnu` extent,
+one 4096-byte sector at a time. A power query and device wake can change
+controller state. The probe issues no media writes. It does not publish disks.
+
+Set `SHENG_UFS_SOURCE` to the resolved ShengUfs checkout and run
+`python scripts/test_nx769j_ufs.py` before building. The tested catalog
+revision was `8f7ea0f20edef952a62233275c2e1ac659f281e2`. A 4096-byte GPT
+scratch buffer kept native `__DATA` below the retained Libm segment.
+All eleven QEMU entry checks and both menu paths passed. The complete
+`boot_a` readback matched the tested image, SHA-256
+`6b66a1599225332324e01e535eee3a7080fc556ee831241da9a02ea729f3b355`.
+
+The 24A446 kernel completed ten commands. SMMU slot 106 used bank 70.
+LUN 0 ended at LBA 124002303. The GPT placed `unixnu` at 115613440 through
+124002047 inclusive. The following samples matched the earlier EDL reads.
+
+| 20F66 sample | LBA | SHA-256 |
+| --- | ---: | --- |
+| Manifest | 115613440 | `19b877cd517c9281e524052a9f448f8328d3ba9c149fac135217f2e1ddf7669f` |
+| OS | 115634373 | `0ff51f7444eca78f2f236a14989b85f5b2c352a30991c71c9347dc1c853224cf` |
+| SystemOS | 116991705 | `bded4d650cd35fb3ef8a63f43c815fe4f88ef9cb75298d0ea0b1ec61bef7085a` |
+
+`out/ios27/ufs01/boot.cdc` contains 32,484 bytes, SHA-256
+`5b50830c49f68e6bbb7138adde63668ee6aa93b9553f4bce7f94b990d1eed678`.
+XNU timed out waiting for the D94AP OS UUID. The observer sent the 21st
+ACK after panic. With FEED stopped, USB 1-2.2 returned from `1209:316d`
+to `05c6:9008` in 15.460 s. No panel capture, key, touch or GPU result
+was recorded on this run. Keep persistence off during root bring-up.
 
 ## Other device reports
 

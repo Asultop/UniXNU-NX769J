@@ -5,3 +5,4 @@ nx769j-stack-alignment.patch
 nx769j-dyld-pager.patch
 nx769j-fileset-interfaces.patch
 nx769j-cdc.patch
+nx769j-storage.patch
