@@ -227,6 +227,20 @@ not additional events. A loader geometry line alone is not a display test.
    During a long boot the observer returns to 9008 when the feed budget ends.
    A timeout is not an acknowledged CDC-EDL command.
 
+### First D94AP CPU presentation
+
+On the same phone, ram05 reached client open but `backboardd` exited with
+signal 10 in a vImage vector load. ram06 changed only the RT and write-combine
+RAM attributes, following UniXNU-sheng 639d6a0. At 144.166 s XNU accepted
+the first swap. The first three logged copies each transferred 11,070,720
+bytes. The third retirement reported `copies=3 blanks=0 errors=0`. Neither
+UI service exited during this capture. This verifies a CPU transfer, not
+panel content, hardware vsync or GPU acceleration.
+
+`out/ios27/ram06/boot.cdc` contains 193,271 bytes and 51 watchdog ACKs.
+The last key sample reported 4,000 polls, no faults and no edges. Stopping
+FEED returned COM10 on USB 1-2.2 after 15.463 s. No GO was sent.
+
 ## Phone evidence
 
 These local runs used the normal dual-boot image. Each changed image had
@@ -321,8 +335,8 @@ panic(cpu 0 caller 0xfffffff007c20478): image4 interface not available @kern_tru
 ```
 
 This diagnostic kernel contains no IPSW drivers. The Image4 interface was
-absent when `trust_cache_init` ran. The system root, user space, UFS, touch,
-physical keys, iOS display, SMP and GPU remain unverified on 24A446.
+absent when `trust_cache_init` ran. That native-only test did not cover the system root, user space, UFS,
+touch, physical keys, iOS display, SMP or GPU.
 
 | Local artifact | SHA-256 |
 | --- | --- |
