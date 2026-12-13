@@ -180,7 +180,8 @@ qcReplay(id<MTLDevice> dev, id<MTLCommandQueue> queue, int fd, const char *prefi
 		[enc setFragmentTexture:astc atIndex:3];
 		[enc setFragmentTexture:grey atIndex:9];
 		[enc setFragmentSamplerState:sampler atIndex:0];
-		static const uint16_t indices[6] = { 0, 1, 2, 2, 1, 3 };
+		/* Vertices run clockwise from the top left. Share the 0-2 diagonal. */
+		static const uint16_t indices[6] = { 0, 1, 2, 2, 3, 0 };
 		id<MTLBuffer> ib = [dev newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
 		if (!ib) QC_FAIL("%s indices", name);
 		[enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ib
