@@ -94,6 +94,35 @@ budget. This ends the test boot. Allow more time with `--seconds` for a
 longer run. Do not combine this mode with `--watchdog-acks`. Exit status 1
 can mean XNU failed even when the recovery check passed.
 
+### Distinguish process failures from a kernel panic
+
+The 24A446 DEVELOPMENT build with `nx769j-cdc-early=1` prints exit status
+and reason for PIDs 1 to 64. It skips exec shadow tasks. When the current
+64-bit init task exits, the log includes its image addresses, shared cache
+slide and up to 16 user frames. Use the binaries from the same build. Keep
+raw captures local. The live probe and offline parser remove interleaved
+watchdog replies before interpreting complete lines.
+
+On December 14, 2026, `ram02` mounted the OS, SystemOS and volatile OwnerData.
+`tzinit`, `launchd_cache_loader` and `init_exclavekit` exited normally.
+PID 1 aborted. Frame 8 returned to the call site of `_os_lockdown_mode_enabled`.
+The 24A446 library reads `security.mac.lockdown_mode_state_public`. The
+`ram03` kernel exposes the existing state under that read-only name. It
+does not change the state or the original interface.
+
+`ram03` reported `Early boot complete. Continuing system boot.` and no kernel
+panic during capture. SpringBoard PID 30 exited with reason `2/0x5`. Nine
+SpringBoard PIDs appeared. There were 283 kqworkloop warnings. A process
+start is not a presented frame. Display, HID and GPU remain unverified.
+
+| Boot | CDC bytes | ACKs | Same-path 9008 return |
+| --- | ---: | ---: | --- |
+| ram02 | 114918 | 23 | 0.466 s after CDC-EDL GO following the panic |
+| ram03 | 253483 | 46 | 15.474 s after the last ACK, no GO |
+
+`ram03` full `boot_a` readback SHA-256: `550c9a0511b9929abd6f0180c288d78501753c1d8b4e04a90d80a45dcfcd341b`.
+Raw CDC SHA-256: `2f751bc2eb4f991f2328aea1f906e5f6d294c03e54442307b1006b3cc030acae`.
+
 ### Check the two watchdog intervals
 
 ```sh

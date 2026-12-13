@@ -155,6 +155,27 @@ class BootProgressTest(unittest.TestCase):
         stream.console(b'tzinit: Last resort force_system_dataset() failed: Read-only file system\n')
         self.assertEqual(stream.progress.last, 'tzinit: read-only Data')
 
+    def test_boot_exits_are_bounded_and_distinct_from_task_announcements(self):
+        lines = [b'Cache sent to launchd successfully',
+                 b'NX769J exit pid=25 name=init_exclavekit status=0x0 reason=0/0x0',
+                 b'NX769J exit pid=1 name=launchd status=0x6 reason=2/0x6',
+                 b'NX769J init images err=0 main=0x1234 dyld=0x5678 cache=0x9abc slide=0x0 frames=1 bt_err=0',
+                 b'NX769J init frame 0 pc=0xabcd']
+        raw = b'\r\n'.join(lines * 2) + b'\r\n'
+        raw = raw.replace(b'exclavekit', b'exclave\r\nNX769J WD ACK eeee0000\r\nkit')
+        for size in (1, 15, len(raw)):
+            messages = []
+            stream = ObserverText(messages.append)
+            stream.console(b'NX769J exit pid=1 name=init status=0x0 reason=0/0x0\n')
+            stream.console(b'[Event: init-exclavekit] Doing boot task\n' +
+                           lines[1].replace(b'pid=25', b'pid=65') + b'\nNX769J init frame 16 pc=0x1\n')
+            self.assertFalse(messages)
+            for pos in range(0, len(raw), size):
+                stream.console(raw[pos:pos+size])
+            self.assertEqual(messages, ['XNU: cache sent to launchd'] + ['XNU: ' + x.decode() for x in lines[1:]])
+            stream.console(b'Early boot complete. Continuing system boot.\n')
+            self.assertEqual(stream.progress.last, 'launchd early boot complete')
+
     def test_apfs_mount_and_binding_do_not_imply_launch(self):
         first = 'apfs_log_op_with_proc:3279: disk3s1 mount-complete volume Rave24A446.D94OS, requested by: kernel_task'
         events = ['NX769J root binding OS dev=1000005 valid=1', 'NX769J root device SystemOS /dev/disk1s1',

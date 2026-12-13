@@ -1,0 +1,58 @@
+Report early task status and the current init task stack before critical exit.
+
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1961,6 +1961,43 @@
+ #endif /* (DEVELOPMENT || DEBUG) && CONFIG_COREDUMP */
+ }
+ 
++#if DEVELOPMENT || DEBUG
++/* Called before the normal coredump and panic, while this task can still fault. */
++static void
++nx769j_boot_exit(proc_t p, int rv)
++{
++	pid_t pid = proc_getpid(p);
++	int early = 0;
++	if (pid < 1 || pid > 64 || proc_is_shadow(p) ||
++	    !PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) || early != 1) {
++		return;
++	}
++	os_reason_t reason = p->p_exit_reason;
++	printf("NX769J exit pid=%d name=%.31s status=0x%x reason=%u/0x%llx\n",
++	    pid, p->p_name, rv, reason ? (unsigned)reason->osr_namespace : 0,
++	    reason ? (unsigned long long)reason->osr_code : 0ULL);
++	if (p != initproc || p != current_proc() || proc_task(p) != current_task() || !task_get_64bit_addr(current_task())) {
++		return;
++	}
++
++	uintptr_t frames[16];
++	struct backtrace_user_info bt = BTUINFO_INIT;
++	unsigned count = backtrace_user(frames, 16, NULL, &bt);
++	struct user64_dyld_all_image_infos infos = {};
++	struct user64_dyld_image_info first = {};
++	int err = copyin(task_get_all_image_info_addr(current_task()), &infos, sizeof(infos));
++	if (!err && infos.infoArrayCount && infos.infoArray) {
++		err = copyin(infos.infoArray, &first, sizeof(first));
++	}
++	printf("NX769J init images err=%d main=0x%llx dyld=0x%llx cache=0x%llx slide=0x%llx frames=%u bt_err=%d\n",
++	    err, (unsigned long long)first.imageLoadAddress, (unsigned long long)infos.dyldImageLoadAddress,
++	    (unsigned long long)infos.sharedCacheBaseAddress, (unsigned long long)infos.sharedCacheSlide, count, bt.btui_error);
++	for (unsigned i = 0; i < count; ++i) {
++		printf("NX769J init frame %u pc=0x%llx\n", i, (unsigned long long)frames[i]);
++	}
++}
++#endif
++
+ static void
+ proc_handle_critical_exit(proc_t p, int rv)
+ {
+@@ -2047,6 +2084,9 @@
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
+ 
++#if DEVELOPMENT || DEBUG
++	nx769j_boot_exit(p, rv);
++#endif
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}

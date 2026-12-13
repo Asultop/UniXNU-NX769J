@@ -30,6 +30,9 @@ class KernelProgress:
                        rb'root preparation failed|root publisher stopped at window)\b[ -~]{0,220})')
     diagnostic = re.compile(rb'(UFS ROOT FAILURE|UFS CACHED SNAPSHOT): ([ -~]{1,220})')
     snapshot = re.compile(rb'(stage=[ -~]{1,96} result=[0-9a-fA-F]{8})\s*$')
+    boot_exit = re.compile(rb'NX769J exit pid=([1-9]|[1-5]\d|6[0-4]) name=[\w.+-]{1,31} '
+                           rb'status=0x[0-9a-f]{1,8} reason=\d{1,10}/0x[0-9a-f]{1,16}\r?$')
+    init_trace = re.compile(rb'NX769J init (images|frame (?:1[0-5]|\d)) ([ -~]{1,180})\r?$')
     milestones = (
         (rb'FIPSPOST_KEXT .*: all tests PASSED', 'corecrypto POST passed'),
         (rb'Security policy loaded: AppleImage4 hooks', 'AppleImage4 policy loaded'),
@@ -47,6 +50,8 @@ class KernelProgress:
         (rb'(?:process: launchd:1 |\[1\(launchd\)\] check_np\(|process launchd\[1\] caught )',
          'launchd PID 1 observed'),
         (rb'tzinit: Last resort force_system_dataset\(\) failed: Read-only file system', 'tzinit: read-only Data'),
+        (rb'Cache sent to launchd successfully', 'cache sent to launchd'),
+        (rb'Early boot complete\. Continuing system boot\.', 'launchd early boot complete'),
     )
 
     def __init__(self, report=None):
@@ -114,6 +119,15 @@ class KernelProgress:
                 self._record(('stage', self.diagnostic_title), self.diagnostic_title + ' ' + match[1].decode('ascii'))
             self.diagnostic_title = None
 
+    def _userspace(self, line):
+        if match := self.boot_exit.search(line):
+            # Earlier kernels also printed exec shadow teardown under the same PID.
+            if match[1] == b'1' and b'name=init status=0x0 reason=0/0x0' in match[0]:
+                return
+            self._record(('exit', match[1]), match[0].rstrip().decode('ascii'))
+        if match := self.init_trace.search(line):
+            self._record(('init', match[1]), match[0].rstrip().decode('ascii'))
+
     def observe(self, data):
         lines = (self.tail + data).split(b'\n')
         self.tail = lines.pop()[-1024:]
@@ -132,6 +146,7 @@ class KernelProgress:
                     continue
                 self.in_header = False
             self._storage(line)
+            self._userspace(line)
             for pattern, label in self.milestones:
                 if pattern in self.events:
                     continue
