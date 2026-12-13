@@ -104,7 +104,22 @@ key initialization, the 20F66 system volume, SystemCryptex and RAM OwnerData.
 Two synthetic HID events do not prove physical key or touch delivery.
 Kernel IB fences 4 and 5 completed, but both `nx769j-gpu-ccu=0` and `=1`
 reported `VKTEST: FAIL (4 failures)`. Do not infer user GPU rendering from
-the kernel transfers. Panic and a fully wedged USB controller were not induced.
+the kernel transfers. A fully wedged USB controller was not induced.
+
+### Boot health is separate from USB liveness
+
+The December 13 watchdog, ccu1, gpu-tail, ui, lockscreen and repeat-ui logs
+all contain `AMFI: No PMGR?` at `ConfigurationSettings.cpp:152`. The panic
+console duplicated each character. In gpu-tail another CPU also wrote text
+inside the panic. The last two sessions still acknowledged 38 and 43 feeds,
+returned CRC-checked console frames and accepted a manual EDL request.
+
+`probe-usb-console.py` keeps saving raw bytes and feeding until the capture
+ends, but returns 1 after a board or XNU panic header. Run
+`python scripts/nx769j-milestone.py boot.cdc` to review the first failure.
+The detector inspects at most 1024 bytes starting at the first panic header
+for its reason. It never removes repeated bytes from the capture. Missing a
+panic is still possible if the header was lost or interrupted.
 
 Local artifacts are in `out/cdc-wd-20261213/` and its `ccu1/` directory:
 `verified.json`, `boot.cdc`, `screen.png`, `trial.log` and `ccu1/no-feed.log`.

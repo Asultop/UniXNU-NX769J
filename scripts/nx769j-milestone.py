@@ -13,6 +13,8 @@ import re
 import sys
 from pathlib import Path
 
+from nx769j_cdc_panic import PanicDetector
+
 HERE = Path(__file__).resolve().parent
 RING_POINTERS = re.compile(r"rptr/wptr ([0-9a-f]+)/([0-9a-f]+) shadow ([0-9a-f]+)")
 GAUGE_AUTO = re.compile(r"ppid ([0-9a-f]+) r ([0-9a-f]+)")
@@ -22,7 +24,6 @@ GAUGE_REGISTER = "a0"
 SHOT_FRAME = re.compile(r"NX769J SHOT1 ")
 SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
 POWERUP_COUNT = re.compile(r"pwrup list: (\d+) registers")
-PANIC_LINE = re.compile(r"NX769J panic: ([^\n]+)")
 RING_BASE = re.compile(r"cp ring: base ([0-9a-fA-F]{8})")
 
 
@@ -41,14 +42,12 @@ def verdicts(text):
     # The first milestone is the one every later row assumes: a kernel that hands the
     # boot to userland and stays up. A panic anywhere outranks a UI that appeared before
     # it, so the panic is read first.
-    panic = PANIC_LINE.findall(text)
+    detector = PanicDetector()
+    detector.observe(text.encode('utf-8'))
+    panic = detector.reason()
     userland = text.count("memorystatus_update") + text.count("/System/Library/")
     if panic:
-        why = panic[-1].strip()
-        if "No PMGR" in text:
-            why += (" - AMFI's PMGR latch at ConfigurationSettings.cpp:152: "
-                    "this kernel does not carry the latch patch")
-        out.append(("first light", "FAIL", "the boot panicked: " + why))
+        out.append(("first light", "FAIL", "the boot panicked: " + panic))
     elif userland:
         out.append(("first light", "PASS",
                     "kernel handed over and userland ran (%d userland line(s))" % userland))
@@ -253,6 +252,10 @@ def selftest():
     named = "NX769J panic: cdc=0x906" + chr(10) + chr(10) + '"AMFI: No PMGR?\n" @ConfigurationSettings.cpp:152'
     why = [w for name, state, w in verdicts(named) if name == "first light"][0]
     assert "PMGR latch" in why, why
+    native = 'panic(cpu 7 caller 0xffff): "AMFI: No PMGR?"'
+    for header in (native, ''.join(c * 2 for c in native)):
+        _, state, why = verdicts('memorystatus_update\n' + header)[0]
+        assert state == 'FAIL' and 'No PMGR?' in why, (state, why)
     rows = {name: state for name, state, _why in verdicts(FULL)}
     assert rows["cdc frames"] == "PASS", rows
     assert rows["side keys"] == "PASS", rows

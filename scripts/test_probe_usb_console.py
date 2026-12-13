@@ -6,7 +6,28 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from nx769j_cdc_panic import PanicDetector
 from nx769j_cdc_watchdog import HostWatchdog
+
+
+class PanicTest(unittest.TestCase):
+    def test_split_headers_and_bounded_context(self):
+        native = 'panic(cpu 7 caller 0xffff): "AMFI: No PMGR?"'
+        doubled = ''.join(c * 2 for c in native)
+        for line in (native, doubled, doubled.replace('00xx', '00xxother cpu\r\n'),
+                     'NX769J panic: cdc=921\r\nAMFI: No PMGR?'):
+            detector = PanicDetector()
+            self.assertFalse(detector.observe(b'panic log ' * 10000))
+            self.assertEqual(sum(detector.observe(bytes([c])) for c in line.encode()), 1)
+            self.assertFalse(detector.observe(b'x' * 100000))
+            self.assertLessEqual(len(detector.context), 1024)
+            self.assertIn('No PMGR?', detector.reason())
+
+    def test_only_decode_complete_pairs(self):
+        line = 'panic(cpu 0 caller 0xffff): address 0x11223344'
+        detector = PanicDetector()
+        detector.observe(''.join(c * 2 for c in line).encode() + b'\r\n')
+        self.assertEqual(detector.reason(), line)
 
 
 class HeartbeatTest(unittest.TestCase):
@@ -127,6 +148,9 @@ class MarkerCaptureTest(unittest.TestCase):
         port = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM12')
         marker = b'NX769J XNU 20F66 kernel_bootstrap_thread irqs on'
         cases = [([b'noise\x00', marker[:8], marker[8:18], marker[18:], b'\r\npanic'], 0),
+                 ([marker, b'panic(c', b'pu 7 caller ', b'more data'], 1),
+                 ([marker, b'ppaan', b'niicc((ccppuu  77', b'after panic'], 1),
+                 ([b'NX769J pani', b'c: test', marker], 1),
                  ([marker[:-1]], 1), ([b'other device output'], 1), ([], 1)]
         with patch.dict(capture.__globals__, usb_ports=lambda: [port]), patch.object(serial, 'Serial') as opened:
             opened.return_value.in_waiting = 1024

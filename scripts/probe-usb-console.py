@@ -10,6 +10,7 @@ from pathlib import Path
 import serial
 from serial.tools import list_ports
 
+from nx769j_cdc_panic import PanicDetector
 from nx769j_cdc_watchdog import HostWatchdog
 from nx769j_console_port import CDC, is_console
 
@@ -66,6 +67,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     count = 0
     tail = b''
     found_marker = False
+    panic = PanicDetector()
     wd = HostWatchdog(reader, report) if watchdog else None
     with reader, output.open('xb') as log:
         report(f'Opened {port}. Saving bytes to {output}')
@@ -85,6 +87,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                 if not count:
                     report('Received first bytes.')
                 count += len(data)
+                if panic.observe(data):
+                    report('XNU panic detected. Continuing raw capture until the deadline.')
                 if require_xnu_marker and not found_marker:
                     block = tail + data
                     found_marker = XNU_MARKER in block
@@ -98,6 +102,9 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     report(str(error))
                     return 1
     report(f'Captured {count} bytes from one attachment.')
+    if panic.context:
+        report(f'Boot failed: {panic.reason()}')
+        return 1
     if wd and (not wd.count or wd.pending):
         report('Incomplete watchdog exchange.')
         return 1
