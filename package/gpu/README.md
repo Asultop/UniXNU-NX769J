@@ -256,6 +256,50 @@ The device logged six unanswered capability queries, including `gpuCoreCount` an
 `maxComputeThreadgroupMemory`. Blit does not validate those answers, Metal shader dispatch,
 IOSurface rendering, compositor use or presentation. Keep the compositor off the client list.
 
+## Metal AIR and IOSurface on 20F66 (2026-12-13)
+
+Set `NX769J_METAL_PROBE=air` in the blit recipe. This mode uses the already loaded AdrenoMetal
+bridge and its embedded `runtime_examples` fixture. It does not require the Apple MSL compiler.
+The blit runs first. The client then translates `scale_and_offset`, `colored_vertex` and
+`colored_fragment` through metal2vulkan. It checks the following results after completion:
+
+| Stage | Device result |
+| --- | --- |
+| Compute | All 4096 floats matched `3*i+2`. Both 256-byte guards stayed intact. |
+| Private BGRA8 | 64 x 64, 256-byte rows. 2016 green, 2080 black, 0 wrong. |
+| Shared BGRA8 IOSurface | 1125 x 2436, 4608-byte rows. 2016 green, 2738484 black, 0 wrong. All 108 padding bytes per row stayed intact. |
+
+The large surface matches the observed backboardd layout. The pass clears the full target and
+uses a 64 x 64 viewport. The CPU checks every pixel and padding byte under a read lock. This is
+one process reading its own work, not a panel capture or a full-screen triangle benchmark.
+
+The first run completed compute and the private draw. System Policy denied `mtltest` an open of
+`IOSurfaceRootUserClient`, before surface submission. The child exited with wait status `0x100`.
+The next run changed only the signed `mtltest` among the seven build products and regenerated the
+addon and trust cache. Only `air` and `full` mtltest sign for the surface user client. `vktest` and
+`blit` still use only `AGXDeviceUserClient`. No system policy or kernel change was needed.
+
+On retry, SweetSurface created surface 3, `MTLAIR: PASS compute private surface` preceded child
+status 0, and Vulkan also passed. The next GPU sample showed 12 submits, 26 IBs, fence 0xf,
+4/4 clients closed and 5/5 VMs destroyed. Of 29 waits, 17 used `observeFence` with no live job.
+The timeout count and last refused fence were zero. The issued/completed fields are timeout
+snapshots in `NativeAdrenoSubmit.cpp`, not totals. CDC recorded 22 watchdog acknowledgements,
+no panic and a requested return to 9008. OS, SystemCryptex and RAM OwnerData mounted. Eight CPUs
+and four DVFS domains reported. There were no physical key edges or contacts in this capture.
+
+Both images passed the eight QEMU entry tests and full boot_a readback. Local evidence under
+`out/cdc-wd-20261213/` includes `auto/verified.json`, `auto/boot.cdc`, `auto/trial.log` and `qemu.log`:
+
+| Directory | boot_a SHA-256 | CDC SHA-256 |
+| --- | --- | --- |
+| `metal-air` (denied) | `c2deef17808095f4ea959e7e378e0dc8cf07350869e1933679a48f12af9a9100` | `a649f77c015d16a7f553d7a6da326c184f3e046e84b22ad2e1ac74421fddb207` |
+| `metal-air-surface` (passed) | `7956e782b6862251d4e053e82f1cccd1285938d1c5b2359c43740b8b6e50fcd9` | `e1d351fe78b934f9e2a0fb3f1d596ef99d30361d277e0e5fa9c13350ee6dd650` |
+
+The [upstream review](https://github.com/UniXNU/LLM-Docs/blob/f4385a3a222e8a4018b65b0d0b40a9aeddc87959/en/m2v/GPU_DEVELOPMENT_GUIDE.md#3-second-pass-source-review-focus-areas)
+distinguishes surface seed changes from GPU writes. Check repeated reuse across processes before
+claiming compositor support. AIR loading does not exercise Apple metallib containers. The client
+list still excludes backboardd and SpringBoard. Test actual panel delivery separately.
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.

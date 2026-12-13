@@ -91,6 +91,20 @@ def verify_packed_bundle(body, files):
         subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
 
 
+def verify_metal_clients(probe, programs):
+    # Check the signed executables, not the plist passed to the signer. A valid
+    # signature alone did not allow the first AIR client to open SweetSurface.
+    for program in programs:
+        raw = subprocess.check_output(['codesign', '-d', '--entitlements', '-', '--xml', str(program)],
+                                      stderr=subprocess.PIPE)
+        classes = plistlib.loads(raw).get('com.apple.security.iokit-user-client-class')
+        expected = ['AGXDeviceUserClient']
+        if program.name == 'mtltest' and probe in ('air', 'full'):
+            expected.append('IOSurfaceRootUserClient')
+        if not isinstance(classes, list) or sorted(classes) != sorted(expected):
+            raise SystemExit(f'{program.name}: expected signed user clients {expected!r}, got {classes!r}')
+
+
 def metal_files(clients):
     missing = [p for p in ('backboardd', 'SpringBoard') if p not in clients.split(',')]
     if missing:
@@ -113,8 +127,9 @@ def metal_files(clients):
             raise SystemExit(f'missing {path}: run scripts/build-nx769j-metal.sh first')
     verify_products(products)
     probe = plistlib.loads((bundle / 'Info.plist').read_bytes()).get('NX769JProbe')
-    if probe not in ('full', 'blit'):
+    if probe not in ('full', 'blit', 'air'):
         raise SystemExit('missing or invalid Metal probe kind')
+    verify_metal_clients(probe, [OUT / 'vktest', OUT / 'mtltest'])
     body = b''.join(inline(name, mode, path.read_bytes()) for name, mode, path in files)
     verify_packed_bundle(body, files)
     body += inline('addons/NativeAdrenoMetal.clients', 0o644, (clients.replace(',', '\n') + '\n').encode())

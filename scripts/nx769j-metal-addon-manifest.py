@@ -5,6 +5,7 @@ from the artifact: the magic, the declared count and byte total, the file names,
 clients file and the manifest. A package that disagrees with itself is found here rather than on a phone.
 """
 import argparse
+import plistlib
 import struct
 import sys
 import zlib
@@ -80,12 +81,22 @@ def judge(header, files):
     rows.append(('the manifest names the same clients',
                  fields.get('clients', '').split(',') == listed,
                  '%r vs %r' % (fields.get('clients'), ','.join(listed))))
-    composer = 'present' if 'backboardd' in listed else 'missing'
+    composer = 'present' if {'backboardd', 'SpringBoard'} <= set(listed) else 'missing'
     rows.append(('the manifest agrees about the compositor',
                  fields.get('compositor') == composer,
                  '%r vs %r' % (fields.get('compositor'), composer)))
-    rows.append(('the manifest identifies the Metal probe', fields.get('probe') in ('full', 'blit'),
-                 fields.get('probe') or 'missing'))
+    try:
+        info = plistlib.loads(by_name.get('addons/NativeAdrenoMetal.bundle/Info.plist', b''))
+    except plistlib.InvalidFileException:
+        info = {}
+    declared = info.get('NX769JProbe') if isinstance(info, dict) else None
+    markers = {b'MTLBLIT:', b'MTLAIR:', b'MTLTEST:'}
+    found = {tag for tag in markers if tag in by_name.get('bin/mtltest', b'')}
+    probe = fields.get('probe')
+    expected = {'blit': {b'MTLBLIT:'}, 'air': {b'MTLBLIT:', b'MTLAIR:'}, 'full': {b'MTLTEST:'}}
+    rows.append(('manifest, bundle and client agree on the Metal probe',
+                 probe == declared and expected.get(probe) == found,
+                 f'manifest {probe}, bundle {declared}, client {sorted(found)}'))
     rows.append(('the manifest names the format it is in',
                  fields.get('format') == MAGIC.decode(), fields.get('format') or 'missing'))
     return rows
@@ -103,7 +114,8 @@ def packer_writes_manifest(path):
 def selftest():
     entries = [
         ('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', 0o755, b'\xca\xfe'),
-        ('addons/NativeAdrenoMetal.bundle/Info.plist', 0o644, b'<plist/>'),
+        ('addons/NativeAdrenoMetal.bundle/Info.plist', 0o644, plistlib.dumps({'NX769JProbe': 'blit'})),
+        ('bin/mtltest', 0o755, b'MTLBLIT: '),
         ('addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources', 0o644, b'valid seal'),
         ('addons/NativeAdrenoMetal.clients', 0o644, b'vktest\nmtltest\n'),
         ('addons/NativeAdrenoMetal.manifest', 0o644,
@@ -114,6 +126,16 @@ def selftest():
     rows = judge(header, files)
     assert all(ok for _, ok, _ in rows), [row for row in rows if not row[1]]
     assert header[2] == len(blob), (header[2], len(blob))
+
+    for kind, binary in [('air', b'MTLBLIT: MTLAIR:'), ('full', b'MTLTEST:')]:
+        test = [(name, mode, data.replace(b'probe blit', ('probe ' + kind).encode()))
+                for name, mode, data in entries]
+        test[1] = (*entries[1][:2], plistlib.dumps({'NX769JProbe': kind}))
+        assert not all(ok for _, ok, _ in judge(*parse(pack(test))))  # stale blit client
+        test[2] = (*entries[2][:2], binary)
+        assert all(ok for _, ok, _ in judge(*parse(pack(test))))
+        test[1] = entries[1]
+        assert not all(ok for _, ok, _ in judge(*parse(pack(test))))  # stale plist
 
     # A manifest that disagrees with the list it describes is the failure this exists for.
     lying = list(entries)

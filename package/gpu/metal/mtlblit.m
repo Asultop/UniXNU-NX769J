@@ -7,6 +7,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#if NX769J_AIR_PROBE
+int nx769j_air_probe(id<MTLDevice> device, id<MTLCommandQueue> queue, int fd);
+#endif
+
 static int console;
 #define LOG(...) dprintf(console, "MTLBLIT: " __VA_ARGS__)
 
@@ -66,6 +70,9 @@ static int probe(void)
     int failed = fillErrors || copyErrors || guards;
     LOG("%s completed bytes %u fill_wrong %u copy_wrong %u guard_changed %u\n",
         failed ? "FAIL" : "PASS", count, fillErrors, copyErrors, guards);
+#if NX769J_AIR_PROBE
+    if (!failed) return nx769j_air_probe(device, queue, console);
+#endif
     return failed;
 }
 

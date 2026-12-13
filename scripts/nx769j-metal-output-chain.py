@@ -45,7 +45,7 @@ def static_rows(text):
                  'all %d product(s) covered, %d entr%s in the digest' % (len(products), len(listed), 'y' if len(listed) == 1 else 'ies') if not uncovered
                  else 'not covered: %s' % ', '.join(uncovered)))
     rows.append(('both probes have a digest', {'vktest', 'mtltest'} <= set(listed),
-                 'both modes install the Metal client as mtltest'))
+                 'all modes install the Metal client as mtltest'))
     return rows, listed
 
 
