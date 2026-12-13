@@ -1,0 +1,66 @@
+Forward the XNU 12377 development console and panic path to the NX769J CDC owner.
+
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1533,4 +1533,10 @@
+ 		 */
+ 		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options, debugger_panic_initiator);
++#if DEVELOPMENT || DEBUG
++		{
++			extern void nx769j_cdc_panic_wait(void);
++			nx769j_cdc_panic_wait();
++		}
++#endif
+ 
+ #if DEVELOPMENT || DEBUG
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -816,4 +816,10 @@
+ #endif
+ 	(void) spllo();         /* Allow interruptions */
++#if DEVELOPMENT || DEBUG
++	{
++		extern void nx769j_cdc_start(void);
++		nx769j_cdc_start();
++	}
++#endif
+ 
+ 	/*
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -524,4 +524,10 @@
+ console_write(char *str, int size)
+ {
++#if DEVELOPMENT || DEBUG
++	if (str && size > 0) {
++		extern void nx769j_cdc_console(const char *, unsigned);
++		nx769j_cdc_console(str, (unsigned)size);
++	}
++#endif
+ 	if (disableConsoleOutput) {
+ 		return;
+@@ -609,4 +615,8 @@
+ console_write_unbuffered(char c)
+ {
++#if DEVELOPMENT || DEBUG
++	extern void nx769j_cdc_console(const char *, unsigned);
++	nx769j_cdc_console(&c, 1);
++#endif
+ 	if (disableConsoleOutput) {
+ 		return;
+--- a/bsd/kern/subr_prf.c
++++ b/bsd/kern/subr_prf.c
+@@ -386,4 +386,13 @@
+ 		}
+ 	}
++#if DEVELOPMENT || DEBUG
++	if ((pca->flags & (TOLOG | TOLOGLOCKED)) &&
++	    (!(pca->flags & TOCONS) || constty != NULL) &&
++	    c != '\0' && c != '\r' && c != 0177) {
++		extern void nx769j_cdc_console(const char *, unsigned);
++		char byte = (char)c;
++		nx769j_cdc_console(&byte, 1);
++	}
++#endif
+ 	if ((pca->flags & TOLOG) && c != '\0' && c != '\r' && c != 0177) {
+ 		log_putc((char)c);

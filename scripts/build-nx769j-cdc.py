@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the NX769J single-port CDC probe with the resolved 20F66 C compiler."""
+"""Build the NX769J single-port CDC probe with the selected XNU C compiler."""
 import json
 import os
 import subprocess
@@ -15,6 +15,9 @@ RECORD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/s
 
 def build(record, sources, out):
     out.mkdir(parents=True, exist_ok=True)
+    build_id = os.environ.get('UNIXNU_IPSW_BUILD', '20F66')
+    if build_id not in ('20F66', '24A446'):
+        raise ValueError(f'Unsupported CDC target: {build_id}')
     objects = []
     for name in ('Dwc3', 'QcomUsbQualify', 'QcomUsbDmaDomain', 'Nx769jEdl', 'Nx769jCdc'):
         obj = out / (name + '.o')
@@ -30,6 +33,8 @@ def build(record, sources, out):
                 command.extend(('-o', str(obj)))
             else:
                 command.append(str(sources / (name + '.c')) if arg == record['file'] else arg)
+        if build_id == '24A446':
+            command.extend(['-DNX769J_CDC_EARLY=1', '-DNX769J_CDC_BUILD="24A446"'])
         subprocess.run(command, cwd=record['directory'], check=True)
         data = obj.read_bytes()
         check_object(data, name)

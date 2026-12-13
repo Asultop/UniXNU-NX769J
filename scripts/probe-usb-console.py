@@ -12,10 +12,11 @@ from serial.tools import list_ports
 
 from nx769j_cdc_panic import PanicDetector
 from nx769j_cdc_watchdog import HostWatchdog
-from nx769j_console_port import CDC, is_console
+from nx769j_console_port import BUILDS, CDC, console_build, is_console
 
 EDL = (0x05C6, 0x9008)
-XNU_MARKER = b'NX769J XNU 20F66 kernel_bootstrap_thread irqs on'
+XNU_MARKERS = {build: f'NX769J XNU {build} kernel_bootstrap_thread irqs on'.encode('ascii') for build in BUILDS}
+XNU_MARKER = XNU_MARKERS['20F66']
 
 
 def report(message):
@@ -26,11 +27,15 @@ def usb_ports():
     return [p for p in list_ports.comports() if p.vid is not None and p.pid is not None]
 
 
-def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False):
+def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None):
+    if build is not None:
+        if build not in BUILDS or identity != CDC:
+            raise ValueError('Select a supported NX769J CDC build')
+        require_xnu_marker = True
     if identity == EDL:
         raise ValueError('The Qualcomm 9008 port belongs to EDL. Select the XNU debug function.')
     if watchdog and identity != CDC:
-        raise ValueError('Watchdog requires NX769J-20F66 (1209:316d)')
+        raise ValueError('Watchdog requires an NX769J console (1209:316d)')
     if output.exists():
         raise FileExistsError(output)
     deadline = time.monotonic() + seconds
@@ -39,6 +44,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     while time.monotonic() < deadline:
         matches = [p for p in usb_ports() if (p.vid, p.pid) == identity
                    and (not watchdog or is_console(p))
+                   and (not build or console_build(p) == build)
                    and (port_name is None or p.device.casefold() == port_name.casefold())]
         if len(matches) > 1:
             raise ValueError('Multiple ports match. Select the console interface with --port.')
@@ -66,6 +72,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
 
     count = 0
     tail = b''
+    markers = [XNU_MARKERS[build]] if build else list(XNU_MARKERS.values())
+    keep = max(map(len, markers)) - 1
     found_marker = False
     panic = PanicDetector()
     wd = HostWatchdog(reader, report) if watchdog else None
@@ -91,10 +99,10 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     report('XNU panic detected. Continuing raw capture until the deadline.')
                 if require_xnu_marker and not found_marker:
                     block = tail + data
-                    found_marker = XNU_MARKER in block
-                    tail = block[-(len(XNU_MARKER) - 1):]
+                    found_marker = next((m for m in markers if m in block), None)
+                    tail = block[-keep:]
                     if found_marker:
-                        report('Received the 20F66 XNU bootstrap marker.')
+                        report('Received ' + found_marker.decode('ascii'))
             if wd:
                 try:
                     wd.observe(data)
@@ -109,7 +117,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
         report('Incomplete watchdog exchange.')
         return 1
     if require_xnu_marker and not found_marker:
-        report('The capture ended before the 20F66 XNU bootstrap marker appeared.')
+        report('The capture ended before the expected XNU bootstrap marker appeared.')
         return 1
     return 0 if count else 1
 
@@ -123,10 +131,12 @@ def main():
     parser.add_argument('--watchdog', action='store_true',
                         help='feed a watchdog build until capture ends; stopping feeds requests EDL after 15 s')
     parser.add_argument('--require-xnu-marker', action='store_true',
-                        help='require the NX769J 20F66 bootstrap marker for a successful capture')
+                        help='require the NX769J XNU bootstrap marker for a successful capture')
+    parser.add_argument('--build', choices=BUILDS,
+                        help='require both the USB serial and XNU bootstrap marker for this build')
     args = parser.parse_args()
     if args.usb_id is None:
-        if args.out or args.port or args.require_xnu_marker or args.watchdog:
+        if args.out or args.port or args.require_xnu_marker or args.watchdog or args.build:
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
@@ -136,7 +146,7 @@ def main():
         parser.error('capture requires a four-digit VID:PID, --out and a positive --seconds')
     try:
         return capture(tuple(int(v, 16) for v in args.usb_id.split(':')), args.port, args.out,
-                       args.seconds, args.require_xnu_marker, args.watchdog)
+                       args.seconds, args.require_xnu_marker, args.watchdog, args.build)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 

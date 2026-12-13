@@ -61,6 +61,23 @@ class HeartbeatTest(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('serial'), 'pyserial is required for CDC capture')
 class MarkerCaptureTest(unittest.TestCase):
+    def test_phone_profile_needs_matching_serial_and_split_marker(self):
+        capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
+        serial = capture.__globals__['serial']
+        port = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM12', serial_number='NX769J-24A446')
+        with patch.dict(capture.__globals__, usb_ports=lambda: [port]), patch.object(serial, 'Serial') as opened:
+            opened.return_value.in_waiting = 128
+            for build, expected in [('24A446', 0), ('20F66', 1)]:
+                with self.subTest(build=build), tempfile.TemporaryDirectory() as tmp:
+                    marker = f'NX769J XNU {build} kernel_bootstrap_thread irqs on'.encode('ascii')
+                    opened.return_value.read.side_effect = [marker[:13], marker[13:], serial.SerialException('end')]
+                    self.assertEqual(capture((port.vid, port.pid), None, Path(tmp) / 'log', 1, build='24A446'), expected)
+            port.serial_number = 'NX769J-20F66'
+            opened.reset_mock()
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(capture((port.vid, port.pid), None, Path(tmp) / 'log', .01, build='24A446'), 1)
+                opened.assert_not_called()
+
     def test_never_feed_edl_or_unknown_serial(self):
         capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
         port = SimpleNamespace(device='COM1', vid=0x1209, pid=0x316d, serial_number='other')

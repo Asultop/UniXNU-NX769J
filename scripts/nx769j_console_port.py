@@ -2,26 +2,36 @@
 import sys
 
 CDC = (0x1209, 0x316D)
+BUILDS = ('20F66', '24A446')
 
 
 def identity(port):
     return port.vid, port.pid
 
 
-def is_console(port):
+def console_build(port):
     if identity(port) != CDC:
-        return False
-    if port.serial_number == 'NX769J-20F66':
-        return True
-    if sys.platform == 'win32' and not port.serial_number:
-        # pyserial can discard USB serial strings containing a hyphen. Match
-        # the PnP instance's PortName to the currently present CDC port.
+        return None
+    if port.serial_number:
+        return next((build for build in BUILDS if port.serial_number == f'NX769J-{build}'), None)
+    if sys.platform == 'win32':
+        # pyserial can discard USB serial strings containing a hyphen. Refuse
+        # ambiguous PortName records when Windows has reused a COM number.
         import winreg
-        path = r'SYSTEM\CurrentControlSet\Enum\USB\VID_1209&PID_316D\NX769J-20F66\Device Parameters'
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
-                name, _ = winreg.QueryValueEx(key, 'PortName')
-            return name.casefold() == port.device.casefold()
-        except OSError:
-            return False
-    return False
+        matches = []
+        for build in BUILDS:
+            path = rf'SYSTEM\CurrentControlSet\Enum\USB\VID_1209&PID_316D\NX769J-{build}\Device Parameters'
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                    name, _ = winreg.QueryValueEx(key, 'PortName')
+            except OSError:
+                continue
+            if name.casefold() == port.device.casefold():
+                matches.append(build)
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def is_console(port):
+    return console_build(port) is not None

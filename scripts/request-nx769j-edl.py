@@ -31,7 +31,7 @@ def request_edl(port_name=None, timeout=45):
     consoles = [p for p in ports if is_console(p)
                 and (not port_name or p.device.casefold() == port_name.casefold())]
     if len(consoles) != 1:
-        raise RuntimeError('Expected one NX769J-20F66 CDC console (1209:316d).')
+        raise RuntimeError('Expected one NX769J CDC console (1209:316d).')
     target = consoles[0]
     existing = {p.device for p in ports if identity(p) == EDL}
     cable = location(target)

@@ -21,9 +21,15 @@ static QUSB_DOMAIN_LEASE domain;
 static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
 static volatile uint8_t *gcc, *usb, *smmu;
 static unsigned active, busy, line_size, panic_edl, edl_request;
+#ifndef NX769J_CDC_EARLY
 static unsigned shot_enabled;
+#endif
+#ifndef NX769J_CDC_BUILD
+#define NX769J_CDC_BUILD "20F66"
+#endif
 static struct nx_edl_request_state edl_line;
 static unsigned edl_wanted;
+#ifndef NX769J_CDC_EARLY
 /* Console-driven key injection, for telling a key that was never pressed from a
  * press that never reached SpringBoard. Gated by nx769j-keyinject. */
 static unsigned keyinject, key_used, key_dropped;
@@ -34,6 +40,7 @@ extern void nx769j_spmi_command(const char *line);
  * archive independent of whether it is linked. */
 extern void Nx769jBatteryCommand(const char *line) __attribute__((weak));
 extern void Nx769jBatteryBoot(void) __attribute__((weak));
+#endif
 static uint32_t last_setup;
 static volatile uint32_t *qscratch;
 static uint32_t saved_clock, saved_vbus, init_timeout;
@@ -388,7 +395,9 @@ static void log_enumeration(const char *phase)
 /* Only the current DWC3 poll owner accesses the wire state. */
 #include "Nx769jShotWire.h"
 #define SHOT_PREFIX "NX769J SHOT1 "
+#ifndef NX769J_CDC_EARLY
 static uint8_t shot_record[NX_SHOT_RECORD_MAX]; /* lives until IN completion */
+#endif
 enum shot_phase { SHOT_IDLE, SHOT_REQUESTED, SHOT_SENDING };
 struct shot_state {
     char line[sizeof(SHOT_PREFIX) - 1 + 8], token[9];
@@ -401,11 +410,14 @@ static struct shot_state shot;
 
 static void shot_cancel(struct shot_state *s)
 {
+#ifndef NX769J_CDC_EARLY
     if (s->phase != SHOT_IDLE) nx769j_shot_release();
+#endif
     s->phase = SHOT_IDLE;
     s->rgb = NULL;
 }
 
+#ifndef NX769J_CDC_EARLY
 static void shot_byte(struct shot_state *s, uint8_t c)
 {
     if (c != '\n') {
@@ -431,6 +443,7 @@ static void shot_byte(struct shot_state *s, uint8_t c)
                nx769j_shot_state(), nx769j_shot_frames());
 }
 
+#endif
 static void shot_session(struct shot_state *s)
 {
     unsigned generation = dwc3_rx_generation(dev);
@@ -444,6 +457,7 @@ static void shot_session(struct shot_state *s)
     }
 }
 
+#ifndef NX769J_CDC_EARLY
 static void shot_send(struct shot_state *s)
 {
     if (!dwc3_ready(dev)) return;
@@ -474,6 +488,7 @@ static void shot_send(struct shot_state *s)
     }
 }
 
+#endif
 /* A host that asks and then stops talking must not strand the console. The
  * idle window is short because one request line is all the exchange needs, and
  * the absolute cap keeps a wedged handshake from holding the controller. */
@@ -502,8 +517,10 @@ static void reset_input(void)
 {
     shot_cancel(&shot);
     shot.used = shot.discard = 0;
+#ifndef NX769J_CDC_EARLY
     key_used = key_dropped = 0;
     key_line[0] = 0;
+#endif
     feed_line = (struct nx_wd_line){0};
     nx_edl_request_reset(&edl_line);
     __atomic_store_n(&edl_wanted, 0, __ATOMIC_RELEASE);
@@ -535,6 +552,7 @@ static int cdc_rearm(int rc)
     return 0;
 }
 
+#ifndef NX769J_CDC_EARLY
 /* "NX769J KEY <key> <0|1>" and "NX769J SPMI ..." on their own lines. */
 static void key_command(void)
 {
@@ -587,6 +605,7 @@ static void key_byte(uint8_t c)
 	key_dropped = 0;
 }
 
+#endif
 static void worker(void *unused, wait_result_t result)
 {
     uint64_t last_drop = 0;
@@ -616,11 +635,15 @@ static void worker(void *unused, wait_result_t result)
                 __atomic_fetch_add(&cdc_rx_bytes, (uint32_t)n, __ATOMIC_RELAXED);
                 for (size_t i = 0; dwc3_ready(dev) && i < n; ++i) {
                     feed_byte(bytes[i]);
+#ifndef NX769J_CDC_EARLY
                     if (shot_enabled) shot_byte(&shot, bytes[i]);
                     if (keyinject) key_byte(bytes[i]);
+#endif
                     if (edl_request) edl_byte(bytes[i]);
                 }
+#ifndef NX769J_CDC_EARLY
                 if (shot_enabled) shot_send(&shot);
+#endif
             }
             /* The worker already owns the controller, so the request goes to the
              * same exchange the panic screen uses. It returns if the host stops
@@ -761,7 +784,9 @@ static void edl_console(unsigned idle_seconds)
     while (dwc3_read(dev, bytes, sizeof(bytes))) {} /* Discard pre-panic data. */
     while (poll_console() >= 0) {
         if (nx_wd_enabled(&watchdog)) watchdog_check();
+#ifndef NX769J_CDC_EARLY
         if (shot_enabled) shot_session(&shot);
+#endif
         if (!dwc3_ready(dev) || generation != dwc3_rx_generation(dev) || overflow != dwc3_rx_overflow(dev)) {
             input = (struct nx_edl_input){0};
             feed_line = (struct nx_wd_line){0};
@@ -781,10 +806,14 @@ static void edl_console(unsigned idle_seconds)
             if (count && idle_seconds) idle_deadline = counter_ticks() + (uint64_t)idle_seconds * counter_hz;
             for (size_t i = 0; i < count; i++) {
                 if (!input.challenge) feed_byte(bytes[i]);
+#ifndef NX769J_CDC_EARLY
                 if (shot_enabled && !input.challenge) shot_byte(&shot, bytes[i]);
+#endif
                 enum nx_edl_request request = nx_edl_byte(&input, bytes[i]);
                 if (request == NX_EDL_PREPARE) {
+#ifndef NX769J_CDC_EARLY
                     if (shot_enabled) { shot_cancel(&shot); shot.used = shot.discard = 0; }
+#endif
                     char line[] = "\r\nNX769J EDL READY 0000000000000000\r\n";
                     if (!input.challenge) {
                         offered = counter_ticks();
@@ -799,7 +828,9 @@ static void edl_console(unsigned idle_seconds)
                 }
             }
         }
+#ifndef NX769J_CDC_EARLY
         if (shot_enabled && !pending && !input.challenge) shot_send(&shot);
+#endif
         if (window_deadline && counter_ticks() > window_deadline) {
             printf("NX769J CDC EDL window expired after %d s\n", EDL_WINDOW_MAX_SECONDS);
             return;
@@ -862,7 +893,7 @@ void nx769j_cdc_panic(const char *message, unsigned length)
 
 void nx769j_cdc_start(void)
 {
-    const struct dwc3_identity id = {0x1209, 0x316d, "UniXNU", "NX769J XNU console", "NX769J-20F66"};
+    const struct dwc3_identity id = {0x1209, 0x316d, "UniXNU", "NX769J XNU console", "NX769J-" NX769J_CDC_BUILD};
     const struct dwc3_platform platform = {NULL, read_core, write_core, delay_us, sync_dma, barrier, trace_usb};
     QUSB_INHERITED state = {0};
     QUSB_SMMU_STATE mapping = {0};
@@ -893,6 +924,7 @@ void nx769j_cdc_start(void)
     panic_edl = panic_edl == 1;
     PE_parse_boot_argn("nx769j-edl-request", &edl_request, sizeof(edl_request));
     edl_request = edl_request == 1 || panic_edl || wd == 1;
+#ifndef NX769J_CDC_EARLY
     PE_parse_boot_argn("nx769j-shot", &shot_enabled, sizeof(shot_enabled));
     PE_parse_boot_argn("nx769j-keyinject", &keyinject, sizeof(keyinject));
     if (keyinject != 1 && keyinject != 2) {
@@ -904,6 +936,7 @@ void nx769j_cdc_start(void)
     }
     printf("NX769J CDC key injection %s\n", keyinject ? "on" : "off");
     shot_enabled = shot_enabled == 1;
+#endif
     gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);
     usb = (void *)ml_io_map(QUD_DWC3_BASE, 0x10000);
     QUSB_RESULT status = QcomUsbInspectInherited(read_resource, NULL, &state);
@@ -989,14 +1022,16 @@ void nx769j_cdc_start(void)
         restore_domain();
         return;
     }
-    static const char marker[] = "NX769J XNU 20F66 kernel_bootstrap_thread irqs on\r\n";
+    static const char marker[] = "NX769J XNU " NX769J_CDC_BUILD " kernel_bootstrap_thread irqs on\r\n";
     nx769j_cdc_console(marker, sizeof(marker) - 1);
+#ifndef NX769J_CDC_EARLY
     /* The gauge's address was identified on this board, so the battery path can arm
      * without a typed command. Weak, because a build without the battery component
      * still has to enumerate. */
     if (Nx769jBatteryBoot != NULL) {
         Nx769jBatteryBoot();
     }
+#endif
     /* Service EP0 before AMFI can park this CPU. Hand over to the worker once
      * the host has consumed the marker or the twelve-second window expires. */
     log_enumeration("poll begin");

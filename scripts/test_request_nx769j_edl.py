@@ -36,6 +36,10 @@ class RequestEdlTest(unittest.TestCase):
              patch.object(self.api['list_ports'], 'comports', side_effect=inventories):
             self.api['request_edl'](timeout=1)
 
+    def test_24a446_console(self):
+        self.cdc.serial_number = 'NX769J-24A446'
+        self.run_exchange([[self.cdc], [self.cdc], [self.edl]])
+
     def test_new_edl_after_detach(self):
         writes = []
         self.run_exchange([[self.cdc], [self.cdc], [self.edl]], writes=writes)
