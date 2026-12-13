@@ -87,8 +87,8 @@ int main(int argc, char **argv)
         @try {
 #if NX769J_XPROC_PROBE
             if (argc != 1) {
-                if (argc != 3 || strcmp(argv[1], NX769J_READER)) return 2;
-                return nx769j_reader(argv[2], console);
+                if (argc != 4 || strcmp(argv[1], NX769J_READER)) return 2;
+                return nx769j_reader(argv[2], argv[3], console);
             }
 #endif
             return probe();

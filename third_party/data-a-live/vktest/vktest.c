@@ -12,6 +12,7 @@
  * messages land in the kernel log next to the "VKTEST:" lines.
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -571,7 +572,14 @@ done:
 		int status = 0;
 		int e = posix_spawn(&pid, MTLTEST, NULL, NULL, argv, environ);
 		if (!e) {
-			waitpid(pid, &status, 0);
+			pid_t waited;
+			do {
+				waited = waitpid(pid, &status, 0);
+			} while (waited < 0 && errno == EINTR);
+			if (waited != pid) {
+				say("VKTEST: mtltest wait failed, errno %d", errno);
+				status = -1;
+			}
 		}
 		say("VKTEST: %s -> spawn %d, exit status %#x", MTLTEST, e, status);
 	}

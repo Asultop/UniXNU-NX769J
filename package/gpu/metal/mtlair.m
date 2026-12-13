@@ -100,9 +100,8 @@ static BOOL checkPixels(const char *stage, const uint8_t *base, size_t w, size_t
 }
 
 BOOL nx769j_triangle(id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pipe,
-                     id<MTLTexture> texture, unsigned channel)
+                     id<MTLTexture> texture, uint32_t rgb)
 {
-    if (channel >= 3) return NO;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -110,7 +109,10 @@ BOOL nx769j_triangle(id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pipe,
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     const float vertices[][2] = {{-1, 1}, {1, 1}, {-1, -1}};
     float colors[3][4] = {0};
-    for (unsigned i = 0; i < 3; ++i) colors[i][channel] = colors[i][3] = 1;
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned c = 0; c < 3; ++c) colors[i][c] = ((rgb >> (8 * c)) & 255) / 255.0f;
+        colors[i][3] = 1;
+    }
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
     if (!enc) return NO;
     [enc setRenderPipelineState:pipe];
@@ -143,7 +145,7 @@ static BOOL render(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRender
                                      : [device newTextureWithDescriptor:desc];
     if (!texture) return NO;
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
-    if (!nx769j_triangle(cmd, pipe, texture, 1)) return NO;
+    if (!nx769j_triangle(cmd, pipe, texture, 0x00ff00)) return NO;
     if (!surface) {
         id<MTLBuffer> buf = [device newBufferWithLength:stride * h options:MTLResourceStorageModeShared];
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];

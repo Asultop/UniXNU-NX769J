@@ -7,7 +7,7 @@
 
 id<MTLLibrary> nx769j_fixture(id<MTLDevice> device, BOOL verbose);
 BOOL nx769j_triangle(id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pipe,
-                     id<MTLTexture> texture, unsigned channel);
+                     id<MTLTexture> texture, uint32_t rgb);
 int nx769j_share(id<MTLDevice> device, id<MTLCommandQueue> queue,
                  id<MTLRenderPipelineState> pipe, IOSurfaceRef surface, int fd);
-int nx769j_reader(const char *identifier, int fd);
+int nx769j_reader(const char *identifier, const char *mode, int fd);

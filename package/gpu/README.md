@@ -276,7 +276,7 @@ one process reading its own work, not a panel capture or a full-screen triangle 
 The first run completed compute and the private draw. System Policy denied `mtltest` an open of
 `IOSurfaceRootUserClient`, before surface submission. The child exited with wait status `0x100`.
 The next run changed only the signed `mtltest` among the seven build products and regenerated the
-addon and trust cache. `air`, `xproc` and `full` sign for the surface user client. `vktest` and
+addon and trust cache. `air`, `xproc`, `stream` and `full` sign for the surface user client. `vktest` and
 `blit` still use only `AGXDeviceUserClient`. No system policy or kernel change was needed.
 
 On retry, SweetSurface created surface 3, `MTLAIR: PASS compute private surface` preceded child
@@ -340,6 +340,36 @@ Local evidence under `out/cdc-wd-20261213/metal-xproc/` includes `qemu.log`, `au
 | --- | --- |
 | boot_a | `99773f43face33979ae48c73c6a5e3b7bd25e90229afa68398b4982de6442003` |
 | CDC | `9a31be3cd47dbe751085628028b022ecd4a71d5e71b097a9978387c6ef15b42f` |
+
+## Sustained shader reads and Mach import on 20F66
+
+Set `NX769J_METAL_PROBE=stream` in the same recipe. Keep the existing kernel, RAM Data
+and `vktest,mtltest` clients. Check the signed addon and run the QEMU entry tests before
+collecting a complete CDC run. The three-frame `xproc` control runs first. Two new readers
+then use the same surface, first by ID and then by Mach send right. Each reader imports one
+shader-read texture. The Mach path uses `IOSurfaceCreateMachPort`, preserves the other
+registered task ports and requires an empty third slot. The writer restores its ports
+after spawn. The reader clears its inherited slot, calls `IOSurfaceLookupFromMachPort`
+and drops the send right before use. The numeric ID only checks identity on this path.
+
+Each exchange waits for GPU completion on both sides. A ten second alarm bounds the
+commit and wait in each process. The writer draws 32 different triangles with red values
+1 through 32, green 90 and blue 165. The reader runs `invert_texels` and copies only its
+private 64 x 64 output to a shared buffer. There is no CPU lock or direct blit of the
+source in either stream. Every output pixel is checked against an independent reference.
+The inverted red sample at the origin must step from `fe` to `df` without repeats.
+The earlier control caught a 1/255 intensity mistake in the first build because both
+its full blit and its CPU comparison disagreed at all 2016 triangle pixels. The second
+build exposed a typo in the stream reference: green 90 inverts to 165, not 170. The
+third build computes each expected channel separately. The host checked all 35 colors
+before the device run.
+
+[UniXNU LLM-Docs](https://github.com/UniXNU/LLM-Docs/blob/f4385a3a222e8a4018b65b0d0b40a9aeddc87959/m2v/GPU_DEVELOPMENT_GUIDE.md)
+explains why an unchanged CPU seed alone cannot establish a valid cached GPU copy.
+`MTLWORK` samples changed bridge counters before and after import and at the first and
+last reads. These deltas are process-wide. No delta does not prove a direct alias.
+This probe tests serialized visibility, not concurrent access, the newer generation ABI,
+Apple metallib loading, system composition or panel scanout.
 
 ## Reference port results (not this build)
 
