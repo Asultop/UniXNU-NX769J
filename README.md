@@ -25,13 +25,20 @@ firmware and partition policy. Shared code lives in
 
 ## iOS 27.0.1 kernel diagnostics
 
-The [D94AP profile](os-profiles/ios-27.0.1-24A446/profile.toml) builds a
-single-core diagnostic kernel. The [early USB console](docs/EARLY-CDC.md)
-runs on CPU1 after ExitBootServices. On NX769J, CPU0 reached the XNU
-bootstrap thread, passed corecrypto POST and stopped in `trust_cache_init`
-with `image4 interface not available`. Both watchdog leases and explicit
-CDC-EDL returned the phone to 9008. The standalone kernel omits the IPSW
-drivers. Storage and Adreno are disabled. No 24A446 user space has booted.
+The [D94AP profile](os-profiles/ios-27.0.1-24A446/profile.toml) runs XNU on
+CPU0 and starts the [USB console and watchdog](docs/EARLY-CDC.md) on CPU1
+before kernel entry. The strict fileset resolved all imports without stubs.
+On NX769J it passed corecrypto POST, loaded the AppleImage4 and AMFI policies,
+loaded both external trust caches and started APFS. After 60 seconds waiting
+for the [24A446 root volume](docs/IOS-ROOT-STORAGE.md#nx769j-24a446-root-wait),
+XNU panicked at `IOKitBSDInit.cpp:1001`. CPU1 continued to answer over USB.
+The kernel has UFS and Adreno disabled. The dedicated `unixnu` partition
+still contains 20F66. No 24A446 root mount or user space was observed.
+
+The standalone build below omits the IPSW drivers and panics at
+`trust_cache_init` with `image4 interface not available`. Use the strict
+fileset build for further bring-up. Both builds returned to 9008 on the
+initial watchdog timeout, after feeds stopped and on explicit CDC-EDL.
 
 The [normal power-on menu](docs/UEFI-FIRMWARE.md#normal-boot-volume) reads
 a 128 MiB FAT32 volume in RAM. The complete Android v4 image still occupies

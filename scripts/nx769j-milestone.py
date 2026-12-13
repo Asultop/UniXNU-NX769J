@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 
+from nx769j_cdc_boot import EARLY_MARKER, ObserverText
 from nx769j_cdc_panic import PanicDetector
 
 HERE = Path(__file__).resolve().parent
@@ -142,20 +143,34 @@ def verdicts(text, *, frame=None):
     # The first milestone is the one every later row assumes: a kernel that hands the
     # boot to userland and stays up. A panic anywhere outranks a UI that appeared before
     # it, so the panic is read first.
+    observer = None
+    if EARLY_MARKER.decode('ascii') in text:
+        observer = ObserverText()
+        console = observer.console(text.encode('utf-8')) + observer.pending
+        text = console.decode('utf-8', errors='replace')
     detector = PanicDetector()
     observed = text + '\n' + frame[2] if frame and frame[0] == 'PASS' else text
     detector.observe(observed.encode('utf-8'))
     panic = detector.reason()
-    userland = text.count("memorystatus_update") + text.count("/System/Library/")
+    # A kernel log can name a system path before the first process runs.
+    userland = text.count('process: launchd:1 ') if observer else (
+        text.count('memorystatus_update') + text.count('/System/Library/'))
     if panic:
         out.append(("first light", "FAIL", "the boot panicked: " + panic))
+    elif observer and observer.failure:
+        out.append(('first light', 'FAIL', observer.failure))
     elif userland:
         out.append(("first light", "PASS",
                     "kernel handed over and userland ran (%d userland line(s))" % userland))
+    elif observer:
+        reached = observer.progress.last or observer.stage or 'DarwinBoot handoff'
+        out.append(('first light', 'PARTIAL', reached + ', no user space confirmed'))
     elif "Darwin Kernel Version" in text:
-        out.append(("first light", "PARTIAL", "the kernel banner printed and nothing after it"))
+        out.append(("first light", "PARTIAL", "kernel banner present, no user space confirmed"))
     else:
         out.append(("first light", "FAIL", "no kernel output in the capture"))
+    if observer and observer.progress.events:
+        out.append(('XNU checkpoints', 'INFO', ' -> '.join(observer.progress.events.values())))
     requests = len(SHOT_REQUEST.findall(text))
     refused = len(SHOT_REFUSED.findall(text))
     if frame is not None:
@@ -486,7 +501,9 @@ def main():
         return 0
     if args.sidecar and not args.capture:
         cli.error('--sidecar requires the original capture file')
-    text = args.capture.read_text(encoding='utf-8', errors='replace') if args.capture else sys.stdin.read()
+    # Universal newline conversion would lose CPU1 frame boundaries.
+    raw = args.capture.read_bytes() if args.capture else sys.stdin.buffer.read()
+    text = raw.decode('utf-8', errors='replace')
     frame = frame_verdict(args.capture, args.sidecar) if args.sidecar else None
     print(render(verdicts(text, frame=frame)))
     return 1 if frame is not None and frame[0] == 'FAIL' else 0

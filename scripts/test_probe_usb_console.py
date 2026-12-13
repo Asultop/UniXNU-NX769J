@@ -1,11 +1,13 @@
 import importlib.util
 import runpy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from nx769j_cdc_boot import BOOT_LEASE, ObserverText
 from nx769j_cdc_panic import PanicDetector
 from nx769j_cdc_watchdog import HostWatchdog
 
@@ -59,8 +61,93 @@ class HeartbeatTest(unittest.TestCase):
             HostWatchdog(SimpleNamespace(write=lambda _: 0)).tick()
 
 
+class BootProgressTest(unittest.TestCase):
+    def test_fileset_progress_separates_module_wait_and_root_selection(self):
+        uuid = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
+        media = (b'Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string>'
+                 b'<key>IOPropertyMatch</key><dict ID="2"><key>UUID</key><string ID="3">' + uuid +
+                 b'</string></dict></dict>\r\n')
+        raw = (b'apfs_module_start:3381: load: com.apple.filesystems.apfs, v3288.2.1\n' +
+               media.replace(b'IOProviderClass', b'IONameMatch') +
+               media.replace(b'IOMedia', b'IOService') + media.replace(uuid, b'invalid') +
+               media.replace(b'4454', b'44\r\nNX769J WD ACK 0123abc4\r\n54') + media)
+        for size in (1, 17, 512, len(raw)):
+            messages = []
+            with self.subTest(size=size):
+                stream = ObserverText(messages.append)
+                for i in range(0, len(raw), size):
+                    stream.console(raw[i:i+size])
+                self.assertEqual(messages, ['XNU: APFS module loaded', 'XNU: waiting for IOMedia UUID ' + uuid.decode()])
+                stream.console(b'BSD root: disk3s1, major 1, minor 2\nBSD root: disk3s1\n')
+                self.assertEqual(messages[2:], ['XNU: BSD root disk3s1'])
+                stream.console(b'X' * 20000)
+                self.assertLessEqual(len(stream.progress.tail), 1024)
+
+    def test_root_panic_retains_uuid_with_interleaved_doubled_text(self):
+        verdicts = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['verdicts']
+        uuid = 'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
+        wait = ('Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string>'
+                '<key>IOPropertyMatch</key><dict ID="2"><key>UUID</key><string ID="3">' + uuid +
+                '</string></dict></dict>\nStill waiting for root device\n')
+        panic = 'panic(cpu 0 caller 0x1): Failed to mount root device @IOKitBSDInit.cpp:1001'
+        doubled = ''.join(c * 2 for c in panic)
+        for cut in (1, 15, 66, len(doubled) - 1):
+            raw = BOOT_LEASE.decode() + wait + doubled[:cut] + '\r\nNX769J EARLY panic\r\n' + doubled[cut:] + '\n'
+            first, stages = verdicts(raw)[:2]
+            self.assertEqual(first[1], 'FAIL')
+            self.assertIn(panic, first[2])
+            self.assertIn('waiting for IOMedia UUID ' + uuid + ' -> still waiting for root device', stages[2])
+
+    def test_security_milestones_require_success_and_survive_split_ack(self):
+        lines = (b'FIPSPOST_KEXT fipspost_post:174: PASSED: one test\n'
+                 b'corecrypto_kext_start completed successfully\n'
+                 b'attempting to load 2 external trust cache modules\n')
+        messages = []
+        stream = ObserverText(messages.append)
+        stream.console(lines)
+        self.assertEqual(messages, [])
+        data = (b'FIPSPOST_KEXT fipspost_post:229: all tests PASSED (57 ms)\n'
+                b'Security policy loaded: AppleImage4 hooks\n'
+                b'Security policy loaded: Apple Mobile File Inte\r\nNX769J WD ACK deadbeef\r\ngrity (AMFI)\n'
+                b'completed loading external trust cache modules\n')
+        for byte in data * 2:
+            stream.console(bytes([byte]))
+        self.assertEqual(messages, ['XNU: corecrypto POST passed', 'XNU: AppleImage4 policy loaded',
+                                    'XNU: AMFI policy loaded', 'XNU: external trust caches loaded'])
+        stream.console(b'BSD root: di\r\nNX769J EARLY dropped=0x0000000000000100\r\nsk3s1\n')
+        self.assertEqual(stream.progress.last, 'external trust caches loaded')
+
+    def test_offline_first_light_preserves_faults_and_root_wait(self):
+        verdicts = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['verdicts']
+
+        def first(raw):
+            return verdicts((BOOT_LEASE + raw).decode())[0][1:]
+
+        log = (b'NX769J EARLY start_first_cpu\r\nDarwin Kernel Version 25.5.0\n'
+               b'/System/Library/Extensions\nStill waiting for ro\r\nNX769J WD ACK 01aa45ff\r\not device\n')
+        self.assertEqual(first(log), ('PARTIAL', 'still waiting for root device, no user space confirmed'))
+        self.assertEqual(first(log + b'BSD root: disk3s1\n'),
+                         ('PARTIAL', 'BSD root disk3s1, no user space confirmed'))
+        self.assertEqual(first(log + b'\r\nNX769J EARLY early exception ESR=1\r\n'),
+                         ('FAIL', 'early exception ESR=1'))
+        state, error = first(log + b'panic(c\r\nNX769J EARLY panic\r\npu 0 caller 0x1): fault\n')
+        self.assertEqual(state, 'FAIL')
+        self.assertIn('panic(cpu 0 caller 0x1): fault', error)
+
+
 @unittest.skipUnless(importlib.util.find_spec('serial'), 'pyserial is required for CDC capture')
 class MarkerCaptureTest(unittest.TestCase):
+    def test_watchdog_time_includes_enumeration_and_root_timeout(self):
+        main = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['main']
+        for build, options, seconds in [('24A446', ['--watchdog'], 120), ('24A446', [], 90),
+                                        ('20F66', ['--watchdog'], 90),
+                                        ('24A446', ['--watchdog', '--seconds', '30'], 30)]:
+            argv = ['probe', '--usb-id', '1209:316d', '--build', build, '--out', 'unused', *options]
+            capture = Mock(return_value=0)
+            with self.subTest(argv=argv), patch.object(sys, 'argv', argv), patch.dict(main.__globals__, capture=capture):
+                self.assertEqual(main(), 0)
+                self.assertEqual(capture.call_args.args[3], seconds)
+
     def test_phone_profile_needs_matching_serial_and_split_marker(self):
         capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
         serial = capture.__globals__['serial']
@@ -93,6 +180,8 @@ class MarkerCaptureTest(unittest.TestCase):
                     self.assertEqual(capture(g['CDC'], None, path, 2, build='24A446', early=early), expected)
                     self.assertEqual(path.read_bytes(), text)
             for options in [dict(early=True), dict(early=True, build='20F66'), dict(verify_return=True),
+                            dict(watchdog=True, watchdog_acks=20),
+                            dict(watchdog=True, verify_return=True, watchdog_acks=0),
                             dict(early=True, build='24A446', require_xnu_marker=True)]:
                 with self.assertRaises(ValueError):
                     capture(g['CDC'], None, Path('unused'), 1, **options)
@@ -186,7 +275,9 @@ class MarkerCaptureTest(unittest.TestCase):
         g = capture.__globals__
         port = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
                                location='1-2.2:1.0')
-        for path, elapsed, result in [('1-2.2', 15.3, 0), ('1-2.1', 15.3, 1), ('1-2.2', 2, 1)]:
+        for path, elapsed, acks, result in [('1-2.2', 15.3, None, 0), ('1-2.1', 15.3, None, 1),
+                                            ('1-2.2', 2, None, 1), ('1-2.2', 15.5, 20, 0)]:
+            goal = acks or 4
             edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location=path)
             now = [10.0]
             packets = []
@@ -196,13 +287,13 @@ class MarkerCaptureTest(unittest.TestCase):
                 return len(data)
 
             def read(_size):
-                if len(packets) == 4 and now[0] == 22:
+                if len(packets) == goal and now[0] == 10 + 3 * goal:
                     now[0] += elapsed
                     raise OSError('ClearCommError')
                 now[0] += 3
                 return g['EARLY_MARKER'] + b'\r\nNX769J WD ACK ' + packets[-1][-9:-1] + b'\r\n'
 
-            with self.subTest(path=path, elapsed=elapsed), tempfile.TemporaryDirectory() as tmp, \
+            with self.subTest(path=path, elapsed=elapsed, acks=acks), tempfile.TemporaryDirectory() as tmp, \
                     patch.dict(g, usb_ports=lambda: [edl] if packets else [port]), \
                     patch.object(g['serial'], 'Serial') as opened, \
                     patch('time.monotonic', side_effect=lambda: now[0]), \
@@ -211,8 +302,9 @@ class MarkerCaptureTest(unittest.TestCase):
                 opened.return_value.write.side_effect = write
                 opened.return_value.read.side_effect = read
                 self.assertEqual(capture(g['CDC'], None, Path(tmp) / 'log', 80, watchdog=True,
-                                         build='24A446', early=True, verify_return=True, location='1-2.2'), result)
-                self.assertEqual(len(packets), 4)
+                                         build='24A446', early=True, verify_return=True,
+                                         watchdog_acks=acks, location='1-2.2'), result)
+                self.assertEqual(len(packets), goal)
                 self.assertTrue(all(packet.startswith(b'NX769J WD FEED ') for packet in packets))
 
     def test_never_feed_edl_or_unknown_serial(self):

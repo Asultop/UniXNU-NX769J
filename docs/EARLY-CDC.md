@@ -8,8 +8,9 @@ handoff. The console cannot report an earlier UEFI failure.
 
 ## Build the loader
 
-Use the [standalone defconfig](../README.md#ios-2701-kernel-diagnostics) for
-`MH_EXECUTE`. The measured build used UniXNU `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff`,
+Use the [strict fileset build](../README.md#ios-2701-kernel-diagnostics) to
+reach root selection. The standalone target tests `MH_EXECUTE` entry only.
+The measured build used UniXNU `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff`,
 DarwinBoot `59fcf5d493a579d1a8a81b758a06686ff23f3910` and LLVM from Android
 NDK `28.2.13676358`. The test loader also carried the board's USB firmware
 observation patch. From this checkout, use a private DarwinBoot source copy
@@ -70,8 +71,24 @@ second banner. The initial lease starts before enumeration, so opening late
 can fail the timing check. Both tests require a fresh 9008 on the same USB
 path. A serial error or a reset screen alone cannot establish this.
 
+For a longer test, select the number of acknowledged feeds before the host
+goes silent. Budget `--seconds` for enumeration, all feeds and the return to
+9008. The following run kept the observer alive past the first 45 seconds
+and captured the 60-second XNU root timeout. The probe reports the panic
+and exits with status 1 even when it verifies the watchdog reset.
+
+```sh
+python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
+  --build 24A446 --early --watchdog --verify-watchdog-return \
+  --watchdog-acks 20 --seconds 150 --out boot-long.cdc
+python scripts/nx769j-milestone.py boot-long.cdc
+```
+
 For continuous capture use `--watchdog` without the verification switches.
-Keep feeding until the capture deadline. To request EDL immediately, close
+The default total time for `--build 24A446 --watchdog` is 120 seconds. The
+measured 35-second enumeration and 60-second root wait exceeded the old
+90-second limit. Other modes still default to 90 seconds. An explicit
+`--seconds` overrides either default. To request EDL immediately, close
 the capture handle while the lease is live and run
 `python scripts/request-nx769j-edl.py --port COM20` using the current CDC port.
 Check for `NX769J EDL REQUESTED`, detachment and the new 9008 function.
@@ -79,8 +96,12 @@ Check for `NX769J EDL REQUESTED`, detachment and the new 9008 function.
 `--early` accepts the DarwinBoot marker as evidence of handoff. Without it,
 `--build 24A446` requires the XNU IRQ marker. The detector separates inserted
 CPU1 checkpoint and ACK frames from XNU text while retaining every raw byte.
-A panic or early exception returns 1 even when the reset test succeeds.
-The boot result and the recovery measurement are independent.
+Live capture and `nx769j-milestone.py` share this decoder. Preserve CRLF in
+raw captures. The probe distinguishes POST, AppleImage4, AMFI, trust cache
+completion, APFS module startup, the requested media UUID and BSD selection.
+The last two are separate from an actual mount or a running PID 1.
+A panic or early exception always fails the boot check. The time to 9008
+measures the independent recovery path.
 
 ## Phone evidence
 
@@ -88,6 +109,56 @@ These local runs used the normal dual-boot image. Each changed image had
 an independent backup, QEMU checks, a `boot_a`-only install and a full 96 MiB
 readback. Repeated runs of image 04 only re-read the GPT and `boot_a`, then
 reset. The hardware tests did not resize a partition or write `userdata`.
+
+### Strict fileset on NX769J
+
+The fileset built from `124ec90572024f59ffb5df348e17b620c4f938e7` resolved
+38 closure entries with no missing targets or stubs. The resulting 93,667,328
+bytes contained 32 fileset entries and one observer mailbox. All 11 QEMU
+entry cases and both menu fixtures passed. The installed `boot_a` matched
+the candidate. Each repeat used a GPT4 and full `boot_a` readback and reset
+without reinstalling the image. The inspection run also read GPT0 and three
+sectors from the [dedicated partition](IOS-ROOT-STORAGE.md#nx769j-24a446-root-wait).
+
+| Capture under `out/ios27/fileset01/` | Bytes | ACKs | Last CPU0 observation | Same-path 9008 |
+| --- | ---: | ---: | --- | ---: |
+| `boot.cdc` | 30164 | 4 | IOMedia wait | 15.466 s after ACK |
+| `unfed.cdc` | 30060 | 0 | IOMedia wait | 45.108 s from open |
+| `explicit.cdc` | 30216 | 6 | IOMedia wait | 0.587 s from EDL request |
+| `inspect.cdc` | 30554 | 19 | IOMedia wait | 0.574 s from EDL request |
+| `long.cdc` | 30860 | 20 | root wait panic | 15.472 s after ACK |
+| `postpanic.cdc` | 31002 | 25 | root wait panic | 0.583 s from EDL request |
+
+All six boots passed corecrypto POST, loaded the AppleImage4 and AMFI
+policies, loaded external trust caches 0 and 1 and started APFS. Both longer
+captures recorded the same failure. CPU1 inserted `NX769J EARLY panic` into
+the doubled panic text at different byte offsets. The decoder recovered
+this line in both cases.
+
+```text
+panic(cpu 0 caller 0xfffffff00b4cac6c): Failed to mount root device @IOKitBSDInit.cpp:1001
+```
+
+The final run kept feeding for five more ACKs after the panic. The phone
+acknowledged `NX769J EDL REQUESTED`. COM20 detached and COM10 appeared at
+USB `1-2.2`. CPU1 can answer while CPU0 has stopped. A heartbeat measures
+the observer's health only. Without a feed, the observer requests EDL even
+if XNU is progressing.
+
+The kernel reported missing nonce data, `/chosen/asmb`, the interrupt
+controller, CPU debug interface, panic region and manifest information.
+AMFI reported a VM and skipped the PMGRAON latch on the AVP path. Policy
+loading alone does not qualify these services or hardware PMGR. No 24A446
+root mount, launchd, iOS display, input, SMP or GPU result was observed.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Strict kernel | `0169d68c060d082576b8432d407202bb9877ec9587f6567683d70ca1a709c857` |
+| Installed `boot_a` | `ac02c901c1d18a9440bc370f8bb7dcf1a951404a6fd29f929646cbe8979070ee` |
+| `long.cdc` | `176da129c523efcf0b943d6f19802c80f34a520dc8a24236678317fb5b488c9c` |
+| `postpanic.cdc` | `203d5c1463e324d190666496f30a244ec9bc3a310460ecf9b13168dc2bcf7982` |
+
+### Standalone kernel runs
 
 | Local run under `out/ios27/` | Raw bytes | ACKs | Last observation | Same-path 9008 |
 | --- | ---: | ---: | --- | ---: |

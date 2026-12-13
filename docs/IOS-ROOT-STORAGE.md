@@ -1,5 +1,44 @@
 # iOS root storage on UniXNU devices
 
+## NX769J 24A446 root wait
+
+The [strict fileset](EARLY-CDC.md#strict-fileset-on-nx769j) reached APFS
+registration and waited for `IOMedia` with the OS UUID below. No BSD root
+selection was recorded. In `fileset01/long.cdc` the wait began at kernel time
+34.279466 s. At 94.280661 s, XNU printed `Still waiting for root device` and
+panicked with `Failed to mount root device @IOKitBSDInit.cpp:1001`. The
+second long run reproduced the timeout. In the assembled 12377.121.6 tree,
+`IOFindBSDRoot` reads `/chosen/root-matching` at line 802, waits for the
+service at line 975 and takes the iOS panic path on timeout. These captures
+show no attempt to mount a selected 24A446 volume.
+
+Two independent conditions prevent a match.
+
+1. `configs/nx769j_ios27.config` disables native UFS, RAM block and source
+   storage. The device needs a storage provider to publish the volumes.
+2. The 32 GiB `unixnu` partition still holds the 20F66 root. A read-only EDL
+   check verified the GPT header and entry CRCs, a single non-overlapping
+   `unixnu` extent, the SHNGROOT v2 manifest and one APFS sector per volume.
+   The two sectors matched the saved 20F66 image byte for byte.
+
+| Volume | Measured in `unixnu` | Required by the 24A446 profile |
+| --- | --- | --- |
+| OS | `97A3EB1A-5218-4936-BC85-9574EC2C8CC9` | `E3F4AED0-4454-4D5B-833C-E27E99C4F67B` |
+| SystemOS | `556915A0-5005-4DE5-B3E4-6B489DBB4C1A` | `8B599D21-9ABD-4050-8BA2-C61349890BED` |
+
+The 4096-byte manifest hashes to
+`19b877cd517c9281e524052a9f448f8328d3ba9c149fac135217f2e1ddf7669f`.
+The read sampled the partition. Preserve and verify a full 34,359,738,368-byte
+backup before replacing it. The 8,423,211,008-byte 20F66 image covers only
+its declared windows and tables. Keep Android `userdata` outside every range.
+
+For the next test, check read-only UFS capacity, GPT and the manifest against
+these measurements over CDC. Verify both decrypted D94AP windows against the
+[profile](../os-profiles/ios-27.0.1-24A446/profile.toml) and generate matching
+root policies before installation. Keep logs on USB and persistence disabled.
+
+## Other device reports
+
 The following comparisons use maintainer-reported panel observations and serial captures from the UniXNU device directory. [Chinese device directory](https://unixnu.com/zh/devices/)
 
 ## OnePlus Pad Pro (caihong, SM8650) — restore root in RAM

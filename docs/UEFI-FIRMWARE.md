@@ -45,28 +45,32 @@ reported by `avbtool` before appending the footer. This was 100593664 bytes
 on the 100663296-byte backup. The final file fills the partition. Free space
 in the table measures how much larger a future build can be.
 
-| Input on 2026-12-13 | FAT free (MiB) | Gzip + DTB (MiB) | Space before AVB limit (MiB) |
+| Input | FAT free (MiB) | Gzip + DTB (MiB) | Space before AVB limit (MiB) |
 | --- | ---: | ---: | ---: |
+| Strict 24A446 fileset on NX769J | 37.554 | 41.669 | 54.258 |
 | Native 24A446 diagnostic image | 103.560 | 23.315 | 72.613 |
 | Incomplete 89.328 MiB fileset, sizing only | 37.554 | 41.662 | 54.266 |
 | Same sample with 20F66 GPU addon | 28.742 | 50.403 | 45.523 |
 | Same sample with GPU addon and 20F66 Data seed | 27.272 | 50.978 | 44.949 |
 
 The last three rows measure allocation and compression in a temporary copy.
-The fileset still had 15 unresolved references in nine components. Strict
-prelink wrote no candidate. Neither the GPU addon nor the Data seed was
-included in the native diagnostic image. Measure both limits again after
-adding drivers. DXE drivers also have a separate 3 MiB firmware limit. This
-build left 2213712 bytes in `FVMAIN_COMPACT`. Check the FDF and build log
+That earlier fileset had 15 unresolved references in nine components.
+The strict build in the first row resolved them all. Both diagnostic builds
+exclude the GPU addon and Data seed. Measure both limits again after adding
+drivers. DXE drivers have a separate 3 MiB firmware limit. The original host
+fixture left 2213712 bytes in `FVMAIN_COMPACT`. Check the FDF and build log
 after each change to the firmware.
 
 ### Build and check the image locally
 
-1. Build the [native kernel](../README.md#ios-2701-kernel-diagnostics).
+1. Build the [24A446 kernel](../README.md#ios-2701-kernel-diagnostics).
    From the UniXNU checkout, run `./unixnu payload -D "$D"
    --trust-cache "$TRUST_CACHE" --unique-chip-id "$PLATFORM_SEED"` with the
    D94AP bundle and the private board seed. Keep `payload.img`, `payload.json`
-   and `kernel.json` from the same build. The diagnostic menu excludes Data.
+   and `kernel.json` from the same build. For the strict build pass
+   `--kernel "$WORK/kernel/kernel.macho"` to `./unixnu payload` and compare
+   both kernel hashes in `payload.json` with `candidate_sha256` in `kernel.json`.
+   The diagnostic menu excludes Data.
 2. Rebuild the board entry with `python3 scripts/build-power-on-entry.py --llvm-bin
    "$LLVM_BIN" --libfdt "$LIBFDT" --out "$ENTRY"`. Build the menu with
    `UNIXNU_EDK2="$EDK2" bash firmware/menu/build-selector.sh --power-on
@@ -77,7 +81,8 @@ after each change to the firmware.
 3. From the device repository, use Python 3.11 or later with `pyfatfs`
    (tested with 1.1.0). Supply the pinned Android kernel backup, BootShim,
    transport DTB, captured ABL FDT and an unused output path. `$WORK` is
-   the standalone `out/nx769j/ios-27.0.1-24A446/nx769j_ios27_native` directory.
+   `out/nx769j/ios-27.0.1-24A446/nx769j_ios27` for the fileset or its sibling
+   `nx769j_ios27_native` for the standalone kernel.
 
 ```sh
 python3 scripts/build-power-on-image.py \
@@ -118,6 +123,10 @@ The two hashes above belong to host fixtures. A later [observer image](EARLY-CDC
 booted through ABL and reached both the DarwinBoot and XNU CDC markers on
 NX769J. Its 3 MiB FD has 2200312 bytes free in `FVMAIN_COMPACT`. Physical
 menu input and Android boot completion remain unverified for this image.
+The [strict fileset](EARLY-CDC.md#strict-fileset-on-nx769j) used the same FD.
+The 96 MiB `boot_a` readback matched the QEMU-tested image. Its UniXNU action
+reached the APFS media wait on the phone. QEMU checked the Android return path.
+An Android desktop boot with this image remains unverified.
 No storage, iOS display, touch or GPU result from 20F66 qualifies 24A446.
 
 ## Android entry from dedicated recovery

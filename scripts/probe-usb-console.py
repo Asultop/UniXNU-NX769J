@@ -10,6 +10,7 @@ from pathlib import Path
 import serial
 from serial.tools import list_ports
 
+from nx769j_cdc_boot import BOOT_LEASE, EARLY_MARKER, ObserverText
 from nx769j_cdc_panic import PanicDetector
 from nx769j_cdc_watchdog import HostWatchdog
 from nx769j_console_port import BUILDS, CDC, console_build, is_console
@@ -17,8 +18,6 @@ from nx769j_console_port import BUILDS, CDC, console_build, is_console
 EDL = (0x05C6, 0x9008)
 XNU_MARKERS = {build: f'NX769J XNU {build} kernel_bootstrap_thread irqs on'.encode('ascii') for build in BUILDS}
 XNU_MARKER = XNU_MARKERS['20F66']
-EARLY_MARKER = b'NX769J DARWINBOOT 24A446 ExitBootServices OK'
-BOOT_LEASE = EARLY_MARKER + b' cpu=1 WD armed boot=45 feed=15\r\n'
 
 
 def report(message):
@@ -31,48 +30,6 @@ def usb_ports():
 
 def usb_path(port):
     return (port.location or '').split(':', 1)[0]
-
-
-class ObserverText:
-    """Separate CPU1 frames inserted between arbitrary bytes of CPU0 output."""
-    prefixes = (b'\r\nNX769J EARLY ', b'\r\nNX769J WD ACK ')
-    frame = re.compile(rb'\r\nNX769J (?:EARLY [^\r\n]{1,256}|WD ACK [0-9a-f]{8})\r\n')
-
-    def __init__(self):
-        self.pending = b''
-
-    def console(self, data):
-        # Only remove fully framed records. Preserve ordinary XNU line breaks,
-        # and hold a possible split record for at most one observer line.
-        text = self.frame.sub(b'', self.pending + data)
-        self.pending = b''
-        pos = text.rfind(b'\r\n', max(0, len(text) - 280))
-        if pos >= 0:
-            last = text[pos:]
-            if last.startswith(self.prefixes) or any(prefix.startswith(last) for prefix in self.prefixes):
-                self.pending = last
-                return text[:pos]
-        if text.endswith(b'\r'):
-            self.pending = b'\r'
-            return text[:-1]
-        return text
-
-
-class EarlyLog:
-    """Report complete observer lines across arbitrary USB packet boundaries."""
-    def __init__(self):
-        self.tail = b''
-        self.failure = None
-
-    def observe(self, data):
-        lines = (self.tail + data).split(b'\n')
-        self.tail = lines.pop()[-512:]
-        for line in lines:
-            if line.startswith(b'NX769J EARLY '):
-                stage = line[13:].rstrip(b'\r').decode('ascii', errors='replace')
-                report('Early boot: ' + stage)
-                if stage.startswith(('early exception', 'panic', 'bootstrap tables exhausted')):
-                    self.failure = stage
 
 
 def watchdog_return(cable, started, deadline, *, unfed=False):
@@ -94,13 +51,16 @@ def watchdog_return(cable, started, deadline, *, unfed=False):
 
 
 def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None,
-            *, early=False, verify_return=False, location=None, verify_unfed=False):
+            *, early=False, verify_return=False, location=None, verify_unfed=False, watchdog_acks=None):
     if early and (build != '24A446' or require_xnu_marker):
         raise ValueError('--early requires --build 24A446 and excludes --require-xnu-marker')
     if verify_unfed and (not early or watchdog or verify_return):
         raise ValueError('--verify-unfed-return requires --early and excludes --watchdog and --verify-watchdog-return')
     if verify_return and not watchdog:
         raise ValueError('--verify-watchdog-return requires --watchdog')
+    if watchdog_acks is not None and (not verify_return or watchdog_acks < 1):
+        raise ValueError('--watchdog-acks requires --verify-watchdog-return and a positive count')
+    stop_after = watchdog_acks or 4
     if build is not None:
         if build not in BUILDS or identity != CDC:
             raise ValueError('Select a supported NX769J CDC build')
@@ -155,8 +115,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     markers = [XNU_MARKERS[build]] if build else list(XNU_MARKERS.values())
     handoff = BOOT_LEASE if verify_unfed else EARLY_MARKER
     handoff_tail = b''
-    observer = ObserverText() if build == '24A446' else None
-    checkpoints = EarlyLog() if early else None
+    observer = ObserverText(report) if build == '24A446' else None
     stopped = verify_unfed
     link_failed = False
     keep = max(map(len, markers)) - 1
@@ -187,14 +146,12 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                 if not count:
                     report('Received first bytes.')
                 count += len(data)
-                if checkpoints:
-                    checkpoints.observe(data)
-                    if not found_handoff:
-                        block = handoff_tail + data
-                        found_handoff = handoff in block
-                        handoff_tail = block[-(len(handoff) - 1):]
-                        if found_handoff:
-                            report('Received ' + handoff.decode('ascii').strip())
+                if early and not found_handoff:
+                    block = handoff_tail + data
+                    found_handoff = handoff in block
+                    handoff_tail = block[-(len(handoff) - 1):]
+                    if found_handoff:
+                        report('Received ' + handoff.decode('ascii').strip())
                 console = observer.console(data) if observer else data
                 if panic.observe(console):
                     report('XNU panic detected. Continuing raw capture until the deadline.')
@@ -207,10 +164,10 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
             if wd:
                 try:
                     wd.observe(data)
-                    if verify_return and not stopped and wd.count >= 4 and not wd.pending:
+                    if verify_return and not stopped and wd.count >= stop_after and not wd.pending:
                         stopped = True
                         deadline = min(deadline, wd.last_ack + 25)
-                        report('Stopped FEED after four ACKs. Keeping DTR high until disconnect.')
+                        report(f'Stopped FEED after {wd.count} ACKs. Keeping DTR high until disconnect.')
                 except TimeoutError as error:
                     report(str(error))
                     link_failed = True
@@ -218,7 +175,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     report(f'Captured {count} bytes from one attachment.')
     # Observer checkpoints may precede the detailed panic by several packets.
     # Keep the boot diagnosis even if the link or the subsequent reset fails.
-    failure = panic.reason() or (checkpoints and checkpoints.failure)
+    failure = panic.reason() or (observer and observer.failure)
     if failure:
         report('Boot failed: ' + failure)
     if verify_unfed and (not found_handoff or not watchdog_return(cable, opened_at, deadline, unfed=True)):
@@ -243,14 +200,17 @@ def main():
     parser.add_argument('--usb-id', metavar='VID:PID', help='capture from this USB serial function in hexadecimal')
     parser.add_argument('--port', help='also match this port name on composite devices')
     parser.add_argument('--out', type=Path, help='new raw log file')
-    parser.add_argument('--seconds', type=int, default=90, help='total enumeration and capture time')
+    parser.add_argument('--seconds', type=int,
+                        help='total time including enumeration (120 with 24A446 watchdog, otherwise 90)')
     parser.add_argument('--watchdog', action='store_true',
                         help='feed a watchdog build until capture ends; stopping feeds requests EDL after 15 s')
     parser.add_argument('--early', action='store_true',
                         help='require the 24A446 DarwinBoot handoff marker instead of the XNU IRQ marker')
     parser.add_argument('--location', help='match the physical USB path, e.g. 1-2.2')
     parser.add_argument('--verify-watchdog-return', action='store_true',
-                        help='stop after four ACKs and verify automatic 9008 on the same USB path')
+                        help='stop feeding and verify automatic 9008 on the same USB path')
+    parser.add_argument('--watchdog-acks', type=int, metavar='N',
+                        help='with --verify-watchdog-return, stop after N acknowledged feeds (default 4)')
     parser.add_argument('--verify-unfed-return', action='store_true',
                         help='with --early, send no FEED and check the first 45 s lease on the same USB path')
     parser.add_argument('--require-xnu-marker', action='store_true',
@@ -260,19 +220,24 @@ def main():
     args = parser.parse_args()
     if args.usb_id is None:
         if (args.out or args.port or args.require_xnu_marker or args.watchdog or args.build
-                or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return):
+                or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return
+                or args.watchdog_acks is not None):
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
             print(f'{p.device} {p.vid:04x}:{p.pid:04x} {p.description}{role}')
         return 0
+    if args.seconds is None:
+        # This handset takes about 35 seconds to enumerate. XNU waits another
+        # 60 seconds for root media before the first useful failure message.
+        args.seconds = 120 if args.build == '24A446' and args.watchdog else 90
     if not re.fullmatch(r'[0-9a-fA-F]{4}:[0-9a-fA-F]{4}', args.usb_id) or not args.out or args.seconds <= 0:
         parser.error('capture requires a four-digit VID:PID, --out and a positive --seconds')
     try:
         return capture(tuple(int(v, 16) for v in args.usb_id.split(':')), args.port, args.out,
                        args.seconds, args.require_xnu_marker, args.watchdog, args.build,
                        early=args.early, verify_return=args.verify_watchdog_return, location=args.location,
-                       verify_unfed=args.verify_unfed_return)
+                       verify_unfed=args.verify_unfed_return, watchdog_acks=args.watchdog_acks)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 
