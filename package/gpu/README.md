@@ -455,6 +455,14 @@ check discovery, client open, process-owned submission and retirement, then
 surface presentation and visible output separately. The sheng A740 and
 macOS bundle contracts are not 20F66 ABI definitions.
 
+With `nx769j-gpu-diag=1`, `NX769J GPU jobs` reports accepted submissions,
+completed retirements and recovery drops for `backboardd`, `SpringBoard`,
+`vktest` and `mtltest`. Each stage includes its last PID and fence. Recovery
+that drops a guilty job or runs a NOP does not count as successful work.
+These counters cover the native submitter only. Zero jobs do not establish
+whether a process discovered the plugin, and positive jobs still need a
+separate link to the surface presented on the panel.
+
 | Local artifact (`metal-backboard-control/auto/`) | SHA-256 |
 | --- | --- |
 | `after/boot_a.img` | `64179f2615424a5a41090bcb2283bca00d5bc0cfbe264826901bbf73b466aa26` |

@@ -30,6 +30,7 @@ extern "C" {
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoVm.h"
 #include "GpuBridge.h"
+#include "GpuJobOwners.h"
 
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit *submit, NativeAdrenoRing *ring,
     const NativeAdrenoRingClock *clock, const NativeAdrenoTimer *timer, const NativeAdrenoAbiDeviceInfo *info,
@@ -70,6 +71,8 @@ AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, 
 }
 
 namespace nx769j_gpu {
+GpuJobOwners gJobOwners;
+
 namespace {
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...)
@@ -323,6 +326,15 @@ publishReport()
 	    unsigned(native_adreno_table_switches[4]), unsigned(native_adreno_table_switches[5]),
 	    unsigned(native_adreno_table_switches[0]), unsigned(native_adreno_table_switches[1]));
 	if (!native_adreno_diag) return;
+	// Each PID/fence pair is atomic; the stage totals are sampled independently.
+	for (unsigned owner = 0; owner < GpuJobOwners::Count; ++owner) {
+		const auto submit = gJobOwners.read(owner, GpuJobOwners::Submitted);
+		const auto retire = gJobOwners.read(owner, GpuJobOwners::Retired);
+		const auto drop = gJobOwners.read(owner, GpuJobOwners::Dropped);
+		printf("NX769J GPU jobs %s submit %u last %u/%u retire %u last %u/%u drop %u last %u/%u\n",
+		    GpuJobOwners::name(owner), submit.count, submit.pid, submit.fence,
+		    retire.count, retire.pid, retire.fence, drop.count, drop.pid, drop.fence);
+	}
 	const auto &phase = native_adreno_maint_phase[NativeAdrenoPhaseSubmit];
 	printf("NX769J GPU diagnostics wc-enabled %u system-wc %u owned/io %u/%u submit maintenance calls %llu KiB %llu reasserted %u distrusted %u\n",
 	    unsigned(native_adreno_wc_enabled), unsigned(NativeAdrenoUserClient::systemWriteCombined()),
