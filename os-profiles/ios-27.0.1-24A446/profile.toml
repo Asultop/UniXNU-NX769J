@@ -33,7 +33,8 @@ fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustC
 
 [kernel.prelink]
 tool = "scripts/prelink-nx769j-24A446.py"
-kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+# The shared build seals the final unstripped file for corecrypto POST.
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
 kernelcache_sha256 = "fa07057bf34f33af1ec26681ad0c87c13e5aaa548a300740eddb0e92876e5f95"
 slide = "-0x1000000"
 # D94AP AppleMobileFileIntegrity initializer, bound to this collection only.

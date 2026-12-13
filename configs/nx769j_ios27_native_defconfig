@@ -1,0 +1,2 @@
+# Standalone MH_EXECUTE. arm_init rebases __TEXT,__thread_starts.
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=n

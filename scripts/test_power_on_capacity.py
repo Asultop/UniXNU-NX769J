@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline normal-boot format tests. No handset, IPSW or real firmware required."""
 import hashlib
+import hmac
 import importlib.util
 from pathlib import Path
 import struct
@@ -125,6 +126,32 @@ class DiagnosticTests(unittest.TestCase):
                            ('prelink_skipped', False), ('kernelcache_kexts_added', True)]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 boot.check_kernel(kernel, {**report, key: value}, profile)
+
+    def test_early_console_requires_standalone_fixups_and_a_paired_loader(self):
+        loader = b'NX769J-24A446\0NX769J DARWINBOOT 24A446 ExitBootServices OK'
+        args = ['cpus=1', 'nx769j-cdc=1', 'nx769j-cdc-wd=1', 'nx769j-cdc-early=1']
+        image = bytearray(0x10500)
+        struct.pack_into('<III', image, 12, 2, 2, 384)
+        struct.pack_into('<II16s4Q3I', image, 32, 0x19, 312, b'__TEXT', 0, 512, 0, 512, 5, 5, 3)
+        struct.pack_into('<16s16sQQI', image, 104, b'__thread_starts', b'__TEXT', 416, 8, 416)
+        struct.pack_into('<16s16sQQI', image, 184, b'__text', b'__TEXT', 424, 32, 424)
+        struct.pack_into('<16s16sQQI', image, 264, b'__fips_hmacs', b'__TEXT', 456, 32, 456)
+        image[456:488] = hmac.digest(b'\0', image[424:456], 'sha256')
+        struct.pack_into('<II16s4Q3I', image, 344, 0x19, 72, b'__DATA', 512, 0x10100, 512, 0x10100, 3, 3, 0)
+        image[512:520] = b'NX27LOG1'
+        boot.check_early_console(image, loader, args)
+        boot.check_early_console(b'', b'', [])
+        with self.assertRaisesRegex(ValueError, 'DarwinBoot'):
+            boot.check_early_console(image, b'', args)
+        for extra in ('cpus=8', 'cpumask=3', 'smp=1', 'nx769j-cdc-wd=0'):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                boot.check_early_console(image, loader, args + [extra])
+        for at, value in [(32, 0x80000034), (36, 0), (144, 0), (344 + 60, 7),
+                          (424, 1), (456, 0), (264 + 40, 31), (184 + 48, 512), (512, 0), (520, 1)]:
+            bad = image.copy()
+            struct.pack_into('<I', bad, at, value)
+            with self.subTest(at=at), self.assertRaises(ValueError):
+                boot.check_early_console(bad, loader, args)
 
     def test_strict_fileset(self):
         kernel, report = sample_kernel(12)

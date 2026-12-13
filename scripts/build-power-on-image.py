@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -178,7 +179,70 @@ def check_large_firmware(entry, driver):
     require(FAT_TAG in entry and FAT_TAG in driver, 'Rebuild both the normal entry and firmware for 128 MiB')
 
 
-def large_fat(args, dest):
+def check_early_console(kernel, loader, arguments):
+    """Check the same file-backed mapping DarwinBoot will search after loading."""
+    if 'nx769j-cdc-early=1' not in arguments:
+        return
+    for arg in ('cpus=1', 'nx769j-cdc=1', 'nx769j-cdc-wd=1', 'nx769j-cdc-early=1'):
+        key = arg.partition('=')[0]
+        require([a for a in arguments if a.partition('=')[0] == key] == [arg],
+                'Early console needs exactly one ' + arg)
+    require(not any(a.partition('=')[0] in ('smp', 'cpumask') for a in arguments),
+            'Early console owns CPU1')
+    require(b'NX769J DARWINBOOT 24A446 ExitBootServices OK' in loader and b'NX769J-24A446' in loader,
+            'Rebuild DarwinBoot with the 24A446 observer')
+    kind, count, cmd_bytes = struct.unpack_from('<III', kernel, 12)
+    pos, end = 32, 32 + cmd_bytes
+    require(end <= len(kernel), 'Truncated kernel commands')
+    mailbox = 0
+    threaded = False
+    code = seal = None
+    for _ in range(count):
+        require(pos + 8 <= end, 'Missing kernel command')
+        cmd, length = struct.unpack_from('<II', kernel, pos)
+        require(8 <= length <= end - pos and length % 8 == 0, 'Bad kernel command size')
+        if kind == 2:
+            require(cmd != 0x80000034, 'Standalone XNU has chained fixups. Use nx769j_ios27_native_defconfig')
+        if cmd == 0x19:  # LC_SEGMENT_64
+            require(length >= 72, 'Short kernel segment')
+            va, mem, start, size, _, prot, sections = struct.unpack_from('<4Q3I', kernel, pos + 24)
+            require(size <= mem and start + size <= len(kernel) and sections * 80 <= length - 72,
+                    'Bad kernel segment bounds')
+            if prot == 3:
+                at = kernel.find(b'NX27LOG1', start, start + size)
+                while at >= 0:
+                    if (va + at - start) % 64 == 0 and at + 0x10100 <= start + size:
+                        require(not any(kernel[at + 8:at + 0x10100]), 'Nonzero early console state')
+                        mailbox += 1
+                    at = kernel.find(b'NX27LOG1', at + 8, start + size)
+            segment = kernel[pos + 8:pos + 24].rstrip(b'\0')
+            if kind == 2 and segment in (b'__TEXT', b'__TEXT_EXEC'):
+                for slot in range(pos + 72, pos + 72 + sections * 80, 80):
+                    name = kernel[slot:slot + 16].rstrip(b'\0')
+                    if name not in (b'__text', b'__fips_hmacs', b'__thread_starts'):
+                        continue
+                    address, nbytes, offset = struct.unpack_from('<QQI', kernel, slot + 32)
+                    require(start <= offset and offset + nbytes <= start + size and
+                            address == va + offset - start and kernel[slot + 16:slot + 32].rstrip(b'\0') == segment,
+                            'Bad standalone section bounds')
+                    if name == b'__thread_starts' and segment == b'__TEXT':
+                        threaded = nbytes >= 8 and nbytes % 4 == 0
+                    if name == b'__text':
+                        require(code is None and nbytes, 'Expected one standalone code section')
+                        code = memoryview(kernel)[offset:offset + nbytes]
+                    if name == b'__fips_hmacs':
+                        require(seal is None and nbytes == 32, 'Expected one standalone POST digest')
+                        seal = kernel[offset:offset + nbytes]
+        pos += length
+    require(pos == end and mailbox == 1, 'Expected one aligned, writable early console mailbox')
+    if kind == 2:
+        require(threaded, 'Missing standalone __thread_starts. Use nx769j_ios27_native_defconfig')
+        # Mirror seal-source-crypto-kernel.py without modifying the payload.
+        require(code is not None and seal == hmac.digest(b'\0', code, 'sha256'),
+                'Standalone POST digest mismatch. Use the final .unstripped kernel')
+
+
+def large_fat(args, dest, loader):
     """Keep the UniXNU payload intact except for the NX769J dual-boot menu."""
     board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
     spec = board['payload']
@@ -203,7 +267,9 @@ def large_fat(args, dest):
         pins[prefix + '.gpuaddon'] = report['gpu_addon_sha256']
     with PyFatFS(str(dest)) as volume:
         require(set(volume.walk.files()) == {menu, *pins}, 'Unexpected files on the diagnostic volume')
-        check_kernel(volume.readbytes(prefix), json.loads(args.kernel_report.read_bytes()), profile)
+        kernel = volume.readbytes(prefix)
+        check_kernel(kernel, json.loads(args.kernel_report.read_bytes()), profile)
+        check_early_console(kernel, loader, spec['kernel_args'])
         check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']))
         # The shared payload builder adds reset and shutdown. Keep only XNU
         # and the board action that restores the original Linux Image header.
@@ -312,7 +378,7 @@ def build(args, work):
         require(descriptor in fd, 'FD is missing the High_RAM conventional memory descriptor')
     if large:
         check_large_firmware(entry, drivers['Nx769jPowerOnFatDxe'])
-        fat = large_fat(args, work / 'menu.fat')
+        fat = large_fat(args, work / 'menu.fat', drivers['DarwinBoot'])
     elif data_profile:
         fat = lockscreen_fat(args, work / 'menu.fat')
     else:
