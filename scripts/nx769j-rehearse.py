@@ -69,7 +69,10 @@ def rows_of(text):
 
 
 def selftest():
-    probe = milestone_module().report_module().vulkan_sample()
+    report = milestone_module().report_module()
+    probe = report.vulkan_sample() + report.blit_sample()
+    blit = rows_of(CAPTURE + probe.replace('guard_changed 0\nVKTEST: /private', 'guard_changed 1\nVKTEST: /private'))
+    assert blit['gpu Vulkan'] == 'PASS' and blit['gpu Metal blit'] == 'FAIL', blit
     fragment = rows_of(CAPTURE + probe.replace('0 clearly wrong', ''))
     assert fragment['gpu stream'] == 'PASS' and fragment['gpu Vulkan'] == 'PARTIAL', fragment
     rows = rows_of(CAPTURE + probe)

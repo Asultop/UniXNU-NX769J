@@ -140,9 +140,9 @@ def verdicts(text):
     else:
         out.append(("power gauge", "FAIL", "the sweep covered the bus and no window ranks as the gauge"))
 
-    vulkan_state, vulkan_reason = report.vulkan_verdict(text)
-    milestone_state = {'PASS': 'PASS', 'FAIL': 'FAIL', 'INCOMPLETE': 'PARTIAL'}[vulkan_state]
-    out.append(("gpu Vulkan", milestone_state, vulkan_reason))
+    for name, check in [('gpu Vulkan', report.vulkan_verdict), ('gpu Metal blit', report.blit_verdict)]:
+        state, reason = check(text)
+        out.append((name, 'PARTIAL' if state == 'INCOMPLETE' else state, reason))
 
     gpu = "\n".join(report.gpu_section(text))
     ring = "\n".join(report.ring_decode(text, None))
@@ -260,6 +260,10 @@ def selftest():
         assert state == 'FAIL' and 'No PMGR?' in why, (state, why)
     rows = {name: state for name, state, _why in verdicts(FULL)}
     assert rows["gpu Vulkan"] == "PARTIAL", rows
+    assert rows["gpu Metal blit"] == "PARTIAL", rows
+    blit = report_module().blit_sample()
+    assert dict((n, s) for n, s, _ in verdicts(FULL + blit))['gpu Metal blit'] == 'PASS'
+    assert dict((n, s) for n, s, _ in verdicts(blit.replace('spawn 0', 'spawn 2')))['gpu Metal blit'] == 'FAIL'
     vk_pass = report_module().vulkan_sample()
     assert dict((n, state) for n, state, _ in verdicts(FULL + vk_pass))["gpu Vulkan"] == "PASS"
     failed = FULL + vk_pass.replace('guard_changed 0', 'guard_changed 12')

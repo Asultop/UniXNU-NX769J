@@ -636,9 +636,61 @@ def vulkan_sample():
     return ''.join('VKTEST: ' + row + '\n' for row in rows)
 
 
+METAL_CHILD = 'VKTEST: /private/var/ngpu/bin/mtltest -> '
+BLIT_ROWS = (
+    'start', 'device Turnip Adreno (TM) 750 (raytracing disabled) class NativeBridgeMetalDevice',
+    'queue ready', 'commit fill+copy',
+    'PASS completed bytes 16384 fill_wrong 0 copy_wrong 0 guard_changed 0',
+)
+
+
+def blit_sample():
+    return ''.join('MTLBLIT: ' + row + '\n' for row in BLIT_ROWS) + METAL_CHILD + 'spawn 0, exit status 0\n'
+
+
+def blit_verdict(text):
+    """Require a complete board blit and its parent's wait status for every attempt."""
+    records = re.compile(r'MTLBLIT: ([^\r\n]*)|' + re.escape(METAL_CHILD) + r'([^\r\n]*)|'
+                         r'NX769J WD armed boot=|VKTEST: start\b')
+    expected = [*BLIT_ROWS, 'spawn 0, exit status 0']
+    runs = []
+    current = None
+    for m in records.finditer(text):
+        if m[1] is None and m[2] is None:
+            current = None
+            continue
+        line = CONTAINER_LOG.sub('', m[1] if m[1] is not None else m[2]).strip()
+        if current is None or line == 'start':
+            current = []
+            runs.append(current)
+        if m[2] is not None:
+            status = re.fullmatch(r'spawn (-?\d+), exit status (0x[0-9a-f]+|\d+)', line)
+            if status and (int(status[1]) or int(status[2], 16)):
+                return 'FAIL', f'attempt {len(runs)}: {status[0]}'
+            current.append(line if status else 'missing child status')
+            current = None
+        elif line.startswith('FAIL'):
+            return 'FAIL', f'attempt {len(runs)}: blit client reported failure'
+        elif line.startswith('device ') and ' class ' in line and line != BLIT_ROWS[1]:
+            return 'FAIL', f'attempt {len(runs)}: unexpected Metal device or class'
+        elif re.fullmatch(r'PASS completed bytes \d+ fill_wrong \d+ copy_wrong \d+ guard_changed \d+', line) and line != BLIT_ROWS[-1]:
+            return 'FAIL', f'attempt {len(runs)}: wrong blit size, data or guards'
+        else:
+            current.append(line if line != expected[-1] else 'missing parent')
+    if not runs:
+        return 'INCOMPLETE', 'no MTLBLIT records'
+    for number, run in enumerate(runs, 1):
+        if run != expected:
+            missing = next((row for row in expected if row not in run), None)
+            why = 'missing ' + missing if missing else 'ambiguous checkpoint order'
+            return 'INCOMPLETE', f'attempt {number}: {why}'
+    return 'PASS', f'{len(runs)} complete attempt(s); A750 bridge, 16384 bytes, intact guards and clean exit'
+
+
 def report(text, limit):
     sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)),
-                ('Vulkan', [': '.join(vulkan_verdict(text))]), ('ring', ring_section(text)),
+                ('Vulkan', [': '.join(vulkan_verdict(text))]), ('Blit', [': '.join(blit_verdict(text))]),
+                ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -880,6 +932,20 @@ def selftest():
     assert vulkan_verdict('no Vulkan output\n')[0] == 'INCOMPLETE'
     failure = vulkan_verdict('VKTEST: start\nVKTEST: dlopen /private/var/hidden FAIL: loader')
     assert failure[0] == 'FAIL' and 'private' not in failure[1]
+    blit = blit_sample()
+    assert blit_verdict(good)[0] == 'INCOMPLETE'
+    assert blit_verdict((good + blit) * 2)[0] == 'PASS'
+    assert blit_verdict(blit.replace('fill_wrong', 'fill_' + injected + 'wrong'))[0] == 'PASS'
+    for token in ('750', 'NativeBridgeMetalDevice', '16384', 'fill_wrong 0', 'copy_wrong 0',
+                  'guard_changed 0', 'spawn 0', 'exit status 0', 'PASS'):
+        changed = 'FAIL' if token == 'PASS' else token + '1'
+        assert blit_verdict(blit.replace(token, changed) + blit)[0] == 'FAIL', token
+    for line in blit.splitlines(True):
+        assert blit_verdict(blit.replace(line, '') + blit)[0] == 'INCOMPLETE', line
+    assert blit_verdict(blit.replace('MTLBLIT: commit', 'NX769J WD armed boot=45\nMTLBLIT: commit'))[0] == 'INCOMPLETE'
+    assert blit_verdict(blit.replace('MTLBLIT: queue ready', 'MTLBLIT: queue ready\nMTLBLIT: queue ready'))[0] == 'INCOMPLETE'
+    assert blit_verdict(blit.replace('status 0', 'status 0x100'))[0] == 'FAIL'
+    assert blit_verdict(blit.replace(METAL_CHILD, 'MTLBLIT: '))[0] == 'INCOMPLETE'
     print('selftest ok')
 
 
