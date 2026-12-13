@@ -64,3 +64,324 @@ Forward the XNU 12377 development console and panic path to the NX769J CDC owner
 +#endif
  	if ((pca->flags & TOLOG) && c != '\0' && c != '\r' && c != 0177) {
  		log_putc((char)c);
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -223,6 +223,20 @@
+ 	.text
+ 
+ 
++/* CPU1 only reads this allocation. The PC-relative address is valid in
++ * both the identity and virtual mappings. No stack or C ABI is needed. */
++.macro nx769j_mark
++#if DEVELOPMENT || DEBUG
++	adrp x16, EXT(nx769j_cdc_mailbox)@page
++	add x16, x16, EXT(nx769j_cdc_mailbox)@pageoff
++	mov w17, #1
++	str w17, [x16, #(64 + 4 * $0)]
++	add x16, x16, #(64 + 4 * $0)
++	dc cvac, x16
++	dsb sy
++#endif
++.endmacro
++
+ /*
+  * __start trampoline is located at a position relative to LowResetVectorBase
+  * so that iBoot can compute the reset vector position to set IORVBAR using
+@@ -472,6 +486,7 @@
+ 	.align 2
+ 	.globl EXT(start_first_cpu)
+ LEXT(start_first_cpu)
++	nx769j_mark 3
+ 
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+@@ -483,7 +498,17 @@
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
++#if DEVELOPMENT || DEBUG
++	adrp x16, EXT(nx769j_cdc_mailbox)@page
++	add x16, x16, EXT(nx769j_cdc_mailbox)@pageoff
++	ldr w17, [x16, #8]
++	cbz w17, Lnx_default_vectors
++	adrp x0, EXT(nx769j_early_vectors)@page
++	add x0, x0, EXT(nx769j_early_vectors)@pageoff
++Lnx_default_vectors:
++#endif
+ 	MSR_VBAR_EL1_X0
++	nx769j_mark 4
+ 
+ 
+ 	// Get the kernel memory parameters from the boot args
+@@ -578,6 +603,7 @@
+ 	add		x0, x0, x1							// base is kernel link address + slide
+ 
+ Lkernelcache_base_found:
++	nx769j_mark 5
+ 	/*
+ 	 * Adjust physical and virtual base addresses to account for physical
+ 	 * memory preceeding xnu Mach-O header
+@@ -628,10 +654,12 @@
+ 
+ 	b Lbootstrap_tables_ready
+ Lbootstrap_tables_exhausted:
++	nx769j_mark 29
+ 	// MMU is still off. Stop with the offending cursor/end preserved for
+ 	// the early debugger rather than corrupting memory or forging a map.
+ 	b Lbootstrap_tables_exhausted
+ Lbootstrap_tables_ready:
++	nx769j_mark 6
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -665,6 +693,7 @@
+ 	// Set the translation control register.
+ 	MOV64	x1, TCR_EL1_BOOT
+ 	MSR_TCR_EL1_X1
++	nx769j_mark 7
+ 
+ 
+ 	/* Set up translation table base registers.
+@@ -683,6 +712,7 @@
+ 	add		x0, x25, PGBYTES
+ 	and		x0, x0, #(TTBR_BADDR_MASK)
+ 	MSR_TTBR1_EL1_X0
++	nx769j_mark 8
+ 
+ 	// Set up MAIR attr0 for normal memory, attr1 for device memory
+ 	mov		x0, xzr
+@@ -759,10 +789,12 @@
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++	nx769j_mark 9
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
++	nx769j_mark 10
+ 
+ #if !VMAPPLE
+ 	MOV64	x1, SCTLR_EL1_DEFAULT
+@@ -828,6 +860,7 @@
+ 	mov	lr, x21
+ #endif
+ 
++	nx769j_mark 11
+ 	// Return to arm_init()
+ 	ret
+ 
+@@ -898,6 +931,31 @@
+ 	/* Return to arm_init() */
+ 	ret
+ 
++#if DEVELOPMENT || DEBUG
++	.align 11
++	.globl EXT(nx769j_early_vectors)
++LEXT(nx769j_early_vectors)
++	.rept 16
++	b Lnx_early_exception
++	.align 7
++	.endr
++Lnx_early_exception:
++	adrp x16, EXT(nx769j_cdc_mailbox)@page
++	add x16, x16, EXT(nx769j_cdc_mailbox)@pageoff
++	mrs x17, ESR_EL1
++	str x17, [x16, #16]
++	mrs x17, ELR_EL1
++	str x17, [x16, #24]
++	mrs x17, FAR_EL1
++	str x17, [x16, #32]
++	str x30, [x16, #40]
++	stp x0, x1, [x16, #48]
++	dc cvac, x16
++	dsb sy
++	nx769j_mark 31
++	b .
++#endif
++
+ //#include	"globals_asm.h"
+ 
+ /* vim: set ts=4: */
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -357,6 +357,12 @@
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++#if DEVELOPMENT || DEBUG
++	extern void nx769j_early_stage(unsigned);
++	extern unsigned long nx769j_early_vectors_begin(void);
++	unsigned long nx_saved_vbar = nx769j_early_vectors_begin();
++	nx769j_early_stage(12);
++#endif
+ #if T0SZ_USER != T0SZ_BOOT
+ 	/* Final TTBR0 size before the first pointer is signed (see TCR_EL1_KVA_ENTRY). */
+ 	set_tcr(TCR_EL1_KVA_ENTRY);
+@@ -364,25 +370,46 @@
+ #endif /* T0SZ_USER != T0SZ_BOOT */
+ 
+ 	arm_slide_rebase_and_sign_image();
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(13);
++#endif
+ 
+ 	arm_static_if_init(args);
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(22);
++#endif
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+ 	const_boot_args = *args;
+ 	BootArgs = args = &const_boot_args;
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(23);
++#endif
+ 
+ #if APPLEVIRTUALPLATFORM
+ 	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
+ #endif /* APPLEVIRTUALPLATFORM */
+ 
+ 	cpu_data_init(&BootCpuData);
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(24);
++#endif
+ #if defined(HAS_APPLE_PAC)
+ 	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
+ 	BootCpuData.rop_key = ml_default_rop_pid();
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(25);
++#endif
+ 	BootCpuData.jop_key = ml_default_jop_pid();
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(26);
++#endif
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(14);
++#endif
+ 	boot_progress_init();
+ 
+ #if __arm64__
+@@ -499,6 +526,11 @@
+ 	thread->machine.pcpu_data_base_and_cpu_number =
+ 	    ml_make_pcpu_base_and_cpu_number(0, BootCpuData.cpu_number);
+ 	machine_set_current_thread(thread);
++#if DEVELOPMENT || DEBUG
++	if (nx_saved_vbar) {
++		__asm__ volatile("msr vbar_el1, %0; isb" :: "r"(nx_saved_vbar) : "memory");
++	}
++#endif
+ 
+ 	/*
+ 	 * Preemption is enabled for this thread so that it can lock mutexes without
+@@ -513,6 +545,9 @@
+ 
+ 	kernel_debug_string_early("kernel_startup_bootstrap");
+ 	kernel_startup_bootstrap();
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(15);
++#endif
+ 
+ 	/*
+ 	 * Initialize the timer callout world
+@@ -589,6 +624,9 @@
+ 
+ 	boot_progress_stage("arm_vm_init enter");
+ 	arm_vm_init(xmaxmem, args);
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(16);
++#endif
+ 	boot_progress_stage("arm_vm_init returned");
+ 
+ 	if (debug_boot_arg) {
+@@ -658,6 +696,9 @@
+ 	cpu_machine_idle_init(TRUE);
+ 
+ 	PE_init_platform(TRUE, &BootCpuData);
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(17);
++#endif
+ 
+ 	/* Initialize the debug infrastructure system-wide and on the local core. */
+ 	pe_arm_debug_init_early(&BootCpuData);
+--- a/osfmk/kern/static_if_common.c
++++ b/osfmk/kern/static_if_common.c
+@@ -252,6 +252,10 @@
+ 	struct static_if_entry *sie = __static_if_entries_end;
+ 	unsigned long sie_flags;
+ 	static_if_key_t sie_key;
++#if DEVELOPMENT || DEBUG
++	extern void nx769j_early_stage(unsigned);
++	nx769j_early_stage(19);
++#endif
+ 
+ 	while (--sie >= __static_if_entries) {
+ 		sie_flags = sie->sie_link & 3ul;
+@@ -261,11 +265,17 @@
+ 		sie_key->sik_entries_head = sie;
+ 		sie_key->sik_entries_count++;
+ 	}
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(20);
++#endif
+ 
+ 	for (static_if_initializer *f = __static_if_initializer_entries;
+ 	    f < __static_if_initializer_entries_end; f++) {
+ 		(*f)(args);
+ 	}
++#if DEVELOPMENT || DEBUG
++	nx769j_early_stage(21);
++#endif
+ 
+ 	ml_static_if_flush_icache();
+ }
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -475,7 +475,14 @@
+ 		 * can be used..
+ 		 */
+ 		SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
++#if DEVELOPMENT || DEBUG
++		extern void nx769j_early_stage(unsigned);
++		nx769j_early_stage(27);
++#endif
+ 		pe_identify_machine(boot_args_ptr);
++#if DEVELOPMENT || DEBUG
++		nx769j_early_stage(28);
++#endif
+ 	} else {
+ 		pe_arm_init_interrupts(args);
+ 	}
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -224,6 +224,13 @@
+ kernel_bootstrap_log(const char *message)
+ {
+ 	boot_progress_stage(message);
++#if DEVELOPMENT || DEBUG
++	{
++		extern void nx769j_cdc_console(const char *, unsigned);
++		nx769j_cdc_console(message, (unsigned)__builtin_strlen(message));
++		nx769j_cdc_console("\r\n", 2);
++	}
++#endif
+ 	if ((startup_debug & STARTUP_DEBUG_VERBOSE) &&
+ 	    startup_phase >= STARTUP_SUB_KPRINTF) {
+ 		kprintf("kernel_bootstrap: %s\n", message);
+@@ -235,6 +242,13 @@
+ kernel_bootstrap_thread_log(const char *message)
+ {
+ 	boot_progress_stage(message);
++#if DEVELOPMENT || DEBUG
++	{
++		extern void nx769j_cdc_console(const char *, unsigned);
++		nx769j_cdc_console(message, (unsigned)__builtin_strlen(message));
++		nx769j_cdc_console("\r\n", 2);
++	}
++#endif
+ 	if ((startup_debug & STARTUP_DEBUG_VERBOSE) &&
+ 	    startup_phase >= STARTUP_SUB_KPRINTF) {
+ 		kprintf("kernel_bootstrap_thread: %s\n", message);

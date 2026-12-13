@@ -12,20 +12,17 @@
 #include "Dwc3Regs.h"
 #include "QcomUsbDmaDomain.h"
 
-/* Single CDC ACM console. Keep its context and event buffers alive through panic. */
-static uint8_t context[DWC3_CONTEXT_BYTES] __attribute__((aligned(DWC3_CONTEXT_ALIGNMENT)));
-static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(DWC3_DMA_ALIGNMENT)));
-_Static_assert(DWC3_DMA_BYTES == QUSB_DOMAIN_DMA_BYTES, "CDC DMA table extent");
-static uint8_t tables[QUSB_DOMAIN_PT_BYTES] __attribute__((aligned(QUSB_DOMAIN_PAGE_BYTES)));
-static QUSB_DOMAIN_LEASE domain;
-static struct dwc3 *const dev = (struct dwc3 *)(void *)context;
-static volatile uint8_t *gcc, *usb, *smmu;
-static unsigned active, busy, line_size, panic_edl, edl_request;
-#ifndef NX769J_CDC_EARLY
-static unsigned shot_enabled;
-#endif
 #ifndef NX769J_CDC_BUILD
 #define NX769J_CDC_BUILD "20F66"
+#endif
+#define nx_cdc_map ml_io_map
+#define nx_cdc_pa ml_static_vtop
+#define NX_USB_LOG printf
+#include "Nx769jCdcHardware.h"
+
+static unsigned active, busy, panic_edl, edl_request;
+#ifndef NX769J_CDC_EARLY
+static unsigned shot_enabled;
 #endif
 static struct nx_edl_request_state edl_line;
 static unsigned edl_wanted;
@@ -41,12 +38,6 @@ extern void nx769j_spmi_command(const char *line);
 extern void Nx769jBatteryCommand(const char *line) __attribute__((weak));
 extern void Nx769jBatteryBoot(void) __attribute__((weak));
 #endif
-static uint32_t last_setup;
-static volatile uint32_t *qscratch;
-static uint32_t saved_clock, saved_vbus, init_timeout;
-static volatile uint32_t *usb2_refclk;
-static uint32_t inherited_refclk, inherited_phy_reset;
-static uint64_t counter_hz;
 static struct nx_wd watchdog;
 static struct nx_wd_line feed_line;
 static struct nx_tx_watch tx_watch;
@@ -54,11 +45,7 @@ static struct nx_tx_watch tx_watch;
 #define GUARD_DROP_LOG_SECONDS 15
 static uint32_t cdc_rx_bytes, cdc_stalls, cdc_rearms;
 static uint64_t cdc_dropped, cdc_last_drop_log;
-/* Last completed check for the panic screen, including failures before enumeration. */
-volatile uint32_t nx769j_cdc_stage;
 char nx769j_cdc_panic_text[2048];
-/* The stage selects the six register labels on the panic panel. */
-uint32_t nx769j_cdc_smmu[6];
 uint32_t nx769j_cdc_fw;
 /* Named executable storage for the optional out-of-tree panic screen.
  * The packer checks its extent and contents before filling it on a copy. */
@@ -67,239 +54,67 @@ __asm__(".pushsection __TEXT,__text,regular,pure_instructions\n"
         ".globl _nx769j_cdc_screen_end\n_nx769j_cdc_screen_end:\n.long 0\n.popsection");
 
 
-static uint32_t read_core(void *cookie, uint32_t offset)
+#ifdef NX769J_CDC_EARLY
+#include "Nx769jEarlyConsole.h"
+/* DarwinBoot finds the unique aligned magic in writable kernel data. */
+struct nx_early_console nx769j_cdc_mailbox __attribute__((aligned(64))) = { .magic = NX_EARLY_MAGIC };
+static unsigned early_writer;
+
+static inline int observer_active(void)
 {
-    return *(volatile uint32_t *)(usb + offset);
+    return nx769j_cdc_mailbox.owner == NX_EARLY_OWNER;
 }
 
-static void write_core(void *cookie, uint32_t offset, uint32_t value)
+static inline void early_publish(const void *ptr)
 {
-    *(volatile uint32_t *)(usb + offset) = value;
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dc cvac, %0" :: "r"(ptr) : "memory");
 }
 
-static int read_resource(void *cookie, QUSB_U64 address, QUSB_U32 *value)
+/* Before thread_bootstrap the normal exception path may itself need a
+ * current thread. Save VBAR only for an observed cold boot. No indirect
+ * references are usable here until arm_slide_rebase_and_sign_image. */
+unsigned long nx769j_early_vectors_begin(void)
 {
-    const volatile uint8_t *base;
-    if (address & 3) return 0;
-    if (address >= QUD_GCC_BASE && address < QUD_GCC_BASE + QUD_GCC_BYTES) {
-        base = gcc; address -= QUD_GCC_BASE;
-    } else if (address >= QUD_DWC3_BASE && address < QUD_DWC3_BASE + 0x10000) {
-        base = usb; address -= QUD_DWC3_BASE;
-    } else if (address >= QUD_SMMU_BASE && address < QUD_SMMU_BASE + QUD_SMMU_BYTES) {
-        base = smmu; address -= QUD_SMMU_BASE;
-    } else return 0;
-    if (!base) return 0;
-    *value = *(const volatile uint32_t *)(base + address);
-    return 1;
+    unsigned long original, vectors;
+    if (!observer_active()) return 0;
+    __asm__ volatile("mrs %0, vbar_el1\n"
+                     "adrp %1, _nx769j_early_vectors@PAGE\n"
+                     "add %1, %1, _nx769j_early_vectors@PAGEOFF\n"
+                     "msr vbar_el1, %1\n"
+                     "isb" : "=&r"(original), "=&r"(vectors) :: "memory");
+    return original;
 }
 
-static void barrier(void *cookie) { __asm__ volatile("dsb sy" ::: "memory"); }
-static uint64_t counter_ticks(void)
+void nx769j_early_stage(unsigned stage)
 {
-    uint64_t value;
-    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value));
-    return value;
-}
-
-static void delay_us(void *cookie, uint32_t usec)
-{
-    uint64_t start = counter_ticks();
-    uint64_t ticks = (counter_hz * usec + 999999) / 1000000;
-    while (counter_ticks() - start < ticks) {}
-}
-
-static void sync_dma(void *cookie, void *ptr, size_t bytes, enum dwc3_sync_direction dir)
-{
-    uintptr_t start = (uintptr_t)ptr, end = start + bytes;
-    if (!bytes || start < (uintptr_t)dma || end < start || end > (uintptr_t)(dma + sizeof(dma))) return;
-    for (start &= ~(uintptr_t)(line_size - 1); start < end; start += line_size) {
-        if (dir == DWC3_TO_DEVICE) __asm__ volatile("dc cvac, %0" :: "r"(start) : "memory");
-        else __asm__ volatile("dc ivac, %0" :: "r"(start) : "memory");
-    }
+    if (!observer_active() || stage >= 32) return;
+    nx769j_cdc_mailbox.reached[stage] = 1;
+    early_publish(&nx769j_cdc_mailbox.reached[stage]);
     barrier(NULL);
 }
 
-static int read_smmu64(void *cookie, QUSB_U64 address, QUSB_U64 *value)
+/* The observer reads uncached. Publish whole chunks before advancing head.
+ * A nested console call must never wait on an interrupted producer. */
+static void early_console(const char *src, unsigned size)
 {
-    if (!smmu || (address & 7) || address < QUD_SMMU_BASE ||
-        address > QUD_SMMU_BASE + QUD_SMMU_BYTES - 8) return 0;
-    *value = *(const volatile QUSB_U64 *)(smmu + (address - QUD_SMMU_BASE));
-    return 1;
-}
-
-static int write_smmu32(void *cookie, QUSB_U64 address, QUSB_U32 value)
-{
-    if (!smmu || address < QUD_SMMU_BASE || address > QUD_SMMU_BASE + QUD_SMMU_BYTES - 4 ||
-        (address & 3) || !QcomUsbDomainWriteAllowed(&domain, address, value, 4)) return 0;
-    *(volatile QUSB_U32 *)(smmu + (address - QUD_SMMU_BASE)) = value;
-    return 1;
-}
-
-static int write_smmu64(void *cookie, QUSB_U64 address, QUSB_U64 value)
-{
-    if (!smmu || address < QUD_SMMU_BASE || address > QUD_SMMU_BASE + QUD_SMMU_BYTES - 8 ||
-        (address & 7) || !QcomUsbDomainWriteAllowed(&domain, address, value, 8)) return 0;
-    *(volatile QUSB_U64 *)(smmu + (address - QUD_SMMU_BASE)) = value;
-    return 1;
-}
-
-static int clean_tables(void *cookie, void *base, QUSB_U32 bytes)
-{
-    if (base != tables || bytes != sizeof(tables)) return 0;
-    for (size_t i = 0; i < bytes; i += line_size)
-        __asm__ volatile("dc cvac, %0" :: "r"(tables + i) : "memory");
-    barrier(NULL);
-    return 1;
-}
-
-static const QUSB_DOMAIN_PLATFORM domain_platform = {
-    NULL, read_resource, write_smmu32, read_smmu64, write_smmu64, barrier, delay_us, clean_tables
-};
-
-static uint64_t contiguous_pa(uint8_t *buffer, size_t bytes)
-{
-    uint64_t pa = ml_static_vtop((vm_offset_t)buffer);
-    if (!pa || (pa & (QUSB_DOMAIN_PAGE_BYTES - 1))) return 0;
-    for (size_t i = QUSB_DOMAIN_PAGE_BYTES; i < bytes; i += QUSB_DOMAIN_PAGE_BYTES) {
-        if (ml_static_vtop((vm_offset_t)(buffer + i)) != pa + i) return 0;
-    }
-    return pa;
-}
-
-/* Keep both static allocations pinned even if hardware refuses a rollback. */
-static void restore_domain(void)
-{
-    if (domain.active) (void)QcomUsbDomainRestore(&domain_platform, &domain);
-}
-
-/* SM8650 DWC3 wrapper, QSCRATCH at core + 0xf8800. The console only
- * advertises USB2 high speed, so its PIPE clock can use the active UTMI clock. */
-enum { ScratchClock = 0x08 / 4, ScratchHs = 0x10 / 4 };
-#define PIPE_UTMI_SELECT 1u
-#define PIPE_PHYSTATUS_SW (1u << 3)
-#define PIPE_UTMI_DISABLE (1u << 8)
-#define HS_VBUS_VALID (1u << 20)
-
-static void update_scratch(unsigned reg, uint32_t mask, uint32_t value)
-{
-    qscratch[reg] = (qscratch[reg] & ~mask) | (value & mask);
-    (void)qscratch[reg];
-    barrier(NULL);
-}
-
-static void switch_pipe_clock(uint32_t selection)
-{
-    update_scratch(ScratchClock, PIPE_UTMI_DISABLE, PIPE_UTMI_DISABLE);
-    delay_us(NULL, 100);
-    update_scratch(ScratchClock, PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW, selection);
-    delay_us(NULL, 100);
-    update_scratch(ScratchClock, PIPE_UTMI_DISABLE, selection);
-}
-
-/* HyperOS4 TCSR base 0x01f40000, Pineapple TCSR_USB2_CLKREF_EN +0xb1118.
- * The branch uses a settling delay rather than a hardware halt indication. */
-#define SM8650_USB2_CLKREF 0x01ff1118u
-#define CLKREF_ENABLE 1u
-#define QUSB2PHY_PRIM_BCR 0x12000u
-
-static int prepare_refclk(void)
-{
-    nx769j_cdc_stage = 0x506;
-    usb2_refclk = (void *)ml_io_map(SM8650_USB2_CLKREF, sizeof(*usb2_refclk));
-    if (!usb2_refclk) return 0;
-    inherited_refclk = *usb2_refclk;
-    if (!(inherited_refclk & CLKREF_ENABLE)) {
-        *usb2_refclk = inherited_refclk | CLKREF_ENABLE;
+    struct nx_early_console *m = &nx769j_cdc_mailbox;
+    if (__atomic_exchange_n(&early_writer, 1, __ATOMIC_ACQUIRE)) return;
+    while (size) {
+        unsigned offset = m->head & (NX_EARLY_BYTES - 1);
+        unsigned n = NX_EARLY_BYTES - offset;
+        if (n > size) n = size;
+        __builtin_memcpy(m->text + offset, src, n);
+        for (unsigned i = offset & ~63u; i < offset + n; i += 64) early_publish(m->text + i);
         barrier(NULL);
-        delay_us(NULL, 10);
-    }
-    nx769j_cdc_stage = 0x507;
-    nx769j_cdc_smmu[0] = inherited_refclk;
-    nx769j_cdc_smmu[1] = *usb2_refclk;
-    return (nx769j_cdc_smmu[1] & CLKREF_ENABLE) != 0;
-}
-
-/* GCC_QUSB2PHY_PRIM_BCR bit 0 is active high. Preserve a running PHY. */
-#define PHY_RESET_ASSERTED 1u
-_Static_assert(QUD_OFFSET_OK(QUSB2PHY_PRIM_BCR, QUD_GCC_BYTES), "USB2 reset outside GCC mapping");
-
-static volatile uint32_t *usb2_reset_reg(void)
-{
-    return (volatile uint32_t *)(gcc + QUSB2PHY_PRIM_BCR);
-}
-
-static int release_usb2_reset(void)
-{
-    volatile uint32_t *reg = usb2_reset_reg();
-    inherited_phy_reset = *reg;
-    if (inherited_phy_reset & PHY_RESET_ASSERTED) {
-        /* msm_eusb2_phy_reset holds reset for 100-150 us with ref_clk on. */
-        delay_us(NULL, 100);
-        *reg &= ~PHY_RESET_ASSERTED;
+        m->head += n;
+        early_publish(&m->head);
         barrier(NULL);
+        src += n;
+        size -= n;
     }
-    nx769j_cdc_stage = 0x508;
-    nx769j_cdc_smmu[0] = inherited_phy_reset;
-    nx769j_cdc_smmu[1] = *reg;
-    return !(nx769j_cdc_smmu[1] & PHY_RESET_ASSERTED);
+    __atomic_store_n(&early_writer, 0, __ATOMIC_RELEASE);
 }
-
-static int prepare_usb2(void)
-{
-    if (!prepare_refclk() || !release_usb2_reset()) return 0;
-    nx769j_cdc_stage = 0x505;
-    qscratch = (void *)ml_io_map(QUD_DWC3_BASE + 0xf8800, 0x400);
-    if (!qscratch) return 0;
-    saved_clock = qscratch[ScratchClock];
-    saved_vbus = qscratch[ScratchHs];
-    uint32_t select = PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW;
-    if ((saved_clock & (select | PIPE_UTMI_DISABLE)) != select) switch_pipe_clock(select);
-    update_scratch(ScratchHs, HS_VBUS_VALID, HS_VBUS_VALID);
-    return (qscratch[ScratchClock] & (select | PIPE_UTMI_DISABLE)) == select &&
-           (qscratch[ScratchHs] & HS_VBUS_VALID);
-}
-
-static void restore_usb2(void)
-{
-    uint32_t dctl = read_core(NULL, DWC3_DCTL);
-    if ((dctl & (DWC3_DCTL_RUN_STOP | DWC3_DCTL_CSFTRST)) ||
-        !(read_core(NULL, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) return;
-    if (qscratch) {
-        update_scratch(ScratchHs, HS_VBUS_VALID, saved_vbus);
-        if ((qscratch[ScratchClock] ^ saved_clock) & (PIPE_UTMI_SELECT | PIPE_PHYSTATUS_SW | PIPE_UTMI_DISABLE))
-            switch_pipe_clock(saved_clock);
-    }
-    if (inherited_phy_reset & PHY_RESET_ASSERTED) {
-        *usb2_reset_reg() |= PHY_RESET_ASSERTED;
-        barrier(NULL);
-    }
-    if (usb2_refclk && !(inherited_refclk & CLKREF_ENABLE)) {
-        *usb2_refclk &= ~CLKREF_ENABLE;
-        barrier(NULL);
-    }
-}
-
-/* One poll owner at a time. Preserve the last host request on the panic screen. */
-static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t b)
-{
-    if (event == DWC3_TRACE_TIMEOUT && (a == DWC3_DSTS || a == DWC3_DCTL) && qscratch) {
-        init_timeout = a == DWC3_DSTS ? 0x6c1 : 0x6c2;
-        nx769j_cdc_smmu[0] = inherited_phy_reset;
-        nx769j_cdc_smmu[1] = *usb2_reset_reg();
-        nx769j_cdc_smmu[2] = *usb2_refclk;
-        nx769j_cdc_smmu[3] = b;
-        nx769j_cdc_smmu[4] = read_core(NULL, DWC3_GUSB2PHYCFG(0));
-        nx769j_cdc_smmu[5] = read_core(NULL, DWC3_GUSB3PIPECTL(0));
-    } else if (event == DWC3_TRACE_DEVICE_EVENT)
-        nx769j_cdc_stage = 0x800 | (a & 0xff);
-    else if (event == DWC3_TRACE_SETUP) {
-        last_setup = a;
-        nx769j_cdc_stage = 0x900 | ((a >> 16) & 0xff);
-    }
-    else if (event == DWC3_TRACE_READY && a && b)
-        nx769j_cdc_stage = 0xa00;
-}
+#endif
 
 /* Producers can run before interrupts or USB, or while holding XNU console
  * locks. Reserve bytes first, then publish the contiguous chunk length. Only
@@ -313,6 +128,12 @@ static unsigned panic_length, panic_sent;
 void nx769j_cdc_console(const char *src, unsigned size)
 {
     if (__atomic_load_n(&console_disabled, __ATOMIC_RELAXED)) return;
+#ifdef NX769J_CDC_EARLY
+    if (observer_active()) {
+        early_console(src, size);
+        return;
+    }
+#endif
     while (size) {
         unsigned head = __atomic_load_n(&console_head, __ATOMIC_RELAXED);
         unsigned tail = __atomic_load_n(&console_tail, __ATOMIC_ACQUIRE);
@@ -688,48 +509,7 @@ static void edl_trace_call(uint32_t fid, uint64_t arg1)
     }
 }
 
-/* SMCCC 1.x, including the Qualcomm interrupted-call continuation in x6. */
-static struct nx_edl_result edl_smc_call(uint32_t fid, uint64_t arg1, uint64_t arg2, uint64_t arg3, int trace_usb)
-{
-    /* A timed-out poller can be holding busy in MMIO. The watchdog must
-     * never touch the controller, not even to print the reset trace. */
-    if (trace_usb) edl_trace_call(fid, arg1);
-    register uint64_t x0 __asm__("x0") = fid, x1 __asm__("x1") = arg1;
-    register uint64_t x2 __asm__("x2") = arg2, x3 __asm__("x3") = arg3;
-    register uint64_t x4 __asm__("x4") = 0, x5 __asm__("x5") = 0;
-    register uint64_t x6 __asm__("x6") = 0, x7 __asm__("x7") = 0;
-    for (unsigned attempt = 0; attempt < 64; attempt++) {
-        __asm__ volatile("dsb sy\n\tsmc #0\n\tisb" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
-                         "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7) ::
-                         "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
-        /* Stock ResetRuntimeDxe reissues yielding SCM32 calls with the
-         * returned registers while w0 is positive. SCM64 I/O resumes with
-         * the original arguments and the continuation in x6. */
-        if ((fid >> 24) == 0x02 && (int32_t)x0 > 0) continue;
-        if ((fid >> 24) != 0xc2 || x0 != 1) {
-            char trace[] = "\r\nNX769J EDL SMC 0000000000000000 0000000000000000\r\n";
-            nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC ") - 1, fid);
-            nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC 0000000000000000 ") - 1, x0);
-            if (trace_usb) dwc3_queue(dev, trace, sizeof(trace) - 1);
-            return (struct nx_edl_result){(int32_t)x0, x1};
-        }
-        x1 = arg1;
-        x2 = arg2;
-        x3 = arg3;
-        x4 = x5 = x7 = 0;
-    }
-    return (struct nx_edl_result){-1, 0};
-}
-
-static struct nx_edl_result edl_smc(uint32_t fid, uint64_t a, uint64_t b, uint64_t c)
-{
-    return edl_smc_call(fid, a, b, c, 1);
-}
-
-static struct nx_edl_result edl_smc_quiet(uint32_t fid, uint64_t a, uint64_t b, uint64_t c)
-{
-    return edl_smc_call(fid, a, b, c, 0);
-}
+#include "Nx769jEdlSmc.h"
 
 static const char *reset_to_edl(nx_edl_call call)
 {
@@ -854,6 +634,12 @@ void nx769j_cdc_stats(uint32_t *rx, uint64_t *dropped, uint32_t *stalls, uint32_
  * even when the interrupted worker still owns busy or USB never came up. */
 void nx769j_cdc_panic_wait(void)
 {
+#ifdef NX769J_CDC_EARLY
+    if (observer_active()) {
+        nx769j_early_stage(30);
+        for (;;) __asm__ volatile("wfe");
+    }
+#endif
     if (!nx_wd_enabled(&watchdog)) return;
     if (__atomic_load_n(&active, __ATOMIC_ACQUIRE) &&
         !__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
@@ -893,10 +679,14 @@ void nx769j_cdc_panic(const char *message, unsigned length)
 
 void nx769j_cdc_start(void)
 {
-    const struct dwc3_identity id = {0x1209, 0x316d, "UniXNU", "NX769J XNU console", "NX769J-" NX769J_CDC_BUILD};
-    const struct dwc3_platform platform = {NULL, read_core, write_core, delay_us, sync_dma, barrier, trace_usb};
-    QUSB_INHERITED state = {0};
-    QUSB_SMMU_STATE mapping = {0};
+#ifdef NX769J_CDC_EARLY
+    if (observer_active()) {
+        static const char marker[] = "NX769J XNU " NX769J_CDC_BUILD " kernel_bootstrap_thread irqs on\r\n";
+        nx769j_early_stage(18);
+        nx769j_cdc_console(marker, sizeof(marker) - 1);
+        return; /* The observer remains the only DMA, USB and EDL owner. */
+    }
+#endif
     thread_t thread;
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("nx769j-cdc", &enabled, sizeof(enabled)) || enabled != 1) {
@@ -937,91 +727,7 @@ void nx769j_cdc_start(void)
     printf("NX769J CDC key injection %s\n", keyinject ? "on" : "off");
     shot_enabled = shot_enabled == 1;
 #endif
-    gcc = (void *)ml_io_map(QUD_GCC_BASE, QUD_GCC_BYTES);
-    usb = (void *)ml_io_map(QUD_DWC3_BASE, 0x10000);
-    QUSB_RESULT status = QcomUsbInspectInherited(read_resource, NULL, &state);
-    printf("NX769J CDC clocks=%u cfg=%08x id=%08x role=%u\n", status, state.gcc_cfg_gdscr, state.gsnpsid, (state.gctl >> 12) & 3);
-    nx769j_cdc_stage = 0x200 | status;
-    if (status == QusbClockOff) {
-        unsigned mask = 0;
-        for (unsigned i = 0; i < 5; ++i) mask |= (state.gcc_cbcr[i] >> 31) << i;
-        nx769j_cdc_stage = 0x220 | mask;
-    }
-    if (status) return;
-    unsigned role = (state.gctl >> 12) & 3;
-    nx769j_cdc_stage = 0x310 | (state.gcc_gdscr & 3);
-    if (state.gcc_gdscr & 3) return;
-    nx769j_cdc_stage = 0x320 | role;
-    if (role != 2) return;
-    nx769j_cdc_stage = 0x331;
-    if (state.dctl & DWC3_DCTL_RUN_STOP) return;
-    nx769j_cdc_stage = 0x332;
-    if (!(state.dsts & DWC3_DSTS_DEVCTRLHLT)) return;
-    smmu = (void *)ml_io_map(QUD_SMMU_BASE, QUD_SMMU_BYTES);
-    status = QcomUsbQualifyIdentityDma(read_resource, NULL, &mapping);
-    printf("NX769J CDC DMA result=%u mode=%u\n", status, mapping.mode);
-    if (status == QusbNoExplicitStream) {
-        nx769j_cdc_smmu[0] = mapping.id0;
-        nx769j_cdc_smmu[1] = mapping.id1;
-        if (!read_resource(NULL, QUD_SMMU_BASE + 0x28, &nx769j_cdc_smmu[2]))
-            nx769j_cdc_smmu[2] = UINT32_MAX;
-        nx769j_cdc_smmu[3] = mapping.scr0;
-        nx769j_cdc_smmu[4] = mapping.valid_count;
-        nx769j_cdc_smmu[5] = mapping.stream_count;
-    }
-    nx769j_cdc_stage = 0x400 | status;
-    if (status != QusbQualified && status != QusbNoExplicitStream) return;
-    nx769j_cdc_stage = 0x500;
-    uint64_t ctr, pa = contiguous_pa(dma, sizeof(dma));
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    nx769j_cdc_stage = 0x501;
-    line_size = 4u << ((ctr >> 16) & 15);
-    /* The DWC3 transport keeps CPU and DMA ownership on separate 64-byte lines. */
-    nx769j_cdc_stage = 0x502;
-    if (!pa || line_size > 64) return;
-    uint64_t device_address = status == QusbNoExplicitStream ? QUD_DMA_IOVA : pa;
-    unsigned bits = read_core(NULL, 0xc140) >> 24;
-    nx769j_cdc_stage = 0x504;
-    if (bits < 32 || bits > 64 || (bits < 64 && device_address + sizeof(dma) > (1ULL << bits))) return;
-    if (status == QusbNoExplicitStream) {
-        nx769j_cdc_stage = 0xd01;
-        /* The stock DT register window is 1 MiB. Its upper half contains the
-         * context banks on this board. Avoid MMIO if IDR1 reports a conflicting layout. */
-        if (mapping.id0 != 0x4c017e6b || nx769j_cdc_smmu[2] != 0x5111 ||
-            mapping.id1 != 0x60000047) return;
-        nx769j_cdc_stage = 0xd02;
-        uint64_t table_pa = contiguous_pa(tables, sizeof(tables));
-        if (!table_pa) return;
-        QUSB_DOMAIN_RESULT result = QcomUsbDomainInstall(&domain_platform, tables, table_pa,
-            sizeof(tables), pa, sizeof(dma), &domain);
-        if (result != QusbDomainOkay) {
-            nx769j_cdc_stage = 0x10000 | (domain.stage << 8) | result;
-            nx769j_cdc_smmu[0] = (uint32_t)(domain.last_address - QUD_SMMU_BASE);
-            nx769j_cdc_smmu[1] = (uint32_t)domain.last_expected;
-            nx769j_cdc_smmu[2] = (uint32_t)domain.last_readback;
-            nx769j_cdc_smmu[3] = domain.operation;
-            nx769j_cdc_smmu[4] = domain.cb;
-            nx769j_cdc_smmu[5] = domain.index;
-            restore_domain();
-            return;
-        }
-        device_address = domain.iova;
-    }
-    nx769j_cdc_stage = 0x505;
-    if (!prepare_usb2()) {
-        restore_usb2();
-        restore_domain();
-        return;
-    }
-    int rc = dwc3_init(context, sizeof(context), &platform, &id, dma, device_address, sizeof(dma));
-    if (!rc) rc = dwc3_start(dev);
-    printf("NX769J CDC controller start=%d\n", rc);
-    nx769j_cdc_stage = init_timeout ? init_timeout : (0x600 | (unsigned)(-rc));
-    if (rc) {
-        restore_usb2();
-        restore_domain();
-        return;
-    }
+    if (!start_controller()) return;
     static const char marker[] = "NX769J XNU " NX769J_CDC_BUILD " kernel_bootstrap_thread irqs on\r\n";
     nx769j_cdc_console(marker, sizeof(marker) - 1);
 #ifndef NX769J_CDC_EARLY
