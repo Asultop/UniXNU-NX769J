@@ -1339,3 +1339,48 @@ The phone profile pins the decompressed D22AP cache to `e6fa75598f47b5a9460a6091
 `nx769j-pmgr=3` adds a private lifecycle test to the catalogue checks. It neither calls PMGR start nor publishes a service. On the handset the stock factory returned the right class bound to the supplied provider (`typed=1 bound=1 attached=0 registered=0`). After release both counts returned to baseline. Stock `keybagd` and `usermanagerd` completed, then `ConfigurationSettings.cpp:152` reported `AMFI: No PMGR?`. No first present was recorded. A real state backend with defined ownership and reset behavior is still needed before publication.
 
 Only the 96 MiB dual-boot `boot_a` was programmed. Its full readback was `3bd029a22355bc4df5c545f1bc9c66864103dbd4f795b24ea38c7a8fe831714d`. The 185,360-byte `out/power-on/xnu-first/lockscreen/panel-observation/pmgr-native/hardware/cdc.bin` hashes to `456cb52d5198f57bd9d1cf9d5a3446f7312beff2362851768f846db577f73109`. CDC returned the handset to EDL. Android was not booted in this run. Data remained in RAM.
+
+### 20F66 RAM state provider
+
+On December 13, 2026 the unmodified 20F66 PMGR and AMFI executables reached
+the lock screen with `nx769j-pmgr=4 data-persist=0`. This is an opt-in RAM
+test. Modes 1 through 3 remain diagnostic. Mode 4 requires explicit RAM Data.
+The provider owns one atomic 32-bit word, initially zero. It does not retain
+state across resets or use Qualcomm MMIO, PMIC storage or disk. CPU idle,
+clock, reset and other unsupported PMGR operations panic if called. This is
+not a hardware power manager or a persistent Data configuration.
+
+The probes archive defers the C++ initializer until ApplePMGR loads. Its
+builder needs `llvm-objcopy` on PATH. The board prelink check verifies six
+original bindings against the pinned cache, slide and module extents. It
+checks the 324-entry provider against native IOPMGR. The original nub reads
+slot 311 and writes slot 312, not the slots in Sheng's other OS profile.
+Before publishing, the board writes a test word through the original nub,
+reads it back and restores zero. It then attaches the provider to
+ArmDTPlatform and the nub to the provider. A lookup must return that same nub.
+Require `PMGR RAM roundtrip=1`, `published class=ApplePMGRNub` and
+`PMGR RAM discovered=1` before checking for a first present and SpringBoard.
+
+Kernel SHA-256: `aef8ec5ae8191b8689810f9f20e1842a930112a6b21a1442510f7ff06be449dc`.
+The eight QEMU image entry checks passed, including Tango. The full 96 MiB
+`boot_a` readback was `2046edf0774655d70e0e5feee84a60c488b1209ede59ac3f00b69efe77198051`.
+The previous `30ac0caf` image was backed up. No other partition was written.
+The menu kept the eight-second UniXNU default and Android second. Android
+was not selected on either boot.
+
+Local evidence is under `out/cdc-wd-20261213/`. Console counts exclude the
+separate CRC-verified 8,303,040-byte RGB transfers. Both sessions returned
+to 05c6:9008 at USB 1-2.2 by an explicit CDC request. Neither log contains
+a detected panic.
+
+| Session | CDC bytes / ACKs | First present | Screenshot |
+| --- | --- | --- | --- |
+| `pmgr-ram` | 888755 / 35 | 86.095 s | Apple logo |
+| `pmgr-ui` (readback and reset only) | 1137284 / 87 | 84.589 s | iOS lock screen |
+
+The second boot mounted the OS, SystemCryptex and RAM OwnerData. SpringBoard
+created a 1125 x 2436 surface at 163 s. Console timestamps reached 309 s.
+The lock-screen PNG hashes to `42c5e4da994ba1cb55e74b84e8aa18709e1fc9c1a8ba70523a0205170b34694f`;
+the log hashes to `63f6d58cc8ca31030ea6d69f418d87656315ce147849557cc4a01b9964329a87`.
+This is not evidence of a physical gesture, hardware-composited frames or
+working media services. The log records a `mediaserverd` exit with status 0xb.

@@ -19,15 +19,20 @@ Local evidence is under `out/deepseek-device-20261212-183830/`. Images and conso
 | `panel-followup.png` (Settings) | `6beb4dc32925aa204c9b12f9fe8a5d278cb59fb98d4775981f2478123f2e5de0` |
 | `followup.cdc` | `39ac5b22f3a5d932ada508ba81bcf64464fd2990f09cd803da3d967dcb52a029` |
 
-## Remove the AMFI latch before expecting a screen
+## Use the original 20F66 PMGR nub on RAM boots
 
-The 20F66 kernel waits about 30 seconds for an `ApplePMGRNub` service that this platform never publishes, then panics with `AMFI: No PMGR?` at `ConfigurationSettings.cpp:152`. On the handset that panic lands roughly 100 seconds into a boot, after the panel has already drawn the lock screen, so a boot without the patch looks like console text and then a stopped system. Build the diagnostic kernel from a patched copy:
+Use the prelinked kernel as built. Set `nx769j-pmgr=4 data-persist=0` on the
+development XNU entry. Do not apply the historical AMFI binary patch. Mode 3
+releases private objects and cannot satisfy a service lookup. See the
+[PMGR checks](UEFI-FIRMWARE.md#20f66-ram-state-provider) for the ABI and limits.
 
-```sh
-python3 scripts/patch-amfi-no-pmgr.py kernel.macho kernel.no-pmgr.macho
-```
-
-The patch replaces the service-name lookup at `0xfffffff004701750` in `__PLK_TEXT_EXEC` with `b +0x88` (`0x14000022`), which skips the latch and leaves the rest of AMFI running. Check the word at that virtual address in the emitted kernel before booting, and drop the step to restore the stock behaviour. With the patch the same image stays up past 284 seconds with 212 processes and SpringBoard presenting.
+On December 13 the first 115-second CDC session returned the Apple logo.
+The second session used the same image after a fresh readback, without a
+second write. It captured SpringBoard and the lock screen. Allow at least
+245 seconds after CDC enumeration for the later screenshot on this image.
+Keep feeding the host watchdog during both log collection and SHOT1.
+The screenshot receiver consumes its own frames. If the raw console log
+contains no SHOT1 records, check the receiver's CRC result and the saved PNG.
 
 ## Use
 
