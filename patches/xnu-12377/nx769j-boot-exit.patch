@@ -1,8 +1,8 @@
-Report early task status and the current init task stack before critical exit.
+Report early task status and bounded init and UI task stacks before critical exit.
 
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1961,6 +1961,43 @@
+@@ -1961,6 +1961,53 @@
  #endif /* (DEVELOPMENT || DEBUG) && CONFIG_COREDUMP */
  }
  
@@ -13,18 +13,28 @@ Report early task status and the current init task stack before critical exit.
 +{
 +	pid_t pid = proc_getpid(p);
 +	int early = 0;
-+	if (pid < 1 || pid > 64 || proc_is_shadow(p) ||
++	if (pid < 1 || pid > 1024 || proc_is_shadow(p) ||
 +	    !PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) || early != 1) {
++		return;
++	}
++	unsigned ui = !strcmp(p->p_name, "SpringBoard") ? 1u : !strcmp(p->p_name, "backboardd") ? 2u : 0u;
++	if (pid > 64 && !ui) {
 +		return;
 +	}
 +	os_reason_t reason = p->p_exit_reason;
 +	printf("NX769J exit pid=%d name=%.31s status=0x%x reason=%u/0x%llx\n",
 +	    pid, p->p_name, rv, reason ? (unsigned)reason->osr_namespace : 0,
 +	    reason ? (unsigned long long)reason->osr_code : 0ULL);
-+	if (p != initproc || p != current_proc() || proc_task(p) != current_task() || !task_get_64bit_addr(current_task())) {
++	if ((p != initproc && !ui) || p != current_proc() || proc_task(p) != current_task() || !task_get_64bit_addr(current_task())) {
 +		return;
 +	}
 +
++	/* A restart loop must not fill the console ring with stacks. */
++	static unsigned captured;
++	if (ui && (rv == 0 || (os_atomic_or_orig(&captured, ui, relaxed) & ui))) {
++		return;
++	}
++	const char *label = ui == 1 ? "SpringBoard" : ui == 2 ? "backboardd" : "init";
 +	uintptr_t frames[16];
 +	struct backtrace_user_info bt = BTUINFO_INIT;
 +	unsigned count = backtrace_user(frames, 16, NULL, &bt);
@@ -34,11 +44,11 @@ Report early task status and the current init task stack before critical exit.
 +	if (!err && infos.infoArrayCount && infos.infoArray) {
 +		err = copyin(infos.infoArray, &first, sizeof(first));
 +	}
-+	printf("NX769J init images err=%d main=0x%llx dyld=0x%llx cache=0x%llx slide=0x%llx frames=%u bt_err=%d\n",
-+	    err, (unsigned long long)first.imageLoadAddress, (unsigned long long)infos.dyldImageLoadAddress,
++	printf("NX769J %s images err=%d main=0x%llx dyld=0x%llx cache=0x%llx slide=0x%llx frames=%u bt_err=%d\n",
++	    label, err, (unsigned long long)first.imageLoadAddress, (unsigned long long)infos.dyldImageLoadAddress,
 +	    (unsigned long long)infos.sharedCacheBaseAddress, (unsigned long long)infos.sharedCacheSlide, count, bt.btui_error);
 +	for (unsigned i = 0; i < count; ++i) {
-+		printf("NX769J init frame %u pc=0x%llx\n", i, (unsigned long long)frames[i]);
++		printf("NX769J %s frame %u pc=0x%llx\n", label, i, (unsigned long long)frames[i]);
 +	}
 +}
 +#endif
@@ -46,7 +56,7 @@ Report early task status and the current init task stack before critical exit.
  static void
  proc_handle_critical_exit(proc_t p, int rv)
  {
-@@ -2047,6 +2084,9 @@
+@@ -2047,6 +2094,9 @@
  	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
  	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
  

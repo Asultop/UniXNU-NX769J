@@ -123,6 +123,34 @@ start is not a presented frame. Display, HID and GPU remain unverified.
 `ram03` full `boot_a` readback SHA-256: `550c9a0511b9929abd6f0180c288d78501753c1d8b4e04a90d80a45dcfcd341b`.
 Raw CDC SHA-256: `2f751bc2eb4f991f2328aea1f906e5f6d294c03e54442307b1006b3cc030acae`.
 
+### Capture UI restarts
+
+With `--edl-on-fault --watchdog-until-fault --location 1-2.2`, add
+`--edl-on-ui-loop` to request recovery after three distinct SpringBoard or
+backboardd PIDs exit with the same nonzero status and reason. The three
+records must name the same service. The normal capture does not reset on a
+user process exit. Duplicate lines, launches and resource warnings do not
+count. A UI loop is not a kernel panic.
+
+The 24A446 exit probe covers these two services through PID 1024 and prints
+at most one failing user stack per service when the current task can be
+inspected. The host keeps the existing CDC connection, requires a new ACK
+and drains output before PREPARE. A busy UI trace need not go silent: the
+host starts the exchange after two seconds if the stream is still active.
+No response leaves the CPU1 timeout in force. Check the same USB path and
+keep failed captures even when recovery succeeds.
+
+On `ram04` the Darwin 26 spawn attribute conversion removed the 283
+kqworkloop warnings seen in `ram03`. SpringBoard PIDs 30, 150 and 164
+still exited with `2/0x5`. The first stack had 11 entries. Subtracting the
+shared cache slide `0x2324000` from PC `0x1aa09a584` puts frame 0 at
+`FrontBoardServices+0x97584`, the assertion for `mainDisplay`. There was
+no CPU0 panic. The host verified ACK 42 after the third exit, sent GO and
+observed COM10 on USB 1-2.2 after 0.465 s. The probe correctly returned 1.
+
+`ram04` full `boot_a` readback SHA-256: `67115049fb30404bc32d74e0df054f2395a3a909949e175f8c75f13bff17bf9d`.
+The 162605 CDC bytes have SHA-256 `8c13e6bcec10b5a615d2e144e4f6480063fa64f6f5a287dd2921137c5e82dc74`.
+
 ### Check the two watchdog intervals
 
 ```sh

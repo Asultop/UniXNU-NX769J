@@ -176,6 +176,28 @@ class BootProgressTest(unittest.TestCase):
             stream.console(b'Early boot complete. Continuing system boot.\n')
             self.assertEqual(stream.progress.last, 'launchd early boot complete')
 
+    def test_ui_exits_require_distinct_pids_and_matching_service_status_and_reason(self):
+        def exited(pid, name='SpringBoard', status=5, reason='2/0x5'):
+            return f'NX769J exit pid={pid} name={name} status=0x{status:x} reason={reason}\n'.encode()
+
+        for size in (1, 29, 4096):
+            messages = []
+            stream = ObserverText(messages.append)
+            trace = (b'NX769J SpringBoard frame 0 pc=0x1111\nNX769J backboardd frame 0 pc=0x2222\n'
+                     b'NX769J init frame 0 pc=0x3333\n')
+            data = (exited(30) * 3 + exited(65, 'backboardd') + exited(71, status=0) + exited(81, reason='2/0x9') +
+                    exited(91, status=9) + exited(1025) + b'untrusted prefix ' + exited(140) +
+                    b'[  160.123]: ' + exited(220) + trace * 2)
+            data = data.replace(b'SpringBoard', b'Spring\r\nNX769J WD ACK 0123abcd\r\nBoard')
+            for offset in range(0, len(data), size):
+                stream.console(data[offset:offset + size])
+            self.assertIsNone(stream.progress.ui_loop)
+            self.assertEqual(sum('frame 0 pc=' in line for line in messages), 3)
+            stream.console(exited(1024) * 2)
+            self.assertEqual(stream.progress.ui_loop, 'SpringBoard exited three times with status=0x5 reason=2/0x5')
+            self.assertIsNone(stream.failure)  # A user process failure is not a CPU fault.
+            self.assertEqual(sum('exited three times' in line for line in messages), 1)
+
     def test_apfs_mount_and_binding_do_not_imply_launch(self):
         first = 'apfs_log_op_with_proc:3279: disk3s1 mount-complete volume Rave24A446.D94OS, requested by: kernel_task'
         events = ['NX769J root binding OS dev=1000005 valid=1', 'NX769J root device SystemOS /dev/disk1s1',
@@ -282,6 +304,9 @@ class BootProgressTest(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('serial'), 'pyserial is required for CDC capture')
 class MarkerCaptureTest(unittest.TestCase):
+    ui_loop = b''.join(f'NX769J exit pid={pid} name=SpringBoard status=0x5 reason=2/0x5\n'.encode()
+                       for pid in (30, 199, 225))
+
     def test_watchdog_time_includes_enumeration_and_root_timeout(self):
         main = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['main']
         for build, options, seconds in [('24A446', ['--watchdog'], 120), ('24A446', [], 90),
@@ -461,6 +486,7 @@ class MarkerCaptureTest(unittest.TestCase):
         cases = [(b'\r\nNX769J EARLY panic\r\n', b'panic(cpu 0 caller 0x1): root failed\n', 'root failed'),
                  (b'panic(cpu 0 caller 0x1): ', b'bad root\n', 'bad root'),
                  (b'\r\nNX769J EARLY early exception ESR=1\r\n', b'', 'early exception ESR=1'),
+                 (self.ui_loop, b'', None),  # The UI stop policy is opt-in.
                  (b'Still waiting for root device\n', b'', None)]
         for notice, tail, fault in cases:
             sent, received, messages = [], [], []
@@ -508,7 +534,8 @@ class MarkerCaptureTest(unittest.TestCase):
         cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
                               location='1-2.2:1.0')
         edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
-        for mode in ('ready', 'silent', 'short', 'missing-header'):
+        for mode in ('ready', 'silent', 'short', 'missing-header', 'busy-ui'):
+            ui = mode == 'busy-ui'
             sent, received, messages, now = [], [], [], [0.0]
             prepare = b'NX769J EDL PREPARE\n'
             go = b'NX769J EDL GO 0123456789abcdef\n'
@@ -527,17 +554,17 @@ class MarkerCaptureTest(unittest.TestCase):
                     data = b'\r\nNX769J WD ACK ' + sent[-1][-9:-1] + b'\r\n'
                     if not received:
                         marker = b'' if mode == 'missing-header' else BOOT_LEASE
-                        data = marker + b'\r\nNX769J EARLY panic\r\n' + data
+                        data = marker + (self.ui_loop if ui else b'\r\nNX769J EARLY panic\r\n') + data
                 elif len(received) == 2:
                     now[0] += 0.4
-                    data = (b'panic(cpu 0 caller 0x1): bad root\n'
-                            b'NX769J EDL READY 1111111111111111\r\n')
+                    data = (b'busy\n' if ui else b'panic(cpu 0 caller 0x1): bad root\n')
+                    data += b'NX769J EDL READY 1111111111111111\r\n'
                 elif go in sent or now[0] >= 21.3:
                     raise OSError('detached')
                 else:
                     now[0] += 0.2
-                    data = b''
-                    if mode == 'ready' and prepare in sent:
+                    data = b'busy\n' if ui else b''
+                    if (ui or mode == 'ready') and prepare in sent:
                         data = b'56789abcdef\r\n' if received[-1].endswith(b'01234') else b'\r\nNX769J EDL READY 01234'
                 received.append(data)
                 return data
@@ -553,15 +580,19 @@ class MarkerCaptureTest(unittest.TestCase):
                 opened.return_value.read.side_effect = read
                 output = Path(tmp) / 'log'
                 rc = g['capture'](g['CDC'], None, output, 55, watchdog=True, build='24A446', early=True,
-                                  until_fault=True, location='1-2.2', edl_on_fault=True)
-                self.assertEqual(rc, 1)  # Recovery never changes the panic result.
+                                  until_fault=True, location='1-2.2', edl_on_fault=True, edl_on_ui_loop=ui)
+                self.assertEqual(rc, 1)  # Recovery never changes the fault result.
+                if ui:
+                    self.assertIn('UI restart loop observed. Waiting for a new watchdog exchange.', messages)
+                    self.assertIn('Fresh post-fault watchdog ACK verified.', messages)
+                    self.assertTrue(any(line.startswith('Boot failed: SpringBoard exited') for line in messages))
                 opened.assert_called_once()
                 self.assertEqual(output.read_bytes(), b''.join(received))
                 self.assertEqual(sum(w.startswith(b'NX769J WD FEED ') for w in sent), 2)
                 self.assertEqual(prepare in sent, mode != 'missing-header')
-                self.assertEqual([w for w in sent if b' GO ' in w], [go] if mode == 'ready' else [])
+                self.assertEqual([w for w in sent if b' GO ' in w], [go] if ui or mode == 'ready' else [])
                 self.assertTrue(any('05c6:9008 on USB 1-2.2' in line for line in messages))
-                self.assertEqual(any('after CDC-EDL GO' in msg for msg in messages), mode == 'ready')
+                self.assertEqual(any('after CDC-EDL GO' in msg for msg in messages), ui or mode == 'ready')
                 self.assertNotIn('Watchdog return was not verified.', messages)
 
     def test_until_fault_reports_disconnect_without_claiming_a_timed_reset(self):
@@ -588,6 +619,7 @@ class MarkerCaptureTest(unittest.TestCase):
         with patch.dict(g, usb_ports=Mock(side_effect=AssertionError('unexpected USB access'))):
             for change in (dict(early=False), dict(watchdog=False), dict(verify_unfed=True),
                            dict(build='20F66'), dict(seconds=25), dict(watchdog_acks=1),
+                           dict(edl_on_ui_loop=True, location='1-2.2'),
                            dict(edl_on_fault=True), dict(edl_on_fault=True, until_fault=False, location='1-2.2')):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     g['capture'](g['CDC'], None, Path('unused'), **(default | change))

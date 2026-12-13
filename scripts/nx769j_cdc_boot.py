@@ -30,9 +30,11 @@ class KernelProgress:
                        rb'root preparation failed|root publisher stopped at window)\b[ -~]{0,220})')
     diagnostic = re.compile(rb'(UFS ROOT FAILURE|UFS CACHED SNAPSHOT): ([ -~]{1,220})')
     snapshot = re.compile(rb'(stage=[ -~]{1,96} result=[0-9a-fA-F]{8})\s*$')
-    boot_exit = re.compile(rb'NX769J exit pid=([1-9]|[1-5]\d|6[0-4]) name=[\w.+-]{1,31} '
-                           rb'status=0x[0-9a-f]{1,8} reason=\d{1,10}/0x[0-9a-f]{1,16}\r?$')
-    init_trace = re.compile(rb'NX769J init (images|frame (?:1[0-5]|\d)) ([ -~]{1,180})\r?$')
+    ui_services = (b'SpringBoard', b'backboardd')
+    boot_exit = re.compile(rb'NX769J exit pid=([1-9]\d{0,3}) name=([\w.+-]{1,31}) '
+                           rb'status=0x([0-9a-f]{1,8}) reason=(\d{1,10}/0x[0-9a-f]{1,16})\r?$')
+    task_trace = re.compile(rb'NX769J (init|SpringBoard|backboardd) (images|frame (?:1[0-5]|\d)) '
+                            rb'([ -~]{1,180})\r?$')
     milestones = (
         (rb'FIPSPOST_KEXT .*: all tests PASSED', 'corecrypto POST passed'),
         (rb'Security policy loaded: AppleImage4 hooks', 'AppleImage4 policy loaded'),
@@ -52,6 +54,9 @@ class KernelProgress:
         (rb'tzinit: Last resort force_system_dataset\(\) failed: Read-only file system', 'tzinit: read-only Data'),
         (rb'Cache sent to launchd successfully', 'cache sent to launchd'),
         (rb'Early boot complete\. Continuing system boot\.', 'launchd early boot complete'),
+        (rb'/SpringBoard\.app/SpringBoard\[(\d+)\] ==>', 'SpringBoard PID '),
+        (rb'/usr/libexec/backboardd\[(\d+)\] ==>', 'backboardd PID '),
+        (rb'process (\w+\[\d+\]) caught allocating too many kqworkloops\.', 'kqworkloop limit reported by '),
     )
 
     def __init__(self, report=None):
@@ -61,6 +66,9 @@ class KernelProgress:
         self.in_header = False
         self.requested_uuid = None
         self.ready = {}
+        self.ui_failures = {}
+        self.ui_pids = set()
+        self.ui_loop = None
         self.diagnostic_title = None
         self.report = report
 
@@ -121,12 +129,26 @@ class KernelProgress:
 
     def _userspace(self, line):
         if match := self.boot_exit.search(line):
-            # Earlier kernels also printed exec shadow teardown under the same PID.
-            if match[1] == b'1' and b'name=init status=0x0 reason=0/0x0' in match[0]:
+            pid, name, status, reason = match.groups()
+            if int(pid) > (1024 if name in self.ui_services else 64):
                 return
-            self._record(('exit', match[1]), match[0].rstrip().decode('ascii'))
-        if match := self.init_trace.search(line):
-            self._record(('init', match[1]), match[0].rstrip().decode('ascii'))
+            # Older builds reported exec shadow teardown under the same PID.
+            if (pid, name, status, reason) == (b'1', b'init', b'0', b'0/0x0'):
+                return
+            self._record(('exit', pid), match[0].rstrip().decode('ascii'))
+            # Only explicit, repeated failures qualify. Kernel messages can be
+            # duplicated and a new process name in the log is not an exit.
+            if (name in self.ui_services and int(status, 16) and not self.ui_loop and pid not in self.ui_pids and
+                    re.fullmatch(rb'(?:\[ *\d+\.\d+\]: )?', line[:match.start()])):
+                self.ui_pids.add(pid)
+                key = (name, status, reason)
+                self.ui_failures[key] = self.ui_failures.get(key, 0) + 1
+                if self.ui_failures[key] == 3:
+                    self.ui_loop = (f'{name.decode()} exited three times with status=0x{status.decode()} '
+                                    f'reason={reason.decode()}')
+                    self._record('ui-loop', self.ui_loop)
+        if match := self.task_trace.search(line):
+            self._record(('trace', match[1], match[2]), match[0].rstrip().decode('ascii'))
 
     def observe(self, data):
         lines = (self.tail + data).split(b'\n')

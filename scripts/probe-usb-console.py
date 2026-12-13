@@ -60,7 +60,9 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None):
 
 def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None,
             *, early=False, verify_return=False, location=None, verify_unfed=False, watchdog_acks=None,
-            until_fault=False, edl_on_fault=False):
+            until_fault=False, edl_on_fault=False, edl_on_ui_loop=False):
+    if edl_on_ui_loop and not edl_on_fault:
+        raise ValueError('--edl-on-ui-loop requires --edl-on-fault')
     if edl_on_fault and (not until_fault or not location):
         raise ValueError('--edl-on-fault requires --watchdog-until-fault and --location')
     if until_fault:
@@ -136,6 +138,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     observer = ObserverText(report) if build == '24A446' else None
     stopped = verify_unfed
     request = None
+    ui_failure = None
     last_rx = None
     link_failed = False
     keep = max(map(len, markers)) - 1
@@ -176,11 +179,14 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                 console = observer.console(data) if observer else data
                 if panic.observe(console):
                     report('XNU panic detected. Continuing raw capture.')
-                if until_fault and not stopped and stop_after is None and (observer.failure or panic.context):
+                if edl_on_ui_loop:
+                    ui_failure = observer.progress.ui_loop
+                if until_fault and not stopped and stop_after is None and (observer.failure or panic.context or ui_failure):
                     # The reply in this read may be for a FEED sent before
                     # the fault. Check a token issued after we noticed it.
                     stop_after = wd.count + int(bool(wd.pending)) + 1
-                    report('Kernel fault observed. Waiting for a new watchdog exchange.')
+                    cause = 'Kernel fault' if panic.context or observer.failure else 'UI restart loop'
+                    report(cause + ' observed. Waiting for a new watchdog exchange.')
                 if require_xnu_marker and not found_marker:
                     block = tail + console
                     found_marker = next((m for m in markers if m in block), None)
@@ -194,7 +200,9 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                 if now - wd.last_ack >= 7:
                     report('CDC-EDL handshake expired. Waiting for the watchdog.')
                     request = None
-                elif request.next_query is not None or now - last_rx >= 0.6:
+                # A running system can keep logging without a quiet gap.
+                elif (request.next_query is not None or now - last_rx >= 0.6 or
+                      (ui_failure and now - wd.last_ack >= 2.0)):
                     try:
                         if request.poll(data):
                             report('CDC-EDL GO sent. Waiting for fresh 9008.')
@@ -223,7 +231,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     report(f'Captured {count} bytes from one attachment.')
     # Observer checkpoints may precede the detailed panic by several packets.
     # Keep the boot diagnosis even if the link or the subsequent reset fails.
-    failure = panic.reason() or (observer and observer.failure)
+    failure = panic.reason() or (observer and observer.failure) or ui_failure
     if failure:
         report('Boot failed: ' + failure)
     if verify_unfed and (not found_handoff or not watchdog_return(cable, opened_at, deadline, unfed=True)):
@@ -272,6 +280,9 @@ def main():
     parser.add_argument('--edl-on-fault', action='store_true',
                         help='after a fresh post-fault ACK and quiet capture, request CDC-EDL on the open port. '
                              'Requires --watchdog-until-fault and --location. Retains timeout recovery.')
+    parser.add_argument('--edl-on-ui-loop', action='store_true',
+                        help='with --edl-on-fault, also stop on three matching nonzero exits of distinct '
+                             'SpringBoard or backboardd PIDs. A single exit never triggers this policy.')
     parser.add_argument('--verify-unfed-return', action='store_true',
                         help='with --early, send no FEED and check the first 45 s lease on the same USB path')
     parser.add_argument('--require-xnu-marker', action='store_true',
@@ -282,7 +293,8 @@ def main():
     if args.usb_id is None:
         if (args.out or args.port or args.require_xnu_marker or args.watchdog or args.build
                 or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return
-                or args.watchdog_acks is not None or args.watchdog_until_fault or args.edl_on_fault):
+                or args.watchdog_acks is not None or args.watchdog_until_fault or args.edl_on_fault
+                or args.edl_on_ui_loop):
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
@@ -301,7 +313,8 @@ def main():
                        args.seconds, args.require_xnu_marker, args.watchdog, args.build,
                        early=args.early, verify_return=args.verify_watchdog_return, location=args.location,
                        verify_unfed=args.verify_unfed_return, watchdog_acks=args.watchdog_acks,
-                       until_fault=args.watchdog_until_fault, edl_on_fault=args.edl_on_fault)
+                       until_fault=args.watchdog_until_fault, edl_on_fault=args.edl_on_fault,
+                       edl_on_ui_loop=args.edl_on_ui_loop)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 
