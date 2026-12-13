@@ -10,6 +10,113 @@ open. The machine-readable part lives in [`board.toml`](../board.toml)
 Read it alongside [UEFI firmware](https://unixnu.com/porting/uefi-firmware),
 which specifies the integration contract this design has to satisfy.
 
+## Normal boot volume
+
+For the 24A446 diagnostic target, the normal power-on menu reads a 128 MiB
+FAT32 volume from RAM. ABL decompresses the bundle containing the Android
+kernel, entry code, BootShim, UEFI and FAT. The saved Android v4 boot header
+and the 96 MiB `boot_a` geometry stay in use. The build works on local files
+and needs no change to the GPT, `userdata`, `unixnu`, `vendor_boot` or
+recovery. **Never flash the raw FAT, FD, kernel or generic boot image.**
+
+The menu selects UniXNU after eight seconds. Its second entry hands control
+back to the original Android kernel with the saved header, FDT and initrd.
+Recovery still uses the framed 64 MiB volume described below. The 20F66
+normal boot path takes its own 64 MiB input. Its generic 208 MiB payload
+setting does not apply to this path.
+
+### Capacity limits
+
+The entry accepts a 64 or 128 MiB volume at offset `0x02b21000` from the
+Linux Image base. The large volume requires `NX769J-FAT-RAM02` at boot info
+offset 144 and matching support in the entry and `Nx769jPowerOnFatDxe`.
+Both check the declared length, 512-byte sector count and FAT signature.
+Block I/O is read-only. A 128 MiB volume ends at LBA 262143.
+
+On the recorded Tango layout the uncompressed 128 MiB bundle ends at
+`0xb2ba1000`, including ABL's `0x80000` gzip load offset from `0xa8000000`.
+That leaves 71.93 MiB before the observed FDT at `0xb7390000`. The initrd
+occupies `[0xb7591000, 0xb7ffe780)`. Verify the live layout again after an
+Android firmware change. A 208 MiB volume would overlap this FDT.
+
+The packer checks the other limit after compression. The 4096-byte v4 header
+plus the page-rounded gzip stream and transport DTB must fit the maximum
+reported by `avbtool` before appending the footer. This was 100593664 bytes
+on the 100663296-byte backup. The final file fills the partition. Free space
+in the table measures how much larger a future build can be.
+
+| Input on 2026-12-13 | FAT free (MiB) | Gzip + DTB (MiB) | Space before AVB limit (MiB) |
+| --- | ---: | ---: | ---: |
+| Native 24A446 diagnostic image | 103.560 | 23.315 | 72.613 |
+| Incomplete 89.328 MiB fileset, sizing only | 37.554 | 41.662 | 54.266 |
+| Same sample with 20F66 GPU addon | 28.742 | 50.403 | 45.523 |
+| Same sample with GPU addon and 20F66 Data seed | 27.272 | 50.978 | 44.949 |
+
+The last three rows measure allocation and compression in a temporary copy.
+The fileset still had 15 unresolved references in nine components. Strict
+prelink wrote no candidate. Neither the GPU addon nor the Data seed was
+included in the native diagnostic image. Measure both limits again after
+adding drivers. DXE drivers also have a separate 3 MiB firmware limit. This
+build left 2213712 bytes in `FVMAIN_COMPACT`. Check the FDF and build log
+after each change to the firmware.
+
+### Build and check the image locally
+
+1. Build the [native kernel](../README.md#ios-2701-kernel-diagnostics).
+   From the UniXNU checkout, run `./unixnu payload -D "$D" --os "$P"
+   --trust-cache "$TRUST_CACHE" --unique-chip-id "$PLATFORM_SEED"` with the
+   D94AP bundle and the private board seed. Keep `payload.img`, `payload.json`
+   and `kernel.json` from the same build. The diagnostic menu excludes Data.
+2. Rebuild the board entry with `python3 scripts/build-power-on-entry.py --llvm-bin
+   "$LLVM_BIN" --libfdt "$LIBFDT" --out "$ENTRY"`. Build the menu with
+   `UNIXNU_EDK2="$EDK2" bash firmware/menu/build-selector.sh --power-on
+   "$UNIXNU" "$UEFI/Binaries/nx769j"` and the board FD with
+   `NX769J_POWER_ON_MENU=1`. Use the normal DXE driver and the `High_RAM`
+   descriptor. The recovery FD cannot publish this volume.
+3. From the device repository, use Python 3.11 or later with `pyfatfs`
+   (tested with 1.1.0). Supply the pinned Android kernel backup, BootShim,
+   transport DTB, captured ABL FDT and an unused output path. `$WORK` is
+   the profile's `out/nx769j/ios-27.0.1-24A446/nx769j_ios27` directory.
+
+```sh
+python3 scripts/build-power-on-image.py \
+  --boot "$TANGO_BACKUP" --entry "$ENTRY" --shim "$BOOTSHIM" --fd "$FD" \
+  --dtb "$TRANSPORT_DTB" --abl-fdt "$ABL_FDT" --fdt-address 0xb7390000 \
+  --fat "$WORK/payload/payload.img" --payload-report "$WORK/payload/payload.json" \
+  --kernel-report "$WORK/kernel/kernel.json" --avbtool "$AVBTOOL" --out "$BOOT_IMAGE"
+python3 scripts/test_power_on_capacity.py -v
+python3 scripts/test_power_on_image.py --boot "$BOOT_IMAGE" --abl-fdt "$ABL_FDT" \
+  --llvm-bin "$LLVM_BIN" --qemu "$QEMU_AARCH64"
+```
+
+The packer checks the digest of every listed payload file, the D94AP ADT
+and the kernel report. A fileset needs the pinned donor, selected roots,
+initializer and complete mapping with no missing or stubbed targets.
+It verifies the AVB hash footer with algorithm `NONE`, decompresses the
+result and reconstructs the original Android kernel byte for byte. This
+does not establish a manufacturer signature. The legacy flash helper rejects
+oversized and raw inputs locally. It does not check live partition boundaries,
+make a backup or verify a device readback.
+
+### Host evidence and remaining checks
+
+The saved 128 MiB diagnostic candidate has SHA-256
+`3dde9b01bb66ff69e56f854297591e7ff5017507b3a60b05a9873eeda8c5b229`.
+Repacking the same inputs reproduced the file. A fresh ADT has a new random
+seed. The 64 MiB compatibility candidate with fixed FAT timestamps has SHA-256
+`f0d44f8f6ae8bd602585df6d0aba629249f0252d0da6e416ed0377d88b85e4dd`.
+
+QEMU passed 11 entry cases at 128 MiB and 10 at 64 MiB, including the last
+word after relocation, Tango entry and rejection of invalid lengths and
+BPBs. A separate EFI fixture exercised the board Block I/O functions at the
+last sector, rejected reads past it and rejected writes. With the diagnostic
+menu, DarwinBoot validated its inputs and reached the boot services exit.
+The Android fixture checked the restored header, registers, FDT and initrd.
+
+No handset was written for this test. Actual ABL decompression, menu input,
+Android boot completion and the 24A446 CDC marker remain device checkpoints.
+No storage, iOS display, touch or GPU result from 20F66 qualifies 24A446.
+
 ## Android entry from dedicated recovery
 
 Normal power-on on the restored NX769J selects slot A. The HyperOS4 firmware

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Offline normal-boot format tests. No handset, IPSW or real firmware required."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(script):
+    spec = importlib.util.spec_from_file_location(script, HERE / (script + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    with patch.object(sys, 'path', [str(HERE), *sys.path]):
+        spec.loader.exec_module(module)
+    return module
+
+
+boot = load('build-power-on-image')
+flash = load('nx769j-flash-boot')
+profile = tomllib.loads((HERE.parent / 'os-profiles' / boot.PROFILE / 'profile.toml').read_text(encoding='utf-8'))
+payload = tomllib.loads((HERE.parent / 'board.toml').read_text(encoding='utf-8'))['payload']
+
+
+class CapacityTests(unittest.TestCase):
+    def test_page_rounding_and_footer(self):
+        limit = 100593664
+        self.assertEqual(boot.check_capacity(24447844, limit), 76140544)
+        self.assertEqual(boot.check_capacity(limit - 4096, limit), 0)
+        for length, cap in [(limit - 4095, limit), (0, limit), (4096, 128 << 20)]:
+            with self.subTest(length=length, cap=cap), self.assertRaises(ValueError):
+                boot.check_capacity(length, cap)
+
+    def test_sector_counts_and_signature(self):
+        for size in (64 << 20, 128 << 20):
+            sector = bytearray(512)
+            struct.pack_into('<H', sector, 11, 512)
+            struct.pack_into('<I', sector, 32, size // 512)
+            sector[510:] = b'\x55\xaa'
+            boot.check_geometry(sector, size)
+            for offset in (11, 19, 32, 510):
+                bad = sector.copy()
+                bad[offset] ^= 1
+                with self.subTest(size=size, offset=offset), self.assertRaises(ValueError):
+                    boot.check_geometry(bad, size)
+            other_size = boot.LEGACY_SIZE if size == boot.LARGE_SIZE else boot.LARGE_SIZE
+            with self.assertRaises(ValueError):
+                boot.check_geometry(sector, other_size)
+        with self.assertRaises(ValueError):
+            boot.check_geometry(sector, 208 << 20)
+
+    def test_large_volume_requires_both_new_binaries(self):
+        boot.check_large_firmware(boot.FAT_TAG, boot.FAT_TAG)
+        for entry, driver in ((b'', boot.FAT_TAG), (boot.FAT_TAG, b'')):
+            with self.assertRaises(ValueError):
+                boot.check_large_firmware(entry, driver)
+
+    def test_gzip_offset_and_reserved_ranges(self):
+        blob = bytearray(128)
+        struct.pack_into('>5I', blob, 0, boot.fdt.DTB_MAGIC, len(blob), 0, 0, 40)
+        cells = {'#address-cells': b'\0\0\0\2', '#size-cells': b'\0\0\0\2'}
+        nodes = {'/': cells, '/reserved-memory': dict(cells, ranges=b''),
+                 '/chosen': {'linux,initrd-start': struct.pack('>Q', 0xb7591000),
+                             'linux,initrd-end': struct.pack('>Q', 0xb7ffe780)},
+                 '/memory': {'reg': struct.pack('>4Q', 0xa0000000, 0x20000000, boot.HIGH_BASE, boot.HIGH_SIZE)}}
+        end = boot.BASE + boot.GZIP_LOAD_OFFSET + boot.FAT + boot.LARGE_SIZE
+        with patch.object(boot.fdt, 'walk', return_value=nodes.items()):
+            boot.verify_layout(blob, end, True, boot.LARGE_SIZE)
+            with self.assertRaisesRegex(ValueError, 'load bounds'):
+                boot.verify_layout(blob, end - 8, True, boot.LARGE_SIZE)
+            struct.pack_into('>QQ', blob, 40, end - 8, 8)
+            boot.verify_layout(blob, end, True, boot.LEGACY_SIZE)
+            with self.assertRaisesRegex(ValueError, 'FDT header'):
+                boot.verify_layout(blob, end, True, boot.LARGE_SIZE)
+            struct.pack_into('>QQ', blob, 40, 0, 0)
+            nodes['/reserved-memory/test'] = {'reg': struct.pack('>4Q', 1, 8, end - 8, 8)}
+            with self.assertRaisesRegex(ValueError, 'reserved-memory/test'):
+                boot.verify_layout(blob, end, True, boot.LARGE_SIZE)
+
+    def test_reject_raw_or_partial_boot_before_usb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'test.img'
+            for size in (64 << 20, 96 << 20, 128 << 20):
+                with image.open('wb') as stream:
+                    stream.truncate(size)
+                with patch('sys.argv', ['flash', '--image', str(image), '--dry-run']), patch('builtins.print'), \
+                        patch.object(flash, 'port_9008', side_effect=AssertionError('USB accessed')):
+                    self.assertEqual(flash.main(), 2)
+            with image.open('wb') as stream:
+                stream.write(struct.pack('<8s4I16xI', b'ANDROID!', 4096, 0, 0, 1584, 4))
+                stream.truncate(flash.BOOT_BYTES)
+            with self.assertRaises(ValueError):
+                flash.check_boot_image(image)
+            with image.open('r+b') as stream:
+                stream.seek(-64, 2)
+                stream.write(b'AVBf')
+            flash.check_boot_image(image)
+
+
+def sample_kernel(kind):
+    data = struct.pack('<4I16x', 0xfeedfacf, 0x100000c, 0xc0000002, kind) + b'24A446'
+    return data, {'candidate_sha256': hashlib.sha256(data).hexdigest(), 'candidate_bytes': len(data)}
+
+
+def node(props, *children):
+    result = struct.pack('<II', len(props), len(children))
+    for name, data in props.items():
+        result += struct.pack('<32sI', name.encode(), len(data)) + data + bytes(-len(data) % 4)
+    return result + b''.join(children)
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_native_record(self):
+        kernel, report = sample_kernel(2)
+        report.update(mode='native-only', format='MH_EXECUTE', prelink_skipped=True,
+                      kernelcache_kexts_added=False, native_sha256=report['candidate_sha256'])
+        boot.check_kernel(kernel, report, profile)
+        for key, value in [('format', 'MH_FILESET'), ('candidate_sha256', ''), ('native_sha256', ''),
+                           ('prelink_skipped', False), ('kernelcache_kexts_added', True)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                boot.check_kernel(kernel, {**report, key: value}, profile)
+
+    def test_strict_fileset(self):
+        kernel, report = sample_kernel(12)
+        spec = profile['kernel']['prelink']
+        name, addr = spec['early_security_init'].split('=')
+        report.update(format='MH_FILESET', candidate_written=True, mapping_complete=True,
+                      missing={}, stubbed={}, allow_missing=False, early_security_init={name: addr},
+                      closure=spec['roots'], inputs={'kernelcache_sha256': spec['kernelcache_sha256'],
+                                                     'entry': 'com.apple.kernel'})
+        boot.check_kernel(kernel, report, profile)
+        for key, value in [('candidate_written', False), ('mapping_complete', False), ('inputs', {}),
+                           ('stubbed', {'driver': 1}), ('missing', {'driver': 1}), ('allow_missing', True),
+                           ('early_security_init', {}), ('closure', []), ('candidate_sha256', '')]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                boot.check_kernel(kernel, {**report, key: value}, profile)
+        other, record = sample_kernel(6)
+        with self.assertRaises(ValueError):
+            boot.check_kernel(other, {**report, **record}, profile)
+
+    def test_adt_structure_and_sidecars(self):
+        root = {'model': b'iPhone17,2\0', 'compatible': b'D94AP\0nubia,nx769j\0'}
+        chosen = {'name': b'chosen\0', 'chip-id': struct.pack('<I', 0x8140), 'board-id': struct.pack('<I', 14),
+                  'random-seed': bytes(256), 'unique-chip-id': struct.pack('<Q', 1),
+                  'darwinboot-memory-size': struct.pack('<Q', 2 << 30)}
+        memory = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
+        data = node(root, node(chosen, node(memory)))
+        boot.check_adt(data, profile, payload, False)
+        addon = node(root, node(chosen, node(dict(memory, GpuAddon=bytes(16)))))
+        boot.check_adt(addon, profile, payload, True)
+        for bad in [data[:-1], data + b'\0', addon, node(root, node(chosen, node(dict(memory, RAMDisk=bytes(16))))),
+                    node(root, node({**chosen, 'board-id': bytes(4)}, node(memory))),
+                    node(dict(root, compatible=b'other\0D94AP\0'), node(chosen, node(memory))),
+                    node(root, node(chosen, node(memory)), node(chosen, node(memory)))]:
+            with self.assertRaises(ValueError):
+                boot.check_adt(bad, profile, payload, False)
+
+
+if __name__ == '__main__':
+    unittest.main()

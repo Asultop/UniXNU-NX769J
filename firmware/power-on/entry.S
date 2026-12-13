@@ -17,9 +17,19 @@ placement_ok:
     mov w0, #2
     bl nx_mark_stage
     mov x0, x19
-    // The stack is in bundle padding, above the entry and below the stock shim.
-    ldr x10, =(NX_BASE + NX_END)
+    // Never use an unchecked Image length as a relocation bound. Keep it
+    // in a callee-saved register across validation of the FDT and FAT.
+    ldr x10, =NX_BASE
     add x10, x10, x20
+    ldr x21, [x10, #16]
+    ldr x11, =(NX_FAT + NX_FAT_LEGACY)
+    cmp x21, x11
+    b.eq size_ok
+    ldr x11, =(NX_FAT + NX_FAT_LARGE)
+    cmp x21, x11
+    b.ne halt
+size_ok:
+    add x10, x10, x21
     cmp x0, x10
     b.lo halt
     ldr x10, =(NX_LIMIT - 40)
@@ -27,6 +37,7 @@ placement_ok:
     b.hi halt
     tst x0, #7
     b.ne halt
+    // The stack is in bundle padding, above the entry and below the stock shim.
     ldr x10, =(NX_BASE + NX_SHIM)
     add x10, x10, x20
     mov sp, x10
@@ -45,7 +56,7 @@ placement_ok:
     // BootShim replaces this scratch code with the real FD immediately after.
     ldr x2, =NX_BASE
     add x1, x2, x20
-    ldr x3, =(NX_BASE + NX_END)
+    add x3, x2, x21
     adr x9, copy_bundle
     adr x10, copy_bundle_end
     ldr x11, =NX_FD_ADDRESS

@@ -1,4 +1,4 @@
-/** Publish the framed FAT inside the ABL-assembled recovery initrd.
+/** Publish the normal boot RAM volume or the framed recovery FAT.
     SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 #include <Uefi.h>
@@ -12,14 +12,16 @@
 #include <Protocol/DevicePath.h>
 
 #define SECTOR_SIZE  512U
+#ifndef NX_NORMAL_BOOT
 #define FAT_SIZE     (64U * 1024U * 1024U)
 #define FRAME_SIZE   32U
+#endif
 
 STATIC CONST EFI_GUID mEntryArg = { 0xdaee82e6, 0x8090, 0x4e72, { 0xbf, 0xb9, 0x78, 0xc1, 0x3c, 0xd4, 0xe3, 0x59 } };
 STATIC CONST UINT8 *mFat;
 STATIC EFI_BLOCK_IO_MEDIA mMedia = {
   .MediaId = 1, .MediaPresent = TRUE, .ReadOnly = TRUE, .BlockSize = SECTOR_SIZE,
-  .IoAlign = 1, .LastBlock = FAT_SIZE / SECTOR_SIZE - 1
+  .IoAlign = 1
 };
 #pragma pack(1)
 STATIC struct {
@@ -43,7 +45,7 @@ Read (EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba, UINTN Size, VOID
 {
   if (MediaId != mMedia.MediaId) { return EFI_MEDIA_CHANGED; }
   if (Size % SECTOR_SIZE != 0) { return EFI_BAD_BUFFER_SIZE; }
-  if (Buffer == NULL || Lba > mMedia.LastBlock || Size > FAT_SIZE - Lba * SECTOR_SIZE) {
+  if (Buffer == NULL || Lba > mMedia.LastBlock || Size / SECTOR_SIZE > mMedia.LastBlock - Lba + 1) {
     return EFI_INVALID_PARAMETER;
   }
   CopyMem (Buffer, mFat + Lba * SECTOR_SIZE, Size);
@@ -65,7 +67,7 @@ Flush (EFI_BLOCK_IO_PROTOCOL *This)
 STATIC EFI_BLOCK_IO_PROTOCOL mBlockIo = { EFI_BLOCK_IO_PROTOCOL_REVISION, &mMedia, Reset, Read, Write, Flush };
 
 #ifdef NX_NORMAL_BOOT
-EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 **Fat);
+EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 **Fat, UINTN *FatBytes);
 #else
 STATIC UINT64
 InitrdAddress (CONST VOID *Fdt, INT32 Chosen, CONST CHAR8 *Name)
@@ -97,8 +99,10 @@ RecoveryFatEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
   Fdt = (VOID *)(UINTN)ReadUnaligned64 (GET_GUID_HOB_DATA (Hob));
   if (Fdt == NULL || ((UINTN)Fdt & 3) != 0 || FdtCheckHeader (Fdt) != 0) { return EFI_NOT_FOUND; }
 #ifdef NX_NORMAL_BOOT
-  EFI_STATUS Status = NxPublishNormalBoot(&Handle, Fdt, &mFat);
+  UINTN FatBytes;
+  EFI_STATUS Status = NxPublishNormalBoot(&Handle, Fdt, &mFat, &FatBytes);
   if (EFI_ERROR(Status)) return Status;
+  mMedia.LastBlock = FatBytes / SECTOR_SIZE - 1;
   return gBS->InstallMultipleProtocolInterfaces (&Handle, &gEfiBlockIoProtocolGuid, &mBlockIo,
                &gEfiDevicePathProtocolGuid, &mPath, NULL);
 #else
@@ -121,6 +125,7 @@ RecoveryFatEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         ReadUnaligned16 ((CONST UINT16 *)(Cursor + FRAME_SIZE + 11)) == SECTOR_SIZE &&
         Cursor[FRAME_SIZE + 510] == 0x55 && Cursor[FRAME_SIZE + 511] == 0xaa) {
       mFat = Cursor + FRAME_SIZE;
+      mMedia.LastBlock = FAT_SIZE / SECTOR_SIZE - 1;
       DEBUG ((DEBUG_INFO, "NX769J recovery FAT at %p\n", mFat));
       return gBS->InstallMultipleProtocolInterfaces (&Handle, &gEfiBlockIoProtocolGuid, &mBlockIo,
                    &gEfiDevicePathProtocolGuid, &mPath, NULL);

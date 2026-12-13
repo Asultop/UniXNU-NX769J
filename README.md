@@ -31,6 +31,11 @@ The 88-patch build linked DEVELOPMENT and RELEASE LTO on macOS. The strict
 fileset match still has 15 unresolved references. The native image omits the
 IPSW drivers and cannot demonstrate a boot to SpringBoard.
 
+The [normal power-on menu](docs/UEFI-FIRMWARE.md#normal-boot-volume) reads
+a 128 MiB FAT32 volume in RAM. The complete Android v4 image still occupies
+96 MiB. Never write `payload.img` directly to a partition. Recovery and the
+20F66 normal boot path retain their 64 MiB volumes.
+
 From a UniXNU checkout with this repository at `../UniXNU-NX769J`, install
 the matching profile before resolving the board. Keep separate build outputs
 for the two targets.
@@ -72,6 +77,9 @@ remains unqualified: `instruction_relocation_complete`, `abi_qualified`,
 `loadable` and `runtime_qualified` are false in the recorded plans.
 
 ### Historical 20F66 images
+
+The generic boot image below exceeds the handset's 96 MiB boot partition.
+Keep it separate from the ordinary power-on menu images.
 
 All four are reproducible from the inputs below. Sizes and hashes are from a
 build on Linux with CLANGPDB.

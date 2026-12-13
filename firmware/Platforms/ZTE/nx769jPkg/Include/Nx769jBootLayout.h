@@ -6,8 +6,9 @@
 #define NX_ENTRY      0x02801000
 #define NX_SHIM       0x02820000
 #define NX_FAT        0x02b21000
-#define NX_FAT_BYTES  0x04000000
-#define NX_END        (NX_FAT + NX_FAT_BYTES)
+#define NX_FAT_LEGACY 0x04000000
+#define NX_FAT_LARGE  0x08000000
+#define NX_FAT_TAG    "NX769J-FAT-RAM02"
 #define NX_FD_ADDRESS 0xa7100000
 #define NX_FD_SIZE    0x00300000
 #define NX_ENTRY_SCTLR_OFFSET 136
@@ -22,5 +23,16 @@ struct nx_boot_info {
   unsigned long long fdt, fdt_size, initrd, initrd_size, entry_el;
   unsigned int kernel_crc, fdt_crc, initrd_crc;
   unsigned long long entry_sctlr;
+  unsigned char fat_tag[16];
 };
+
+/* All supported FAT16 and FAT32 images use 512-byte sectors and TotSec32.
+   The unaligned BPB fields must be readable with SCTLR.A set before SEC. */
+static inline int nx_valid_fat(const unsigned char *fat, unsigned long long bytes)
+{
+  unsigned sectors = fat[32] | (fat[33] << 8) | (fat[34] << 16) | ((unsigned)fat[35] << 24);
+  return (bytes == NX_FAT_LEGACY || bytes == NX_FAT_LARGE) &&
+         fat[11] == 0 && fat[12] == 2 && fat[19] == 0 && fat[20] == 0 &&
+         sectors == bytes / 512 && fat[510] == 0x55 && fat[511] == 0xaa;
+}
 #endif

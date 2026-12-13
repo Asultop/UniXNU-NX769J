@@ -18,9 +18,9 @@ STATIC struct nx_boot_info *mInfo = (VOID *)(UINTN)(NX_BASE + NX_INFO);
 
 typedef VOID (EFIAPI *LINUX_JUMP)(UINTN Fdt, UINTN Kernel, VOID *Header, UINT64 EntrySctlr);
 
-STATIC BOOLEAN InTail(UINT64 Base, UINT64 Length)
+STATIC BOOLEAN InTail(UINT64 Base, UINT64 Length, UINT64 End)
 {
-  return Base >= NX_BASE + NX_END && Base < NX_LIMIT && Length && Length <= NX_LIMIT - Base;
+  return Base >= End && Base < NX_LIMIT && Length && Length <= NX_LIMIT - Base;
 }
 
 STATIC BOOLEAN OutsideKernelWindow(UINTN Base, UINTN Bytes)
@@ -123,14 +123,20 @@ Failed:
 
 STATIC NX_ANDROID_BOOT_PROTOCOL mAndroid = { BootAndroid };
 
-EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 **Fat)
+EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 **Fat, UINTN *FatBytes)
 {
   UINT64 Runtime = ReadUnaligned64((UINT64 *)(mInfo->linux_header + 16));
+  UINT64 Packed = ReadUnaligned64((CONST UINT64 *)(UINTN)(NX_BASE + 16));
+  CONST UINT8 *Volume = (CONST UINT8 *)(UINTN)(NX_BASE + NX_FAT);
+  if (!nx_valid_fat(Volume, Packed - NX_FAT) ||
+      (Packed - NX_FAT == NX_FAT_LARGE && CompareMem(mInfo->fat_tag, NX_FAT_TAG, sizeof(mInfo->fat_tag))))
+    return EFI_COMPROMISED_DATA;
   if (mInfo->signature != NX_SIGNATURE || mInfo->fdt != (UINTN)Fdt ||
-      !InTail(mInfo->fdt, mInfo->fdt_size) || mInfo->fdt_size != FdtTotalSize(Fdt) ||
-      !InTail(mInfo->initrd, mInfo->initrd_size) || mInfo->file_size < 64 ||
+      !InTail(mInfo->fdt, mInfo->fdt_size, NX_BASE + Packed) || mInfo->fdt_size != FdtTotalSize(Fdt) ||
+      !InTail(mInfo->initrd, mInfo->initrd_size, NX_BASE + Packed) || mInfo->file_size < 64 ||
       mInfo->file_size > Runtime || Runtime > NX_INFO ||
       CompareMem(mInfo->linux_header + 56, "ARM\x64", 4)) return EFI_COMPROMISED_DATA;
-  *Fat = (CONST UINT8 *)(UINTN)(NX_BASE + NX_FAT);
+  *Fat = Volume;
+  *FatBytes = Packed - NX_FAT;
   return gBS->InstallProtocolInterface(Handle, &mBootGuid, EFI_NATIVE_INTERFACE, &mAndroid);
 }

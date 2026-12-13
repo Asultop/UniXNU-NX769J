@@ -12,7 +12,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / 'firmware/Platforms/ZTE/nx769jPkg'
-BASE, INFO, SHIM = 0xa8000000, 0x2800000, 0x2820000
+BASE, INFO, SHIM, FAT = 0xa8000000, 0x2800000, 0x2820000, 0x2b21000
 
 
 def check(args, folder):
@@ -31,15 +31,15 @@ def check(args, folder):
     gzip_abl = abl_image('gzip-abl', '-DTEST_BASE=0xa8080000')
     shifted = abl_image('shifted', '-DTEST_BASE=0xa8200000')
     bad_pointer = abl_image('bad-pointer', '-DTEST_FDT=0xa8000000')
-    kernel = assemble('android', BASE+0x1000, 'CHECK_ANDROID').read_bytes()
     fw = assemble('fw', 0xa7100000, 'TEST_DXE', PKG/'Drivers/Nx769jRecoveryFatDxe/Trampoline.S').read_bytes()
     img = args.boot.read_bytes()
     packed = img[4096:4096+int.from_bytes(img[8:12],'little')]
     bundle = bytearray(zlib.decompress(packed, 31))
-    if len(bundle) != 0x6b21000 or struct.unpack_from('<Q',bundle,16)[0] != len(bundle):
+    if len(bundle) - FAT not in (64 << 20, 128 << 20) or struct.unpack_from('<Q',bundle,16)[0] != len(bundle):
         raise ValueError('Invalid normal-boot Image size')
+    kernel = assemble('android', BASE+0x1000, 'CHECK_ANDROID', f'-DTEST_IMAGE_SIZE={len(bundle)}').read_bytes()
     entry = INFO + 0x1000
-    halt_offset = bundle.index(struct.pack('<I', 0xd503205f), entry, entry + 256)
+    halt_offset = bundle.index(struct.pack('<I', 0xd503205f), entry, entry + 512)
     stock_bundle = bytearray(bundle)
     stock_bundle[SHIM+192:SHIM+192+len(fw)] = fw
     tango = folder/'tango-bundle.bin'
@@ -52,6 +52,13 @@ def check(args, folder):
     raw = folder/'bundle.bin'; raw.write_bytes(bundle)
     template = args.abl_fdt.read_bytes()
     expected_tiles = {'shifted': 1, 'bad-pointer': 2, 'truncated': 4, 'overlap': 6, 'gzip-overlap': 6}
+    # Older 64 MiB bundles predate the size and BPB checks.
+    corrupt = {}
+    if b'NX769J-FAT-RAM02' in bundle[entry:entry+0xf000]:
+        corrupt = {'invalid-size': (16, 0xffffffff, 2), 'wrong-bpb': (FAT + 32, 0, 3)}
+        if len(bundle) - FAT == 128 << 20:
+            corrupt['missing-tag'] = (INFO + 144, 0, 3)
+        expected_tiles.update({key: val[2] for key, val in corrupt.items()})
     for mode in ('valid', 'gzip', 'tango', *expected_tiles):
         offset = {'gzip': 0x80000, 'tango': 0x80000, 'gzip-overlap': 0x80000, 'shifted': 0x200000}.get(mode, 0)
         fdt = folder/'abl.dtb'; dt = bytearray(template)
@@ -67,6 +74,13 @@ def check(args, folder):
         elif mode == 'truncated': struct.pack_into('>I',dt,4,24)
         fdt.write_bytes(dt)
         def load(file, addr): return ['-device', f'loader,file={file},addr={addr:#x},force-raw=on']
+        if mode in corrupt:
+            field, value, _ = corrupt[mode]
+            # Edit the emulator copy before reset. A second QEMU loader at
+            # the same address can be overwritten by the raw file loader.
+            with raw.open('r+b') as stream:
+                stream.seek(field)
+                stream.write(struct.pack('<I', value))
         trace = folder/(mode+'.log')
         cmd = [args.qemu,'-M','virt,virtualization=on','-cpu','max','-m','3G','-smp','1','-nic','none',
                '-display','none','-serial','none','-monitor','stdio','-semihosting-config','enable=on,target=native',
@@ -128,6 +142,10 @@ def check(args, folder):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+                if mode in corrupt:
+                    with raw.open('r+b') as stream:
+                        stream.seek(field)
+                        stream.write(bundle[field:field+4])
         print('PASS', mode, flush=True)
 
 

@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -11,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zlib
 
 from pyfatfs.PyFatFS import PyFatFS
@@ -18,10 +20,14 @@ import fdt
 
 ROOT = Path(__file__).resolve().parents[1]
 REC = runpy.run_path(str(ROOT / 'scripts/build-recovery-menu-image.py'))
+adt_node = runpy.run_path(str(ROOT / 'scripts/extract-ipsw-pins.py'))['adt_node']
 PINS = dict(runpy.run_path(str(ROOT / 'scripts/build-ram-probe-payload.py'))['KERNEL_CDC'],
             **{'kernel.macho': 'c8f459b910861a4ccac528abcb1bb94cc6748fe0a7f6c8e5e35a55917ef8cbe9'})
 BASE, INFO, ENTRY, SHIM, FAT = 0xa8000000, 0x02800000, 0x02801000, 0x02820000, 0x02b21000
-END = FAT + REC['FAT_SIZE']
+FD_ADDRESS, LIMIT = 0xa7100000, 0xb8000000
+LEGACY_SIZE, LARGE_SIZE = 64 << 20, 128 << 20
+FAT_TAG = b'NX769J-FAT-RAM02'
+PROFILE = 'ios-27.0.1-24A446'
 GZIP_LOAD_OFFSET = 0x80000
 ORIGINAL = '5934e1c72fdf76a24cf6ebf85ba3bdfde0584e8bbd27c0e02b0eb7a4170d5110'
 SIGNATURE = 0x315257504a36374e
@@ -30,7 +36,7 @@ require = REC['require']
 
 def checked_fat(source, dest, kernel_sha256):
     shutil.copyfile(source, dest)
-    require(dest.stat().st_size == REC['FAT_SIZE'], 'Unexpected FAT size')
+    require(dest.stat().st_size == LEGACY_SIZE, 'Unexpected FAT size')
     with PyFatFS(str(dest)) as volume:
         menu = '/EFI/UniXNU/unixnu.toml'
         require(volume.readbytes(menu) == REC['MENU'].read_bytes(), 'Expected the verified recovery FAT')
@@ -83,7 +89,7 @@ def lockscreen_fat(args, dest):
             and b'no userdata partition' not in kernel, 'Expected the dedicated Data kernel')
     menu_path = '/EFI/UniXNU/unixnu.toml'
     prefix = '/EFI/UniXNU/Payloads/'
-    with PyFatFS(str(dest)) as volume:
+    with PyFatFS(str(dest), utc=True) as volume:
         installed = volume.readbytes(prefix + 'kernel.macho')
         policies = ROOT / '.cache/verified-root/policies/ios-16.5-20F66'
         for name, size in (('OS.policy.bin', 544), ('SystemOS.policy.bin', 544), ('trusted-key.bin', 395)):
@@ -97,6 +103,8 @@ def lockscreen_fat(args, dest):
             if volume.exists(name):
                 volume.remove(name)
             volume.writebytes(name, data)
+            # Match UniXNU's FAT epoch when recreating directory entries.
+            volume.setinfo(name, {'details': dict.fromkeys(('created', 'modified', 'accessed'), 315532800)})
     with PyFatFS(str(dest), read_only=True) as volume:
         for name, data in files.items():
             require(volume.readbytes(name) == data, 'FAT readback failed for ' + name)
@@ -105,27 +113,152 @@ def lockscreen_fat(args, dest):
     return dest.read_bytes()
 
 
-def verify_layout(abl, phys, high_memory=False):
-    props = dict(fdt.walk(abl))['/chosen']
-    start, end = [int.from_bytes(props['linux,initrd-' + key], 'big') for key in ('start', 'end')]
-    require(len(abl) == int.from_bytes(abl[4:8], 'big') and 40 <= len(abl) <= 2 << 20, 'Invalid ABL FDT length')
-    bundle_end = BASE + GZIP_LOAD_OFFSET + END
-    require(bundle_end <= phys and phys % 8 == 0 and phys + len(abl) <= start < end <= 0xb8000000,
-            'Bundle exceeds the observed ABL load bounds')
-    def overlaps_high(start, size):
-        return size > 0 and start < HIGH_BASE + HIGH_SIZE and HIGH_BASE < start + size
+def check_geometry(boot_sector, size):
+    require(size in (LEGACY_SIZE, LARGE_SIZE) and len(boot_sector) >= 512 and
+            boot_sector[11:13] == b'\x00\x02' and boot_sector[19:21] == b'\0\0' and
+            int.from_bytes(boot_sector[32:36], 'little') * 512 == size and boot_sector[510:512] == b'\x55\xaa',
+            'FAT BPB does not match the RAM volume')
 
+
+def check_kernel(kernel, record, profile):
+    digest = hashlib.sha256(kernel).hexdigest()
+    require(record.get('candidate_sha256') == digest and record.get('candidate_bytes') == len(kernel),
+            'Kernel differs from the build record')
+    require(len(kernel) >= 32 and struct.unpack_from('<3I', kernel) == (0xfeedfacf, 0x100000c, 0xc0000002)
+            and b'24A446' in kernel and b'no userdata partition' not in kernel, 'Expected the 24A446 ARM64e kernel')
+    kind = struct.unpack_from('<I', kernel, 12)[0]
+    if kind == 2:
+        require(record.get('format') == 'MH_EXECUTE' and record.get('native_sha256') == digest and
+                record.get('mode') == 'native-only' and record.get('prelink_skipped') is True and
+                record.get('kernelcache_kexts_added') is False, 'Missing native-only build record')
+    else:
+        prelink = profile['kernel']['prelink']
+        initializer, address = prelink['early_security_init'].split('=')
+        require(kind == 12 and record.get('format') == 'MH_FILESET' and record.get('candidate_written') is True and
+                record.get('allow_missing') is False and record.get('mapping_complete') is True and
+                record.get('missing') == {} and record.get('stubbed') == {} and
+                record.get('inputs', {}).get('kernelcache_sha256') == prelink['kernelcache_sha256'] and
+                record['inputs'].get('entry') == 'com.apple.kernel' and
+                record.get('early_security_init') == {initializer: address} and
+                set(prelink['roots']).issubset(record.get('closure') or []),
+                'Incomplete or mismatched D94AP fileset')
+
+
+def check_adt(blob, profile, spec, has_addon):
+    def child(node, name):
+        matches = [n for n in node['children'] if n['name'] == name]
+        require(len(matches) == 1, 'Expected exactly one ADT node named ' + name)
+        return matches[0]
+
+    try:
+        end, root = adt_node(blob, 0)
+    except (struct.error, RecursionError) as error:
+        raise ValueError('Malformed ADT') from error
+    identity = profile['ipsw']
+    props = root['props']
+    require(end == len(blob) and props.get('model') == identity['product'].encode() + b'\0' and
+            props.get('compatible', b'').startswith(identity['device_class'].upper().encode() + b'\0'),
+            'Unexpected D94AP ADT identity or length')
+    chosen = child(root, 'chosen')
+    props = chosen['props']
+    seed = props.get('unique-chip-id', b'')
+    require(props.get('chip-id') == struct.pack('<I', identity['chip_id']) and
+            props.get('board-id') == struct.pack('<I', identity['board_id']) and
+            props.get('darwinboot-memory-size') == struct.pack('<Q', int(spec['adt']['owned_memory_size'], 0)) and
+            len(props.get('random-seed', b'')) == 256 and len(seed) == 8 and any(seed),
+            'Unexpected D94AP ADT chosen properties')
+    memory = child(chosen, 'memory-map')
+    expected = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
+    if has_addon:
+        expected['GpuAddon'] = bytes(16)
+    require(memory['props'] == expected and not memory['children'], 'Unexpected ADT sidecar mappings')
+
+
+def check_large_firmware(entry, driver):
+    require(FAT_TAG in entry and FAT_TAG in driver, 'Rebuild both the normal entry and firmware for 128 MiB')
+
+
+def large_fat(args, dest):
+    """Keep the UniXNU payload intact except for the NX769J dual-boot menu."""
+    board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
+    spec = board['payload']
+    profile = tomllib.loads((ROOT / 'os-profiles' / PROFILE / 'profile.toml').read_text(encoding='utf-8'))
+    report = json.loads(args.payload_report.read_bytes())
+    require(board['board']['os_profile'] == PROFILE and spec['size_mib'] << 20 == LARGE_SIZE and
+            report['payload_bytes'] == args.fat.stat().st_size == LARGE_SIZE, 'Unexpected 24A446 payload size')
+    shutil.copyfile(args.fat, dest)
+    with dest.open('rb') as fp:
+        require(hashlib.file_digest(fp, 'sha256').hexdigest() == report['payload_sha256'], 'Payload hash mismatch')
+        fp.seek(0)
+        check_geometry(fp.read(512), LARGE_SIZE)
+    require(report['trust_cache_sha256'] in profile['payload']['trust_cache_sha256'], 'Wrong D94AP trust cache')
+    require(report['data_ramdisk_sha256'] is None and report['kernel_args'] == ' '.join(spec['kernel_args']) and
+            report['kernel_sha256'] == report['payload_kernel_sha256'] and report['panic_screen'] is False,
+            'Expected the board diagnostic arguments without a Data volume')
+    menu = '/EFI/UniXNU/unixnu.toml'
+    prefix = '/EFI/UniXNU/Payloads/kernel.macho'
+    pins = {prefix: report['payload_kernel_sha256'], prefix + '.adt': report['adt_sha256'],
+            prefix + '.trustcache': report['trust_cache_sha256']}
+    if report['gpu_addon_sha256']:
+        pins[prefix + '.gpuaddon'] = report['gpu_addon_sha256']
+    with PyFatFS(str(dest)) as volume:
+        require(set(volume.walk.files()) == {menu, *pins}, 'Unexpected files on the diagnostic volume')
+        check_kernel(volume.readbytes(prefix), json.loads(args.kernel_report.read_bytes()), profile)
+        check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']))
+        # The shared payload builder adds reset and shutdown. Keep only XNU
+        # and the board action that restores the original Linux Image header.
+        config = tomllib.loads(volume.readtext(menu))
+        first = config['entry'][0]
+        require(first == dict(id='xnu', title=spec['title'], type='xnu', path='Payloads/kernel.macho',
+                              args=report['kernel_args']), 'Unexpected XNU entry')
+        timeout = spec['timeout']
+        dual = (f'version = 1\n[boot]\ndefault = "xnu"\ntimeout = {timeout}\nfallback_timeout = {timeout}\n'
+                '[ui]\ntheme = "oc-like"\n[kits]\nautoload = false\n[[entry]]\n' +
+                ''.join(f'{key} = {json.dumps(first[key])}\n' for key in ('id', 'title', 'type', 'path', 'args')) +
+                '[[entry]]\nid = "android"\ntitle = "Android"\ntype = "action"\naction = "boot-android"\n')
+        volume.writebytes(menu, dual.encode())
+    with PyFatFS(str(dest), read_only=True) as volume:
+        require(volume.readbytes(menu) == dual.encode(), 'FAT menu readback failed')
+        for name, digest in pins.items():
+            require(hashlib.sha256(volume.readbytes(name)).hexdigest() == digest, 'FAT readback failed for ' + name)
+        fs = volume.fs
+        clusters = (LARGE_SIZE // 512 - fs.first_data_sector) // fs.bpb_header['BPB_SecPerClus']
+        free = fs.fat[2:2+clusters].count(0) * fs.bytes_per_cluster
+        print(f'FAT{fs.fat_type} free after allocation: {free} bytes')
+    return dest.read_bytes()
+
+
+def verify_layout(abl, phys, high_memory=False, fat_size=LEGACY_SIZE):
+    require(fat_size in (LEGACY_SIZE, LARGE_SIZE), 'Unsupported normal boot FAT capacity')
+    require(40 <= len(abl) <= 2 << 20 and len(abl) == int.from_bytes(abl[4:8], 'big') and
+            int.from_bytes(abl[:4], 'big') == fdt.DTB_MAGIC, 'Invalid ABL FDT header')
+    nodes = dict(fdt.walk(abl))
+    props = nodes['/chosen']
+    start, end = [int.from_bytes(props['linux,initrd-' + key], 'big') for key in ('start', 'end')]
+    bundle_end = BASE + GZIP_LOAD_OFFSET + FAT + fat_size
+    require(bundle_end <= phys and phys % 8 == start % 8 == 0 and phys + len(abl) <= start < end <= LIMIT,
+            'Bundle exceeds the observed ABL load bounds')
+
+    def check_reservation(addr, length, source):
+        if not length:
+            return
+        require(addr >= bundle_end or addr + length <= FD_ADDRESS, 'ABL reservation overlaps boot bundle: ' + source)
+        if high_memory:
+            require(addr >= HIGH_BASE + HIGH_SIZE or addr + length <= HIGH_BASE, 'High_RAM overlaps ' + source)
+
+    for name in ('/', '/reserved-memory'):
+        require(nodes[name]['#address-cells'] == nodes[name]['#size-cells'] == b'\0\0\0\2', 'Expected 64-bit FDT cells')
+    require(nodes['/reserved-memory'].get('ranges') == b'', 'Expected identity-mapped ABL reservations')
+    banks = list(struct.iter_unpack('>QQ', nodes['/memory']['reg']))
+    require(any(base <= FD_ADDRESS and base + size >= LIMIT for base, size in banks),
+            'Boot window is outside the installed ABL memory map')
     if high_memory:
-        nodes = dict(fdt.walk(abl))
-        require(nodes['/']['#address-cells'] == nodes['/']['#size-cells'] == b'\0\0\0\2', 'Expected 64-bit FDT cells')
-        banks = [bank for props in nodes.values() if props.get('device_type') == b'memory\0'
-                 for bank in struct.iter_unpack('>QQ', props['reg'])]
         require(any(base <= HIGH_BASE and base + size >= HIGH_BASE + HIGH_SIZE for base, size in banks),
                 'High_RAM is outside the installed ABL memory map')
-        for path, props in nodes.items():
-            if path.startswith('/reserved-memory/') and 'reg' in props:
-                require(not any(overlaps_high(*reg) for reg in struct.iter_unpack('>QQ', props['reg'])),
-                        'High_RAM overlaps ' + path)
+    for path, props in nodes.items():
+        if path.startswith('/reserved-memory/') and 'reg' in props:
+            for addr, length in struct.iter_unpack('>QQ', props['reg']):
+                check_reservation(addr, length, path)
     # Check the FDT header's reservation map as well as /reserved-memory nodes.
     rsv = struct.unpack_from('>I', abl, 16)[0]
     require(rsv >= 40 and rsv % 8 == 0, 'Invalid FDT reservation table')
@@ -134,14 +267,17 @@ def verify_layout(abl, phys, high_memory=False):
         rsv += 16
         if (addr, length) == (0, 0):
             break
-        require(not high_memory or not overlaps_high(addr, length), 'Reserved High_RAM in ABL header')
-        require(length == 0 or addr >= bundle_end or addr + length <= 0xa7100000,
-                'ABL FDT reservation table collision')
+        check_reservation(addr, length, 'FDT header')
     else:
         raise ValueError('Unterminated FDT reservation table')
-    for reg in fdt.reservations(abl):
-        require(not reg.fixed or reg.address >= bundle_end or reg.address + reg.size <= 0xa7100000,
-                'ABL reserved-memory collision: ' + reg.name)
+
+
+def check_capacity(compressed_bytes, maximum):
+    page = REC['PAGE']
+    require(0 < compressed_bytes and 0 < maximum <= 96 << 20, 'Invalid boot_a capacity or empty payload')
+    used = page + (compressed_bytes + page - 1) // page * page
+    require(used <= maximum, f'Compressed boot image needs {used} bytes before AVB, maximum {maximum}')
+    return maximum - used
 
 
 def build(args, work):
@@ -156,37 +292,55 @@ def build(args, work):
     require(kernel[56:60] == b'ARM\x64' and offset == 0 and klen <= runtime <= INFO, 'Unexpected Tango layout')
     data_profile = args.lockscreen_kernel is not None
     require(data_profile == (args.data_seed is not None), 'Pass both the Data kernel and seed')
-    verify_layout(args.abl_fdt.read_bytes(), args.fdt_address, data_profile)
+    large = args.payload_report is not None
+    require(large == (args.kernel_report is not None) and not (large and data_profile),
+            'Pass both 24A446 reports or use the legacy 20F66 inputs')
+    fat_size = LARGE_SIZE if large else LEGACY_SIZE
+    require(args.fat.stat().st_size == fat_size, 'Wrong FAT capacity for this boot mode')
+    verify_layout(args.abl_fdt.read_bytes(), args.fdt_address, data_profile or large, fat_size)
     shim, dtb, fd = [p.read_bytes() for p in (args.shim, args.dtb, args.fd)]
     require(hashlib.sha256(shim).hexdigest() == REC['SHIM_SHA'] and hashlib.sha256(dtb).hexdigest() == REC['DTB_SHA'],
             'Wrong NX769J BootShim or transport DTB')
     extract = runpy.run_path(str(ROOT / 'scripts/extract-uefi-drivers.py'))
-    names = {e['name'] for e in extract['flatten'](extract['collect'](fd))}
+    drivers = {e['name']: e['payload'] for e in extract['flatten'](extract['collect'](fd))}
+    names = drivers.keys()
     require(len(fd) == 0x300000 and {'Nx769jPowerOnFatDxe', 'UniXNU', 'DarwinBoot'} <= names and
             not {'Nx769jRecoveryFatDxe', 'UniXNURamDiskDxe'} & names, 'Expected the normal-entry board FD')
-    if data_profile:
+    entry = args.entry.read_bytes()
+    if data_profile or large:
         descriptor = struct.pack('<32sQQIIIIQ', b'High_RAM', HIGH_BASE, HIGH_SIZE, 1, 0, 0x703c07, 7, 1)
         require(descriptor in fd, 'FD is missing the High_RAM conventional memory descriptor')
+    if large:
+        check_large_firmware(entry, drivers['Nx769jPowerOnFatDxe'])
+        fat = large_fat(args, work / 'menu.fat')
+    elif data_profile:
         fat = lockscreen_fat(args, work / 'menu.fat')
     else:
         fat = checked_fat(args.fat, work / 'menu.fat', args.root_kernel_sha256)
-    entry = args.entry.read_bytes()
+    require(len(fat) == fat_size, 'FAT length changed during menu update')
+    check_geometry(fat, fat_size)
     require(0 < len(entry) <= 0xf000 and SHIM + len(shim) + len(fd) <= FAT, 'Overlapping firmware input')
-    bundle = bytearray(END)
+    bundle = bytearray(FAT + fat_size)
     bundle[:klen] = kernel
     # Retain Tango in place. Only its first page header changes before SEC.
     struct.pack_into('<II', bundle, 0, 0x14000000 | (ENTRY // 4), 0)
-    struct.pack_into('<Q', bundle, 16, END)
+    struct.pack_into('<Q', bundle, 16, len(bundle))
     struct.pack_into('<Q', bundle, 56, 0x644d5241)  # raw Image, no PE entry
     struct.pack_into('<QQ64s', bundle, INFO, SIGNATURE, klen, kernel[:64])
+    if large:
+        struct.pack_into('16s', bundle, INFO + 144, FAT_TAG)
     bundle[ENTRY:ENTRY + len(entry)] = entry
     bundle[SHIM:SHIM+len(shim)+len(fd)] = shim + fd
     bundle[FAT:] = fat
     compressed = gzip.compress(bundle, mtime=0) + dtb
     struct.pack_into('<I', hdr, 8, len(compressed))
+    avb = [sys.executable, str(args.avbtool)]
+    maximum = int(subprocess.check_output(avb + ['add_hash_footer', '--partition_name', 'boot',
+                  '--partition_size', str(len(stock)), '--calc_max_image_size']))
+    free = check_capacity(len(compressed), maximum)
+    print(f'RAM FAT {fat_size >> 20} MiB, gzip + DTB {len(compressed)} bytes, space before AVB {free} bytes')
     image = work / 'boot.img'
     image.write_bytes(hdr + REC['padded'](compressed))
-    avb = [sys.executable, str(args.avbtool)]
     subprocess.run(avb + ['add_hash_footer', '--image', str(image), '--partition_name', 'boot', '--partition_size',
                   str(len(stock)), '--algorithm', 'NONE', '--salt', ORIGINAL,
                   '--prop', 'com.android.build.boot.os_version:14', '--prop', 'com.android.build.boot.security_patch:2025-03-01',
@@ -209,6 +363,8 @@ if __name__ == '__main__':
                      help='pin the linked kernel containing the owner-signed root policies')
     cli.add_argument('--lockscreen-kernel', type=Path, help='20F66 kernel built with persistent Data')
     cli.add_argument('--data-seed', type=Path, help='checked OwnerData DBRDISK1 image')
+    cli.add_argument('--payload-report', type=Path, help='24A446 payload.json for the 128 MiB normal volume')
+    cli.add_argument('--kernel-report', type=Path, help='matching 24A446 kernel.json from UniXNU')
     cli.add_argument('--fdt-address', type=lambda s: int(s, 0), required=True)
     args = cli.parse_args()
     with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:

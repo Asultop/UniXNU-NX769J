@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <libfdt.h>
+#include <string.h>
 #include "Nx769jBootLayout.h"
 
 _Static_assert(__builtin_offsetof(struct nx_boot_info, entry_sctlr) == NX_ENTRY_SCTLR_OFFSET, "SCTLR offset");
+_Static_assert(__builtin_offsetof(struct nx_boot_info, fat_tag) == 144, "FAT tag offset");
 
 extern void nx_mark_stage(unsigned stage);
 
@@ -80,9 +82,13 @@ static uint32_t crc32(const void *buf, size_t bytes)
 void *validate_abl(void *fdt, unsigned long long el, uintptr_t base)
 {
     struct nx_boot_info *info = (void *)(uintptr_t)(base + NX_INFO);
+    uint64_t packed = *(const uint64_t *)(base + 16);
+    uint64_t fat_bytes = packed - NX_FAT;
     uint64_t phys = (uintptr_t)fdt, size, start, end;
     int chosen;
     if (info->signature != NX_SIGNATURE || info->file_size < 64 || info->file_size > NX_INFO || (el != 4 && el != 8)) return NULL;
+    if (!nx_valid_fat((const unsigned char *)(base + NX_FAT), fat_bytes) ||
+        (fat_bytes == NX_FAT_LARGE && memcmp(info->fat_tag, NX_FAT_TAG, sizeof(info->fat_tag)))) return NULL;
     uint64_t control;
     if (el == 8) __asm__("mrs %0, sctlr_el2" : "=r"(control));
     else __asm__("mrs %0, sctlr_el1" : "=r"(control));
@@ -93,13 +99,13 @@ void *validate_abl(void *fdt, unsigned long long el, uintptr_t base)
     if (size < 40 || size > 0x200000 || size > NX_LIMIT - phys ||
         fdt_check_full(fdt, size)) return NULL;
     nx_mark_stage(5);
-    if (!check_memory(fdt, base + NX_END)) return NULL;
+    if (!check_memory(fdt, base + packed)) return NULL;
     nx_mark_stage(6);
     chosen = fdt_path_offset(fdt, "/chosen");
     if (chosen < 0) return NULL;
     start = address(fdt, chosen, "linux,initrd-start");
     end = address(fdt, chosen, "linux,initrd-end");
-    if ((start & 7) || start < base + NX_END || end <= start || end > NX_LIMIT ||
+    if ((start & 7) || start < base + packed || end <= start || end > NX_LIMIT ||
         overlaps(start, end-start, phys, size)) return NULL;
     nx_mark_stage(7);
     info->fdt = phys;

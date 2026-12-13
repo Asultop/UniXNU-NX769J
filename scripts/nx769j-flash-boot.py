@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Flash boot_a with a packed image over 9008, then verify by reading it back.
+"""Legacy 9008 helper for full NX769J boot_a images.
 
-The phone drops out of 9008 on its own, so the wait for the port and the flash belong in one
-program: it starts the moment a 9008 port appears, uses the vendor tools already on this
-machine for the handshake, writes only the sectors the image occupies, reads them back and
-compares the digests before it resets.
+The input check only validates the local container. This helper uses a fixed
+offset and does not check the handset GPT, back up boot_a or verify readback.
 
 Usage: nx769j-flash-boot.py --image IMG [--wait 240] [--dry-run]
 """
 import argparse
 import hashlib
+import struct
 import subprocess
 import sys
 import time
@@ -20,6 +19,21 @@ PROGRAMMER = TOOLS / 'res' / 'firehose.elf'
 SECTOR = 112006
 LUN = 4
 SECTOR_BYTES = 4096
+BOOT_BYTES = 24576 * SECTOR_BYTES
+
+
+def check_boot_image(image):
+    """Reject a raw RAM volume or a partial image before contacting the phone."""
+    if not image.is_file() or image.stat().st_size != BOOT_BYTES:
+        raise ValueError('Expected a complete 96 MiB boot_a image. Never write payload.img directly.')
+    with image.open('rb') as stream:
+        header = stream.read(44)
+        stream.seek(-64, 2)
+        footer = stream.read(4)
+    kernel, ramdisk, _, header_size = struct.unpack_from('<4I', header, 8)
+    if (header[:8] != b'ANDROID!' or header[40:44] != b'\x04\0\0\0' or header_size != 1584 or
+            ramdisk or not 0 < kernel <= BOOT_BYTES - 2 * SECTOR_BYTES or footer != b'AVBf'):
+        raise ValueError('Expected an NX769J Android v4 boot image with an AVB footer')
 
 
 def port_arg(name):
@@ -107,9 +121,13 @@ def main():
         selftest()
         return 0
     image = Path(args.image) if args.image else None
-    if image and not image.exists():
-        print('missing image %s' % image)
-        return 2
+    if image:
+        image = image.resolve()
+        try:
+            check_boot_image(image)
+        except (ValueError, OSError) as error:
+            print(error)
+            return 2
     print('waiting for a 9008 port for up to %d s' % args.wait, flush=True)
     # The port has come and gone between detection and use, so the programmer is retried
     # against whatever port is current rather than the one that was seen first. A programmer
@@ -193,8 +211,10 @@ def main():
 
     if not image:
         return 0
-    if image.stat().st_size % SECTOR_BYTES:
-        print('image is not a whole number of sectors')
+    try:
+        check_boot_image(image)
+    except (ValueError, OSError) as error:
+        print(error)
         return 5
     sectors = image.stat().st_size // SECTOR_BYTES
     if not run([str(TOOLS / 'fh_loader.exe'), '--port=%s' % port_arg(port), '--memoryname=ufs', '--sendimage=%s' % image,
