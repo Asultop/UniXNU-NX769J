@@ -107,7 +107,8 @@ class BootProgressTest(unittest.TestCase):
                    'unixnu first=115613440 last=124002047', 'manifest lba=115613440 sha256=' + '1' * 64,
                    'SHNGROOT status=0 windows=2 objects=2 bytes=8423211008',
                    'OS lba=115634373 sha256=' + '2' * 64, 'SystemOS lba=116991705 sha256=' + '3' * 64,
-                   'complete commands=9']
+                   'complete commands=9', 'policy OS header=0 blocks=2496000', 'verified OS status=0 table=79872000',
+                   'policy SystemOS header=0 blocks=1470464', 'verified SystemOS status=0 table=47054848']
         records = ['NX769J UFS RO ' + entry for entry in samples]
         raw = ''.join(f'[ 34.1] {line}\r\n{line}\n' for line in records).encode()
         raw = raw.replace(b'sha256=', b'sha25\r\nNX769J WD ACK 1234abcd\r\n6=')

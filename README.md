@@ -29,11 +29,13 @@ The [D94AP profile](os-profiles/ios-27.0.1-24A446/profile.toml) runs XNU on
 CPU0 and starts the [USB console and watchdog](docs/EARLY-CDC.md) on CPU1
 before kernel entry. The strict fileset resolved all imports without stubs.
 On NX769J it passed corecrypto POST, loaded the AppleImage4 and AMFI policies,
-loaded both external trust caches and started APFS. After 60 seconds waiting
-for the [24A446 root volume](docs/IOS-ROOT-STORAGE.md#nx769j-24a446-root-wait),
-XNU panicked at `IOKitBSDInit.cpp:1001`. CPU1 continued to answer over USB.
-The kernel has UFS and Adreno disabled. The dedicated `unixnu` partition
-still contains 20F66. No 24A446 root mount or user space was observed.
+loaded both external trust caches and started APFS. The [read-only UFS test](docs/IOS-ROOT-STORAGE.md#24a446-read-only-root-media)
+verified the signed OS and SystemOS policies, selected `disk3s1` and mounted
+`Rave24A446.D94OS`. It stopped at root authentication in `bsd_init.c:1107`.
+CPU1 still answered over USB and returned the phone to 9008 after FEED stopped.
+The dedicated `unixnu` partition now holds 24A446. The complete previous
+32 GiB partition and matching boot image are backed up. Adreno and persistent
+Data are disabled. No 24A446 user interface was observed.
 
 The standalone build below omits the IPSW drivers and panics at
 `trust_cache_init` with `image4 interface not available`. Use the strict

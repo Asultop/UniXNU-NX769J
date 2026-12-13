@@ -63,6 +63,9 @@ def stage_probe(source, work):
     # Only one GPT sector or manifest block is read at a time. The shared
     # 128 KiB scratch array would overlap retained kext data in D94AP.
     text = layout.read_text().replace('gScratch[kDataMax]', 'gScratch[4096]')
+    # Reject multi-sector entry arrays before handing the parser its 4 KiB buffer.
+    text = text.replace('entriesLba < 2 || entriesLba > 64 || !count || count > 128',
+                        'entriesLba != 2 || count != 32')
     if text.count(marker) != 1:
         raise ValueError('Unrecognized layout read boundary')
     layout.write_text(text.replace(marker, """  if (layout->userdataFirst != kNxFirst || layout->userdataLast != kNxLast ||
@@ -71,6 +74,104 @@ def stage_probe(source, work):
     return false;
   }
 """ + marker))
+
+
+# ARM64e uses the original storage family and a late public base, as in
+# build-sheng-source-storage.py. No shared persistent Data or log code runs.
+def root_inputs(directory, env):
+    import struct
+    import uuid
+    report = json.loads((directory / 'unixnu.json').read_bytes())
+    if (report['target_partition'] != 'unixnu' or report['profile'] != 'ios-27.0.1-24A446'
+            or not 0 < report['image_bytes'] <= 32 << 30 or report['partition_bytes'] != 32 << 30):
+        raise ValueError('Unexpected root profile or partition')
+    key = hashlib.sha256((directory / 'trusted-key.bin').read_bytes()).digest()
+    identities = []
+    for i, name in enumerate(('OS', 'SystemOS')):
+        policy = (directory / (name + '.policy.bin')).read_bytes()
+        checked = json.loads((directory / (name + '.verification.json')).read_bytes())
+        prefix = 'UNIXNU_ROOT_' + name.upper()
+        digest = bytes.fromhex(env[prefix + '_SHA256'])
+        identity = uuid.UUID(env[prefix + '_UUID'])
+        disk, table = report['windows'][i], report['objects'][i]
+        if (len(policy) != 544 or policy[:8] != b'VROOT01\0' or policy[40:56] != identity.bytes or
+                policy[56:88] != digest or policy[120:152] != key or
+                struct.unpack_from('<QQ', policy, 24) != (disk['size'], checked['blocks_verified']) or
+                checked['real_c_signature_and_block_verification'] is not True or
+                checked['trusted_key_sha256'] != key.hex() or checked['volume_uuid'] != str(identity).upper() or
+                checked['image_sha256'] != digest.hex() or checked['image_bytes'] != disk['size'] or
+                disk['name'] != name or disk['sha256'] != digest.hex() or table['name'] != name + '.vroot' or
+                table['size'] != checked['blocks_verified'] * 32 or table['sha256'] != policy[88:120].hex()):
+            raise ValueError(f'{name}: policy, verification and 24A446 profile must agree')
+        identities.append(identity)
+    manifest = bytes.fromhex(report['manifest_sha256'])
+    if len(manifest) != 32 or identities[0] == identities[1]:
+        raise ValueError('Invalid root manifest or duplicate identity')
+    def array(data):
+        return '{' + ','.join(map(str, data)) + '}'
+    return ('static const uint8_t nxRootManifest[32] = ' + array(manifest) + ';\n'
+            'static const uint8_t nxRootUuid[2][16] = {' + ','.join(array(u.bytes) for u in identities) + '};\n'
+            'static const char *const nxRootUuidString[2] = {' +
+            ','.join(json.dumps(str(u).upper()) for u in identities) + '};\n')
+
+
+def build_media(tree, source, work, cpp, recipe, policies):
+    from kernel_target import check_object
+    headers = runpy.run_path(str(tree / 'scripts/prepare-storage-headers.py'))
+    build = runpy.run_path(str(tree / 'scripts/build-sheng-source-drivers.py'))
+    crypto = runpy.run_path(str(tree / 'scripts/build-verified-root.py'))
+    storage = tree / 'refer/IOStorageFamily'
+    headers['prepare'](storage, '7edb88fbae296fb7c8ce2f64e115e116e566d51c', work / 'headers')
+    for name, digest in [('RootWindowRead.h', 'e8d98556290cf540204227f863b043eb09996bb87d38e1d6894b83b351c8d112'),
+                         ('RootPublication.h', '3c289b44f4d7c082b3f214eda2d4225f53860dd007f4a89402bdc910f268aeda')]:
+        body = (source / name).read_text()
+        if hashlib.sha256(body.encode()).hexdigest() != digest:
+            raise ValueError(f'Review changed ShengUfs {name}')
+        (work / name).write_text(body)
+    (work / 'NxRootIdentity.h').write_text(root_inputs(policies, os.environ))
+    code, count = crypto['policy_source'](policies)
+    if count != 2:
+        raise ValueError('Both 24A446 owner policies are required')
+    policy = work / 'NxRootPolicies.cpp'
+    policy.write_text(code)
+    base = work / 'IOBlockStorageDevice.cpp'
+    impl = (storage / base.name).read_text()
+    macro = 'OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)'
+    if impl.count(macro) != 1:
+        raise ValueError('IOBlockStorageDevice registration changed')
+    base.write_text(impl.replace(macro, '''
+extern "C" const OSMetaClass *native_source_storage_parent(void);
+OSDefineMetaClassWithInit(IOBlockStorageDevice, IOService, )
+IOBlockStorageDevice::MetaClass::MetaClass()
+    : OSMetaClass("UniXNUBlockStorageDevice", native_source_storage_parent(), sizeof(IOBlockStorageDevice)) {}
+OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
+OSDefineOperatorMethods(IOBlockStorageDevice)
+'''))
+    kit = tree / 'kits/VerifiedRoot'
+    includes = ['-iquote', str(work), '-I', str(work / 'headers/include'), '-I', str(kit / 'include'),
+                '-I', str(tree / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk')]
+    c_record = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
+    c = json.loads(c_record.read_text().strip().rstrip(','))
+    objects = []
+    for src in (base, cpp, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
+        record = c if src.suffix == '.c' else recipe
+        obj = work / (src.stem + '.o')
+        cmd = build['compile_command'](record, src, obj, includes, ['-DNX769J_VERIFIED_ROOT=1'])
+        if src == base:
+            cmd.append('-Wno-error')
+        subprocess.run(cmd, cwd=record['directory'], check=True)
+        if src in (base, cpp):
+            late = obj.with_suffix('.late.o')
+            symbol = '__GLOBAL__sub_I_' + src.name
+            subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+                            '--globalize-symbol=' + symbol, obj, late], check=True)
+            if symbol not in build['nm'](late, '-gU'):
+                raise ValueError('Missing deferred initializer for ' + src.name)
+            obj = late
+        check_object(obj.read_bytes(), src.name)
+        objects.append(obj)
+    return objects
+
 
 
 def main():
@@ -88,6 +189,9 @@ def main():
     record = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
     recipe = json.loads(record.read_text().strip().rstrip(','))
     source = tree / 'drivers/ShengUfs'
+    device = Path(os.environ.get('UNIXNU_DEVICE', tree))
+    policies = device / '.cache/verified-root/policies/ios-27.0.1-24A446'
+    media = probe and os.environ.get('NX769J_VERIFIED_ROOT') == '1'
     archive = args.output or tree / 'build/sheng-ufs/libShengUfs.a'
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
@@ -97,21 +201,25 @@ def main():
             cpp = tree / 'kits/nx769j/storage/Nx769jUfsProbe.cpp'
         else:
             cpp = stage_source(source, work)
-        obj = work / 'NativeUfs.o'
-        command = compile_command(recipe, obj, cpp)
-        command.append('-mgeneral-regs-only')
-        if probe:
-            command += ['-iquote', str(work)]
+        if media:
+            objects = build_media(tree, source, work, cpp, recipe, policies)
         else:
-            command += ['-iquote', str(source), '-I', str(tree / 'build/storage-abi/include'),
-                        '-I', str(tree / 'kits/VerifiedRoot/include'), '-I', str(tree / 'drivers/VirtioMmioBlock'),
-                        '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1']
-        subprocess.run(command, cwd=recipe['directory'], check=True)
-        check_object(obj.read_bytes(), 'NativeUfs')
+            obj = work / 'NativeUfs.o'
+            command = compile_command(recipe, obj, cpp)
+            command.append('-mgeneral-regs-only')
+            if probe:
+                command += ['-iquote', str(work)]
+            else:
+                command += ['-iquote', str(source), '-I', str(tree / 'build/storage-abi/include'),
+                            '-I', str(tree / 'kits/VerifiedRoot/include'), '-I', str(tree / 'drivers/VirtioMmioBlock'),
+                            '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1']
+            subprocess.run(command, cwd=recipe['directory'], check=True)
+            check_object(obj.read_bytes(), 'NativeUfs')
+            objects = [obj]
         staged = work / 'libShengUfs.a'
-        subprocess.run(['xcrun', 'ar', 'rcs', staged, obj], check=True)
+        subprocess.run(['xcrun', 'ar', 'rcs', staged, *objects], check=True)
         staged.replace(archive)
-    print(f'ShengUfs: GPT partition unixnu, archive {archive}')
+    print(f'ShengUfs: GPT partition unixnu, verified media={media}, archive {archive}')
 
 
 if __name__ == '__main__':

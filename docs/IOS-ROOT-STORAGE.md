@@ -20,16 +20,16 @@ selection. The decoder can identify both volumes, `disk5s1`, the APFS
 mount call and PID 1 in the older `20F66` trace. Those observations apply
 only to that image.
 
-Two independent conditions prevent a match.
+Two independent conditions prevented a match in the initial fileset builds.
 
 1. `configs/nx769j_ios27.config` disables native UFS, RAM block and source
    storage. The device needs a storage provider to publish the volumes.
-2. The 32 GiB `unixnu` partition still holds the 20F66 root. A read-only EDL
+2. The 32 GiB `unixnu` partition held the 20F66 root during these tests. A read-only EDL
    check verified the GPT header and entry CRCs, a single non-overlapping
    `unixnu` extent, the SHNGROOT v2 manifest and one APFS sector per volume.
    The two sectors matched the saved 20F66 image byte for byte.
 
-| Volume | Measured in `unixnu` | Required by the 24A446 profile |
+| Volume | 20F66 backup | Required by the 24A446 profile |
 | --- | --- | --- |
 | OS | `97A3EB1A-5218-4936-BC85-9574EC2C8CC9` | `E3F4AED0-4454-4D5B-833C-E27E99C4F67B` |
 | SystemOS | `556915A0-5005-4DE5-B3E4-6B489DBB4C1A` | `8B599D21-9ABD-4050-8BA2-C61349890BED` |
@@ -72,6 +72,54 @@ XNU timed out waiting for the D94AP OS UUID. The observer sent the 21st
 ACK after panic. With FEED stopped, USB 1-2.2 returned from `1209:316d`
 to `05c6:9008` in 15.460 s. No panel capture, key, touch or GPU result
 was recorded on this run. Keep persistence off during root bring-up.
+
+### 24A446 read-only root media
+
+`ufs02` used `nx769j_ios27_defconfig` with `NX769J_VERIFIED_ROOT=1`.
+The camera, display driver, keys, touch, GPU and persistent Data were outside
+this test. The observer retained CPU1. Both QEMU menu paths and eleven
+entry checks passed before the handset run.
+
+Build the image on the signing host. Supply raw APFS disks matching the OS
+profile, a VerifiedRoot checkout and its host verifier library. The local
+owner key pair lives in `.cache/verified-root`. Keep the private key there.
+The builder refuses to replace an existing output or policy directory.
+
+```sh
+python3 scripts/build-nx769j-root.py --os "$OS_DISK" --systemos "$SYSTEMOS_DISK" \
+  --kit "$VERIFIED_ROOT" --library "$VR_LIBRARY" --output "$NEW_DIRECTORY"
+```
+
+The C verifier checked both RSA signatures and all 3,966,464 blocks. The
+image contains two APFS disks and their two SHA-256 tables. The build host
+needs only the six public files in
+`.cache/verified-root/policies/ios-27.0.1-24A446/`. Keep both persistence
+flags off. Pass `nx769j-ufs-ro=1 nx769j-root=1` to the media build.
+The driver checks GPT and the exact manifest, validates both signed policies,
+protects the hash tables and verifies each 4 KiB block before copying data.
+Only a single sector is allowed for either GPT read and the manifest. Other
+reads are limited to 32 sectors inside `unixnu` per command.
+
+The full 32 GiB backup of LUN 0, sectors 115613440 through 124002047, was
+rehashed before deployment. SHA-256 was
+`195a116af249843352fedb4d999e7aa7f7a0ea9e532213f12c0f74cf6c5a9665`.
+The new image ends at sector 119611391. Its 16 chunks were read back in full.
+The 16,375,611,392-byte readback matched
+`61f1af1110f91817ac28bba344fe6c64f46442706a0b9f90776f097823c2f29b`.
+GPT0 and GPT4 retained their original hashes. No repartitioning was needed.
+The 96 MiB `boot_a` readback matched
+`ebb011e70485dd8e5464992123a536c8ebf5c9915dc187f84068fab89be7d561`.
+Returning to the old system requires its matching root and kernel together.
+
+In `out/ios27/ufs02/boot.cdc`, both `vr_open` calls returned 0. SystemOS
+IOMedia appeared first. The OS provider chain reached NativeUfsBlock and BSD
+selected `disk3s1`. APFS logged `mount-complete volume Rave24A446.D94OS` at
+34.982617 s. APFS also reported a missing `system-volume-auth-blob`. XNU
+panicked at `bsd_init.c:1107` with `rootvp not authenticated after mounting`.
+This build had no mounted-device binding. The observer recorded 39,224 bytes,
+SHA-256 `aacfbc5a798380ea09d9daf05d05c3845564ff3c0a34c112c9acfbf517c3f11f`.
+It acknowledged a new FEED after panic. USB 1-2.2 returned to `05c6:9008`
+15.479 seconds after the last ACK.
 
 ## Other device reports
 

@@ -40,6 +40,12 @@ static void testCommands()
     assert(!read(UINT32_MAX));
     q[24] = 2;
     assert(!read(kNxLast));
+    assert(!nxUfsPermitted(q, 2, 8192));
+    assert(!nxUfsReadRange(1, 2) && !nxUfsReadRange(2, 2) && !nxUfsReadRange(kNxFirst, 2));
+    assert(!nxUfsReadRange(kNxLast - 30, 32) && nxUfsReadRange(kNxLast - 31, 32));
+    assert(!nxUfsReadRange(kNxFirst + 1, 0) && !nxUfsReadRange(kNxFirst + 1, 33));
+    q[24] = 32;
+    assert(!read(kNxFirst + 256) && nxUfsPermitted(q, 2, 131072));
     q[24] = 1;
     for (unsigned lun = 1; lun < 256; ++lun) {
         q[2] = uint8_t(lun);

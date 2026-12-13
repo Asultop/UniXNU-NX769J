@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Included by the 24A446 ShengUfs adapter. The public base and both transport
+// classes register together after the original IOStorageFamily has loaded.
+#pragma once
+#include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+#include <IOKit/IOBSD.h>
+#include <libkern/OSKextLib.h>
+#include <mach/kmod.h>
+#include <kern/thread.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
+#include <vm/vm_map.h>
+#include <mach/mach_vm.h>
+#include "verified_root.h"
+#include "VerifiedBlockPolicy.h"
+#include "RootWindowRead.h"
+#include "RootPublication.h"
+#include "NxRootIdentity.h"
+
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" const vr_crypto vr_xnu_crypto;
+extern "C" const uint8_t verified_root_key[VR_KEY_BYTES];
+extern "C" void nxStorageBaseInit() __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
+extern "C" void nxStorageUfsInit() __asm__("__GLOBAL__sub_I_Nx769jUfsProbe.cpp");
+static const OSMetaClass *storageParent;
+
+extern "C" const OSMetaClass *native_source_storage_parent()
+{
+    if (!storageParent) panic("SourceStorage: early base class registration");
+    return storageParent;
+}
+
+// One polled slot shared by both volumes. The snapshot is protected through
+// the final copy to IOMemoryDescriptor. Completion may re-enter the driver.
+static IOLock *readLock;
+static uint8_t *bounce;
+
+class NativeUfsBlock : public IOBlockStorageDevice {
+    OSDeclareDefaultStructors(NativeUfsBlock)
+    const RootWindow *window = nullptr;
+    vr_view verified = {};
+    vm_offset_t envelope = 0;
+    vm_size_t allocation = 0;
+    bool online = false;
+public:
+    bool prepare(unsigned i);
+    bool start(IOService *provider) override;
+    void free() override;
+    IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
+    IOReturn doFormatMedia(UInt64) override { return kIOReturnNotWritable; }
+    UInt32 doGetFormatCapacities(UInt64 *, UInt32) const override { return 0; }
+    char *getVendorString() override { return const_cast<char *>("Native"); }
+    char *getProductString() override { return const_cast<char *>(window ? window->name : "UFS"); }
+    char *getRevisionString() override { return const_cast<char *>("1.0"); }
+    char *getAdditionalDeviceInfoString() override { return const_cast<char *>("NX769J read-only unixnu"); }
+    IOReturn reportBlockSize(UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
+    IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
+    IOReturn reportMaxValidBlock(UInt64 *value) override {
+        if (!window) return kIOReturnNotReady;
+        *value = window->size / 512 - 1;
+        return kIOReturnSuccess;
+    }
+    IOReturn reportMediaState(bool *present, bool *changed) override {
+        *present = online;
+        if (changed) *changed = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
+    IOReturn reportWriteProtection(bool *value) override { *value = true; return kIOReturnSuccess; }
+    IOReturn doSynchronizeCache() override { return online ? kIOReturnSuccess : kIOReturnNotReady; }
+    IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+    IOReturn getWriteCacheState(bool *value) override { *value = false; return kIOReturnSuccess; }
+    IOReturn setWriteCacheState(bool) override { return kIOReturnUnsupported; }
+    IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
+};
+OSDefineMetaClassAndStructors(NativeUfsBlock, IOBlockStorageDevice)
+
+bool NativeUfsBlock::prepare(unsigned i)
+{
+    const RootWindow &disk = layout.window[i], &table = layout.object[i];
+    const auto &policy = verified_root_policies[i];
+    vr_view header = {};
+    int status = vr_open_header(policy.manifest, policy.manifestBytes, verified_root_key, 1, &vr_xnu_crypto, &header);
+    printf("NX769J UFS RO policy %s header=%d blocks=%llu\n", disk.name, status, (unsigned long long)header.block_count);
+    if (status != VR_OK || memcmp(header.volume_uuid, nxRootUuid[i], 16) ||
+        header.image_bytes != disk.size || (disk.size & 4095) || memcmp(header.image_sha256, disk.sha256, 32) ||
+        header.block_count * 32 != table.size || memcmp(policy.manifest + 88, table.sha256, 32) ||
+        (table.size & 4095) || table.size > 128ULL * 1024 * 1024) return false;
+    const size_t bytes = policy.manifestBytes + table.size;
+    allocation = round_page(bytes);
+    if (kmem_alloc(kernel_map, &envelope, allocation, static_cast<kma_flags_t>(KMA_KOBJECT | KMA_DATA),
+                   VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+        envelope = 0;
+        return false;
+    }
+    auto *data = reinterpret_cast<uint8_t *>(envelope);
+    memcpy(data, policy.manifest, policy.manifestBytes);
+    // The transport copies from the DMA slot. Do not use the 4 KiB GPT scratch here.
+    for (uint64_t at = 0; at < table.size; ) {
+        uint32_t blocks = static_cast<uint32_t>(min(uint64_t(kDataMax), table.size - at) / 4096);
+        if (hostRead4k(0, kNxFirst + (table.offset + at) / 4096, blocks,
+                       data + policy.manifestBytes + at) != kIOReturnSuccess) return false;
+        at += blocks * 4096;
+    }
+    if (mach_vm_protect(kernel_map, envelope, allocation, TRUE, VM_PROT_READ) != KERN_SUCCESS) return false;
+    status = vr_open(data, bytes, verified_root_key, 1, &vr_xnu_crypto, &verified);
+    printf("NX769J UFS RO verified %s status=%d table=%llu\n", disk.name, status, (unsigned long long)table.size);
+    if (status != VR_OK || !verified.hashes || verified.image_bytes != disk.size) return false;
+    window = &disk;
+    return true;
+}
+
+void NativeUfsBlock::free()
+{
+    if (envelope) kmem_free(kernel_map, envelope, allocation);
+    IOBlockStorageDevice::free();
+}
+
+bool NativeUfsBlock::start(IOService *provider)
+{
+    if (!window || !verified.hashes || !IOBlockStorageDevice::start(provider)) return false;
+    OSDictionary *protocol = OSDictionary::withCapacity(2);
+    OSString *location = OSString::withCString(kIOPropertyInternalKey);
+    OSString *type = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+    bool ok = protocol && location && type && protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location) &&
+              protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, type) &&
+              setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
+    OSSafeReleaseNULL(location);
+    OSSafeReleaseNULL(type);
+    OSSafeReleaseNULL(protocol);
+    if (!ok) return false;
+    online = true;
+    registerService();
+    return true;
+}
+
+IOReturn NativeUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                                          IOStorageAttributes *, IOStorageCompletion *completion)
+{
+    if (!online || !window) return kIOReturnNotReady;
+    if (!buffer || !completion || !completion->action || !count || count > buffer->getLength() / 512)
+        return kIOReturnBadArgument;
+    if (buffer->getDirection() != kIODirectionIn) return kIOReturnNotWritable;
+    struct Operations {
+        IOMemoryDescriptor *destination;
+        const vr_view *view;
+        void lock() { IOLockLock(readLock); }
+        void unlock() { IOLockUnlock(readLock); }
+        IOReturn read(uint64_t lba, uint32_t blocks, void *dst) { return hostRead4k(0, lba, blocks, dst); }
+        IOReturn verify(uint64_t index, const void *data, size_t size) {
+            return vr_verify_block(view, index, data, size, &vr_xnu_crypto) == VR_OK
+                ? kIOReturnSuccess : kIOReturnNotPrivileged;
+        }
+        uint64_t copy(uint64_t at, const void *data, uint64_t size) { return destination->writeBytes(at, data, size); }
+    } ops = {buffer, &verified};
+    auto result = ufsReadWindow(ops, uint64_t(kNxFirst) * 4096 + window->offset, window->size, block, count, bounce);
+    if (result.status != kIOReturnSuccess)
+        printf("NX769J UFS RO failure %s read=%llx status=%x\n", window->name, block, result.status);
+    completion->action(completion->target, completion->parameter, result.status, result.done);
+    return kIOReturnSuccess;
+}
+
+class NativeUfs : public IOService {
+    OSDeclareDefaultStructors(NativeUfs)
+public:
+    bool start(IOService *provider) override;
+};
+OSDefineMetaClassAndStructors(NativeUfs, IOService)
+
+static bool nxMediaReady(const char *uuid, NativeUfsBlock *window)
+{
+    OSDictionary *matching = IOService::serviceMatching("IOMedia");
+    OSDictionary *properties = OSDictionary::withCapacity(1);
+    OSString *wanted = OSString::withCString(uuid);
+    OSIterator *iter = matching && properties && wanted && properties->setObject("UUID", wanted) &&
+        matching->setObject("IOPropertyMatch", properties) ? IOService::getMatchingServices(matching) : nullptr;
+    OSSafeReleaseNULL(wanted);
+    OSSafeReleaseNULL(properties);
+    OSSafeReleaseNULL(matching);
+    if (!iter) return false;
+    auto *media = OSDynamicCast(IORegistryEntry, iter->getNextObject());
+    bool unique = media && !iter->getNextObject() && iter->isValid();
+    IORegistryIterator *parents = unique ? IORegistryIterator::iterateOver(media, gIOServicePlane,
+        kIORegistryIterateRecursively | kIORegistryIterateParents) : nullptr;
+    bool found = parents && ufsMediaHasAncestor(*parents, window);
+    OSSafeReleaseNULL(parents);
+    iter->release();
+    return found;
+}
+
+struct NxPublication {
+    NativeUfs *owner;
+    NativeUfsBlock *device[2];
+    bool attached[2];
+    UfsRootPlan plan;
+    bool prepare(unsigned i) {
+        device[i] = OSTypeAlloc(NativeUfsBlock);
+        return device[i] && device[i]->init(nullptr) && device[i]->prepare(i) && (attached[i] = device[i]->attach(owner));
+    }
+    void discard(unsigned i) {
+        if (attached[i]) device[i]->detach(owner);
+        OSSafeReleaseNULL(device[i]);
+    }
+    bool validate() { return memcmp(nxRootUuid[0], nxRootUuid[1], 16) != 0; }
+    bool start(unsigned i) {
+        if (!device[i]->start(owner)) return false;
+        printf("NativeUfs: published %s\n", layout.window[i].name);
+        return true;
+    }
+    bool wait(unsigned i) {
+        for (unsigned tick = 0; tick <= 300; ++tick) {
+            if (nxMediaReady(nxRootUuidString[i], device[i])) {
+                printf("NativeUfs: %s volume %s ready\n", layout.window[i].name, nxRootUuidString[i]);
+                return true;
+            }
+            if (tick && tick % 50 == 0)
+                printf("NativeUfs: %s volume %s still missing after %u s, window busy %u\n",
+                       layout.window[i].name, nxRootUuidString[i], tick / 10, device[i]->getBusyState());
+            IOSleep(100);
+        }
+        return false;
+    }
+    static void publish(void *context, wait_result_t) {
+        auto &pub = *static_cast<NxPublication *>(context);
+        const auto result = ufsPublishRootWindows(pub, pub.plan);
+        if (result.phase != UfsRootPhase::Complete)
+            panic("SourceStorage: media phase %u window %u published %u", unsigned(result.phase), result.index, result.published);
+    }
+    bool schedule() {
+        thread_t worker = nullptr;
+        if (kernel_thread_start(publish, this, &worker) != KERN_SUCCESS) return false;
+        thread_deallocate(worker);
+        return true;
+    }
+};
+
+bool NativeUfs::start(IOService *provider)
+{
+    static NxPublication pub = {};
+    const char *names[] = {layout.window[0].name, layout.window[1].name};
+    if (!IOService::start(provider) || !ufsBuildRootPlan(names, 2, pub.plan)) return false;
+    pub.owner = this;
+    readLock = IOLockAlloc();
+    bounce = static_cast<uint8_t *>(IOMallocData(kDataMax));
+    if (!readLock || !bounce) return false;
+    const auto result = ufsPrepareRootWindows(pub, 2);
+    if (result.phase != UfsRootPhase::Complete)
+        panic("SourceStorage: prepare phase %u window %u command %u result %x", unsigned(result.phase), result.index,
+              gRootDiagnostic.command, gRootDiagnostic.result);
+    return true;
+}
+
+static void nxStartRootMedia()
+{
+    uint32_t active = 0;
+    if (!PE_parse_boot_argn("nx769j-root", &active, sizeof(active)) || active != 1) return;
+    printf("SourceStorage: startup root-policies\n");
+    uint8_t digest[32];
+    if (!vr_xnu_crypto.sha256(gScratch, 4096, digest) || memcmp(digest, nxRootManifest, sizeof(digest)) ||
+        verified_root_policy_count != 2 || layout.windows != 2 || layout.objects != 2 ||
+        strcmp(layout.window[0].name, "OS") || strcmp(layout.window[1].name, "SystemOS") ||
+        strcmp(layout.object[0].name, "OS.vroot") || strcmp(layout.object[1].name, "SystemOS.vroot"))
+        panic("SourceStorage: wrong unixnu manifest for 24A446");
+    printf("SourceStorage: startup storage-family\n");
+    OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
+    if (status != kOSReturnSuccess) panic("SourceStorage: IOStorageFamily load %x", status);
+    const OSSymbol *name = OSSymbol::withCString("IOBlockStorageDevice");
+    storageParent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+    OSSafeReleaseNULL(name);
+    if (!storageParent || storageParent->getClassSize() != sizeof(IOBlockStorageDevice))
+        panic("SourceStorage: IOBlockStorageDevice ABI %u expected %lu",
+              storageParent ? storageParent->getClassSize() : 0, sizeof(IOBlockStorageDevice));
+    printf("SourceStorage: startup apfs-family\n");
+    status = OSKextLoadKextWithIdentifier("com.apple.filesystems.apfs");
+    if (status != kOSReturnSuccess) panic("SourceStorage: APFS load %x", status);
+    printf("SourceStorage: startup storage-classes\n");
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) panic("SourceStorage: cannot begin class registration");
+    nxStorageBaseInit();
+    nxStorageUfsInit();
+    status = OSMetaClass::postModLoad(handle);
+    if (status != kOSReturnSuccess) panic("SourceStorage: class registration failed %x", status);
+    printf("SourceStorage: startup platform-provider\n");
+    OSDictionary *matching = IOService::serviceMatching("IOPlatformExpertDevice");
+    IOService *provider = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
+    if (!provider) panic("SourceStorage: missing platform root");
+    printf("SourceStorage: startup ufs-start\n");
+    NativeUfs *service = OSTypeAlloc(NativeUfs);
+    if (!service || !service->init() || !service->attach(provider) || !service->start(provider))
+        panic("SourceStorage: UFS service start failed");
+    printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
+}

@@ -19,6 +19,7 @@ class KernelProgress:
         rb'platform-provider|ufs-start|data-start|log-start|log-check|storage-benchmark|storage-return)\s*$')
     probe = re.compile(rb'NX769J UFS RO (begin|HC|SMMU|LUN0|unixnu|manifest|SHNGROOT|OS|SystemOS|complete|failure)'
                        rb'(?: [ -~]{1,200})?\r?$')
+    integrity = re.compile(rb'NX769J UFS RO (policy|verified) (OS|SystemOS) ([ -~]{1,128})\r?$')
     published = re.compile(rb'NativeUfs: published (SystemOS|OS)\s*$')
     volume = re.compile(rb'NativeUfs: (SystemOS|OS) volume (' + UUID + rb') '
                         rb'(ready|not ready|still missing after \d+ s, window busy \d+)\s*$')
@@ -78,6 +79,8 @@ class KernelProgress:
             self._compare_root()
         if match := self.probe.search(line):
             self._record(('ufs-ro', match[1]), match[0].rstrip().decode('ascii'))
+        if match := self.integrity.search(line):
+            self._record(('root-integrity', match[1], match[2]), match[0].rstrip().decode('ascii'))
         if match := self.startup.search(line):
             self._record(match[1], 'SourceStorage startup ' + match[1].decode('ascii'))
         if match := self.published.search(line):

@@ -8,8 +8,9 @@ static constexpr uint32_t kNxFirst = 115613440, kNxLast = 124002047;
 
 static bool nxUfsReadRange(uint64_t lba, uint32_t blocks)
 {
-    if (blocks != 1) return false;
-    return lba == 1 || lba == 2 || (lba >= kNxFirst && lba <= kNxLast);
+    if (lba == 1 || lba == 2 || lba == kNxFirst) return blocks == 1;
+    if (lba <= kNxFirst || lba > kNxLast || !blocks || blocks > 32) return false;
+    return blocks <= kNxLast - lba + 1;
 }
 
 // Check the completed request before each submission, including requests with
@@ -31,7 +32,9 @@ static bool nxUfsPermitted(const uint8_t *upiu, unsigned direction, uint32_t byt
     }
     if (direction != 2 || upiu[2] || upiu[1] != 0x40) return false;
     if (cdb[0] == 0x25) return bytes == 8; // READ CAPACITY(10)
-    if (cdb[0] != 0x28 || bytes != 4096) return false;
+    if (cdb[0] != 0x28) return false;
+    uint32_t blocks = (unsigned(cdb[7]) << 8) | cdb[8];
+    if (bytes != blocks * 4096) return false;
     uint32_t lba = uint32_t(cdb[2]) << 24 | uint32_t(cdb[3]) << 16 | uint32_t(cdb[4]) << 8 | cdb[5];
-    return nxUfsReadRange(lba, (unsigned(cdb[7]) << 8) | cdb[8]);
+    return nxUfsReadRange(lba, blocks);
 }

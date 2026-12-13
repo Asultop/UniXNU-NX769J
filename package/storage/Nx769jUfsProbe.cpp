@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// 24A446 only. Keep IOStorageFamily and all persistent media paths detached.
+// 24A446. One transport owner for the diagnostic and authenticated root builds.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -85,10 +85,10 @@ static IOReturn hostRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst
     gRootDiagnostic.lba = lba;
     uint8_t cdb[10] = {0x28};
     putBe32(cdb + 2, static_cast<uint32_t>(lba));
-    cdb[8] = 1;
+    cdb[8] = static_cast<uint8_t>(blocks);
     uint32_t status;
-    IOReturn result = hostScsi(0, cdb, sizeof(cdb), true, 4096, 1000000, &status);
-    if (result == kIOReturnSuccess) memcpy(dst, ufsSlot(0).data, 4096);
+    IOReturn result = hostScsi(0, cdb, sizeof(cdb), true, blocks * 4096, 1000000, &status);
+    if (result == kIOReturnSuccess) memcpy(dst, ufsSlot(0).data, blocks * 4096);
     return result;
 }
 
@@ -193,6 +193,9 @@ static const char *inspect()
     printf("NX769J UFS RO SHNGROOT status=%u windows=%u objects=%u bytes=%llu\n", layout.manifestStatus,
            layout.windows, layout.objects, (unsigned long long)layout.imageBytes);
     if (layout.manifestStatus) return "invalid root manifest";
+#if NX769J_VERIFIED_ROOT
+    return nullptr;
+#else
     // Match the two sector samples saved over EDL. Never follow an unchecked
     // manifest offset or report disk contents over the diagnostic console.
     gRootDiagnostic.stage = "volume samples";
@@ -210,8 +213,13 @@ static const char *inspect()
         reportDigest(sample.name, sample.lba);
     }
     return nullptr;
+#endif
 }
 } // namespace
+
+#if NX769J_VERIFIED_ROOT
+#include "Nx769jRootMedia.h"
+#endif
 
 extern "C" void native_source_storage_start(void)
 {
@@ -229,4 +237,7 @@ extern "C" void native_source_storage_start(void)
         return;
     }
     printf("NX769J UFS RO complete commands=%u\n", d.command);
+#if NX769J_VERIFIED_ROOT
+    nxStartRootMedia();
+#endif
 }
