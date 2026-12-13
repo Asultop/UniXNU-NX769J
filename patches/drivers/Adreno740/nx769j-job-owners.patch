@@ -1,8 +1,7 @@
 diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
 --- a/NativeAdrenoSubmit.cpp
 +++ b/NativeAdrenoSubmit.cpp
-@@ -3,7 +3,10 @@
- /* SPDX-License-Identifier: MIT */
+@@ -4,6 +4,9 @@
  #include "NativeAdrenoSubmit.h"
  #include "AdrenoPM4.h"
 +#include "GpuJobOwners.h"
@@ -79,15 +78,15 @@ diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
 diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
 --- a/NativeAdrenoSubmit.h
 +++ b/NativeAdrenoSubmit.h
-@@ -69,6 +69,8 @@
-         uint64_t submit_us=0;         /* the clock when the write pointer moved (0: no clock), and the GPU level then (native_gpu_dcvs) */
-         uint32_t level=0;
-         int32_t owner=0;              /* the process that submitted it (nextOwner) */
+@@ -76,6 +76,8 @@
+         uint8_t role=0;
+         uint8_t loaded=0,flight=0;    /* the ring the CP ran when it was submitted, and whether a switch was in flight then */
+         uint8_t replays=0;            /* how many GPU restarts replayed it */
 +        uint8_t nx_owner=0xff;        /* board diagnostic bucket, not used for scheduling */
 +        bool nx_suppressed=false;    /* recovery replaced the job's commands with a NOP */
-         size_t word_count=0;          /* its ring words (the IB packets), kept to replay it after a GPU restart */
-         uint32_t words[NativeAdrenoSubmitMaxBuffers*4]{};
-         uint8_t ring=0;               /* the ring it went to (0 high, 1 low: NativeAdrenoSubmit's two rings) */
+         uint64_t replay_us=0;         /* when it was last given to the ring again (0: never) */
+     };
+     /* The jobs, grown on demand; a job never moves. Iterates as Job &. */
 @@ -140,7 +142,7 @@
      uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
      Job *find(uint32_t fence);
