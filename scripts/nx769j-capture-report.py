@@ -658,11 +658,19 @@ METAL_MEMORY_LOG = re.compile(
     r'Active\(-?\d+MB [A-Z ]+\), Inactive\(-?\d+MB, [A-Z ]+\)\r?\n'
     r'\[ *\d+\.\d+\]: memorystatus_update: init: limit on pid (?P=pid) \(-?\d+MB [A-Z ]+\) '
     r'targeting priority\(\d+\) dirty\?=0x[0-9a-f]+ *\r?\n(?=\w)')
-METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR|MTLXPROC|MTLSTREAM): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
+# A duplicate APFS flush and a timestamped cache record interrupted the last
+# word in a frame report. Require the same flush twice and retain the error count.
+METAL_FLUSH_LOG = re.compile(
+    r'(?<=paddin)(?P<flush>tx_flush:1241: disk1 xid \d+ tx stats: # \d+ finish \d+ enter \d+ '
+    r'wait \d+ \d+us close \d+us flush \d+us)\r?\n\[ *\d+\.\d+\]: (?P=flush)\r?\n'
+    r"\[ *\d+\.\d+\]: ustate: caching container path \{'[\w.-]+' : '/[\w./-]+'\}"
+    r'ktrace: changing state from 0 to 2, owned by tailspind\[\d+\](?=g \d+\r?\n)')
+METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR|MTLXPROC|MTLSTREAM|MTLQC): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
                           r'([^\r\n]*)|NX769J WD armed boot=|VKTEST: start\b')
 
 
-def blit_sample(air=False, xproc=False, stream=False):
+def blit_sample(air=False, xproc=False, stream=False, quartz=False):
+    stream = stream or quartz
     xproc = xproc or stream
     rows = ''.join('MTLBLIT: ' + row + '\n' for row in BLIT_ROWS)
     if air or xproc:
@@ -684,6 +692,13 @@ def blit_sample(air=False, xproc=False, stream=False):
             rows += tag + f'read pid {pid} id 3 seed 1 changes 0 frames 32 pixels 131072 wrong 0\n'
             rows += tag + f'reader pid {pid} status 0\n'
             rows += tag + 'PASS pid 157 id 3 seed 1 changes 0 frames 32 imports 1\n'
+    if quartz:
+        rows += ('MTLQC: start bytes 1014208\n'
+                 'MTLQC: functions 141 fixed_vert_lph_spc fixed_frag_lph_cph\n')
+        for mode, bgra in [('red', '0000ffff'), ('black', '000000ff'), ('astc', '0000ffff')]:
+            rows += (f'MTLQC: {mode} constants 4 58\nMTLQC: {mode} submit\n'
+                     f'MTLQC: {mode} bgra {bgra} pixels 4096 transparent 0 blue 0\n')
+        rows += 'MTLQC: PASS draws 3 pixels 12288\n'
     return rows + METAL_CHILD + 'spawn 0, exit status 0\n'
 
 
@@ -691,6 +706,7 @@ def metal_runs(text):
     """Keep each launcher wait status with its own blit, AIR and reader records."""
     runs = []
     current = None
+    text = METAL_FLUSH_LOG.sub('', text)
     for m in METAL_RECORD.finditer(METAL_MEMORY_LOG.sub('', text)):
         if m[1] is None and m[3] is None:
             current = None
@@ -807,18 +823,44 @@ def stream_attempt(run):
                     f'surface {sid}, seed {seed}, 2 x 32 shader reads, 262144 pixels')
 
 
-def metal_verdicts(text, *, include_xproc=False, include_stream=False):
+def quartz_attempt(run):
+    rows = [line for tag, line in run if tag == 'MTLQC']
+    for line in rows:
+        if line.startswith('FAIL'):
+            return 'FAIL', line
+    state, why = stream_attempt([(tag, line) for tag, line in run if tag != 'MTLQC'])
+    if state != 'PASS':
+        return state, why
+    if len(rows) != 12 or [tag for tag, _ in run[-13:]] != ['MTLQC'] * 12 + ['child']:
+        return 'INCOMPLETE', 'expected three QuartzCore draws after streams and before exit'
+    if rows[:2] != ['start bytes 1014208', 'functions 141 fixed_vert_lph_spc fixed_frag_lph_cph']:
+        return 'FAIL', 'unexpected 20F66 library size or function list'
+    for offset, mode, target in ((2, 'red', '0000ffff'), (5, 'black', '000000ff'), (8, 'astc', '0000ffff')):
+        if rows[offset:offset + 2] != [f'{mode} constants 4 58', f'{mode} submit']:
+            return 'FAIL', f'{mode} specialization or submit mismatch'
+        pixel = re.fullmatch(mode + r' bgra ([0-9a-f]{8}) pixels 4096 transparent 0 blue 0', rows[offset + 2])
+        if not pixel or any(abs(a - b) > 3 for a, b in zip(bytes.fromhex(pixel[1]), bytes.fromhex(target))):
+            return 'FAIL', f'{mode} pixel mismatch: {rows[offset + 2]}'
+    if rows[-1] != 'PASS draws 3 pixels 12288':
+        return 'FAIL', 'incomplete QuartzCore draw count'
+    return 'PASS', '20F66 QuartzCore, 141 functions, red/black/ASTC, 12288 matching pixels and clean exit'
+
+
+def metal_verdicts(text, *, include_xproc=False, include_stream=False, include_quartz=False):
     runs = metal_runs(text)
     stages = [('MTLBLIT', lambda run: metal_attempt(run, False)), ('MTLAIR', lambda run: metal_attempt(run, True))]
-    if include_xproc or include_stream:
+    if include_xproc or include_stream or include_quartz:
         stages.append(('MTLXPROC', xproc_attempt))
-    if include_stream:
+    if include_stream or include_quartz:
         stages.append(('MTLSTREAM', stream_attempt))
+    controls = [[(k, v) for k, v in run if k != 'MTLQC'] for run in runs]
+    if include_quartz:
+        stages.append(('MTLQC', quartz_attempt))
     for tag, grade in stages:
         if not any(t == tag for run in runs for t, _ in run):
             yield 'INCOMPLETE', 'no ' + tag + ' records'
             continue
-        results = [grade(run) for run in runs]
+        results = [grade(run) for run in (runs if tag == 'MTLQC' else controls)]
         failure = next(((i, state, why) for target in ('FAIL', 'INCOMPLETE')
                         for i, (state, why) in enumerate(results, 1) if state == target), None)
         if failure:
@@ -833,10 +875,11 @@ def blit_verdict(text):
 
 
 def report(text, limit):
-    blit, air, xproc, stream = metal_verdicts(text, include_stream=True)
+    blit, air, xproc, stream, quartz = metal_verdicts(text, include_quartz=True)
     sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)),
                 ('Vulkan', [': '.join(vulkan_verdict(text))]), ('Blit', [': '.join(blit)]), ('AIR', [': '.join(air)]),
-                ('XProc', [': '.join(xproc)]), ('Streams', [': '.join(stream)]), ('ring', ring_section(text)),
+                ('XProc', [': '.join(xproc)]), ('Streams', [': '.join(stream)]),
+                ('QuartzCore', [': '.join(quartz)]), ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -1162,6 +1205,30 @@ def selftest():
         assert stream_state(stream.replace(line, '') + stream) != 'PASS', line
     for boundary in ('NX769J WD armed boot=45', 'VKTEST: start', 'MTLBLIT: start'):
         assert stream_state(stream.replace('MTLSTREAM: mach ready', boundary + '\nMTLSTREAM: mach ready')) != 'PASS'
+    def quartz_state(sample):
+        return tuple(metal_verdicts(sample, include_quartz=True))[-1][0]
+    quartz = blit_sample(quartz=True)
+    assert quartz_state(stream) == 'INCOMPLETE'
+    assert quartz_state(quartz * 2) == 'PASS' and stream_state(quartz) == 'PASS'
+    assert quartz_state(quartz.replace('0000ffff pixels', '0300fcff pixels')) == 'PASS'
+    for old, new in [('1014208', '0'), ('141 fixed', '140 fixed'), ('4 58', '4 57'), ('red submit', 'black submit'),
+                     ('0000ffff pixels', '0400ffff pixels'), ('000000ff pixels', '0000ffff pixels'),
+                     ('pixels 4096 transparent 0 blue 0', 'pixels 3104 transparent 0 blue 992'),
+                     ('draws 3', 'draws 2'), ('exit status 0', 'exit status 0x100'), ('released 1', 'released 0'),
+                     ('astc submit', 'FAIL astc pipeline')]:
+        assert quartz_state(quartz.replace(old, new) + quartz) == 'FAIL', old
+    for line in quartz.splitlines(True):
+        assert quartz_state(quartz.replace(line, '') + quartz) != 'PASS', line
+    for boundary in ('NX769J WD armed boot=45', 'VKTEST: start', 'MTLBLIT: start'):
+        assert quartz_state(quartz.replace('MTLQC: red submit', boundary + '\nMTLQC: red submit')) != 'PASS'
+    flush = 'tx_flush:1241: disk1 xid 132 tx stats: # 120 finish 118 enter 490 wait 11 2205us close 200us flush 292us\n'
+    interleaved = (flush + '[   86.194441]: ' + flush + "[   86.211140]: ustate: caching container path {'com.test' : '/test'}"
+                   'ktrace: changing state from 0 to 2, owned by tailspind[161]')
+    mixed = quartz.replace('padding 0', 'paddin' + interleaved + 'g 0', 1)
+    assert quartz_state(mixed) == quartz_state(mixed.replace('\n', '\r\n')) == 'PASS'
+    for bad in (mixed.replace('xid 132', 'xid 133', 1), mixed.replace(']g 0', ']g 1'),
+                mixed.replace('ktrace:', 'NX769J WD armed boot=45\nktrace:'), mixed.replace(']g 0', ']g ')):
+        assert quartz_state(bad) != 'PASS'
     print('selftest ok')
 
 

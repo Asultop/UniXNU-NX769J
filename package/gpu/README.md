@@ -412,6 +412,34 @@ levels per channel. The readback buffer is poisoned before every submission.
 The lightweight client bounds the replay with a 30 second alarm. These offscreen
 checks leave the system compositor and display policy unchanged.
 
+Replay each `auto/boot.cdc` under `out/cdc-wd-20261213` with
+`python -X utf8 scripts/nx769j-milestone.py PATH`. Check `gpu QuartzCore`:
+
+| Run | Result | Observation |
+| --- | --- | --- |
+| `metal-stream-v3` | PARTIAL | No system shader replay in this build. |
+| `metal-quartz` | FAIL | Red covered 3104 pixels. The other 992 stayed blue. |
+| `metal-quartz-v2` | PASS | Red, black and ASTC each matched 4096 pixels. Both stream readers passed and the launcher exited zero. |
+
+The captured vertices follow the perimeter. The first index list shared edge
+1-2 instead of diagonal 0-2. `scripts/test_nx769j_metal_quartz.py` reproduces
+992 holes and 1056 double hits. With indices `0,1,2,2,3,0` each pixel centre
+is covered exactly once. The library (1014208 bytes, 141 functions), shader
+constants and colour tolerances did not change.
+
+The second run passed 37 product checks and eight QEMU entry tests. Its full
+96 MiB `boot_a` readback matched the candidate. The separate CRC-checked
+1116 x 2480 frame showed boot logs. The console had not recorded a swap when
+capture stopped. Neither this image nor a successful offscreen test establishes
+that backboardd used the GPU. The host requested EDL and saw 9008 at USB 1-2.2.
+
+| Local artifact (`metal-quartz-v2/`) | SHA-256 |
+| --- | --- |
+| `auto/before/boot_a.img` | `bd5808744af834ebc8c84a63a089bf68ead24b81b9f4152ed1b60d407d6fac1e` |
+| `auto/after/boot_a.img` | `bb456ad5fee8bdb85a6fa8a58b62b68e2b25b0f77fec128fe4eb95019b1b6890` |
+| `auto/boot.cdc` | `caaefade047cae326cd5ba717c5df95fc0621e9074d36e0240314a0ca45b5220` |
+| `auto/screen.png` | `c336f4440a32f3cd129ab5264249fe287d53ea69bfd706e4e3f9e1acfc04f996` |
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.

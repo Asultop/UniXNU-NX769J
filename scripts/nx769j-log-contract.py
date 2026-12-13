@@ -21,6 +21,7 @@ ANALYSIS = ["nx769j-capture-report.py", "nx769j-milestone.py", "nx769j-spmi-scan
 PROBES = {
     'VKTEST: ': 'third_party/data-a-live/vktest/vktest.c',
     'MTLBLIT: ': 'package/gpu/metal/mtlblit.m',
+    'MTLQC: ': 'package/gpu/metal/mtlblit.m',
     'MTLAIR: ': 'package/gpu/metal/mtlair.m',
     'MTLXPROC: ': 'package/gpu/metal/mtlshare.m',
     'MTLSTREAM: ': 'package/gpu/metal/mtlshare.m',

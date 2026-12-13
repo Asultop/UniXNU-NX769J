@@ -70,7 +70,10 @@ def rows_of(text):
 
 def selftest():
     report = milestone_module().report_module()
-    probe = report.vulkan_sample() + report.blit_sample(stream=True)
+    probe = report.vulkan_sample() + report.blit_sample(quartz=True)
+    assert rows_of(report.blit_sample(stream=True))['gpu QuartzCore'] == 'PARTIAL'
+    missing = rows_of(probe.replace('pixels 4096 transparent 0 blue 0', 'pixels 3104 transparent 0 blue 992'))
+    assert missing['gpu Metal streams'] == 'PASS' and missing['gpu QuartzCore'] == 'FAIL', missing
     assert rows_of(report.blit_sample(xproc=True))['gpu Metal streams'] == 'PARTIAL'
     frozen = rows_of(probe.replace('red fefdfc', 'red fefefe'))
     assert frozen['gpu Metal xproc'] == 'PASS' and frozen['gpu Metal streams'] == 'FAIL', frozen
