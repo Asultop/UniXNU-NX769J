@@ -12,6 +12,14 @@ second long run reproduced the timeout. In the assembled 12377.121.6 tree,
 service at line 975 and takes the iOS panic path on timeout. These captures
 show no attempt to mount a selected 24A446 volume.
 
+Two more [automatic captures](EARLY-CDC.md#capture-through-a-kernel-fault)
+reproduced the same wait. The timestamps in `until-fault.cdc` were 34.275173
+and 94.276369 seconds. In `handoff-check.cdc` they were 34.266954 and
+94.268144 seconds. Neither capture reported NativeUfs publication or BSD
+selection. The decoder can identify both volumes, `disk5s1`, the APFS
+mount call and PID 1 in the older `20F66` trace. Those observations apply
+only to that image.
+
 Two independent conditions prevent a match.
 
 1. `configs/nx769j_ios27.config` disables native UFS, RAM block and source

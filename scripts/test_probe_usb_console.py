@@ -62,6 +62,25 @@ class HeartbeatTest(unittest.TestCase):
 
 
 class BootProgressTest(unittest.TestCase):
+    def test_handoff_registers_are_visible_without_counting_as_kernel_progress(self):
+        fields = ['kernel va 0xFFFFFFF007004000 pa 0x8C0004000 entry pa 0x8C3D85488 args pa 0x8C5958000 window 0x80000000',
+                  'video base 0xE3940000 1116x2480 row 4464 bytes 32 bpp',
+                  'entry words 140006F5 00000000 00000000 00000000',
+                  'CurrentEL 1 SCTLR_EL1 0x30D0198D TCR_EL1 0x280803518',
+                  'observer 0xD61A3000 mailbox 0x8C46D7EC0']
+        raw = BOOT_LEASE + b'DARWINBOOT: ' + '\r\n'.join(fields).encode() + b'\r\nargs -v\r\n'
+        raw = raw.replace(b'1116', b'11\r\nNX769J WD ACK 1234abcd\r\n16')
+        messages = []
+        stream = ObserverText(messages.append)
+        for byte in raw * 2:
+            stream.console(bytes([byte]))
+        self.assertEqual(messages, ['DarwinBoot: ' + line for line in fields])
+        self.assertIsNone(stream.progress.last)
+        verdicts = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['verdicts']
+        rows = verdicts(raw.decode())
+        self.assertEqual(rows[0][1], 'PARTIAL')
+        self.assertEqual([row[2] for row in rows if row[0] == 'DarwinBoot'], fields)
+
     def test_fileset_progress_separates_module_wait_and_root_selection(self):
         uuid = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
         media = (b'Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string>'
@@ -82,6 +101,71 @@ class BootProgressTest(unittest.TestCase):
                 self.assertEqual(messages[2:], ['XNU: BSD root disk3s1'])
                 stream.console(b'X' * 20000)
                 self.assertLessEqual(len(stream.progress.tail), 1024)
+
+    def test_ufs_publication_and_mount_are_separate_checkpoints(self):
+        system = '556915A0-5005-4DE5-B3E4-6B489DBB4C1A'
+        os = '97A3EB1A-5218-4936-BC85-9574EC2C8CC9'
+        records = [f'SourceStorage: startup {step}' for step in
+                   ('storage-family', 'root-policies', 'apfs-family', 'storage-classes', 'platform-provider', 'ufs-start')]
+        records += ['SourceStorage: UFS started through public IOStorageFamily interface',
+                    'NativeUfs: published SystemOS', f'NativeUfs: SystemOS volume {system} ready',
+                    'NativeUfs: published OS', 'Got boot device = IOService:/NativeUfs/NativeUfsBlock',
+                    'BSD root: disk5s1BSD root: disk5s1, major 1, minor 9',
+                    'apfs_vfsop_mountroot:2740: apfs: mountroot called!', f'NativeUfs: OS volume {os} ready']
+        raw = ''.join(f'[ 35.0]: {line}\r\n{line}\n' for line in records).encode()
+        raw = raw.replace(b'root-policies', b'root-po\r\nNX769J WD ACK 1234abcd\r\nlicies')
+        for size in (1, 17, 1024, len(raw)):
+            with self.subTest(size=size):
+                stream = ObserverText()
+                for i in range(0, len(raw), size):
+                    stream.console(raw[i:i+size])
+                self.assertEqual(len(stream.progress.events), len(records))
+                self.assertEqual(stream.progress.ready, {'SystemOS': system, 'OS': os})
+                self.assertIn('APFS mountroot called', stream.progress.events.values())
+                self.assertNotIn('root mounted, authentication pending', stream.progress.events.values())
+                stream.console(b'vfs_mountroot mounted; authentication pending\n')
+                self.assertEqual(stream.progress.last, 'root mounted, authentication pending')
+                stream.console(b'root authentication decision recorded\nprocess: launchd:1 so_qlimit: 0\n')
+                self.assertEqual(stream.progress.last, 'launchd PID 1 observed')
+
+    def test_only_ready_os_can_conflict_with_requested_media(self):
+        os = b'97A3EB1A-5218-4936-BC85-9574EC2C8CC9'
+        target = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
+        wait = (b'Waiting on <dict><key>IOProviderClass</key><string>IOMedia</string>'
+                b'<key>IOPropertyMatch</key><dict><key>UUID</key><string>' + target + b'</string></dict></dict>\n')
+        volume = b'NativeUfs: OS volume ' + os + b' '
+        for first in (True, False):
+            stream = ObserverText()
+            if first:
+                stream.console(wait)
+            stream.console(volume.replace(b' OS ', b' SystemOS ') + b'ready\n')
+            stream.console(volume + b'still missing after 5 s, window busy 0\n' +
+                           volume + b'still missing after 10 s, window busy 1\n' + volume + b'not ready\n')
+            self.assertNotIn('OS', stream.progress.ready)
+            self.assertNotIn('mismatch', stream.progress.events)
+            self.assertEqual(sum('still missing' in msg for msg in stream.progress.events.values()), 1)
+            stream.console(volume + b're\r\nNX769J WD ACK 1234abcd\r\nady\n')
+            if not first:
+                stream.console(wait)
+            self.assertEqual(stream.progress.last, f'OS UUID mismatch, requested {target.decode()}, ready {os.decode()}')
+        stream = ObserverText()
+        stream.console(wait + volume.replace(os, target.lower()) + b'ready\n')
+        self.assertNotIn('mismatch', stream.progress.events)
+
+    def test_ufs_failures_keep_the_stage_and_reason(self):
+        for failure in ('root bring-up failed: LUN 0 not ready', 'root layout failed: GPT CRC',
+                        'no valid root manifest in unixnu (status 2, magic 12345678 90abcdef)',
+                        'root preparation failed phase=1 window=2; nothing published',
+                        'root publisher stopped at window 0; published=1'):
+            stream = ObserverText()
+            stream.console(b'NativeUfs: ' + failure.encode() + b'\n')
+            self.assertEqual(stream.progress.last, 'NativeUfs ' + failure)
+            self.assertFalse(stream.progress.ready)
+        stream.console(b'stage=unrelated result=00000000\nUFS ROOT FAILURE: signed root window volume not found\n'
+                       b'stage=media publication result=e00002d6\n')
+        self.assertEqual(stream.progress.last, 'UFS ROOT FAILURE stage=media publication result=e00002d6')
+        stream.console(b'cannot mount root, errno = 5\n')
+        self.assertEqual(stream.progress.last, 'root mount failed, errno 5')
 
     def test_root_panic_retains_uuid_with_interleaved_doubled_text(self):
         verdicts = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['verdicts']
@@ -140,6 +224,7 @@ class MarkerCaptureTest(unittest.TestCase):
     def test_watchdog_time_includes_enumeration_and_root_timeout(self):
         main = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['main']
         for build, options, seconds in [('24A446', ['--watchdog'], 120), ('24A446', [], 90),
+                                        ('24A446', ['--early', '--watchdog', '--watchdog-until-fault'], 145),
                                         ('20F66', ['--watchdog'], 90),
                                         ('24A446', ['--watchdog', '--seconds', '30'], 30)]:
             argv = ['probe', '--usb-id', '1209:316d', '--build', build, '--out', 'unused', *options]
@@ -306,6 +391,83 @@ class MarkerCaptureTest(unittest.TestCase):
                                          watchdog_acks=acks, location='1-2.2'), result)
                 self.assertEqual(len(packets), goal)
                 self.assertTrue(all(packet.startswith(b'NX769J WD FEED ') for packet in packets))
+
+    def test_until_fault_verifies_a_new_feed_then_keeps_the_panic_tail(self):
+        g = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture'].__globals__
+        cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
+                              location='1-2.2:1.0')
+        edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
+        cases = [(b'\r\nNX769J EARLY panic\r\n', b'panic(cpu 0 caller 0x1): root failed\n', 'root failed'),
+                 (b'panic(cpu 0 caller 0x1): ', b'bad root\n', 'bad root'),
+                 (b'\r\nNX769J EARLY early exception ESR=1\r\n', b'', 'early exception ESR=1'),
+                 (b'Still waiting for root device\n', b'', None)]
+        for notice, tail, fault in cases:
+            sent, received, messages = [], [], []
+            now = [0.0]
+            goal = 2 if fault else 5
+
+            def write(data):
+                sent.append(data)
+                return len(data)
+
+            def read(_size):
+                if len(received) == goal:
+                    received.append(tail)
+                    return tail
+                if len(received) > goal:
+                    now[0] += 15.4
+                    raise OSError('watchdog')
+                now[0] += 3
+                body = g['BOOT_LEASE'] + notice if not received else b''
+                received.append(body + b'\r\nNX769J WD ACK ' + sent[-1][-9:-1] + b'\r\n')
+                return received[-1]
+
+            with self.subTest(notice=notice), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(g, usb_ports=lambda: [edl] if now[0] > 20 else [cdc], report=messages.append), \
+                    patch.object(g['serial'], 'Serial') as opened, patch('time.monotonic', side_effect=lambda: now[0]), \
+                    patch('time.sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                opened.return_value.in_waiting = 1024
+                opened.return_value.write.side_effect = write
+                opened.return_value.read.side_effect = read
+                output = Path(tmp) / 'log'
+                rc = g['capture'](g['CDC'], None, output, 40, watchdog=True, build='24A446', early=True,
+                                  until_fault=True, location='1-2.2')
+                self.assertEqual(rc, int(bool(fault)))
+                self.assertEqual(len(sent), goal)
+                self.assertEqual(output.read_bytes(), b''.join(received))
+                self.assertEqual('Fresh post-fault watchdog ACK verified.' in messages, bool(fault))
+                self.assertTrue(any('05c6:9008 on USB 1-2.2' in msg for msg in messages))
+                if fault:
+                    self.assertTrue(any(msg.startswith('Boot failed: ') and fault in msg for msg in messages))
+                else:
+                    self.assertIn('Capture budget reached. Reserving time for 9008.', messages)
+
+    def test_until_fault_reports_disconnect_without_claiming_a_timed_reset(self):
+        g = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture'].__globals__
+        cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
+                              location='1-2.2:1.0')
+        edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
+        messages = []
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(g, report=messages.append,
+                usb_ports=Mock(side_effect=[[cdc], [edl]])), patch.object(g['serial'], 'Serial') as opened:
+            opened.return_value.in_waiting = 128
+            opened.return_value.write.side_effect = len
+            opened.return_value.read.side_effect = [g['BOOT_LEASE'], OSError('disconnected')]
+            output = Path(tmp) / 'log'
+            self.assertEqual(g['capture'](g['CDC'], None, output, 145, watchdog=True, build='24A446',
+                                          early=True, until_fault=True), 1)
+            self.assertTrue(any('05c6:9008 on USB 1-2.2 after CDC loss' in msg for msg in messages))
+            self.assertIn('Watchdog return was not verified.', messages)
+            self.assertEqual(output.read_bytes(), g['BOOT_LEASE'])
+
+    def test_until_fault_requires_early_console_and_its_own_stop_policy(self):
+        g = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture'].__globals__
+        default = dict(build='24A446', early=True, watchdog=True, seconds=145, until_fault=True)
+        with patch.dict(g, usb_ports=Mock(side_effect=AssertionError('unexpected USB access'))):
+            for change in (dict(early=False), dict(watchdog=False), dict(verify_unfed=True),
+                           dict(build='20F66'), dict(seconds=25), dict(watchdog_acks=1)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    g['capture'](g['CDC'], None, Path('unused'), **(default | change))
 
     def test_never_feed_edl_or_unknown_serial(self):
         capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']

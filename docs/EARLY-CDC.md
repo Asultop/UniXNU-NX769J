@@ -56,6 +56,33 @@ The phone used USB `1-2.2` on this host. Match the actual port location on
 other hosts. `1209:316d` with serial `NX769J-24A446` is CDC. `05c6:9008` is EDL.
 COM numbers can change.
 
+### Capture through a kernel fault
+
+For a 24A446 test boot, start this command before reset. It waits for CDC,
+prints the DarwinBoot handoff and XNU checkpoints and saves the original
+bytes. It does not open the 9008 port or reset a phone that is already in EDL.
+
+```sh
+python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
+  --build 24A446 --early --watchdog --watchdog-until-fault --out boot-fault.cdc
+python scripts/nx769j-milestone.py boot-fault.cdc
+```
+
+The host requires the 45/15 second banner and checks one new FEED after a
+panic or early exception. A reply to an earlier FEED cannot satisfy that
+check. The host then stops feeding but keeps reading through disconnect,
+so the raw file retains the panic tail. It checks for a fresh `05c6:9008`
+on the original USB path. An unexpected link loss leaves the last accepted
+FEED unknown. The probe reports a reattachment separately in that case.
+
+The default 145 seconds include enumeration and 25 seconds for recovery.
+Even without a fault, the probe stops feeding when it reaches the recovery
+budget. This ends the test boot. Allow more time with `--seconds` for a
+longer run. Do not combine this mode with `--watchdog-acks`. Exit status 1
+can mean XNU failed even when the recovery check passed.
+
+### Check the two watchdog intervals
+
 ```sh
 python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
   --build 24A446 --early --watchdog --verify-watchdog-return \
@@ -84,11 +111,11 @@ python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
 python scripts/nx769j-milestone.py boot-long.cdc
 ```
 
-For continuous capture use `--watchdog` without the verification switches.
+For continuous capture use `--watchdog` alone with the build and port options.
 The default total time for `--build 24A446 --watchdog` is 120 seconds. The
 measured 35-second enumeration and 60-second root wait exceeded the old
-90-second limit. Other modes still default to 90 seconds. An explicit
-`--seconds` overrides either default. To request EDL immediately, close
+90-second limit. Captures without the 24A446 watchdog default to 90 seconds.
+An explicit `--seconds` overrides the default. To request EDL immediately, close
 the capture handle while the lease is live and run
 `python scripts/request-nx769j-edl.py --port COM20` using the current CDC port.
 Check for `NX769J EDL REQUESTED`, detachment and the new 9008 function.
@@ -97,9 +124,17 @@ Check for `NX769J EDL REQUESTED`, detachment and the new 9008 function.
 `--build 24A446` requires the XNU IRQ marker. The detector separates inserted
 CPU1 checkpoint and ACK frames from XNU text while retaining every raw byte.
 Live capture and `nx769j-milestone.py` share this decoder. Preserve CRLF in
-raw captures. The probe distinguishes POST, AppleImage4, AMFI, trust cache
-completion, APFS module startup, the requested media UUID and BSD selection.
-The last two are separate from an actual mount or a running PID 1.
+raw captures. DarwinBoot reports the kernel and argument addresses, video
+geometry, entry words, EL1 registers and observer locations. The raw file
+also contains the boot arguments. These fields describe the loader state.
+
+XNU checkpoints cover POST, AppleImage4, AMFI, external trust caches and
+APFS module startup. When storage is enabled, check SourceStorage stages,
+NativeUfs failures and each volume separately. The decoder compares the
+requested IOMedia UUID with a ready OS volume in either order. SystemOS,
+publication, missing media and `not ready` cannot satisfy that comparison.
+BSD selection, the APFS mount call, the VFS mount result, authentication
+and a running PID 1 each need their own evidence.
 A panic or early exception always fails the boot check. The time to 9008
 measures the independent recovery path.
 
@@ -128,18 +163,25 @@ sectors from the [dedicated partition](IOS-ROOT-STORAGE.md#nx769j-24a446-root-wa
 | `inspect.cdc` | 30554 | 19 | IOMedia wait | 0.574 s from EDL request |
 | `long.cdc` | 30860 | 20 | root wait panic | 15.472 s after ACK |
 | `postpanic.cdc` | 31002 | 25 | root wait panic | 0.583 s from EDL request |
+| `until-fault.cdc` | 30886 | 21 | root wait panic | 15.472 s after ACK |
+| `handoff-check.cdc` | 30883 | 21 | root wait panic | 15.463 s after ACK |
 
-All six boots passed corecrypto POST, loaded the AppleImage4 and AMFI
-policies, loaded external trust caches 0 and 1 and started APFS. Both longer
-captures recorded the same failure. CPU1 inserted `NX769J EARLY panic` into
-the doubled panic text at different byte offsets. The decoder recovered
-this line in both cases.
+All eight boots passed corecrypto POST, loaded the AppleImage4 and AMFI
+policies, loaded external trust caches 0 and 1 and started APFS. Four long
+captures recorded the same failure. The decoder recovered the complete
+line despite `NX769J EARLY panic` frames inside the doubled panic text.
 
 ```text
 panic(cpu 0 caller 0xfffffff00b4cac6c): Failed to mount root device @IOKitBSDInit.cpp:1001
 ```
 
-The final run kept feeding for five more ACKs after the panic. The phone
+The two `--watchdog-until-fault` runs each verified ACK 21 after the
+panic and returned to 9008 without an explicit EDL request. In the second
+run all five live DarwinBoot lines and the XNU checkpoints matched offline
+replay. The fileset entry was `0x8C3D85488` and the arguments were at
+`0x8C5958000`. The first standalone capture had entry `0x8C0525488`.
+
+The `postpanic.cdc` run kept feeding for five ACKs after the panic. The phone
 acknowledged `NX769J EDL REQUESTED`. COM20 detached and COM10 appeared at
 USB `1-2.2`. CPU1 can answer while CPU0 has stopped. A heartbeat measures
 the observer's health only. Without a feed, the observer requests EDL even
@@ -157,6 +199,8 @@ root mount, launchd, iOS display, input, SMP or GPU result was observed.
 | Installed `boot_a` | `ac02c901c1d18a9440bc370f8bb7dcf1a951404a6fd29f929646cbe8979070ee` |
 | `long.cdc` | `176da129c523efcf0b943d6f19802c80f34a520dc8a24236678317fb5b488c9c` |
 | `postpanic.cdc` | `203d5c1463e324d190666496f30a244ec9bc3a310460ecf9b13168dc2bcf7982` |
+| `until-fault.cdc` | `88a687ed28bb99a00470719c1a97d07999427ac604dd3e297cf2917e102e2f09` |
+| `handoff-check.cdc` | `3435725295ea46e241261172392bf85c309434bb200eb50681f2bccc5e3bb824` |
 
 ### Standalone kernel runs
 

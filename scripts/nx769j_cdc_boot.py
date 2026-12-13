@@ -3,44 +3,124 @@ import re
 
 EARLY_MARKER = b'NX769J DARWINBOOT 24A446 ExitBootServices OK'
 BOOT_LEASE = EARLY_MARKER + b' cpu=1 WD armed boot=45 feed=15\r\n'
+UUID = rb'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 
 
 class KernelProgress:
     """Report each complete XNU milestone once, despite duplicate console output."""
+    # Launch.h sends this block immediately after the observer banner. Keep
+    # loader state separate from CPU0 milestones and the full raw command line.
+    header = (b'DARWINBOOT: kernel va 0x', b'video base 0x', b'entry words ', b'CurrentEL ', b'observer 0x')
+    request = re.compile(
+        rb'Waiting on <dict[^>]*><key>IOProviderClass</key><string[^>]*>IOMedia</string>'
+        rb'<key>IOPropertyMatch</key><dict[^>]*><key>UUID</key><string[^>]*>(' + UUID + rb')</string>')
+    startup = re.compile(
+        rb'SourceStorage: startup (storage-family|root-policies|apfs-family|storage-classes|'
+        rb'platform-provider|ufs-start|data-start|log-start|log-check|storage-benchmark|storage-return)\s*$')
+    published = re.compile(rb'NativeUfs: published (SystemOS|OS)\s*$')
+    volume = re.compile(rb'NativeUfs: (SystemOS|OS) volume (' + UUID + rb') '
+                        rb'(ready|not ready|still missing after \d+ s, window busy \d+)\s*$')
+    fault = re.compile(rb'NativeUfs: ((?:root bring-up failed|root layout failed|no valid root manifest|'
+                       rb'root preparation failed|root publisher stopped at window)\b[ -~]{0,220})')
+    diagnostic = re.compile(rb'(UFS ROOT FAILURE|UFS CACHED SNAPSHOT): ([ -~]{1,220})')
+    snapshot = re.compile(rb'(stage=[ -~]{1,96} result=[0-9a-fA-F]{8})\s*$')
     milestones = (
         (rb'FIPSPOST_KEXT .*: all tests PASSED', 'corecrypto POST passed'),
         (rb'Security policy loaded: AppleImage4 hooks', 'AppleImage4 policy loaded'),
         (rb'Security policy loaded: Apple Mobile File Integrity', 'AMFI policy loaded'),
         (rb'completed loading external trust cache modules', 'external trust caches loaded'),
         (rb'apfs_module_start:.*load: com\.apple\.filesystems\.apfs,', 'APFS module loaded'),
-        (rb'Waiting on <dict[^>]*><key>IOProviderClass</key><string[^>]*>IOMedia</string>'
-         rb'<key>IOPropertyMatch</key><dict[^>]*><key>UUID</key><string[^>]*>'
-         rb'([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})</string>', 'waiting for IOMedia UUID '),
+        (rb'SourceStorage: UFS started through public IOStorageFamily interface', 'SourceStorage UFS started'),
+        (rb'Got boot device = IOService:/NativeUfs/', 'NativeUfs boot device selected'),
         (rb'Still waiting for root device', 'still waiting for root device'),
         (rb'BSD root: (disk[0-9]+(?:s[0-9]+)*)\b', 'BSD root '),
+        (rb'apfs_vfsop_mountroot:\d+: apfs: mountroot called!', 'APFS mountroot called'),
+        (rb'cannot mount root, errno = (\d+)\b', 'root mount failed, errno '),
+        (rb'vfs_mountroot mounted; authentication pending', 'root mounted, authentication pending'),
+        (rb'root authentication decision recorded', 'root authentication decision recorded'),
+        (rb'process: launchd:1 ', 'launchd PID 1 observed'),
     )
 
     def __init__(self, report=None):
         self.tail = b''
         self.events = {}
+        self.handoff = []
+        self.in_header = False
+        self.requested_uuid = None
+        self.ready = {}
+        self.diagnostic_title = None
         self.report = report
 
     @property
     def last(self):
         return next(reversed(self.events.values()), None)
 
+    def _record(self, key, message):
+        if key in self.events:
+            return
+        self.events[key] = message
+        if self.report:
+            self.report('XNU: ' + message)
+
+    def _compare_root(self):
+        # NativeUfs can finish asynchronous publication before or after the
+        # IOKit matching request. Only a ready OS identifies the root media.
+        actual = self.ready.get('OS')
+        if self.requested_uuid and actual and actual != self.requested_uuid:
+            self._record('mismatch', f'OS UUID mismatch, requested {self.requested_uuid}, ready {actual}')
+
+    def _storage(self, line):
+        if match := self.request.search(line):
+            self.requested_uuid = match[1].decode('ascii').upper()
+            self._record('requested', 'waiting for IOMedia UUID ' + self.requested_uuid)
+            self._compare_root()
+        if match := self.startup.search(line):
+            self._record(match[1], 'SourceStorage startup ' + match[1].decode('ascii'))
+        if match := self.published.search(line):
+            self._record(('published', match[1]), 'NativeUfs published ' + match[1].decode('ascii'))
+        if match := self.volume.search(line):
+            name, uuid, state = (v.decode('ascii') for v in match.groups())
+            uuid = uuid.upper()
+            # Collapse periodic missing-media reports but retain transitions.
+            status = 'missing' if state.startswith('still missing') else state
+            self._record((name, status), f'NativeUfs {name} volume {uuid} {state}')
+            if state == 'ready':
+                self.ready[name] = uuid
+                self._compare_root()
+        if match := self.fault.search(line):
+            self._record('ufs-failure', 'NativeUfs ' + match[1].decode('ascii'))
+        if match := self.diagnostic.search(line):
+            self.diagnostic_title = match[1].decode('ascii')
+            self._record(self.diagnostic_title, match[0].decode('ascii'))
+        elif self.diagnostic_title:
+            if match := self.snapshot.search(line):
+                self._record(('stage', self.diagnostic_title), self.diagnostic_title + ' ' + match[1].decode('ascii'))
+            self.diagnostic_title = None
+
     def observe(self, data):
         lines = (self.tail + data).split(b'\n')
         self.tail = lines.pop()[-1024:]
         for line in lines:
+            if line == BOOT_LEASE[:-1]:
+                self.in_header = not self.handoff
+                continue
+            if self.in_header:
+                field = line.rstrip(b'\r')
+                if field.startswith(self.header[len(self.handoff)]) and re.fullmatch(rb'[ -~]{1,256}', field):
+                    detail = field.removeprefix(b'DARWINBOOT: ').decode('ascii')
+                    self.handoff.append(detail)
+                    if self.report:
+                        self.report('DarwinBoot: ' + detail)
+                    self.in_header = len(self.handoff) < len(self.header)
+                    continue
+                self.in_header = False
+            self._storage(line)
             for pattern, label in self.milestones:
                 if pattern in self.events:
                     continue
                 match = re.search(pattern, line)
                 if match:
-                    self.events[pattern] = label + (match[1].decode('ascii') if match.lastindex else '')
-                    if self.report:
-                        self.report('XNU: ' + self.last)
+                    self._record(pattern, label + (match[1].decode('ascii') if match.lastindex else ''))
 
 
 class ObserverText:

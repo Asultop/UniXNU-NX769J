@@ -171,6 +171,8 @@ def verdicts(text, *, frame=None):
         out.append(("first light", "FAIL", "no kernel output in the capture"))
     if observer and observer.progress.events:
         out.append(('XNU checkpoints', 'INFO', ' -> '.join(observer.progress.events.values())))
+    if observer:
+        out.extend(('DarwinBoot', 'INFO', detail) for detail in observer.progress.handoff)
     requests = len(SHOT_REQUEST.findall(text))
     refused = len(SHOT_REFUSED.findall(text))
     if frame is not None:
