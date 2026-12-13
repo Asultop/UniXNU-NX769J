@@ -665,6 +665,13 @@ METAL_FLUSH_LOG = re.compile(
     r'wait \d+ \d+us close \d+us flush \d+us)\r?\n\[ *\d+\.\d+\]: (?P=flush)\r?\n'
     r"\[ *\d+\.\d+\]: ustate: caching container path \{'[\w.-]+' : '/[\w./-]+'\}"
     r'ktrace: changing state from 0 to 2, owned by tailspind\[\d+\](?=g \d+\r?\n)')
+# An exit print and its timestamped copy can straddle the final byte of a
+# stream row. Preserve the actual byte even when it fails pixel comparison.
+METAL_EXIT_LOG = re.compile(
+    r'(?P<head>MTLSTREAM: (?:mach|id) red [0-9a-f]{62})'
+    r'(?P<exit>NX769J exit pid \d+ [\w.-]+: status )'
+    r'(?P<detail>0x[0-9a-f]+ reason \d+/0x[0-9a-f]+ csflags 0x[0-9a-f]+ *)\r?\n'
+    r'\[ *\d+\.\d+\]: (?P=exit)(?P<byte>[0-9a-f]{2})\r?\n(?P=detail)(?=\r?\n)')
 METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR|MTLXPROC|MTLSTREAM|MTLQC): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
                           r'([^\r\n]*)|NX769J WD armed boot=|VKTEST: start\b')
 
@@ -706,6 +713,7 @@ def metal_runs(text):
     """Keep each launcher wait status with its own blit, AIR and reader records."""
     runs = []
     current = None
+    text = METAL_EXIT_LOG.sub(r'\g<head>\g<byte>', text)
     text = METAL_FLUSH_LOG.sub('', text)
     for m in METAL_RECORD.finditer(METAL_MEMORY_LOG.sub('', text)):
         if m[1] is None and m[3] is None:
@@ -1191,6 +1199,14 @@ def selftest():
     def stream_state(sample):
         return tuple(metal_verdicts(sample, include_stream=True))[-1][0]
     stream = blit_sample(stream=True)
+    exit_prefix = 'NX769J exit pid 45 amfid: status '
+    detail = '0x9 reason 1/0x4 csflags 0x22002301 '
+    split = stream.replace('e1e0df\n', 'e1e0' + exit_prefix + detail + '\n[  247.654548]: ' +
+                           exit_prefix + 'df\r\n' + detail + '\n', 1)
+    assert split != stream and stream_state(split) == 'PASS'
+    for bad in (split.replace('status df', 'status de'), split.replace('pid 45', 'pid 46', 1),
+                split.replace('0x22002301', '0x22002300', 1), split.replace('status df', 'status ')):
+        assert stream_state(bad) != 'PASS'
     assert stream_state(xproc) == 'INCOMPLETE'
     assert stream_state(stream * 2) == 'PASS' and xproc_state(stream) == 'PASS'
     assert stream_state(stream.replace('seed 1', 'seed 0')) == 'PASS'

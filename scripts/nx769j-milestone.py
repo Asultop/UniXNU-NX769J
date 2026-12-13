@@ -26,6 +26,8 @@ SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
 POWERUP_COUNT = re.compile(r"pwrup list: (\d+) registers")
 RING_BASE = re.compile(r"cp ring: base ([0-9a-fA-F]{8})")
 GPU_OWNERS = ('backboardd', 'SpringBoard', 'vktest', 'mtltest')
+GPU_DISCOVERY = re.compile(r'NX769J GPU discovery (backboardd|SpringBoard) name (\d+) class (\d+)'
+                           r' plugin (\d+) created (\d+) status ([0-9a-f]{8}) other (\d+) type ([0-9a-f]{8})\b')
 GPU_JOBS = re.compile(r'NX769J GPU jobs (' + '|'.join(GPU_OWNERS) + r')'
                       r' submit (\d+) last \d+/\d+ retire (\d+) last \d+/\d+ drop (\d+) last \d+/\d+')
 GPU_MACF = re.compile(r'IOUC AGXDeviceUserClient failed MACF in process pid \d+, backboardd'
@@ -66,6 +68,13 @@ def compositor_verdict(text):
     reason = 'last native submissions/retirements/drops: ' + ', '.join(
         name + ' ' + ('%d/%d/%d' % counts[name] if name in counts else 'not sampled')
         for name in GPU_OWNERS)
+    discovery = {owner: row for owner, *row in GPU_DISCOVERY.findall(text)}
+    for owner, (names, classes, plugin, created, status, other, kind) in discovery.items():
+        reason += f'; {owner} name/class {names}/{classes}, plugin requests {plugin}, driver objects {created}'
+        if int(plugin):
+            reason += f', last driver status {status}'
+        if int(other):
+            reason += f', other {other} last type {kind}'
     backboard_retire = counts.get('backboardd', (0, 0, 0))[1]
     if denied and not backboard_retire:
         return 'FAIL', 'backboardd AGXDeviceUserClient open denied; ' + reason
@@ -134,7 +143,7 @@ def verdicts(text, *, frame=None):
     # boot to userland and stays up. A panic anywhere outranks a UI that appeared before
     # it, so the panic is read first.
     detector = PanicDetector()
-    observed = text + '\n' + frame[2] if frame else text
+    observed = text + '\n' + frame[2] if frame and frame[0] == 'PASS' else text
     detector.observe(observed.encode('utf-8'))
     panic = detector.reason()
     userland = text.count("memorystatus_update") + text.count("/System/Library/")
@@ -230,8 +239,10 @@ def verdicts(text, *, frame=None):
     else:
         out.append(("power gauge", "FAIL", "the sweep covered the bus and no window ranks as the gauge"))
 
-    blit, air, xproc, stream, quartz = report.metal_verdicts(text, include_quartz=True)
-    for name, (state, reason) in [('gpu Vulkan', report.vulkan_verdict(text)),
+    # A probe can finish while the device transmits a frame. Include the
+    # verified sidecar console bytes in the same run as the raw log.
+    blit, air, xproc, stream, quartz = report.metal_verdicts(observed, include_quartz=True)
+    for name, (state, reason) in [('gpu Vulkan', report.vulkan_verdict(observed)),
                                   ('gpu Metal blit', blit), ('gpu Metal AIR', air),
                                   ('gpu Metal xproc', xproc), ('gpu Metal streams', stream),
                                   ('gpu QuartzCore', quartz)]:
@@ -438,6 +449,15 @@ def selftest():
               'NX769J GPU jobs mtltest submit 5 last 90/31 retire 5 last 90/31 drop 0 last 0/0\n')
     state, reason = compositor_verdict(denied + owners)
     assert state == 'FAIL' and 'mtltest 5/5/0' in reason, (state, reason)
+    discovery = ('NX769J GPU discovery backboardd name 1 class 1 plugin 1 created 1 status 00000000 other 44 type 00000001\n'
+                 'NX769J GPU discovery SpringBoard name 1 class 1 plugin 0 created 0 status 00000000 other 0 type 00000000\n')
+    state, reason = compositor_verdict(denied + discovery + owners)
+    assert state == 'FAIL' and 'driver objects 1' in reason and 'SpringBoard name/class 1/1, plugin requests 0' in reason
+    assert reason.count('last driver status') == 1
+    fragments = blit.splitlines(keepends=True)
+    for stamp, expected in [('PASS', 'PASS'), ('FAIL', 'PARTIAL')]:
+        rows = {n: s for n, s, _ in verdicts(''.join(fragments[:-1]), frame=(stamp, '', fragments[-1]))}
+        assert rows['gpu Metal blit'] == expected, rows
     assert compositor_verdict(owners)[0] == 'PARTIAL'
     system = 'NX769J GPU jobs backboardd submit 2 last 55/33 retire 1 last 55/32 drop 1 last 55/33\n'
     state, reason = compositor_verdict(denied + owners + system)

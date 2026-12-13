@@ -250,8 +250,8 @@ configuration = ["dts/nx769j.dts includes sm8550.dtsi and replaces each cpuN com
 procedure = ["Compile the board DTS and inspect enabled CPUs, GIC ranges and timer properties in the generated ADT.", "Build scripts/build-nx769j-probes.py against the kernel compile record and inspect its archive objects.", "On hardware, record per-CPU entry, timer interrupts, IPI delivery and EPSS reports at the checkpoints in https://unixnu.com/porting/bring-up."]
 findings = ["The probes archive defers registration of Nx769jPlatformPower until ApplePMGR loads. Its CPU and idle methods refuse calls. The RAM lock-screen boot is not a test of CPU sleep or frequency transitions.", "The bring-up block in patches/xnu/nx769j-probes.patch now also starts nx769j_keys_start() and prints nx769j_keys_report() from the heartbeat, so the key driver needs no separate call site and stays gated by nx769j-keys.", "The shared probe archive now includes the 20F66 PMGR factory binding. No SMP or DVFS implementation changed.", "The full root trial faulted in recount_rollup from the DVFS governor when a CPU had no processor registration. After skipping absent CPUs and establishing per-CPU baselines, the same handset executed launchd.", "The board probe archive now also compiles Nx769jPlatformPower.cpp with the target IOKit record. The BSD hook ran on the boot CPU in revision 15.", "The owner observed the blue block drawn by the halted 20F66 kernel entry after the green loader block. CPU initialization after the instrumented entry is untested in this run.", "XNU 8796 now supplies the optional ArmCpu platform sleep callback at both CPU sleep entry points. The boot CPU uses the one-argument arm_init_cpu on wake. The default build supplies no platform-sleep boot argument.", "The SM8550 DTSI declares three A510 cores followed by A715, A710 and X3 cores. SM8650 instead has two A520 cores first and a single X4 prime core last, so the compatible strings must be replaced per node while the MPIDR layout is unchanged at 0x100 spacing.", "The GIC PPI partitions in sm8650.dtsi confirm the grouping independently of the core names: partition 0 is cpu0-1, partition 1 is cpu2-6 and partition 2 is cpu7.", "CPU affinity values are hardware identifiers; enabled CPU count and MPIDR affinities must be checked together.", "The device confirms the MPIDR affinities 0x0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700 across its eight cpu@N nodes. Its vendor kernel names the cores qcom,kryo rather than the mainline ARM core names; the board DTS keeps the mainline names that sm8650.dtsi declares and that the UniXNU CPU driver matches on.", "The 20F66 ArmCpu source parses smp and armcpu-spi-ipi. The candidate menu supplies both and its ADT describes eight MPIDRs at 0x100 spacing."]
 completion = ["Every enabled CPU reaches its entry checkpoint and timer/IPI handling works on each enabled CPU."]
-limits = ["The EPSS governor and SMP reporting code are source implementations only; this checkout has no current hardware run confirming their behavior.", "Per-CPU entry and interrupt delivery are not yet observed on this board."]
-next_action = ["Build the CPU probe archive against the resolved iOS 16.5 kernel tree, then record per-CPU entry, timer and IPI observations on hardware."]
+limits = ["A heartbeat measures available CPUs and domain state. Scheduler affinity and sustained thermal behavior still need separate tests.", "Secondary cores reached step 7. Per-CPU timer and IPI delivery still need independent evidence."]
+next_action = ["Sample the temperature sensors before changing CPU limits. Record per-CPU timer and IPI delivery separately."]
 
 [[area.evidence]]
 kind = "device"
@@ -274,6 +274,13 @@ result = "Measured MPIDR affinities across the eight cpu@N nodes and the vendor 
 kind = "source"
 reference = "package/cpu/README.md"
 result = "Source implementation for SMP bring-up reporting and the four-domain EPSS frequency governor; hardware behavior is not verified in this checkout"
+
+[[area.evidence]]
+kind = "device"
+reference = "out/cdc-wd-20261213/houji-keys/auto/boot.cdc"
+revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
+command = "Compare SMP online counts and all EPSS state fields across the CDC heartbeats."
+result = "All eight CPUs were available. EPSS state changed on d0, d1, d2 and d3 within 364-2265, 499-2956, 480-3052 and 499-3148 MHz respectively. No boost, thermal or interrupt delivery test was performed."
 
 [[area]]
 id = "memory"
@@ -528,6 +535,13 @@ revision = "c40fc31112b83c214a7013969a53b8b2a295390b"
 command = "Replay the verified sidecar and inspect the full frame and both 22-row margins."
 result = "The 1116 x 2480 home screen showed Photos, App Store, Settings and the dock. Both margins were black. This is a single frame, not a backlight test."
 
+[[area.evidence]]
+kind = "device"
+reference = "out/cdc-wd-20261213/houji-keys/auto/screen.png"
+revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
+command = "Decode the CRC-checked frame again from screen.cdcshot with capture-nx769j-screen.py --replay."
+result = "The lock screen was visible at 1116 x 2480. The live and replayed PNGs shared SHA-256 f57131505523cb0de53861cfb83989f92d3504ae6355cb88866175f2e9cd80ec. The device clock displayed December 12 during this December 13 capture."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -612,6 +626,13 @@ reference = "out/cdc-wd-20261213/input-queue/auto/boot.cdc"
 revision = "f55b878ea890bcf7c688cc39c27d96bca523ee1b"
 command = "Compare Goodix polls, button polls and the two boot self-test edges with the user-client queue."
 result = "Goodix had 46594 polls, no contacts or resets. There were 2076 side-key polls, zero faults and zero physical events. The two accepted keyboard events came from the self-test. The longest tick was 183 ms."
+
+[[area.evidence]]
+kind = "device"
+reference = "out/cdc-wd-20261213/houji-keys/auto/boot.cdc"
+revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
+command = "Inspect the 40 ms sampler and the HID and Goodix reports including console bytes from the verified frame."
+result = "5701 side-key polls, zero faults and zero physical events. The two queued events were the boot self-test. Goodix reported 51904 polls, zero contacts and no reset. Physical interaction remains untested on this build."
 
 [[area]]
 id = "gpu"
@@ -746,6 +767,13 @@ revision = "f55b878ea890bcf7c688cc39c27d96bca523ee1b"
 command = "python -X utf8 scripts/nx769j-milestone.py out/cdc-wd-20261213/input-queue/auto/boot.cdc --sidecar out/cdc-wd-20261213/input-queue/auto/screen.cdcshot"
 result = "The 20F66 lock screen capture verified. All 16 independent probe rounds passed. vktest and mtltest retired 64 and 2320 jobs respectively. Both system owners remained at zero and the backboardd client open failed MACF."
 
+[[area.evidence]]
+kind = "device"
+reference = "out/cdc-wd-20261213/houji-keys/auto/boot.cdc"
+revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
+command = "python -X utf8 scripts/nx769j-milestone.py out/cdc-wd-20261213/houji-keys/auto/boot.cdc --sidecar out/cdc-wd-20261213/houji-keys/auto/screen.cdcshot"
+result = "All 20 independent probe rounds completed. The last sample had 76/76 vktest and 2687/2687 mtltest jobs. Both system processes read both Metal keys. backboardd requested one plugin client and the driver returned one object. The log also reports an AGXDeviceUserClient MACF denial. SpringBoard was absent from the addon clients and made no plugin request. Neither process submitted a job."
+
 [[area]]
 id = "network"
 status = "planned"
@@ -863,6 +891,14 @@ reference = "out/gpu-ib-20261213/device/boot.cdc"
 revision = "d8e669c32fc5bdf98ed5289bb342304ee7fafb60"
 command = "Inspect the BATT and KEYS summaries in the verified CDC capture."
 result = "The PMIC scan read 180 mapped peripherals and found zero consistent voltage pairs. The key/SPMI observer reported zero faults; battery charge telemetry remains unavailable."
+
+[[area.evidence]]
+kind = "device"
+reference = "out/cdc-wd-20261213/houji-keys/auto/boot.cdc"
+revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
+command = "Inspect the BATT and SMP records while evaluating the new sidecar diagnostics."
+result = "The scan covered 180 mapped peripherals and produced no consistent voltage pair. The verified screenshot and GPU controls provide no battery charge measurement."
+
 [[area]]
 id = "packaging"
 status = "host-verified"
@@ -1218,6 +1254,13 @@ kind = "source"
 reference = "package/touch/GoodixContacts.h"
 result = "The board input archive compiles GoodixTouch.cpp with this header and the SweetHID queue trace. The parser fixture uses the same header. This change does not alter the selected profile or its IOHIDFamily exclusion."
 
+[[area.evidence]]
+kind = "device"
+reference = "out/cdc-wd-20261213/houji-keys/auto/verified.json"
+revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
+command = "Compare the full boot_a readback with the image that passed the eight QEMU entry checks."
+result = "The 96 MiB boot_a image d048d00964b0d7ae77a427febf96d9103146ccc43b6978fb578738200964a423 changed only kernel.macho in the FAT volume. The unchanged addon names vktest, mtltest and backboardd. A separate diagnostic observer also tracks SpringBoard."
+
 [[area]]
 id = "diagnostics"
 status = "device-verified"
@@ -1412,3 +1455,10 @@ reference = "out/cdc-wd-20261213/panel-owner/expiry/observed.json"
 revision = "c40fc31112b83c214a7013969a53b8b2a295390b"
 command = "Read back the installed image and reset. Keep the CDC port open without sending any more FEED or EDL commands after the 34th ACK."
 result = "1007547 bytes, no panic header or EDL handshake. The same USB location re-enumerated as COM10 05c6:9008 15.619 seconds after the last ACK."
+
+[[area.evidence]]
+kind = "device"
+reference = "out/cdc-wd-20261213/houji-keys/auto/trial.log"
+revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
+command = "Inspect the raw capture, replay the sidecar and compare the PNG digests before checking the CDC to EDL transition."
+result = "1426288 console bytes, 77 console ACKs and five frame ACKs. The last CDC heartbeat reported no drop, stall or rearm. No panic was observed. COM10 returned at USB 1-2.2 2.779 seconds after the frame completed."
