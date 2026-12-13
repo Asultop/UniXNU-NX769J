@@ -13,7 +13,7 @@
 +		if (native_owner_data_stage == 4) {
 +			static const char *const paths[] = {
 +				"/private/var/ngpu/bin/vktest",
-+				"/private/var/ngpu/lib/libvulkan_freedreno.dylib",
++				"/System/Library/Extensions/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
 +				"/private/var/ngpu/daemons/org.unixnu.nx769j.vktest.plist",
 +				"/System/Library/LaunchDaemons/org.unixnu.nx769j.vktest.plist",
 +			};
