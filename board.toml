@@ -23,15 +23,50 @@ soc = "SM8650"
 # compatible strings and the Adreno generation do differ and are overridden in
 # dts/nx769j.dts and configs/nx769j_defconfig.
 soc_source = "sm8550"
-# iOS 16.5 (build 20F66), Darwin 22.5.0, XNU 8796. The profile lives in this
-# repository at os-profiles/ios-16.5-20F66/ until it is contributed to
-# UniXNU/profiles/os/. This is a phone target: the ADT forges an iPhone X
-# identity, not the iPad identity the shipped UniXNU profile uses.
-os_profile = "ios-16.5-20F66"
+os_profile = "ios-27.0.1-24A446"
 description = "nubia RedMagic 9 Pro / 9 Pro+ / 9S Pro / 9S Pro+ (NX769J)"
 kit = "nx769j"
 
+[package.defconfig]
+"ios-27.0.1-24A446" = "nx769j_ios27_defconfig"
+"ios-16.5-20F66" = "nx769j_defconfig"
+
+# The initial ARM64e kernel brings up the CPU, interrupt controller and USB
+# console before any storage driver is allowed to attach.
 [components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
+
+[kernel]
+defconfig = "nx769j_ios27_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config"]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu-12377/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu-12377/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-nx769j-cdc.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
+
+[os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+
+[os_overrides."ios-27.0.1-24A446".adt.product.string]
+artwork-display-gamut = "sRGB"
+
+[os_overrides."ios-27.0.1-24A446".adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+
+# Keep the old static prelink and its board-owned archives together.
+[os_overrides."ios-16.5-20F66".components]
 # Arrays replace the inherited arrays from the ARM64, SoC and OS profiles, so
 # this list is the complete selection. Deliberately omitted:
 #   Adreno740, Sm8550Platform, AdrenoFirmware, AdrenoPM4, ArmSmmu4K - selecting
@@ -59,7 +94,7 @@ include = [
   "AppleKeyStoreState",
 ]
 
-[kernel]
+[os_overrides."ios-16.5-20F66".kernel]
 defconfig = "nx769j_defconfig"
 # Archive builders run in order before the kernel link. component:<ID> runs the
 # component's own build entry from the catalog.
@@ -110,42 +145,15 @@ archives = [
   "build-storage-bindings.py",
 ]
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config"]
-# The rebased patch series lives in this repository and is applied on its own.
-# The shared arch, soc and os series still target xnu-10063.141.1, so
-# referencing them here would abort `unixnu status` with "patch missing" or fail
-# during patch application. patches/xnu/series holds the whole resolved order,
-# rebased onto xnu-8796 and verified to apply strictly in sequence, plus the two
-# prelink patches XnuPrelink ships only for xnu-10063.
-#
-# Switch back to
-#   ["arch:patches/xnu/series", "soc:patches/xnu/series",
-#    "os:patches/xnu/series", "device:patches/xnu/series"]
-# once the shared series are rebased, and delete the duplicated copies here.
+# XNU 8796 uses only the board rebases.
 patch_series = ["device:patches/xnu/series"]
 
 # The board builder adapts the older lock revision on a copy. It delegates to
 # the catalog recipe when the selected source handles the nonce selector itself.
-[kernel.embedded_components]
+[os_overrides."ios-16.5-20F66".kernel.embedded_components]
 SoftwareAES = "build-nx769j-software-aes.py"
 ShengUfs = "build-nx769j-sheng-ufs.py"
 RamBlock = "build-nx769j-ram-block.py"
-
-# kernel.prelink is inherited from the selected OS profile
-# (os-profiles/ios-16.5-20F66/profile.toml): tool scripts/emit-prelink-nx769j.py,
-# kernel path, kernelcache_sha256, slide and roots. Only board-specific
-# overrides belong here. early_security_init is left unset until the AMFI
-# initializer is measured; the caihong SM8650 port reports "AMFI: No PMGR?"
-# panics from that path on a SoC without an Apple PMGR block, so it is an open
-# risk rather than an inherited value. See the packaging area of porting.toml.
-
-# [ipsw] and [kernel.prelink] are inherited from the selected OS profile
-# (os-profiles/ios-16.5-20F66/profile.toml). Tables merge by key, so a board
-# that needs to override one field can declare just that field here.
-#
-# The restored image is an iOS 16.5 (20F66) iPhone X restore image. The ADT
-# forges that identity onto this board, so the IPSW model does not describe the
-# phone. The IPSW-derived fields are filled from that image and documented per
-# field in the profile, so the values are edited in one file, not two.
 
 [userdata]
 # The image builder uses this table for capacity. These are the dedicated
@@ -251,36 +259,43 @@ props = [
 
 [payload]
 volume = "NX769JESP"
-size_mib = 208
+# ABL decompresses this volume into RAM. The complete v4 boot image,
+# including the Android kernel and footer, still has a 96 MiB limit.
+size_mib = 128
 loader = "firmware"
-title = "UniXNU"
-# Handoff window passed to the ADT tool, not the installed DRAM size.
+title = "UniXNU iOS 27.0.1 (kernel diagnostics)"
 dram_size = "0x80000000"
-panic_screen = true
-# Adds a Tools entry to the generated boot menu, which is where AdvancedLogDxe
-# publishes the firmware log as QR codes. See docs/UEFI-FIRMWARE.md.
-tools = true
-timeout = 3
-kernel_args = ["-v", "serial=3"]
+panic_screen = false
+tools = false
+timeout = 8
+kernel_args = [
+  "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic",
+  "use_contiguous_hint=0", "cpus=1", "nx769j-cdc=1", "nx769j-cdc-wd=1",
+  "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
+]
 
 [payload.adt]
-chip_id = "207"
-owned_memory_size = "0xC0000000"
-# The APFS volume UUID inside the OS window. The UFS block class publishes the
-# window, the partition scheme publishes the volume and XNU matches it. This one
-# is read out of the OS window's own volume superblock by
-# scripts/extract-root-volume-uuid.py; see device-inputs.md under "Root volume".
-# It is the volume UUID, not the container UUID -- the container's nx_uuid is
-# c155fa03-68f4-42b0-8117-1915b6aa8e4c and matches no mountable IOMedia.
-root_match_volume_uuid = "97A3EB1A-5218-4936-BC85-9574EC2C8CC9"
+chip_id = "0x8140"
+owned_memory_size = "0x80000000"
 cpu_regs = "0"
 psci_method = "smc"
-packed_data_ramdisk = true
-# This is a phone target, so the iPhone identity from the OS profile applies.
-# The iPadOS 17.7.11 profile sets ipad_identity because it forges an iPad; the
-# iOS 16.5 profile forges iPhone X (iPhone10,3 / D22AP) instead.
+packed_data_ramdisk = false
 ipad_identity = false
 unique_chip_id = "required"
+
+[os_overrides."ios-16.5-20F66".payload]
+size_mib = 208
+tools = true
+timeout = 3
+title = "UniXNU"
+panic_screen = true
+kernel_args = ["-v", "serial=3"]
+
+[os_overrides."ios-16.5-20F66".payload.adt]
+chip_id = "207"
+owned_memory_size = "0xC0000000"
+root_match_volume_uuid = "97A3EB1A-5218-4936-BC85-9574EC2C8CC9"
+packed_data_ramdisk = true
 
 [device_tree]
 source = "device:dts/nx769j.dts"

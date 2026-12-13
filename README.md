@@ -15,15 +15,39 @@ firmware and partition policy. Shared code lives in
 | Codename | `nx769j` (NX769J) |
 | SoC | Qualcomm SM8650 "pineapple", Adreno 750 |
 | Base board | Qualcomm Pineapple QRD (`qcom,pineapple-qrd`) |
-| OS profile | `ios-16.5-20F66` — iOS 16.5 (build 20F66), Darwin 22.5.0, XNU 8796.101.5 |
-| Identity | iPhone X (`iPhone10,3` / D22AP) forged by the ADT |
+| Default profile | `ios-27.0.1-24A446`, ARM64e, public XNU 12377.121.6, `iPhone17,2` / D94AP |
+| Fallback profile | `ios-16.5-20F66`, ARM64, XNU 8796.101.5, `iPhone10,3` / D22AP |
 | Display | 1116x2480 at 480 dpi |
-| Boot | UEFI, Android 14 ABL (vendor header v4); the packed image uses v0, 4096-byte pages |
+| Boot | Android 14 ABL, v4 normal power-on image, UEFI menu and Android handoff |
 | Storage | UFS, A/B, userdata on f2fs |
 | Touch | Goodix 9916R |
 | Porting record | [`porting.toml`](porting.toml) |
 
-## Status
+## iOS 27.0.1 kernel diagnostics
+
+The [D94AP profile](os-profiles/ios-27.0.1-24A446/profile.toml) builds a
+single-core diagnostic kernel with early CDC. Storage and Adreno are disabled.
+The 88-patch build linked DEVELOPMENT and RELEASE LTO on macOS. The strict
+fileset match still has 15 unresolved references. The native image omits the
+IPSW drivers and cannot demonstrate a boot to SpringBoard.
+
+From a UniXNU checkout with this repository at `../UniXNU-NX769J`, install
+the matching profile before resolving the board. Keep separate build outputs
+for the two targets.
+
+```sh
+D=../UniXNU-NX769J
+P=ios-27.0.1-24A446
+mkdir -p "profiles/os/$P"
+cp -R "$D/os-profiles/$P/." "profiles/os/$P/"
+./unixnu fetch -D "$D" --os "$P"
+./unixnu defconfig nx769j_ios27_defconfig -D "$D" --os "$P"
+./unixnu status --json -D "$D" --os "$P"
+./unixnu tree -D "$D" --os "$P"
+./unixnu build kernel --skip-prelink -D "$D" --os "$P"
+```
+
+## iOS 16.5 fallback status
 
 The base board description and image build chain have host evidence at the
 revisions recorded in [`docs/HOST-VERIFY.md`](docs/HOST-VERIFY.md). CPU, display,
@@ -47,7 +71,7 @@ graphics-draw hang and a buffer fill/readback issue; see
 remains unqualified: `instruction_relocation_complete`, `abi_qualified`,
 `loadable` and `runtime_qualified` are false in the recorded plans.
 
-### The images
+### Historical 20F66 images
 
 All four are reproducible from the inputs below. Sizes and hashes are from a
 build on Linux with CLANGPDB.
@@ -98,7 +122,7 @@ in time, and a different SKU or a repartitioned device has different bounds.
 [`scripts/collect-device-inputs.sh`](scripts/collect-device-inputs.sh) is the
 same procedure in runnable form.
 
-## Target: iOS 16.5
+## iOS 16.5 fallback
 
 This port runs **iOS 16.5 (build 20F66)**, not iPadOS. The ADT forges an
 **iPhone X** identity (`iPhone10,3` / `D22AP`).
@@ -111,11 +135,10 @@ build the same train.
 
 ### Where the profile lives
 
-`board.os_profile` names a directory under `UniXNU/profiles/os/`. UniXNU ships
-only `ipados-17.7.11-21H461`, so this port keeps its own profile at
-[`os-profiles/ios-16.5-20F66/`](os-profiles/ios-16.5-20F66/profile.toml). The
-Build workflow installs it into the UniXNU checkout before resolving. It should
-be contributed to UniXNU once it is complete.
+Install [the fallback profile](os-profiles/ios-16.5-20F66/profile.toml) under
+`UniXNU/profiles/os/ios-16.5-20F66/`. Select `--os ios-16.5-20F66` for each
+command that resolves the board. A fetch for this profile can change the lock
+file. Keep the published lock aligned with the default 24A446 build.
 
 `[ipsw]` and `[kernel.prelink]` are inherited from that profile rather than
 repeated in `board.toml`, so the values below are edited in one file.
@@ -215,15 +238,19 @@ SoC source. There is no `UniXNU-sm8650-common`; see
 [`porting.toml`](porting.toml) for why the SM8550 repository is used and what it
 does not cover.
 
-## Build
+## Build the 20F66 fallback
 
 From the UniXNU checkout:
 
 ```sh
-./unixnu defconfig nx769j_defconfig -D ../UniXNU-NX769J
-./unixnu fetch -D ../UniXNU-NX769J
-./unixnu status --json -D ../UniXNU-NX769J
-./unixnu tree -D ../UniXNU-NX769J
+D=../UniXNU-NX769J
+P=ios-16.5-20F66
+mkdir -p "profiles/os/$P"
+cp -R "$D/os-profiles/$P/." "profiles/os/$P/"
+./unixnu fetch -D "$D" --os "$P"
+./unixnu defconfig nx769j_defconfig -D "$D" --os "$P"
+./unixnu status --json -D "$D" --os "$P"
+./unixnu tree -D "$D" --os "$P"
 python3 scripts/porting-record.py check --device ../UniXNU-NX769J
 ```
 

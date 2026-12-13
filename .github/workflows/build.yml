@@ -15,10 +15,8 @@ name: Build
 #                    non-destructive install path: they assert that GPT entries
 #                    and GUIDs are preserved, that a check pass writes nothing,
 #                    and that any failure blocks GPT writes
-#   kernel           the real gate: builds and links XNU 8796 with the rebased
-#                    series on Linux, using the UniXNU open source Mach-O
-#                    toolchain. CI stops at the prelink half, which needs the
-#                    iOS 16.5 restore image and cannot hold it; see the step.
+#   kernel           builds the native ARM64e diagnostic kernel on Linux.
+#                    The D94AP fileset requires a separate local IPSW check.
 #
 # Assembling firmware, payload and boot images needs the uefi-nx769j platform
 # package and an Xcode host. The firmware design and the files it adds are in
@@ -83,7 +81,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sm8550-common
-          ref: 23b2049fcd9e30356161def84231334fb55ecca9
+          ref: 2dc650ca76ae38715cd0712e60a44b14fe251745
           path: soc
 
       - name: Install dtc
@@ -137,10 +135,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      # board.os_profile names a directory under UniXNU/profiles/os/. This port
-      # targets ios-16.5-20F66, which does not exist upstream yet, so the
-      # profile ships in this repository and is installed into the checkout
-      # before resolving. It must be contributed to UniXNU once it is complete.
+      # Resolve the default device profile in the UniXNU checkout.
       - name: Install the OS profile
         run: |
           profile=$(python3 -c "import tomllib;print(tomllib.load(open('UniXNU-NX769J/board.toml','rb'))['board']['os_profile'])")
@@ -170,7 +165,7 @@ jobs:
 
       - name: Select the device configuration
         working-directory: UniXNU
-        run: ./unixnu defconfig nx769j_defconfig -D ../UniXNU-NX769J
+        run: ./unixnu defconfig nx769j_ios27_defconfig -D ../UniXNU-NX769J
 
       - name: Assemble the build tree
         working-directory: UniXNU
@@ -199,7 +194,7 @@ jobs:
 
       - name: Check the merged kernel configuration
         run: |
-          config=$(find UniXNU/out -name '.config' | head -1)
+          config=$(python3 -c "import json; print(json.load(open('UniXNU/status.json'))['config_path'])")
           test -n "$config"
           echo "merged config: $config"
           python3 UniXNU-NX769J/scripts/check-merged-config.py "$config" \
@@ -207,11 +202,13 @@ jobs:
             XNU_ARMCPU=y \
             XNU_SOURCE_CORECRYPTO14=y \
             XNU_SOURCE_PTHREAD=y \
-            XNU_CRYPTO_BOOTSTRAP=prelinked \
-            XNU_NATIVE_AES=y \
+            XNU_CRYPTO_BOOTSTRAP=source \
+            XNU_KERNEL_CHAINED_FIXUPS=y \
             XNU_NATIVE_ARCH_TIMER=y \
-            XNU_NATIVE_UFS=y \
-            XNU_NATIVE_VIRTIO_BLOCK=y \
+            XNU_NATIVE_UFS=n \
+            XNU_NATIVE_VIRTIO_BLOCK=n \
+            XNU_NATIVE_RAM_BLOCK=n \
+            XNU_SOURCE_STORAGE=n \
             XNU_NATIVE_ADRENO=n \
             XNU_NATIVE_LEGACY_DISPLAY=n \
             XNU_NATIVE_MOBILE_DISPLAY=n \
@@ -277,7 +274,7 @@ jobs:
           print('plan bundle emits both GPT copies before and after, plus SHA256SUMS')
           PY
 
-  # The real gate for this port: XNU 8796 plus the rebased series must build.
+  # Build the 24A446 native target without fetching the donor kernelcache.
   # On Linux the kernel step uses upstream clang and an open source Mach-O
   # toolchain instead of Xcode; scripts/linux/setup-toolchain.py installs it.
   # The toolchain is expensive to build and is cached between runs.
@@ -366,16 +363,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: UniXNU/out
-          key: xnu8796-sources-${{ hashFiles('UniXNU-NX769J/feeds.toml', 'UniXNU-NX769J/unixnu.lock', 'UniXNU/components.toml') }}
+          key: xnu12377-sources-${{ hashFiles('UniXNU-NX769J/feeds.toml', 'UniXNU-NX769J/unixnu.lock', 'UniXNU/components.toml') }}
           restore-keys: |
-            xnu8796-sources-
+            xnu12377-sources-
 
       - name: Fetch, configure and assemble
         working-directory: UniXNU
         run: |
           chmod +x unixnu
           ./unixnu fetch -D ../UniXNU-NX769J
-          ./unixnu defconfig nx769j_defconfig -D ../UniXNU-NX769J
+          ./unixnu defconfig nx769j_ios27_defconfig -D ../UniXNU-NX769J
           ./unixnu tree -D ../UniXNU-NX769J
 
       - name: Verify the patch order
@@ -389,53 +386,38 @@ jobs:
           print(f'resolved patch order: {len(order)} entries')
           for entry in order:
               print('  ', pathlib.Path(entry).name)
-          series = [l.strip() for l in
-                    pathlib.Path('UniXNU-NX769J/patches/xnu/series').read_text().splitlines()
-                    if l.strip() and not l.startswith('#')]
-          names = [pathlib.Path(e).name for e in order]
-          assert names == series, f'patch order does not match patches/xnu/series:\n{names}\n{series}'
-          print('patch order matches patches/xnu/series')
+          roots = {key: pathlib.Path(path) for key, path in status['profiles'].items()}
+          references = status['board']['kernel']['patch_series']
+          assert [ref.split(':')[0] for ref in references] == ['arch', 'soc', 'os', 'device']
+          expected = []
+          for ref in references:
+              owner, rel = ref.split(':', 1)
+              series = roots[owner] / rel
+              for line in series.read_text().splitlines():
+                  entry = line.strip()
+                  if not entry or entry.startswith('#'):
+                      continue
+                  scope, sep, name = entry.partition(':')
+                  path = roots[scope] / name if sep else series.parent / entry
+                  expected.append(str(path.resolve()))
+          assert order == expected, f'patch order differs from the four profile series: {order}'
+          print('patch order matches the ARM64e, SoC, OS and board series')
           PY
 
       # Parallel make interleaves its output so heavily that the diagnostic for
       # the failing compile is garbled past reading. On failure, repeat serially
       # so the log names the actual error, then decide.
       #
-      # The device XNU rules emit per-object Clang records during the build.
-      #
-      # CI cannot run the prelink half of this step: it needs the iOS 16.5 restore
-      # image, which is not redistributable. What CI does prove is that XNU 8796
-      # with the rebased series compiles and links on Linux with the open source
-      # Mach-O toolchain -- the gate this port was brought up against. The step
-      # asserts exactly that, and treats a stop after the link as the expected
-      # boundary only when the stop is the missing restore image.
-      - name: Build the kernel
+      - name: Build the native kernel
         working-directory: UniXNU
         run: |
-          if UNIXNU_TOOLCHAIN="$HOME/unixnu-linux" ./unixnu build kernel -D ../UniXNU-NX769J 2>&1 | tee build.log; then
-            echo "kernel build passed"
-            exit 0
+          set -o pipefail
+          export UNIXNU_TOOLCHAIN="$HOME/unixnu-linux"
+          if ! ./unixnu build kernel --skip-prelink -D ../UniXNU-NX769J 2>&1 | tee build.log; then
+            echo "::warning::parallel build failed, repeating serially for a readable diagnostic"
+            ./unixnu build kernel --skip-prelink -j 1 -D ../UniXNU-NX769J 2>&1 | tee build-serial.log
           fi
-          echo "::warning::parallel build failed; repeating serially for a readable diagnostic"
-          rm -rf out/nx769j/*/nx769j/logs
-          UNIXNU_TOOLCHAIN="$HOME/unixnu-linux" ./unixnu build kernel -j 1 -D ../UniXNU-NX769J 2>&1 | tee build.log
-          status=${PIPESTATUS[0]}
-
-          kernel=$(find out -name 'mach.development.bcm2837' -type f | head -1)
-          if [ -z "$kernel" ]; then
-            echo '::error::the kernel did not link'
-            exit 1
-          fi
-          echo "linked kernel: $kernel ($(wc -c < "$kernel") bytes)"
-
-          if [ "$status" -eq 0 ]; then
-            echo "kernel build passed"
-          elif grep -q 'IPSW not found' build.log; then
-            echo '::warning::the kernel built and linked; prelink needs the restore image, which CI cannot hold'
-          else
-            echo '::error::the kernel step failed after the link'
-            exit 1
-          fi
+          test -s out/nx769j/ios-27.0.1-24A446/nx769j_ios27/kernel/kernel.macho
 
       - name: Report the kernel
         if: always()

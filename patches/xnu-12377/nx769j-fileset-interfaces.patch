@@ -1,0 +1,47 @@
+Adapted from UniXNU-sheng via hannana-26/UniXNU-houji-ios27 7f433e5.
+
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -2587,5 +2587,42 @@
+ unixnu_fileset_unmapped(uint64_t arg0, uint64_t arg1)
+ {
+ 	panic("fileset: original component called an unmapped kernel function from %p (x0 0x%llx x1 0x%llx)",
+ 	    __builtin_ptrauth_strip(__builtin_return_address(0), 0), arg0, arg1);
+ }
++
++/*
++ * AppleM2ScalerCSCDriver from the 13432 kernel calls a clock/state reader that the 12377 source
++ * does not have. The prelink's native data placement overwrites the globals the original reader
++ * used, so return the first state instead of calling the unmapped stub. The caller uses the low
++ * three bits as a state index and retries; zero is the first state.
++ */
++__attribute__((used))
++uint32_t
++unixnu_apple_m2_clock_state(void)
++{
++	return 0;
++}
++
++/*
++ * AppleM2ScalerCSCDriver's 13432 property helper zeroes a caller buffer, looks up a string
++ * property by key and copies it. The 12377 kernel has no equivalent. Zero a valid buffer and
++ * report "absent" so the driver takes its no-property path instead of the unmapped stub.
++ */
++__attribute__((used))
++void *
++unixnu_apple_m2_property(void *key __unused, void *buffer, uint32_t size)
++{
++	if (buffer != NULL && size != 0) {
++		bzero(buffer, size);
++	}
++	return NULL;
++}
++
++
++/* A reviewed but unidentified D94AP import. Record the original address on first use. */
++__attribute__((used, noinline, noreturn))
++void
++unixnu_probe_image4_5(void)
++{
++	panic("NX769J 24A446: unresolved AppleImage4 import 0xfffffff00b4182c8");
++}

@@ -1,0 +1,176 @@
+# NX769J phone profile. D94AP identity and reviewed fileset inputs follow
+# hannana-26/UniXNU-houji-ios27 at 7f433e5a8970d2574690cf55258914679d0a9b35.
+# The public source reports Darwin 25.5.0. The OS series adds Darwin 26 APIs.
+[os]
+name = "ios-27.0.1-24A446"
+arch = "arm64e"
+darwin = "25.5.0"
+xnu_version = "12377.121.6"
+xnu_revision = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+driverkit_tag = "xnu-12377.121.6"
+trustcache_tag = "xnu-8796.101.5"
+ios_version = "27.0"
+abi = []
+
+# D94AP erase identity. Member digests were checked against BuildManifest.plist.
+[ipsw]
+url = "https://updates.cdn-apple.com/2026FallFCS/3741bcd4-e0a6-43a7-bac1-74f363efb9ab/iPhone17,2_27.0.1_24A446_Restore.ipsw"
+product = "iPhone17,2"
+version = "27.0.1"
+build = "24A446"
+device_class = "d94ap"
+chip_id = 33088
+board_id = 14
+fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+[ipsw.sha256]
+"043-68526-711.dmg.aea" = "0e14e913f16d9a4e0b94844153f075592dba3c981c87211fbbaac53f59f8c586"
+"043-69909-664.dmg.aea" = "ee84dfca484b170d7f0ace1a9c9e3141f7e4602f7470d66a2cabfd6f8813e576"
+"043-68526-711.dmg.aea.trustcache" = "8469ea9ef4e1d316bea2dd52e48f46873ad4d8a3d44b7894af0df00728edbcc6"
+"043-69909-664.dmg.aea.trustcache" = "fae85d2ca3acc67697115bb68fe7a183da3a24c2f7740c03e19f70b181f246f0"
+"DeviceTree.d94ap.im4p" = "0eb2815366c1a8fa5ddc90aac4272eb2e89ee8b7425a2806cc17af180ac490d2"
+"kernelcache.release.iphone17" = "b0a7f12c8e859c9706617b4cf84bbbd1b3dd66199b74eba5690ecf614dd8e6cb"
+
+[kernel.prelink]
+tool = "scripts/prelink-nx769j-24A446.py"
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+kernelcache_sha256 = "fa07057bf34f33af1ec26681ad0c87c13e5aaa548a300740eddb0e92876e5f95"
+slide = "-0x1000000"
+# D94AP AppleMobileFileIntegrity initializer, bound to this collection only.
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff00921000c"
+extra_args = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf"]
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOGPUFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.iokit.IOSurface",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+]
+
+[adt.root.string]
+"model" = "iPhone17,2"
+"target-type" = "D94"
+"target-sub-type" = "D94AP"
+"compatible" = "D94AP"
+
+[adt.chosen.string]
+"osenvironment" = "main"
+"crypto-hash-method" = "sha2-384"
+
+[adt.chosen.u32]
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
+"amfi-only-platform-code" = 1
+"board-id" = 14
+"security-domain" = 1
+
+[adt.product.string]
+"product-name" = "iPhone 16 Pro Max"
+"product-description" = "iPhone 16 Pro Max"
+"unique-model" = "D94AP"
+"sub-product-type" = "iPhone17,2"
+"fdr-product-type" = "iPhone17,2"
+"compatible-device-fallback" = "iPhone16,2"
+"partition-style" = "iOS"
+"app-macho-architecture" = "arm64e"
+"artwork-device-idiom" = "phone"
+"artwork-dynamic-displaymode" = "0"
+"chrome-identifier" = "com.apple.dt.devicekit.chrome.phone12"
+"graphics-featureset-class" = "APPLE9"
+"graphics-featureset-fallbacks" = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+
+[adt.product.u32]
+"artwork-device-subtype" = 2868
+"artwork-scale-factor" = 3
+"island-notch-location" = 144
+"oled-display" = 1
+"thin-bezel" = 1
+"large-format-phone" = 1
+"ui-reachability" = 1
+
+[adt.product.bytes]
+"display-corner-radius" = "3e00000001000000"
+
+# Apple source revisions paired with XNU 12377.121.6.
+
+[[source]]
+name = "IOStorageFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOStorageFamily.git"
+ref = "IOStorageFamily-337.100.1"
+commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
+
+[[source]]
+name = "IOHIDFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOHIDFamily.git"
+ref = "IOHIDFamily-2238.120.5"
+commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
+
+[[source]]
+name = "libplatform"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libplatform.git"
+ref = "libplatform-375.120.2"
+commit = "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
+
+[[source]]
+name = "libdispatch"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libdispatch.git"
+ref = "libdispatch-1542.100.32"
+commit = "701f4d1a24ae9c6863901bbbb22624b7d1b87321"
+
+[[source]]
+name = "AvailabilityVersions"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/AvailabilityVersions.git"
+ref = "AvailabilityVersions-157.2"
+commit = "149b1777f3e8c2133042d8e188f72e3adf6a7110"
+
+[[source]]
+name = "libpthread"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libpthread.git"
+ref = "libpthread-539.100.4"
+commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
+
+# D94AP root pins from houji. Recheck both decrypted APFS windows before use.
+[root]
+os_volume_uuid = "E3F4AED0-4454-4D5B-833C-E27E99C4F67B"
+os_image_sha256 = "4b8719fe44a2b80cba9e108ebcec91b6b8a03a3c3ffe353befce3b100f2e6f25"
+systemos_volume_uuid = "8B599D21-9ABD-4050-8BA2-C61349890BED"
+systemos_image_sha256 = "f6d10101770604271c332d27290a48558ceb34f041c4020aae07ee6ca80dbb1b"
+
+[payload]
+trust_cache_sha256 = ["51cbff770e8c7d41d605be2ac90fb487d65034d3008f18207894208d20013881"]
+
+[payload.adt]
+root_match_volume_uuid = "E3F4AED0-4454-4D5B-833C-E27E99C4F67B"
