@@ -658,11 +658,12 @@ METAL_MEMORY_LOG = re.compile(
     r'Active\(-?\d+MB [A-Z ]+\), Inactive\(-?\d+MB, [A-Z ]+\)\r?\n'
     r'\[ *\d+\.\d+\]: memorystatus_update: init: limit on pid (?P=pid) \(-?\d+MB [A-Z ]+\) '
     r'targeting priority\(\d+\) dirty\?=0x[0-9a-f]+ *\r?\n(?=\w)')
-METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR|MTLXPROC): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
+METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR|MTLXPROC|MTLSTREAM): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
                           r'([^\r\n]*)|NX769J WD armed boot=|VKTEST: start\b')
 
 
-def blit_sample(air=False, xproc=False):
+def blit_sample(air=False, xproc=False, stream=False):
+    xproc = xproc or stream
     rows = ''.join('MTLBLIT: ' + row + '\n' for row in BLIT_ROWS)
     if air or xproc:
         rows += ''.join('MTLAIR: ' + row + '\n' for row in AIR_ROWS)
@@ -672,6 +673,17 @@ def blit_sample(air=False, xproc=False):
         for n, color in enumerate(('ff0000ff', 'ffff0000', 'ff00ff00'), 1):
             rows += f'MTLXPROC: frame {n} pid 176 id 3 seed 1 bgra {color} shader 0 blit 0 cpu 0 padding 0\n'
         rows += 'MTLXPROC: reader pid 176 status 0\nMTLXPROC: PASS frames 3 imports 1\n'
+    if stream:
+        for mode, pid in [('id', 187), ('mach', 191)]:
+            tag = f'MTLSTREAM: {mode} '
+            rows += tag + 'start pid 157 id 3 seed 1\n'
+            if mode == 'mach':
+                rows += tag + 'lookup slots 3 cleared 1 released 1 surface 1\n'
+            rows += tag + f'ready pid {pid} id 3 A750 1125x2436 stride 4608 imports 1\n'
+            rows += tag + 'red fefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0df\n'
+            rows += tag + f'read pid {pid} id 3 seed 1 changes 0 frames 32 pixels 131072 wrong 0\n'
+            rows += tag + f'reader pid {pid} status 0\n'
+            rows += tag + 'PASS pid 157 id 3 seed 1 changes 0 frames 32 imports 1\n'
     return rows + METAL_CHILD + 'spawn 0, exit status 0\n'
 
 
@@ -701,7 +713,7 @@ def metal_attempt(run, air):
     expected.append(('child', 'spawn 0, exit status 0'))
     actual = []
     for tag, line in run:
-        if tag == 'MTLXPROC':
+        if tag in ('MTLXPROC', 'MTLSTREAM'):
             continue
         if tag == 'child':
             status = re.fullmatch(r'spawn (-?\d+), exit status (0x[0-9a-f]+|\d+)', line)
@@ -735,6 +747,7 @@ def metal_attempt(run, air):
 
 
 def xproc_attempt(run):
+    run = [(tag, line) for tag, line in run if tag != 'MTLSTREAM']
     rows = [line for tag, line in run if tag == 'MTLXPROC']
     failure = next((row for row in rows if row.startswith('FAIL')), None)
     if failure:
@@ -758,11 +771,49 @@ def xproc_attempt(run):
     return 'PASS', f'writer {start[1]}, reader {pid}, surface {sid}, seed {seed}, three shader/blit/CPU matches'
 
 
-def metal_verdicts(text, *, include_xproc=False):
+def stream_attempt(run):
+    rows = [line for tag, line in run if tag == 'MTLSTREAM']
+    failure = next((row for row in rows if 'FAIL' in row), None)
+    if failure:
+        return 'FAIL', failure
+    state, why = xproc_attempt(run)
+    if state != 'PASS':
+        return state, why
+    if len(rows) != 13 or [tag for tag, _ in run[-14:]] != ['MTLSTREAM'] * 13 + ['child']:
+        return 'INCOMPLETE', 'expected ID and Mach streams after the three-frame control'
+    control = [line for tag, line in run if tag == 'MTLXPROC']
+    start = control[0]
+    writer, sid, seed = start.split()[2::2]
+    readers = [control[1].split()[2]]
+    red = bytes(range(254, 222, -1)).hex()
+    for mode, block in [('id', rows[:6]), ('mach', rows[6:])]:
+        ready = re.fullmatch(mode + r' ready pid ([1-9]\d*) id ' + sid +
+                             r' A750 1125x2436 stride 4608 imports 1', block[-5])
+        if not ready or ready[1] in [writer, *readers]:
+            return 'FAIL', f'{mode}: invalid reader, import or surface identity'
+        pid = ready[1]
+        readers.append(pid)
+        expected = [f'{mode} {start}']
+        if mode == 'mach':
+            expected.append('mach lookup slots 3 cleared 1 released 1 surface 1')
+        expected.extend([ready[0], f'{mode} red {red}',
+                         f'{mode} read pid {pid} id {sid} seed {seed} changes 0 frames 32 pixels 131072 wrong 0',
+                         f'{mode} reader pid {pid} status 0',
+                         f'{mode} PASS pid {writer} id {sid} seed {seed} changes 0 frames 32 imports 1'])
+        for got, want in zip(block, expected):
+            if got != want:
+                return 'FAIL', f'expected {want}, got {got}'
+    return 'PASS', (f'writer {writer}, ID reader {readers[1]}, Mach reader {readers[2]}, '
+                    f'surface {sid}, seed {seed}, 2 x 32 shader reads, 262144 pixels')
+
+
+def metal_verdicts(text, *, include_xproc=False, include_stream=False):
     runs = metal_runs(text)
     stages = [('MTLBLIT', lambda run: metal_attempt(run, False)), ('MTLAIR', lambda run: metal_attempt(run, True))]
-    if include_xproc:
+    if include_xproc or include_stream:
         stages.append(('MTLXPROC', xproc_attempt))
+    if include_stream:
+        stages.append(('MTLSTREAM', stream_attempt))
     for tag, grade in stages:
         if not any(t == tag for run in runs for t, _ in run):
             yield 'INCOMPLETE', 'no ' + tag + ' records'
@@ -782,10 +833,10 @@ def blit_verdict(text):
 
 
 def report(text, limit):
-    blit, air, xproc = metal_verdicts(text, include_xproc=True)
+    blit, air, xproc, stream = metal_verdicts(text, include_stream=True)
     sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)),
                 ('Vulkan', [': '.join(vulkan_verdict(text))]), ('Blit', [': '.join(blit)]), ('AIR', [': '.join(air)]),
-                ('XProc', [': '.join(xproc)]), ('ring', ring_section(text)),
+                ('XProc', [': '.join(xproc)]), ('Streams', [': '.join(stream)]), ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -1094,6 +1145,23 @@ def selftest():
     assert xproc_state(xproc.replace('MTLXPROC: start', 'MTLXPROC: FAIL lookup\nMTLXPROC: start')) == 'FAIL'
     assert xproc_state(xproc.replace('MTLAIR: PASS compute private surface\n', '').replace(
         'MTLXPROC: reader', 'MTLAIR: PASS compute private surface\nMTLXPROC: reader')) != 'PASS'
+    def stream_state(sample):
+        return tuple(metal_verdicts(sample, include_stream=True))[-1][0]
+    stream = blit_sample(stream=True)
+    assert stream_state(xproc) == 'INCOMPLETE'
+    assert stream_state(stream * 2) == 'PASS' and xproc_state(stream) == 'PASS'
+    assert stream_state(stream.replace('seed 1', 'seed 0')) == 'PASS'
+    for old, new in [('fefdfc', 'fefefc'), ('changes 0', 'changes 1'), ('pixels 131072', 'pixels 4096'),
+                     ('mach ready pid 191', 'mach ready pid 187'), ('id start pid 157', 'id start pid 188'),
+                     ('mach read pid 191 id 3', 'mach read pid 191 id 7'), ('released 1', 'released 0'),
+                     ('mach reader pid 191 status 0', 'mach reader pid 191 status 9'),
+                     ('frames 32 imports 1', 'frames 32 imports 2'), ('exit status 0', 'exit status 0xffffffff'),
+                     ('mach red', 'mach FAIL ipc\nMTLSTREAM: mach red')]:
+        assert stream_state(stream.replace(old, new) + stream) == 'FAIL', old
+    for line in stream.splitlines(True):
+        assert stream_state(stream.replace(line, '') + stream) != 'PASS', line
+    for boundary in ('NX769J WD armed boot=45', 'VKTEST: start', 'MTLBLIT: start'):
+        assert stream_state(stream.replace('MTLSTREAM: mach ready', boundary + '\nMTLSTREAM: mach ready')) != 'PASS'
     print('selftest ok')
 
 

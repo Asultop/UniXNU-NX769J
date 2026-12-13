@@ -371,6 +371,30 @@ last reads. These deltas are process-wide. No delta does not prove a direct alia
 This probe tests serialized visibility, not concurrent access, the newer generation ABI,
 Apple metallib loading, system composition or panel scanout.
 
+### Stream hardware result (20F66, d1964d4)
+
+Replay `out/cdc-wd-20261213/metal-stream-v3/auto/boot.cdc` with
+`scripts/nx769j-milestone.py`. Writer 92 and control reader 175 used surface 3.
+Readers 179 (ID) and 190 (Mach) each imported once, kept seed 1 and matched
+131072 pixels over 32 frames. Both returned the exact red sequence `fe` through
+`df`. All three readers and the launcher reported zero status. The previous two
+runs fail replay. A standalone `xproc` capture remains partial for streams.
+
+The four packaging reports passed 15, 10, 5 and 7 checks. Eight QEMU entry cases
+passed. FAT had 2455552 bytes free. The full 96 MiB readback matched the candidate.
+The capture contained 21 watchdog ACKs. Requested EDL returned to the same USB
+location. The run did not test watchdog expiry, screenshots, the two gauge scan
+checkpoints or key presses. The console still reported a denied `AGXDeviceUserClient`
+open for `backboardd`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Previous boot_a backup | `232c5287256f032a78d305c76bdc4ecafb067146712e099d9e517a5570b41d96` |
+| boot_a and readback | `5f10d78c24f75cb82afb16d5f0149f16954e2e487851adb04fb534d1d8753cdd` |
+| GPU addon | `11dbae7ba306e74606daa772eed0504c1b9da3f1df9c32898c031bf5b9a76431` |
+| Trust cache | `5dbe93dfa31a5c1690007cc151aa920caed118724c30d40541cd0b27837b8546` |
+| CDC (798485 bytes) | `7ada60ed136078004b7838785d247aacfd695ae1bb3fd8cca631c37f6854028d` |
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
