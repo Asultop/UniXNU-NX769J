@@ -15,12 +15,35 @@
   | `nx769j-dvfs` | Behaviour |
   |---|---|
   | `1` (default) | Governor |
-  | `2` | Fixed at the highest non-boost row |
+  | `2` | Request the highest non-boost row once if SMP is ready at startup |
   | `0` | Report only |
 
   The heartbeat prints one line per domain. The same line carries the GPU speed-bin fuse (qfprom `0x221c2000 + 0x9b`, bits 6:4).
 
 `scripts/build-nx769j-probes.py` builds both files. `patches/xnu/nx769j-probes.patch` starts the governor from `bsd_init` and prints the reports from the heartbeat.
+
+## Secondary CPU startup
+
+`SmpState.h` checks both `processor_avail_count == 8` and the ArmCpu step and
+failure fields of CPUs 1 through 7. Registration can return a processor before
+`initCPU`. Step 7 can precede the scheduler counting the processor. The governor
+stops sampling on an incomplete topology. All EPSS requests, including thermal
+limits and fixed votes, check the same condition. On recovery the governor
+clears its low-load streaks and takes a new baseline. XNU 8796 adds to the
+supplied tick array, so every read starts from zero. An unchanged tick count
+supplies no load measurement.
+
+With `nx769j-psci=1`, a `NX769J PSCI affinity` row reports `core:state` for
+step 4 targets using the SMC conduit, a matching MPIDR and zero result and
+failure fields. `AFFINITY_INFO` at level 0 returns 0 for ON, 1 for OFF or 2
+for ON_PENDING. Negative replies stay signed. The query defaults to off and
+never retries `CPU_ON`. A zero result field alone also fits a call in progress.
+
+Run `c++ -std=c++17 package/cpu/tests/SmpState.cpp -o /tmp/smp-state && /tmp/smp-state`.
+Compare `NX769J DVFS hold`, `NX769J SMP`, affinity and domain request counts.
+Record the last CDC ACK and the observed USB mode separately. The two earlier
+1/8 boots shared the step 4 pattern before the owner saw ZTE MemoryDump Mode.
+The evidence does not identify the cause of either reset.
 
 ## SM8650 temperature sensing
 

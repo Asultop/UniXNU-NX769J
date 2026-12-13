@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include "SmpState.h"
 #include "Tsens.h"
 
 struct processor;
@@ -33,7 +34,7 @@ void nx769j_dvfs_report(void);
 
 namespace {
 constexpr uint64_t kEpss = 0x17d91000, kQfprom = 0x221c2000;
-constexpr unsigned kDomains = 4, kRows = 40, kCpus = 8;
+constexpr unsigned kDomains = 4, kRows = 40, kCpus = nx769j_smp::Cpus;
 constexpr unsigned kCpuDomain[kCpus] = {0, 0, 3, 3, 3, 1, 1, 2};
 constexpr unsigned kDomainCores[kDomains] = {2, 2, 1, 3};
 constexpr const char *kDomainCpus[kDomains] = {"0-1", "5-6", "7", "2-4"};
@@ -143,7 +144,7 @@ void scan(unsigned id)
 bool request(unsigned id, unsigned row)
 {
 	Domain &d = gDomain[id];
-	if (!d.usable || row >= d.rows) {
+	if (!d.usable || row >= d.rows || !nx769j_smp::ready()) {
 		return false;
 	}
 	unsigned regs = (rd(d.regs, 0xb0) & 1) ? kDomainCores[id] : 1;
@@ -178,6 +179,7 @@ void governor(void *, wait_result_t)
 	unsigned prev[kCpus][4] = {};
 	struct processor *sampled[kCpus] = {};
 	unsigned tick = 0;
+	bool sampling = false;
 	if (gThermalMode) {
 		gTm = reinterpret_cast<const volatile uint32_t *>(ml_io_map(ts::Base, ts::Banks * ts::Stride));
 	}
@@ -187,6 +189,17 @@ void governor(void *, wait_result_t)
 			if (!(tick & 1)) sampleThermal(tick / 2);
 			++tick;
 		}
+		// A domain request can reach every core. Preserve the current votes
+		// until all processors can supply load samples, even under a thermal cap.
+		if (!nx769j_smp::ready()) {
+			if (sampling) {
+				for (auto &cpu : sampled) cpu = nullptr;
+				for (auto &d : gDomain) d.lows = 0;
+				sampling = false;
+			}
+			continue;
+		}
+		sampling = true;
 		unsigned busy[kDomains] = {};
 		bool measured[kDomains] = {};
 		for (unsigned c = 0; c < kCpus; c++) {
@@ -196,18 +209,20 @@ void governor(void *, wait_result_t)
 				sampled[c] = nullptr;
 				continue;
 			}
+			// XNU adds to the supplied tick array. Always sample into zeros.
+			processor_cpu_load_info(cpu, now);
 			if (cpu != sampled[c]) {
-				processor_cpu_load_info(cpu, prev[c]);
+				for (unsigned s = 0; s < 4; ++s) prev[c][s] = now[s];
 				sampled[c] = cpu;
 				continue;
 			}
-			processor_cpu_load_info(cpu, now);
 			unsigned work = (now[kTicksUser] - prev[c][kTicksUser]) + (now[kTicksSystem] - prev[c][kTicksSystem]);
 			unsigned idle = now[kTicksIdle] - prev[c][kTicksIdle];
 			for (unsigned s = 0; s < 4; s++) {
 				prev[c][s] = now[s];
 			}
-			unsigned share = (work + idle) ? work * 100 / (work + idle) : 0;
+			if (!work && !idle) continue;
+			unsigned share = (unsigned)((uint64_t)work * 100 / ((uint64_t)work + idle));
 			measured[kCpuDomain[c]] = true;
 			unsigned &b = busy[kCpuDomain[c]];
 			b = share > b ? share : b;
@@ -253,6 +268,10 @@ nx769j_dvfs_start(void)
 {
 	gMode = 1;
 	PE_parse_boot_argn("nx769j-dvfs", &gMode, sizeof(gMode));
+	if (!nx769j_smp::ready()) {
+		printf("NX769J DVFS hold: incomplete CPU bring-up\n");
+		nx769j_smp_report();
+	}
 	volatile uint8_t *fuse = reinterpret_cast<volatile uint8_t *>(ml_io_map(kQfprom, 0x2000));
 	gSpeedBinByte = fuse[0x9b];
 	for (unsigned id = 0; id < kDomains; id++) {
