@@ -642,54 +642,114 @@ BLIT_ROWS = (
     'queue ready', 'commit fill+copy',
     'PASS completed bytes 16384 fill_wrong 0 copy_wrong 0 guard_changed 0',
 )
+AIR_ROWS = (
+    'start', 'fixture bytes 7536 loader 1',
+    'commit compute', 'compute 4096 wrong 0 guard_changed 0',
+    'commit private', 'private 64x64 stride 256 green 2016 black 2080 wrong 0 padding_changed 0',
+    'commit surface', 'surface 1125x2436 stride 4608 green 2016 black 2738484 wrong 0 padding_changed 0',
+    'PASS compute private surface',
+)
+# The kernel can interrupt a console write between two characters. Only join
+# the observed enter/init pair for the same process, never arbitrary log lines.
+METAL_MEMORY_LOG = re.compile(
+    r'(?<=\w)\[ *\d+\.\d+\]: /System/Library/[\w./-]+\[(?P<pid>\d+)\] ==> \(apply-protobox\)'
+    r'memorystatus_update\(enter\): pid (?P=pid), priority \d+, dirty=0x[0-9a-f]+, '
+    r'Active\(-?\d+MB [A-Z ]+\), Inactive\(-?\d+MB, [A-Z ]+\)\r?\n'
+    r'\[ *\d+\.\d+\]: memorystatus_update: init: limit on pid (?P=pid) \(-?\d+MB [A-Z ]+\) '
+    r'targeting priority\(\d+\) dirty\?=0x[0-9a-f]+ *\r?\n(?=\w)')
+METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
+                          r'([^\r\n]*)|NX769J WD armed boot=|VKTEST: start\b')
 
 
-def blit_sample():
-    return ''.join('MTLBLIT: ' + row + '\n' for row in BLIT_ROWS) + METAL_CHILD + 'spawn 0, exit status 0\n'
+def blit_sample(air=False):
+    rows = ''.join('MTLBLIT: ' + row + '\n' for row in BLIT_ROWS)
+    if air:
+        rows += ''.join('MTLAIR: ' + row + '\n' for row in AIR_ROWS)
+    return rows + METAL_CHILD + 'spawn 0, exit status 0\n'
+
+
+def metal_runs(text):
+    """Keep the launcher's wait status with the blit and optional AIR stages it ran."""
+    runs = []
+    current = None
+    for m in METAL_RECORD.finditer(METAL_MEMORY_LOG.sub('', text)):
+        if m[1] is None and m[3] is None:
+            current = None
+            continue
+        tag = m[1] or 'child'
+        line = CONTAINER_LOG.sub('', m[3] if tag == 'child' else m[2]).strip()
+        if current is None or (tag == 'MTLBLIT' and line == 'start'):
+            current = []
+            runs.append(current)
+        current.append((tag, line))
+        if tag == 'child':
+            current = None
+    return runs
+
+
+def metal_attempt(run, air):
+    expected = [('MTLBLIT', row) for row in BLIT_ROWS]
+    if air:
+        expected.extend(('MTLAIR', row) for row in AIR_ROWS)
+    expected.append(('child', 'spawn 0, exit status 0'))
+    actual = []
+    for tag, line in run:
+        if tag == 'child':
+            status = re.fullmatch(r'spawn (-?\d+), exit status (0x[0-9a-f]+|\d+)', line)
+            if status and (int(status[1]) or int(status[2], 16)):
+                detail = 'blit readback matched; ' if not air and actual == expected[:-1] else ''
+                return 'FAIL', detail + 'mtltest ' + status[0]
+        elif tag == 'MTLAIR':
+            if not air:
+                continue
+            if line.startswith('FAIL'):
+                stage = next((s for s in ('fixture', 'compute', 'render', 'private', 'surface')
+                              if line.startswith('FAIL ' + s)), 'probe')
+                return 'FAIL', 'AIR ' + stage + ' failed'
+            # LLVM versions can produce different lengths for the same fixture.
+            if re.fullmatch(r'fixture bytes [1-9]\d* loader 1', line):
+                line = AIR_ROWS[1]
+            elif line.startswith(('compute ', 'private ', 'surface ', 'fixture ')) and line not in AIR_ROWS:
+                return 'FAIL', 'unexpected AIR ' + line.split()[0] + ' result'
+        elif line.startswith('FAIL'):
+            return 'FAIL', 'blit client reported failure'
+        elif line.startswith('device ') and ' class ' in line and line != BLIT_ROWS[1]:
+            return 'FAIL', 'unexpected Metal device or class'
+        elif re.fullmatch(r'PASS completed bytes \d+ fill_wrong \d+ copy_wrong \d+ guard_changed \d+', line) and line != BLIT_ROWS[-1]:
+            return 'FAIL', 'wrong blit size, data or guards'
+        actual.append((tag, line))
+    if actual != expected:
+        missing = next((row for row in expected if row not in actual), None)
+        return 'INCOMPLETE', ('missing %s: %s' % missing if missing else 'ambiguous checkpoint order')
+    return 'PASS', ('4096 floats, private and padded IOSurface pixels, intact guards and clean exit' if air
+                    else 'A750 bridge, 16384 bytes, intact guards and clean exit')
+
+
+def metal_verdicts(text):
+    runs = metal_runs(text)
+    for air in (False, True):
+        tag = 'MTLAIR' if air else 'MTLBLIT'
+        if not any(t == tag for run in runs for t, _ in run):
+            yield 'INCOMPLETE', 'no ' + tag + ' records'
+            continue
+        results = [metal_attempt(run, air) for run in runs]
+        failure = next(((i, state, why) for target in ('FAIL', 'INCOMPLETE')
+                        for i, (state, why) in enumerate(results, 1) if state == target), None)
+        if failure:
+            i, state, why = failure
+            yield state, f'attempt {i}: {why}'
+        else:
+            yield 'PASS', f'{len(runs)} complete attempt(s); {results[-1][1]}'
 
 
 def blit_verdict(text):
-    """Require a complete board blit and its parent's wait status for every attempt."""
-    records = re.compile(r'MTLBLIT: ([^\r\n]*)|' + re.escape(METAL_CHILD) + r'([^\r\n]*)|'
-                         r'NX769J WD armed boot=|VKTEST: start\b')
-    expected = [*BLIT_ROWS, 'spawn 0, exit status 0']
-    runs = []
-    current = None
-    for m in records.finditer(text):
-        if m[1] is None and m[2] is None:
-            current = None
-            continue
-        line = CONTAINER_LOG.sub('', m[1] if m[1] is not None else m[2]).strip()
-        if current is None or line == 'start':
-            current = []
-            runs.append(current)
-        if m[2] is not None:
-            status = re.fullmatch(r'spawn (-?\d+), exit status (0x[0-9a-f]+|\d+)', line)
-            if status and (int(status[1]) or int(status[2], 16)):
-                return 'FAIL', f'attempt {len(runs)}: {status[0]}'
-            current.append(line if status else 'missing child status')
-            current = None
-        elif line.startswith('FAIL'):
-            return 'FAIL', f'attempt {len(runs)}: blit client reported failure'
-        elif line.startswith('device ') and ' class ' in line and line != BLIT_ROWS[1]:
-            return 'FAIL', f'attempt {len(runs)}: unexpected Metal device or class'
-        elif re.fullmatch(r'PASS completed bytes \d+ fill_wrong \d+ copy_wrong \d+ guard_changed \d+', line) and line != BLIT_ROWS[-1]:
-            return 'FAIL', f'attempt {len(runs)}: wrong blit size, data or guards'
-        else:
-            current.append(line if line != expected[-1] else 'missing parent')
-    if not runs:
-        return 'INCOMPLETE', 'no MTLBLIT records'
-    for number, run in enumerate(runs, 1):
-        if run != expected:
-            missing = next((row for row in expected if row not in run), None)
-            why = 'missing ' + missing if missing else 'ambiguous checkpoint order'
-            return 'INCOMPLETE', f'attempt {number}: {why}'
-    return 'PASS', f'{len(runs)} complete attempt(s); A750 bridge, 16384 bytes, intact guards and clean exit'
+    return next(metal_verdicts(text))
 
 
 def report(text, limit):
+    blit, air = metal_verdicts(text)
     sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)),
-                ('Vulkan', [': '.join(vulkan_verdict(text))]), ('Blit', [': '.join(blit_verdict(text))]),
+                ('Vulkan', [': '.join(vulkan_verdict(text))]), ('Blit', [': '.join(blit)]), ('AIR', [': '.join(air)]),
                 ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
@@ -946,6 +1006,32 @@ def selftest():
     assert blit_verdict(blit.replace('MTLBLIT: queue ready', 'MTLBLIT: queue ready\nMTLBLIT: queue ready'))[0] == 'INCOMPLETE'
     assert blit_verdict(blit.replace('status 0', 'status 0x100'))[0] == 'FAIL'
     assert blit_verdict(blit.replace(METAL_CHILD, 'MTLBLIT: '))[0] == 'INCOMPLETE'
+    air = blit_sample(air=True)
+    def air_state(text):
+        return tuple(metal_verdicts(text))[1][0]
+
+    assert air_state(blit) == 'INCOMPLETE'
+    assert air_state(air * 2) == 'PASS'
+    assert air_state(air.replace('7536', '7652')) == 'PASS'
+    interrupt = ('[   89.970309]: /System/Library/Test.framework/Agent[172] ==> (apply-protobox)'
+                 'memorystatus_update(enter): pid 172, priority 40, dirty=0x0, Active(10MB NF), Inactive(10MB, F )\n'
+                 '[   89.970550]: memorystatus_update: init: limit on pid 172 (10MB NF) targeting priority(40) dirty?=0x0 \n')
+    mixed = air.replace('NativeBridgeMetalDevice', 'NativeBridgeM' + interrupt + 'etalDevice')
+    mixed = mixed.replace('padding_changed', 'padding_c' + injected + 'hanged')
+    assert all(state == 'PASS' for state, _ in metal_verdicts(mixed.replace('\n', '\r\n')))
+    for bad in (mixed.replace('limit on pid 172', 'limit on pid 173'), mixed.replace('etalDevice', 'etalOther'),
+                mixed.replace('etalDevice', ''), mixed.replace('etalDevice', 'MTLAIR: FAIL surface\netalDevice')):
+        assert air_state(bad) != 'PASS'
+    for token in ('loader 1', '4096 wrong 0', '64x64', '2016', '2738484', '4608', 'padding_changed 0',
+                  'guard_changed 0', 'spawn 0', 'exit status 0'):
+        assert air_state(air.replace(token, token + '1') + air) == 'FAIL', token
+    for line in air.splitlines(True):
+        assert air_state(air.replace(line, '') + air) != 'PASS', line
+    for boundary in ('NX769J WD armed boot=45 feed=15', 'VKTEST: start', 'MTLAIR: start'):
+        assert air_state(air.replace('MTLAIR: commit surface', boundary + '\nMTLAIR: commit surface')) != 'PASS'
+    denied = air.split('MTLAIR: commit surface')[0] + 'MTLAIR: FAIL surface\n' + METAL_CHILD + 'spawn 0, exit status 0x100\n'
+    failed_blit, failed_air = metal_verdicts(denied + air)
+    assert failed_blit[0] == failed_air[0] == 'FAIL' and 'surface' in failed_air[1]
     print('selftest ok')
 
 

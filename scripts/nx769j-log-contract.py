@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Every line the analysis parses has to be a line the kernel prints.
+"""Check console prefixes against the kernel and the packaged GPU probes.
 
 The capture side and the analysis side share nothing but text, so a renamed log line
 breaks a verdict silently: the report prints "no NX769J GPU exec line", the milestone
 says PARTIAL, and nothing fails loudly. This walks the regular expressions of the
 analysis scripts, reduces each to the literal prefix a log line must start with, and
-requires that prefix to appear in package/. An unmatched prefix means the analysis
+requires that prefix to appear in the producer sources. An unmatched prefix means the analysis
 is waiting for a line nothing produces.
 
 Usage: nx769j-log-contract.py   |   --selftest
@@ -18,7 +18,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ANALYSIS = ["nx769j-capture-report.py", "nx769j-milestone.py", "nx769j-spmi-scan.py"]
-SOURCE_DIRS = ["package"]
+PROBES = {
+    'VKTEST: ': 'third_party/data-a-live/vktest/vktest.c',
+    'MTLBLIT: ': 'package/gpu/metal/mtlblit.m',
+    'MTLAIR: ': 'package/gpu/metal/mtlair.m',
+}
 PATTERN = re.compile(r're\.compile\(\s*r?[\'"](.+?)[\'"]\s*\)')
 # Prefixes that are fixture-only or generic; they are not a contract with the kernel.
 SKIP_PREFIX = ("", " ", "\\s")
@@ -49,12 +53,9 @@ def literal_prefix(pattern):
 
 
 def sources():
-    text = []
-    for name in SOURCE_DIRS:
-        for path in (ROOT / name).rglob("*"):
-            if path.suffix in (".c", ".cpp", ".h") and path.is_file():
-                text.append((path, path.read_text(errors="replace")))
-    return text
+    paths = [ROOT / path for path in PROBES.values()]
+    paths.extend(path for path in (ROOT / 'package').rglob('*') if path.suffix in ('.c', '.cpp', '.h'))
+    return [(path, path.read_text(errors='replace')) for path in paths if path.is_file()]
 
 
 def patterns():
@@ -104,6 +105,7 @@ def selftest():
     assert len(rows) == 2, rows
     assert literal_prefix("NX769J SHOT1 ") == "NX769J SHOT1 ", literal_prefix("NX769J SHOT1 ")
     assert literal_prefix("NX769J BATT sca(n)?") == "NX769J BATT ", literal_prefix("NX769J BATT sca(n)?")
+    assert audit([('report', 'part 3: pixels ')], [(Path('vktest.c'), 'VKTEST: part 3: pixels %08x')])[0][2] == ['vktest.c']
     print("selftest ok")
 
 
@@ -120,9 +122,12 @@ def main():
         print("no analysis patterns found")
         return 1
     rows = audit([(name, literal_prefix(pattern)) for name, pattern in found], bodies)
+    # The Metal parser has a prefix alternation, not a single literal prefix.
+    for tag, source in PROBES.items():
+        rows.extend(audit([('GPU probe', tag)], [(p, text) for p, text in bodies if p == ROOT / source]))
     missing = [row for row in rows if not row[2]]
     for origin, prefix, where in rows:
-        state = where[0] if where else "NOT PRODUCED BY package/"
+        state = where[0] if where else "NO PRODUCER"
         print("  %-22s %-34r %s" % (origin, prefix, state))
     print("patterns %d, prefixes checked %d, not produced %d" % (len(found), len(rows), len(missing)))
     return 1 if missing else 0

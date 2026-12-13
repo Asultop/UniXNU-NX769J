@@ -300,6 +300,13 @@ distinguishes surface seed changes from GPU writes. Check repeated reuse across 
 claiming compositor support. AIR loading does not exercise Apple metallib containers. The client
 list still excludes backboardd and SpringBoard. Test actual panel delivery separately.
 
+Replay a single raw capture with `python3 scripts/nx769j-milestone.py PATH/boot.cdc` or
+`python3 scripts/nx769j-capture-report.py PATH/boot.cdc`. The blit and AIR verdicts both require
+a clean `mtltest` exit. The failed control reports a matched blit readback but a nonzero child
+status and a separate AIR surface failure. An earlier blit-only image cannot pass AIR. The
+report joins the observed same-PID memory-status pair and inline container-cache text, then
+checks the exact A750 class and all counters. Keep the original capture for review.
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
