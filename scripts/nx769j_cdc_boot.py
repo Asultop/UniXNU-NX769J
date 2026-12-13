@@ -20,6 +20,9 @@ class KernelProgress:
     probe = re.compile(rb'NX769J UFS RO (begin|HC|SMMU|LUN0|unixnu|manifest|SHNGROOT|OS|SystemOS|complete|failure)'
                        rb'(?: [ -~]{1,200})?\r?$')
     integrity = re.compile(rb'NX769J UFS RO (policy|verified) (OS|SystemOS) ([ -~]{1,128})\r?$')
+    mount = re.compile(rb'apfs_log_op_with_proc:\d+: (disk\d+(?:s\d+)*) mount-complete volume ([^,\r\n]{1,100}),')
+    binding = re.compile(rb'NX769J root (?:binding (?:SystemOS|OS) dev=[\da-f]+ valid=[01]|'
+                         rb'device (?:SystemOS|OS) /dev/disk\d+(?:s\d+)*|manifest (?:SystemOS|OS) valid=[01])\r?$')
     published = re.compile(rb'NativeUfs: published (SystemOS|OS)\s*$')
     volume = re.compile(rb'NativeUfs: (SystemOS|OS) volume (' + UUID + rb') '
                         rb'(ready|not ready|still missing after \d+ s, window busy \d+)\s*$')
@@ -41,7 +44,9 @@ class KernelProgress:
         (rb'cannot mount root, errno = (\d+)\b', 'root mount failed, errno '),
         (rb'vfs_mountroot mounted; authentication pending', 'root mounted, authentication pending'),
         (rb'root authentication decision recorded', 'root authentication decision recorded'),
-        (rb'process: launchd:1 ', 'launchd PID 1 observed'),
+        (rb'(?:process: launchd:1 |\[1\(launchd\)\] check_np\(|process launchd\[1\] caught )',
+         'launchd PID 1 observed'),
+        (rb'tzinit: Last resort force_system_dataset\(\) failed: Read-only file system', 'tzinit: read-only Data'),
     )
 
     def __init__(self, report=None):
@@ -81,6 +86,11 @@ class KernelProgress:
             self._record(('ufs-ro', match[1]), match[0].rstrip().decode('ascii'))
         if match := self.integrity.search(line):
             self._record(('root-integrity', match[1], match[2]), match[0].rstrip().decode('ascii'))
+        if match := self.mount.search(line):
+            self._record(('mounted', match[1], match[2]), 'APFS mounted ' + match[1].decode('ascii') +
+                         ' ' + match[2].decode('utf-8', errors='replace'))
+        if match := self.binding.search(line):
+            self._record(('owner', match[0].rstrip()), match[0].rstrip().decode('ascii'))
         if match := self.startup.search(line):
             self._record(match[1], 'SourceStorage startup ' + match[1].decode('ascii'))
         if match := self.published.search(line):

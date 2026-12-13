@@ -121,6 +121,31 @@ SHA-256 `aacfbc5a798380ea09d9daf05d05c3845564ff3c0a34c112c9acfbf517c3f11f`.
 It acknowledged a new FEED after panic. USB 1-2.2 returned to `05c6:9008`
 15.479 seconds after the last ACK.
 
+### 24A446 mounted-device checks and PID 1
+
+Select `nx769j_ios27_root_defconfig` with the public policy files above.
+Use the same strict fileset and dual-menu checks as `ufs02`. This target
+has no writable Data. It checks the UUID and BSD device queries against the
+same unique IOMedia, walks to the matching verified block and hashes its
+protected policy and table for the owner boot manifest. This is the UniXNU
+development owner path, not Apple hardware authentication.
+
+On `ufs03` the OS mounted at 35.020654 s on `disk3s1` and SystemOS at
+35.037879 s on `disk1s1`. Both device bindings, the OS recheck and both
+manifest queries returned 1. The `shared_region` messages named PID 1
+`launchd`. The logger could not bind its socket under read-only Data.
+`tzinit: Last resort force_system_dataset() failed: Read-only file system`
+preceded `tzinit[19] exited` with status 30. This is not a desktop result.
+The observer reported the 1116 x 2480 boot framebuffer. No panel capture,
+input, CPU scaling or GPU test ran.
+
+Only `boot_a` was written after backup. Its full readback matched
+`abc050e3b07a8de78842513fdb72c3c5f2c1c67d4fa8e4b87e9ab7edf21ef164`.
+`out/ios27/ufs03/boot.cdc` has 106,546 bytes, SHA-256
+`2e474d4471dc5ae9f99735ec24f38918efc7a807d3d04b71c85b1834915855c9`.
+The observer acknowledged a fresh token after panic. USB 1-2.2 returned
+to 9008 in 15.460 s after the last ACK.
+
 ## Other device reports
 
 The following comparisons use maintainer-reported panel observations and serial captures from the UniXNU device directory. [Chinese device directory](https://unixnu.com/zh/devices/)

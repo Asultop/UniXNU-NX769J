@@ -191,7 +191,7 @@ def main():
     source = tree / 'drivers/ShengUfs'
     device = Path(os.environ.get('UNIXNU_DEVICE', tree))
     policies = device / '.cache/verified-root/policies/ios-27.0.1-24A446'
-    media = probe and os.environ.get('NX769J_VERIFIED_ROOT') == '1'
+    media = probe and (os.environ.get('XNU_SOURCE_STORAGE') == '1' or os.environ.get('NX769J_VERIFIED_ROOT') == '1')
     archive = args.output or tree / 'build/sheng-ufs/libShengUfs.a'
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=archive.parent) as temp:

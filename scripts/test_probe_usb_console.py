@@ -146,6 +146,28 @@ class BootProgressTest(unittest.TestCase):
                 stream.console(b'root authentication decision recorded\nprocess: launchd:1 so_qlimit: 0\n')
                 self.assertEqual(stream.progress.last, 'launchd PID 1 observed')
 
+    def test_userspace_requires_pid_one_not_an_exec_attempt(self):
+        stream = ObserverText()
+        stream.console(b'load_init_program: attempting to load /sbin/launchd\n[11(launchd)] check_np(\n')
+        self.assertIsNone(stream.progress.last)
+        stream.console(b'shared_region: [1(laun\r\nNX769J WD ACK cafebeef\r\nchd)] check_np(0x1)\n')
+        self.assertEqual(stream.progress.last, 'launchd PID 1 observed')
+        stream.console(b'tzinit: Last resort force_system_dataset() failed: Read-only file system\n')
+        self.assertEqual(stream.progress.last, 'tzinit: read-only Data')
+
+    def test_apfs_mount_and_binding_do_not_imply_launch(self):
+        first = 'apfs_log_op_with_proc:3279: disk3s1 mount-complete volume Rave24A446.D94OS, requested by: kernel_task'
+        events = ['NX769J root binding OS dev=1000005 valid=1', 'NX769J root device SystemOS /dev/disk1s1',
+                  'NX769J root binding SystemOS dev=1000001 valid=0', 'NX769J root manifest OS valid=1',
+                  'NX769J root manifest SystemOS valid=1']
+        raw = ''.join(f'[ 34.9]: {line}\n{line}\r\n' for line in [first, *events]).encode()
+        raw = raw.replace(b'mount-complete', b'mount-\r\nNX769J WD ACK 1234abcd\r\ncomplete')
+        for size in (1, 31, len(raw)):
+            stream = ObserverText()
+            for i in range(0, len(raw), size):
+                stream.console(raw[i:i + size])
+            self.assertEqual(list(stream.progress.events.values()), ['APFS mounted disk3s1 Rave24A446.D94OS', *events])
+
     def test_only_ready_os_can_conflict_with_requested_media(self):
         os = b'97A3EB1A-5218-4936-BC85-9574EC2C8CC9'
         target = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'

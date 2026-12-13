@@ -46,6 +46,7 @@ class NativeUfsBlock : public IOBlockStorageDevice {
     bool online = false;
 public:
     bool prepare(unsigned i);
+    bool authenticates(unsigned i, uint8_t *digest) const;
     bool start(IOService *provider) override;
     void free() override;
     IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -112,8 +113,28 @@ bool NativeUfsBlock::prepare(unsigned i)
     return true;
 }
 
+static NativeUfsBlock *nxPublished[2];
+
+bool NativeUfsBlock::authenticates(unsigned i, uint8_t *digest) const
+{
+    if (!online || !envelope || !verified.hashes || i >= 2 || window != &layout.window[i] ||
+        verified.image_bytes != window->size || memcmp(verified.volume_uuid, nxRootUuid[i], 16)) return false;
+    if (digest) {
+        const size_t length = VR_HEADER_BYTES + VR_SIGNATURE_BYTES + verified.block_count * 32;
+        if (length > allocation) return false;
+        SHA384_CTX context;
+        SHA384_Init(&context);
+        SHA384_Update(&context, reinterpret_cast<const void *>(envelope), length);
+        SHA384_Final(digest, &context);
+    }
+    return true;
+}
+
+#include "Nx769jRootBinding.h"
+
 void NativeUfsBlock::free()
 {
+    for (auto &block : nxPublished) if (block == this) block = nullptr;
     if (envelope) kmem_free(kernel_map, envelope, allocation);
     IOBlockStorageDevice::free();
 }
@@ -131,7 +152,10 @@ bool NativeUfsBlock::start(IOService *provider)
     OSSafeReleaseNULL(type);
     OSSafeReleaseNULL(protocol);
     if (!ok) return false;
+    unsigned index = window == &layout.window[0] ? 0 : 1;
+    if (nxPublished[index] || window != &layout.window[index]) return false;
     online = true;
+    nxPublished[index] = this;
     registerService();
     return true;
 }
