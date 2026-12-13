@@ -63,7 +63,7 @@ after each change to the firmware.
 ### Build and check the image locally
 
 1. Build the [native kernel](../README.md#ios-2701-kernel-diagnostics).
-   From the UniXNU checkout, run `./unixnu payload -D "$D" --os "$P"
+   From the UniXNU checkout, run `./unixnu payload -D "$D"
    --trust-cache "$TRUST_CACHE" --unique-chip-id "$PLATFORM_SEED"` with the
    D94AP bundle and the private board seed. Keep `payload.img`, `payload.json`
    and `kernel.json` from the same build. The diagnostic menu excludes Data.
@@ -71,12 +71,13 @@ after each change to the firmware.
    "$LLVM_BIN" --libfdt "$LIBFDT" --out "$ENTRY"`. Build the menu with
    `UNIXNU_EDK2="$EDK2" bash firmware/menu/build-selector.sh --power-on
    "$UNIXNU" "$UEFI/Binaries/nx769j"` and the board FD with
-   `NX769J_POWER_ON_MENU=1`. Use the normal DXE driver and the `High_RAM`
+   `NX769J_POWER_ON_MENU=1` and the [staged observer](EARLY-CDC.md#build-the-loader).
+   Use the normal DXE driver and the `High_RAM`
    descriptor. The recovery FD cannot publish this volume.
 3. From the device repository, use Python 3.11 or later with `pyfatfs`
    (tested with 1.1.0). Supply the pinned Android kernel backup, BootShim,
    transport DTB, captured ABL FDT and an unused output path. `$WORK` is
-   the profile's `out/nx769j/ios-27.0.1-24A446/nx769j_ios27` directory.
+   the standalone `out/nx769j/ios-27.0.1-24A446/nx769j_ios27_native` directory.
 
 ```sh
 python3 scripts/build-power-on-image.py \
@@ -113,8 +114,10 @@ last sector, rejected reads past it and rejected writes. With the diagnostic
 menu, DarwinBoot validated its inputs and reached the boot services exit.
 The Android fixture checked the restored header, registers, FDT and initrd.
 
-No handset was written for this test. Actual ABL decompression, menu input,
-Android boot completion and the 24A446 CDC marker remain device checkpoints.
+The two hashes above belong to host fixtures. A later [observer image](EARLY-CDC.md#phone-evidence)
+booted through ABL and reached both the DarwinBoot and XNU CDC markers on
+NX769J. Its 3 MiB FD has 2200312 bytes free in `FVMAIN_COMPACT`. Physical
+menu input and Android boot completion remain unverified for this image.
 No storage, iOS display, touch or GPU result from 20F66 qualifies 24A446.
 
 ## Android entry from dedicated recovery

@@ -26,10 +26,12 @@ firmware and partition policy. Shared code lives in
 ## iOS 27.0.1 kernel diagnostics
 
 The [D94AP profile](os-profiles/ios-27.0.1-24A446/profile.toml) builds a
-single-core diagnostic kernel with early CDC. Storage and Adreno are disabled.
-The 88-patch build linked DEVELOPMENT and RELEASE LTO on macOS. The strict
-fileset match still has 15 unresolved references. The native image omits the
-IPSW drivers and cannot demonstrate a boot to SpringBoard.
+single-core diagnostic kernel. The [early USB console](docs/EARLY-CDC.md)
+runs on CPU1 after ExitBootServices. On NX769J, CPU0 reached the XNU
+bootstrap thread, passed corecrypto POST and stopped in `trust_cache_init`
+with `image4 interface not available`. Both watchdog leases and explicit
+CDC-EDL returned the phone to 9008. The standalone kernel omits the IPSW
+drivers. Storage and Adreno are disabled. No 24A446 user space has booted.
 
 The [normal power-on menu](docs/UEFI-FIRMWARE.md#normal-boot-volume) reads
 a 128 MiB FAT32 volume in RAM. The complete Android v4 image still occupies
@@ -46,10 +48,27 @@ P=ios-27.0.1-24A446
 mkdir -p "profiles/os/$P"
 cp -R "$D/os-profiles/$P/." "profiles/os/$P/"
 ./unixnu fetch -D "$D" --os "$P"
-./unixnu defconfig nx769j_ios27_defconfig -D "$D" --os "$P"
-./unixnu status --json -D "$D" --os "$P"
-./unixnu tree -D "$D" --os "$P"
-./unixnu build kernel --skip-prelink -D "$D" --os "$P"
+./unixnu defconfig nx769j_ios27_native_defconfig -D "$D"
+./unixnu status --json -D "$D"
+./unixnu tree -D "$D"
+./unixnu build kernel --skip-prelink -D "$D"
+```
+
+Keep `--os` off the following `payload` command too. An explicit OS selects
+`nx769j_ios27_defconfig` again. That target uses chained fixups for a fileset.
+The standalone `MH_EXECUTE` uses threaded starts and the sealed `.unstripped`
+file. Follow the [firmware and capture procedure](docs/EARLY-CDC.md) to
+pair this kernel with DarwinBoot.
+
+For the separate strict fileset build, use the decompressed D94AP kernelcache.
+Check the current `kernel.json` and `kernel.failed.json` before packaging.
+A failed run can leave an older `kernel.macho` in the same directory.
+
+```sh
+./unixnu defconfig nx769j_ios27_defconfig -D "$D"
+./unixnu status --json -D "$D"
+./unixnu tree -D "$D"
+./unixnu build kernel -D "$D" --kernelcache "$D94AP_KERNELCACHE"
 ```
 
 ## iOS 16.5 fallback status
