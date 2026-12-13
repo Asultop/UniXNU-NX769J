@@ -178,6 +178,41 @@ The local capture directory is `out/gpu-hardware-20261213/`. `boot.cdc` contains
   Two injected key edges preceded the HID open. Three key sampling faults and a 1,172 ms worst
   interval need investigation. The battery scan found no consistent voltage pair in 180 peripherals.
 
+## NX769J Vulkan readback on 20F66 (2026-12-13)
+
+`GpuPublish.cpp` disables write combining for native system BOs before attaching the submitter.
+Only `nx769j-gpu-wc=1` opts in. `nx769j-gpu-diag=1` reports cache operations and the first
+stalled fence. `nx769j-gpu-ccu=0` omits both CCU invalidations for comparison only.
+
+The WC comparison held the kernel (`f3fdff1838d9d729f2cd16b8e774f84b0fdb4512ebc6befded745b375ec77082`),
+CCU=1, PMGR=4, TTBR=2, Turnip, client and RAM OwnerData fixed. Run
+`python scripts/nx769j-capture-report.py out/cdc-wd-20261213/<run>/boot.cdc` on each local capture.
+
+| Run | Transfer (4,100 words) | Image clear / compute | Triangle | RPTR/WPTR | VM created/closed |
+| --- | --- | --- | --- | --- | --- |
+| `vk-wc/wc0-repeat` | correct, guards intact | 4,096 / 4,096 correct | 2,016 green, 2,080 black | `1c3/1c3` | 3/3 |
+| `vk-wc/wc1` | correct, 144 guard words changed | 4,096 / 4,096 correct | fence 10 timeout | `1a4/1c3` | 3/2 |
+
+WC=1 first changed byte 21,952 from `a5a5a5a5` to zero. Both IB remaining counts were zero.
+The `0x584`-byte IB head was unavailable (`e00002c7`). The ring pointer does not identify a
+failing instruction. Earlier CCU comparisons both failed at fence 7. These runs establish a
+working BO policy for the probe, not the cache attributes of every mapping.
+
+`vk-default/auto` repeated all five stages without a WC argument. The driver reported
+`wc-enabled 0 system-wc 0`, 7 waits, 0 timeouts, 2/2 clients, 3/3 VMs and 110 maintenance calls
+covering 60,992 KiB. The old diagnostic library lookup failed with errno 2; the real client
+opened the bundle library successfully. No Metal client or display-compositor test ran.
+
+| Local artifact | SHA-256 |
+| --- | --- |
+| `vk-default/kernel.macho` | `cd570dc103f6a302a8a11d2561f07646c614200aadae04ee1de91e574b4d673e` |
+| `vk-default/auto/boot.img` and full `boot_a` readback | `0d10086cf288101b221e92e91f9aadffadc3ca40ba3d116d8ea4ffda37e47866` |
+| `vk-default/auto/boot.cdc` | `6b6f6e97f99af4d93917a955daa3f412199a2dffbac7ed96ff6edaaef051b8a6` |
+
+Following [UniXNU's GPU guide](https://github.com/UniXNU/LLM-Docs/blob/f4385a3a222e8a4018b65b0d0b40a9aeddc87959/en/m2v/GPU_DEVELOPMENT_GUIDE.md),
+measure client readback, IOSurface output and panel delivery separately. Do not transfer sheng
+clock or frame-rate targets to this board.
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.

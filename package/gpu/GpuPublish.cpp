@@ -37,6 +37,15 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit
 extern "C" IOReturn native_adreno_new_user_client(IOService *, task_t, void *, UInt32, OSDictionary *, IOUserClient **,
     unsigned);
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed);
+extern "C" volatile uint32_t native_adreno_cp_aperture[4];
+extern "C" volatile uint32_t native_adreno_cp_check[6];
+extern "C" volatile uint32_t native_adreno_table_switches[8];
+extern "C" volatile uint32_t native_adreno_wc_enabled, native_adreno_owned_coherent;
+extern "C" volatile uint32_t native_adreno_io_coherent, native_adreno_diag;
+extern "C" volatile uint32_t native_adreno_coherence[8], native_adreno_wc_audit[6];
+extern "C" volatile uint32_t native_adreno_wc_distrusted;
+extern "C" volatile uint32_t native_adreno_fence_wait[8], native_adreno_submit_ibs[4];
+extern "C" volatile uint64_t native_adreno_maint_phase[8][2];
 
 // Apple's base of every GPU accelerator, as iOS 16's Metal discovery matches it. Empty: Metal only reads its properties
 // and opens it; the opens are served by the subclass.
@@ -196,6 +205,16 @@ publish()
 		say("publish: no GPU VM or ring");
 		return false;
 	}
+	/* This must precede the board's CP probe and every client allocation: BO cache
+	 * attributes are captured at creation, so a later toggle does not convert them. */
+	// The 20F66 A750 probe loses guard words and can stall at the draw fence
+	// with WC system BOs. Keep the maintained path unless explicitly testing WC.
+	unsigned wc = 0, diag = 0;
+	PE_parse_boot_argn("nx769j-gpu-wc", &wc, sizeof(wc));
+	PE_parse_boot_argn("nx769j-gpu-diag", &diag, sizeof(diag));
+	native_adreno_wc_enabled = wc == 1;
+	native_adreno_diag = diag == 1;
+	say("cache policy: native BO write-combine %u", unsigned(native_adreno_wc_enabled));
 	const IOReturn attached = gSubmit.attach(vm, ring);
 	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
 	const unsigned ias = NativeAdrenoGpuContextInputBits();
@@ -236,6 +255,54 @@ publish()
 	return true;
 }
 
+namespace {
+// Share only a completed, immutable snapshot with the CDC heartbeat. No MMIO,
+// VM walks or printing from the pinned driver's submission gate.
+struct FirstStall {
+	uint32_t state[2 + NativeAdrenoRingStallWords], fault[4], handles[4], ib[32];
+	IOReturn result;
+};
+FirstStall gStall;
+enum : unsigned { Empty, Writing, Ready, Reported };
+unsigned gStallState;
+
+void reportFirstStall()
+{
+	unsigned expected = Ready;
+	if (!__atomic_compare_exchange_n(&gStallState, &expected, Reported, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return;
+	const auto &s = gStall;
+	const uint32_t *r = s.state + 2; // NativeAdrenoRing::stallState register order
+	printf("NX769J GPU first stall fence %u waits %u rptr/wptr %x/%x BR ib1 %08x%08x left %x BV rptr %x ib1-lo %08x left %x\n",
+	    s.state[0], s.state[1], r[8], r[9], r[11], r[10], r[12], r[16], r[17], r[18]);
+	printf("NX769J GPU stall SMMU fsr %x far %08x%08x syn %x handles next/br/bv/bv2 %x/%x/%x/%x\n",
+	    s.fault[0], s.fault[2], s.fault[1], s.fault[3], s.handles[0], s.handles[1], s.handles[2], s.handles[3]);
+	const uint32_t *ib = s.ib;
+	printf("NX769J GPU IB fence %u iova %08x%08x bytes %x head %s status %x\n",
+	    ib[0], ib[2], ib[1], ib[3], s.result ? "unavailable" : "sampled", unsigned(s.result));
+	if (s.result) return;
+	// One printf per row avoids interleaved per-word CDC copies. Never expose padding past the IB.
+	for (unsigned i = 0; i + 4 <= 28 && i + 4 <= ib[3] / 4; i += 4)
+		printf("NX769J GPU IB head %u: %08x %08x %08x %08x\n", i, ib[i+4], ib[i+5], ib[i+6], ib[i+7]);
+}
+} // namespace
+
+extern "C" void nx769j_gpu_first_stall(const volatile uint32_t *state, const volatile uint32_t *memory,
+    const volatile uint32_t *ib, IOReturn result)
+{
+	unsigned expected = Empty;
+	if (!__atomic_compare_exchange_n(&gStallState, &expected, Writing, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+		return;
+	for (unsigned i = 0; i < 2 + NativeAdrenoRingStallWords; ++i) gStall.state[i] = state[i];
+	for (unsigned i = 0; i < 4; ++i) {
+		gStall.fault[i] = memory[i];
+		gStall.handles[i] = memory[55 + i];
+	}
+	if (ib) for (unsigned i = 0; i < (result ? 4u : 32u); ++i) gStall.ib[i] = ib[i];
+	gStall.result = result;
+	__atomic_store_n(&gStallState, Ready, __ATOMIC_RELEASE);
+}
+
 void
 publishReport()
 {
@@ -244,5 +311,41 @@ publishReport()
 	char text[96];
 	snprintf(text, sizeof(text), "clients opened %u closed %u", opened, closed);
 	printf("NX769J GPU %s\n", text);
+	/* The catalog's bounded CP-switch probe creates, submits on, reads back and frees one process VM.
+	 * Expose its existing result even when no userspace client was discovered by launchd. */
+	printf("NX769J GPU VM aperture %u/%08x cp %08x mode %u steps %08x/%08x/%08x/%08x/%08x fence %u vms %u/%u live %u peak %u switches cp/cpu %u/%u\n",
+	    unsigned(native_adreno_cp_aperture[0]), unsigned(native_adreno_cp_aperture[1]),
+	    unsigned(native_adreno_cp_aperture[2]), unsigned(native_adreno_cp_aperture[3]),
+	    unsigned(native_adreno_cp_check[0]), unsigned(native_adreno_cp_check[1]),
+	    unsigned(native_adreno_cp_check[2]), unsigned(native_adreno_cp_check[3]),
+	    unsigned(native_adreno_cp_check[4]), unsigned(native_adreno_cp_check[5]),
+	    unsigned(native_adreno_table_switches[2]), unsigned(native_adreno_table_switches[3]),
+	    unsigned(native_adreno_table_switches[4]), unsigned(native_adreno_table_switches[5]),
+	    unsigned(native_adreno_table_switches[0]), unsigned(native_adreno_table_switches[1]));
+	if (!native_adreno_diag) return;
+	const auto &phase = native_adreno_maint_phase[NativeAdrenoPhaseSubmit];
+	printf("NX769J GPU diagnostics wc-enabled %u system-wc %u owned/io %u/%u submit maintenance calls %llu KiB %llu reasserted %u distrusted %u\n",
+	    unsigned(native_adreno_wc_enabled), unsigned(NativeAdrenoUserClient::systemWriteCombined()),
+	    unsigned(native_adreno_owned_coherent), unsigned(native_adreno_io_coherent),
+	    (unsigned long long)phase[0], (unsigned long long)phase[1],
+	    unsigned(native_adreno_wc_audit[5]), unsigned(native_adreno_wc_distrusted));
+	if (native_adreno_line_audit)
+		printf("NX769J GPU WC audit count %u lines %u dirty %u stale %u error %x\n",
+		    native_adreno_wc_audit[0], native_adreno_wc_audit[1], native_adreno_wc_audit[2],
+		    native_adreno_wc_audit[3], native_adreno_wc_audit[4]);
+	else printf("NX769J GPU WC audit unavailable\n");
+	if (native_adreno_dram_read32 && native_adreno_cached_read32)
+		printf("NX769J GPU coherence samples %u cached/before/after %08x/%08x/%08x mismatches %u\n",
+		    native_adreno_coherence[0], native_adreno_coherence[1], native_adreno_coherence[2],
+		    native_adreno_coherence[3], native_adreno_coherence[4]);
+	else printf("NX769J GPU coherence unavailable\n");
+	printf("NX769J GPU fence waits calls %u timeouts %u fence %u observed %u issued/completed %u/%u unowned %u refused %u\n",
+	    unsigned(native_adreno_fence_wait[0]), unsigned(native_adreno_fence_wait[1]),
+	    unsigned(native_adreno_fence_wait[2]), unsigned(native_adreno_fence_wait[3]),
+	    unsigned(native_adreno_fence_wait[4]), unsigned(native_adreno_fence_wait[5]),
+	    unsigned(native_adreno_fence_wait[6]), unsigned(native_adreno_fence_wait[7]));
+	printf("NX769J GPU submits calls %u IBs %u max %u over16 %u\n",
+	    native_adreno_submit_ibs[0], native_adreno_submit_ibs[1], native_adreno_submit_ibs[2], native_adreno_submit_ibs[3]);
+	reportFirstStall();
 }
 } // namespace nx769j_gpu

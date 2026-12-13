@@ -1,0 +1,55 @@
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -50,4 +50,8 @@
+     for(unsigned i=0;i<16;++i)slot[1+i]=words[i];
+ }
++/* Keep the status with the circular IB log. System BOs have no permanent kernel mapping. */
++static IOReturn nx769j_ib_result[4];
++extern "C" void nx769j_gpu_first_stall(const volatile uint32_t *,const volatile uint32_t *,
++    const volatile uint32_t *,IOReturn);
+ static uint32_t stall_fence,stall_timeouts,stall_stage;   /* stage: 0 none yet, 1 write pointer given again, 2 translations dropped, 3 bus drained */
+ static uint64_t stall_began_us,stall_last_us;   /* the fence's first and latest timed-out wait */
+@@ -488,12 +492,10 @@
+         if(earlier.active && earlier.queue==queue) {index=earlier.ring;break;}
+     NativeAdrenoRing *const target=ring(index);
+-    {
+-        const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28];
+-        (void)vm_->peekWords(buffers[0].iova,head,28);
+-        native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
+-        native_adreno_ib_log[slot][2]=(uint32_t)(buffers[0].iova>>32);native_adreno_ib_log[slot][3]=(uint32_t)buffers[0].bytes;
+-        for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
+-        native_adreno_ib_log_count=native_adreno_ib_log_count+1;
+-    }
++    /* Sample before dispatch. Publish only a successful submit's actual fence, even
++     * when a VM switch, retry or a second ring changes the next sequence number. */
++    const uint32_t ib_slot=native_adreno_ib_log_count&3;
++    uint32_t head[28]={};
++    const size_t sample_words=buffers[0].bytes/4;
++    const IOReturn ib_status=vm_->peekWords(buffers[0].iova,head,sample_words<28?sample_words:28);
+     target->useContext(ring(0)->context());
+     status=useVm(vm,clock,index);
+@@ -523,4 +525,10 @@
+         return status==kIOReturnNoResources?kIOReturnBusy:status;
+     }
++    nx769j_ib_result[ib_slot]=ib_status;
++    volatile uint32_t *const record=native_adreno_ib_log[ib_slot];
++    record[0]=value;record[1]=(uint32_t)buffers[0].iova;
++    record[2]=(uint32_t)(buffers[0].iova>>32);record[3]=(uint32_t)buffers[0].bytes;
++    for(unsigned i=0;i<28;++i)record[4+i]=ib_status?0:head[i];
++    native_adreno_ib_log_count=native_adreno_ib_log_count+1;
+     for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
+     job->count=handle_count;job->fence=value;job->queue=queue;job->active=true;job->vm_next=vm_->nextHandle();job->vm=vm;
+@@ -651,4 +659,13 @@
+     native_adreno_stall[1]=stall_timeouts;
+     native_adreno_stall[0]=next;
++    if(native_adreno_diag) {
++        /* The submit gate still owns the snapshots here. Do not sample a later job with the same slot. */
++        const volatile uint32_t *ib_record=nullptr;
++        IOReturn result=kIOReturnNotFound;
++        for(unsigned i=0;i<4;++i)if(native_adreno_ib_log[i][0]==next) {
++            ib_record=native_adreno_ib_log[i];result=nx769j_ib_result[i];break;
++        }
++        nx769j_gpu_first_stall(native_adreno_stall,native_adreno_stall_mem,ib_record,result);
++    }
+ }
+ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *clock,

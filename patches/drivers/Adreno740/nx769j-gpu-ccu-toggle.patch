@@ -1,0 +1,39 @@
+diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
+index 9847ef9..bfb445d 100644
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -3,6 +3,7 @@
+ #include "AdrenoPM4.h"
+ #include "NativeAdrenoPreempt.h"
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ 
+ /* Values are taken from the pinned Linux source, not guessed:
+  * drivers/gpu/drm/msm/registers/adreno/a6xx.xml (register offsets), and
+@@ -278,9 +279,14 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
+ }
+ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield)
+ {
++    /* The A750 command stream can stop before its first framed fence retires. Keep the production sequence by default and
++     * let one boot argument remove only the two CCU invalidate packets, so a device run can separate their effect from the
++     * rest of the context framing without changing clocks, firmware or memory mappings. */
++    unsigned ccu=1;
++    PE_parse_boot_argn("nx769j-gpu-ccu",&ccu,sizeof(ccu));
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+     uint32_t words[RingFramedFenceWords+RingStampWords+RingYieldWords]={0};
+-    const uint32_t total=RingFramedFenceWords+(stamps_?RingStampWords:0)+(yield?RingYieldWords:0);
++    const uint32_t total=RingFramedFenceWords-(ccu?0:4)+(stamps_?RingStampWords:0)+(yield?RingYieldWords:0);
+     if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success)return poison();
+     words[1]=seqno;
+     /* The timestamp goes to +4 (msm_rbmemptrs.fence), where wait() reads it; +0 is the CP's RPTR shadow. */
+@@ -292,8 +298,8 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
+     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
+     size_t n=packet(words,2,RingThreadControl,&br,1);
+     if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true);
+-    if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
+-    if(n)n=packet(words,n,RingFenceOpcode,&color,1);
++    if(n && ccu)n=packet(words,n,RingFenceOpcode,&depth,1);
++    if(n && ccu)n=packet(words,n,RingFenceOpcode,&color,1);
+     if(n)n=packet(words,n,RingThreadControl,&bvThread,1);
+     if(n)n=packet(words,n,RingFenceOpcode,bvWrite,4);
+     if(n)n=packet(words,n,RingThreadControl,&br,1);
