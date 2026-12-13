@@ -13,8 +13,15 @@
 // raises at once, lowers after four low samples, and keeps 75 % of the cap for a second after a touch.
 #include <stdint.h>
 #include <stddef.h>
+#ifdef NX769J_DVFS_HOST_TEST
+static inline void afterSensorRead() {}
+static inline void afterEpssWrite() {}
+#else
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+static inline void afterSensorRead() { __asm__ volatile("dmb oshld" ::: "memory"); }
+static inline void afterEpssWrite() { __builtin_arm_dsb(0xf); }
+#endif
 #include "SmpState.h"
 #include "Tsens.h"
 
@@ -27,6 +34,8 @@ uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
+thread_t current_thread(void);
+kern_return_t thread_terminate(thread_t thread);
 void nx769j_dvfs_start(void);
 void nx769j_dvfs_touch(void);
 void nx769j_dvfs_report(void);
@@ -76,7 +85,7 @@ void sampleThermal(unsigned tick)
 		Stats &s = stats[id];
 		auto read = [](unsigned offset) {
 			const uint32_t word = gTm[offset / 4];
-			__asm__ volatile("dmb oshld" ::: "memory");
+			afterSensorRead();
 			return word;
 		};
 		const int t = gTm ? ts::hottest(id, read, s.retries) : ts::Missing;
@@ -101,6 +110,11 @@ void scan(unsigned id)
 {
 	Domain &d = gDomain[id];
 	d.regs = reinterpret_cast<volatile uint32_t *>(ml_io_map(kEpss + id * 0x1000ull, 0x1000));
+	if (!d.regs) {
+		d.why = "unmapped";
+		printf("NX769J DVFS d%u unavailable: EPSS mapping failed\n", id);
+		return;
+	}
 	d.why = "ok";
 	if (!(rd(d.regs, 0) & 1)) {
 		d.why = "disabled";
@@ -151,7 +165,7 @@ bool request(unsigned id, unsigned row)
 	for (unsigned c = 0; c < regs; c++) {
 		d.regs[(0x320 + c * 4) / 4] = d.index[row];
 	}
-	__builtin_arm_dsb(0xf);
+	afterEpssWrite();
 	for (unsigned c = 0; c < regs; c++) {
 		if (rd(d.regs, 0x320 + c * 4) != d.index[row]) {
 			d.usable = false;
@@ -172,6 +186,24 @@ unsigned row_for(const Domain &d, uint64_t khz)
 		}
 	}
 	return d.rows - 1;
+}
+
+// A late CPU must not block bsd_init. Retry only outstanding domains, including
+// when the topology changed between two requests. Readback errors disable a domain.
+bool applyFixed()
+{
+	for (unsigned id = 0; id < kDomains; ++id) {
+		const Domain &d = gDomain[id];
+		if (!d.usable || d.requests) continue;
+		if (!request(id, d.rows - 1) && d.usable) return false;
+	}
+	return true;
+}
+
+void deferredFixed(void *, wait_result_t)
+{
+	while (!applyFixed()) IOSleep(250);
+	thread_terminate(current_thread());
 }
 
 void governor(void *, wait_result_t)
@@ -273,23 +305,25 @@ nx769j_dvfs_start(void)
 		nx769j_smp_report();
 	}
 	volatile uint8_t *fuse = reinterpret_cast<volatile uint8_t *>(ml_io_map(kQfprom, 0x2000));
-	gSpeedBinByte = fuse[0x9b];
+	if (fuse) gSpeedBinByte = fuse[0x9b];
 	for (unsigned id = 0; id < kDomains; id++) {
 		scan(id);
 	}
 	nx769j_dvfs_report();
 	if (gMode == 2) {
-		for (unsigned id = 0; id < kDomains; id++) {
-			request(id, gDomain[id].rows ? gDomain[id].rows - 1 : 0);
-		}
+		if (applyFixed() || !armcpu_smp_requested) return;
 	} else if (gMode == 1) {
 		PE_parse_boot_argn("nx769j-tsens", &gThermalMode, sizeof(gThermalMode));
 		if (gThermalMode > 2) gThermalMode = 0;
-		thread_t thread;
-		if (kernel_thread_start(governor, nullptr, &thread) == KERN_SUCCESS) {
-			thread_deallocate(thread);
-			gRunning = true;
-		}
+	} else {
+		return;
+	}
+	thread_t thread;
+	if (kernel_thread_start(gMode == 1 ? governor : deferredFixed, nullptr, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+		gRunning = gMode == 1;
+	} else {
+		printf("NX769J DVFS mode %u worker unavailable\n", gMode);
 	}
 }
 

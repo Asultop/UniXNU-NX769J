@@ -13,6 +13,7 @@
 extern "C" {
 extern unsigned int processor_count;
 extern volatile uint32_t armcpu_smp_running, armcpu_boot_mpidr;
+extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
 }
 
 // PSCI AFFINITY_INFO (SMC64), lowest_affinity_level = 0. Keep negative
@@ -28,6 +29,15 @@ static int32_t affinityInfo(uint32_t mpidr)
 	return static_cast<int32_t>(x0);
 }
 
+// ArmCpu increments core_sgi for both SGI 0 and the software-pended IPI SPIs.
+// Sample only the driver's RAM counters. No GIC reads or synthetic interrupts.
+static void reportInterrupts(const char *kind, const volatile uint32_t *counts)
+{
+	static_assert(nx769j_smp::Cpus == 8, "eight logical CPU counters");
+	printf("NX769J IRQ %s %u %u %u %u %u %u %u %u\n", kind,
+	    counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7]);
+}
+
 void
 nx769j_smp_report(void)
 {
@@ -40,6 +50,8 @@ nx769j_smp_report(void)
 		    armcpu_smp_fail[i]);
 	}
 	printf("NX769J SMP %s\n", text);
+	reportInterrupts("timer", armcpu_core_timer);
+	reportInterrupts("ipi", armcpu_core_sgi);
 	if (nx769j_smp::ready()) return;
 	unsigned probe = 0;
 	PE_parse_boot_argn("nx769j-psci", &probe, sizeof(probe));

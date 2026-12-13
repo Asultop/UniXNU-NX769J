@@ -17,7 +17,7 @@ title = "UniXNU - iOS 16.5"
 type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
-args = "-v debug=0x8 nx769j-cdc=1 nx769j-pmgr=1 nx769j-panic-edl=1 native-ufs-root=1 native-ufs-diagnostics=1 sheng-aks=1 nx769j-keybag-io=1 -apfs_shared_datavolume data-persist=2 nx769j-data-init=1 smp=1 armcpu-spi-ipi=1 sweetfb_noconsole=1 nx769j-touch=1"
+args = "-v debug=0x8 nx769j-cdc=1 nx769j-pmgr=1 nx769j-panic-edl=1 native-ufs-root=1 native-ufs-diagnostics=1 sheng-aks=1 nx769j-keybag-io=1 -apfs_shared_datavolume data-persist=2 nx769j-data-init=1 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 sweetfb_noconsole=1 nx769j-touch=1"
 
 [[entry]]
 id = "android"

@@ -15,7 +15,7 @@
   | `nx769j-dvfs` | Behaviour |
   |---|---|
   | `1` (default) | Governor |
-  | `2` | Request the highest non-boost row once if SMP is ready at startup |
+  | `2` | Request the highest non-boost row after SMP is ready; a worker defers a late vote without blocking `bsd_init` |
   | `0` | Report only |
 
   The heartbeat prints one line per domain. The same line carries the GPU speed-bin fuse (qfprom `0x221c2000 + 0x9b`, bits 6:4).
@@ -78,3 +78,22 @@ board.dtb nx769j-stock.dtb android-abl.dtb` from the device repository. Use `dtc
 pinned SoC include directory for `board.dtb`. Record five `NX769J TSENS` rows per sample
 interval next to the EPSS requests. Verify the policy with synthetic inputs before enabling
 limits. Ordinary operating temperatures alone cannot verify thermal throttling.
+
+## NX769J IPI startup
+
+The normal `power-on.toml` and the OwnerData diagnostic menu pass `smp=1`,
+`armcpu-spi-ipi=1` and `armcpu-self-ipi=1`. The SPI switch selects the board's
+software-pended SPI delivery path. On this NX769J, it was not sufficient by
+itself: all seven secondaries reached step 7 and all eight timers
+advanced, but every received-IPI counter stayed at zero. The ArmCpu component's
+`armcpu-self-ipi=1` sends each core an initial signal from `initCPU`, allowing
+XNU to clear `SIGPdisabled`. After enabling it, all eight receive counters
+increased on every 15-second device heartbeat. `SmpReport.cpp` prints the
+per-core timer and IPI receive counters; these are cumulative driver counts,
+not a scheduler-affinity or sleep/wake test.
+
+Run the governor fixture from the repository root on macOS with
+`SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" python3 package/cpu/tests/test_dvfs_smp.py /usr/bin/clang++`.
+It runs the production governor against simulated EPSS and XNU calls, including
+late startup, temporary CPU loss and invalid thermal samples. The target still
+uses ARM memory barriers. See [the matched boots](../../docs/SM8650-BRINGUP.md).
