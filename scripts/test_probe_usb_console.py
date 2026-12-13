@@ -81,6 +81,24 @@ class BootProgressTest(unittest.TestCase):
         self.assertEqual(rows[0][1], 'PARTIAL')
         self.assertEqual([row[2] for row in rows if row[0] == 'DarwinBoot'], fields)
 
+    def test_gop_and_key_samples_are_separate_from_swap_and_hid_delivery(self):
+        lines = [b'NX769J GOP mapping=1 1116x2480 row=4464 bytes=11070720 scale=3',
+                 b'NX769J GOP registered=1', b'NX769J GOP disp0 match=1 attach=1 start=1',
+                 b'NX769J KEYS polls 125 events 0 faults 0 worst 44 ms down 0 pon 00 gpio 01',
+                 b'NX769J KEYS volume up down ts 42 callback no']
+        messages = []
+        stream = ObserverText(messages.append)
+        raw = b''.join(b'[   4.020]: ' + line + b'\r\n' for line in lines) * 2
+        for byte in raw.replace(b'volu', b'vo\r\nNX769J WD ACK 0123abcd\r\nlu'):
+            stream.console(bytes([byte]))
+        self.assertEqual(messages, ['XNU: ' + line.decode() for line in lines])
+        stream.console(b'NX769J GOP swap valid=0 reason=4\nNX769J GOP swap valid=1 reason=0\n'
+                       b'NX769J GOP cpu-copy=1 bytes=11070720\nNX769J GOP cpu-copy=2 bytes=11070720\n'
+                       b'NX769J GOP retired=1 copies=1 blanks=0 errors=0\n')
+        self.assertEqual(len(messages), len(lines) + 4)
+        self.assertIn('retired=1', stream.progress.last)
+        self.assertFalse(stream.failure or stream.progress.ui_loop)
+
     def test_fileset_progress_separates_module_wait_and_root_selection(self):
         uuid = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
         media = (b'Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string>'

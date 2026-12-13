@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// NX769J side keys. Both keys that iOS never sees are behind the SPMI PMIC
+// NX769J side keys. The three side keys are behind the SPMI PMIC
 // arbiter, not on a GPIO the kernel drives directly:
 //
 //   power       PON peripheral 0x13, INT_RT_STS at 0x10, GEN3 KPDPWR_N bit 7
@@ -14,7 +14,7 @@
 // 0x0c400000, obsrvr 0x0c440000, version 7 layout with the APID table at
 // core + 0x2000 and 0x20-byte observer channels of the executing environment.
 //
-//   nx769j-keys=1  sample every 40 ms and forward stable edges to SweetHID
+//   nx769j-keys=1  sample every 40 ms; only 20F66 forwards to SweetHID
 //   nx769j-keys=0  nothing, and that is the default
 //
 // The sampler runs on its own kernel thread rather than a thread call: the HID
@@ -24,7 +24,7 @@
 // second, as the UEFI driver does, releases anything held down, and parks the
 // sampler after sixteen consecutive faults instead of hammering a wedged bus.
 //
-// Edges are forwarded to the HID button service in package/hid/SweetHID.cpp:
+// On 20F66 edges are forwarded to the HID button service in package/hid/SweetHID.cpp:
 // key 0 power, 1 volume up, 2 volume down.
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -34,14 +34,18 @@
 #include <stdint.h>
 #include "SideKeyDebounce.h"
 
+#ifndef NX769J_KEY_MONITOR
 extern "C" int sweet_hid_buttons_ready(void);
 extern "C" int sweet_hid_key_ex(int key, int down);
 extern "C" int sweet_hid_key_at(int key, int down, uint64_t timestamp);
 extern "C" void sweet_hid_button_stats(uint32_t *delivered, uint32_t *refused);
+#endif
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 }
+
+extern "C" void nx769j_keys_report(void);
 
 namespace {
 
@@ -165,7 +169,11 @@ reportEdge(unsigned key, bool down, bool recovery)
 		__atomic_fetch_and(&fDownMask, ~bit, __ATOMIC_RELAXED);
 	}
 	const uint64_t stamp = mach_absolute_time();
+#ifndef NX769J_KEY_MONITOR
 	const int callback = sweet_hid_key_at(key, down, stamp);
+#else
+	const int callback = 0;  // The D94AP monitor has no HID sink.
+#endif
 	fEvents++;
 	IOLog("NX769J KEYS %s%s %s ts %llu callback %s\n", recovery ? "recovery " : "", kKeyNames[key],
 	    down ? "down" : "up", (unsigned long long)stamp, callback ? "yes" : "no");
@@ -238,21 +246,26 @@ loop(void *, wait_result_t)
 {
 	uint64_t last = mach_absolute_time();
 	uint32_t reported = 0;
+#ifndef NX769J_KEY_MONITOR
 	// The user client opens well after the service registers. Allow one more tick for its queue.
 	bool pending = bootArg("nx769j-keyinject") >= 2;
 	bool ready = false;
 	bool syntheticDown = false;
 	int syntheticCallback = 0;
+#endif
 	while (fRunning) {
+#ifndef NX769J_KEY_MONITOR
 		if (syntheticDown) {
 			int up = sweet_hid_key_ex(kKeyVolumeUp, 0);
 			IOLog("NX769J KEYS selftest volume up down %s up %s\n",
 			    syntheticCallback ? "delivered" : "refused", up ? "delivered" : "refused");
 			syntheticDown = false;
 		}
+#endif
 		if (!fParked) {
 			sample();
 			fPolls++;
+#ifndef NX769J_KEY_MONITOR
 			if (pending && ready && !fStreak && fKeys[kKeyPower].idle() &&
 			    fKeys[kKeyVolumeDown].idle() && fKeys[kKeyVolumeUp].idle() && sweet_hid_buttons_ready()) {
 				syntheticCallback = sweet_hid_key_ex(kKeyVolumeUp, 1);
@@ -260,6 +273,7 @@ loop(void *, wait_result_t)
 				pending = false;
 			}
 			ready = pending && sweet_hid_buttons_ready();
+#endif
 		}
 		uint32_t period = fStreak ? kRetryMs : kTickMs;
 		IOSleep(period);
@@ -274,12 +288,16 @@ loop(void *, wait_result_t)
 		reported += period;
 		if (reported >= kReportMs) {
 			reported = 0;
+#ifndef NX769J_KEY_MONITOR
 			uint32_t delivered = 0, refused = 0;
 			sweet_hid_button_stats(&delivered, &refused);
 			IOLog("NX769J KEYS pon %02x gpio %02x events %u faults %u worst %u ms"
 			    " delivered %u refused %u%s\n",
 			    fPonState, fGpioState, fEvents, fFaults, fWorstTickMs, delivered, refused,
 			    fParked ? " parked" : "");
+#else
+			nx769j_keys_report();
+#endif
 		}
 	}
 }
@@ -346,6 +364,7 @@ nx769j_keys_start(void)
 	    fMode, fPonApid, fPonState, fGpioApid, fGpioState, kTickMs);
 }
 
+#ifndef NX769J_KEY_MONITOR
 /* Dump the arbiter's APID to PPID map. The table is what the firmware
  * configured before ExitBootServices, so it is the device's own answer to
  * "which PMIC peripheral is at which address" - the only in-repo way to find
@@ -702,6 +721,7 @@ nx769j_batt_probe(void)
 	IOLog("NX769J BATT scanned %u mapped peripherals, %u consistent voltage pairs\n", scanned, agreed);
 }
 
+#endif
 extern "C" void
 nx769j_keys_report(void)
 {

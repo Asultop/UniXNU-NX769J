@@ -208,6 +208,25 @@ and a running PID 1 each need their own evidence.
 A panic or early exception always fails the boot check. The time to 9008
 measures the independent recovery path.
 
+## 24A446 RAM boot display and side keys
+
+The RAM defconfig enables one CPU-presented GOP service and the side-key
+monitor. Keep `cpus=1` while CPU1 owns the observer. The console decoder
+reports one example of each GOP stage and key state. Check the complete
+capture for counter progression and failures; duplicate console lines are
+not additional events. A loader geometry line alone is not a display test.
+
+1. Require `GOP mapping=1`, `registered=1` and `disp0 match=1 attach=1 start=1`.
+2. Check client status, accepted swaps, nonzero CPU copies and retirement.
+   Count blanks and transfer errors separately. Check the visible content
+   independently. These messages do not prove Adreno work or panel timing.
+3. Check the PON and GPIO APIDs, released baseline, increasing poll count,
+   faults and parked state. On a monitor build `callback no` is expected.
+   A physical edge must reach an actual HID queue before counting as input.
+4. Use the normal watchdog capture. Do not send GO from a second process.
+   During a long boot the observer returns to 9008 when the feed budget ends.
+   A timeout is not an acknowledged CDC-EDL command.
+
 ## Phone evidence
 
 These local runs used the normal dual-boot image. Each changed image had

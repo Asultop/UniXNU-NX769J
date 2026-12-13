@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// NX769J D94AP: instantiate the owned GopFramebuffer subclass after its
+// original family. The boot thread calls these entries on either side of
+// IOKitBSDInit, as in UniXNU-sheng and houji 7f433e5.
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSData.h>
+#include <kern/task.h>
+#include <sys/proc.h>
+#include <pexpert/pexpert.h>
+#include <mach/kmod.h>
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+extern volatile int native_mobile_graphics_load_status;
+void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
+IOService *native_legacy_display_allocate(void);
+kern_return_t OSKextLoadKextWithIdentifier(const char *);
+void nx769j_keys_start(void);
+}
+
+namespace {
+// Match the measured GOP, not the iPhone identity's nominal resolution.
+constexpr uint64_t kBase = 0xe3940000;
+constexpr uint32_t kWidth = 1116, kHeight = 2480, kStride = kWidth * 4;
+constexpr uint64_t kBytes = uint64_t(kStride) * kHeight;
+static_assert(kBytes <= 0x2b00000, "GOP outside the reserved splash window");
+IOService *pending;
+IOService *owner;
+bool attempted;
+uint32_t copies, retired, errors, accepted, rejected, clients, ticks, blanks;
+
+bool sample(uint32_t &counter, unsigned interval) {
+    uint32_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+    return n <= 3 || n % interval == 0;
+}
+uint32_t count(uint32_t &counter) { return __atomic_load_n(&counter, __ATOMIC_RELAXED); }
+
+bool geometry() {
+    PE_Video v = {};
+    return !PE_current_console(&v) && v.v_display == 1 && v.v_baseAddr == kBase &&
+        v.v_width == kWidth && v.v_height == kHeight && v.v_rowBytes == kStride &&
+        v.v_depth == 32 && !v.v_rotate;
+}
+
+bool property(IORegistryEntry *entry, const char *key, const void *value, unsigned length) {
+    auto data = entry ? OSDynamicCast(OSData, entry->getProperty(key)) : nullptr;
+    return data && data->getLength() == length && !memcmp(data->getBytesNoCopy(), value, length);
+}
+
+bool startDisplay(IOService *display, IOService *nub) {
+    // ArmDTPlatform already published this one display-subsystem. Adding a
+    // second DT child would make userspace wait for a second framebuffer.
+    const char type[] = "display-subsystem", compatible[] = "nx769j,display";
+    if (!nub || !property(nub, "device_type", type, sizeof(type)) ||
+        !property(nub, "compatible", compatible, sizeof(compatible)) ||
+        nub->getProperty(gIODeviceMemoryKey) || !geometry()) {
+        printf("NX769J GOP invalid disp0 service=%d geometry=%d\n", nub != nullptr, geometry());
+        return false;
+    }
+    IODeviceMemory *memory = IODeviceMemory::withRange(kBase, kBytes);
+    const OSObject *objects[] = { memory };
+    OSArray *ranges = memory ? OSArray::withObjects(objects, 1) : nullptr;
+    OSSafeReleaseNULL(memory);
+    if (!ranges) return false;
+    nub->setDeviceMemory(ranges);
+    ranges->release();
+    SInt32 score = 0;
+    bool match = display->probe(nub, &score) == display;
+    bool attached = match && display->attach(nub);
+    if (attached) owner = display;
+    bool started = attached && display->start(nub);
+    printf("NX769J GOP disp0 match=%u attach=%u start=%u\n", match, attached, started);
+    if (!started) {
+        if (attached) display->detach(nub);
+        owner = nullptr;
+        nub->removeProperty(gIODeviceMemoryKey);
+    }
+    return started;
+}
+} // namespace
+
+extern "C" {
+void native_legacy_display_probe(void) {
+    if (attempted) return;
+    attempted = true;
+    unsigned phase = 0, direct = 0, gpu = 0;
+    PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
+    PE_parse_boot_argn("dpu-scanout", &direct, sizeof(direct));
+    PE_parse_boot_argn("fb-gpu", &gpu, sizeof(gpu));
+    if (phase != 4 || direct || gpu || !geometry()) {
+        printf("NX769J GOP refused phase=%u direct=%u gpu=%u geometry=%d\n", phase, direct, gpu, geometry());
+        return;
+    }
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) { printf("NX769J GOP no metaclass handle\n"); return; }
+    native_legacy_display_static_init();
+    auto status = OSMetaClass::postModLoad(handle);
+    IOService *display = status ? nullptr : native_legacy_display_allocate();
+    bool family = display && display->metaCast("IOMobileFramebufferLegacy") && display->metaCast("IOMobileFramebuffer");
+    if (family && display->init()) pending = display;
+    else OSSafeReleaseNULL(display);
+    printf("NX769J GOP meta=0x%x family=%d init=%d\n", (unsigned)status, family, pending != nullptr);
+}
+
+void native_legacy_display_late_probe(void) {
+    nx769j_keys_start();
+    printf("NX769J GOP graphics=0x%x pending=%d\n", (unsigned)native_mobile_graphics_load_status, pending != nullptr);
+    if (!pending) return;
+    IOService *display = pending;
+    pending = nullptr;
+    int status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+    OSDictionary *match = status ? nullptr : IOService::nameMatching("IOCoreSurfaceRoot");
+    IOService *root = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
+    printf("NX769J GOP IOSurface=0x%x root=%u\n", status, root != nullptr);
+    IORegistryEntry *entry = root ? IORegistryEntry::fromPath("/arm-io/disp0", gIODTPlane) : nullptr;
+    if (!root || !startDisplay(display, OSDynamicCast(IOService, entry))) display->release();
+    OSSafeReleaseNULL(entry);
+    OSSafeReleaseNULL(root);
+    OSSafeReleaseNULL(match);
+}
+
+bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, uint32_t width, uint32_t height) {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    const uint32_t scale = 3, rotate = 0;
+    bool ok = display == owner && map && map->getVirtualAddress() && map->getPhysicalAddress() == kBase &&
+        map->getLength() == kBytes && width == kWidth && height == kHeight && geometry() &&
+        property(chosen, "display-scale", &scale, sizeof(scale)) && property(chosen, "display-rotation", &rotate, sizeof(rotate));
+    OSSafeReleaseNULL(chosen);
+    printf("NX769J GOP mapping=%u %ux%u row=%u bytes=%llu scale=%u\n", ok, width, height, kStride, kBytes, scale);
+    return ok;
+}
+void native_legacy_registration_observed(IOService *display) {
+    printf("NX769J GOP registered=%u\n", display == owner);
+}
+void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
+    printf("NX769J GOP pm=%u status=0x%x state=%lu\n", stage, status, ordinal);
+}
+void native_legacy_client_enter(task_t, uint32_t) {}
+void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
+    if (sample(clients, 64)) printf("NX769J GOP client pid=%d status=0x%x open=%u\n", proc_selfpid(), status, client != nullptr);
+}
+void native_legacy_swap_validation_observed(bool ok, unsigned reason, const void *, const void *) {
+    if (sample(ok ? accepted : rejected, 600)) printf("NX769J GOP swap valid=%u reason=%u\n", ok, reason);
+}
+void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uint32_t planes,
+                                    uint64_t stride, uint64_t allocation, uint64_t length) {
+    if (count(rejected) < 3) printf("NX769J GOP refused surface %llux%llu fmt=0x%x planes=%u stride=%llu alloc=%llu len=%llu\n",
+        w, h, format, planes, stride, allocation, length);
+}
+// CPU copy only. No firmware progress animation owns the buffer at this phase.
+bool native_legacy_prepare_scanout(void) { return owner != nullptr; }
+void native_legacy_copy_timing_observed(uint64_t, uint64_t bytes) {
+    if (sample(copies, 300)) printf("NX769J GOP cpu-copy=%u bytes=%llu\n", count(copies), bytes);
+}
+void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
+    if (status && sample(errors, 100)) printf("NX769J GOP transfer failure=0x%x bytes=%llu\n", status, bytes);
+}
+void native_legacy_retirement_observed(IOService *display) {
+    if (owner == display && sample(retired, 300))
+        printf("NX769J GOP retired=%u copies=%u blanks=%u errors=%u\n", count(retired), count(copies), count(blanks), count(errors));
+}
+void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    if (kind == 1) __atomic_add_fetch(&blanks, 1, __ATOMIC_RELAXED);
+}
+void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
+void native_legacy_swap_stage(unsigned) {}
+void native_legacy_vsync_observed(unsigned event, unsigned hz) {
+    if (event == 4 || (event == 1 && sample(ticks, 3600))) printf("NX769J GOP vsync event=%u hz=%u\n", event, hz);
+}
+__attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *, void *caller) {
+    panic("NX769J GOP unsupported slot=%u caller=%p copies=%u retired=%u", slot, caller, count(copies), count(retired));
+}
+
+// The static kernel linker requires definitions for the component's optional
+// weak imports. Report unavailable, never a completed fence or a mapped page.
+bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
+void native_legacy_gpu_fallback_observed(int) {}
+int native_gpu_trace_enabled(void) { return 0; }
+void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
+bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
+struct NativeAdrenoSurfaceFenceInfo;
+bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
+void native_adreno_register_display_wake(void (*)(void *), void *) {}
+void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
+void native_adreno_disarm_display_watch(void) {}
+volatile uint32_t native_ufs_dpu_state;
+uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+}

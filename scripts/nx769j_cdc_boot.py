@@ -30,6 +30,13 @@ class KernelProgress:
                        rb'root preparation failed|root publisher stopped at window)\b[ -~]{0,220})')
     diagnostic = re.compile(rb'(UFS ROOT FAILURE|UFS CACHED SNAPSHOT): ([ -~]{1,220})')
     snapshot = re.compile(rb'(stage=[ -~]{1,96} result=[0-9a-fA-F]{8})\s*$')
+    # Keep one example per hardware stage. Raw captures retain every sample.
+    # Do not turn a mapping, key sample or UI process into a presentation claim.
+    hardware = re.compile(
+        rb'NX769J (GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
+        rb'default surface|registered|pm|client|swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
+        rb'KEYS (?:start|baseline|polls|fault|parked|recovered|no|PON|(?:recovery )?(?:power|volume up|volume down) (?:down|up)))'
+        rb'[ =][ -~]{1,160}\r?$')
     ui_services = (b'SpringBoard', b'backboardd')
     boot_exit = re.compile(rb'NX769J exit pid=([1-9]\d{0,3}) name=([\w.+-]{1,31}) '
                            rb'status=0x([0-9a-f]{1,8}) reason=(\d{1,10}/0x[0-9a-f]{1,16})\r?$')
@@ -169,6 +176,8 @@ class KernelProgress:
                 self.in_header = False
             self._storage(line)
             self._userspace(line)
+            if match := self.hardware.search(line):
+                self._record(('hardware', match[1]), match[0].rstrip().decode('ascii'))
             for pattern, label in self.milestones:
                 if pattern in self.events:
                     continue

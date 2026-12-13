@@ -23,6 +23,10 @@ def compile_command(record, destination, source):
         value = arguments[index]
         if value == record['file']:
             command.append(str(source))
+        elif value in ('-MJ', '-MF', '-MT', '-MQ', '--serialize-diagnostics'):
+            index += 1
+        elif value in ('-MD', '-MMD', '-MP'):
+            pass
         elif value == '-o':
             command.extend(['-o', str(destination)])
             index += 1
@@ -31,6 +35,8 @@ def compile_command(record, destination, source):
         elif not value.startswith('-W'):
             command.append(value)
         index += 1
+    if os.environ.get('UNIXNU_IPSW_BUILD') == '24A446':
+        command.append('-DNX769J_KEY_MONITOR=1')
     # The same warning set as build-nx769j-probes.py: XNU's own headers trip the rest.
     return command + ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                       '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',

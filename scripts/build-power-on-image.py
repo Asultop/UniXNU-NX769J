@@ -176,6 +176,37 @@ def check_adt(blob, profile, spec, has_addon, has_data=False):
     if has_addon:
         expected['GpuAddon'] = bytes(16)
     require(memory['props'] == expected and not memory['children'], 'Unexpected ADT sidecar mappings')
+    return root
+
+
+def check_gop_display(root, record, arguments):
+    """A RAM boot must pair the D94AP framebuffer provider with one real DT nub."""
+    for arg in ('offline-mobile-graphics-load=1', 'offline-legacy-register=1', 'offline-legacy-phase=4',
+                'offline-legacy-gop=1', 'offline-legacy-pm=1', 'offline-legacy-validate=1',
+                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=60', 'nx769j-keys=1'):
+        require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
+                'CPU display requires exactly one ' + arg)
+    require(not any(a.partition('=')[0] in ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject')
+                    for a in arguments), 'Direct scanout, GPU presentation and key injection are not enabled')
+    chosen = [node['props'] for node in root['children'] if node['name'] == 'chosen']
+    buses = [node for node in root['children'] if node['name'] == 'arm-io']
+    require(len(chosen) == len(buses) == 1 and chosen[0].get('display-scale') == struct.pack('<I', 3) and
+            chosen[0].get('display-rotation') == bytes(4), 'Expected a single portrait scale-3 display')
+    displays = [n for n in buses[0]['children'] if n['name'] == 'disp0' or
+                n['props'].get('device_type') == b'display-subsystem\0']
+    require(len(displays) == 1 and displays[0]['name'] == 'disp0' and
+            displays[0]['props'].get('compatible') == b'nx769j,display\0' and
+            displays[0]['props'].get('device_type') == b'display-subsystem\0', 'Unexpected GOP provider')
+    fixture = json.loads((ROOT / 'scripts/legacy-display-24A446-d94ap.json').read_bytes())
+    require(record.get('collection_slide') == fixture['collection_slide'] == '0x0' and
+            record['inputs']['kernelcache_sha256'] == fixture['kernelcache_sha256'], 'D94AP display ABI mismatch')
+    branches = record.get('native_original_branches', [])
+    for name, target in fixture['bindings'].items():
+        if name in ('__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'):
+            continue  # Absolute data symbols, not executable adapters.
+        owner = 'IOSurface' if name.startswith('_native_legacy_surface_') else 'IOMobileGraphicsFamily'
+        require([(b['target'], b['owner']) for b in branches if b['symbol'] == name] ==
+                [(target, 'com.apple.iokit.' + owner)], 'Missing or misdirected GOP binding ' + name)
 
 
 def check_large_firmware(entry, driver):
@@ -311,12 +342,14 @@ def large_fat(args, dest, loader):
     with PyFatFS(str(dest)) as volume:
         require(set(volume.walk.files()) == {menu, *pins}, 'Unexpected files on the diagnostic volume')
         kernel = volume.readbytes(prefix)
-        check_kernel(kernel, json.loads(args.kernel_report.read_bytes()), profile)
+        record = json.loads(args.kernel_report.read_bytes())
+        check_kernel(kernel, record, profile)
         check_early_console(kernel, loader, spec['kernel_args'])
-        check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']), has_data)
+        root = check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']), has_data)
         require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
         if has_data:
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])
+            check_gop_display(root, record, spec['kernel_args'])
         # The shared payload builder adds reset and shutdown. Keep only XNU
         # and the board action that restores the original Linux Image header.
         config = tomllib.loads(volume.readtext(menu))

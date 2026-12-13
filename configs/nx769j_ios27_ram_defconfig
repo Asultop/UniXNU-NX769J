@@ -10,3 +10,6 @@ CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="8B08A137-2902-40D5-8DC1-44B8F570ABB8"
+# Only the fileset has the original framebuffer and IOSurface classes.
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/nx769j-cdc/libNX769JCdc.a -Wl,-force_load,{tree}/build/sheng-ufs/libShengUfs.a -Wl,-force_load,{tree}/build/nx769j-keys/libNX769JKeys.a"

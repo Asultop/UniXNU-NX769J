@@ -1,5 +1,31 @@
 # Board display
 
+## iOS 27.0.1 (24A446)
+
+`nx769j_ios27_ram_defconfig` links the `GopFramebuffer` Legacy provider.
+`scripts/build-gop-legacy-display-27.py` uses the D94AP class fixture from
+`hannana-26/UniXNU-houji-ios27` at `7f433e5` with the queue accessor from
+`UniXNU-sheng` at `639d6a0`. It checks all 379 authenticated virtual slots,
+uses the kernel arm64e ABI for assembly and C++, and removes the automatic
+constructor. XNU runs the constructor after loading IOMobileGraphicsFamily.
+The fileset retains the original IOSurface and IOHIDFamily. The 20F66
+replacement classes are not linked.
+
+`LegacyDisplayProbe.cpp` attaches once, after IOBSD and IOCoreSurfaceRoot
+are present. It uses the existing `/arm-io/disp0` service, not an additional
+`display-subsystem` child. The expected firmware scanout is 1116 by 2480
+at `0xe3940000`, stride 4464, depth 32, no rotation. The default IOSurface
+can have a larger stride. The CPU path copies the visible rectangle only.
+The 60 Hz timer is software vsync, not a measured panel refresh rate.
+Direct DPU scanout and GPU handoff are off.
+
+Use the 24A446 CDC observer to check mapping, registration, client opens,
+swap validation, CPU copies and retirement separately. None of these counters
+alone identifies visible content. Verify the panel before claiming a lock
+screen. See [early CDC](../../docs/EARLY-CDC.md).
+
+## iOS 16.5 (20F66)
+
 The built-in IOSurfaceRoot, IOMobileFramebuffer (AppleCLCD) and IOWatchdog that
 take the place of com.apple.iokit.IOSurface, IOMobileGraphicsFamily and
 AppleARMWatchdogTimer, which the OS profile leaves out of the kernelcache.

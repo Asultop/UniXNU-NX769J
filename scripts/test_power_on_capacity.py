@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import importlib.util
+import json
 from pathlib import Path
 import struct
 import sys
@@ -191,6 +192,33 @@ class DiagnosticTests(unittest.TestCase):
         for wrong, flags in ((b'', args), (kernel, args[:1]), (kernel, args + ['data-persist=2'])):
             with self.assertRaises(ValueError):
                 boot.check_ram_data(blob, wrong, flags)
+
+    def test_d94ap_gop_needs_one_nub_and_original_surface_bindings(self):
+        fixture = json.loads((HERE / 'legacy-display-24A446-d94ap.json').read_bytes())
+        args = payload['kernel_args']
+        chosen = {'name': 'chosen', 'props': {'display-scale': struct.pack('<I', 3), 'display-rotation': bytes(4)}}
+        display = {'name': 'disp0', 'props': {'device_type': b'display-subsystem\0', 'compatible': b'nx769j,display\0'}}
+        def tree(*displays):
+            return {'children': [chosen, {'name': 'arm-io', 'children': displays}]}
+        branches = [{'symbol': key, 'target': target, 'owner': 'com.apple.iokit.' +
+                     ('IOSurface' if key.startswith('_native_legacy_surface_') else 'IOMobileGraphicsFamily')}
+                    for key, target in fixture['bindings'].items() if not key.endswith(('10gMetaClassE', 'Legacy'))]
+        record = {'collection_slide': '0x0', 'native_original_branches': branches,
+                  'inputs': {'kernelcache_sha256': profile['kernel']['prelink']['kernelcache_sha256']}}
+        boot.check_gop_display(tree(display), record, args)
+        for dt in (tree(), tree(display, display), tree(display, dict(display, name='gop-display'))):
+            with self.assertRaisesRegex(ValueError, 'provider'):
+                boot.check_gop_display(dt, record, args)
+        for flag in ('nx769j-keyinject=2', 'fb-gpu=1', 'dpu-scanout=2', 'vsync=120'):
+            with self.assertRaises(ValueError):
+                boot.check_gop_display(tree(display), record, args + [flag])
+        for bad in (dict(record, collection_slide='-0x1000000'), dict(record, native_original_branches=branches[:-1]),
+                    dict(record, native_original_branches=[*branches[:-1], dict(branches[-1], target='0x0')])):
+            with self.assertRaises(ValueError):
+                boot.check_gop_display(tree(display), bad, args)
+        chosen['props']['display-scale'] = bytes(4)
+        with self.assertRaisesRegex(ValueError, 'portrait'):
+            boot.check_gop_display(tree(display), record, args)
 
     def test_adt_structure_and_sidecars(self):
         root = {'model': b'iPhone17,2\0', 'compatible': b'D94AP\0nubia,nx769j\0'}
