@@ -84,3 +84,4 @@ nx769j-cdc.patch
 nx769j-pmgr.patch
 nx769j-keybag-io.patch
 nx769j-gpu-addon-report.patch
+nx769j-gpu-job-trace.patch

@@ -83,16 +83,19 @@ cmp "$KERNEL_ABI" drivers/Adreno740/NativeAdrenoABI.h
 git apply "$BOARD/patches/unixnu/turnip-ios16-target.patch"
 python3 scripts/build-turnip-darwin.py --target ios16 --configure-only
 ninja -C build/mesa-tu-ios16 src/freedreno/vulkan/libvulkan_freedreno.dylib
-bash "$BOARD/scripts/build-nx769j-vktest.sh" --direct .cache/mesa-work/include "$SIGNED_DIR"
+bash "$BOARD/scripts/build-nx769j-vktest.sh" .cache/mesa-work/include "$SIGNED_DIR"
 cp build/mesa-tu-ios16/src/freedreno/vulkan/libvulkan_freedreno.dylib "$SIGNED_DIR/"
 codesign -f -s - --pagesize 4096 "$SIGNED_DIR/libvulkan_freedreno.dylib"
 python3 "$BOARD/scripts/make-nx769j-gpu-addon.py" "$TRUST_IN" kernel.macho.gpuaddon kernel.macho.trustcache --vktest-only "$SIGNED_DIR"
 ```
 
 The payload uses `sheng-gpu-addon=1`, a `GpuAddon` memory-map entry and `data-persist=0`.
-The one-shot job requests `mobile` and runs `/private/var/ngpu/bin/vktest`. The client opens
-`NativeAdrenoGpuPublished` with type 0 and loads the library from `/private/var/ngpu/lib`.
-Capture `VKTEST:` on CDC to follow device enumeration, buffer update, image clear, compute and draw.
+Use `pandora_gpu_metal=1` for Turnip's default `IOAcceleratorES` service. The optional
+`--direct` build selects `NativeAdrenoGpuPublished` with type 0 instead. Both load
+`/System/Library/Extensions/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib`.
+The Vulkan-only addon has no Metal executable. Its plist requests a one-shot job as `mobile`;
+file lookup alone does not establish registration or execution. On the diagnostic build,
+check `NX769J GPU job:` for fixed-name opens and `VKTEST: start` for client entry.
 
 ### Guarded readback
 
@@ -112,21 +115,52 @@ A clean readback has zero in the last three fields. On failure the client prints
 expected value and observed value of the first mismatch. A submit, wait or invalidate error stops the client
 before the next stage reuses its resources. See [the Arcturus comparison](../../docs/ARCTURUS-GRAPHICS.md).
 
-### NX769J device capture
+### Earlier standalone image (before bundle placement)
 
 The standalone probe booted from slot A with RAM Data on iOS 16.5. The full 96 MiB `boot_a` readback
 matched SHA-256 `cc5c1c69d5aecf7fb5dcf5729d75422c5e8ff9e92dc1346390d006ba79104594`.
 XNU loaded three external trust modules and APFS logged the OwnerData mount. The final GPU heartbeat
 in the 986,919-byte CDC capture reported stage `fc` and zero client opens at 165.37 seconds.
-Client launch, `dlopen` and Vulkan submission still need device evidence on this build.
+This capture did not establish client launch, `dlopen` or Vulkan submission.
 Local artifacts are `out/gpu-turnip-20f66/boot.cdc` and `out/gpu-turnip-20f66/verified.json`.
 
 The diagnostic kernel prints `NX769J GPU addon:` before starting launchd. Data stage 4 indicates that
 XNU verified the writable APFS mount. For a fresh seed, the three entries should add up across `written`
 and `same`, with `failed 0`. A lookup errno of 0 means the kernel resolved that exact path. Compare the
 source plist under `/private/var/ngpu/daemons` with its mounted path in `/System/Library/LaunchDaemons`.
-The older stage-5 mount check looks for `org.blu-sharky.adrenoprobed.plist`. Use the exact `vktest` plist
-lookup for this addon. `VKTEST: start` is the first client-side checkpoint.
+The stage-5 mount check now uses `org.unixnu.nx769j.vktest.plist` instead of the old probe label. `VKTEST: start` is the first client-side checkpoint.
+
+### December 13 guarded A750 transfer and launch trace
+
+The 96 MiB A-slot image at `out/gpu-ib-20261213/` reached the iOS 16.5 lock screen. The complete
+`boot_a` readback matched `2e7b340cccedcaad9e90f40b4f99852e9e74d811a66a70690c7f3005d97b1509`.
+The GPT, `misc`, `devinfo` and `boot_b` were compared with the saved baseline. No Android data,
+userdata, GPT or B-slot partition was written. The payload kept `data-persist=0` and mounted
+OwnerData from RAM.
+
+The kernel client submitted two guarded 16 x 16 indirect transfers. Fences 4 and 5 retired;
+each pass read back 256 expected pixels with `untouched 0 wrong 0 guard_changed 0`. Reusing
+the GPU address with a changed blue channel passed, and the client closed with `live 0`.
+
+The final heartbeat had `RBBM_STATUS 00000001`, `rptr/wptr 9b/9b` and raw SMMU FSR `0x400`.
+The pinned Adreno740 `NativeAdrenoGpuContext::endFault()` masks `0x600` as context-format
+fields before testing fault bits. Therefore `0x400` is the AArch64 context format, not a bus
+fault. `scripts/nx769j-cp-fault.py` now follows this rule, decodes full Type-7 PM4 headers,
+and self-tests the observed heartbeat plus real fault cases.
+
+The kernel's built-in `checkCpSwitch()` already creates a process VM, maps its NOP buffer,
+submits through that table, reads TTBR0 back, restores the kernel table and destroys the VM.
+`GpuPublish.cpp` now reports the existing aperture, five step statuses, fence and ASID
+lifecycle counters. Boot with `sheng-gpu-ttbr=2` to force the CP table-switch path and require
+all five steps to return zero, a retired fence, and zero live VMs. This kernel-side proof is
+not an `IOServiceOpen` or user-process Vulkan submission.
+
+On this earlier image the addon did not start `vktest`: launchd opened its `launchd.plist`, but the trace saw
+no open of `org.unixnu.nx769j.vktest.plist`, no executable entry and no GPU client open. File
+lookup in the mounted addon only proves the files exist. Later diagnostic launches are not evidence that
+the iOS 16.5 registry discovered this plist.
+The CDC capture is `out/gpu-ib-20261213/device/boot.cdc`; the verified lock-screen image is
+`out/gpu-ib-20261213/device/panel.png`.
 
 ### December 13 addon diagnostics
 
@@ -144,13 +178,13 @@ The local capture directory is `out/gpu-hardware-20261213/`. `boot.cdc` contains
   Two injected key edges preceded the HID open. Three key sampling faults and a 1,172 ms worst
   interval need investigation. The battery scan found no consistent voltage pair in 180 peripherals.
 
-## Reference port results
+## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
 
 
 On the device Turnip enumerates the Adreno 750 and client connections work. **Image clear and compute dispatch render
-correctly** (`vktest` part 3 and part 4, 0 of 4096 words wrong). Two things do not work yet:
+correctly** (`vktest` part 3 and part 4, 0 of 4096 words wrong). Two failures were reported at that revision:
 
 - **Graphics draw hangs** (`vktest` part 5). The submit succeeds but the fence never signals: the CP runs the draw and
   wedges at the colour-cache (CCU) flush in the submit epilogue (`execReport`: `RBBM_STATUS 00800005`, GPU busy, `cp-int` bit 0).
@@ -172,8 +206,8 @@ Narrowed by elimination against houji (same SM8650 / Adreno 750, which reaches G
 | Memory-path clocks | read the GCC branches | `gcc_gpu_memnoc_gfx` and `gcc_ddrss_gpu_axi` are both voted on |
 | GPU voltage/frequency | vote the highest OPP (`nx769j-gpu-perf`) | part 5 still hangs |
 
-Everything comparable to houji matches. The remaining difference is the GMU-managed HFI startup state the vendor firmware
-sets up and this port hand-rolls (ACD, startup votes), which needs offline study of houji's GMU bootstrap, not more register probing.
+The reference identified GMU-managed HFI startup state as a possible difference from houji.
+The register comparison does not establish a cause.
 
-Clock gating must stay on: `nx769j-gpu-nocgc=1` makes even the image clear and compute hang. The device results are in
-`docs/DEVICE-EVIDENCE.md` (`gpu1`..`gpu3`, and the `gpu11`..`gpu16` user-path runs). iOS still composes on the CPU.
+Clock gating must stay on: `nx769j-gpu-nocgc=1` makes even the image clear and compute hang. The reference results are in that repository's
+`docs/DEVICE-EVIDENCE.md` (`gpu1`..`gpu3`, and the `gpu11`..`gpu16` user-path runs). That test did not show GPU composition.

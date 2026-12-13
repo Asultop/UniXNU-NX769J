@@ -19,13 +19,12 @@ mkdir -p "$B"
 glslangValidator -V --target-env vulkan1.1 --vn fill_spv -o "$B/fill_spv.h" "$TP/vktest/fill.comp" > /dev/null
 glslangValidator -V --target-env vulkan1.1 --vn tri_vert_spv -o "$B/tri_vert_spv.h" "$TP/vktest/tri.vert" > /dev/null
 glslangValidator -V --target-env vulkan1.1 --vn tri_frag_spv -o "$B/tri_frag_spv.h" "$TP/vktest/tri.frag" > /dev/null
-# The direct client loads from RAM Data. The Metal client loads the copy in its plugin bundle.
+# --direct changes the IOKit service, not the path of the bundled Turnip library.
 python3 - "$TP/vktest/vktest.c" "$B/vktest.c" "$direct" <<'PY'
 import sys
 s = open(sys.argv[1]).read()
 direct = sys.argv[3] == '1'
-location = ('/private/var/ngpu/lib/libvulkan_freedreno.dylib' if direct else
-            '/System/Library/Extensions/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib')
+location = '/System/Library/Extensions/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib'
 s = s.replace('#define DRIVER "/usr/lib/libvulkan_freedreno.dylib"', f'#define DRIVER "{location}"')
 if direct:
     start = s.index('\tint metal = strstr(args,')

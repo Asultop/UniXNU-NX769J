@@ -1,0 +1,81 @@
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -80,4 +80,39 @@
+ #endif
+ 
++/* Only fixed diagnostic names, never arbitrary paths or file contents. */
++static void
++nx769j_gpu_open(unsigned short code, const struct uthread *ut, int error, bool launchd)
++{
++	user_addr_t arg;
++	switch (code) {
++	case SYS_open: case SYS_open_nocancel: case SYS_open_extended: case SYS_open_dprotected_np:
++	case SYS_guarded_open_np: case SYS_guarded_open_dprotected_np:
++		arg = ut->uu_arg[0]; break;
++	case SYS_openat: case SYS_openat_nocancel: case SYS_openat_dprotected_np:
++		arg = ut->uu_arg[1]; break;
++	default:
++		return;
++	}
++	char path[128];
++	size_t copied;
++	if (!arg || copyinstr(arg, path, sizeof(path), &copied)) return;
++	const char *slash = strrchr(path, '/');
++	const char *name = slash ? slash + 1 : path;
++	static const char *const files[] = {
++		"launchd.plist", "LaunchDaemons", "org.unixnu.nx769j.vktest.plist", "vktest", "libvulkan_freedreno.dylib",
++	};
++	static unsigned seen;
++	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
++		if (strcmp(name, files[i])) continue;
++		unsigned enabled = 0;
++		if (!PE_parse_boot_argn("sheng-gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) return;
++		unsigned bit = 1u << (i + (launchd ? 0 : 8) + (error ? 16 : 0));
++		if (!(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit)) {
++			printf("NX769J GPU job: %s open %s errno %d\n", launchd ? "launchd" : "vktest", files[i], error);
++		}
++		break;
++	}
++}
++
+ /* Report only operation metadata for first-boot keybag files. */
+ static const char *
+@@ -237,4 +272,7 @@
+ #endif /* CONFIG_MACF */
+ 
++	if (pid == 1 || (proc->p_comm[0] == 'v' && !strcmp(proc->p_comm, "vktest"))) {
++		nx769j_gpu_open(code, uthread, error, pid == 1);
++	}
+ 	if (proc->p_comm[0] == 'k' && strcmp(proc->p_comm, "keybagd") == 0) {
+ 		nx769j_keybag_io(code, uthread, error);
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2198,4 +2198,5 @@
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+ 	const char *nx769j_stage = "lookup";
++	bool nx769j_vktest = false;
+ 
+ 	/*
+@@ -2231,4 +2232,9 @@
+ 	}
+ 
++	if (excpath && !strcmp(excpath, "/private/var/ngpu/bin/vktest")) {
++		unsigned addon = 0;
++		nx769j_vktest = PE_parse_boot_argn("sheng-gpu-addon", &addon, sizeof(addon)) && addon == 1;
++		if (nx769j_vktest) printf("NX769J GPU job: vktest exec start\n");
++	}
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);
+@@ -2380,4 +2386,5 @@
+ 
+ bad_notrans:
++	if (nx769j_vktest) printf("NX769J GPU job: vktest exec %s errno %d\n", nx769j_stage, error);
+ 	if (error) printf("NX769J exec pid %d %s: %d\n", proc_getpid(p), excpath ? excpath : "?", error);
+ 	if (error && (imgp->ip_flags & IMGPF_NX769J_EXECSWAP)) {
+@@ -7486,5 +7493,5 @@
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+-	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	    "/System/Library/LaunchDaemons/org.unixnu.nx769j.vktest.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
+ 	/* The default iPadOS 17 wallpaper's layered animation with PNG images in place of its HEIC ones (no hardware HEVC decoder here).
+ 	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */

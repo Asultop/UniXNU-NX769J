@@ -80,12 +80,18 @@ def vulkan_files(directory):
     library = directory / 'libvulkan_freedreno.dylib'
     for binary in (client, library):
         subprocess.run(['codesign', '--verify', '--strict', str(binary)], check=True)
+    # Both clients load the same library through the Extensions mount. Reject an old
+    # standalone probe before building an addon that cannot satisfy its dlopen.
+    driver = 'NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib'
+    program = client.read_bytes()
+    if f'/System/Library/Extensions/{driver}\0'.encode() not in program:
+        raise SystemExit('vktest does not reference the bundled Turnip library; rebuild it with build-nx769j-vktest.sh')
     label = 'org.unixnu.nx769j.vktest'
     job = plistlib.dumps(dict(Label=label, ProgramArguments=['/private/var/ngpu/bin/vktest'],
                               RunAtLoad=True, UserName='mobile', StandardOutPath='/dev/console',
                               StandardErrorPath='/dev/console'))
-    entries = [('bin/vktest', 0o755, client.read_bytes()),
-               ('lib/libvulkan_freedreno.dylib', 0o755, library.read_bytes()),
+    entries = [('bin/vktest', 0o755, program),
+               (f'addons/{driver}', 0o755, library.read_bytes()),
                (f'daemons/{label}.plist', 0o644, job)]
     return b''.join(inline(*entry) for entry in entries), len(entries), [client, library]
 
