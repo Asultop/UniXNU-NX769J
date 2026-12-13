@@ -276,7 +276,7 @@ one process reading its own work, not a panel capture or a full-screen triangle 
 The first run completed compute and the private draw. System Policy denied `mtltest` an open of
 `IOSurfaceRootUserClient`, before surface submission. The child exited with wait status `0x100`.
 The next run changed only the signed `mtltest` among the seven build products and regenerated the
-addon and trust cache. Only `air` and `full` mtltest sign for the surface user client. `vktest` and
+addon and trust cache. `air`, `xproc` and `full` sign for the surface user client. `vktest` and
 `blit` still use only `AGXDeviceUserClient`. No system policy or kernel change was needed.
 
 On retry, SweetSurface created surface 3, `MTLAIR: PASS compute private surface` preceded child
@@ -296,8 +296,7 @@ Both images passed the eight QEMU entry tests and full boot_a readback. Local ev
 | `metal-air-surface` (passed) | `7956e782b6862251d4e053e82f1cccd1285938d1c5b2359c43740b8b6e50fcd9` | `e1d351fe78b934f9e2a0fb3f1d596ef99d30361d277e0e5fa9c13350ee6dd650` |
 
 The [upstream review](https://github.com/UniXNU/LLM-Docs/blob/f4385a3a222e8a4018b65b0d0b40a9aeddc87959/en/m2v/GPU_DEVELOPMENT_GUIDE.md#3-second-pass-source-review-focus-areas)
-distinguishes surface seed changes from GPU writes. Check repeated reuse across processes before
-claiming compositor support. AIR loading does not exercise Apple metallib containers. The client
+distinguishes surface seed changes from GPU writes. The following test covers cross-process reuse. AIR loading does not exercise Apple metallib containers. The client
 list still excludes backboardd and SpringBoard. Test actual panel delivery separately.
 
 Replay a single raw capture with `python3 scripts/nx769j-milestone.py PATH/boot.cdc` or
@@ -306,6 +305,41 @@ a clean `mtltest` exit. The failed control reports a matched blit readback but a
 status and a separate AIR surface failure. An earlier blit-only image cannot pass AIR. The
 report joins the observed same-PID memory-status pair and inline container-cache text, then
 checks the exact A750 class and all counters. Keep the original capture for review.
+
+## Cross-process Metal reads on 20F66 (2026-12-13)
+
+Set `NX769J_METAL_PROBE=xproc` in the blit recipe. Keep the two default clients. The signed
+`mtltest` runs blit and AIR first. It retains the green BGRA surface and spawns the same
+executable as a reader with the surface ID. SweetSurface selector 4 serves `IOSurfaceLookup`.
+The reader creates one shader-read texture and its own queue. Each side waits for GPU
+completion before signalling the other over a socket pair. Each signal has a 12 second limit.
+
+The writer clears to black and draws a blue, red and then green triangle. The reader runs
+`invert_texels` on the top-left 64 x 64 pixels and copies the private RGBA result back.
+It also blits the entire BGRA source and checks its CPU mapping under a read-only lock
+after GPU completion. Both 4608-byte row layouts must keep all 108 padding bytes intact.
+No CPU writes follow the AIR initialization. This test covers serialized ID lookup and
+one persistent Metal texture. It does not identify which internal image layout the bridge
+selected or test concurrent presentation, Mach port transfer or GPU generation tracking.
+
+On NX769J, writer 157 and reader 176 shared surface 3. The initial and all three observed
+seeds were 1. Every shader, blit, CPU and padding mismatch count was zero. Both processes
+exited successfully. The next heartbeat reported 6/6 clients closed, 7/7 VMs destroyed,
+63 fence waits and zero timeouts. The first Vulkan run passed. Another Vulkan launch began
+before capture ended, so the aggregate Vulkan verdict is partial. No panel or input test ran.
+
+The OS, SystemCryptex and RAM OwnerData mounted. Eight CPUs and four DVFS domains reported.
+The capture contains 19 watchdog ACKs and no observed panic. CDC requested EDL and the
+host confirmed 9008 at the same USB location. All eight QEMU entry tests passed. Only the
+GPU addon and trust cache changed inside the FAT. The full 96 MiB readback matched.
+
+Local evidence under `out/cdc-wd-20261213/metal-xproc/` includes `qemu.log`, `auto/verified.json`,
+`auto/trial.log` and `auto/boot.cdc`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| boot_a | `99773f43face33979ae48c73c6a5e3b7bd25e90229afa68398b4982de6442003` |
+| CDC | `9a31be3cd47dbe751085628028b022ecd4a71d5e71b097a9978387c6ef15b42f` |
 
 ## Reference port results (not this build)
 

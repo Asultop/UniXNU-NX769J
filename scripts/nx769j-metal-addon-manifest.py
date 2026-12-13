@@ -90,10 +90,11 @@ def judge(header, files):
     except plistlib.InvalidFileException:
         info = {}
     declared = info.get('NX769JProbe') if isinstance(info, dict) else None
-    markers = {b'MTLBLIT:', b'MTLAIR:', b'MTLTEST:'}
+    markers = {b'MTLBLIT:', b'MTLAIR:', b'MTLXPROC:', b'MTLTEST:'}
     found = {tag for tag in markers if tag in by_name.get('bin/mtltest', b'')}
     probe = fields.get('probe')
-    expected = {'blit': {b'MTLBLIT:'}, 'air': {b'MTLBLIT:', b'MTLAIR:'}, 'full': {b'MTLTEST:'}}
+    expected = {'blit': {b'MTLBLIT:'}, 'air': {b'MTLBLIT:', b'MTLAIR:'},
+                'xproc': {b'MTLBLIT:', b'MTLAIR:', b'MTLXPROC:'}, 'full': {b'MTLTEST:'}}
     rows.append(('manifest, bundle and client agree on the Metal probe',
                  probe == declared and expected.get(probe) == found,
                  f'manifest {probe}, bundle {declared}, client {sorted(found)}'))
@@ -127,7 +128,8 @@ def selftest():
     assert all(ok for _, ok, _ in rows), [row for row in rows if not row[1]]
     assert header[2] == len(blob), (header[2], len(blob))
 
-    for kind, binary in [('air', b'MTLBLIT: MTLAIR:'), ('full', b'MTLTEST:')]:
+    for kind, binary in [('air', b'MTLBLIT: MTLAIR:'), ('xproc', b'MTLBLIT: MTLAIR: MTLXPROC:'),
+                         ('full', b'MTLTEST:')]:
         test = [(name, mode, data.replace(b'probe blit', ('probe ' + kind).encode()))
                 for name, mode, data in entries]
         test[1] = (*entries[1][:2], plistlib.dumps({'NX769JProbe': kind}))

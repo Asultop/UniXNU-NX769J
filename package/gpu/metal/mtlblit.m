@@ -7,6 +7,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#if NX769J_XPROC_PROBE
+#import "mtlshare.h"
+#endif
 #if NX769J_AIR_PROBE
 int nx769j_air_probe(id<MTLDevice> device, id<MTLCommandQueue> queue, int fd);
 #endif
@@ -76,12 +79,18 @@ static int probe(void)
     return failed;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     @autoreleasepool {
         console = open("/dev/console", O_WRONLY);
         if (console < 0) console = STDERR_FILENO;
         @try {
+#if NX769J_XPROC_PROBE
+            if (argc != 1) {
+                if (argc != 3 || strcmp(argv[1], NX769J_READER)) return 2;
+                return nx769j_reader(argv[2], console);
+            }
+#endif
             return probe();
         } @catch (NSException *exception) {
             LOG("FAIL exception %s\n", exception.name.UTF8String);

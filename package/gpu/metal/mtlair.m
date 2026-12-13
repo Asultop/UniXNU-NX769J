@@ -4,6 +4,9 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
+#if NX769J_XPROC_PROBE
+#import "mtlshare.h"
+#endif
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,7 +17,7 @@ static int console;
 typedef const void *(*GetAir)(size_t *);
 typedef id (*LoadAir)(const void *, size_t);
 
-static id<MTLLibrary> fixture(id<MTLDevice> device)
+id<MTLLibrary> nx769j_fixture(id<MTLDevice> device, BOOL verbose)
 {
     // Use the existing instance only. Loading another copy would create a second gDevice.
     const char *image = class_getImageName(object_getClass(device));
@@ -23,7 +26,7 @@ static id<MTLLibrary> fixture(id<MTLDevice> device)
     LoadAir load = (LoadAir)dlsym(handle ?: RTLD_DEFAULT, "native_bridge_metal_library_with_air");
     size_t size = 0;
     const void *air = get ? get(&size) : NULL;
-    LOG("fixture bytes %zu loader %d\n", size, load != NULL);
+    if (verbose) LOG("fixture bytes %zu loader %d\n", size, load != NULL);
     id<MTLLibrary> library = (air && size && load) ? load(air, size) : nil;
     if (handle) dlclose(handle);
     return library;
@@ -96,6 +99,29 @@ static BOOL checkPixels(const char *stage, const uint8_t *base, size_t w, size_t
     return !wrong && !padding;
 }
 
+BOOL nx769j_triangle(id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pipe,
+                     id<MTLTexture> texture, unsigned channel)
+{
+    if (channel >= 3) return NO;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    const float vertices[][2] = {{-1, 1}, {1, 1}, {-1, -1}};
+    float colors[3][4] = {0};
+    for (unsigned i = 0; i < 3; ++i) colors[i][channel] = colors[i][3] = 1;
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return NO;
+    [enc setRenderPipelineState:pipe];
+    [enc setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}];
+    [enc setVertexBytes:vertices length:sizeof(vertices) atIndex:0];
+    [enc setVertexBytes:colors length:sizeof(colors) atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return YES;
+}
+
 static BOOL render(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipe,
                    IOSurfaceRef surface)
 {
@@ -116,22 +142,8 @@ static BOOL render(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRender
     id<MTLTexture> texture = surface ? [device newTextureWithDescriptor:desc iosurface:surface plane:0]
                                      : [device newTextureWithDescriptor:desc];
     if (!texture) return NO;
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = texture;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-    const float vertices[][2] = {{-1, 1}, {1, 1}, {-1, -1}};
-    const float colors[][4] = {{0, 1, 0, 1}, {0, 1, 0, 1}, {0, 1, 0, 1}};
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
-    if (!enc) return NO;
-    [enc setRenderPipelineState:pipe];
-    [enc setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}];
-    [enc setVertexBytes:vertices length:sizeof(vertices) atIndex:0];
-    [enc setVertexBytes:colors length:sizeof(colors) atIndex:1];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
+    if (!nx769j_triangle(cmd, pipe, texture, 1)) return NO;
     if (!surface) {
         id<MTLBuffer> buf = [device newBufferWithLength:stride * h options:MTLResourceStorageModeShared];
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
@@ -153,7 +165,7 @@ int nx769j_air_probe(id<MTLDevice> device, id<MTLCommandQueue> queue, int fd)
 {
     console = fd;
     LOG("start\n");
-    id<MTLLibrary> library = fixture(device);
+    id<MTLLibrary> library = nx769j_fixture(device, YES);
     if (!library) { LOG("FAIL fixture\n"); return 1; }
     if (!compute(device, queue, library)) { LOG("FAIL compute\n"); return 1; }
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
@@ -168,9 +180,16 @@ int nx769j_air_probe(id<MTLDevice> device, id<MTLCommandQueue> queue, int fd)
         (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@4608,
         (id)kIOSurfacePixelFormat:@((uint32_t)'BGRA')};
     IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-    BOOL ok = surface && render(device, queue, pipe, surface);
-    if (surface) CFRelease(surface);
-    if (!ok) { LOG("FAIL surface\n"); return 1; }
-    LOG("PASS compute private surface\n");
-    return 0;
+    if (!surface) { LOG("FAIL surface\n"); return 1; }
+    @try {
+        if (!render(device, queue, pipe, surface)) { LOG("FAIL surface\n"); return 1; }
+        LOG("PASS compute private surface\n");
+#if NX769J_XPROC_PROBE
+        return nx769j_share(device, queue, pipe, surface, fd);
+#else
+        return 0;
+#endif
+    } @finally {
+        CFRelease(surface);
+    }
 }

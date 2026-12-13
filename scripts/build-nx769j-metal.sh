@@ -3,7 +3,7 @@
 #   - NativeAdrenoMetal.bundle: UniXNU NativeMetal c6d29ca adapted by data-a-live's adapt_ios16.py, with the metal2vulkan
 #     720ef1ce runtime (NativeMetal's bridge patches, then data-a-live's m2v patches) as a Rust static library
 #   - vktest: data-a-live's Vulkan test (compute fill, triangle) against Turnip
-#   - mtltest: full data-a-live test, or NX769J_METAL_PROBE=blit or air for board probes
+#   - mtltest: full data-a-live test, or NX769J_METAL_PROBE=blit, air or xproc for board probes
 # The recipe follows third_party/data-a-live/metal/build_plugin.sh and vktest/build_ios.sh (MIT). Every input is pinned:
 #
 #   .cache/gpu-user/nativemetal          git archive of UniXNU drivers/AdrenoMetal at c6d29caad6d880cc8204ebe3bc34d77479a3255d
@@ -26,11 +26,11 @@ TP=$D/third_party/data-a-live
 PROBE=${NX769J_METAL_PROBE:-full}
 case "$PROBE" in
     full) xcrun -sdk iphoneos metal -v >/dev/null 2>&1 || {
-        echo 'Full mtltest needs MetalToolchain. Install it or set NX769J_METAL_PROBE to blit or air.' >&2
+        echo 'Full mtltest needs MetalToolchain. Install it or set NX769J_METAL_PROBE to blit, air or xproc.' >&2
         exit 2
     } ;;
-    blit|air) ;;
-    *) echo 'NX769J_METAL_PROBE must be full, blit or air' >&2; exit 2 ;;
+    blit|air|xproc) ;;
+    *) echo 'NX769J_METAL_PROBE must be full, blit, air or xproc' >&2; exit 2 ;;
 esac
 PROV=$(mktemp)
 trap 'rm -f "$PROV"' EXIT
@@ -174,13 +174,16 @@ if [ "$PROBE" = full ]; then
 else
 	echo "== mtltest ($PROBE, no Apple MetalToolchain)"
 	probe_args=("$D/package/gpu/metal/mtlblit.m")
-	if [ "$PROBE" = air ]; then
+	if [ "$PROBE" = air ] || [ "$PROBE" = xproc ]; then
 		probe_args+=(-DNX769J_AIR_PROBE=1 "$D/package/gpu/metal/mtlair.m" -framework IOSurface)
+	fi
+	if [ "$PROBE" = xproc ]; then
+		probe_args+=(-DNX769J_XPROC_PROBE=1 "$D/package/gpu/metal/mtlshare.m")
 	fi
 	xcrun clang "${BASE[@]}" -fobjc-arc -Wall -Werror "${probe_args[@]}" \
 		-framework Foundation -framework Metal -o "$OUT/mtltest"
 fi
-# The AIR and full tests also create a surface through SweetSurface. Leave the
+# The AIR, xproc and full tests also create a surface through SweetSurface. Leave the
 # Vulkan and buffer-only clients on the accelerator-only entitlement list.
 entitlements="$B/test-entitlements.plist"
 if [ "$PROBE" != blit ]; then
