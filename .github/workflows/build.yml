@@ -372,16 +372,18 @@ jobs:
         run: |
           chmod +x unixnu
           ./unixnu fetch -D ../UniXNU-NX769J
-          ./unixnu defconfig nx769j_ios27_defconfig -D ../UniXNU-NX769J
+          ./unixnu defconfig nx769j_ios27_native_defconfig -D ../UniXNU-NX769J
           ./unixnu tree -D ../UniXNU-NX769J
 
-      - name: Verify the patch order
+      - name: Verify standalone fixups and patch order
         run: |
           python3 - <<'PY'
           import json, pathlib, subprocess
           out = subprocess.run(['UniXNU/unixnu', 'status', '--json', '-D', 'UniXNU-NX769J'],
                                capture_output=True, text=True, check=True).stdout
           status = json.loads(out)
+          subprocess.run(['python3', 'UniXNU-NX769J/scripts/check-merged-config.py',
+                          status['config_path'], 'XNU_KERNEL_CHAINED_FIXUPS=n'], check=True)
           order = status.get('patch_order') or []
           print(f'resolved patch order: {len(order)} entries')
           for entry in order:
@@ -417,7 +419,7 @@ jobs:
             echo "::warning::parallel build failed, repeating serially for a readable diagnostic"
             ./unixnu build kernel --skip-prelink -j 1 -D ../UniXNU-NX769J 2>&1 | tee build-serial.log
           fi
-          test -s out/nx769j/ios-27.0.1-24A446/nx769j_ios27/kernel/kernel.macho
+          test -s out/nx769j/ios-27.0.1-24A446/nx769j_ios27_native/kernel/kernel.macho
 
       - name: Report the kernel
         if: always()
