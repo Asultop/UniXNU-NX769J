@@ -479,6 +479,28 @@ backboardd nor SpringBoard submitted a native job. The backboardd MACF denial
 persists despite eleven successful probe rounds and a visible home screen.
 A job owner is not a presented surface. No system GPU acceleration is claimed.
 
+## Four-client Quartz trial on 20F66
+
+On macOS, use the signed products from `scripts/build-nx769j-metal.sh` and
+an owner trust bundle without a previous GPU module. Run from the board root.
+
+```sh
+python3 scripts/make-nx769j-gpu-addon.py "$TRUST_IN" system.addon system.trustcache --system-clients
+python3 scripts/nx769j-metal-addon-manifest.py --addon system.addon --require-compositor
+```
+
+`--system-clients` selects `vktest,mtltest,backboardd,SpringBoard`.
+It is mutually exclusive with `--clients` and `--vktest-only`. The default
+remains `vktest,mtltest`. The checker exits nonzero for a missing file,
+malformed archive or inconsistent manifest. `--require-compositor` also
+requires both system names. This checks the plugin list only. Verify
+IOKit open results, completed GPU jobs and displayed surfaces separately.
+
+The [two matched boots](../../docs/SM8650-BRINGUP.md) each had one completed
+SpringBoard job. IOKit denied the backboardd open on both boots. Repacking
+the original signed Quartz products with `--system-clients` on macOS
+reproduced the tested addon and trust cache byte for byte.
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.

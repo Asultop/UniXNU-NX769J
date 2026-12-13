@@ -26,15 +26,22 @@ def parse(blob):
     if blob[:8] != MAGIC:
         raise ValueError('magic is %r' % blob[:8])
     count, zero, total = struct.unpack_from('<IIQ', blob, 8)
+    if total != len(blob):
+        raise ValueError(f'wrong addon size: declared {total}, got {len(blob)}')
     files = []
     at = 24
     while at < len(blob):
         name_len, mode, size, packed = struct.unpack_from('<IIQQ', blob, at)
         at += 24
-        name = blob[at:at + name_len].rstrip(b'\0').decode()
+        raw_name = blob[at:at + name_len]
+        if len(raw_name) != name_len or not raw_name.endswith(b'\0') or b'\0' in raw_name[:-1]:
+            raise ValueError('invalid addon path')
+        name = raw_name[:-1].decode()
         at += (name_len + 7) // 8 * 8
         data = zlib.decompress(blob[at:at + packed])
         at += (packed + 7) // 8 * 8
+        if at > total or len(data) != size:
+            raise ValueError(f'invalid entry size for {name}')
         files.append((name, mode, size, data))
     return (count, zero, total), files
 
@@ -55,15 +62,18 @@ def manifest_fields(data):
     for line in data.decode().splitlines():
         if ' ' in line:
             key, value = line.split(' ', 1)
+            if key.strip() in fields:
+                raise ValueError(f'duplicate manifest key {key.strip()}')
             fields[key.strip()] = value.strip()
     return fields
 
 
-def judge(header, files):
+def judge(header, files, *, require_compositor=False):
     count, zero, total = header
     names = [name for name, *_ in files]
     by_name = {name: data for name, _, _, data in files}
     rows = [('declared count matches the files', count == len(files), '%d vs %d' % (count, len(files)))]
+    rows.append(('entry names are unique', len(by_name) == len(names), str(len(by_name))))
     rows.append(('the format has one reserved word', zero == 0, str(zero)))
     bundle = [name for name in names if name.startswith('addons/NativeAdrenoMetal.bundle/')]
     rows.append(('the bundle travels in the addon', len(bundle) >= 2, ', '.join(bundle) or 'none'))
@@ -85,6 +95,8 @@ def judge(header, files):
     rows.append(('the manifest agrees about the compositor',
                  fields.get('compositor') == composer,
                  '%r vs %r' % (fields.get('compositor'), composer)))
+    if require_compositor:
+        rows.append(('both system clients are listed', composer == 'present', composer))
     try:
         info = plistlib.loads(by_name.get('addons/NativeAdrenoMetal.bundle/Info.plist', b''))
     except plistlib.InvalidFileException:
@@ -129,6 +141,21 @@ def selftest():
     rows = judge(header, files)
     assert all(ok for _, ok, _ in rows), [row for row in rows if not row[1]]
     assert header[2] == len(blob), (header[2], len(blob))
+    assert not all(ok for _, ok, _ in judge(header, files, require_compositor=True))
+    system = list(entries)
+    system[-2] = (*entries[-2][:2], b'vktest\nmtltest\nbackboardd\nSpringBoard\n')
+    system[-1] = (*entries[-1][:2], entries[-1][2].replace(b'mtltest', b'mtltest,backboardd,SpringBoard')
+                   .replace(b'missing', b'present'))
+    assert all(ok for _, ok, _ in judge(*parse(pack(system)), require_compositor=True))
+    assert not all(ok for _, ok, _ in judge(*parse(pack(system + [system[-2]])), require_compositor=True))
+    for offset in (16, 32):  # total length, first uncompressed length
+        broken = bytearray(blob)
+        broken[offset] ^= 1
+        try:
+            parse(broken)
+        except ValueError:
+            continue
+        raise AssertionError('incorrect size was accepted')
 
     for kind, binary in [('air', b'MTLBLIT: MTLAIR:'), ('xproc', b'MTLBLIT: MTLAIR: MTLXPROC:'),
                          ('stream', b'MTLBLIT: MTLAIR: MTLXPROC: MTLSTREAM:'),
@@ -173,29 +200,37 @@ def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--selftest', action='store_true')
     ap.add_argument('--addon', default=None)
+    ap.add_argument('--require-compositor', action='store_true',
+                    help='fail unless the packed list includes backboardd and SpringBoard')
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
         return 0
+    if args.require_compositor and not args.addon:
+        ap.error('--require-compositor requires --addon')
     packed = packer_writes_manifest(PACKER)
     print('%-46s %-6s %s' % ('the packer writes a manifest', 'ok' if packed else 'gap',
                              'manifest entry and count both present' if packed else 'missing'))
     if not args.addon:
         print('no addon given, so nothing was read back')
         print('1 check(s), %d gap(s)' % (0 if packed else 1))
-        return 0
+        return int(not packed)
     addon = Path(args.addon)
     if not addon.is_file():
         print('%-46s %-6s %s' % ('the addon was built', 'gap', 'missing %s' % addon))
         print('1 check(s), 1 gap(s)')
-        return 0
-    header, files = parse(addon.read_bytes())
-    rows = judge(header, files)
+        return 1
+    try:
+        header, files = parse(addon.read_bytes())
+        rows = judge(header, files, require_compositor=args.require_compositor)
+    except (OSError, ValueError, struct.error, zlib.error) as exc:
+        print(f'invalid addon: {exc}', file=sys.stderr)
+        return 1
     for check, ok, detail in rows:
         print('%-46s %-6s %s' % (check, 'ok' if ok else 'gap', detail))
     failed = sum(0 if ok else 1 for _, ok, _ in rows)
     print('%d check(s), %d gap(s)' % (len(rows), failed))
-    return 0
+    return int(failed != 0 or not packed)
 
 
 if __name__ == '__main__':

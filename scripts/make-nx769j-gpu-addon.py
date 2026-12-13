@@ -2,7 +2,7 @@
 """Pack the NX769J GPU userland (scripts/build-nx769j-metal.sh output) into a GPU addon for the boot payload, and the trust bundle
 that lets AMFI run it.
 
-  make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT [--clients NAME,...]
+  make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT [--clients NAME,... | --system-clients]
   make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT --vktest-only SIGNED_DIR
 
 The addon is UniXNU's NGPUADD2 file (scripts/make-gpu-addon.py layout: "NGPUADD2", u32 count, u32 0, u64 total bytes; per file
@@ -108,9 +108,8 @@ def verify_metal_clients(probe, programs):
 def metal_files(clients):
     missing = [p for p in ('backboardd', 'SpringBoard') if p not in clients.split(',')]
     if missing:
-        print('clients list leaves %s without a device: the system boots and every window is composed '
-              'on the software renderer. Pass --clients %s to give it one.'
-              % (', '.join(missing), ','.join(clients.split(',') + missing)))
+        print('Metal allowlist excludes %s. Use --system-clients for the four-client trial.'
+              % ', '.join(missing))
     bundle = OUT / 'NativeAdrenoMetal.bundle'
     executables = [bundle / 'NativeAdrenoMetal', bundle / 'libvulkan_freedreno.dylib', OUT / 'vktest', OUT / 'mtltest']
     files = [
@@ -171,6 +170,9 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     clients = 'vktest,mtltest'
     mode.add_argument('--clients', default=clients)
+    mode.add_argument('--system-clients', dest='clients', action='store_const',
+                      const=clients + ',backboardd,SpringBoard',
+                      help='include both system processes in the plugin list alongside the two probes')
     mode.add_argument('--vktest-only', type=Path, metavar='SIGNED_DIR')
     args = parser.parse_args()
     trust_in, addon_out, trust_out = args.trust_in, args.addon_out, args.trust_out
