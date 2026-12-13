@@ -652,24 +652,31 @@ AIR_ROWS = (
 # The kernel can interrupt a console write between two characters. Only join
 # the observed enter/init pair for the same process, never arbitrary log lines.
 METAL_MEMORY_LOG = re.compile(
-    r'(?<=\w)\[ *\d+\.\d+\]: /System/Library/[\w./-]+\[(?P<pid>\d+)\] ==> \(apply-protobox\)'
+    r'(?<=\w)(?:\[ *\d+\.\d+\]: )?/System/Library/[\w./-]+/(?P<proc>[\w.-]+)'
+    r'\[(?P<pid>\d+)\] ==> (?:\(apply-protobox\)|(?P=proc))'
     r'memorystatus_update\(enter\): pid (?P=pid), priority \d+, dirty=0x[0-9a-f]+, '
     r'Active\(-?\d+MB [A-Z ]+\), Inactive\(-?\d+MB, [A-Z ]+\)\r?\n'
     r'\[ *\d+\.\d+\]: memorystatus_update: init: limit on pid (?P=pid) \(-?\d+MB [A-Z ]+\) '
     r'targeting priority\(\d+\) dirty\?=0x[0-9a-f]+ *\r?\n(?=\w)')
-METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
+METAL_RECORD = re.compile(r'(MTLBLIT|MTLAIR|MTLXPROC): ([^\r\n]*)|' + re.escape(METAL_CHILD) +
                           r'([^\r\n]*)|NX769J WD armed boot=|VKTEST: start\b')
 
 
-def blit_sample(air=False):
+def blit_sample(air=False, xproc=False):
     rows = ''.join('MTLBLIT: ' + row + '\n' for row in BLIT_ROWS)
-    if air:
+    if air or xproc:
         rows += ''.join('MTLAIR: ' + row + '\n' for row in AIR_ROWS)
+    if xproc:
+        rows += ('MTLXPROC: start pid 157 id 3 seed 1\n'
+                 'MTLXPROC: ready pid 176 id 3 A750 1125x2436 stride 4608 imports 1\n')
+        for n, color in enumerate(('ff0000ff', 'ffff0000', 'ff00ff00'), 1):
+            rows += f'MTLXPROC: frame {n} pid 176 id 3 seed 1 bgra {color} shader 0 blit 0 cpu 0 padding 0\n'
+        rows += 'MTLXPROC: reader pid 176 status 0\nMTLXPROC: PASS frames 3 imports 1\n'
     return rows + METAL_CHILD + 'spawn 0, exit status 0\n'
 
 
 def metal_runs(text):
-    """Keep the launcher's wait status with the blit and optional AIR stages it ran."""
+    """Keep each launcher wait status with its own blit, AIR and reader records."""
     runs = []
     current = None
     for m in METAL_RECORD.finditer(METAL_MEMORY_LOG.sub('', text)):
@@ -694,6 +701,8 @@ def metal_attempt(run, air):
     expected.append(('child', 'spawn 0, exit status 0'))
     actual = []
     for tag, line in run:
+        if tag == 'MTLXPROC':
+            continue
         if tag == 'child':
             status = re.fullmatch(r'spawn (-?\d+), exit status (0x[0-9a-f]+|\d+)', line)
             if status and (int(status[1]) or int(status[2], 16)):
@@ -725,14 +734,40 @@ def metal_attempt(run, air):
                     else 'A750 bridge, 16384 bytes, intact guards and clean exit')
 
 
-def metal_verdicts(text):
+def xproc_attempt(run):
+    rows = [line for tag, line in run if tag == 'MTLXPROC']
+    failure = next((row for row in rows if row.startswith('FAIL')), None)
+    if failure:
+        return 'FAIL', failure
+    state, why = metal_attempt(run, True)
+    if state != 'PASS':
+        return state, why
+    if len(rows) != 7 or [tag for tag, _ in run[-8:]] != ['MTLXPROC'] * 7 + ['child']:
+        return 'INCOMPLETE', 'expected seven reader checkpoints after AIR and before exit'
+    start = re.fullmatch(r'start pid ([1-9]\d*) id ([1-9]\d*) seed (\d+)', rows[0])
+    ready = re.fullmatch(r'ready pid ([1-9]\d*) id ([1-9]\d*) A750 1125x2436 stride 4608 imports 1', rows[1])
+    if not start or not ready or start[1] == ready[1] or start[2] != ready[2]:
+        return 'FAIL', 'invalid writer, reader or surface identity'
+    pid, sid, seed = ready[1], start[2], start[3]
+    for n, color in enumerate(('ff0000ff', 'ffff0000', 'ff00ff00'), 1):
+        expected = f'frame {n} pid {pid} id {sid} seed {seed} bgra {color} shader 0 blit 0 cpu 0 padding 0'
+        if rows[n + 1] != expected:
+            return 'FAIL', f'expected {expected}, got {rows[n + 1]}'
+    if rows[-2:] != [f'reader pid {pid} status 0', 'PASS frames 3 imports 1']:
+        return 'FAIL', 'reader exit or completion mismatch'
+    return 'PASS', f'writer {start[1]}, reader {pid}, surface {sid}, seed {seed}, three shader/blit/CPU matches'
+
+
+def metal_verdicts(text, *, include_xproc=False):
     runs = metal_runs(text)
-    for air in (False, True):
-        tag = 'MTLAIR' if air else 'MTLBLIT'
+    stages = [('MTLBLIT', lambda run: metal_attempt(run, False)), ('MTLAIR', lambda run: metal_attempt(run, True))]
+    if include_xproc:
+        stages.append(('MTLXPROC', xproc_attempt))
+    for tag, grade in stages:
         if not any(t == tag for run in runs for t, _ in run):
             yield 'INCOMPLETE', 'no ' + tag + ' records'
             continue
-        results = [metal_attempt(run, air) for run in runs]
+        results = [grade(run) for run in runs]
         failure = next(((i, state, why) for target in ('FAIL', 'INCOMPLETE')
                         for i, (state, why) in enumerate(results, 1) if state == target), None)
         if failure:
@@ -747,10 +782,10 @@ def blit_verdict(text):
 
 
 def report(text, limit):
-    blit, air = metal_verdicts(text)
+    blit, air, xproc = metal_verdicts(text, include_xproc=True)
     sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)),
                 ('Vulkan', [': '.join(vulkan_verdict(text))]), ('Blit', [': '.join(blit)]), ('AIR', [': '.join(air)]),
-                ('ring', ring_section(text)),
+                ('XProc', [': '.join(xproc)]), ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -1032,6 +1067,33 @@ def selftest():
     denied = air.split('MTLAIR: commit surface')[0] + 'MTLAIR: FAIL surface\n' + METAL_CHILD + 'spawn 0, exit status 0x100\n'
     failed_blit, failed_air = metal_verdicts(denied + air)
     assert failed_blit[0] == failed_air[0] == 'FAIL' and 'surface' in failed_air[1]
+    def xproc_state(text):
+        return tuple(metal_verdicts(text, include_xproc=True))[2][0]
+
+    xproc = blit_sample(xproc=True)
+    assert xproc_state(air) == 'INCOMPLETE'
+    assert xproc_state(xproc * 2) == 'PASS'
+    assert xproc_state(xproc.replace('seed 1', 'seed 0')) == 'PASS'
+    # The handset interrupted the third padding count with a named executable.
+    named = interrupt.replace('[   89.970309]: ', '').replace('(apply-protobox)', 'Agent')
+    broken = xproc.replace('cpu 0 padding 0\nMTLXPROC: reader', 'cpu 0 paddin' + named + 'g 0\nMTLXPROC: reader')
+    assert xproc_state(broken.replace('\n', '\r\n')) == 'PASS'
+    for bad in (broken.replace('==> Agent', '==> Other'), broken.replace('limit on pid 172', 'limit on pid 173')):
+        assert xproc_state(bad) != 'PASS'
+    for old, new in [('ready pid 176', 'ready pid 157'), ('reader pid 176', 'reader pid 172'),
+                     ('frame 2', 'frame 3'), ('frame 3 pid 176', 'frame 3 pid 177'),
+                     ('seed 1 bgra ffff0000', 'seed 2 bgra ffff0000'), ('bgra ffff0000', 'bgra ff0000ff'),
+                     ('id 3 A750', 'id 4 A750'), ('imports 1', 'imports 2'), ('shader 0', 'shader 1'),
+                     ('blit 0', 'blit 1'), ('cpu 0', 'cpu 1'), ('padding 0', 'padding 1'),
+                     ('status 0', 'status 9'), ('exit status 0', 'exit status 0x100')]:
+        assert xproc_state(xproc.replace(old, new) + xproc) == 'FAIL', old
+    for line in xproc.splitlines(True):
+        assert xproc_state(xproc.replace(line, '') + xproc) != 'PASS', line
+    for boundary in ('NX769J WD armed boot=45', 'VKTEST: start', 'MTLXPROC: FAIL ipc'):
+        assert xproc_state(xproc.replace('MTLXPROC: frame 2', boundary + '\nMTLXPROC: frame 2')) != 'PASS'
+    assert xproc_state(xproc.replace('MTLXPROC: start', 'MTLXPROC: FAIL lookup\nMTLXPROC: start')) == 'FAIL'
+    assert xproc_state(xproc.replace('MTLAIR: PASS compute private surface\n', '').replace(
+        'MTLXPROC: reader', 'MTLAIR: PASS compute private surface\nMTLXPROC: reader')) != 'PASS'
     print('selftest ok')
 
 

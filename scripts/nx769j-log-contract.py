@@ -22,6 +22,7 @@ PROBES = {
     'VKTEST: ': 'third_party/data-a-live/vktest/vktest.c',
     'MTLBLIT: ': 'package/gpu/metal/mtlblit.m',
     'MTLAIR: ': 'package/gpu/metal/mtlair.m',
+    'MTLXPROC: ': 'package/gpu/metal/mtlshare.m',
 }
 PATTERN = re.compile(r're\.compile\(\s*r?[\'"](.+?)[\'"]\s*\)')
 # Prefixes that are fixture-only or generic; they are not a contract with the kernel.

@@ -70,7 +70,10 @@ def rows_of(text):
 
 def selftest():
     report = milestone_module().report_module()
-    probe = report.vulkan_sample() + report.blit_sample(air=True)
+    probe = report.vulkan_sample() + report.blit_sample(xproc=True)
+    stale = rows_of(CAPTURE + probe.replace('bgra ffff0000', 'bgra ff0000ff'))
+    assert stale['gpu Metal AIR'] == 'PASS' and stale['gpu Metal xproc'] == 'FAIL', stale
+    assert rows_of(report.blit_sample(air=True))['gpu Metal xproc'] == 'PARTIAL'
     blit = rows_of(CAPTURE + probe.replace('copy_wrong 0 guard_changed 0', 'copy_wrong 0 guard_changed 1'))
     assert blit['gpu Vulkan'] == 'PASS' and blit['gpu Metal blit'] == 'FAIL', blit
     surface = rows_of(CAPTURE + probe.replace('2738484 wrong 0 padding_changed 0', '2738484 wrong 0 padding_changed 1'))

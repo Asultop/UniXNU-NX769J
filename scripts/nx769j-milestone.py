@@ -140,9 +140,10 @@ def verdicts(text):
     else:
         out.append(("power gauge", "FAIL", "the sweep covered the bus and no window ranks as the gauge"))
 
-    blit, air = report.metal_verdicts(text)
+    blit, air, xproc = report.metal_verdicts(text, include_xproc=True)
     for name, (state, reason) in [('gpu Vulkan', report.vulkan_verdict(text)),
-                                  ('gpu Metal blit', blit), ('gpu Metal AIR', air)]:
+                                  ('gpu Metal blit', blit), ('gpu Metal AIR', air),
+                                  ('gpu Metal xproc', xproc)]:
         out.append((name, 'PARTIAL' if state == 'INCOMPLETE' else state, reason))
 
     gpu = "\n".join(report.gpu_section(text))
@@ -263,6 +264,7 @@ def selftest():
     assert rows["gpu Vulkan"] == "PARTIAL", rows
     assert rows["gpu Metal blit"] == "PARTIAL", rows
     assert rows["gpu Metal AIR"] == "PARTIAL", rows
+    assert rows["gpu Metal xproc"] == "PARTIAL", rows
     blit = report_module().blit_sample()
     assert dict((n, s) for n, s, _ in verdicts(FULL + blit))['gpu Metal blit'] == 'PASS'
     assert dict((n, s) for n, s, _ in verdicts(blit.replace('spawn 0', 'spawn 2')))['gpu Metal blit'] == 'FAIL'
