@@ -482,6 +482,67 @@ class MarkerCaptureTest(unittest.TestCase):
                 else:
                     self.assertIn('Capture budget reached. Reserving time for 9008.', messages)
 
+    def test_edl_on_fault_drains_the_panic_and_keeps_the_watchdog_fallback(self):
+        g = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture'].__globals__
+        cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
+                              location='1-2.2:1.0')
+        edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
+        for mode in ('ready', 'silent', 'short', 'missing-header'):
+            sent, received, messages, now = [], [], [], [0.0]
+            prepare = b'NX769J EDL PREPARE\n'
+            go = b'NX769J EDL GO 0123456789abcdef\n'
+
+            def write(data):
+                sent.append(data)
+                if data == prepare:
+                    self.assertGreaterEqual(now[0], 7.0)
+                    if mode == 'short':
+                        return 1
+                return len(data)
+
+            def read(_size):
+                if len(received) < 2:
+                    now[0] += 3
+                    data = b'\r\nNX769J WD ACK ' + sent[-1][-9:-1] + b'\r\n'
+                    if not received:
+                        marker = b'' if mode == 'missing-header' else BOOT_LEASE
+                        data = marker + b'\r\nNX769J EARLY panic\r\n' + data
+                elif len(received) == 2:
+                    now[0] += 0.4
+                    data = (b'panic(cpu 0 caller 0x1): bad root\n'
+                            b'NX769J EDL READY 1111111111111111\r\n')
+                elif go in sent or now[0] >= 21.3:
+                    raise OSError('detached')
+                else:
+                    now[0] += 0.2
+                    data = b''
+                    if mode == 'ready' and prepare in sent:
+                        data = b'56789abcdef\r\n' if received[-1].endswith(b'01234') else b'\r\nNX769J EDL READY 01234'
+                received.append(data)
+                return data
+
+            def ports():
+                return [edl] if go in sent or now[0] >= 21.3 else [cdc]
+
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(g, usb_ports=ports, report=messages.append), \
+                    patch.object(g['serial'], 'Serial') as opened, patch('time.monotonic', side_effect=lambda: now[0]):
+                opened.return_value.in_waiting = 1024
+                opened.return_value.write.side_effect = write
+                opened.return_value.read.side_effect = read
+                output = Path(tmp) / 'log'
+                rc = g['capture'](g['CDC'], None, output, 55, watchdog=True, build='24A446', early=True,
+                                  until_fault=True, location='1-2.2', edl_on_fault=True)
+                self.assertEqual(rc, 1)  # Recovery never changes the panic result.
+                opened.assert_called_once()
+                self.assertEqual(output.read_bytes(), b''.join(received))
+                self.assertEqual(sum(w.startswith(b'NX769J WD FEED ') for w in sent), 2)
+                self.assertEqual(prepare in sent, mode != 'missing-header')
+                self.assertEqual([w for w in sent if b' GO ' in w], [go] if mode == 'ready' else [])
+                self.assertTrue(any('05c6:9008 on USB 1-2.2' in line for line in messages))
+                self.assertEqual(any('after CDC-EDL GO' in msg for msg in messages), mode == 'ready')
+                self.assertNotIn('Watchdog return was not verified.', messages)
+
     def test_until_fault_reports_disconnect_without_claiming_a_timed_reset(self):
         g = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture'].__globals__
         cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
@@ -505,7 +566,8 @@ class MarkerCaptureTest(unittest.TestCase):
         default = dict(build='24A446', early=True, watchdog=True, seconds=145, until_fault=True)
         with patch.dict(g, usb_ports=Mock(side_effect=AssertionError('unexpected USB access'))):
             for change in (dict(early=False), dict(watchdog=False), dict(verify_unfed=True),
-                           dict(build='20F66'), dict(seconds=25), dict(watchdog_acks=1)):
+                           dict(build='20F66'), dict(seconds=25), dict(watchdog_acks=1),
+                           dict(edl_on_fault=True), dict(edl_on_fault=True, until_fault=False, location='1-2.2')):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     g['capture'](g['CDC'], None, Path('unused'), **(default | change))
 

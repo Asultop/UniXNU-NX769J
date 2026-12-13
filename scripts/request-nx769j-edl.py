@@ -13,10 +13,9 @@ import time
 import serial
 from serial.tools import list_ports
 
-from nx769j_console_port import CDC, identity, is_console
+from nx769j_console_port import CDC, EdlHandshake, identity, is_console
 
 EDL = (0x05C6, 0x9008)
-READY = re.compile(rb'(?:^|\n)NX769J EDL READY ([0-9a-f]{16})\r\n')
 ERROR = re.compile(rb'NX769J EDL ERROR ([A-Z0-9 ]+)\r')
 TRACE = re.compile(rb'NX769J EDL (CALL|SMC) ([0-9a-f]{16}) ([0-9a-f]{16})\r')
 
@@ -44,20 +43,13 @@ def request_edl(port_name=None, timeout=45):
     link.open()
     try:
         link.dtr = True
-        received = b''
-        next_query = 0
+        request = EdlHandshake(link)
+        request.poll(b'')
         while time.monotonic() < deadline:
-            now = time.monotonic()
-            if now >= next_query:
-                link.write(b'NX769J EDL PREPARE\n')
-                next_query = now + 2
-            received = (received + link.read(min(max(link.in_waiting, 1), 4096)))[-8192:]
-            offer = READY.search(received)
-            if offer:
+            if request.poll(link.read(min(max(link.in_waiting, 1), 4096))):
                 break
         else:
-            raise RuntimeError('No EDL handshake before timeout. Check that the boot arguments enable EDL and that no capture handle owns the port.')
-        link.write(b'NX769J EDL GO ' + offer[1] + b'\n')
+            raise RuntimeError('No EDL handshake before timeout. Check the boot arguments and serial port owner.')
         print(f'{target.device} accepted the handshake. Waiting for 05c6:9008 at USB {cable}.', flush=True)
         received = b''
         readable = True

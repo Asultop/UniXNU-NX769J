@@ -13,7 +13,7 @@ from serial.tools import list_ports
 from nx769j_cdc_boot import BOOT_LEASE, EARLY_MARKER, ObserverText
 from nx769j_cdc_panic import PanicDetector
 from nx769j_cdc_watchdog import HostWatchdog
-from nx769j_console_port import BUILDS, CDC, console_build, is_console
+from nx769j_console_port import BUILDS, CDC, EdlHandshake, console_build, is_console
 
 EDL = (0x05C6, 0x9008)
 RETURN_BUDGET = 25  # 15 s after the last FEED plus USB enumeration.
@@ -33,7 +33,7 @@ def usb_path(port):
     return (port.location or '').split(':', 1)[0]
 
 
-def watchdog_return(cable, started, deadline, *, unfed=False):
+def watchdog_return(cable, started, deadline, *, unfed=False, requested=None):
     # CPU1 arms the first lease before enumeration. The host can only time
     # from CDC open, so a late attachment cannot verify that full interval.
     lease, event, minimum = (45, 'CDC open without FEED', 40) if unfed else (15, 'last ACK', 14)
@@ -43,7 +43,11 @@ def watchdog_return(cable, started, deadline, *, unfed=False):
             if started is None:
                 report(f'{plugs[0].device} 05c6:9008 on USB {cable} after CDC loss. Lease timing unknown.')
                 return False
-            elapsed = time.monotonic() - started
+            now = time.monotonic()
+            elapsed = now - started
+            if requested is not None and elapsed < minimum:
+                report(f'{plugs[0].device} 05c6:9008 on USB {cable}, {now - requested:.3f}s after CDC-EDL GO.')
+                return True
             report(f'{plugs[0].device} 05c6:9008 on USB {cable}, {elapsed:.3f}s after {event}.')
             if minimum <= elapsed <= lease + 10:
                 return True
@@ -56,7 +60,9 @@ def watchdog_return(cable, started, deadline, *, unfed=False):
 
 def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None,
             *, early=False, verify_return=False, location=None, verify_unfed=False, watchdog_acks=None,
-            until_fault=False):
+            until_fault=False, edl_on_fault=False):
+    if edl_on_fault and (not until_fault or not location):
+        raise ValueError('--edl-on-fault requires --watchdog-until-fault and --location')
     if until_fault:
         if not early or not watchdog or watchdog_acks is not None or seconds <= RETURN_BUDGET:
             raise ValueError('--watchdog-until-fault requires --early --watchdog, more than '
@@ -129,6 +135,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     handoff_tail = b''
     observer = ObserverText(report) if build == '24A446' else None
     stopped = verify_unfed
+    request = None
+    last_rx = None
     link_failed = False
     keep = max(map(len, markers)) - 1
     found_marker = False
@@ -147,12 +155,13 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                 data = reader.read(min(max(reader.in_waiting, 1), 16384))
             except OSError as error:
                 if stopped:
-                    report(f'{port} stopped responding. Checking for the watchdog reset.')
+                    report(f'{port} stopped responding. Checking for 9008.')
                     break
                 report(f'{port} read/write failed: {error}')
                 link_failed = bool(wd)
                 break
             if data:
+                last_rx = time.monotonic()
                 log.write(data)
                 log.flush()
                 if not count:
@@ -178,6 +187,20 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     tail = block[-keep:]
                     if found_marker:
                         report('Received ' + found_marker.decode('ascii'))
+            if request and request.sent is None:
+                # Drain the panic tail before PREPARE. Keep both directions on
+                # this handle so reopening CDC cannot purge queued log bytes.
+                now = time.monotonic()
+                if now - wd.last_ack >= 7:
+                    report('CDC-EDL handshake expired. Waiting for the watchdog.')
+                    request = None
+                elif request.next_query is not None or now - last_rx >= 0.6:
+                    try:
+                        if request.poll(data):
+                            report('CDC-EDL GO sent. Waiting for fresh 9008.')
+                    except OSError as error:
+                        report(f'CDC-EDL failed: {error}. Waiting for the watchdog.')
+                        request = None
             if wd:
                 try:
                     wd.observe(data)
@@ -192,6 +215,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     if until_fault:
                         report('Fresh post-fault watchdog ACK verified.' if reached else
                                'Capture budget reached. Reserving time for 9008.')
+                    if reached and edl_on_fault and found_handoff:
+                        request = EdlHandshake(reader)
                     stopped = True
                     deadline = min(deadline, wd.last_ack + RETURN_BUDGET)
                     report(f'Stopped FEED after {wd.count} ACKs. Keeping DTR high until disconnect.')
@@ -209,7 +234,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
         # while leaving the watchdog timing and boot checks failed.
         limit = time.monotonic() + RETURN_BUDGET if wd.count else opened_at + 55
         watchdog_return(cable, None, min(deadline, limit))
-    if verify_return and (not stopped or not watchdog_return(cable, wd.last_ack, deadline)):
+    if verify_return and (not stopped or not watchdog_return(cable, wd.last_ack, deadline,
+                                                           requested=request.sent if request else None)):
         report('Watchdog return was not verified.')
         return 1
     if failure or link_failed:
@@ -243,6 +269,9 @@ def main():
     parser.add_argument('--watchdog-until-fault', action='store_true',
                         help='with --build 24A446 --early --watchdog, stop after a fresh post-fault ACK '
                              'or when 25 s remain, then verify 9008 on the same USB path')
+    parser.add_argument('--edl-on-fault', action='store_true',
+                        help='after a fresh post-fault ACK and quiet capture, request CDC-EDL on the open port. '
+                             'Requires --watchdog-until-fault and --location. Retains timeout recovery.')
     parser.add_argument('--verify-unfed-return', action='store_true',
                         help='with --early, send no FEED and check the first 45 s lease on the same USB path')
     parser.add_argument('--require-xnu-marker', action='store_true',
@@ -253,7 +282,7 @@ def main():
     if args.usb_id is None:
         if (args.out or args.port or args.require_xnu_marker or args.watchdog or args.build
                 or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return
-                or args.watchdog_acks is not None or args.watchdog_until_fault):
+                or args.watchdog_acks is not None or args.watchdog_until_fault or args.edl_on_fault):
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
@@ -272,7 +301,7 @@ def main():
                        args.seconds, args.require_xnu_marker, args.watchdog, args.build,
                        early=args.early, verify_return=args.verify_watchdog_return, location=args.location,
                        verify_unfed=args.verify_unfed_return, watchdog_acks=args.watchdog_acks,
-                       until_fault=args.watchdog_until_fault)
+                       until_fault=args.watchdog_until_fault, edl_on_fault=args.edl_on_fault)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 

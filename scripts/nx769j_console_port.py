@@ -1,5 +1,7 @@
 """Identify the NX769J developer console; never match EDL by port name."""
+import re
 import sys
+import time
 
 CDC = (0x1209, 0x316D)
 BUILDS = ('20F66', '24A446')
@@ -35,3 +37,34 @@ def console_build(port):
 
 def is_console(port):
     return console_build(port) is not None
+
+
+class EdlHandshake:
+    """Exchange a fresh challenge on a single, already identified CDC handle."""
+    ready = re.compile(rb'(?:^|\n)NX769J EDL READY ([0-9a-f]{16})\r\n')
+
+    def __init__(self, link):
+        self.link = link
+        self.buffer = b''
+        self.next_query = None
+        self.sent = None
+
+    def _write(self, message):
+        if self.link.write(message) != len(message):
+            raise OSError('Incomplete CDC-EDL command')
+
+    def poll(self, data):
+        if self.sent is not None:
+            return True
+        now = time.monotonic()
+        if self.next_query is not None:
+            self.buffer = (self.buffer + data)[-32768:]
+            offer = self.ready.search(self.buffer)
+            if offer:
+                self._write(b'NX769J EDL GO ' + offer[1] + b'\n')
+                self.sent = now
+                return True
+        if self.next_query is None or now >= self.next_query:
+            self._write(b'NX769J EDL PREPARE\n')
+            self.next_query = now + 2
+        return False

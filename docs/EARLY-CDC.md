@@ -75,6 +75,19 @@ so the raw file retains the panic tail. It checks for a fresh `05c6:9008`
 on the original USB path. An unexpected link loss leaves the last accepted
 FEED unknown. The probe reports a reattachment separately in that case.
 
+Add `--edl-on-fault` to the capture command to request EDL on the same
+CDC handle. Use `--seconds 198` for a full 24A446 root boot. The probe
+waits for the post-fault ACK, stops FEED and drains the console before
+sending PREPARE. It sends GO only for the challenge returned on that link.
+If the exchange fails, CPU1 still has its independent 15 second lease.
+Leave the second serial client closed. A boot failure returns a nonzero
+status even when the phone reached EDL.
+
+`ram01` recorded a PID 1 panic followed by ACK 23 and GO. COM20 detached
+and COM10 (`05c6:9008`) appeared on USB 1-2.2 after 0.479 s. `ufs03`
+used expiry alone and returned in 15.460 s after the last ACK. Both runs
+had the same CPU1 observer. Neither proves recovery if CPU1 itself stops.
+
 The default 145 seconds include enumeration and 25 seconds for recovery.
 Even without a fault, the probe stops feeding when it reaches the recovery
 budget. This ends the test boot. Allow more time with `--seconds` for a
