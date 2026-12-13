@@ -339,6 +339,7 @@ class SweetHIDButtons : public IOHIDEventService {
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	bool key(UInt32 usage, bool down);
+	bool keyAt(UInt32 usage, bool down, uint64_t timestamp);
 	bool ready() const { return handleIsOpen(nullptr); }
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
@@ -407,7 +408,13 @@ SweetHIDButtons::start(IOService *provider)
 bool
 SweetHIDButtons::key(UInt32 usage, bool down)
 {
-	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
+	return keyAt(usage, down, mach_absolute_time());
+}
+
+bool
+SweetHIDButtons::keyAt(UInt32 usage, bool down, uint64_t timestamp)
+{
+	IOHIDEvent *event = IOHIDEvent::keyboardEvent(timestamp, kHIDPage_Consumer, usage, down);
 	if (!event) {
 		return false;
 	}
@@ -554,7 +561,7 @@ static uint32_t gEdgesRefused;
 
 /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
 extern "C" int
-sweet_hid_key_ex(int key, int down)
+sweet_hid_key_at(int key, int down, uint64_t timestamp)
 {
 	static const UInt32 usages[] = {
 		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
@@ -562,7 +569,7 @@ sweet_hid_key_ex(int key, int down)
 	};
 
 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0])) &&
-	    gSweetButtons->key(usages[key], down != 0)) {
+	    gSweetButtons->keyAt(usages[key], down != 0, timestamp)) {
 		__atomic_add_fetch(&gEdgesDelivered, 1, __ATOMIC_RELAXED);
 		return 1;
 	}
@@ -574,6 +581,12 @@ sweet_hid_key_ex(int key, int down)
 		IOLog("NX769J KEYS edge %d %d reached no HID client\n", key, down);
 	}
 	return 0;
+}
+
+extern "C" int
+sweet_hid_key_ex(int key, int down)
+{
+	return sweet_hid_key_at(key, down, mach_absolute_time());
 }
 
 extern "C" void

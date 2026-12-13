@@ -14,7 +14,7 @@
 // 0x0c400000, obsrvr 0x0c440000, version 7 layout with the APID table at
 // core + 0x2000 and 0x20-byte observer channels of the executing environment.
 //
-//   nx769j-keys=1  sample every 100 ms and forward edges to sweet_hid_key()
+//   nx769j-keys=1  sample every 40 ms and forward stable edges to SweetHID
 //   nx769j-keys=0  nothing, and that is the default
 //
 // The sampler runs on its own kernel thread rather than a thread call: the HID
@@ -32,10 +32,11 @@
 #include <pexpert/pexpert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "SideKeyDebounce.h"
 
-extern "C" void sweet_hid_key(int key, int down);
 extern "C" int sweet_hid_buttons_ready(void);
 extern "C" int sweet_hid_key_ex(int key, int down);
+extern "C" int sweet_hid_key_at(int key, int down, uint64_t timestamp);
 extern "C" void sweet_hid_button_stats(uint32_t *delivered, uint32_t *refused);
 
 extern "C" {
@@ -67,7 +68,7 @@ constexpr uint32_t kRegRtSts = 0x10;
 constexpr uint32_t kPonKpdpwr = 1u << 7;
 constexpr uint32_t kPonResin = 1u << 6;
 
-constexpr uint32_t kTickMs = 100;      /* sampling period */
+constexpr uint32_t kTickMs = 40;
 constexpr uint32_t kRetryMs = 1000;    /* backoff after a failed sample, as the UEFI driver does */
 constexpr uint32_t kFaultBudget = 16;  /* consecutive faults before parking the sampler */
 constexpr uint32_t kStuckSamples = 3;  /* failed samples before a held key is released */
@@ -76,6 +77,9 @@ constexpr uint32_t kReportMs = 5000;   /* state line cadence */
 constexpr int kKeyPower = 0;
 constexpr int kKeyVolumeUp = 1;
 constexpr int kKeyVolumeDown = 2;
+constexpr const char *kKeyNames[] = { "power", "volume up", "volume down" };
+constexpr unsigned kKeyCount = sizeof(kKeyNames) / sizeof(kKeyNames[0]);
+nx769j_keys::SideKeyDebounce fKeys[kKeyCount];
 
 IOLock *fBusLock;
 volatile uint32_t *fCore;
@@ -152,36 +156,26 @@ read8(int apid, uint32_t reg, uint8_t *value)
 }
 
 void
-releaseHeld(void)
+reportEdge(unsigned key, bool down, bool recovery)
 {
-	static const int keys[] = { kKeyPower, kKeyVolumeUp, kKeyVolumeDown };
-	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-		uint32_t bit = 1u << keys[i];
-		if (fDownMask & bit) {
-			fDownMask &= ~bit;
-			sweet_hid_key(keys[i], 0);
-			fEvents++;
-			IOLog("NX769J KEYS release %d after a failed sample\n", keys[i]);
-		}
+	const uint32_t bit = 1u << key;
+	if (down) {
+		__atomic_fetch_or(&fDownMask, bit, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_and(&fDownMask, ~bit, __ATOMIC_RELAXED);
 	}
+	const uint64_t stamp = mach_absolute_time();
+	const int callback = sweet_hid_key_at(key, down, stamp);
+	fEvents++;
+	IOLog("NX769J KEYS %s%s %s ts %llu callback %s\n", recovery ? "recovery " : "", kKeyNames[key],
+	    down ? "down" : "up", (unsigned long long)stamp, callback ? "yes" : "no");
 }
 
 void
-edge(int key, bool down, const char *name)
+edge(int key, bool down)
 {
-	uint32_t bit = 1u << key;
-	bool was = (fDownMask & bit) != 0;
-	if (down == was) {
-		return;
-	}
-	if (down) {
-		fDownMask |= bit;
-	} else {
-		fDownMask &= ~bit;
-	}
-	sweet_hid_key(key, down ? 1 : 0);
-	fEvents++;
-	IOLog("NX769J KEYS %s %s\n", name, down ? "down" : "up");
+	const auto changed = fKeys[key].sample(down);
+	if (changed != nx769j_keys::Edge::None) reportEdge(key, down, false);
 }
 
 void
@@ -201,8 +195,11 @@ sample(void)
 			IOLog("NX769J KEYS fault pon %d/%d gpio %d/%d\n",
 			    (int)ponStatus, (int)fPonApid, (int)gpioStatus, (int)fGpioApid);
 		}
-		if (++fStreak >= kStuckSamples) {
-			releaseHeld();
+		for (auto &key : fKeys) key.invalidate();
+		if (++fStreak == kStuckSamples) {
+			for (unsigned key = 0; key < kKeyCount; key++) {
+				if (fKeys[key].disarm() == nx769j_keys::Edge::Up) reportEdge(key, false, true);
+			}
 		}
 		if (fStreak >= kFaultBudget && !fParked) {
 			fParked = true;
@@ -218,22 +215,18 @@ sample(void)
 	if (haveGpio) {
 		fGpioState = gpio;
 	}
-	/* The first sample says what relaxed looks like. Deciding a press from it would
- * turn a wrong polarity or a floating line into three presses at boot, which is
- * the one moment nothing can tell them apart from a hand on the phone. The raw
- * values go to the log so the polarity can be read off a capture. */
+	/* Log the raw boot state before debouncing. Each key arms independently. */
 	if (!fBaselined) {
 		fBaselined = true;
 		IOLog("NX769J KEYS baseline pon %02x gpio %02x -> power %d volume-down %d volume-up %d\n",
 		    pon, gpio, (pon & kPonKpdpwr) != 0, (pon & kPonResin) != 0,
 		    haveGpio ? (gpio & 1) == 0 : 0);
-		return;
 	}
 	/* PON bits set mean pressed; the PM8550 GPIO is active low. */
-	edge(kKeyPower, (pon & kPonKpdpwr) != 0, "power");
-	edge(kKeyVolumeDown, (pon & kPonResin) != 0, "volume down");
+	edge(kKeyPower, (pon & kPonKpdpwr) != 0);
+	edge(kKeyVolumeDown, (pon & kPonResin) != 0);
 	if (haveGpio) {
-		edge(kKeyVolumeUp, (gpio & 1) == 0, "volume up");
+		edge(kKeyVolumeUp, (gpio & 1) == 0);
 	}
 }
 
@@ -248,16 +241,22 @@ loop(void *, wait_result_t)
 	// The user client opens well after the service registers. Allow one more tick for its queue.
 	bool pending = bootArg("nx769j-keyinject") >= 2;
 	bool ready = false;
+	bool syntheticDown = false;
+	int syntheticCallback = 0;
 	while (fRunning) {
+		if (syntheticDown) {
+			int up = sweet_hid_key_ex(kKeyVolumeUp, 0);
+			IOLog("NX769J KEYS selftest volume up down %s up %s\n",
+			    syntheticCallback ? "delivered" : "refused", up ? "delivered" : "refused");
+			syntheticDown = false;
+		}
 		if (!fParked) {
 			sample();
 			fPolls++;
-			if (pending && ready && !fDownMask && !fStreak && sweet_hid_buttons_ready()) {
-				int down = sweet_hid_key_ex(kKeyVolumeUp, 1);
-				IOSleep(50);
-				int up = sweet_hid_key_ex(kKeyVolumeUp, 0);
-				IOLog("NX769J KEYS selftest volume up down %s up %s\n",
-				    down ? "delivered" : "refused", up ? "delivered" : "refused");
+			if (pending && ready && !fStreak && fKeys[kKeyPower].idle() &&
+			    fKeys[kKeyVolumeDown].idle() && fKeys[kKeyVolumeUp].idle() && sweet_hid_buttons_ready()) {
+				syntheticCallback = sweet_hid_key_ex(kKeyVolumeUp, 1);
+				syntheticDown = true;
 				pending = false;
 			}
 			ready = pending && sweet_hid_buttons_ready();
@@ -710,6 +709,6 @@ nx769j_keys_report(void)
 		return;
 	}
 	IOLog("NX769J KEYS polls %u events %u faults %u worst %u ms down %01x pon %02x gpio %02x%s\n",
-	    fPolls, fEvents, fFaults, fWorstTickMs, fDownMask, fPonState, fGpioState,
+	    fPolls, fEvents, fFaults, fWorstTickMs, __atomic_load_n(&fDownMask, __ATOMIC_RELAXED), fPonState, fGpioState,
 	    fParked ? " parked" : "");
 }

@@ -215,7 +215,10 @@ IOHIDEvent * IOHIDEvent::keyboardEvent( UInt64                  timeStamp,
 {
     IOHIDEvent *me = new IOHIDEvent;
 
-    if (me && !me->initWithTypeTimeStamp(kIOHIDEventTypeKeyboard, timeStamp, options | kIOHIDEventOptionIsAbsolute)) {
+    if (!me) {
+        return 0;
+    }
+    if (!me->initWithTypeTimeStamp(kIOHIDEventTypeKeyboard, timeStamp, options | kIOHIDEventOptionIsAbsolute)) {
         me->release();
         return 0;
     }

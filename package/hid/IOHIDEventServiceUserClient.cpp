@@ -634,8 +634,14 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
         _lastEventTime = mach_continuous_time();
         _lastEventType = event->getType();
         Boolean result = _queue->enqueueEvent(event);
-        if (event->getType() == kIOHIDEventTypeKeyboard) {
-            IOLog("NX769J KEYS HID queue %s event %u\n", result ? "accepted" : "dropped", (unsigned)_eventCount);
+        if (event->getType() == kIOHIDEventTypeKeyboard &&
+            _owner && strcmp(_owner->getName(), "SweetHIDButtons") == 0) {
+            IOLog("NX769J KEYS HID queue %s event %llu page 0x%x usage 0x%x %s ts %llu\n",
+                result ? "accepted" : "dropped", (unsigned long long)_eventCount,
+                (unsigned)event->getIntegerValue(kIOHIDEventFieldKeyboardUsagePage),
+                (unsigned)event->getIntegerValue(kIOHIDEventFieldKeyboardUsage),
+                event->getIntegerValue(kIOHIDEventFieldKeyboardDown) ? "down" : "up",
+                (unsigned long long)event->getTimeStamp());
         }
         if (event->getType() == kIOHIDEventTypeDigitizer &&
             (event->getIntegerValue(kIOHIDEventFieldDigitizerEventMask) & kIOHIDDigitizerEventTouch) &&

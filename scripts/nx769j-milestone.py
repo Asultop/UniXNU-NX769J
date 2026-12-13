@@ -30,6 +30,11 @@ GPU_JOBS = re.compile(r'NX769J GPU jobs (' + '|'.join(GPU_OWNERS) + r')'
                       r' submit (\d+) last \d+/\d+ retire (\d+) last \d+/\d+ drop (\d+) last \d+/\d+')
 GPU_MACF = re.compile(r'IOUC AGXDeviceUserClient failed MACF in process pid \d+, backboardd'
                       r'|Sandbox: backboardd\(\d+\) deny\(\d+\) iokit-open-user-client AGXDeviceUserClient')
+SIDE_KEY_USAGES = {'power': 0x30, 'volume up': 0xe9, 'volume down': 0xea}
+SIDE_KEY_EDGE = re.compile(r'NX769J KEYS (recovery )?(power|volume up|volume down) (down|up)'
+                           r' ts ([1-9]\d*) callback (yes|no)\b')
+SIDE_KEY_QUEUE = re.compile(r'NX769J KEYS HID queue accepted event \d+ page 0x0*c usage 0x([0-9a-f]+)'
+                            r' (down|up) ts ([1-9]\d*)\b')
 
 
 def load_script(name):
@@ -67,6 +72,22 @@ def compositor_verdict(text):
     if any(any(counts.get(name, ())) for name in GPU_OWNERS[:2]):
         return 'PARTIAL', reason + '; no job-to-presented-surface match'
     return 'PARTIAL', reason + '; no system client submissions observed'
+
+
+def side_key_pairs(text):
+    """Join real sampler edges to the matching Consumer HID queue records."""
+    queued = {(int(usage, 16), direction, int(stamp))
+              for usage, direction, stamp in SIDE_KEY_QUEUE.findall(text)}
+    edges = sorted({(int(stamp), name, direction, bool(recovery), callback == 'yes')
+                    for recovery, name, direction, stamp, callback in SIDE_KEY_EDGE.findall(text)})
+    paired, held = set(), {}
+    for stamp, name, direction, recovery, callback in edges:
+        reached = callback and (SIDE_KEY_USAGES[name], direction, stamp) in queued
+        if direction == 'down':
+            held[name] = reached
+        elif held.pop(name, False) and reached and not recovery:
+            paired.add(name)
+    return paired - held.keys()
 
 
 def gauge_auto_verdict(text):
@@ -137,29 +158,31 @@ def verdicts(text, *, frame=None):
     else:
         out.append(("cdc frames", "FAIL", "no raw screenshot reply was supplied"))
 
-    keys = "\n".join(report.keys_section(text))
-    base = report.keys_baseline_module().verdicts(text)
+    keys = "\n".join(report.keys_section(observed))
+    base = report.keys_baseline_module().verdicts(observed)
     wrong = [(name, why) for name, state, why in base if state == "INCONSISTENT"]
     phantom = [(name, why) for name, state, why in base if state == "PRESSED"]
     clean = base and all(state == "RELAXED" for _n, state, _w in base)
-    parked = re.search(r'KEYS parked after (\d+) faults', text)
+    parked = re.search(r'KEYS parked after (\d+) faults', observed)
+    paired = side_key_pairs(observed)
     if wrong:
         # A field that disagrees with its own raw bytes means the line cannot be
         # read as evidence for anything, so it is settled before the rest.
         out.append(("side keys", "FAIL",
                     "the baseline line contradicts itself: %s %s" % wrong[0]))
-    elif phantom:
-        out.append(("side keys", "FAIL",
-                    "%s reads pressed at boot: that line's sense is wrong or floats" % phantom[0][0]))
     elif parked:
         # Parking is the sampler's last-line defence: it stops polling, so a
         # delivered self test edge no longer means a press can be delivered.
         out.append(("side keys", "FAIL", "the sampler parked after %s faults" % parked.group(1)))
+    elif paired == SIDE_KEY_USAGES.keys():
+        out.append(("side keys", "PASS", "all three physical press/release pairs reached the HID queue; check the UI separately"))
+    elif paired:
+        missing = ', '.join(name for name in SIDE_KEY_USAGES if name not in paired)
+        out.append(("side keys", "PARTIAL", "matched physical HID pairs; still missing: " + missing))
+    elif phantom:
+        out.append(("side keys", "PARTIAL", "%s read pressed at boot; verify release and polarity" % phantom[0][0]))
     elif "presses:" in keys and "none in this capture" not in keys:
-        # The keys section now opens with the boot baseline, so the press line has to be
-        # selected by name: taking the first line would report the baseline as a press.
-        press = next((line for line in keys.splitlines() if line.startswith("presses: ")), "")
-        out.append(("side keys", "PASS", press.replace("presses: ", "")))
+        out.append(("side keys", "PARTIAL", "physical edges observed without matching HID press/release pairs"))
     elif clean:
         # The bus answered and every line read relaxed at boot. That is the state a
         # press has to change, so it is progress without being the milestone.
@@ -296,7 +319,7 @@ FULL = ("NX769J SHOT1 00000010\n"
 def selftest():
 
     # A baseline decides nothing by itself, so its three states are separate rows:
-    # relaxed is progress, phantom is a polarity or floating-line fault, and a field
+    # relaxed is progress, pressed may mean a held key, and a field
     # that disagrees with its own bytes cannot be evidence at all.
     relaxed = "NX769J KEYS baseline pon 00 gpio 01 -> power 0 volume-down 0 volume-up 0"
     phantom = "NX769J KEYS baseline pon 80 gpio 01 -> power 1 volume-down 0 volume-up 0"
@@ -304,14 +327,30 @@ def selftest():
     rows = {name: state for name, state, _why in verdicts(relaxed)}
     assert rows["side keys"] == "PARTIAL", rows
     rows = {name: state for name, state, _why in verdicts(phantom)}
-    assert rows["side keys"] == "FAIL", rows
+    assert rows["side keys"] == "PARTIAL", rows
     rows = {name: state for name, state, _why in verdicts(lying)}
     assert rows["side keys"] == "FAIL", rows
     pressed = relaxed + chr(10) + "NX769J KEYS volume up down"
     rows = {name: state for name, state, _why in verdicts(pressed)}
-    assert rows["side keys"] == "PASS", rows
-    why = [w for name, state, w in verdicts(pressed) if name == "side keys"][0]
-    assert "volume up" in why and "RELAXED" not in why, why
+    assert rows["side keys"] == "PARTIAL", rows
+    def key_press(name, usage, timestamp):
+        return ''.join(f'NX769J KEYS HID queue accepted event {n} page 0xc usage 0x{usage:x} {edge} ts {stamp}\n'
+                       f'NX769J KEYS {name} {edge} ts {stamp} callback yes\n'
+                       for n, (edge, stamp) in enumerate((('down', timestamp), ('up', timestamp + 1)), 1))
+    power = key_press('power', 0x30, 100)
+    all_keys = power + key_press('volume up', 0xe9, 200) + key_press('volume down', 0xea, 300)
+    assert side_key_pairs(power * 2) == {'power'}  # Kernel and echo repeat lines.
+    assert side_key_pairs(power.replace('accepted event 2', 'dropped event 2')) == set()
+    assert side_key_pairs(power.replace('KEYS power up', 'KEYS recovery power up')) == set()
+    assert side_key_pairs(power.replace('usage 0x30', 'usage 0xe9')) == set()
+    assert side_key_pairs(power.replace('page 0xc', 'page 0x1')) == set()
+    assert side_key_pairs(power.replace('power up ts 101', 'power up ts 102')) == set()
+    assert side_key_pairs(power.replace('callback yes', 'callback no')) == set()
+    assert side_key_pairs('\n'.join(power.splitlines()[::2])) == set()  # Synthetic HID only.
+    assert side_key_pairs(power + 'NX769J KEYS power down ts 103 callback yes\n') == set()
+    for capture, expected in ((power, 'PARTIAL'), (all_keys, 'PASS')):
+        rows = {name: state for name, state, _why in verdicts(relaxed + '\n' + capture)}
+        assert rows['side keys'] == expected, rows
     rows = {name: state for name, state, _why in verdicts("NX769J panic: cdc=0x906" + chr(10) + "memorystatus_update")}
     assert rows["first light"] == "FAIL", rows
     why = [w for name, state, w in verdicts("NX769J panic: cdc=0x906") if name == "first light"][0]
@@ -344,7 +383,7 @@ def selftest():
     failed = FULL + vk_pass.replace('guard_changed 0', 'guard_changed 12')
     assert dict((n, state) for n, state, _ in verdicts(failed))["gpu Vulkan"] == "FAIL"
     assert rows["cdc frames"] == "PARTIAL", rows
-    assert rows["side keys"] == "PASS", rows
+    assert rows["side keys"] == "PARTIAL", rows
     assert rows["power gauge"] == "PARTIAL", rows
     assert rows["gpu stream"] == "PASS", rows
     stalled = FULL.replace('00000120/00000140 shadow 00000000', '00000000/00000140 shadow 00000000')

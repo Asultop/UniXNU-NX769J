@@ -90,8 +90,8 @@ def selftest():
     assert resin[1] == 64 and resin[2] == 128 and resin[3] is False, resin
     assert senses('if (!(v & 1)) *pressed') == {'1': 'clear'}, senses('if (!(v & 1)) *pressed')
     assert senses('if (v & SK_PON_KPDPWR) *pressed') == {'SK_PON_KPDPWR': 'set'}
-    assert kernel_senses('edge(kKeyPower, (pon & kPonKpdpwr) != 0, "power");') == {'SK_PON_KPDPWR': 'set'}
-    assert kernel_senses('edge(kKeyVolumeUp, (gpio & 1) == 0, "volume up");') == {'1': 'clear'}
+    assert kernel_senses('edge(kKeyPower, (pon & kPonKpdpwr) != 0);') == {'SK_PON_KPDPWR': 'set'}
+    assert kernel_senses('edge(kKeyVolumeUp, (gpio & 1) == 0);') == {'1': 'clear'}
     print('selftest ok')
 
 

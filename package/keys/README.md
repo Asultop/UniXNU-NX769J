@@ -1,7 +1,7 @@
 # Keys
 
 The side button and both volume keys, forwarded to the HID button service in
-`package/hid/SweetHID.cpp` through `sweet_hid_key()`. `scripts/build-nx769j-keys.py`
+`package/hid/SweetHID.cpp` through `sweet_hid_key_at()`. `scripts/build-nx769j-keys.py`
 builds the archive with the target IOKit compile record, `board.toml` adds it to
 the archive order and `configs/nx769j_defconfig` links it with `-force_load`, so
 every entry point resolves before `nx769j_keys_start()` runs from the bring-up
@@ -40,12 +40,12 @@ No log, sleep or HID callback runs under that lock.
 | `nx769j-spmi=3` | Also sweep every mapped peripheral of PM8550 (slave 1) and PM8550B (slave 7), 32 bytes each |
 | `nx769j-keyinject=1` | Accept `NX769J KEY <key> <0|1>` lines on the console; defaults to the value of `nx769j-keys` |
 | `nx769j-keyinject=2` | Send a single volume-up press and release once a HID client has opened and no physical key is held |
-| `nx769j-keys=1` | Sample every 100 ms on its own kernel thread, forward edges, and log the state every five seconds |
+| `nx769j-keys=1` | Sample every 40 ms, debounce each key and report state every five seconds |
 
 ## Behaviour
 
 Each sample reads two bytes. An edge is forwarded as
-`sweet_hid_key(0 power, 1 volume up, 2 volume down, down)`, so iOS sees the same
+`sweet_hid_key_at(key, down, timestamp)`, so iOS sees the same
 consumer-control usages `AppleM68Buttons` publishes. `nx769j_keys_report()` prints
 `NX769J KEYS polls N events M faults K worst W ms down X pon XX gpio XX` from the
 heartbeat, which keeps a silent screen from hiding a stalled sampler.
@@ -78,7 +78,7 @@ Three different things look like a working button, so keep them apart:
 | --- | --- |
 | `NX769J KEYS power down` / `up` | the sampler read the PMIC and forwarded an edge |
 | `NX769J KEYS inject 2 down` | the HID delivery path works, nothing about the bus |
-| `NX769J KEYS polls N events M …` | the bus answered at all, and `events` counts only real edges |
+| `NX769J KEYS polls N events M …` | the bus answered at all, and `events` includes forced releases after faults |
 
 `scripts/nx769j-capture-report.py CAPTURE` prints all three from one console
 capture and says what the capture can and cannot show. On the recorded
@@ -104,12 +104,21 @@ touches the arbiter no more. Parking is reported in the five-second line and in
 the heartbeat, so a wedged bus shows up as `parked` instead of as a stuck key or
 a silently dead timer.
 
-A press shorter than the sampling period can be missed: the sampler reads the
-status register every 100 ms, and both keys are level status, not a latch, so
-there is nothing to catch a tap that is over before a sample starts. A normal
-side-button tap is 100-300 ms, which the period covers; a deliberate flick is
-not. The period is in the startup line as "tick 100 ms", so a capture shows which
-cadence was running.
+The 40 ms cadence and stable-release arming follow the houji PMIC button
+sampler (Kizashi3/UniXNU-houji, 77e4ec3). Each NX769J key has independent
+state. Two matching reads confirm a press or release. A held boot key must
+first read released twice. Failed reads break the sequence. After the third
+failure, each held key emits one recovery release and must rearm. The 40 ms
+period is a target. A short tap or a long scheduling delay can miss a press.
+The optional self-test waits for three stable idle keys and releases on the
+next poll. Its edges do not count as physical presses.
+
+Use `python scripts/nx769j-milestone.py boot.cdc --sidecar screen.cdcshot`.
+For each real edge, match the sampler timestamp, Consumer usage and direction
+to the accepted queue event. The queue line normally precedes the sampler
+line because dispatch is synchronous. Verify all three press/release pairs,
+then check the visible UI response separately. Run the state machine fixture
+with a C++17 compiler on `package/keys/tests/SideKeyDebounce.cpp`.
 
 ## What an injected key has to look like
 
