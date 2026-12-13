@@ -26,8 +26,14 @@ houji authors before this repository is published.
   the GOP framebuffer. iOS renders the iPhone X canvas (1125x2436) centred on
   the 1116x2480 panel; `nx769j_canvas=native` uses the panel size instead.
   AppleCLCD publishes canvas-width and canvas-height on its nub.
-- DisplayBoard.cpp (new): the NativeAdreno hooks the
-  houji sources expect; there is no GPU, so every frame is a CPU copy.
+- DisplayBoard.cpp: the NativeAdreno hooks the houji framebuffer expects.
+  The current GOP path copies to the panel on the CPU.
 
 The screen scale comes from `/chosen/display-scale` in the OS profile, not from
 these files: MobileGestalt reads it there and FrontBoard asserts when it is 0.
+
+With `sweetfb_noconsole=1`, the first usable layer drains the video-console
+writer before clearing the panel and copying the layer. Empty or unusable
+swaps do not take the console. Output still reaches CDC, and the debugger can
+write to the panel during a panic. Run `python scripts/test_nx769j_display_handoff.py`
+for the queued-writer check.

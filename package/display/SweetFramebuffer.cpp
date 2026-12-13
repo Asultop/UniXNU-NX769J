@@ -26,8 +26,8 @@
  *
  * The panel memory itself is published as an IOSurface and returned as the
  * default framebuffer surface. The kernel text console keeps drawing over
- * the GUI by default: pausing it (boot-arg sweetfb_noconsole=1, on the
- * first swap) switches the console to serial, which also hides panics.
+ * the GUI by default. With sweetfb_noconsole=1, the first copied layer
+ * takes the panel from the console. Serial and panic output stay active.
  */
 #include "SweetSurface.h"
 #include "../usb/Nx769jScreenshot.h"
@@ -35,7 +35,7 @@ extern "C" void houji_surface_use_report(void);
 #include "HoujiSurfaceAcquire.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
-extern "C" int houji_console_muted;
+extern "C" void nx769j_console_handoff(void);
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -224,7 +224,7 @@ public:
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
 	uint32_t      fSwapID;
-	bool          fConsolePaused;
+	bool          fConsoleHandoff = false;
 	HoujiFrameQueue<HoujiDisplayFrame,8> fFrames;
 	int           fGpuSync=0,fGpuCache=0;
 	uint32_t      fCacheLine=64;
@@ -727,17 +727,6 @@ AppleCLCD::present(const HoujiDisplayFrame &frame)
 	__atomic_add_fetch(&houji_fb_present_count, 1, __ATOMIC_RELAXED);
 	uint64_t started = mach_absolute_time(), copied = 0;
 
-
-	if (!fConsolePaused) {
-		int quiet = 0;
-		fConsolePaused = true;
-		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
-			IOLog("HOUJI FB: first present; muting panel text only\n");
-			houji_console_muted = 1;
-			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
-		}
-	}
-
 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
 		uint32_t id = get32(rec, 0x54 + 4 * layer);
 		const uint8_t *a = rec + 0x64 + 16 * layer;
@@ -811,6 +800,15 @@ AppleCLCD::present(const HoujiDisplayFrame &frame)
 		}
 		if (src != 0 && bpe == 4) {
 			if(fGpuCache && token>0 && !houjiFramebufferAcquire(s,src,sx,sy,w,h,fCacheLine)){s->release();return false;}
+			if (!fConsoleHandoff) {
+				int quiet = 0;
+				fConsoleHandoff = true;
+				if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+					nx769j_console_handoff();
+					bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
+					IOLog("HOUJI FB: first present; panel text drained and cleared\n");
+				}
+			}
 			if(token>0)houjiObserveColours(frame.id,layer,s,src,sx,sy,w,h,dx,dy);
 			copied += (uint64_t)w * h * 4;
 			for(int32_t y=0;y<h;y++)

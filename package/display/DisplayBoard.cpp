@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Board glue for the display taken from the houji port (SweetFramebuffer.cpp, SweetSurface.cpp).
 //
-// Those files expect the NativeAdreno presentation hooks. NX769J has no GPU, so every frame takes the CPU copy. The
-// console mute flag they set (houji_console_muted) is defined in the kernel by nx769j-console-mute.patch.
+// The legacy framebuffer still copies to the panel on the CPU. Provide its
+// fence hooks for builds that do not use the GPU for presentation.
 #include <stdint.h>
 
 extern "C" {
