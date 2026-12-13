@@ -395,6 +395,23 @@ open for `backboardd`.
 | Trust cache | `5dbe93dfa31a5c1690007cc151aa920caed118724c30d40541cd0b27837b8546` |
 | CDC (798485 bytes) | `7ada60ed136078004b7838785d247aacfd695ae1bb3fd8cca631c37f6854028d` |
 
+### System QuartzCore shader replay
+
+Build with `NX769J_METAL_PROBE=quartz` using the stream inputs and the default
+`vktest,mtltest` clients. After the stream controls, the client calls the same
+part 9 replay as the full data-a-live test. The device loads
+`/System/Library/Frameworks/QuartzCore.framework/default.metallib` at runtime.
+No MetalToolchain or copy of this file is needed on the build host.
+
+Collect the `MTLQC` records through the launcher status. The replay requires both
+`fixed_vert_lph_spc` and `fixed_frag_lph_cph`. It uses 4 vertex and 58 fragment
+constants from the captured fixtures. Each indexed quad targets two BGRA8 attachments
+with writes disabled on the second. The first is cleared blue. Red fill, captured
+black fill and white over red ASTC must each match all 4096 pixels within three
+levels per channel. The readback buffer is poisoned before every submission.
+The lightweight client bounds the replay with a 30 second alarm. These offscreen
+checks leave the system compositor and display policy unchanged.
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.

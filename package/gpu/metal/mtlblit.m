@@ -7,6 +7,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#if NX769J_QUARTZ_PROBE
+#include "mtltest_qc_replay.h"
+#endif
 #if NX769J_XPROC_PROBE
 #import "mtlshare.h"
 #endif
@@ -74,7 +77,15 @@ static int probe(void)
     LOG("%s completed bytes %u fill_wrong %u copy_wrong %u guard_changed %u\n",
         failed ? "FAIL" : "PASS", count, fillErrors, copyErrors, guards);
 #if NX769J_AIR_PROBE
-    if (!failed) return nx769j_air_probe(device, queue, console);
+    if (!failed) failed = nx769j_air_probe(device, queue, console);
+#endif
+#if NX769J_QUARTZ_PROBE
+    if (!failed) {
+        // Bound first-use specialization and all three GPU waits, not just submission.
+        alarm(30);
+        failed = qcReplay(device, queue, console, "MTLQC: ");
+        alarm(0);
+    }
 #endif
     return failed;
 }

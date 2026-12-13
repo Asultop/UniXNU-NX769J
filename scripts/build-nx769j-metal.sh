@@ -3,7 +3,7 @@
 #   - NativeAdrenoMetal.bundle: UniXNU NativeMetal c6d29ca adapted by data-a-live's adapt_ios16.py, with the metal2vulkan
 #     720ef1ce runtime (NativeMetal's bridge patches, then data-a-live's m2v patches) as a Rust static library
 #   - vktest: data-a-live's Vulkan test (compute fill, triangle) against Turnip
-#   - mtltest: full data-a-live test, or NX769J_METAL_PROBE=blit, air, xproc or stream for board probes
+#   - mtltest: full data-a-live test, or NX769J_METAL_PROBE=blit, air, xproc, stream or quartz for board probes
 # The recipe follows third_party/data-a-live/metal/build_plugin.sh and vktest/build_ios.sh (MIT). Every input is pinned:
 #
 #   .cache/gpu-user/nativemetal          git archive of UniXNU drivers/AdrenoMetal at c6d29caad6d880cc8204ebe3bc34d77479a3255d
@@ -26,11 +26,11 @@ TP=$D/third_party/data-a-live
 PROBE=${NX769J_METAL_PROBE:-full}
 case "$PROBE" in
     full) xcrun -sdk iphoneos metal -v >/dev/null 2>&1 || {
-        echo 'Full mtltest needs MetalToolchain. Install it or set NX769J_METAL_PROBE to blit, air, xproc or stream.' >&2
+        echo 'Full mtltest needs MetalToolchain. Install it or set NX769J_METAL_PROBE to blit, air, xproc, stream or quartz.' >&2
         exit 2
     } ;;
-    blit|air|xproc|stream) ;;
-    *) echo 'NX769J_METAL_PROBE must be full, blit, air, xproc or stream' >&2; exit 2 ;;
+    blit|air|xproc|stream|quartz) ;;
+    *) echo 'NX769J_METAL_PROBE must be full, blit, air, xproc, stream or quartz' >&2; exit 2 ;;
 esac
 PROV=$(mktemp)
 trap 'rm -f "$PROV"' EXIT
@@ -177,16 +177,19 @@ else
 	if [ "$PROBE" != blit ]; then
 		probe_args+=(-DNX769J_AIR_PROBE=1 "$D/package/gpu/metal/mtlair.m" -framework IOSurface)
 	fi
-	if [ "$PROBE" = xproc ] || [ "$PROBE" = stream ]; then
+	if [ "$PROBE" = xproc ] || [ "$PROBE" = stream ] || [ "$PROBE" = quartz ]; then
 		probe_args+=(-DNX769J_XPROC_PROBE=1 "$D/package/gpu/metal/mtlshare.m")
 	fi
-	if [ "$PROBE" = stream ]; then
+	if [ "$PROBE" = stream ] || [ "$PROBE" = quartz ]; then
 		probe_args+=(-DNX769J_STREAM_PROBE=1)
+	fi
+	if [ "$PROBE" = quartz ]; then
+		probe_args+=(-DNX769J_QUARTZ_PROBE=1 -I "$TP/metal")
 	fi
 	xcrun clang "${BASE[@]}" -fobjc-arc -Wall -Werror "${probe_args[@]}" \
 		-framework Foundation -framework Metal -o "$OUT/mtltest"
 fi
-# The AIR, xproc, stream and full tests also create a surface through SweetSurface. Leave the
+# All tests except blit also create a surface through SweetSurface. Leave the
 # Vulkan and buffer-only clients on the accelerator-only entitlement list.
 entitlements="$B/test-entitlements.plist"
 if [ "$PROBE" != blit ]; then

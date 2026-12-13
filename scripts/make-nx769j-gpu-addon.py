@@ -99,7 +99,7 @@ def verify_metal_clients(probe, programs):
                                       stderr=subprocess.PIPE)
         classes = plistlib.loads(raw).get('com.apple.security.iokit-user-client-class')
         expected = ['AGXDeviceUserClient']
-        if program.name == 'mtltest' and probe in ('air', 'xproc', 'stream', 'full'):
+        if program.name == 'mtltest' and probe != 'blit':
             expected.append('IOSurfaceRootUserClient')
         if not isinstance(classes, list) or sorted(classes) != sorted(expected):
             raise SystemExit(f'{program.name}: expected signed user clients {expected!r}, got {classes!r}')
@@ -127,7 +127,7 @@ def metal_files(clients):
             raise SystemExit(f'missing {path}: run scripts/build-nx769j-metal.sh first')
     verify_products(products)
     probe = plistlib.loads((bundle / 'Info.plist').read_bytes()).get('NX769JProbe')
-    if probe not in ('full', 'blit', 'air', 'xproc', 'stream'):
+    if probe not in ('full', 'blit', 'air', 'xproc', 'stream', 'quartz'):
         raise SystemExit('missing or invalid Metal probe kind')
     verify_metal_clients(probe, [OUT / 'vktest', OUT / 'mtltest'])
     body = b''.join(inline(name, mode, path.read_bytes()) for name, mode, path in files)
