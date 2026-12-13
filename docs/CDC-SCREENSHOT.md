@@ -1,6 +1,32 @@
 # Capture the NX769J panel over CDC
 
-The panel path is verified end to end on the handset. Boot image `c3cc4266` (boot_a readback matched the written image) boots the diagnostic kernel through the Apple logo into the iOS lock screen, and three capture runs returned 26 frames of 8,303,040 validated bytes each. The frames show the kernel console, the Apple logo on black and the lock-screen wallpaper, so the panel, the display copy workloop and the CDC transfer are all confirmed on hardware. Lock-screen input and GPU composition are still separate work.
+## 24A446 supervised previews
+
+The diagnostic RAM image selects `nx769j-fb=1`. This sends screen content
+to the connected host. Omit this argument and rebuild the payload to disable
+it. Keep captures private. Do not open a second serial connection or issue
+the 20F66 screenshot command. Use the normal [watchdog capture](EARLY-CDC.md)
+and extract PNGs offline with Python and Pillow:
+
+```sh
+python scripts/nx769j_gop_preview.py out/ios27/ram07/boot.cdc --out out/ios27/ram07/previews
+```
+
+The display callback samples aligned pixels only after a CPU copy. A worker
+sends up to five 144x320 RGB565 previews, two initially and later ones at
+least ten seconds apart when new copies arrive. `NX769J FB` carries the
+sequence, copy number, zero-based row, CRC-32 and hex pixels. The checksum
+covers three little-endian 32-bit indices followed by 144 little-endian
+16-bit pixels. The decoder removes interleaved observer ACKs, rejects
+mixed boots and corrupt rows and skips incomplete frames. It does not
+invent missing pixels or overwrite files.
+
+ram07 returned two complete previews. They show a white Apple logo with
+horizontal gaps on black. No later UI or physical panel result was verified.
+
+## 20F66 full-frame capture
+
+The panel path is verified end to end on the 20F66 build. Boot image `c3cc4266` (boot_a readback matched the written image) boots the diagnostic kernel through the Apple logo into the iOS lock screen, and three capture runs returned 26 frames of 8,303,040 validated bytes each. The frames show the kernel console, the Apple logo on black and the lock-screen wallpaper, so the panel, the display copy workloop and the CDC transfer are all confirmed on hardware. Lock-screen input and GPU composition are still separate work.
 
 ## Settings on the mode 11 image, December 12, 2026
 

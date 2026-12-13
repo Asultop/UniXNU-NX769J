@@ -37,6 +37,8 @@ def compile_command(record, destination, source):
         index += 1
     if os.environ.get('UNIXNU_IPSW_BUILD') == '24A446':
         command.append('-DNX769J_KEY_MONITOR=1')
+        if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') == '1':
+            command.append('-DNX769J_KEY_HID=1')
     # The same warning set as build-nx769j-probes.py: XNU's own headers trip the rest.
     return command + ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                       '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',

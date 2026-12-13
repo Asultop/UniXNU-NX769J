@@ -4,15 +4,18 @@
 
 The ABI generator and fixture follow hannana-26/UniXNU-houji-ios27 7f433e5
 and UniXNU-sheng. Keep the original IOSurface and IOMobileGraphicsFamily.
-Only the owned subclass runs late constructors. No GPU or DPU client is linked.
+Only the owned GOP and HID subclasses run late constructors. No GPU or DPU client is linked.
 """
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
 if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') != '1':
@@ -213,29 +216,34 @@ def macho(data):
     return {'commands': commands, 'segments': segments}
 
 
+def object_vtable(raw, symbol, count_slots):
+    image = macho(raw)
+    st = next(p for c, p, _ in image['commands'] if c == 2)
+    sy, count, strings, _ = struct.unpack_from('<4I', raw, st + 8)
+    symbols = []
+    for i in range(count):
+        ix, kind, section, _, va = struct.unpack_from('<IBBHQ', raw, sy + i * 16)
+        symbols.append((raw[strings + ix:raw.index(b'\0', strings + ix)].decode(), va, kind))
+    vtable = next(va for name, va, _ in symbols if name == symbol)
+    entries = {}
+    for segment in image['segments']:
+        for sec in segment['sections']:
+            if sec['va'] <= vtable < sec['va'] + sec['size']:
+                ro, rc = struct.unpack_from('<2I', raw, sec['command_offset'] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from('<2I', raw, ro + i * 8)
+                    # extern, 8 bytes, ARM64_RELOC_AUTHENTICATED_POINTER
+                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                        word = struct.unpack_from('<Q', raw, sec['fileoff'] + offset)[0]
+                        entries[sec['va'] + offset] = (symbols[bits & 0xffffff][0], word)
+    compiled = [entries.get(vtable + 16 + i * 8) for i in range(count_slots)]
+    require(all(compiled) and vtable + 16 + count_slots * 8 not in entries, f'Exact {symbol} {count_slots}-entry vtable')
+    return symbols, compiled
+
+
 obj = OUT / 'NativeLegacyDisplay.o'
 raw = obj.read_bytes()
-image = macho(raw)
-st = next(p for c, p, _ in image['commands'] if c == 2)
-sy, count, strings, _ = struct.unpack_from('<4I', raw, st + 8)
-symbols = []
-for i in range(count):
-    ix, kind, section, _, va = struct.unpack_from('<IBBHQ', raw, sy + i * 16)
-    symbols.append((raw[strings + ix:raw.index(b'\0', strings + ix)].decode(), va, kind))
-vtable = next(va for name, va, _ in symbols if name == '__ZTV19NativeLegacyDisplay')
-entries = {}
-for segment in image['segments']:
-    for sec in segment['sections']:
-        if sec['va'] <= vtable < sec['va'] + sec['size']:
-            ro, rc = struct.unpack_from('<2I', raw, sec['command_offset'] + 56)
-            for i in range(rc):
-                offset, bits = struct.unpack_from('<2I', raw, ro + i * 8)
-                # extern, 8 bytes, ARM64_RELOC_AUTHENTICATED_POINTER
-                if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
-                    word = struct.unpack_from('<Q', raw, sec['fileoff'] + offset)[0]
-                    entries[sec['va'] + offset] = (symbols[bits & 0xffffff][0], word)
-compiled = [entries.get(vtable + 16 + i * 8) for i in range(len(slots))]
-require(all(compiled) and vtable + 16 + len(slots) * 8 not in entries, f'Exact owned {len(slots)}-entry vtable')
+symbols, compiled = object_vtable(raw, '__ZTV19NativeLegacyDisplay', len(slots))
 for i, (name, word) in enumerate(compiled):
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
             f'Slot {i} ({name}) signed with IA, address diversity and the original diversity {slots[i][1]:#x}')
@@ -256,30 +264,37 @@ require(pure <= set(owned), 'Every original abstract slot is implemented by the 
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
-asm = OUT / 'original-bindings.S'
-# Absolute symbols get no fixup: a pointer to one is neither signed nor moved. Every original function is therefore reached through
-# an owned stub in kernel text (the vtable signs and moves it like any native code), whose branch lands on the original. Data
-# symbols are reached through GOT entries, which keep their absolute value.
-DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
-text, addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(bindings.items()):
-    target = f'{va:#x}'
-    if name in DATA:
-        # Reached through GOT entries: plain pointers that the emitter does not move.
-        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-    else:
-        # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
-        addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
-        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-asm.write_text(text)
-(OUT / 'original-addresses.S').write_text(addresses)
-sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-for stem in ('original-bindings', 'original-addresses'):
-    dest = OUT / (stem + '.o')
-    run(['xcrun', 'clang', '-target', TRIPLE, '-fptrauth-kernel-abi-version', '-isysroot', sdk,
-         '-c', OUT / (stem + '.S'), '-o', dest])
-    check_object(dest.read_bytes(), stem)
-    require(dest.read_bytes()[8:12] == raw[8:12], 'Assembly and C++ require the same kernel ABI')
+
+def original_objects(prefix, bindings, data_symbols):
+    asm = OUT / (prefix + '-bindings.S')
+    # Absolute symbols get no fixup: a pointer to one is neither signed nor moved. Every original function is therefore reached through
+    # an owned stub in kernel text (the vtable signs and moves it like any native code), whose branch lands on the original. Data
+    # symbols are reached through GOT entries, which keep their absolute value.
+    text, addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(bindings.items()):
+        target = f'{va:#x}'
+        if name in data_symbols:
+            # Reached through GOT entries: plain pointers that the emitter does not move.
+            addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
+            addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
+            text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    asm.write_text(text)
+    (OUT / (prefix + '-addresses.S')).write_text(addresses)
+    sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    objects = []
+    for stem in (prefix + '-bindings', prefix + '-addresses'):
+        dest = OUT / (stem + '.o')
+        run(['xcrun', 'clang', '-target', TRIPLE, '-fptrauth-kernel-abi-version', '-isysroot', sdk,
+             '-c', OUT / (stem + '.S'), '-o', dest])
+        check_object(dest.read_bytes(), stem)
+        objects.append(dest)
+        require(dest.read_bytes()[8:12] == raw[8:12], 'Assembly and C++ require the same kernel ABI')
+    return objects
+
+
+adapters = original_objects('original', bindings, {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'})
 llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
@@ -315,14 +330,70 @@ def compile_cpp(src, dst, extra=()):
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
 support = ROOT / 'kits/nx769j/display/LegacyDisplaySupport27.cpp'
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
+preview = source.with_name('GopPreview.cpp')
+compile_cpp(preview, OUT / 'GopPreview.o')
+
+# Same source-API strategy as UniXNU-sheng 639d6a0. Use the profile's
+# pinned IOHIDFamily headers, not an iPadOS 17 class or a second checkout.
+hid_path = ABI_PATH.with_name('hid-device-24A446-d94ap.json')
+hid = json.loads(hid_path.read_text())
+require(hashlib.sha256(hid_path.read_text().encode()).hexdigest() ==
+        '969f4c22fefdc1ae82b1a060cf47a01cb50f04d6d6d0ffe3aeeb16f9e19cfc11' and
+        hid['kernelcache_sha256'] == abi['kernelcache_sha256'] and hid['collection_slide'] == '0x0' and
+        int(hid['instance_size'], 16) == 0xd0, 'Wrong D94AP IOHIDDevice fixture')
+hid_source = ROOT / 'kits/nx769j/keys/NativeHidInput.cpp'
+hid_feed = ROOT / 'refer/IOHIDFamily'
+hid_revision = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'
+runpy.run_path(str(ROOT / 'scripts/prepare-storage-headers.py'))['pinned_source'](hid_feed, hid_revision)
+mac_sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
+kernel_headers = mac_sdk / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
+require(kernel_headers.is_dir(), 'Missing macOS Kernel.framework headers')
+hid_object = OUT / 'NativeHidInput.o'
+with tempfile.TemporaryDirectory(prefix='headers-', dir=OUT) as tmp:
+    for directory, name in (('IOHIDFamily', 'hid'), ('IOHIDSystem/IOKit/hidsystem', 'hidsystem')):
+        include = Path(tmp) / 'IOKit' / name
+        include.mkdir(parents=True)
+        for path in sorted((hid_feed / directory).glob('*.h')):
+            shutil.copyfile(path, include / path.name)
+    compile_cpp(hid_source, hid_object, extra=('-I', tmp, '-idirafter', str(kernel_headers)))
+
+hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid['slots']]
+hid_symbols, hid_compiled = object_vtable(hid_object.read_bytes(), '__ZTV14NativeHidInput', len(hid_slots))
+# Check the constructor, destructor and two data imports separately from virtuals.
+hid_bindings = {name: int(va, 16) for name, va in hid['bindings'].items()
+                if name in ('__ZN11IOHIDDeviceC2EPK11OSMetaClass', '__ZN11IOHIDDeviceD2Ev',
+                            '__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice')}
+for i, (name, word) in enumerate(hid_compiled):
+    target, diversity = hid_slots[i]
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == diversity,
+            f'IOHIDDevice slot {i} ({name}) does not match D94AP')
+    if target == slots[214][0]:
+        require('14NativeHidInput' in name, f'Unimplemented abstract HID slot {i}')
+    if '11IOHIDDevice' in name:
+        require(hid_bindings.setdefault(name, target) == target, f'Conflicting HID binding {name}')
+# Direct super calls do not always appear in the owned vtable.
+for name, _, kind in hid_symbols:
+    if kind != 1 or '11IOHIDDevice' not in name or name in hid_bindings:
+        continue
+    wanted = discriminator(name[1:])
+    targets = [va for va, diversity in hid_slots if diversity == wanted]
+    require(len(targets) == 1 and targets[0] != slots[214][0], f'Ambiguous or abstract HID call {name}')
+    hid_bindings[name] = targets[0]
+require({n: hex(t) for n, t in hid_bindings.items()} == hid['bindings'], 'Unexpected D94AP HID imports')
+adapters += original_objects('hid', hid_bindings, {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'})
+hid_late = OUT / 'NativeHidInput.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+     hid_object, hid_late])
+print(f'NX769J HID: {len(hid_slots)} IOHIDDevice slots, {len(hid_bindings)} original bindings')
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o'])
+run(['xcrun', 'ar', 'rcs', archive, late, hid_late, *adapters,
+     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o'])
 
 gop = ROOT / 'drivers/GopFramebuffer'
-sources = [gop / 'NativeLegacyDisplay.cpp', *sorted(gop.glob('Native*.h')), source, support, ABI_PATH, Path(__file__).resolve()]
+sources = [gop / 'NativeLegacyDisplay.cpp', *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
+           hid_source, hid_path, Path(__file__).resolve()]
 
 
 def source_name(path):
@@ -336,5 +407,6 @@ def source_name(path):
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
+    hid_revision=hid_revision, hid_virtual_entries=len(hid_slots), hid_bindings={n: hex(v) for n, v in hid_bindings.items()},
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False), indent=2) + '\n')
 print(f'Built the owned Legacy backend on the iOS 27 class: {len(owned)} owned, {len(native)} native, {len(bindings)} original bindings')

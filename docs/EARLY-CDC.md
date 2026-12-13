@@ -211,7 +211,7 @@ measures the independent recovery path.
 ## 24A446 RAM boot display and side keys
 
 The RAM defconfig enables one CPU-presented GOP service and the side-key
-monitor. Keep `cpus=1` while CPU1 owns the observer. The console decoder
+sampler. `nx769j-hid=1` forwards physical transitions to IOHIDFamily. Keep `cpus=1` while CPU1 owns the observer. The console decoder
 reports one example of each GOP stage and key state. Check the complete
 capture for counter progression and failures; duplicate console lines are
 not additional events. A loader geometry line alone is not a display test.
@@ -221,8 +221,11 @@ not additional events. A loader geometry line alone is not a display test.
    Count blanks and transfer errors separately. Check the visible content
    independently. These messages do not prove Adreno work or panel timing.
 3. Check the PON and GPIO APIDs, released baseline, increasing poll count,
-   faults and parked state. On a monitor build `callback no` is expected.
-   A physical edge must reach an actual HID queue before counting as input.
+   faults and parked state. Wait for `HID interface=1 driver=1 registered=1
+   active=1`, then press and release one key. Consumer report 2 uses 0x02
+   for Power, 0x04 for Volume Up and 0x08 for Volume Down. The released mask
+   is zero. `callback yes` means `handleReport` succeeded. It does not prove
+   that iOS acted on a key. No synthetic input is generated.
 4. Use the normal watchdog capture. Do not send GO from a second process.
    During a long boot the observer returns to 9008 when the feed budget ends.
    A timeout is not an acknowledged CDC-EDL command.
@@ -240,6 +243,18 @@ panel content, hardware vsync or GPU acceleration.
 `out/ios27/ram06/boot.cdc` contains 193,271 bytes and 51 watchdog ACKs.
 The last key sample reported 4,000 polls, no faults and no edges. Stopping
 FEED returned COM10 on USB 1-2.2 after 15.463 s. No GO was sent.
+
+### D94AP HID and post-copy diagnostics
+
+On ram07 the original family reported a 0xd0-byte IOHIDDevice. The board
+subclass started at 36.423 s. DriverKit started AppleUserHIDEventDriver on
+its IOHIDInterface at 199.597 s. Registration was observed at 204.313 s.
+No key transitions occurred in 5,125 polls. Allow time for DriverKit after
+launchd starts. Use `--seconds 262` or longer to observe this phase.
+
+The [preview decoder](CDC-SCREENSHOT.md) recovered two images from one
+624,103-byte attachment with 67 ACKs and no reported ring drops. Stopping
+FEED returned the phone to 9008 in 15.463 s without GO.
 
 ## Phone evidence
 

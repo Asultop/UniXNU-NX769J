@@ -14,7 +14,8 @@
 // 0x0c400000, obsrvr 0x0c440000, version 7 layout with the APID table at
 // core + 0x2000 and 0x20-byte observer channels of the executing environment.
 //
-//   nx769j-keys=1  sample every 40 ms; only 20F66 forwards to SweetHID
+//   nx769j-keys=1  sample every 40 ms; 20F66 forwards to SweetHID
+//   nx769j-hid=1   forward 24A446 RAM boot edges to the original HID stack
 //   nx769j-keys=0  nothing, and that is the default
 //
 // The sampler runs on its own kernel thread rather than a thread call: the HID
@@ -46,6 +47,11 @@ vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 }
 
 extern "C" void nx769j_keys_report(void);
+#ifdef NX769J_KEY_HID
+extern "C" void nx769j_hid_start(void);
+extern "C" int nx769j_hid_keys(uint32_t down);
+extern "C" void nx769j_hid_status(void);
+#endif
 
 namespace {
 
@@ -171,8 +177,10 @@ reportEdge(unsigned key, bool down, bool recovery)
 	const uint64_t stamp = mach_absolute_time();
 #ifndef NX769J_KEY_MONITOR
 	const int callback = sweet_hid_key_at(key, down, stamp);
+#elif defined(NX769J_KEY_HID)
+	const int callback = nx769j_hid_keys(__atomic_load_n(&fDownMask, __ATOMIC_RELAXED));
 #else
-	const int callback = 0;  // The D94AP monitor has no HID sink.
+	const int callback = 0;
 #endif
 	fEvents++;
 	IOLog("NX769J KEYS %s%s %s ts %llu callback %s\n", recovery ? "recovery " : "", kKeyNames[key],
@@ -244,6 +252,10 @@ int bootArg(const char *name);
 void
 loop(void *, wait_result_t)
 {
+#ifdef NX769J_KEY_HID
+	// Do not hold the PMIC lock or delay display registration while matching.
+	nx769j_hid_start();
+#endif
 	uint64_t last = mach_absolute_time();
 	uint32_t reported = 0;
 #ifndef NX769J_KEY_MONITOR
@@ -297,6 +309,9 @@ loop(void *, wait_result_t)
 			    fParked ? " parked" : "");
 #else
 			nx769j_keys_report();
+#ifdef NX769J_KEY_HID
+			nx769j_hid_status();
+#endif
 #endif
 		}
 	}

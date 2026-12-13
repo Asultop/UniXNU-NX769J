@@ -21,6 +21,8 @@ void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLega
 IOService *native_legacy_display_allocate(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void nx769j_keys_start(void);
+void nx769j_preview_start(void);
+void nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t);
 }
 
 namespace {
@@ -31,6 +33,8 @@ constexpr uint64_t kBytes = uint64_t(kStride) * kHeight;
 static_assert(kBytes <= 0x2b00000, "GOP outside the reserved splash window");
 IOService *pending;
 IOService *owner;
+// Borrow only during a copy callback. The component owns the live map.
+const volatile uint32_t *pixels;
 bool attempted;
 uint32_t copies, retired, errors, accepted, rejected, clients, ticks, blanks;
 
@@ -108,6 +112,7 @@ void native_legacy_display_probe(void) {
 }
 
 void native_legacy_display_late_probe(void) {
+    nx769j_preview_start();
     nx769j_keys_start();
     printf("NX769J GOP graphics=0x%x pending=%d\n", (unsigned)native_mobile_graphics_load_status, pending != nullptr);
     if (!pending) return;
@@ -131,6 +136,7 @@ bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, ui
         map->getLength() == kBytes && width == kWidth && height == kHeight && geometry() &&
         property(chosen, "display-scale", &scale, sizeof(scale)) && property(chosen, "display-rotation", &rotate, sizeof(rotate));
     OSSafeReleaseNULL(chosen);
+    pixels = ok ? reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
     printf("NX769J GOP mapping=%u %ux%u row=%u bytes=%llu scale=%u\n", ok, width, height, kStride, kBytes, scale);
     return ok;
 }
@@ -156,6 +162,7 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uin
 bool native_legacy_prepare_scanout(void) { return owner != nullptr; }
 void native_legacy_copy_timing_observed(uint64_t, uint64_t bytes) {
     if (sample(copies, 300)) printf("NX769J GOP cpu-copy=%u bytes=%llu\n", count(copies), bytes);
+    if (owner && pixels && bytes) nx769j_preview_copy(pixels, kWidth, kHeight, count(copies));
 }
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
     if (status && sample(errors, 100)) printf("NX769J GOP transfer failure=0x%x bytes=%llu\n", status, bytes);

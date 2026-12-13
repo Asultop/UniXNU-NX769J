@@ -183,11 +183,14 @@ def check_gop_display(root, record, arguments):
     """A RAM boot must pair the D94AP framebuffer provider with one real DT nub."""
     for arg in ('offline-mobile-graphics-load=1', 'offline-legacy-register=1', 'offline-legacy-phase=4',
                 'offline-legacy-gop=1', 'offline-legacy-pm=1', 'offline-legacy-validate=1',
-                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=60', 'nx769j-keys=1'):
+                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=60', 'nx769j-keys=1', 'nx769j-hid=1'):
         require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
                 'CPU display requires exactly one ' + arg)
-    require(not any(a.partition('=')[0] in ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject')
-                    for a in arguments), 'Direct scanout, GPU presentation and key injection are not enabled')
+    forbidden = ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home')
+    require(not any(a.partition('=')[0] in forbidden for a in arguments), 'Direct scanout, GPU presentation and key injection are not enabled')
+    preview = [a for a in arguments if a.partition('=')[0] == 'nx769j-fb']
+    require(not preview or preview == ['nx769j-fb=1'] and 'nx769j-cdc-early=1' in arguments and
+            'nx769j-cdc-wd=1' in arguments, 'GOP preview requires one explicit flag and a supervised CDC boot')
     chosen = [node['props'] for node in root['children'] if node['name'] == 'chosen']
     buses = [node for node in root['children'] if node['name'] == 'arm-io']
     require(len(chosen) == len(buses) == 1 and chosen[0].get('display-scale') == struct.pack('<I', 3) and
@@ -207,6 +210,16 @@ def check_gop_display(root, record, arguments):
         owner = 'IOSurface' if name.startswith('_native_legacy_surface_') else 'IOMobileGraphicsFamily'
         require([(b['target'], b['owner']) for b in branches if b['symbol'] == name] ==
                 [(target, 'com.apple.iokit.' + owner)], 'Missing or misdirected GOP binding ' + name)
+
+    # Never resolve a side-key call through the 20F66 implementation or a stub.
+    hid = json.loads((ROOT / 'scripts/hid-device-24A446-d94ap.json').read_bytes())
+    require(hid['kernelcache_sha256'] == fixture['kernelcache_sha256'] and hid['collection_slide'] == '0x0' and
+            hid['instance_size'] == '0xd0' and len(hid['slots']) == 207, 'D94AP IOHIDDevice ABI mismatch')
+    expected = {s: va for s, va in hid['bindings'].items()
+                if s not in ('__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice')}
+    actual = [b for b in branches if b['owner'] == 'com.apple.iokit.IOHIDFamily' or '11IOHIDDevice' in b['symbol']]
+    require(len(actual) == len(expected) == 52 and all(b['owner'] == 'com.apple.iokit.IOHIDFamily' for b in actual) and
+            {b['symbol']: b['target'] for b in actual} == expected, 'Unexpected D94AP HID binding')
 
 
 def check_large_firmware(entry, driver):

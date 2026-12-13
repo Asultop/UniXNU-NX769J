@@ -203,16 +203,23 @@ class DiagnosticTests(unittest.TestCase):
         branches = [{'symbol': key, 'target': target, 'owner': 'com.apple.iokit.' +
                      ('IOSurface' if key.startswith('_native_legacy_surface_') else 'IOMobileGraphicsFamily')}
                     for key, target in fixture['bindings'].items() if not key.endswith(('10gMetaClassE', 'Legacy'))]
+        hid = json.loads((HERE / 'hid-device-24A446-d94ap.json').read_bytes())
+        branches.extend({'symbol': key, 'target': target, 'owner': 'com.apple.iokit.IOHIDFamily'}
+                        for key, target in hid['bindings'].items() if not key.endswith(('10gMetaClassE', '11IOHIDDevice')))
         record = {'collection_slide': '0x0', 'native_original_branches': branches,
                   'inputs': {'kernelcache_sha256': profile['kernel']['prelink']['kernelcache_sha256']}}
         boot.check_gop_display(tree(display), record, args)
         for dt in (tree(), tree(display, display), tree(display, dict(display, name='gop-display'))):
             with self.assertRaisesRegex(ValueError, 'provider'):
                 boot.check_gop_display(dt, record, args)
-        for flag in ('nx769j-keyinject=2', 'fb-gpu=1', 'dpu-scanout=2', 'vsync=120'):
+        for flag in ('nx769j-keyinject=2', 'fb-gpu=1', 'dpu-scanout=2', 'vsync=120', 'nx769j-hid=0',
+                     'offline-hid-home=1', 'offline-hid-auto-home=30', 'nx769j-fb=1'):
             with self.assertRaises(ValueError):
                 boot.check_gop_display(tree(display), record, args + [flag])
         for bad in (dict(record, collection_slide='-0x1000000'), dict(record, native_original_branches=branches[:-1]),
+                    dict(record, native_original_branches=branches[1:]),
+                    dict(record, native_original_branches=branches + [branches[-1]]),
+                    dict(record, native_original_branches=[*branches[:-1], dict(branches[-1], owner='com.apple.kernel')]),
                     dict(record, native_original_branches=[*branches[:-1], dict(branches[-1], target='0x0')])):
             with self.assertRaises(ValueError):
                 boot.check_gop_display(tree(display), bad, args)

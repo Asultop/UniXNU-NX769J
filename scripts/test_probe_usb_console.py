@@ -85,7 +85,11 @@ class BootProgressTest(unittest.TestCase):
         lines = [b'NX769J GOP mapping=1 1116x2480 row=4464 bytes=11070720 scale=3',
                  b'NX769J GOP registered=1', b'NX769J GOP disp0 match=1 attach=1 start=1',
                  b'NX769J KEYS polls 125 events 0 faults 0 worst 44 ms down 0 pon 00 gpio 01',
-                 b'NX769J KEYS volume up down ts 42 callback no']
+                 b'NX769J KEYS volume up down ts 42 callback no',
+                 b'NX769J HID family=0x0 size=0xd0 resource=1', b'NX769J HID meta=0x0 init=1 attach=1 start=1',
+                 b'NX769J HID interface=1 driver=0 registered=0 active=1',
+                 b'NX769J HID interface=1 driver=1 registered=1 active=1',
+                 b'NX769J HID report=2 mask=0x4 status=0x0', b'NX769J HID report=2 mask=0x0 status=0x0']
         messages = []
         stream = ObserverText(messages.append)
         raw = b''.join(b'[   4.020]: ' + line + b'\r\n' for line in lines) * 2
