@@ -494,6 +494,24 @@ correctly** (`vktest` part 3 and part 4, 0 of 4096 words wrong). Two failures we
 - **Buffer fill/update returns wrong data** (`vktest` part 2): the fence signals but the CPU reads a wrong pattern, a data or
   cache-coherency problem distinct from the part 5 hang.
 
+### Accelerator discovery on 20F66
+
+The houji accelerator records `MetalPluginName` lookups before client
+creation (lonzzi/UniXNU-houji, 99beb10). The pinned Adreno740 accelerator
+uses all three string overloads of `copyProperty`. NX769J keeps the board's
+existing IOAcceleratorES provider and records both plugin property names for
+the same four owners as the job counters when `nx769j-gpu-diag=1`.
+
+Read `NX769J GPU discovery` together with `NX769J GPU jobs` and the IOKit
+open result. `name` and `class` count direct property queries. Bulk registry
+reads can miss both counters. `plugin` counts driver returns for type 0x4147.
+`created` counts successful returns with a client. IOKit still checks that
+client before giving the caller a connection. `status` is the most recent
+plugin driver result. `other` and `type` show the count and last type of
+other requests. A zero status without a request has no meaning. Counts are
+sampled independently. Require a completed job from the system process and
+a matching presented surface before crediting GPU composition.
+
 ### Graphics hang: ruled out
 
 Narrowed by elimination against houji (same SM8650 / Adreno 750, which reaches GPU composition through a vendor UEFI handoff). None of these is the cause:

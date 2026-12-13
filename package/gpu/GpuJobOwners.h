@@ -29,6 +29,46 @@ public:
         return Count;
     }
 
+    // The driver returns a client before IOKit completes IOServiceOpen.
+    // Property reads, driver returns and accepted jobs are separate observations.
+    struct Discovery {
+        uint32_t nameReads, classReads, pluginRequests, pluginCreated, otherRequests;
+        uint32_t lastPluginStatus, lastOtherType;
+    };
+
+    void property(unsigned owner, bool className)
+    {
+        if (owner >= Count) return;
+        auto &row = discovery_[owner];
+        __atomic_add_fetch(className ? &row.classReads : &row.nameReads, 1u, __ATOMIC_RELAXED);
+    }
+
+    void driverReturn(unsigned owner, uint32_t type, uint32_t status, bool hasClient)
+    {
+        if (owner >= Count) return;
+        auto &row = discovery_[owner];
+        if (type != 0x4147) { // NativeAdrenoPluginOpenType in the pinned driver.
+            __atomic_store_n(&row.lastOtherType, type, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&row.otherRequests, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&row.lastPluginStatus, status, __ATOMIC_RELAXED);
+        if (!status && hasClient) __atomic_add_fetch(&row.pluginCreated, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&row.pluginRequests, 1u, __ATOMIC_RELEASE);
+    }
+
+    Discovery discovery(unsigned owner) const
+    {
+        const auto &row = discovery_[owner];
+        return {__atomic_load_n(&row.nameReads, __ATOMIC_RELAXED),
+                __atomic_load_n(&row.classReads, __ATOMIC_RELAXED),
+                __atomic_load_n(&row.pluginRequests, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&row.pluginCreated, __ATOMIC_RELAXED),
+                __atomic_load_n(&row.otherRequests, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&row.lastPluginStatus, __ATOMIC_RELAXED),
+                __atomic_load_n(&row.lastOtherType, __ATOMIC_RELAXED)};
+    }
+
     void note(unsigned owner, Stage stage, int32_t pid, uint32_t fence)
     {
         if (owner >= Count || pid <= 0 || !fence) return;
@@ -49,6 +89,7 @@ public:
 private:
     struct Counter { uint64_t last; uint32_t count; };
     Counter counters_[Count][StageCount]{};
+    Discovery discovery_[Count]{};
 };
 
 extern GpuJobOwners gJobOwners;

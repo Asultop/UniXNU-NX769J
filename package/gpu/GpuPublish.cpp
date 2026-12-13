@@ -16,6 +16,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 
@@ -32,6 +33,7 @@ extern "C" {
 #include "GpuBridge.h"
 #include "GpuJobOwners.h"
 
+extern "C" void proc_selfname(char *, int);
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit *submit, NativeAdrenoRing *ring,
     const NativeAdrenoRingClock *clock, const NativeAdrenoTimer *timer, const NativeAdrenoAbiDeviceInfo *info,
     uint32_t input_bits, uint32_t output_bits);
@@ -60,14 +62,59 @@ class AGXAccelerator : public IOAcceleratorES {
 public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
 	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+	using IORegistryEntry::copyProperty;
+	OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;
+	OSObject *copyProperty(const OSString *key) const APPLE_KEXT_OVERRIDE;
+	OSObject *copyProperty(const OSSymbol *key) const APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES);
+
+namespace {
+unsigned callerIndex()
+{
+	char name[20]{};
+	proc_selfname(name, sizeof(name));
+	return nx769j_gpu::GpuJobOwners::classify(name);
+}
+
+void observeMetalProperty(const char *key)
+{
+	if (!native_adreno_diag || !key) return;
+	const bool className = !strcmp(key, "MetalPluginClassName");
+	if (className || !strcmp(key, "MetalPluginName")) {
+		nx769j_gpu::gJobOwners.property(callerIndex(), className);
+	}
+}
+} // namespace
+
+OSObject *AGXAccelerator::copyProperty(const char *key) const
+{
+	observeMetalProperty(key);
+	return IORegistryEntry::copyProperty(key);
+}
+
+OSObject *AGXAccelerator::copyProperty(const OSString *key) const
+{
+	observeMetalProperty(key ? key->getCStringNoCopy() : nullptr);
+	return IORegistryEntry::copyProperty(key);
+}
+
+OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
+{
+	observeMetalProperty(key ? key->getCStringNoCopy() : nullptr);
+	return IORegistryEntry::copyProperty(key);
+}
 
 IOReturn
 AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
     IOUserClient **handler)
 {
-	return native_adreno_new_user_client(this, owningTask, securityID, type, properties, handler, 0);
+	const auto result = native_adreno_new_user_client(this, owningTask, securityID, type, properties, handler, 0);
+	if (native_adreno_diag) {
+		nx769j_gpu::gJobOwners.driverReturn(callerIndex(), type, unsigned(result),
+		    result == kIOReturnSuccess && handler && *handler);
+	}
+	return result;
 }
 
 namespace nx769j_gpu {
@@ -244,7 +291,7 @@ publish()
 		return false;
 	}
 	// The keys Metal's _MTLRegisterDevices reads; the bundle reaches /System/Library/Extensions through the GPU addon
-	// mount. NativeSandboxGrantProcess (zzw-native-adreno-sandbox-grant) lets every Metal client open it.
+	// mount. Publication and driver creation precede the final IOKit open result.
 	accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
 	accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
 	accelerator->setProperty("NativeSandboxGrantProcess", "*");
@@ -328,6 +375,10 @@ publishReport()
 	if (!native_adreno_diag) return;
 	// Each PID/fence pair is atomic; the stage totals are sampled independently.
 	for (unsigned owner = 0; owner < GpuJobOwners::Count; ++owner) {
+		const auto discovery = gJobOwners.discovery(owner);
+		printf("NX769J GPU discovery %s name %u class %u plugin %u created %u status %08x other %u type %08x\n",
+		    GpuJobOwners::name(owner), discovery.nameReads, discovery.classReads, discovery.pluginRequests,
+		    discovery.pluginCreated, discovery.lastPluginStatus, discovery.otherRequests, discovery.lastOtherType);
 		const auto submit = gJobOwners.read(owner, GpuJobOwners::Submitted);
 		const auto retire = gJobOwners.read(owner, GpuJobOwners::Retired);
 		const auto drop = gJobOwners.read(owner, GpuJobOwners::Dropped);

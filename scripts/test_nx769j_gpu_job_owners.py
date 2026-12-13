@@ -25,6 +25,22 @@ int main()
     for (const char *unknown : {"", "backboard", "backboardd-debug", "unknown"})
         assert(GpuJobOwners::classify(unknown) == GpuJobOwners::Count);
 
+    owners.property(backboardd, false);
+    owners.property(backboardd, true);
+    owners.property(GpuJobOwners::Count, false);
+    owners.driverReturn(backboardd, 1, 0xe00002c7, false);
+    owners.driverReturn(backboardd, 0x4147, 0, false);
+    owners.driverReturn(backboardd, 0x4147, 0xe00002d5, false);
+    owners.driverReturn(mtltest, 0x4147, 0, true);
+    owners.driverReturn(GpuJobOwners::Count, 0x4147, 0, true);
+    const auto client = owners.discovery(backboardd);
+    assert(client.nameReads == 1 && client.classReads == 1);
+    assert(client.pluginRequests == 2 && !client.pluginCreated && client.lastPluginStatus == 0xe00002d5);
+    assert(client.otherRequests == 1 && client.lastOtherType == 1);
+    assert(owners.discovery(mtltest).pluginCreated == 1);
+    assert(!owners.discovery(springboard).pluginRequests);
+    assert(!owners.read(mtltest, GpuJobOwners::Submitted).count);
+
     owners.note(GpuJobOwners::Count, GpuJobOwners::Submitted, 3, 20);
     owners.note(backboardd, GpuJobOwners::Submitted, 55, 0); // no accepted fence
     owners.note(backboardd, GpuJobOwners::Submitted, 0, 20); // no process
