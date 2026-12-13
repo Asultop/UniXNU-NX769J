@@ -440,6 +440,27 @@ that backboardd used the GPU. The host requested EDL and saw 9008 at USB 1-2.2.
 | `auto/boot.cdc` | `caaefade047cae326cd5ba717c5df95fc0621e9074d36e0240314a0ca45b5220` |
 | `auto/screen.png` | `c336f4440a32f3cd129ab5264249fe287d53ea69bfd706e4e3f9e1acfc04f996` |
 
+## System client control (20F66)
+
+`metal-backboard-control` added `backboardd` to the addon client list. It
+kept the same kernel, signed executables and trust cache. Eleven standalone
+rounds passed, including the three QuartzCore draws. CDC also recorded
+`IOUC AGXDeviceUserClient failed MACF in process pid 55, backboardd`.
+The CRC-checked frame showed the lock screen after 16 distinct swaps. The
+framebuffer still copies on the CPU. A client list, an accelerator service
+and aggregate job counts do not prove compositor access or GPU presentation.
+
+Follow the evidence split in [UniXNU LLM-Docs](https://github.com/UniXNU/LLM-Docs/tree/f4385a3a222e8a4018b65b0d0b40a9aeddc87959):
+check discovery, client open, process-owned submission and retirement, then
+surface presentation and visible output separately. The sheng A740 and
+macOS bundle contracts are not 20F66 ABI definitions.
+
+| Local artifact (`metal-backboard-control/auto/`) | SHA-256 |
+| --- | --- |
+| `after/boot_a.img` | `64179f2615424a5a41090bcb2283bca00d5bc0cfbe264826901bbf73b466aa26` |
+| `boot.cdc` | `650885e37c38872a78ad8cb381d49829e5c2ea84793c86eb4f0aa23925aa3f0f` |
+| `screen.png` | `21bec93bb8dc22d6517384131bdf731a34086df49179da3d0120aa64f1f2d7f5` |
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.
