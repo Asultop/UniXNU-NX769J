@@ -33,7 +33,7 @@ kit = "nx769j"
 
 # ARM64e uses one read-only ShengUfs transport. Media builds require local owner policies.
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock"]
 
 [kernel]
 defconfig = "nx769j_ios27_defconfig"
@@ -57,6 +57,7 @@ archives = [
 
 [kernel.embedded_components]
 ShengUfs = "build-nx769j-sheng-ufs.py"
+RamBlock = "build-nx769j-sheng-ufs.py"
 
 [os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
@@ -283,7 +284,7 @@ chip_id = "0x8140"
 owned_memory_size = "0x80000000"
 cpu_regs = "0"
 psci_method = "smc"
-packed_data_ramdisk = false
+packed_data_ramdisk = true
 ipad_identity = false
 unique_chip_id = "required"
 

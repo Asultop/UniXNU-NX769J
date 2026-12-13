@@ -146,6 +146,41 @@ Only `boot_a` was written after backup. Its full readback matched
 The observer acknowledged a fresh token after panic. USB 1-2.2 returned
 to 9008 in 15.460 s after the last ACK.
 
+### Volatile OwnerData on 24A446
+
+Use `nx769j_ios27_ram_defconfig` with the same read-only root policies as
+`ufs03`. The staged RamBlock source accepts a packed sparse disk up to 2 GiB.
+The builder checks the two input file hashes and rejects store and loader
+reclamation symbols. No overlay persists across boots. The 20F66 adapter
+is unchanged.
+
+Create a roleless APFS volume on the build host and copy the 24A446
+`private/var` tree with its numeric owners, modes and symlink, excluding
+`staged_system_apps`. Verify it on a read-only remount. Use the **volume**
+UUID for `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` and rebuild the kernel.
+Pass the packed disk to `unixnu payload --data-ramdisk` and the same file
+to `build-power-on-image.py --data-seed` with the kernel and payload reports.
+Keep `data-persist=0` and `sheng-data-persist=0`. The packer checks extent
+bounds, APFS geometry, UUID, payload digest and `PackedRAMDisk` mapping.
+Run `python -m unittest test_nx769j_ufs test_power_on_capacity` in `scripts`
+with `RAM_BLOCK_SOURCE` and `SHENG_UFS_SOURCE` pointing to the pinned drivers.
+
+`ram01` used a 1 GiB volume with 229 source entries, UUID
+`8B08A137-2902-40D5-8DC1-44B8F570ABB8`. The 1,155,184-byte seed hash was
+`0e9d8ef06ca5051bdaf4082608ba2119bc012d0fdefa577dad6ee55bd20f6f56`.
+Both read-only mounts and manifest queries passed. OwnerData mounted at
+37.278145 s on `disk1s1`. The log advanced past `tzinit` and showed
+`Cache sent to launchd successfully`. PID 1 exited at 100.168993 s with
+signal 6. The final task announcement alone cannot identify the cause.
+The observer reported the 1116 x 2480 boot framebuffer. There was no panel
+capture, input, SMP or GPU result.
+
+Only `boot_a` was programmed after backup. The complete 96 MiB readback
+matched `d1c3b67b4961d51decdef526a87187e66de2ad3efb6b0771c1a97e0877b0c4c1`.
+`out/ios27/ram01/boot.cdc` has 109,457 bytes, SHA-256
+`3be0504c8326fd2e30a16ff870892939daac30fad4cfe00741681c75de851055`.
+See [CDC recovery](EARLY-CDC.md#capture-through-a-kernel-fault).
+
 ## Other device reports
 
 The following comparisons use maintainer-reported panel observations and serial captures from the UniXNU device directory. [Chinese device directory](https://unixnu.com/zh/devices/)

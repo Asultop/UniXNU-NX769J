@@ -171,6 +171,27 @@ class DiagnosticTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             boot.check_kernel(other, {**report, **record}, profile)
 
+    def test_ram_data_requires_one_matching_volatile_volume(self):
+        args = ['data-persist=0', 'sheng-data-persist=0']
+        uid = boot.uuid.uuid4()
+        kernel = str(uid).upper().encode() + b'\0'
+        disk = bytearray(3 * 4096)
+        struct.pack_into('<4sIQ', disk, 32, b'NXSB', 4096, 262144)
+        for pos in (4096, 8192):
+            struct.pack_into('<I4x4s', disk, pos + 24, 13, b'APSB')
+            disk[pos+240:pos+256] = uid.bytes
+        head = struct.pack('<8sIIQQQQQQ', b'DBRDISK1', 1, 4096, 1 << 30, 2, 0, 4096, 16384, 8192)
+        blob = head + disk
+        boot.check_ram_data(blob, kernel, args)
+        for damaged in (blob[:30], blob[:-1], blob + b'x', blob[:16] + struct.pack('<Q', 4 << 30) + blob[24:],
+                        blob[:48] + bytes(8) + blob[56:], blob.replace(b'NXSB', b'XXXX'),
+                        blob.replace(uid.bytes, bytes(16), 1)):
+            with self.assertRaises(ValueError):
+                boot.check_ram_data(damaged, kernel, args)
+        for wrong, flags in ((b'', args), (kernel, args[:1]), (kernel, args + ['data-persist=2'])):
+            with self.assertRaises(ValueError):
+                boot.check_ram_data(blob, wrong, flags)
+
     def test_adt_structure_and_sidecars(self):
         root = {'model': b'iPhone17,2\0', 'compatible': b'D94AP\0nubia,nx769j\0'}
         chosen = {'name': b'chosen\0', 'chip-id': struct.pack('<I', 0x8140), 'board-id': struct.pack('<I', 14),
@@ -179,6 +200,11 @@ class DiagnosticTests(unittest.TestCase):
         memory = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
         data = node(root, node(chosen, node(memory)))
         boot.check_adt(data, profile, payload, False)
+        packed = node(root, node(chosen, node(dict(memory, PackedRAMDisk=bytes(16)))))
+        boot.check_adt(packed, profile, payload, False, True)
+        for blob, expected in ((data, True), (packed, False)):
+            with self.assertRaises(ValueError):
+                boot.check_adt(blob, profile, payload, False, expected)
         addon = node(root, node(chosen, node(dict(memory, GpuAddon=bytes(16)))))
         boot.check_adt(addon, profile, payload, True)
         for bad in [data[:-1], data + b'\0', addon, node(root, node(chosen, node(dict(memory, RAMDisk=bytes(16))))),

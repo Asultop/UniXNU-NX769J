@@ -43,6 +43,45 @@ def disk(label='unixnu', first=FIRST, last=LAST, duplicate=False, damage=None, o
     return header + entries + manifest + hashlib.sha256(manifest[:4064]).digest()
 
 
+class VolatileRamTest(unittest.TestCase):
+    def test_abi_excludes_store_and_loader_reclaim(self):
+        symbols = {'_native_ram_block_' + name for name in
+                   ('volume_seed', 'volume_device', 'bytes', 'sparse', 'gpu_addon')}
+        check = BUILDER['check_ram_symbols']
+        check(symbols, {'_IOMallocZero'})
+        for missing in symbols:
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, 'missing='):
+                check(symbols - {missing}, {missing})
+        for symbol in ('_native_ufs_store_write_cached', '_native_ufs_store_open',
+                       '_ml_static_mfree_prepare', '_IODTFreeLoaderInfo'):
+            with self.subTest(imported=symbol), self.assertRaisesRegex(ValueError, symbol):
+                check(symbols, {symbol})
+            with self.subTest(exported=symbol), self.assertRaisesRegex(ValueError, symbol):
+                check(symbols | {symbol}, set())
+
+    @unittest.skipUnless(os.environ.get('RAM_BLOCK_SOURCE'), 'Set RAM_BLOCK_SOURCE to the pinned RamBlock checkout')
+    def test_staged_ram_is_sparse_only_and_checks_both_inputs(self):
+        source = Path(os.environ['RAM_BLOCK_SOURCE'])
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            text = BUILDER['stage_ram'](source, work).read_text()
+            for required in ('ramSparseImport(', 'ramSparseIO(', 'SHA256_Final(', 'logical > (2ULL << 30)',
+                             'if (!packed || range)', 'native_ram_block_volume_device('):
+                self.assertIn(required, text)
+            for forbidden in ('native_ufs_store_', 'ml_static_mfree', 'IODTFreeLoaderInfo',
+                              'attachStore(', 'PersistOverlay.h', 'DirectDisk.h'):
+                self.assertNotIn(forbidden, text)
+            changed = work / 'changed'
+            changed.mkdir()
+            for name in BUILDER['RAM_INPUTS']:
+                for original in BUILDER['RAM_INPUTS']:
+                    shutil.copyfile(source / original, changed / original)
+                with (changed / name).open('a') as f:
+                    f.write('// new revision')
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Review changed RamBlock ' + name):
+                    BUILDER['stage_ram'](changed, work)
+
+
 @unittest.skipUnless(COMPILER, 'C++17 compiler required')
 class UfsTest(unittest.TestCase):
     def test_command_gate(self):

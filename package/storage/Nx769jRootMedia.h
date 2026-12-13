@@ -24,6 +24,11 @@ extern "C" const vr_crypto vr_xnu_crypto;
 extern "C" const uint8_t verified_root_key[VR_KEY_BYTES];
 extern "C" void nxStorageBaseInit() __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
 extern "C" void nxStorageUfsInit() __asm__("__GLOBAL__sub_I_Nx769jUfsProbe.cpp");
+#ifdef NX769J_RAM_DATA
+extern "C" void nxStorageRamInit() __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
+extern "C" volatile uint64_t native_ram_block_bytes;
+extern "C" volatile uint32_t native_ram_block_sparse;
+#endif
 static const OSMetaClass *storageParent;
 
 extern "C" const OSMetaClass *native_source_storage_parent()
@@ -304,6 +309,9 @@ static void nxStartRootMedia()
     if (!handle) panic("SourceStorage: cannot begin class registration");
     nxStorageBaseInit();
     nxStorageUfsInit();
+#ifdef NX769J_RAM_DATA
+    nxStorageRamInit();
+#endif
     status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) panic("SourceStorage: class registration failed %x", status);
     printf("SourceStorage: startup platform-provider\n");
@@ -315,4 +323,13 @@ static void nxStartRootMedia()
     if (!service || !service->init() || !service->attach(provider) || !service->start(provider))
         panic("SourceStorage: UFS service start failed");
     printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
+#ifdef NX769J_RAM_DATA
+    printf("SourceStorage: startup data-start\n");
+    IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
+    if (!disk || !disk->init() || !disk->attach(provider) || !disk->start(provider))
+        panic("SourceStorage: cannot start the Data disk");
+    if (!native_ram_block_sparse || !native_ram_block_bytes || native_ram_block_bytes > (2ULL << 30))
+        panic("SourceStorage: expected packed RAM Data up to 2 GiB");
+    printf("NX769J RAM Data started bytes=%llu\n", (unsigned long long)native_ram_block_bytes);
+#endif
 }

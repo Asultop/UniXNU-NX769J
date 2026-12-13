@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
 import zlib
 
 from pyfatfs.PyFatFS import PyFatFS
@@ -145,7 +146,7 @@ def check_kernel(kernel, record, profile):
                 'Incomplete or mismatched D94AP fileset')
 
 
-def check_adt(blob, profile, spec, has_addon):
+def check_adt(blob, profile, spec, has_addon, has_data=False):
     def child(node, name):
         matches = [n for n in node['children'] if n['name'] == name]
         require(len(matches) == 1, 'Expected exactly one ADT node named ' + name)
@@ -170,6 +171,8 @@ def check_adt(blob, profile, spec, has_addon):
             'Unexpected D94AP ADT chosen properties')
     memory = child(chosen, 'memory-map')
     expected = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
+    if has_data:
+        expected['PackedRAMDisk'] = bytes(16)
     if has_addon:
         expected['GpuAddon'] = bytes(16)
     require(memory['props'] == expected and not memory['children'], 'Unexpected ADT sidecar mappings')
@@ -242,6 +245,37 @@ def check_early_console(kernel, loader, arguments):
                 'Standalone POST digest mismatch. Use the final .unstripped kernel')
 
 
+def check_ram_data(blob, kernel, arguments):
+    """Validate the sparse disk before handing it to the volatile RamBlock path."""
+    for arg in ('data-persist=0', 'sheng-data-persist=0'):
+        require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
+                'RAM Data requires exactly one ' + arg)
+    require(len(blob) >= 32, 'Short DBRDISK1 header')
+    magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', blob)
+    require((magic, version, page) == (b'DBRDISK1', 1, 4096) and 0 < logical <= 2 << 30 and
+            logical % page == 0 and 0 < count <= 65536 and 32 + count * 16 <= len(blob),
+            'Expected a packed Data volume up to 2 GiB')
+    cursor = 32 + count * 16
+    end = 0
+    identities = set()
+    for i in range(count):
+        offset, length = struct.unpack_from('<QQ', blob, 32 + i * 16)
+        require(length and (offset | length) % page == 0 and end <= offset <= logical - length and
+                length <= len(blob) - cursor, 'Bad Data extent')
+        if not i:
+            require(offset == 0 and struct.unpack_from('<4sIQ', blob, cursor + 32) ==
+                    (b'NXSB', page, logical // page), 'Data APFS geometry mismatch')
+        for pos in range(cursor, cursor + length, page):
+            if blob[pos+32:pos+36] == b'APSB' and struct.unpack_from('<I', blob, pos + 24)[0] == 13:
+                identities.add(uuid.UUID(bytes=blob[pos+240:pos+256]))
+        cursor += length
+        end = offset + length
+    require(cursor == len(blob) and len(identities) == 1, 'Expected one APFS Data volume and no trailing bytes')
+    volume = identities.pop()
+    require(volume.int and str(volume).upper().encode() + b'\0' in kernel, 'Data UUID absent from the kernel')
+    print(f'RAM Data: {logical} bytes, {len(blob)} packed, UUID {str(volume).upper()}')
+
+
 def large_fat(args, dest, loader):
     """Keep the UniXNU payload intact except for the NX769J dual-boot menu."""
     board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
@@ -256,13 +290,22 @@ def large_fat(args, dest, loader):
         fp.seek(0)
         check_geometry(fp.read(512), LARGE_SIZE)
     require(report['trust_cache_sha256'] in profile['payload']['trust_cache_sha256'], 'Wrong D94AP trust cache')
-    require(report['data_ramdisk_sha256'] is None and report['kernel_args'] == ' '.join(spec['kernel_args']) and
+    has_data = report['data_ramdisk_sha256'] is not None
+    require(has_data == (args.data_seed is not None), 'Pass the same --data-seed as the 24A446 payload')
+    require(report['kernel_args'] == ' '.join(spec['kernel_args']) and
             report['kernel_sha256'] == report['payload_kernel_sha256'] and report['panic_screen'] is False,
-            'Expected the board diagnostic arguments without a Data volume')
+            'Expected the board diagnostic arguments and kernel')
     menu = '/EFI/UniXNU/unixnu.toml'
     prefix = '/EFI/UniXNU/Payloads/kernel.macho'
     pins = {prefix: report['payload_kernel_sha256'], prefix + '.adt': report['adt_sha256'],
             prefix + '.trustcache': report['trust_cache_sha256']}
+    seed_path = '/EFI/UniXNU/Payloads/scratch-data.img'
+    if has_data:
+        require(spec['adt'].get('packed_data_ramdisk') and 0 < args.data_seed.stat().st_size < LARGE_SIZE,
+                'Expected a packed RAM Data seed')
+        pins[seed_path] = report['data_ramdisk_sha256']
+        with args.data_seed.open('rb') as fp:
+            require(hashlib.file_digest(fp, 'sha256').hexdigest() == pins[seed_path], 'Wrong Data seed digest')
     if report['gpu_addon_sha256']:
         pins[prefix + '.gpuaddon'] = report['gpu_addon_sha256']
     with PyFatFS(str(dest)) as volume:
@@ -270,17 +313,23 @@ def large_fat(args, dest, loader):
         kernel = volume.readbytes(prefix)
         check_kernel(kernel, json.loads(args.kernel_report.read_bytes()), profile)
         check_early_console(kernel, loader, spec['kernel_args'])
-        check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']))
+        check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']), has_data)
+        require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
+        if has_data:
+            check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])
         # The shared payload builder adds reset and shutdown. Keep only XNU
         # and the board action that restores the original Linux Image header.
         config = tomllib.loads(volume.readtext(menu))
         first = config['entry'][0]
-        require(first == dict(id='xnu', title=spec['title'], type='xnu', path='Payloads/kernel.macho',
-                              args=report['kernel_args']), 'Unexpected XNU entry')
+        expected = dict(id='xnu', title=spec['title'], type='xnu', path='Payloads/kernel.macho')
+        if has_data:
+            expected['initrd'] = 'Payloads/scratch-data.img'
+        expected['args'] = report['kernel_args']
+        require(first == expected, 'Unexpected XNU entry')
         timeout = spec['timeout']
         dual = (f'version = 1\n[boot]\ndefault = "xnu"\ntimeout = {timeout}\nfallback_timeout = {timeout}\n'
                 '[ui]\ntheme = "oc-like"\n[kits]\nautoload = false\n[[entry]]\n' +
-                ''.join(f'{key} = {json.dumps(first[key])}\n' for key in ('id', 'title', 'type', 'path', 'args')) +
+                ''.join(f'{key} = {json.dumps(first[key])}\n' for key in expected) +
                 '[[entry]]\nid = "android"\ntitle = "Android"\ntype = "action"\naction = "boot-android"\n')
         volume.writebytes(menu, dual.encode())
     with PyFatFS(str(dest), read_only=True) as volume:
@@ -357,8 +406,9 @@ def build(args, work):
     offset, runtime = struct.unpack_from('<QQ', kernel, 8)
     require(kernel[56:60] == b'ARM\x64' and offset == 0 and klen <= runtime <= INFO, 'Unexpected Tango layout')
     data_profile = args.lockscreen_kernel is not None
-    require(data_profile == (args.data_seed is not None), 'Pass both the Data kernel and seed')
     large = args.payload_report is not None
+    if not large:
+        require(data_profile == (args.data_seed is not None), 'Pass both the Data kernel and seed')
     require(large == (args.kernel_report is not None) and not (large and data_profile),
             'Pass both 24A446 reports or use the legacy 20F66 inputs')
     fat_size = LARGE_SIZE if large else LEGACY_SIZE

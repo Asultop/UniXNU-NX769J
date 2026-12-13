@@ -76,6 +76,87 @@ def stage_probe(source, work):
 """ + marker))
 
 
+# RamBlock 00a6e5d has optional weak store imports. arm64e.kernel resolves
+# them even when the runtime persistence flags are off. Stage just the sparse
+# path, leaving the catalog checkout and the 20F66 adapter unchanged.
+RAM_INPUTS = {
+    'NativeRamBlock.cpp': '772d47a069c50c9bf92f6c9292668340e005a61d996651033d9af2b6474b897c',
+    'SparseDisk.h': '5ab6516488b7daaef88e788fffef17195e7d2f74746da2206c6d9ed3a63c8c74',
+}
+
+
+def stage_ram(source, work):
+    inputs = {name: (source / name).read_text(encoding='utf-8') for name in RAM_INPUTS}
+    for name, digest in RAM_INPUTS.items():
+        if hashlib.sha256(inputs[name].encode()).hexdigest() != digest:
+            raise ValueError('Review changed RamBlock ' + name)
+    text = inputs['NativeRamBlock.cpp']
+
+    def replace_between(start, end, replacement=''):
+        nonlocal text
+        first = text.index(start)
+        last = text.index(end, first + len(start))
+        text = text[:first] + replacement + text[last:]
+
+    replace_between('#include "PersistOverlay.h"', 'extern "C" {')
+    replace_between("// The kernel's release of loader memory", 'int native_ram_block_volume_device(')
+    replace_between('volatile uint32_t native_ram_block_seed_released', 'uint8_t native_ram_block_seed_sha256')
+    replace_between('// Optional persistence', 'volatile uint64_t native_data_io_reads')
+    replace_between('volatile uint32_t native_data_write_back', '\n}')
+    replace_between('  // A disk above 2 GiB', '  uint8_t seedHash')
+    replace_between('  persist::Overlay overlay;', '  bool available()', 'public:\n')
+    text = text.replace('(memory || sparse.pages || isBig)', 'sparse.pages')
+    text = text.replace('(sparse.pages||isBig)?0:reinterpret_cast<uint64_t>(memory)', '0')
+    replace_between('    // Write through:', '  IOReturn doSynchronize(UInt64', '    return kIOReturnSuccess;\n  }\n')
+    text = text.replace('*value = writeBack;', '*value = false;')
+
+    # Reject dense or store-backed inputs before publishing any IOMedia. The
+    # loader owns the packed bytes until reboot. Hash the complete logical disk.
+    replace_between('  if(packed && range)', '  uint64_t physical',
+                    '  if (!packed || range) { map->release(); return false; }\n  range = packed;\n')
+    text = text.replace(' || (!packedInput && (bytes & 4095))', '')
+    replace_between('  if (!memory || !(gate', '  memcpy(native_ram_block_seed_sha256', """  if (!memory || !(gate = IOLockAlloc())) return false;
+  uint64_t logical = 0;
+  if (!ramPackedLayout(memory, bytes, &logical) || logical > (2ULL << 30)) return false;
+  struct ImportOps { uint8_t *allocate() { return static_cast<uint8_t *>(IOMallocZero(4096)); } } ops;
+  sparse.bytes = logical;
+  sparse.pages = static_cast<uint8_t **>(IOMallocZero((logical / 4096) * sizeof(uint8_t *)));
+  if (!ramSparseImport(sparse, memory, bytes, ops)) return false;
+  memory = nullptr;
+  capacity = logical / 512;
+  static const uint8_t zero[4096] = {};
+  SHA256_CTX context;
+  SHA256_Init(&context);
+  for (uint64_t i = 0; i < logical / 4096; ++i)
+    SHA256_Update(&context, sparse.pages[i] ? sparse.pages[i] : zero, 4096);
+  SHA256_Final(seedHash, &context);
+""")
+    replace_between('  native_ram_block_sparse=', '  OSDictionary *characteristics',
+                    '  native_ram_block_sparse = 1;\n  native_ram_block_resident_bytes = sparse.resident;\n')
+    replace_between('  if (direct) {', '    struct Operations {', '  uint64_t actual; bool noMemory = false;\n  {\n')
+    replace_between('    if(!direct && write', '    if(write)__atomic_fetch_add')
+    replace_between('    native_ram_block_resident_bytes=isBig', '  IOReturn status = actual',
+                    '    native_ram_block_resident_bytes = sparse.resident;\n  }\n')
+    replace_between('// A direct-mode request', 'void NativeRamBlock::stop')
+    replace_between('  if (flushCall)', '  IOBlockStorageDevice::stop',
+                    '  if (gate) { IOLockLock(gate); online = false; IOLockUnlock(gate); }\n')
+    replace_between('  if (flushCall)', '  if(sparse.pages){', '  if (gate) IOLockFree(gate);\n')
+    text = text.replace('      ram->attachStore();\n', '')
+    (work / 'SparseDisk.h').write_text(inputs['SparseDisk.h'])
+    cpp = work / 'NativeRamBlock.cpp'
+    cpp.write_text(text)
+    return cpp
+
+
+def check_ram_symbols(exports, imports):
+    required = {'_native_ram_block_volume_seed', '_native_ram_block_volume_device',
+                '_native_ram_block_bytes', '_native_ram_block_sparse', '_native_ram_block_gpu_addon'}
+    forbidden = {sym for sym in exports | imports if sym.startswith(('_native_ufs_store_',
+                 '_ml_static_mfree', '_IODTFreeLoaderInfo'))}
+    if forbidden or required - exports:
+        raise ValueError(f'Invalid volatile RamBlock ABI: forbidden={forbidden}, missing={required - exports}')
+
+
 # ARM64e uses the original storage family and a late public base, as in
 # build-sheng-source-storage.py. No shared persistent Data or log code runs.
 def root_inputs(directory, env):
@@ -152,20 +233,32 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
                 '-I', str(tree / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk')]
     c_record = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
     c = json.loads(c_record.read_text().strip().rstrip(','))
+    flags = ['-DNX769J_VERIFIED_ROOT=1']
+    late_sources = [base, cpp]
+    if os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1':
+        if os.environ.get('XNU_OWNER_DATA_MOUNT') != '1':
+            raise ValueError('The D94AP RAM disk requires owner Data mounting')
+        # The catalog adapter uses the same public IOBlockStorageDevice base.
+        # Defer its class until the original family loads. No store provider is linked.
+        late_sources.append(stage_ram(tree / 'drivers/RamBlock', work))
+        flags.append('-DNX769J_RAM_DATA=1')
     objects = []
-    for src in (base, cpp, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
+    for src in (*late_sources, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
         record = c if src.suffix == '.c' else recipe
         obj = work / (src.stem + '.o')
-        cmd = build['compile_command'](record, src, obj, includes, ['-DNX769J_VERIFIED_ROOT=1'])
+        cmd = build['compile_command'](record, src, obj, includes, flags)
         if src == base:
             cmd.append('-Wno-error')
         subprocess.run(cmd, cwd=record['directory'], check=True)
-        if src in (base, cpp):
+        if src in late_sources:
             late = obj.with_suffix('.late.o')
             symbol = '__GLOBAL__sub_I_' + src.name
             subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
                             '--globalize-symbol=' + symbol, obj, late], check=True)
-            if symbol not in build['nm'](late, '-gU'):
+            exports = build['nm'](late, '-gU')
+            if src.name == 'NativeRamBlock.cpp':
+                check_ram_symbols(exports, build['nm'](late, '-u'))
+            if symbol not in exports:
                 raise ValueError('Missing deferred initializer for ' + src.name)
             obj = late
         check_object(obj.read_bytes(), src.name)
