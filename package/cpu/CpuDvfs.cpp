@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include "Tsens.h"
 
 struct processor;
 extern "C" {
@@ -56,6 +57,39 @@ unsigned gMode;
 bool gRunning;
 volatile uint64_t gTouchAt;
 uint32_t gSpeedBinByte = 0xffffffff;
+
+// The governor owns all thermal state. The heartbeat never accesses the TM
+// registers or reads a partly updated group. GPU telemetry has no HFI output.
+namespace ts = nx769j_tsens;
+static_assert(kDomains + 1 == ts::Groups, "four EPSS domains and the GPU");
+unsigned gThermalMode;
+const volatile uint32_t *gTm;
+ts::Limit gLimit[kDomains];
+
+void sampleThermal(unsigned tick)
+{
+	static const char *const names[ts::Groups] = {"d0", "d1", "d2", "d3", "gpu"};
+	struct Stats { unsigned bad, retries, limited; int peak; };
+	static Stats stats[ts::Groups] = {};
+	for (unsigned id = 0; id < ts::Groups; ++id) {
+		Stats &s = stats[id];
+		auto read = [](unsigned offset) {
+			const uint32_t word = gTm[offset / 4];
+			__asm__ volatile("dmb oshld" ::: "memory");
+			return word;
+		};
+		const int t = gTm ? ts::hottest(id, read, s.retries) : ts::Missing;
+		if (!tick || t > s.peak) s.peak = t;
+		if (t == ts::Missing) ++s.bad;
+		const unsigned rows = id < kDomains ? gDomain[id].rows : 0;
+		const unsigned cap = rows ? gLimit[id].update(rows, t) : 0;
+		if (rows && cap + 1 < rows) ++s.limited;
+		if (tick % 100 == 0) {
+			printf("NX769J TSENS %s mode %u sample %u deciC %d peak %d bad %u retry %u cap %u rows %u limited %u\n",
+				names[id], gThermalMode, tick + 1, t, s.peak, s.bad, s.retries, cap, rows, s.limited);
+		}
+	}
+}
 
 uint32_t rd(volatile uint32_t *base, uint32_t off) { return base[off / 4]; }
 
@@ -143,8 +177,16 @@ void governor(void *, wait_result_t)
 {
 	unsigned prev[kCpus][4] = {};
 	struct processor *sampled[kCpus] = {};
+	unsigned tick = 0;
+	if (gThermalMode) {
+		gTm = reinterpret_cast<const volatile uint32_t *>(ml_io_map(ts::Base, ts::Banks * ts::Stride));
+	}
 	for (;;) {
 		IOSleep(kSampleMs);
+		if (gThermalMode) {
+			if (!(tick & 1)) sampleThermal(tick / 2);
+			++tick;
+		}
 		unsigned busy[kDomains] = {};
 		bool measured[kDomains] = {};
 		for (unsigned c = 0; c < kCpus; c++) {
@@ -175,13 +217,21 @@ void governor(void *, wait_result_t)
 		bool touched = gTouchAt && sinceTouch < kTouchBoostNs;
 		for (unsigned id = 0; id < kDomains; id++) {
 			Domain &d = gDomain[id];
-			if (!d.usable || !measured[id]) {
+			if (!d.usable) continue;
+			const unsigned cap = gThermalMode == 2 ? gLimit[id].row : d.rows - 1;
+			if (d.cur > cap) {
+				d.lows = 0;
+				request(id, cap);
+				continue;
+			}
+			if (!measured[id]) {
 				continue;
 			}
 			d.busy = busy[id];
 			uint64_t want = (uint64_t)d.khz[d.cur] * busy[id] * 125 / 10000;
-			uint64_t floor = touched ? (uint64_t)d.khz[d.rows - 1] * 3 / 4 : 0;
+			uint64_t floor = touched ? (uint64_t)d.khz[cap] * 3 / 4 : 0;
 			unsigned row = row_for(d, want > floor ? want : floor);
+			if (row > cap) row = cap;
 			if (row > d.cur) {
 				d.lows = 0;
 				request(id, row);
@@ -214,6 +264,8 @@ nx769j_dvfs_start(void)
 			request(id, gDomain[id].rows ? gDomain[id].rows - 1 : 0);
 		}
 	} else if (gMode == 1) {
+		PE_parse_boot_argn("nx769j-tsens", &gThermalMode, sizeof(gThermalMode));
+		if (gThermalMode > 2) gThermalMode = 0;
 		thread_t thread;
 		if (kernel_thread_start(governor, nullptr, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);

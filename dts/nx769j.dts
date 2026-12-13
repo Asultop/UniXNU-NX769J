@@ -3,8 +3,8 @@
 // nubia RedMagic 9 series (NX769J, SM8650 "pineapple") board hardware.
 //
 // The included DTSI is sm8550.dtsi from the pinned UniXNU-sm8550-common source.
-// SM8650 has no UniXNU SoC repository yet, and the register map of every
-// resource used here is identical between the two parts:
+// SM8650 has no UniXNU SoC repository yet, and the following
+// resources share a register map. TSENS uses SM8650 addresses below:
 //
 //   resource      address / size            sm8650.dtsi      sm8550.dtsi
 //   GICD          0x17100000 / 0x10000      identical        identical
@@ -63,6 +63,31 @@
     // same number of framebuffer services. AppleCLCD binds this board node and
     // publishes the GOP-backed iPhone X canvas.
     soc {
+        // The board probe reads TM status only. No IOKit provider or interrupt.
+        thermal-sensor@c228000 {
+            compatible = "qcom,sm8650-tsens", "qcom,tsens-v2";
+            reg = <0 0x0c228000 0 0x1000>, <0 0x0c222000 0 0x1000>;
+            reg-names = "tm", "srot";
+            #qcom,sensors = <15>;
+            #thermal-sensor-cells = <1>;
+        };
+
+        thermal-sensor@c229000 {
+            compatible = "qcom,sm8650-tsens", "qcom,tsens-v2";
+            reg = <0 0x0c229000 0 0x1000>, <0 0x0c223000 0 0x1000>;
+            reg-names = "tm", "srot";
+            #qcom,sensors = <16>;
+            #thermal-sensor-cells = <1>;
+        };
+
+        thermal-sensor@c22a000 {
+            compatible = "qcom,sm8650-tsens", "qcom,tsens-v2";
+            reg = <0 0x0c22a000 0 0x1000>, <0 0x0c224000 0 0x1000>;
+            reg-names = "tm", "srot";
+            #qcom,sensors = <13>;
+            #thermal-sensor-cells = <1>;
+        };
+
         display {
             compatible = "nx769j,display";
             device_type = "display-subsystem";
