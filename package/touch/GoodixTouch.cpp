@@ -12,6 +12,7 @@
 // Coordinates: the controller reports 16 units per panel pixel (goodix,panel-max-x/y 17856 x 39680 on the 1116 x 2480
 // panel). package/display centres the 1125 x 2436 iOS canvas on the panel, so canvas = panel + (4, -22).
 #include "GoodixBus.h"
+#include "GoodixContacts.h"
 
 #include <stdarg.h>
 #include <string.h>
@@ -31,7 +32,7 @@ namespace nx769j_touch {
 namespace {
 constexpr unsigned kLines = 12, kWidth = 168;
 constexpr uint32_t kBootOption = 0x10000, kVersion = 0x10014, kIcInfo = 0x10070;
-constexpr unsigned kMaxContacts = 10, kHeader = 8, kContact = 8;
+constexpr unsigned kHeader = 8, kInitial = kHeader + 2 * kContact + kChecksum;
 constexpr int kUnitsPerPixel = 16, kPanelW = 1116, kPanelH = 2480, kCanvasW = 1125, kCanvasH = 2436;
 constexpr int kOffX = (kCanvasW - kPanelW) / 2, kOffY = (kCanvasH - kPanelH) / 2;
 constexpr unsigned kIdlePollMs = 4, kActivePollMs = 1;
@@ -50,18 +51,6 @@ size_t hex(char *out, size_t room, const uint8_t *buf, size_t len)
 		at += (size_t)snprintf(out + at, room - at, "%02x", buf[i]);
 	}
 	return at;
-}
-
-bool sum_ok(const uint8_t *data, size_t size)
-{
-	if (size < 2) {
-		return false;
-	}
-	uint32_t sum = 0;
-	for (size_t i = 0; i < size - 2; i++) {
-		sum += data[i];
-	}
-	return (uint16_t)sum == le16(data + size - 2);
 }
 
 bool handshake()
@@ -129,11 +118,25 @@ uint32_t read_touch_addr()
 int canvas_x(int raw) { return raw / kUnitsPerPixel + kOffX; }
 int canvas_y(int raw) { return raw / kUnitsPerPixel + kOffY; }
 
-// One event block. Contacts not reported in a touch frame are lifted.
-void handle_event(uint16_t &down, int (&lastX)[kMaxContacts], int (&lastY)[kMaxContacts])
+void deliver(const Contact &contact, bool down, bool first)
 {
-	static uint8_t buf[kHeader + kMaxContacts * kContact + 2];
-	spi_read(gTouchAddr, buf, kHeader + 2 * kContact + 2);
+	const int x = canvas_x(contact.x), y = canvas_y(contact.y);
+	if (down) {
+		gLastX = x;
+		gLastY = y;
+		gContacts++;
+	}
+	if (first) {
+		gDowns++;
+		nx769j_dvfs_touch();
+	}
+	sweet_hid_touch(int(contact.id), down, x, y);
+}
+
+void handle_event(ContactTracker &contacts)
+{
+	static uint8_t buf[kHeader + kMaxContacts * kContact + kChecksum];
+	spi_read(gTouchAddr, buf, kInitial);
 	if (buf[0] == 0) {
 		return;
 	}
@@ -145,45 +148,22 @@ void handle_event(uint16_t &down, int (&lastX)[kMaxContacts], int (&lastY)[kMaxC
 	}
 	gFrames++;
 	if (buf[0] & 0x80) {
-		unsigned n = buf[2] & 0x0f;
-		if (n > kMaxContacts) {
-			n = 0;
+		const unsigned n = buf[2] & 0x0f;
+		size_t size = kInitial;
+		if (n > 2 && n <= kMaxContacts) {
+			const size_t extra = (n - 2) * kContact;
+			spi_read(gTouchAddr + kInitial, buf + kInitial, extra);
+			size += extra;
 		}
-		if (n > 2) {
-			spi_read(gTouchAddr + kHeader + 2 * kContact + 2, buf + kHeader + 2 * kContact + 2, (n - 2) * kContact);
-		}
-		if (n && !sum_ok(buf + kHeader, n * kContact + 2)) {
+		ContactFrame frame;
+		if (!decode_contacts(buf + kHeader, size - kHeader, n, frame)) {
 			gBadData++;
 		} else {
-			uint16_t seen = 0;
-			for (unsigned i = 0; i < n; i++) {
-				const uint8_t *c = buf + kHeader + i * kContact;
-				unsigned id = c[0] >> 4, type = c[0] & 0x0f;
-				if (id >= kMaxContacts || type == 1 || type == 3) {    // stylus hover / stylus: not handled
-					continue;
-				}
-				int x = canvas_x(le16(c + 2)), y = canvas_y(le16(c + 4));
-				seen |= (uint16_t)(1u << id);
-				lastX[id] = x;
-				lastY[id] = y;
-				gLastX = x;
-				gLastY = y;
-				gContacts++;
-				if (!(down & (1u << id))) {
-					gDowns++;
-					nx769j_dvfs_touch();
-				}
-				sweet_hid_touch((int)id, 1, x, y);
-			}
-			for (unsigned id = 0; id < kMaxContacts; id++) {
-				if ((down & (1u << id)) && !(seen & (1u << id))) {
-					sweet_hid_touch((int)id, 0, lastX[id], lastY[id]);
-				}
-			}
-			down = seen;
+			contacts.update(frame, deliver);
 		}
 	}
 	if ((buf[0] & 0x40) && buf[2] == 3) {                          // request: reset
+		contacts.reset(deliver);
 		gResets++;
 		chip_reset_pulse();
 	}
@@ -192,15 +172,14 @@ void handle_event(uint16_t &down, int (&lastX)[kMaxContacts], int (&lastY)[kMaxC
 
 void worker(void *, wait_result_t)
 {
-	uint16_t down = 0;
-	int lastX[kMaxContacts] = {0}, lastY[kMaxContacts] = {0};
+	ContactTracker contacts;
 	for (;;) {
 		gPolls++;
 		if (irq_pending()) {
-			handle_event(down, lastX, lastY);
+			handle_event(contacts);
 			IOSleep(kActivePollMs);
 		} else {
-			IOSleep(down ? kActivePollMs : kIdlePollMs);
+			IOSleep(contacts.touching() ? kActivePollMs : kIdlePollMs);
 		}
 	}
 }

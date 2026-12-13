@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Exercise the same contact decoder and tracker as the GT9916R kernel driver."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CXX = next((p for name in ('c++', 'g++', 'clang++') if (p := shutil.which(name))), None)
+
+FIXTURE = r'''
+#include "GoodixContacts.h"
+#include <cassert>
+#include <initializer_list>
+#include <vector>
+
+using namespace nx769j_touch;
+
+struct Raw { unsigned id, type; uint16_t x, y; };
+struct Edge { unsigned id; bool down, first; uint16_t x, y; };
+
+static std::vector<uint8_t> packet(std::initializer_list<Raw> points)
+{
+    std::vector<uint8_t> bytes;
+    for (const auto &p : points) {
+        const uint8_t point[] = {uint8_t(p.id << 4 | p.type), 0, uint8_t(p.x), uint8_t(p.x >> 8),
+                                 uint8_t(p.y), uint8_t(p.y >> 8), 0, 0};
+        bytes.insert(bytes.end(), point, point + kContact);
+    }
+    unsigned sum = 0;
+    for (auto byte : bytes) sum += byte;
+    bytes.push_back(uint8_t(sum));
+    bytes.push_back(uint8_t(sum >> 8));
+    return bytes;
+}
+
+int main()
+{
+    ContactTracker tracker;
+    ContactFrame frame;
+    std::vector<Edge> events;
+    const auto emit = [&](const Contact &p, bool down, bool first) {
+        events.push_back({p.id, down, first, p.x, p.y});
+    };
+    auto update = [&](std::initializer_list<Raw> points) {
+        const auto bytes = packet(points);
+        assert(decode_contacts(bytes.data(), bytes.size(), points.size(), frame));
+        tracker.update(frame, emit);
+    };
+
+    update({{2, 0, 16000, 32000}, {0, 0, 420, 780}, {9, 0, 160, 320}});
+    assert(tracker.touching() && events.size() == 3);
+    assert(events[0].id == 2 && events[0].first && events[0].x == 16000 && events[0].y == 32000);
+    assert(events[1].id == 0 && events[1].first && events[2].id == 9 && events[2].first);
+
+    auto bad_crc = packet({{2, 0, 9, 9}});
+    bad_crc[3] ^= 1;
+    assert(!decode_contacts(bad_crc.data(), bad_crc.size(), 1, frame));
+    assert(!decode_contacts(bad_crc.data(), bad_crc.size(), 11, frame));
+    auto full = packet({{2, 0, 9, 9}, {2, 0, 10, 10}});
+    assert(!decode_contacts(full.data(), full.size(), 2, frame));
+    assert(!decode_contacts(full.data(), full.size() - 1, 2, frame));
+    auto bad_id = packet({{15, 0, 9, 9}});
+    assert(!decode_contacts(bad_id.data(), bad_id.size(), 1, frame));
+    assert(frame.count == 3 && frame.mask == ((1 << 0) | (1 << 2) | (1 << 9)));
+    assert(tracker.touching() && events.size() == 3);
+
+    update({{0, 0, 421, 781}, {2, 0, 16100, 32100}, {15, 3, 1, 2}});
+    assert(events.size() == 6);
+    assert(events[3].id == 0 && events[3].down && !events[3].first);
+    assert(events[4].id == 2 && events[4].down && !events[4].first);
+    assert(events[5].id == 9 && !events[5].down && events[5].x == 160);
+
+    tracker.reset(emit);
+    assert(!tracker.touching() && events.size() == 8);
+    assert(events[6].id == 0 && !events[6].down && events[6].x == 421);
+    assert(events[7].id == 2 && !events[7].down && events[7].y == 32100);
+    tracker.reset(emit);
+    assert(events.size() == 8);
+    update({{2, 0, 300, 500}});
+    assert(tracker.touching() && events.size() == 9 && events.back().first);
+    update({});
+    assert(!tracker.touching() && events.size() == 10 && !events.back().down && events.back().y == 500);
+}
+'''
+
+
+class GoodixContactsTest(unittest.TestCase):
+    @unittest.skipUnless(CXX, 'C++ compiler required')
+    def test_contact_lifetime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / 'contacts.cpp'
+            program = Path(tmp) / 'contacts.exe'
+            fixture.write_text(FIXTURE, encoding='ascii')
+            subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
+                            str(ROOT / 'package/touch'), str(fixture), '-o', str(program)], check=True)
+            subprocess.run([str(program)], check=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

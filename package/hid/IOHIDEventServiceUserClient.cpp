@@ -29,6 +29,8 @@
 #include "IOHIDDebug.h"
 #include <sys/proc.h>
 #include <IOKit/IOKitKeys.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/libkern.h>
 #include "IOHIDShared.h"
 #include "IOHIDFamilyTrace.h"
 #include <pexpert/pexpert.h>
@@ -634,6 +636,21 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
         Boolean result = _queue->enqueueEvent(event);
         if (event->getType() == kIOHIDEventTypeKeyboard) {
             IOLog("NX769J KEYS HID queue %s event %u\n", result ? "accepted" : "dropped", (unsigned)_eventCount);
+        }
+        if (event->getType() == kIOHIDEventTypeDigitizer &&
+            (event->getIntegerValue(kIOHIDEventFieldDigitizerEventMask) & kIOHIDDigitizerEventTouch) &&
+            _owner && strcmp(_owner->getName(), "SweetHIDTouch") == 0) {
+            OSArray *children = event->getChildren();
+            for (unsigned i = 0; children && i < children->getCount(); i++) {
+                IOHIDEvent *finger = OSDynamicCast(IOHIDEvent, children->getObject(i));
+                if (finger && finger->getType() == kIOHIDEventTypeDigitizer &&
+                    (finger->getIntegerValue(kIOHIDEventFieldDigitizerEventMask) & kIOHIDDigitizerEventTouch)) {
+                    IOLog("NX769J TOUCH HID queue %s finger %d %s event %llu\n",
+                        result ? "accepted" : "dropped", finger->getIntegerValue(kIOHIDEventFieldDigitizerIndex),
+                        finger->getIntegerValue(kIOHIDEventFieldDigitizerTouch) ? "down" : "up",
+                        (unsigned long long)_eventCount);
+                }
+            }
         }
         if (result == false) {
             _lastDroppedEventTime = _lastEventTime;
