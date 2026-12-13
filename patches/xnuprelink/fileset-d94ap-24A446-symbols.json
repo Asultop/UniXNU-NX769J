@@ -134,8 +134,8 @@
       "original": "0xfffffff00b4182c8",
       "original_size": 16,
       "original_sha256": "270e3f8691f72932d5b54c15ba75782fa0a900b4afe6ad4133552961da730434",
-      "native_symbol": "_unixnu_probe_image4_5",
-      "evidence": "Diagnostic probe: the post-AppleM2 fileset panic still names an unmapped target, and AppleImage4 has six stubbed imports. The target body is pinned by raw-byte sha256 and bound to a probe that panics with its address, so the next boot names the exact target. Replace the probe with a reviewed binding once identified."
+      "native_symbol": "_kernel_image4_storage_data",
+      "evidence": "AppleImage4 at 0xfffffff008fd648c passes a size_t pointer, checks for at least 0x390 bytes and requires an 8-byte aligned result before lck_spin_init. The donor TXM wrapper calls the unsupported storage panic in txm.c. Resolve the public kernel_image4_storage_data dispatch in bsd/kern/kern_codesigning.c. The native XNU backend in bsd/kern/code_signing/xnu.c provides 0x1400 aligned bytes for the kernel lifetime."
     },
     {
       "original": "0xfffffff00abde624",
@@ -1326,6 +1326,55 @@
       "original_sha256": "7d002b618257b2c78c8f2305600363fd5c52d5bf021ae2e82313c7d19a04ebb4",
       "native_symbol": "__ZN14IOPMrootDomain9isLPWModeEv",
       "evidence": "Kext pointers name this function (IOAccessoryManager); at the same entry, segment and offset the iPad17,3 38e6d9fa collection points at the function XnuPrelink pairs with __ZN14IOPMrootDomain9isLPWModeEv (reviewed). Kexts are the same binaries in both collections, so the slot is the same import. Size and sha256 from the iPhone17,2 kernel's function starts. Derived by UniXNU-aston scripts/derive-fileset-pins.py."
+    },
+    {
+      "original": "0xfffffff00ad3d814",
+      "original_size": 16,
+      "original_sha256": "d2270f6d035f4193bfbf3470d3d5d6ac58af5ce52256fbc168adf60dc8941e69",
+      "native_symbol": "_ml_get_wake_timebase",
+      "evidence": "AppleARMPlatform imports a 64-bit load from 0xfffffff00b7914b0. The wake_abstime sysctl points at this same counter, which cpu_timebase_init updates. See osfmk/arm/cpu_common.c."
+    },
+    {
+      "original": "0xfffffff00abff7fc",
+      "original_size": 748,
+      "original_sha256": "eb5736547143044e94793c95a3300f7da1c728f153d22bd45793c8b4894bb207",
+      "native_symbol": "_sched_enable_acc_rail",
+      "evidence": "ApplePMGR passes die and die-cluster IDs. The topology lookup selects the cluster CPU mask, ORs it into the PMGR required-online mask and requests a synchronous update. See osfmk/kern/sched_prim.c."
+    },
+    {
+      "original": "0xfffffff00abffae8",
+      "original_size": 856,
+      "original_sha256": "e0c3e9d9159c423c90b8ac5bb716871673052223f06a40dd22886f14d8d71940",
+      "native_symbol": "_sched_disable_acc_rail",
+      "evidence": "ApplePMGR uses the same die and die-cluster lookup as the enable call. This path clears the selected bits from the PMGR required-online mask and wakes the update thread asynchronously. See osfmk/kern/sched_prim.c."
+    },
+    {
+      "original": "0xfffffff00add41bc",
+      "original_size": 196,
+      "original_sha256": "f9a4383a1317f37a0f9640be1d3a5850b8dea921b496b2f659f07d6e9278c009",
+      "native_symbol": "_vnode_clearmountedon",
+      "evidence": "The APFS import holds the vnode lock and clears bit 0 of the specinfo flags. It authenticates specinfo with discriminator 0x26e as in the native function. See bsd/vfs/kpi_vfs.c."
+    },
+    {
+      "original": "0xfffffff00ad449d0",
+      "original_size": 72,
+      "original_sha256": "70c01cf568a210d3abd5353036159dfac4da5df7290c552ff007139d1bec104c",
+      "native_symbol": "_ml_stack_remaining",
+      "evidence": "IOCryptoAcceleratorFamily calls a stack space query. It selects the current kernel or interrupt stack and subtracts its lower bound from a local address. See osfmk/arm/machine_routines_common.c."
+    },
+    {
+      "original": "0xfffffff00ac26044",
+      "original_size": 84,
+      "original_sha256": "15e9c81465efac6623f23e50ec9ccfe028aa75f4b8d009b2ad9962c2639727a8",
+      "native_symbol": "_thread_set_allocation_name",
+      "evidence": "The IOGPUFamily import returns the previous allocation name and stores only when either name is null. Both kernels access offset 0xc0 of the current thread kernel state with discriminator 0x6d42. See osfmk/kern/thread.c."
+    },
+    {
+      "original": "0xfffffff00aca1d30",
+      "original_size": 32,
+      "original_sha256": "5fb51dd740f43c93bdf2a80fe754b033423025c869862799b89c4b5b92f72325",
+      "native_symbol": "_vm_map_page_size",
+      "evidence": "The IOGPUFamily import shifts one by the map header page shift and returns the platform page size for a null map. Resolve by symbol to keep the native 4 KiB default. See osfmk/vm/vm_map.c and vm_map_xnu.h."
     }
   ],
   "data": [
@@ -1460,6 +1509,24 @@
       "native_symbol": "_gIOAllCPUInitializedKey",
       "addend": 0,
       "evidence": "Kext pointers name this address (AppleARMPlatform, AppleARMWatchdogTimer, AppleProcessorTrace); at the same entry, segment and offset the iPad17,3 38e6d9fa collection points at 0xfffffe000b92b6c0, which XnuPrelink pairs with _gIOAllCPUInitializedKey (reviewed). Derived by UniXNU-aston scripts/derive-fileset-pins.py."
+    },
+    {
+      "original": "0xfffffff00b739538",
+      "native_symbol": "_audio_active",
+      "addend": 0,
+      "evidence": "The sandbox import is the 32-bit flag read at 0xfffffff00ac0da3c in PROC_CROSSED_HIGH_WATERMARK__SEND_EXC_RESOURCE_AND_SUSPEND. Both kernels test it between disable_exc_resource_during_audio and task_jetsam_realtime_audio. See osfmk/kern/task.c."
+    },
+    {
+      "original": "0xfffffff007044478",
+      "native_symbol": "_PE_arm_debug_panic_hook",
+      "addend": 0,
+      "evidence": "AppleARMWatchdogTimer saves and replaces this callback at 0xfffffff00864c728 and chains to the saved handler at 0xfffffff00864ce4c. Its 0x2abe discriminator matches PE_panic_hook and the authenticated native initializer. The donor and RELEASE null slots precede empty_label and the version string. DEVELOPMENT exports a writable slot initialized to PE_arm_panic_hook. See pexpert/arm/hwtrace/hwtrace.c."
+    },
+    {
+      "original": "0xfffffff00b72fce8",
+      "native_symbol": "_kext_assertions_enable",
+      "addend": 0,
+      "evidence": "IOHIDFamily reads this int through 0xfffffff0082c1850. The enabled branch at 0xfffffff00a0b53d4 checks data and calls the OSValueObject.h assertion trap (BRK 0xbffc). ExclaveKextClient checks NULL != tb_endpoint under the same flag. The donor and RELEASE flags both sit 0x34 bytes after debugger_current_op. See osfmk/kern/assert.h and osfmk/kern/debug.c."
     }
   ],
   "sites": [
