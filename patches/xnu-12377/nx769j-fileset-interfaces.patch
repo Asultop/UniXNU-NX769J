@@ -2,7 +2,7 @@ Adapted from UniXNU-sheng via hannana-26/UniXNU-houji-ios27 7f433e5.
 
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -2587,5 +2587,42 @@
+@@ -2587,5 +2587,33 @@
  unixnu_fileset_unmapped(uint64_t arg0, uint64_t arg1)
  {
  	panic("fileset: original component called an unmapped kernel function from %p (x0 0x%llx x1 0x%llx)",
@@ -36,12 +36,223 @@ Adapted from UniXNU-sheng via hannana-26/UniXNU-houji-ios27 7f433e5.
 +	}
 +	return NULL;
 +}
+--- a/iokit/Kernel/IOUserServer.cpp
++++ b/iokit/Kernel/IOUserServer.cpp
+@@ -8046,3 +8046,92 @@
+ {
+ 	return kIOReturnUnsupported;
+ }
 +
++/* D94AP IOService::CallPlatformFunction uses IORPC, not the kernel KPI. */
++extern "C" kern_return_t nx769j_platform_rpc(IOService *, OSString *, bool,
++    OSDictionary *, OSDictionary **, OSDispatchMethod);
 +
-+/* A reviewed but unidentified D94AP import. Record the original address on first use. */
-+__attribute__((used, noinline, noreturn))
-+void
-+unixnu_probe_image4_5(void)
++extern "C" __attribute__((used, noinline)) kern_return_t
++nx769j_platform_rpc(IOService *service, OSString *name, bool wait,
++    OSDictionary *input, OSDictionary **output, OSDispatchMethod dispatch)
 +{
-+	panic("NX769J 24A446: unresolved AppleImage4 import 0xfffffff00b4182c8");
++	constexpr uint64_t method = 0xbf66f4287c60ef85ULL;
++	struct Arguments {
++		IORPCMessage header;
++		OSObjectRef service;
++		OSString *name;
++		OSDictionary *input;
++		bool wait;
++	};
++#pragma pack(push, 4)
++	struct Request {
++		IORPCMessageMach mach;
++		mach_msg_port_descriptor_t receiver;
++		mach_msg_ool_descriptor_t name;
++		mach_msg_ool_descriptor_t input;
++		Arguments args;
++	};
++	struct Reply {
++		IORPCMessageMach mach;
++		mach_msg_ool_descriptor_t result;
++		IORPCMessage header;
++		OSObject *value;
++	};
++#pragma pack(pop)
++	static_assert(sizeof(Request) == 140 && offsetof(Request, args) == 84);
++	static_assert(sizeof(Reply) == 84 && offsetof(Reply, value) == 76);
++	static_assert(offsetof(Arguments, wait) == 48);
++	if (!output) {
++		return kIOReturnBadArgument;
++	}
++	*output = nullptr;
++	if (!service || !name) {
++		return kIOReturnBadArgument;
++	}
++
++	union {
++		Request request;
++		struct {
++			Reply reply;
++			mach_msg_max_trailer_t trailer;
++		} response;
++	} buf = {};
++	static_assert(sizeof(buf.response) == 152);
++	static_assert(offsetof(Arguments, name) == 32 && offsetof(Arguments, input) == 40);
++	Request &msg = buf.request;
++	msg.mach.msgh.msgh_id = kIORPCVersion190615;
++	msg.mach.msgh.msgh_size = sizeof(msg);
++	msg.mach.msgh_body.msgh_descriptor_count = 3;
++	msg.receiver.type = MACH_MSG_PORT_DESCRIPTOR;
++	msg.name.type = MACH_MSG_OOL_DESCRIPTOR;
++	msg.name.copy = MACH_MSG_VIRTUAL_COPY;
++	msg.name.address = (void *)offsetof(Arguments, name);
++	msg.input.type = MACH_MSG_OOL_DESCRIPTOR;
++	msg.input.copy = MACH_MSG_VIRTUAL_COPY;
++	msg.input.address = (void *)offsetof(Arguments, input);
++	msg.args.header.msgid = method;
++	msg.args.header.flags = 0x100; // D94AP request flags
++	msg.args.header.objectRefs = 3;
++	msg.args.service = (OSObjectRef)service;
++	msg.args.name = name;
++	msg.args.input = input;
++	msg.args.wait = wait;
++	Reply &reply = buf.response.reply;
++	IORPC rpc = { &msg.mach, &reply.mach, sizeof(msg), sizeof(buf.response), &msg.args.header };
++	kern_return_t ret = dispatch ? dispatch(service, rpc) : service->Invoke(rpc);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	if (reply.mach.msgh.msgh_size != sizeof(reply) || reply.header.msgid != method ||
++	    reply.mach.msgh_body.msgh_descriptor_count != 1 || reply.header.objectRefs != 1) {
++		return kIOReturnIPCError;
++	}
++	if (reply.value) {
++		*output = OSDynamicCast(OSDictionary, reply.value);
++		if (!*output) {
++			reply.value->release();
++			return kIOReturnBadArgument;
++		}
++	}
++	return kIOReturnSuccess;
 +}
+--- a/bsd/kern/code_signing/xnu.c
++++ b/bsd/kern/code_signing/xnu.c
+@@ -386,4 +386,111 @@
+ 	panic("image4 dispatch: trap without code signing monitor: %llu", selector);
+ }
+ 
++int nx769j_image4_nonce_digest(uint32_t, const uint8_t *, size_t);
++int nx769j_image4_nonce_rolled(uint32_t);
++int nx769j_image4_supplemental_root(uint8_t *, size_t, uint8_t *, size_t);
++int nx769j_image4_local_policy(uint8_t *, size_t);
++
++/*
++ * D94AP's Image4 kext calls the monitor after AppleImage4 has already
++ * selected the live digest or rolled the nonce. XNU has no TXM mirror.
++ * Check the existing provider state. Never roll twice or substitute an
++ * unprotected cache for the monitor. Slot numbers are not domain indices.
++ */
++static int
++nx769j_check_nonce(uint32_t slot, const uint8_t *digest, size_t length)
++{
++	const image4_dlxk_interface_t *api = image4_dlxk_get(0);
++	if (!api || !api->dlxk_coprocessor_ap || !api->dlxk_environment_new ||
++	    !api->dlxk_environment_copy_nonce_digest || !api->dlxk_environment_destroy) {
++		return ENOTSUP;
++	}
++	/* These AP slots have no nonce-domain override in 24A446. */
++	image4_coprocessor_handle_t handle;
++	switch (slot) {
++	case 2: handle = IMAGE4_COPROCESSOR_HANDLE_AP_PDI; break;
++	case 3: handle = IMAGE4_COPROCESSOR_HANDLE_AP_DDI; break;
++	case 4: handle = IMAGE4_COPROCESSOR_HANDLE_AP_SRDP; break;
++	default:
++		return ENOTSUP;
++	}
++	image4_environment_t *env = api->dlxk_environment_new(api->dlxk_coprocessor_ap, handle);
++	if (!env) {
++		return ENOMEM;
++	}
++	uint8_t actual[IMAGE4_DIGEST_MAX_LEN] = {0};
++	size_t size = sizeof(actual);
++	int err = api->dlxk_environment_copy_nonce_digest(env, actual, &size);
++	api->dlxk_environment_destroy(&env);
++	if (!digest) {
++		/* A successful roll invalidates the live nonce until the next boot. */
++		return err == ESTALE ? 0 : (err ? err : EIO);
++	}
++	if (err) {
++		return err;
++	}
++	return size <= sizeof(actual) && size == length && memcmp(actual, digest, length) == 0 ? 0 : EAUTH;
++}
++
++__attribute__((used, noinline)) int
++nx769j_image4_nonce_digest(uint32_t slot, const uint8_t *digest, size_t length)
++{
++	/* Both notification sites discard the result. Report errors over CDC. */
++	int err = !digest || !length || length > IMAGE4_DIGEST_MAX_LEN ?
++	    EINVAL : nx769j_check_nonce(slot, digest, length);
++	if (err) {
++		printf("NX769J Image4: nonce digest slot %u error %d\n", slot, err);
++	}
++	return err;
++}
++
++__attribute__((used, noinline)) int
++nx769j_image4_nonce_rolled(uint32_t slot)
++{
++	int err = nx769j_check_nonce(slot, NULL, 0);
++	if (err) {
++		printf("NX769J Image4: nonce roll slot %u error %d\n", slot, err);
++	}
++	return err;
++}
++
++/* The selected AppleImage4 runtime reads both buffer descriptors, even
++ * for a local policy with a stitched manifest. The kext owns the bytes. */
++static int
++nx769j_image4_object(img4_runtime_object_spec_index_t spec, uint8_t *bytes,
++    size_t size, uint8_t *manifest_bytes, size_t manifest_size)
++{
++	if (!img4if || img4if->i4if_version < 18 || !IMG4_RUNTIME_PMAP_CS ||
++	    !img4if->i4if_v11.runtime_execute_object || !IMG4_RUNTIME_PMAP_CS->i4rt_execute_object) {
++		return ENOTSUP;
++	}
++	img4_buff_t payload = IMG4_BUFF_INIT;
++	img4_buff_t manifest = IMG4_BUFF_INIT;
++	payload.i4b_bytes = bytes;
++	payload.i4b_len = size;
++	manifest.i4b_bytes = manifest_bytes;
++	manifest.i4b_len = manifest_size;
++	return kernel_image4_execute_object(spec, &payload, &manifest);
++}
++
++__attribute__((used, noinline)) int
++nx769j_image4_supplemental_root(uint8_t *bytes, size_t size, uint8_t *manifest, size_t manifest_size)
++{
++	if (!bytes || !size || !manifest || !manifest_size) {
++		return EINVAL;
++	}
++	return nx769j_image4_object(IMG4_RUNTIME_OBJECT_SPEC_INDEX_SUPPLEMENTAL_ROOT,
++	           bytes, size, manifest, manifest_size);
++}
++
++__attribute__((used, noinline)) int
++nx769j_image4_local_policy(uint8_t *bytes, size_t size)
++{
++	if (!bytes || !size) {
++		return EINVAL;
++	}
++	return nx769j_image4_object(IMG4_RUNTIME_OBJECT_SPEC_INDEX_LOCAL_POLICY,
++	           bytes, size, NULL, 0);
++}
++
+ #endif /* !CODE_SIGNING_MONITOR */
+--- a/libkern/image4/dlxk.c
++++ b/libkern/image4/dlxk.c
+@@ -18,7 +18,7 @@
+ const image4_dlxk_interface_t *
+ image4_dlxk_get(image4_struct_version_t v)
+ {
+-	if (v > _dlxk->dlxk_version) {
++	if (!_dlxk || v > _dlxk->dlxk_version) {
+ 		return NULL;
+ 	}
+ 	return _dlxk;

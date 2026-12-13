@@ -1375,6 +1375,41 @@
       "original_sha256": "5fb51dd740f43c93bdf2a80fe754b033423025c869862799b89c4b5b92f72325",
       "native_symbol": "_vm_map_page_size",
       "evidence": "The IOGPUFamily import shifts one by the map header page shift and returns the platform page size for a null map. Resolve by symbol to keep the native 4 KiB default. See osfmk/vm/vm_map.c and vm_map_xnu.h."
+    },
+    {
+      "original": "0xfffffff00b2ab224",
+      "original_size": 480,
+      "original_sha256": "3f21607e62db53e169f450e71e5709d99c453f12a5b7660017fe5b0217d36d94",
+      "native_symbol": "_nx769j_platform_rpc",
+      "evidence": "AppleARMPlatform calls this IORPC wrapper at 0xfffffff0085f9ad4 and 0xfffffff0085fa4fc. Message 0xbf66f4287c60ef85 has a 140-byte request with three objects and an 84-byte reply with one OSDictionary. The last argument selects dispatch or Invoke. See iokit/Kernel/IOUserServer.cpp."
+    },
+    {
+      "original": "0xfffffff00b11beac",
+      "original_size": 120,
+      "original_sha256": "69c79bbdc700d2f455f9d929843b25f8c0833633985a4f2d6ec2bccea2a5125c",
+      "native_symbol": "_nx769j_image4_nonce_digest",
+      "evidence": "Image4 calls selector 0x34 at 0xfffffff00a869a44 with a slot, a digest and its length. The board adapter checks the live AppleImage4 digest for supported AP slots. See bsd/kern/code_signing/xnu.c."
+    },
+    {
+      "original": "0xfffffff00b11bf24",
+      "original_size": 108,
+      "original_sha256": "72abaa8d166a02ed91abdb764de5358615cc43a6144af1530a34805e4b37726b",
+      "native_symbol": "_nx769j_image4_nonce_rolled",
+      "evidence": "Image4 passes the slot to selector 0x35 at 0xfffffff00a869f1c only after rolling the nonce. The board adapter checks for ESTALE without rolling it again. See bsd/kern/code_signing/xnu.c."
+    },
+    {
+      "original": "0xfffffff00b11bf90",
+      "original_size": 32,
+      "original_sha256": "4feb057fa2d5a965daad5206aaffd7982f9b9922871df015fe5849e8ae6926c1",
+      "native_symbol": "_nx769j_image4_supplemental_root",
+      "evidence": "Image4 passes payload and manifest pointer-length pairs at 0xfffffff00a86a180 after the set-supplemental-root entitlement check. The wrapper branches to selector 0x36 at 0xfffffff00b11e068. Use the native AppleImage4 supplemental root object spec."
+    },
+    {
+      "original": "0xfffffff00b11bfb0",
+      "original_size": 24,
+      "original_sha256": "e3da35c8068fc9727ddcb166b587e836a1300df9ec2618803b67ce028e37db35",
+      "native_symbol": "_nx769j_image4_local_policy",
+      "evidence": "Image4 passes a payload and length at 0xfffffff00a86a1b0 after the set-local-policy entitlement check. The wrapper branches to selector 0x37 at 0xfffffff00b11e1a0. Use the native AppleImage4 local policy object spec with an empty manifest descriptor."
     }
   ],
   "data": [
