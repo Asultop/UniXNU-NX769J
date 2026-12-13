@@ -1,0 +1,85 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -59,5 +59,5 @@
+ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+-VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
++VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes, UINT64 Mailbox);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+ 
+@@ -66,4 +66,6 @@
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
++
++#include "Launch.h"
+ 
+ STATIC
+@@ -939,4 +941,5 @@
+   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+   EFI_FILE_PROTOCOL               *Root;
++  EFI_PHYSICAL_ADDRESS            Observer = 0;
+   VOID                            *Image;
+   VOID                            *Tree;
+@@ -1344,4 +1347,17 @@
+          Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+   Print (L"DARWINBOOT: command line: %a\n", CommandLine);
++  if (DarwinBootArgDisabled (CommandLine, "nx769j-cdc-early=1") &&
++      (Address >= 0x8C0000000ULL) && (Address < 0x9C0000000ULL) && (Video[0] == 0xE3940000)) {
++    if (!DarwinBootArgDisabled (CommandLine, "nx769j-cdc=1") ||
++        !DarwinBootArgDisabled (CommandLine, "nx769j-cdc-wd=1") ||
++        !DarwinBootArgDisabled (CommandLine, "cpus=1") || DarwinBootArgDisabled (CommandLine, "smp=1") ||
++        (Excluded != NULL) || (OutsideOffset != MAX_UINTN) || (WindowSize != 0x80000000ULL) ||
++        ((READ_SYSREG (mpidr_el1) & 0xff00ffffffULL) != 0)) {
++      Status = EFI_UNSUPPORTED;
++      goto Fail;
++    }
++    Status = NxPrepareObserver (&Kernel, Args, &Observer);
++    if (EFI_ERROR (Status)) { goto Fail; }
++  }
+   Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
+ 
+@@ -1419,5 +1435,6 @@
+     if (!EFI_ERROR (Status)) {
+       if (Excluded == NULL) {
+-        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
++        UINT64 Mailbox = (Observer != 0) ? NxStartObserver (Observer) : 0;
++        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4], Mailbox);
+         CpuDeadLoop ();
+       }
+@@ -1430,5 +1447,5 @@
+       }
+       if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
+-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
++      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4], 0);
+       CpuDeadLoop ();
+     }
+@@ -1438,4 +1455,5 @@
+   return EFI_ABORTED;
+ Fail:
++  if (Observer != 0) { gBS->FreePages (Observer, NX_DIAG_PAGES); }
+   if (Root != NULL) { Root->Close (Root); }
+   if (Image != NULL) { FreePool (Image); }
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -29,4 +29,12 @@
+ ASM_FUNC(DarwinEnter)
+   msr daifset, #15
++  mov x15, x6
++  cbz x15, 8f
++  mov w14, #1
++  str w14, [x15, #68]
++  add x14, x15, #68
++  dc cvac, x14
++  dsb sy
++8:
+   // Paint a 24x24 green square (BGRA 0xFF00FF00) in the bottom-right corner
+   // (slot 0 of 3: x=width-120, y=height-48; 12px gap, 24px edge margin)
+@@ -83,3 +91,8 @@
+   dsb sy
+   isb
++  cbz x15, 9f
++  mov w14, #1
++  str w14, [x15, #72]
++  dsb sy
++9:
+   br x1
