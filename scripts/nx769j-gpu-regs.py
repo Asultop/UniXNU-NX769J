@@ -17,8 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 XML = ROOT / '.cache/adreno-source/drivers/gpu/drm/msm/registers/adreno/a6xx.xml'
-EXEC = re.compile(r"NX769J GPU exec: RBBM_STATUS ([0-9a-f]+) INT ([0-9a-f]+) cp-int ([0-9a-f]+)"
-                  r"(?: protect ([0-9a-f]+))?(?: opcode ([0-9a-f]+))?")
+EXEC = re.compile(r"NX769J GPU exec: RBBM_STATUS ([0-9a-f]+) INT ([0-9a-f]+) cp-int ([0-9a-f]+)[^\r\n]*")
 IFH = re.compile(r"\bifh ([0-9a-f]+)")
 MASK = re.compile(r"\bintmask ([0-9a-f]+)")
 
@@ -41,9 +40,18 @@ def named(value, table):
 
 
 def decode_line(text):
-    found = EXEC.search(text)
-    if not found:
+    samples = list(EXEC.finditer(text))
+    if not samples:
         return ['no NX769J GPU exec line in the capture']
+    last = samples[-1]
+    first = next((s for s in samples if int(s[3], 16) or int(s[2], 16) & (1 << 23)), None)
+    if first and first[0] != last[0]:
+        return ['first fault:'] + decode_sample(first) + ['last sample:'] + decode_sample(last)
+    return decode_sample(last)
+
+
+def decode_sample(found):
+    text = found[0]
     status, intr, cpint = found.group(1), int(found.group(2), 16), int(found.group(3), 16)
     out = ['RBBM_INT_0_STATUS %08x -> %s' % (intr, ', '.join(named(intr, bitset('A6XX_RBBM_INT_0_MASK')))),
            'CP_INTERRUPT_STATUS %05x -> %s' % (cpint, ', '.join(named(cpint, bitset('A6XX_CP_INT'))))]
@@ -56,9 +64,11 @@ def decode_line(text):
     if ifh:
         out.append('interface hang control %08x' % int(ifh.group(1), 16))
     if intr >> 23 & 1:
-        out.append('verdict: the hang detector fired, so the first non-idle bit above names the block that stopped')
+        out.append('verdict: the hang detector fired; the interrupt bits alone do not identify the cause')
     elif cpint:
-        out.append('verdict: the command processor objected before any hang, so read the stop point rather than a timeout')
+        out.append('verdict: the command processor objected; check this sample and its ring window')
+    elif intr:
+        out.append('verdict: no CP error or hang bit in this sample')
     else:
         out.append('verdict: nothing was asserted when the report ran')
     out.append('RBBM_STATUS %s' % status)
@@ -88,6 +98,11 @@ def selftest():
     assert 'asserted-and-enabled -> RBBM_HANG_DETECT' in joined, joined
     assert 'interface hang control 00ff0000' in joined, joined
     assert 'the hang detector fired' in joined, joined
+    idle = SAMPLE.replace('00800001 cp-int 00005', '00000001 cp-int 00000')
+    fault = SAMPLE.replace('00800001 cp-int 00005', '00900200 cp-int 02001').replace('00ff0000', '40cfffff')
+    joined = '\n'.join(decode_line(idle + fault * 2 + idle.split(' intmask')[0]))
+    assert joined.count('CP_OPCODE_ERROR_BV') == 1 and 'CP_INTERRUPT_STATUS 00000' in joined, joined
+    assert '40cfffff' in joined and '00ff0000' not in joined, joined
     assert 'no NX769J GPU exec line' in decode_line('nothing')[0]
     print('selftest ok')
 
@@ -95,14 +110,14 @@ def selftest():
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('capture', nargs='?', type=Path)
-    cli.add_argument('-n', type=int, default=5)
+    cli.add_argument('-n', type=int, help='optional output limit beyond the first four lines')
     cli.add_argument('--selftest', action='store_true')
     args = cli.parse_args()
     if args.selftest:
         selftest()
         return 0
     text = args.capture.read_text(errors='replace') if args.capture else sys.stdin.read()
-    for line in decode_line(text)[:args.n + 4]:
+    for line in decode_line(text)[:None if args.n is None else args.n + 4]:
         print(line)
     return 0
 

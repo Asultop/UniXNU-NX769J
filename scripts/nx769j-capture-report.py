@@ -6,7 +6,7 @@ in a captured console: where the fuel gauge answers, and where the command
 processor stopped. The gauge section reuses scripts/nx769j-batt-decode.py so the
 ranking rules exist once; the GPU section decodes CP_INTERRUPT_STATUS 0x823 the
 way its bit assignment reads (0 opcode error, 1 ucode error, 2 hardware fault,
-3 register protection with 0x824 holding the register).
+4 register protection with 0x824 holding the register).
 
 Usage: nx769j-capture-report.py CAPTURE [-n 5]   |   --selftest
 """
@@ -103,13 +103,6 @@ def ring_section(text):
     if ring_bytes < 8192:
         out.append("  %d B is smaller than one 8 KiB ring, so the size field cannot be read at face value" % ring_bytes)
     return out
-    ring_bytes, block_bytes = sizes
-    out.append("  ring %d B, block %d B" % (ring_bytes, block_bytes))
-    if ring_bytes < 8192:
-        out.append("  %d B is smaller than one 8 KiB ring, so the size field cannot be read at face value" % ring_bytes)
-    if base == "00000000":
-        out.append("  base reads 0: the CP has no ring address")
-    return out
 
 SQE_LINE = re.compile(r"NX769J GPU sqe: base ([0-9a-f]+) first ([0-9a-f]+)")
 
@@ -164,6 +157,9 @@ def landed_decode(text):
     or one that was never made, and a zero read pointer is either an idle CP or a CP that was
     never told anything, so the three are read together instead of one at a time.
     """
+    # Keep all fields in one heartbeat. Retain standalone legacy snippets.
+    if 'NX769J GPU exec:' in text:
+        text = text.rsplit('NX769J GPU exec:', 1)[1].split('\n', 1)[0]
     counters = WPTR_FENCE.findall(text)
     pair = DOORBELL_REG.findall(text)
     shadow = DOORBELL_SHADOW.findall(text)
@@ -184,9 +180,25 @@ def landed_decode(text):
         out.append("  land: the register holds wptr %x and the read pointer is still zero"
                    " - the CP was told and has not read" % wptr)
     else:
-        out.append("  land: the CP consumed %d word(s), rptr %x wptr %x"
-                   % ((wptr - rptr) & 0xfffff, rptr, wptr))
+        out.append("  land: %d words pending, rptr %x wptr %x"
+                   % ((wptr - rptr) % RING_WORDS, rptr, wptr))
     return out
+
+
+# GpuCommand.cpp allocates a 32 KiB ring. Both pointers count dwords.
+RING_WORDS = 32768 // 4
+
+
+def gpu_samples(text):
+    """Bind each fault and the final state to their own CDC windows."""
+    samples = list(GPU_EXEC.finditer(text))
+    for i, sample in enumerate(samples):
+        following = samples[i + 1] if i + 1 < len(samples) else None
+        end = following.start() if following else len(text)
+        if following and sample[0] == following[0] and text.count('\n', sample.end(), end) <= 1:
+            continue  # Consecutive raw and timestamped copies precede one ring dump.
+        if int(sample[3], 16) or int(sample[2], 16) & (1 << 23) or not following:
+            yield sample.groups(), text[sample.end():end]
 
 
 def gpu_section(text):
@@ -195,10 +207,12 @@ def gpu_section(text):
     if stage:
         mode, state = stage[-1]
         out.append('mode %s last stage %s' % (mode, state))
-    for line in GPU_LINE.findall(text)[-6:]:
+    for line in [s for s in GPU_LINE.findall(text) if not s.startswith('ring')][-6:]:
         out.append('  ' + line.strip())
-    execs = GPU_EXEC.findall(text)
-    for (rbbm, int0, cp, protect, statword, opcode, rptr, wptr, shadow, fence, rptraddr, sqebase, fsr) in execs[-2:]:
+    execs = list(gpu_samples(text))
+    layout = pm4_layout(text)
+    for fields, window in execs:
+        rbbm, int0, cp, protect, statword, opcode, rptr, wptr, shadow, fence, rptraddr, sqebase, fsr = fields
         selector = statword or None
         bits = int(cp, 16)
         named = [name for bit, name in CP_BITS if bits & (1 << bit)]
@@ -234,7 +248,7 @@ def gpu_section(text):
         elif protect != '00000000':
             out.append('  CP_PROTECT_STATUS %s is not this stop: the protection bit is clear' % protect)
         out.append('  ring rptr %x wptr %x (%d words pending) shadow %s fence %s smmu-fsr %s'
-                   % (r, w, (w - r) & 0xfffff, shadow, fence, fsr))
+                   % (r, w, (w - r) % RING_WORDS, shadow, fence, fsr))
         if not rptraddr:
             out.append('  the capture carries no CP_RB_RPTR_ADDR, so the shadow above is this port' + chr(39) + 's page and not proof the CP wrote it')
         elif int(rptraddr, 16) == 0:
@@ -248,8 +262,10 @@ def gpu_section(text):
                 out.append('  CP_SQE_INSTR_BASE %s: the CP is pointed there for its microcode' % sqebase)
         else:
             out.append('  the capture carries no CP_SQE_INSTR_BASE field')
-        if bits & 1:
-            out.extend('  ' + line for line in ring_decode(text, int(opcode, 16)))
+        if bits:
+            candidate = int(opcode, 16) if selector == '1' and bits & 1 else None
+            decoded = ring_decode(window, candidate, r, layout)
+            out.extend('  ' + line for line in (decoded or ['no ring window for this fault']))
     if not execs:
         out.append('no NX769J GPU exec line: the heartbeat did not reach a submitted ring')
     return out
@@ -418,24 +434,25 @@ def pm4_layout(text):
         return None
     header = int(match.group(1), 16)
     for shift in (16, 8):
-        if (header >> shift) & 0x7F == 0x66 and header & ((1 << shift) - 1) == 1:
+        if (header >> shift) & 0x7F == 0x66 and header & (0x3fff if shift == 16 else 0xff) == 1:
             return {"type": header >> 28, "shift": shift, "header": header}
     return None
 
 
-def ring_decode(text, opcode):
-    """Where the rejected packet sits in the captured ring window.
-
-    The CP stops at the packet it could not decode, so a window around the read
-    pointer holds the header it refused. Field positions come from the builder line
-    when the capture has one; without it the documented type 7 layout is used and
-    the reading is marked uncalibrated.
-    """
+def ring_decode(text, opcode, rptr=None, layout=None):
+    """Decode one window. RPTR is a position, not proof of a bad packet."""
     match = RING.search(text) or RING_OLD.search(text)
     if not match:
         return []
     words = [int(word, 16) for word in match.group(3).split()]
-    layout = pm4_layout(text)
+    declared = int(match[2])
+    if len(words) == 2 * declared and words[::2] == words[1::2]:
+        words = words[::2]
+    if len(words) != declared:
+        return ['ring base %s: declared %d words, received %d; ambiguous capture' %
+                (match[1], declared, len(words))]
+    offset = (rptr - int(match[1], 16)) % RING_WORDS if rptr is not None else 4
+    layout = layout or pm4_layout(text)
     if layout:
         head = "ring base %s, %d words captured, calibrated from the builder: type %x, opcode bits %d:%d" % (
             match.group(1), len(words), layout["type"], layout["shift"] + 6, layout["shift"])
@@ -445,14 +462,14 @@ def ring_decode(text, opcode):
     out = [head]
 
     def header(word):
-        """(type, opcode, count) when the word can start a packet, else None."""
-        if layout:
-            if word >> 28 != layout["type"]:
-                return None
-            return layout["type"], (word >> layout["shift"]) & 0x7F, word & ((1 << layout["shift"]) - 1)
-        if (word >> 30) != 3 or (word & 0x20000000):
-            return None
-        return 7, (word >> 16) & 0x7F, word & 0x3FFF
+        """(type, opcode or register, count), excluding parity bits."""
+        if word >> 28 == 4:
+            return 4, (word >> 8) & 0x7ffff, word & 0x7f
+        if layout and layout['shift'] == 8 and word >> 28 == layout['type']:
+            return layout['type'], (word >> 8) & 0x7f, word & 0xff
+        if word >> 28 == 7 or (not layout and word >> 29 == 6):
+            return 7, (word >> 16) & 0x7f, word & 0x3fff
+        return None
 
     # Walk the window the way the CP does: a header says how many words follow
     # it, so a word that is not a header where one is due means the stream lost
@@ -472,13 +489,17 @@ def ring_decode(text, opcode):
                 index = len(words)
                 break
             desync = index
-            out.append("  desync at [%d] word %08x: not a type %x header where packet %d expected one"
-                       % (index, words[index], (layout or {"type": 7})["type"], packets))
+            out.append("  desync at [%d] word %08x: no header where packet %d expected one"
+                       % (index, words[index], packets))
             break
         kind, found, count = parsed
-        mark = " <- the CP refused this packet" if found == opcode else ""
-        where = " [rptr]" if index == 4 else ""
-        out.append("  [%d]%s type %x opcode %02x payload %d%s" % (index, where, kind, found, count, mark))
+        where = " [rptr]" if index == offset else ""
+        field = 'register %05x' % found if kind == 4 else 'opcode %02x' % found
+        note = ' (opcode match)' if kind == 7 and found == opcode else ''
+        if kind == 7 and found == 0x3f and count == 3 and index + 3 < len(words):
+            lo, hi, size = words[index + 1:index + 4]
+            note += ' CP_INDIRECT_BUFFER iova 0x%x dwords %d' % (hi << 32 | lo, size & 0xfffff)
+        out.append('  [%d]%s type %x %s payload %d%s' % (index, where, kind, field, count, note))
         packets += 1
         index += 1 + count
     if packets and desync is None and index > len(words):
@@ -514,8 +535,110 @@ def gauge_section(text, limit):
     return out
 
 
+# The console can insert a container-cache message in the middle of "other".
+# Remove only this known shape. Never include arbitrary console text in a verdict.
+CONTAINER_LOG = re.compile(r"(?:\[ *\d+\.\d+\]: )?ustate: caching container path \{[^{}\r\n]*\}")
+VK_CALL = re.compile(r'part (\d+): (vk\w+)(?: \([^)]*\))? -> (-?\d+)\b')
+VK_GUARD = re.compile(r'part ([24]) readback: correct (\d+) untouched (\d+) wrong (\d+) guard_changed (\d+)\b')
+VK_CLEAR = re.compile(r'part 3: pixels [a-f0-9]+ [a-f0-9]+ \.\.\. [a-f0-9]+, (\d+) of 4096 wrong\b')
+VK_DRAW = re.compile(r'part 5: pixel \(8,8\) ([a-f0-9]{8}) \(56,56\) ([a-f0-9]{8}); '
+                     r'green (\d+) black (\d+) other (\d+); (\d+) clearly wrong\b')
+
+
+def vulkan_attempt(lines):
+    """Require the board probe's ordered checkpoints, not just a successful submit."""
+    required = ['start', 'vkCreateInstance', 'vkEnumeratePhysicalDevices', 'Adreno 750', 'vkCreateDevice']
+    for n in range(2, 6):
+        if n in (2, 4):
+            required.append(f'{n}:vkFlushMappedMemoryRanges')
+        required.extend(f'{n}:{call}' for call in ('vkQueueSubmit', 'vkWaitForFences', 'vkInvalidateMappedMemoryRanges'))
+        required.append(f'{n}:readback')
+    required.append('PASS (0 failures)')
+    seen, errors = [], []
+    for line in lines:
+        if m := VK_CALL.match(line):
+            part, call, result = m.groups()
+            if int(result):
+                errors.append(f'part {part} {call} returned {result}')
+            seen.append(call if part == '1' else f'{part}:{call}')
+        elif m := VK_GUARD.match(line):
+            part, correct, untouched, wrong, guard = map(int, m.groups())
+            if correct != (4100 if part == 2 else 4096) or untouched or wrong or guard:
+                errors.append(f'part {part} correct {correct} untouched {untouched} wrong {wrong} guard_changed {guard}')
+            seen.append(f'{part}:readback')
+        elif m := VK_CLEAR.match(line):
+            if int(m[1]):
+                errors.append(f'clear: {m[1]} wrong pixels')
+            seen.append('3:readback')
+        elif m := VK_DRAW.match(line):
+            if m.groups() != ('ff00ff00', 'ff000000', '2016', '2080', '0', '0'):
+                errors.append(f'draw: green {m[3]} black {m[4]} other {m[5]} wrong {m[6]}')
+            seen.append('5:readback')
+        elif m := re.match(r'(PASS|FAIL) \((\d+) failures\)', line):
+            if m[1] != 'PASS' or int(m[2]):
+                errors.append(m[0])
+            seen.append(m[0])
+        elif line.startswith('start'):
+            seen.append('start')
+        elif re.match(r"device 'Turnip Adreno \(TM\) 750\b", line):
+            seen.append('Adreno 750')
+        elif m := re.match(r'part (\d+) first mismatch at byte (\d+)', line):
+            errors.append(f'part {m[1]} mismatch at byte {m[2]}')
+        elif re.search(r'\bFAIL\b', line):
+            errors.append('client reported FAIL')
+    if errors:
+        return 'FAIL', '; '.join(dict.fromkeys(errors))
+    # A second terminal without a start, or evidence arriving after the terminal,
+    # cannot complete an earlier fragment.
+    actual = [item for item in seen if item in required]
+    if actual != required:
+        missing = next((item for item in required if item not in actual), None)
+        return 'INCOMPLETE', ('missing ' + missing if missing else 'ambiguous checkpoint order')
+    return 'PASS', 'five stages, guarded readbacks and 2016 green / 2080 black pixels'
+
+
+def vulkan_verdict(text):
+    """Keep attempts separate. A good retry cannot erase a failed or truncated run."""
+    records = [CONTAINER_LOG.sub('', m[1]) for m in re.finditer(r'VKTEST: ([^\r\n]*)', text)]
+    if not records:
+        return 'INCOMPLETE', 'no VKTEST records'
+    runs = []
+    for record in records:
+        if record.startswith('TU_DEBUG='):
+            continue
+        if not runs or re.match(r'start\b', record):
+            runs.append([])
+        runs[-1].append(record)
+    verdicts = [vulkan_attempt(run) for run in runs]
+    for status in ('FAIL', 'INCOMPLETE'):
+        for number, (state, reason) in enumerate(verdicts, 1):
+            if state == status:
+                return state, f'attempt {number}: {reason}'
+    if not verdicts:
+        return 'INCOMPLETE', 'no VKTEST start record'
+    return 'PASS', f'{len(runs)} complete attempt(s); {verdicts[-1][1]}'
+
+
+def vulkan_sample():
+    """Synthetic positive control for the CDC report and the capture rehearsal."""
+    rows = ['start', 'part 1: vkCreateInstance -> 0', 'part 1: vkEnumeratePhysicalDevices -> 0',
+            "device 'Turnip Adreno (TM) 750'", 'part 1: vkCreateDevice -> 0']
+    for n, result in enumerate((
+            'readback: correct 4100 untouched 0 wrong 0 guard_changed 0',
+            ': pixels ffbf8040 ffbf8040 ... ffbf8040, 0 of 4096 wrong',
+            'readback: correct 4096 untouched 0 wrong 0 guard_changed 0',
+            ': pixel (8,8) ff00ff00 (56,56) ff000000; green 2016 black 2080 other 0; 0 clearly wrong'), 2):
+        if n in (2, 4):
+            rows.append(f'part {n}: vkFlushMappedMemoryRanges -> 0')
+        rows.extend(f'part {n}: {name} -> 0' for name in ('vkQueueSubmit', 'vkWaitForFences', 'vkInvalidateMappedMemoryRanges'))
+        rows.append(f'part {n}' + ('' if result.startswith(':') else ' ') + result)
+    rows.append('PASS (0 failures)')
+    return ''.join('VKTEST: ' + row + '\n' for row in rows)
+
+
 def report(text, limit):
-    sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)), ('ring', ring_section(text)),
+    sections = [('GPU', gpu_section(text) + sqe_decode(text) + wptr_decode(text) + landed_decode(text)),
+                ('Vulkan', [': '.join(vulkan_verdict(text))]), ('ring', ring_section(text)),
                 ('regs', regs_section(text)),
                 ('keys', keys_section(text)), ('sweep', sweep_section(text)),
                 ('gauge', gauge_section(text, limit))]
@@ -591,7 +714,7 @@ def selftest():
     said = chr(10).join(landed_decode("wptr 3/0/0/0 rptr/wptr 00000000/00000040 shadow 0"))
     assert "was told and has not read" in said, said
     said = chr(10).join(landed_decode("wptr 3/0/0/0 rptr/wptr 00000030/00000040 shadow 30"))
-    assert "consumed 16 word(s)" in said, said
+    assert "16 words pending" in said, said
     assert landed_decode("nothing") == []
     lines = gpu_section(SAMPLE)
     joined = '\n'.join(lines)
@@ -663,28 +786,43 @@ def selftest():
                "[   40.3]: NX769J KEYS power up\n"
                "NX769J KEYS power up\n"
                "[   45.0]: NX769J KEYS polls 40 events 2 faults 0 worst 101 ms down 0 pon 00 gpio 01\n")
-    # The ring window is what identifies a rejected packet offline: a type 7
-    # header with the recorded opcode is the packet itself, and its payload count
-    # says how much of the stream the next capture has to keep.
+    # Older captures use the ring@ spelling and a different header layout.
     ring = ("NX769J GPU exec: RBBM_STATUS 00000003 INT 00000001 cp-int 00005 protect 00000824 "
             "opcode 00000067 rptr/wptr 00000120/00000140 shadow 00000000 fence 00000001 smmu-fsr 00000000\n"
             "NX769J GPU ring@120 window 35: 00000000 c0670020 "
             + " ".join(["00000000"] * 32) + " c0000000\n")
     decoded = "\n".join(ring_decode(ring, 0x67))
     assert "layout uncalibrated" in decoded, decoded
-    assert "opcode 67 payload 32 <- the CP refused this packet" in decoded, decoded
+    assert "opcode 67 payload 32 (opcode match)" in decoded, decoded
     assert "opcode 00 payload 0" in decoded, decoded
     assert "2 packet(s)" in decoded and "aligned to the end of the window" in decoded, decoded
     # With the builder line the field positions come from the device: a header of
     # 0x70660001 is CP_SET_SECURE_MODE with a one-word payload, so opcode sits at
-    # bits 22:16 and the count below it. The same reading then names the refused
-    # packet at rptr, which is the fourth word of a 32-word window.
+    # bits 22:16 with a 14-bit count. The window starts four words before rptr.
     columns = " ".join(["00000000"] * 4 + ["70670000"] + ["00000000"] * 27)
     calibrated = ("NX769J GPU pm4 header 70660001 word 00000000" + chr(10) +
                   "NX769J GPU ring base 11c words 32: " + columns + chr(10))
     found = "\n".join(ring_decode(calibrated, 0x67))
     assert "calibrated from the builder: type 7, opcode bits 22:16" in found, found
-    assert "[4] [rptr] type 7 opcode 67 payload 0 <- the CP refused this packet" in found, found
+    assert "[4] [rptr] type 7 opcode 67 payload 0 (opcode match)" in found, found
+    # 20F66 repeats each exec line and each printf of one ring word.
+    fault = ('NX769J GPU exec: RBBM_STATUS 00800005 INT 00900200 cp-int 02001 protect 00000000 '
+             'stat 1 opcode 00000000 rptr/wptr 11a/139 shadow 118 fence 6 rptraddr 300000 sqe 100000 '
+             'smmu-fsr 400 intmask 33d283c2 ifh 40cfffff wptr 8/0/0/0 fencepolls 8\n')
+    idle = fault.replace('02001', '00000')
+    words = '70bf8003 00036000 00000001 00000116 48088501 00000007 70970001 00000001'.split()
+    prefix = 'NX769J GPU ring base 116 words 8:'
+    doubled = prefix + '[   89.9]: ' + prefix + ''.join((' ' + w) * 2 for w in words) + '\n'
+    capture = (idle + calibrated + fault + '[   89.9]: ' + fault + doubled +
+               idle.replace('11a/139', '11a/275') + 'NX769J GPU pm4 header 70e60001 word 00000000\n')
+    found = '\n'.join(gpu_section(capture))
+    assert found.count('cp-int 02001') == 1 and 'cp-int 00000' in found and 'ring base 11c' not in found, found
+    assert 'CP_INDIRECT_BUFFER iova 0x100036000 dwords 278' in found, found
+    assert '[4] [rptr] type 4 register 00885 payload 1' in found and 'opcode 17 payload 1' in found, found
+    assert '347 words pending' in ' '.join(landed_decode(capture)), capture
+    assert 'ambiguous' in ring_decode(doubled.replace('70bf8003', '70bf8002', 1), None)[0]
+    assert '8 words captured' in ring_decode(prefix + ' 00000000' * 8, None)[0]
+    assert 'no ring window' in '\n'.join(gpu_section(fault + idle + doubled))
     # A payload word that is not a header where the next packet is due means the
     # stream lost alignment; the walk names the word and how far it got.
     lost = ("NX769J GPU pm4 header 70660001 word 00000000" + chr(10) +
@@ -728,6 +866,20 @@ def selftest():
              'NX769J SPMI sweep slave 0 first a0 count 32: 2 mapped peripherals\n')
     walked = '\n'.join(sweep_section(short))
     assert 'slave 0 walked 1 of 2 at 0x00' in walked, walked
+    good = vulkan_sample()
+    assert vulkan_verdict(good * 2)[0] == 'PASS'
+    for timestamp in ('', '[   83.186274]: '):
+        injected = timestamp + "ustate: caching container path {'app' : '/private/var/hidden'}"
+        assert vulkan_verdict(good.replace('other', 'oth' + injected + 'er'))[0] == 'PASS'
+    for before, after in [('vkWaitForFences -> 0', 'vkWaitForFences -> 2'), ('other 0', 'other 1'),
+                          ('guard_changed 0', 'guard_changed 144'), ('0 of 4096 wrong', '1 of 4096 wrong'),
+                          ('PASS (0 failures)', 'FAIL (1 failures)')]:
+        assert vulkan_verdict(good.replace(before, after) + good)[0] == 'FAIL'
+    for marker in ('start', 'vkInvalidateMappedMemoryRanges', 'vkWaitForFences', '0 clearly wrong', 'PASS (0 failures)'):
+        assert vulkan_verdict(good.replace(marker, '') + good)[0] == 'INCOMPLETE', marker
+    assert vulkan_verdict('no Vulkan output\n')[0] == 'INCOMPLETE'
+    failure = vulkan_verdict('VKTEST: start\nVKTEST: dlopen /private/var/hidden FAIL: loader')
+    assert failure[0] == 'FAIL' and 'private' not in failure[1]
     print('selftest ok')
 
 

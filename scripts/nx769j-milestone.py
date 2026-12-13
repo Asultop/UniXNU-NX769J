@@ -140,16 +140,18 @@ def verdicts(text):
     else:
         out.append(("power gauge", "FAIL", "the sweep covered the bus and no window ranks as the gauge"))
 
+    vulkan_state, vulkan_reason = report.vulkan_verdict(text)
+    milestone_state = {'PASS': 'PASS', 'FAIL': 'FAIL', 'INCOMPLETE': 'PARTIAL'}[vulkan_state]
+    out.append(("gpu Vulkan", milestone_state, vulkan_reason))
+
     gpu = "\n".join(report.gpu_section(text))
-    ring = "\n".join(report.ring_decode(text, 0x67))
+    ring = "\n".join(report.ring_decode(text, None))
     refused_init = re.search(r'cp init: refused ([0-9a-f]+)', text)
     # Any progress counts, so the furthest read pointer in the capture is the one to judge:
     # a later sample can read zero because the ring went quiet after the first burst.
     seen = [(int(r, 16), int(w, 16), int(s, 16)) for r, w, s in RING_POINTERS.findall(text)]
     rptr, wptr, shadow = max(seen) if seen else (None, None, None)
-    # A ring that was published and never read is not progress, so the read pointer is
-    # checked before the diagnosis: naming the refused packet says where the stream
-    # stopped, not that it moved.
+    # A sampled packet does not prove that the CP advanced or that a draw completed.
     consumed = rptr is not None and (rptr > 0 or shadow > 0)
     if refused_init:
         out.append(("gpu stream", "FAIL", "CP_INIT refused with %s: no command stream started" %
@@ -160,11 +162,11 @@ def verdicts(text):
         out.append(("gpu stream", "PARTIAL", "window too short: " +
                     ring.split("overruns the window", 1)[1].splitlines()[0].strip()))
     elif consumed:
-        out.append(("gpu stream", "PASS", "the CP read %d of %d published words (rptr %x, shadow %x)"
-                    % (rptr, wptr, rptr, shadow)))
-    elif rptr is not None and "opcode error" in gpu and "the CP refused this packet" in ring:
+        out.append(("gpu stream", "PASS", "CP progress only (rptr %x, wptr %x, shadow %x)"
+                    % (rptr, wptr, shadow)))
+    elif rptr is not None and "opcode error" in gpu and "type 7 opcode" in ring:
         out.append(("gpu stream", "PARTIAL",
-                    "the CP read none of the %d published words; the stop names the packet it refused" % wptr))
+                    "the CP read none of the %d published words; the sampled opcode is only a candidate" % wptr))
     elif rptr is not None:
         out.append(("gpu stream", "FAIL",
                     "the ring was published and the CP read none of it (rptr 0, shadow %x)" % shadow))
@@ -257,6 +259,11 @@ def selftest():
         _, state, why = verdicts('memorystatus_update\n' + header)[0]
         assert state == 'FAIL' and 'No PMGR?' in why, (state, why)
     rows = {name: state for name, state, _why in verdicts(FULL)}
+    assert rows["gpu Vulkan"] == "PARTIAL", rows
+    vk_pass = report_module().vulkan_sample()
+    assert dict((n, state) for n, state, _ in verdicts(FULL + vk_pass))["gpu Vulkan"] == "PASS"
+    failed = FULL + vk_pass.replace('guard_changed 0', 'guard_changed 12')
+    assert dict((n, state) for n, state, _ in verdicts(failed))["gpu Vulkan"] == "FAIL"
     assert rows["cdc frames"] == "PASS", rows
     assert rows["side keys"] == "PASS", rows
     assert rows["power gauge"] == "PASS", rows

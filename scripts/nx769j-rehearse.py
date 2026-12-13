@@ -69,7 +69,10 @@ def rows_of(text):
 
 
 def selftest():
-    rows = rows_of(CAPTURE)
+    probe = milestone_module().report_module().vulkan_sample()
+    fragment = rows_of(CAPTURE + probe.replace('0 clearly wrong', ''))
+    assert fragment['gpu stream'] == 'PASS' and fragment['gpu Vulkan'] == 'PARTIAL', fragment
+    rows = rows_of(CAPTURE + probe)
     for name, state in rows.items():
         assert state == "PASS", (name, state, rows)
 
