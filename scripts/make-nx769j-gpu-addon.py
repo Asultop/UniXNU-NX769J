@@ -11,16 +11,19 @@ kernel (zzy-native-gpu-addon-mount, boot-arg sheng-gpu-addon=1) writes each file
 /private/var/ngpu/addons over /System/Library/Extensions, where Metal's discovery loads NativeAdrenoMetal.bundle:
 
   addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal, Info.plist, libvulkan_freedreno.dylib (Turnip, found next to the plugin)
+  addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources  signed resource manifest
   addons/NativeAdrenoMetal.clients   the processes the plugin gives a device to (default vktest,mtltest; backboardd is left out)
   bin/vktest, bin/mtltest             the test programs (nx769j-execswap runs vktest in place of /usr/sbin/bluetoothd)
 
 TRUST_OUT is TRUST_IN (the owner trust bundle the payload already uses) with one more version-2 module holding the CDHashes of
 the four executables (UniXNU scripts/trust-append-module.py layout)."""
 import argparse
+import hashlib
 import plistlib
 import re
 import struct
 import subprocess
+import tempfile
 import uuid
 import zlib
 from pathlib import Path
@@ -44,6 +47,50 @@ def inline(name, mode, data):
     return struct.pack('<IIQQ', len(encoded), mode, len(data), len(packed)) + pad(encoded) + pad(packed)
 
 
+def verify_products(paths):
+    expected = {p.relative_to(OUT).as_posix() for p in paths}
+    for line in (OUT / 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
+        digest, _, name = line.partition('  ')
+        if name not in expected:
+            raise SystemExit(f'unexpected or duplicate build product: {name}')
+        if hashlib.sha256((OUT / name).read_bytes()).hexdigest() != digest:
+            raise SystemExit(f'build digest mismatch: {name}')
+        expected.remove(name)
+    if expected:
+        raise SystemExit(f'missing build digests: {sorted(expected)}')
+
+
+def verify_packed_bundle(body, files):
+    # Check the actual bytes to be installed, including the resource seal. Use only
+    # destinations from the fixed table, never unpack an arbitrary archive path.
+    with tempfile.TemporaryDirectory() as directory:
+        at = 0
+        for name, mode, path in files:
+            n, permissions, size, packed = struct.unpack_from('<IIQQ', body, at)
+            at += 24
+            if body[at:at + n] != name.encode() + b'\0' or permissions != mode:
+                raise SystemExit(f'addon entry mismatch: {name}')
+            at += (n + 7) & ~7
+            stream = zlib.decompressobj()
+            data = stream.decompress(body[at:at + packed])
+            at += (packed + 7) & ~7
+            if not stream.eof or stream.unused_data or len(data) != size or data != path.read_bytes():
+                raise SystemExit(f'addon data mismatch: {name}')
+            destination = Path(directory) / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+            destination.chmod(mode)
+        if at != len(body):
+            raise SystemExit('unexpected trailing addon data')
+        # The main executable depends on the plist and seal. Check it only once
+        # the entire bundle has been reconstructed, regardless of archive order.
+        for name, mode, _ in files:
+            if mode == 0o755:
+                subprocess.run(['codesign', '--verify', '--strict', str(Path(directory) / name)], check=True)
+        bundle = Path(directory) / 'addons/NativeAdrenoMetal.bundle'
+        subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
+
+
 def metal_files(clients):
     missing = [p for p in ('backboardd', 'SpringBoard') if p not in clients.split(',')]
     if missing:
@@ -52,25 +99,30 @@ def metal_files(clients):
               % (', '.join(missing), ','.join(clients.split(',') + missing)))
     bundle = OUT / 'NativeAdrenoMetal.bundle'
     executables = [bundle / 'NativeAdrenoMetal', bundle / 'libvulkan_freedreno.dylib', OUT / 'vktest', OUT / 'mtltest']
-    for path in executables + [bundle / 'Info.plist']:
-        if not path.is_file():
-            raise SystemExit(f'missing {path}: run scripts/build-nx769j-metal.sh first')
     files = [
         ('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', 0o755, executables[0]),
         ('addons/NativeAdrenoMetal.bundle/Info.plist', 0o644, bundle / 'Info.plist'),
         ('addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib', 0o755, executables[1]),
+        ('addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources', 0o644, bundle / '_CodeSignature/CodeResources'),
         ('bin/vktest', 0o755, executables[2]),
         ('bin/mtltest', 0o755, executables[3]),
     ]
-    body = b''
-    for name, mode, path in files:
-        body += inline(name, mode, path.read_bytes())
+    products = [path for _, _, path in files] + [OUT / 'PROVENANCE']
+    for path in products + [OUT / 'SHA256SUMS']:
+        if not path.is_file():
+            raise SystemExit(f'missing {path}: run scripts/build-nx769j-metal.sh first')
+    verify_products(products)
+    probe = plistlib.loads((bundle / 'Info.plist').read_bytes()).get('NX769JProbe')
+    if probe not in ('full', 'blit'):
+        raise SystemExit('missing or invalid Metal probe kind')
+    body = b''.join(inline(name, mode, path.read_bytes()) for name, mode, path in files)
+    verify_packed_bundle(body, files)
     body += inline('addons/NativeAdrenoMetal.clients', 0o644, (clients.replace(',', '\n') + '\n').encode())
     # The package carries its own description so a later reader can tell what it was built with
     # without the build log.
     body += inline('addons/NativeAdrenoMetal.manifest', 0o644,
-                   ('format NGPUADD2\nbundle NativeAdrenoMetal\nclients %s\ncompositor %s\n'
-                    % (clients, 'missing' if missing else 'present')).encode())
+                   ('format NGPUADD2\nbundle NativeAdrenoMetal\nprobe %s\nclients %s\ncompositor %s\n'
+                    % (probe, clients, 'missing' if missing else 'present')).encode())
     count = len(files) + 2
     return body, count, executables
 

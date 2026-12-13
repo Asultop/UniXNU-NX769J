@@ -66,6 +66,9 @@ def judge(header, files):
     rows.append(('the format has one reserved word', zero == 0, str(zero)))
     bundle = [name for name in names if name.startswith('addons/NativeAdrenoMetal.bundle/')]
     rows.append(('the bundle travels in the addon', len(bundle) >= 2, ', '.join(bundle) or 'none'))
+    rows.append(('the signed resource manifest is included',
+                 'addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources' in names,
+                 'present' if 'addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources' in names else 'missing'))
     clients = by_name.get('addons/NativeAdrenoMetal.clients')
     rows.append(('the clients file is present', clients is not None, 'present' if clients else 'missing'))
     manifest = by_name.get('addons/NativeAdrenoMetal.manifest')
@@ -81,6 +84,8 @@ def judge(header, files):
     rows.append(('the manifest agrees about the compositor',
                  fields.get('compositor') == composer,
                  '%r vs %r' % (fields.get('compositor'), composer)))
+    rows.append(('the manifest identifies the Metal probe', fields.get('probe') in ('full', 'blit'),
+                 fields.get('probe') or 'missing'))
     rows.append(('the manifest names the format it is in',
                  fields.get('format') == MAGIC.decode(), fields.get('format') or 'missing'))
     return rows
@@ -99,9 +104,10 @@ def selftest():
     entries = [
         ('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', 0o755, b'\xca\xfe'),
         ('addons/NativeAdrenoMetal.bundle/Info.plist', 0o644, b'<plist/>'),
+        ('addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources', 0o644, b'valid seal'),
         ('addons/NativeAdrenoMetal.clients', 0o644, b'vktest\nmtltest\n'),
         ('addons/NativeAdrenoMetal.manifest', 0o644,
-         b'format NGPUADD2\nbundle NativeAdrenoMetal\nclients vktest,mtltest\ncompositor missing\n'),
+         b'format NGPUADD2\nbundle NativeAdrenoMetal\nprobe blit\nclients vktest,mtltest\ncompositor missing\n'),
     ]
     blob = pack(entries)
     header, files = parse(blob)
@@ -111,10 +117,14 @@ def selftest():
 
     # A manifest that disagrees with the list it describes is the failure this exists for.
     lying = list(entries)
-    lying[3] = (lying[3][0], 0o644, b'format NGPUADD2\nclients vktest,mtltest,backboardd\ncompositor present\n')
+    lying[-1] = (lying[-1][0], 0o644, b'format NGPUADD2\nbundle NativeAdrenoMetal\nprobe blit\nclients vktest,mtltest,backboardd\ncompositor present\n')
     rows = judge(*parse(pack(lying)))
     failed = [row[0] for row in rows if not row[1]]
     assert failed == ['the manifest names the same clients', 'the manifest agrees about the compositor'], failed
+
+    unsealed = [entry for entry in entries if not entry[0].endswith('/CodeResources')]
+    rows = judge(*parse(pack(unsealed)))
+    assert not dict((name, ok) for name, ok, _ in rows)['the signed resource manifest is included'], rows
 
     # A count that does not match the body means the writer lost track of a file.
     wrong = bytearray(pack(entries))

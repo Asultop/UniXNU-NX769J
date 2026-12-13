@@ -213,6 +213,49 @@ Following [UniXNU's GPU guide](https://github.com/UniXNU/LLM-Docs/blob/f4385a3a2
 measure client readback, IOSurface output and panel delivery separately. Do not transfer sheng
 clock or frame-rate targets to this board.
 
+## Standalone Metal blit on 20F66 (2026-12-13)
+
+Use the pinned inputs listed in `scripts/build-nx769j-metal.sh` on macOS. The default `full`
+test requires Apple MetalToolchain. To test the public Metal buffer API without compiling MSL:
+
+```sh
+NX769J_METAL_PROBE=blit bash scripts/build-nx769j-metal.sh "$UNIXNU"
+python3 scripts/nx769j-metal-output-chain.py --out .cache/gpu-user/out
+python3 scripts/make-nx769j-gpu-addon.py "$OWNER_TRUST" test.addon test.trustcache
+python3 scripts/nx769j-metal-addon-manifest.py --addon test.addon
+```
+
+Use a clean metal2vulkan checkout. LLVM 19 needs `nocapture` for the two AIR fixtures. The
+recipe translates the attribute on stdin and checks the smoke shaders with `spirv-val`.
+The plugin hides internal Rust v0 symbols. The packer checks all product hashes, includes the
+resource seal and verifies the reconstructed bundle after signing Turnip. Use the paired addon
+and trust cache. The measured 64 MiB FAT had 2,471,936 bytes free after removing debug symbols
+with `xcrun strip -S` on a copy of the linked kernel **before** the 20F66 prelink. Preserve
+local PMGR symbols and check the prelinked method table. Do not strip the prelinked image.
+
+The default client list is `vktest,mtltest`. The diagnostic launch runs `vktest` in place of
+bluetoothd for this boot. It starts `bin/mtltest` after Vulkan. This package has no launchd
+plist. The daemon lookup returned errno 2 as expected. All eight addon files were written.
+`MTLCreateSystemDefaultDevice()` returned `NativeBridgeMetalDevice` on Turnip Adreno 750.
+The client filled 16 KiB at offset 4096, copied it to offset 32768 in a second 64 KiB shared
+buffer and checked every byte of both buffers after command completion.
+
+| Check | Device result |
+| --- | --- |
+| Vulkan | Five stages passed, 2016 green and 2080 black pixels |
+| Metal blit | 16384 bytes, zero fill, copy or guard errors, spawn and exit 0 |
+| GPU heartbeat | 4/4 clients closed, 5/5 VMs destroyed, 25 waits, 0 timeouts, 16 unowned waits, fence 0xc |
+| Boot | OS, SystemCryptex and RAM OwnerData mounted, 8 CPUs available, 4 DVFS domains reported |
+| Input and display | No physical key or touch events. Two synthetic edges delivered. backboardd created 1125 x 2436 surfaces. No panel capture. |
+| CDC | 792779 bytes, 21 watchdog acknowledgements, no observed panic, returned to 9008 by request |
+
+Local evidence: `out/cdc-wd-20261213/metal/final/auto/`. Eight QEMU entry checks and the full
+96 MiB boot_a readback matched `061f84cd1fdbd5efed32b7dec7320a03c270b4c16b5b7f7a42b689e2a9a60b2f`.
+`boot.cdc` SHA-256: `a2e772e776311c6a4cb31aab907f941df88e44ee0c16444029817394a2c9b650`.
+The device logged six unanswered capability queries, including `gpuCoreCount` and
+`maxComputeThreadgroupMemory`. Blit does not validate those answers, Metal shader dispatch,
+IOSurface rendering, compositor use or presentation. Keep the compositor off the client list.
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.

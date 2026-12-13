@@ -18,7 +18,6 @@ ROOT = HERE.parent
 SCRIPT = ROOT / 'scripts/build-nx769j-metal.sh'
 MENTION = re.compile(r'\$OUT/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)')
 SUMS = re.compile(r'shasum -a 256 ([^>]*?)>\s*SHA256SUMS')
-CONDITIONAL = re.compile(r'\$\(')
 
 
 def script_facts(text):
@@ -45,10 +44,8 @@ def static_rows(text):
     rows.append(('every product is covered by the digest', not uncovered,
                  'all %d product(s) covered, %d entr%s in the digest' % (len(products), len(listed), 'y' if len(listed) == 1 else 'ies') if not uncovered
                  else 'not covered: %s' % ', '.join(uncovered)))
-    at = text.index('shasum -a 256')
-    conditional = CONDITIONAL.search(text[at:text.index('SHA256SUMS', at)])
-    rows.append(('a skipped product is only skipped when absent', conditional is not None,
-                 'the list is built at run time' if conditional else 'the list is fixed'))
+    rows.append(('both probes have a digest', {'vktest', 'mtltest'} <= set(listed),
+                 'both modes install the Metal client as mtltest'))
     return rows, listed
 
 
@@ -63,7 +60,15 @@ def dynamic_rows(out, listed):
     for line in sums.read_text(encoding='utf-8').splitlines():
         parts = line.split()
         if len(parts) == 2:
-            recorded[parts[1].lstrip('*')] = parts[0]
+            name = parts[1].lstrip('*')
+            if name not in listed or name in recorded:
+                rows.append(('unique expected product', False, name))
+                continue
+            recorded[name] = parts[0]
+        else:
+            rows.append(('valid SHA256SUMS line', False, 'malformed entry'))
+    missing = set(listed) - recorded.keys()
+    rows.append(('all build products are in SHA256SUMS', not missing, ', '.join(sorted(missing)) or 'complete'))
     for entry, digest in sorted(recorded.items()):
         path = out / entry
         if not path.is_file():
@@ -112,6 +117,7 @@ def selftest():
         rows = dynamic_rows(room, listed)
         marks = dict((name, ok) for name, ok, _ in rows)
         assert marks['vktest matches its digest'], rows
+        assert not marks['all build products are in SHA256SUMS'], rows
         assert not marks['the record is covered by the digest'], rows
         assert not marks['the record covers the inputs'], rows
 
