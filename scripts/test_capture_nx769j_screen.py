@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 from pathlib import Path
@@ -31,6 +32,45 @@ class Link(io.BytesIO):
 
 
 class ScreenTest(unittest.TestCase):
+    def test_record_and_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(screen, 'WIDTH', 3), patch.object(screen, 'HEIGHT', 1), \
+                patch.object(screen, 'CHUNK', 6):
+            console = Path(tmp) / 'boot.cdc'
+            console.write_bytes(b'\xffconsole\r\n')
+            shot = console.with_name('screen.cdcshot')
+            digest = hashlib.sha256(console.read_bytes()).hexdigest().encode('ascii')
+            header = b'NXSHOT1 ' + digest + b' ' + TOKEN + b'\n'
+            wire = b'text' + record(0, b'abcdef') + b'\r\ntrace\n' + record(6, b'ghi')
+            link = Link(wire, block=1)
+            self.assertEqual(screen.receive_recorded(link, TOKEN, shot, digest), b'abcdefghi')
+            self.assertEqual(link.requests, [b'NX769J SHOT1 0123abcd\n'])
+            self.assertEqual(shot.read_bytes(), header + wire)
+            reply_console = bytearray()
+            self.assertEqual(screen.verify_sidecar(console, shot, console_out=reply_console), b'abcdefghi')
+            self.assertEqual(reply_console, b'text\n\r\ntrace\n\n')
+            with self.assertRaises(FileExistsError):
+                screen.receive_recorded(link, TOKEN, shot, digest)
+            self.assertEqual(len(link.requests), 1)
+            bad = [(b'\x89PNG\r\n\x1a\n', 'header'),
+                   (header[:-1] + b' \n' + wire, 'header'),
+                   (header.replace(TOKEN, b'deadbeef') + wire, 'token'),
+                   (header + record(0, b'abcdef', b'deadbeef') + wire, 'token'),
+                   (header + wire + record(6, b'ghi'), 'last screenshot'),
+                   (header + wire[:-1], 'Truncated'),
+                   (header + wire[:-1] + b'x', 'CRC'),
+                   (header + wire.replace(b'00000006 ', b'00000007 '), 'order'),
+                   (header + record(0, b'abcdef') + wire, 'order'),
+                   (header + b'\r\nNXSHOT1 ' + TOKEN + b' NOTREADY\r\n', 'not ready')]
+            for invalid, message in bad:
+                shot.write_bytes(invalid)
+                with self.subTest(message=message), self.assertRaisesRegex((ValueError, RuntimeError), message):
+                    screen.verify_sidecar(console, shot)
+            shot.write_bytes(header + wire)
+            console.write_bytes(b'\xffconsole\n')
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                screen.verify_sidecar(console, shot)
+
     def test_feed_on_same_link_not_in_pixels(self):
         ack = b'\r\nNX769J WD ACK 1234abcd\r\n'
         pixels = ack + b'X' * (60 - len(ack))

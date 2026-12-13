@@ -469,6 +469,16 @@ separate link to the surface presented on the panel.
 | `boot.cdc` | `650885e37c38872a78ad8cb381d49829e5c2ea84793c86eb4f0aa23925aa3f0f` |
 | `screen.png` | `21bec93bb8dc22d6517384131bdf731a34086df49179da3d0120aa64f1f2d7f5` |
 
+## Panel-owner control (20F66)
+
+Replay `out/cdc-wd-20261213/panel-owner/auto/boot.cdc` with the adjacent
+`screen.cdcshot` via `scripts/nx769j-milestone.py --sidecar`. The console
+alone ends at 40 Vulkan and 1450 Metal retirements. The last counters between
+validated RGB records are 44/44 and 1595/1595, with no drops. Neither
+backboardd nor SpringBoard submitted a native job. The backboardd MACF denial
+persists despite eleven successful probe rounds and a visible home screen.
+A job owner is not a presented surface. No system GPU acceleration is claimed.
+
 ## Reference port results (not this build)
 
 The following tests were reported by `UniXNU-NX769J` at `841a86ace1caa36c0528fbf6133df36acc41b516`.

@@ -5,7 +5,7 @@ The capture report prints what the capture contains; this script says what that
 means for the order the port is being brought up in, so a boot either advances a
 milestone or names the reason it did not.
 
-Usage: nx769j-milestone.py CAPTURE   |   --selftest
+Usage: nx769j-milestone.py CAPTURE [--sidecar SCREEN.CDCSHOT]   |   --selftest
 """
 import argparse
 import importlib.util
@@ -17,25 +17,95 @@ from nx769j_cdc_panic import PanicDetector
 
 HERE = Path(__file__).resolve().parent
 RING_POINTERS = re.compile(r"rptr/wptr ([0-9a-f]+)/([0-9a-f]+) shadow ([0-9a-f]+)")
-GAUGE_AUTO = re.compile(r"ppid ([0-9a-f]+) r ([0-9a-f]+)")
-# The pair a live scan identified on this board: PON-class ppid 0x0060, register 0xa0.
-GAUGE_PPID = "0060"
-GAUGE_REGISTER = "a0"
-SHOT_FRAME = re.compile(r"NX769J SHOT1 ")
+GAUGE_TARGET = re.compile(r'(?:now )?ppid ([0-9a-f]{4}) r ([0-9a-f]{2})\b')
+GAUGE_SAMPLE = re.compile(r'(\d+)% (\d+) mV, (\d+) report\(s\), (\d+) reject\(s\)')
+GAUGE_BOOT_SCAN = re.compile(r'NX769J BATT scanned (\d+) mapped peripherals, (\d+) consistent voltage pairs')
+GAUGE_PAIR = ('0060', 'a0')  # Default board configuration, not proof of a fuel gauge.
+SHOT_REQUEST = re.compile(r"NX769J SHOT1 [0-9a-f]{8}\b")
 SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
 POWERUP_COUNT = re.compile(r"pwrup list: (\d+) registers")
 RING_BASE = re.compile(r"cp ring: base ([0-9a-fA-F]{8})")
+GPU_OWNERS = ('backboardd', 'SpringBoard', 'vktest', 'mtltest')
+GPU_JOBS = re.compile(r'NX769J GPU jobs (' + '|'.join(GPU_OWNERS) + r')'
+                      r' submit (\d+) last \d+/\d+ retire (\d+) last \d+/\d+ drop (\d+) last \d+/\d+')
+GPU_MACF = re.compile(r'IOUC AGXDeviceUserClient failed MACF in process pid \d+, backboardd'
+                      r'|Sandbox: backboardd\(\d+\) deny\(\d+\) iokit-open-user-client AGXDeviceUserClient')
 
 
-def report_module():
-    path = HERE / "nx769j-capture-report.py"
-    spec = importlib.util.spec_from_file_location("capture_report", path)
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / (name + '.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def verdicts(text):
+def report_module():
+    return load_script('nx769j-capture-report')
+
+
+def frame_verdict(console, sidecar):
+    screen = load_script('capture-nx769j-screen')
+    reply_console = bytearray()
+    try:
+        pixels = screen.verify_sidecar(console, sidecar, console_out=reply_console)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return 'FAIL', str(exc), ''
+    detail = f'{screen.WIDTH}x{screen.HEIGHT}, {len(pixels)} RGB bytes verified against the raw log'
+    return 'PASS', detail, reply_console.decode('utf-8', errors='replace')
+
+
+def compositor_verdict(text):
+    counts = {name: tuple(map(int, (submit, retire, drop)))
+              for name, submit, retire, drop in GPU_JOBS.findall(text)}
+    denied = GPU_MACF.search(text)
+    reason = 'last native submissions/retirements/drops: ' + ', '.join(
+        name + ' ' + ('%d/%d/%d' % counts[name] if name in counts else 'not sampled')
+        for name in GPU_OWNERS)
+    backboard_retire = counts.get('backboardd', (0, 0, 0))[1]
+    if denied and not backboard_retire:
+        return 'FAIL', 'backboardd AGXDeviceUserClient open denied; ' + reason
+    if any(any(counts.get(name, ())) for name in GPU_OWNERS[:2]):
+        return 'PARTIAL', reason + '; no job-to-presented-surface match'
+    return 'PARTIAL', reason + '; no system client submissions observed'
+
+
+def gauge_auto_verdict(text):
+    pair = None
+    last_report = None
+    verdict = ('FAIL', 'no automatic reading line in the capture')
+    for line in re.findall(r'NX769J BATT auto: ([^\r\n]*)', text):
+        if target := GAUGE_TARGET.match(line):
+            new_pair = target.groups()
+            if new_pair != pair or line.startswith('now '):
+                last_report = None
+                verdict = ('PARTIAL', line)
+            pair = new_pair
+            if pair != GAUGE_PAIR:
+                verdict = ('FAIL', 'reads %s/%s, expected configured pair %s/%s' % (pair + GAUGE_PAIR))
+        elif sample := GAUGE_SAMPLE.match(line):
+            percent, mv, reports, _rejects = map(int, sample.groups())
+            if pair is None:
+                verdict = ('PARTIAL', 'sample present without its configured address')
+            elif pair == GAUGE_PAIR:
+                if percent > 100 or not 3000 <= mv <= 4500 or not reports:
+                    verdict = ('FAIL', 'implausible automatic sample: ' + sample[0])
+                    last_report = None
+                else:
+                    if last_report != reports:
+                        state = 'PASS' if last_report is not None and reports > last_report else 'PARTIAL'
+                        verdict = (state, sample[0])
+                        last_report = reports
+        elif 'gauge is not answering' in line:
+            verdict = ('FAIL', line)
+            last_report = None
+        elif line.startswith('off after '):
+            pair = None
+            last_report = None
+            verdict = ('PARTIAL', line)
+    return verdict
+
+
+def verdicts(text, *, frame=None):
     report = report_module()
     out = []
 
@@ -43,7 +113,8 @@ def verdicts(text):
     # boot to userland and stays up. A panic anywhere outranks a UI that appeared before
     # it, so the panic is read first.
     detector = PanicDetector()
-    detector.observe(text.encode('utf-8'))
+    observed = text + '\n' + frame[2] if frame else text
+    detector.observe(observed.encode('utf-8'))
     panic = detector.reason()
     userland = text.count("memorystatus_update") + text.count("/System/Library/")
     if panic:
@@ -55,16 +126,16 @@ def verdicts(text):
         out.append(("first light", "PARTIAL", "the kernel banner printed and nothing after it"))
     else:
         out.append(("first light", "FAIL", "no kernel output in the capture"))
-    frames = len(SHOT_FRAME.findall(text))
+    requests = len(SHOT_REQUEST.findall(text))
     refused = len(SHOT_REFUSED.findall(text))
-    if frames and not refused:
-        out.append(("cdc frames", "PASS", "%d frame(s), no refusal" % frames))
-    elif frames:
-        out.append(("cdc frames", "PARTIAL", "%d frame(s) and %d refusal(s)" % (frames, refused)))
+    if frame is not None:
+        out.append(('cdc frames', *frame[:2]))
     elif refused:
-        out.append(("cdc frames", "FAIL", "%d refusal(s) and no frame" % refused))
+        out.append(("cdc frames", "FAIL", "%d refusal(s) and no verified reply" % refused))
+    elif requests:
+        out.append(("cdc frames", "PARTIAL", "request logged, but no raw screenshot reply was supplied"))
     else:
-        out.append(("cdc frames", "FAIL", "no SHOT traffic in the capture"))
+        out.append(("cdc frames", "FAIL", "no raw screenshot reply was supplied"))
 
     keys = "\n".join(report.keys_section(text))
     base = report.keys_baseline_module().verdicts(text)
@@ -102,8 +173,14 @@ def verdicts(text):
         out.append(("side keys", "FAIL", "no key line in the capture"))
 
     scan = [line for line in text.splitlines() if "BATT scan:" in line]
+    boot_scans = GAUGE_BOOT_SCAN.findall(text)
     if not scan:
-        out.append(("gauge scan", "FAIL", "no scan line in the capture"))
+        if boot_scans:
+            mapped, pairs = boot_scans[-1]
+            out.append(('gauge scan', 'PASS' if int(pairs) else 'PARTIAL',
+                        f'boot scan: {mapped} mapped peripherals, {pairs} consistent voltage pairs'))
+        else:
+            out.append(("gauge scan", "FAIL", "no scan line in the capture"))
     elif any("candidate(s) from" in line for line in scan):
         summary = scan[-1].split("NX769J BATT scan: ", 1)[-1]
         if " 0 candidate" in scan[-1]:
@@ -113,28 +190,18 @@ def verdicts(text):
     else:
         out.append(("gauge scan", "PARTIAL", "the scan stopped after " + scan[-1].split("NX769J BATT scan: ", 1)[-1]))
 
-    auto = [line for line in text.splitlines() if "BATT auto:" in line]
-    if not auto:
-        out.append(("gauge auto", "FAIL", "no automatic reading line in the capture"))
-    else:
-        # The pair was identified on this board by a live scan, so a capture that reports a
-        # different one is not progress: either the identification was wrong or the phone
-        # changed. Reading any ppid as success is what made this row toothless.
-        pair = GAUGE_AUTO.search(auto[-1])
-        said = auto[-1].split("NX769J BATT auto: ", 1)[-1]
-        if pair and pair.group(1) != GAUGE_PPID:
-            out.append(("gauge auto", "FAIL",
-                        "reads ppid %s r %s, the identified pair is %s/%s"
-                        % (pair.group(1), pair.group(2), GAUGE_PPID, GAUGE_REGISTER)))
-        elif any("report(s)" in line and "reject(s)" in line for line in auto):
-            out.append(("gauge auto", "PASS", said))
-        else:
-            out.append(("gauge auto", "PARTIAL", said))
+    auto = gauge_auto_verdict(text)
+    out.append(('gauge auto', *auto))
 
     gauge = "\n".join(report.gauge_section(text, 1))
     sweep = "\n".join(report.sweep_section(text))
-    if "gauge candidate: ppid" in gauge and "gauge candidate: none" not in gauge:
-        out.append(("power gauge", "PASS", gauge.splitlines()[-1].replace("gauge candidate: ", "")))
+    if auto[0] == 'PASS':
+        out.append(('power gauge', 'PASS', 'repeated valid samples from the configured address'))
+    elif 'gauge candidate: ppid' in gauge:
+        detail = 'heuristic only: ' + gauge.splitlines()[-1]
+        if boot_scans and boot_scans[-1][1] == '0':
+            detail += '; the boot scan found no consistent voltage pair'
+        out.append(('power gauge', 'PARTIAL', detail))
     elif "gaps:" in sweep:
         out.append(("power gauge", "FAIL", "incomplete sweep: " + sweep.split("gaps: ", 1)[1]))
     else:
@@ -146,6 +213,7 @@ def verdicts(text):
                                   ('gpu Metal xproc', xproc), ('gpu Metal streams', stream),
                                   ('gpu QuartzCore', quartz)]:
         out.append((name, 'PARTIAL' if state == 'INCOMPLETE' else state, reason))
+    out.append(('gpu system compositor', *compositor_verdict(observed)))
 
     gpu = "\n".join(report.gpu_section(text))
     ring = "\n".join(report.ring_decode(text, None))
@@ -275,9 +343,9 @@ def selftest():
     assert dict((n, state) for n, state, _ in verdicts(FULL + vk_pass))["gpu Vulkan"] == "PASS"
     failed = FULL + vk_pass.replace('guard_changed 0', 'guard_changed 12')
     assert dict((n, state) for n, state, _ in verdicts(failed))["gpu Vulkan"] == "FAIL"
-    assert rows["cdc frames"] == "PASS", rows
+    assert rows["cdc frames"] == "PARTIAL", rows
     assert rows["side keys"] == "PASS", rows
-    assert rows["power gauge"] == "PASS", rows
+    assert rows["power gauge"] == "PARTIAL", rows
     assert rows["gpu stream"] == "PASS", rows
     stalled = FULL.replace('00000120/00000140 shadow 00000000', '00000000/00000140 shadow 00000000')
     rows = {name: (state, why) for name, state, why in verdicts(stalled)}
@@ -296,7 +364,7 @@ def selftest():
     rows = {name: state for name, state, _why in verdicts(empty)}
     assert rows["gauge scan"] == "PARTIAL", rows
     assert rows["gauge auto"] == "FAIL", rows
-    arming = FULL + "NX769J BATT auto: ppid 0060 r 0a every 2000 ms\n"
+    arming = FULL + "NX769J BATT auto: ppid 0060 r a0 every 2000 ms\n"
     rows = {name: state for name, state, _why in verdicts(arming)}
     assert rows["gauge auto"] == "PARTIAL", rows
     wrong = FULL + "NX769J BATT auto: ppid 0034 r a0 every 2000 ms\n"
@@ -304,9 +372,18 @@ def selftest():
     assert rows["gauge auto"] == "FAIL", rows
     why = [w for n, _s, w in verdicts(wrong) if n == "gauge auto"][0]
     assert "0034" in why and "0060/a0" in why, why
-    reading = arming + "NX769J BATT auto: 78% 4008 mV, 1 report(s), 0 reject(s)\n"
-    rows = {name: state for name, state, _why in verdicts(reading)}
-    assert rows["gauge auto"] == "PASS", rows
+    sample = 'NX769J BATT auto: 78% 4008 mV, {} report(s), 0 reject(s)\n'
+    assert gauge_auto_verdict(arming + sample.format(1) * 2)[0] == 'PARTIAL'
+    assert gauge_auto_verdict(sample.format(15))[0] == 'PARTIAL'
+    assert gauge_auto_verdict(arming.replace('r a0', 'r 0a') + sample.format(15))[0] == 'FAIL'
+    assert gauge_auto_verdict(arming + 'NX769J BATT auto: off after 0 report(s), 15 reject(s)\n')[0] != 'PASS'
+    assert gauge_auto_verdict(arming + sample.format(1) + 'NX769J BATT auto: now ppid 0060 r a0\n' +
+                              sample.format(15))[0] == 'PARTIAL'
+    rows = {name: state for name, state, _why in verdicts(arming + sample.format(1) + sample.format(15) * 2)}
+    assert rows['gauge auto'] == rows['power gauge'] == 'PASS', rows
+    boot_scan = FULL + 'NX769J BATT scanned 180 mapped peripherals, 0 consistent voltage pairs\n'
+    rows = {name: state for name, state, _why in verdicts(boot_scan)}
+    assert rows['gauge scan'] == rows['power gauge'] == 'PARTIAL', rows
     parked = FULL + "NX769J KEYS parked after 5 faults\n"
     rows = {name: state for name, state, _why in verdicts(parked)}
     assert rows["side keys"] == "FAIL", rows
@@ -316,6 +393,16 @@ def selftest():
     quiet = FULL.replace("NX769J SHOT1 00000010\n", "")
     rows = {name: state for name, state, _why in verdicts(quiet)}
     assert rows["cdc frames"] == "FAIL", rows
+    denied = 'IOUC AGXDeviceUserClient failed MACF in process pid 55, backboardd\n'
+    owners = ('NX769J GPU jobs backboardd submit 0 last 0/0 retire 0 last 0/0 drop 0 last 0/0\n'
+              'NX769J GPU jobs SpringBoard submit 0 last 0/0 retire 0 last 0/0 drop 0 last 0/0\n'
+              'NX769J GPU jobs mtltest submit 5 last 90/31 retire 5 last 90/31 drop 0 last 0/0\n')
+    state, reason = compositor_verdict(denied + owners)
+    assert state == 'FAIL' and 'mtltest 5/5/0' in reason, (state, reason)
+    assert compositor_verdict(owners)[0] == 'PARTIAL'
+    system = 'NX769J GPU jobs backboardd submit 2 last 55/33 retire 1 last 55/32 drop 1 last 55/33\n'
+    state, reason = compositor_verdict(denied + owners + system)
+    assert state == 'PARTIAL' and 'backboardd 2/1/1' in reason and 'presented' in reason, (state, reason)
     lost = FULL.replace(" ".join(["00000000"] * 4 + ["70670000"] + ["00000000"] * 3),
                         " ".join(["00000000"] * 4 + ["70660001", "12345678", "deadbeef", "00000000"]))
     rows = {name: (state, why) for name, state, why in verdicts(lost)}
@@ -332,14 +419,18 @@ def selftest():
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("capture", nargs="?", type=Path)
+    cli.add_argument('--sidecar', type=Path, help='verify the saved screenshot reply against CAPTURE')
     cli.add_argument("--selftest", action="store_true")
     args = cli.parse_args()
     if args.selftest:
         selftest()
         return 0
-    text = args.capture.read_text(errors="replace") if args.capture else sys.stdin.read()
-    print(render(verdicts(text)))
-    return 0
+    if args.sidecar and not args.capture:
+        cli.error('--sidecar requires the original capture file')
+    text = args.capture.read_text(encoding='utf-8', errors='replace') if args.capture else sys.stdin.read()
+    frame = frame_verdict(args.capture, args.sidecar) if args.sidecar else None
+    print(render(verdicts(text, frame=frame)))
+    return 1 if frame is not None and frame[0] == 'FAIL' else 0
 
 
 if __name__ == "__main__":

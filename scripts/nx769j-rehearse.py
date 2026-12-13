@@ -5,7 +5,7 @@ Two things can go wrong when the console finally answers: the transcript can be
 read wrongly, or the kernel can print a line the analysis no longer matches. This
 covers both without a phone.
 
---selftest  builds a full transcript and requires every milestone to PASS, then
+--selftest  checks independent milestones from the transcript, then
             truncates it where bring-up actually stopped and requires the failure
             to be reported against the right milestone and nothing else to regress.
 --kernel P  requires the format strings the analysis depends on to exist in the
@@ -27,7 +27,7 @@ CONTRACT = [
     ("pwrup list: %u registers", "pwrup list: 17 registers"),
     ("cp ring: base %08x", "cp ring: base 03050000"),
     ("NX769J GPU exec: RBBM_STATUS %08x INT %08x", "NX769J GPU exec: RBBM_STATUS"),
-    ("NX769J SHOT1 %08x", "NX769J SHOT1 00000010"),
+    ("NX769J SHOT1 ", "NX769J SHOT1 00000010"),
     ("NX769J SPMI sweep slave %u first %02x count %u", "NX769J SPMI sweep slave 0 first 00 count 32"),
     ("NX769J BATT scan:", "NX769J BATT scan: 1 candidate(s) from 4 window(s)"),
 ]
@@ -46,7 +46,9 @@ NX769J SPMI api 559 ppid 0060 owner 0
 NX769J SPMI sweep slave 0 first 00 count 32: 2 mapped peripherals
 NX769J SPMI sweep slave 0 first a0 count 32: 2 mapped peripherals
 NX769J SPMI p 0060 r a0: 00 40 00 00 00 00 00 40 00 00 00 00 00 00
-NX769J BATT auto: 1 report(s) 0 reject(s)
+NX769J BATT auto: ppid 0060 r a0 every 2000 ms
+NX769J BATT auto: 78% 4008 mV, 1 report(s), 0 reject(s)
+NX769J BATT auto: 78% 4008 mV, 15 report(s), 0 reject(s)
 NX769J BATT scan: 1 candidate(s) from 4 window(s)
 NX769J GPU hw init
 pwrup list: 17 registers
@@ -87,14 +89,17 @@ def selftest():
     fragment = rows_of(CAPTURE + probe.replace('0 clearly wrong', ''))
     assert fragment['gpu stream'] == 'PASS' and fragment['gpu Vulkan'] == 'PARTIAL', fragment
     rows = rows_of(CAPTURE + probe)
+    # Console text alone proves neither a binary frame nor compositor presentation.
+    partial = {'cdc frames', 'gpu system compositor'}
+    assert partial <= rows.keys()
     for name, state in rows.items():
-        assert state == "PASS", (name, state, rows)
+        assert state == ('PARTIAL' if name in partial else 'PASS'), (name, state, rows)
 
     # The failure the hardware actually showed: the CP refuses init, so no stream.
     refused = CAPTURE.replace("pwrup list: 17 registers", "cp init: refused e00002bc")
     rows = rows_of(refused)
     assert rows["gpu stream"] == "FAIL", rows
-    assert rows["cdc frames"] == "PASS" and rows["side keys"] == "PASS", rows
+    assert rows["cdc frames"] == "PARTIAL" and rows["side keys"] == "PASS", rows
     assert rows["power gauge"] == "PASS", rows
 
     # A short power-up list has to fail on its own milestone, not on the stream.

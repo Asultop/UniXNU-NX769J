@@ -47,6 +47,26 @@ contains no SHOT1 records, check the receiver's CRC result and the saved PNG.
 
    The receiver selects `1209:316d` with identity `NX769J-20F66`; `--port COMx` further restricts that selection. It never opens `05c6:9008`, sends EDL, reads a partition or writes an image to the phone. A complete capture replaces the named **host** PNG. A timeout, bad CRC or missing chunk leaves an existing file intact.
 
+## Record and replay a verified reply
+
+Use a fresh directory for each boot. Close the raw console log before capture.
+On a watchdog build, start the next reader within the 15-second lease.
+
+```sh
+python scripts/capture-nx769j-screen.py --watchdog --console-log boot.cdc --sidecar screen.cdcshot --out screen.png
+python scripts/capture-nx769j-screen.py --replay --console-log boot.cdc --sidecar screen.cdcshot --out replay.png
+python scripts/nx769j-milestone.py boot.cdc --sidecar screen.cdcshot
+```
+
+The first line of the new file is `NXSHOT1 <raw console SHA-256> <token>`
+followed by LF and the received bytes. The hash ties a reply to the log the
+operator selected. It does not authenticate the device. Never normalize the log.
+The second and third commands work offline. Both check the token, consecutive
+offsets and each CRC. A request or PNG alone cannot pass. An explicit invalid
+sidecar makes the report exit nonzero. Other failed milestones remain diagnostic.
+`nx769j-objective-evidence.py` checks `screen.cdcshot` beside each console log.
+Keep these captures local. The sidecar contains both screen pixels and log text.
+
 ## Wire format, version 1
 
 | Direction | Record |
@@ -110,6 +130,23 @@ Two synthetic HID events do not prove physical key or touch delivery.
 Kernel IB fences 4 and 5 completed, but both `nx769j-gpu-ccu=0` and `=1`
 reported `VKTEST: FAIL (4 failures)`. Do not infer user GPU rendering from
 the kernel transfers. A fully wedged USB controller was not induced.
+
+### Panel-owner watchdog recheck, December 13, 2026
+
+The eight QEMU cases and full boot_a readback matched image
+`5bbb3e0248c88d455a9e9ee81999a7209f48391aeccf1c3cf3a058ce2c1e9c20`.
+Local artifacts are under `out/cdc-wd-20261213/panel-owner/`.
+
+* `auto/`: 53 console ACKs, 1,186,524 console bytes and 2,703 validated
+  records. The home screen had black margins in the first and last 22 rows.
+  Replaying the RGB frame reproduced PNG SHA-256
+  `e37d7f3b76b6189b5413d645406818fd4c8d1cd5063b5243636fed4bc7bce971`.
+  Explicit CDC-EDL returned to 05c6:9008 on USB 1-2.2.
+* `expiry/`: read the installed GPT and 96 MiB image again, then reset
+  without programming. Keep DTR asserted after the 34th ACK and continue
+  reading without FEED or an EDL request. COM7 detached and COM10 returned
+  as 05c6:9008 on USB 1-2.2 after 15.619 seconds. No panic header appeared
+  in 1,007,547 console bytes. This tests loss of FEED, not a CPU lockup.
 
 ### Boot health is separate from USB liveness
 
