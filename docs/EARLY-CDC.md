@@ -743,3 +743,41 @@ evidence of thermal shutdown. Neither UI service exited in the capture.
 OS, SystemOS and RAM OwnerData mounted. Both HID drivers registered. There
 were 8375 key polls without an edge and 77500 Goodix polls with three
 frames, no contacts, errors or resets. No panic or unlock was observed.
+
+## D94AP RAM runs 18 and 19
+
+On December 14, 2026 both 24A446 candidates reused run 17's strict kernel.
+Each passed the two QEMU menu checks and 11 entry cases. Each backup matched
+the previous candidate. The full 96 MiB `boot_a` readbacks matched the table.
+OS, SystemOS and volatile OwnerData mounted on each boot. UFS remained read-only.
+
+| Run | Input | SHA-256 |
+| --- | --- | --- |
+| 18 | boot | `51f132347c0cb71dff04da03c4b653c208e5273571e1665f463e6019e519548e` |
+| 18 | packed Data | `e9f213776c114ae94ce7989572d71bf88fdc737e868252be44bf5150f90c47c1` |
+| 18 | CDC | `a11c59f78c706ff3086a5933920a162f9871981c030b54c563545bcb02ab1621` |
+| 19 | boot | `b762fb4fcb4b14dad74cce0e2b89c35c92ba984060e75e829ab4f61295b189c9` |
+| 19 | packed Data | `1061744ea4dbf2324a9ec16fa295850a861458e9c0498331c26390fff6fb7ca1` |
+| 19 | CDC | `423cf6db83eafe6168def857df1d1716b1c89c32f07963d3c6f3e0a681cd1f91` |
+
+Run 18 used the first-run preferences alone. The host stopped at TSENS
+sample 8 (92.3 C) during the logo, after 305303 bytes and 37 ACKs. Capture
+returned 1. COM10 returned on USB 1-2.2 in 0.469 s after GO.
+
+Run 19 added `--lite` to `scripts/build-nx769j-storage-desktop.py` on the
+build Mac. It adds 16 launchd overrides on the private copy. Check the
+`disabled` array in the output report and keep thermalmonitord, watchdogd,
+lsd, installd, both UI services and iconservicesagent. Never install this
+bring-up profile on a daily system. Eight distinct locationd PIDs logged a
+fatal exception in run 18 and none did in run 19. Peak sampled temperature
+was 86.9 C. COM20 returned 907181 bytes and 88 ACKs. The capture ended
+normally and COM10 returned on USB 1-2.2 in 0.485 s after GO.
+
+SpringBoard (30) and backboardd (61) started without an observed exit.
+Five native frames decoded. Copy 65 shows the clock and swipe prompt on
+black. Copy 448 shows Settings opening. The operator saw only Settings on
+the home screen and Phone in the Dock, with slow interaction. The last
+Goodix report counted 2229 contacts and 21 downs. HID reported 2176 accepted
+and zero refused. The last GOP report counted 920 copies, one clear, 921
+retirements and zero errors. Native sampling took 27632 to 214724 us on the
+copy path. This is the CPU renderer. Adreno acceleration remains unverified.
