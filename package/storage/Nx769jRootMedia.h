@@ -42,6 +42,52 @@ extern "C" const OSMetaClass *native_source_storage_parent()
 static IOLock *readLock;
 static uint8_t *bounce;
 
+#ifdef NX769J_RAM_DATA
+#include "Nx769jModemReader.h"
+
+// Enter only after both root windows are published. The firmware reader
+// owns no queue or DMA buffers. The shared grant ends before unlocking.
+static bool nxFirmwareTransfer(nx_modem::Request request, void *to)
+{
+    uint8_t cdb[10] = {};
+    if (request.blocks) {
+        if (!to || request.blocks > 3) return false;
+        cdb[0] = 0x28;
+        putBe32(cdb + 2, request.lba);
+        cdb[8] = uint8_t(request.blocks);
+    }
+    uint32_t scsi = 0;
+    IOLockLock(readLock);
+    bool ok = false;
+    if (gHost.ready && !gHost.poisoned && !nxFirmwareRequest.phase) {
+        nxFirmwareRequest = request;
+        const auto status = hostScsi(4, cdb, request.blocks ? 10 : 6, request.blocks != 0,
+                                     request.blocks * 4096, 200000, &scsi);
+        nxFirmwareRequest = {};
+        ok = status == kIOReturnSuccess && !scsi;
+        if (ok && request.blocks) memcpy(to, ufsSlot(0).data, request.blocks * 4096);
+    }
+    IOLockUnlock(readLock);
+    return ok;
+}
+
+static void nxModemSurvey()
+{
+    static nx_modem::Reader reader;
+    static unsigned started;
+    const auto arg = [](const char *name, uint32_t expected) {
+        uint32_t value = 0;
+        return PE_parse_boot_argn(name, &value, sizeof(value)) && value == expected;
+    };
+    if (!arg("nx769j-modem-ro", 1) || !arg("nx769j-adsp-ro", 1) || !arg("nx769j-cdc-wd", 1) ||
+        !arg("nx769j-cdc-early", 1) || !arg("data-persist", 0) || !arg("sheng-data-persist", 0) ||
+        __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    const bool ok = reader.inspect(nxFirmwareTransfer, vr_xnu_crypto.sha256);
+    printf("NX769J ADSP modem ok=%u step=%u family=%u reads=%u calls=%u\n",
+           unsigned(ok), reader.step, reader.matched, reader.reads, reader.calls);
+}
+#endif
+
 class NativeUfsBlock : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(NativeUfsBlock)
     const RootWindow *window = nullptr;
@@ -256,6 +302,9 @@ struct NxPublication {
         const auto result = ufsPublishRootWindows(pub, pub.plan);
         if (result.phase != UfsRootPhase::Complete)
             panic("SourceStorage: media phase %u window %u published %u", unsigned(result.phase), result.index, result.published);
+#ifdef NX769J_RAM_DATA
+        nxModemSurvey();
+#endif
     }
     bool schedule() {
         thread_t worker = nullptr;

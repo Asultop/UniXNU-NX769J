@@ -235,6 +235,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     c = json.loads(c_record.read_text().strip().rstrip(','))
     flags = ['-DNX769J_VERIFIED_ROOT=1']
     late_sources = [base, cpp]
+    firmware = []
     if os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1':
         if os.environ.get('XNU_OWNER_DATA_MOUNT') != '1':
             raise ValueError('The D94AP RAM disk requires owner Data mounting')
@@ -242,8 +243,9 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         # Defer its class until the original family loads. No store provider is linked.
         late_sources.append(stage_ram(tree / 'drivers/RamBlock', work))
         flags.append('-DNX769J_RAM_DATA=1')
+        firmware.append(tree / 'kits/nx769j/battery/adsp/FatVolume.c')
     objects = []
-    for src in (*late_sources, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
+    for src in (*late_sources, *firmware, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
         record = c if src.suffix == '.c' else recipe
         obj = work / (src.stem + '.o')
         cmd = build['compile_command'](record, src, obj, includes, flags)

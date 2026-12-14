@@ -299,6 +299,7 @@ kernel_args = [
   "nx769j-ufs-ro=1", "nx769j-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
   # Diagnostic RAM image only: GOP previews and bounded d1..3 EPSS votes.
   "nx769j-fb=1", "nx769j-epss=1", "nx769j-pon-log=1", "nx769j-adsp-ro=1", "nx769j-gpu-ro=1",
+  "nx769j-modem-ro=1",
   # XNU 12377 DEVELOPMENT. Skip only preemption and IRQ timing on this profile.
   # Retain watchdogs, assertions, page checks and thermal sampling.
   "validation_disables=0x10040",

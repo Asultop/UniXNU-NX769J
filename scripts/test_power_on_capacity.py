@@ -194,6 +194,14 @@ class DiagnosticTests(unittest.TestCase):
         gpu = survey + ['nx769j-gpu-ro=1']
         observed = power + b'NX769J GPU gates stage=\0NX769J GPU ARC match=\0'
         boot.check_early_console(observed, paired, gpu, root)
+        modem = gpu + ['nx769j-root=1', 'nx769j-modem-ro=1']
+        reader = observed + b'NX769J ADSP modem ok=\0image/adsp.mdt\0image/adsp_dtb.mdt\0image/battmgr.jsn\0'
+        boot.check_early_console(reader, paired, modem, root)
+        for bad in (modem + ['nx769j-modem-ro=1'], modem + ['nx769j-root=0'], gpu + ['nx769j-modem-ro=1']):
+            with self.assertRaisesRegex(ValueError, 'Modem survey'):
+                boot.check_early_console(reader, paired, bad, root)
+        with self.assertRaisesRegex(ValueError, 'Modem survey'):
+            boot.check_early_console(observed, paired, modem, root)
         for bad in (gpu + ['nx769j-gpu-ro=1'], gpu + ['nx769j-gpu=1'], gpu + ['gpu-addon=1'],
                     governor + ['nx769j-gpu-ro=1']):
             with self.assertRaisesRegex(ValueError, 'GPU survey'):

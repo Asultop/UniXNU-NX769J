@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#ifdef NX769J_RAM_DATA
+#include "Nx769jModemPolicy.h"
+static nx_modem::Request nxFirmwareRequest;
+#endif
 
 // This development image is qualified against one 4096-byte LUN 0 layout.
 // Refuse a different handset geometry before reading any partition contents.
@@ -17,6 +21,9 @@ static bool nxUfsReadRange(uint64_t lba, uint32_t blocks)
 // no data phase. No general-purpose SCSI pass-through, RPMB or write UPIUs.
 static bool nxUfsPermitted(const uint8_t *upiu, unsigned direction, uint32_t bytes)
 {
+#ifdef NX769J_RAM_DATA
+    if (nxFirmwareRequest.phase) return nxFirmwareRequest.allowed(upiu, direction, bytes);
+#endif
     if (upiu[10] || upiu[11]) return false;
     if (upiu[0] == 0) return !direction && !bytes && !upiu[2]; // NOP
     if (upiu[0] == 0x16) {

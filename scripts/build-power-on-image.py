@@ -274,6 +274,13 @@ def check_early_console(kernel, loader, arguments, root=None):
     control = [a for a in arguments if a.partition('=')[0] == 'nx769j-epss']
     survey = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-ro']
     gpu = [a for a in arguments if a.partition('=')[0] == 'nx769j-gpu-ro']
+    modem = [a for a in arguments if a.partition('=')[0] == 'nx769j-modem-ro']
+    if modem:
+        require(modem == ['nx769j-modem-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
+                [a for a in arguments if a.partition('=')[0] == 'nx769j-root'] == ['nx769j-root=1'] and
+                all(marker in kernel for marker in (b'NX769J ADSP modem ok=', b'image/battmgr.jsn',
+                                                     b'image/adsp_dtb.mdt', b'image/adsp.mdt')),
+                'Modem survey requires supervised RAM, verified root and the read-only metadata reader')
     if gpu:
         require(gpu == ['nx769j-gpu-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
                 not any(a.partition('=')[0] in ('nx769j-gpu', 'gpu-addon') for a in arguments) and

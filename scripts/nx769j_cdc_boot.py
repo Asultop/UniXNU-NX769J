@@ -65,7 +65,7 @@ class KernelProgress:
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-5]|incomplete|source|totals|pm|client|'
         rb'swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
-        rb'ADSP (?:survey|smem|sizes|cmd-db)|GPU (?:ARC|gates|clocks|GR0)|'
+        rb'ADSP (?:survey|smem|sizes|cmd-db|modem)|GPU (?:ARC|gates|clocks|GR0)|'
         rb'OPP (?:read-only|mapped|governor)|DVFS stop d=[0-3]|LUT d=[0-3]|THERM n=1|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'

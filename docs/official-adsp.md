@@ -67,3 +67,41 @@ Before publishing battery state, require authenticated board firmware, a live
 SMP2P transition, a GLINK exchange on `PMIC_RTR_ADSP_APPS` and complete,
 fresh properties from the current connection. Check voltage units and current
 polarity on this handset. Keep the older estimated battery source out of D94AP.
+
+## Read-only firmware identification
+
+`nx769j-modem-ro=1` runs only in the supervised RAM kernel with both
+persistence switches off, after the two authenticated LUN 0 volumes are
+published. Remove this flag for a LUN 0 only build at runtime. The slot 0
+lock protects one LUN 4 command at a time. The final submission gate checks
+the exact command, direction, byte count and LBA before ringing the doorbell.
+
+1. Check readiness, the primary header and the three entry sectors. Require
+   both CRCs, the measured geometry, exactly one non-overlapping `modem_a`
+   at 4614 through 94213 inclusive, and 4096-byte FAT16 sectors.
+2. Use a 4 KiB cache with at most 256 data reads and 2048 callbacks. Match
+   the size and SHA-256 of `image/battmgr.jsn`, `image/adsp.mdt` and
+   `image/adsp_dtb.mdt`. Reject mixed versions. There is no fallback slot.
+3. Inspect `NX769J ADSP modem` on CDC. Steps 1 to 3 cover readiness, GPT
+   and FAT. Steps 4 to 6 cover the three files in order. Family 1 identifies
+   stock metadata and 2 identifies HyperOS4. Zero is unconfirmed. The read
+   does not copy segments into DSP memory, authenticate or start the DSP.
+
+The FAT, GPT and read-command helpers use houji-lonzzi `99beb10` under
+`kernel/overlay/iokit/Kernel/houji-ufs-root/battery`. The FAT reader also
+rejects invalid long-name sequence numbers. To replay the kernel reader
+without a handset, set `NX769J_GPT4` to a six-sector LUN 4 primary capture
+and `NX769J_FIRMWARE` to the directory containing both `Official/9008` and
+`HyperOS4/Firmware/Firmware`. Run `python -m unittest discover -s scripts
+-p test_nx769j_modem.py`. The host supplies SHA-256 on each file the reader
+returns. The test also checks changed commands and overlapping partitions.
+
+## Battery property protocol
+
+`Battmgr.h` serializes 24-byte battery and USB GET requests. It uses the
+[stock property numbers](official-vendor-drivers.md), not houji's temperature
+or charge IDs. A required timeout after two seconds retires the connection.
+An optional timeout suppresses that field until a new generation opens.
+No sample is usable after 15 seconds. Readings remain in the wire units.
+The protocol is host tested. There is no live GLINK client or published
+power source in this build.
