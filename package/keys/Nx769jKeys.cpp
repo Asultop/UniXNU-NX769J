@@ -36,6 +36,7 @@
 #include "SideKeyDebounce.h"
 #ifdef NX769J_KEY_MONITOR
 #include "PonHistory.h"
+#include "Qbg.h"
 #endif
 
 #ifndef NX769J_KEY_MONITOR
@@ -140,26 +141,27 @@ findApid(uint32_t ppid)
 
 enum readStatus { READ_OK, READ_TIMEOUT, READ_ERROR };
 
-/* One register byte through the observer channel of an APID. The command word
- * and the register offsets are byte for byte the ones ShengSpmiKeys.h uses. */
-readStatus
-read8(int apid, uint32_t reg, uint8_t *value)
+// The observer command encodes length minus one in the low bits. See
+// UniXNU-sheng BoardClock.h and BootResetCore.h. Never write a PMIC register.
+template<class Word> readStatus
+readObserver(int apid, uint32_t reg, Word *value)
 {
-	if (apid < 0 || !fObs || !fBusLock) {
+	static_assert(sizeof(Word) == 1 || sizeof(Word) == 2, "SPMI read size");
+	if (apid < 0 || apid >= 1024 || reg > 0x100 - sizeof(Word) || !value || !fObs || !fBusLock) {
 		return READ_ERROR;
 	}
 	volatile uint32_t *channel = fObs + (uint32_t)apid * (kObsChannelStride / 4);
 	// Boot sweeps, CDC and the sampler share the observer. Hold the lock only for one transaction.
 	readStatus result = READ_TIMEOUT;
 	IOLockLock(fBusLock);
-	channel[kRegCmd / 4] = (kOpExtReadLong | ((reg & 0xff) << 4));
+	channel[kRegCmd / 4] = kOpExtReadLong | (reg << 4) | uint32_t(sizeof(Word) - 1);
 	for (uint32_t poll = 0; poll < kPolls; poll++) {
 		const uint32_t status = channel[kRegStatus / 4];
 		if (!(status & kStatusDone)) continue;
 		if (status & kStatusErrors) {
 			result = READ_ERROR;
 		} else {
-			*value = (uint8_t)(channel[kRegRdata / 4] & 0xff);
+			*value = static_cast<Word>(channel[kRegRdata / 4]);
 			result = READ_OK;
 		}
 		break;
@@ -167,6 +169,38 @@ read8(int apid, uint32_t reg, uint8_t *value)
 	IOLockUnlock(fBusLock);
 	return result;
 }
+
+readStatus
+read8(int apid, uint32_t reg, uint8_t *value)
+{
+	return readObserver(apid, reg, value);
+}
+
+#ifdef NX769J_KEY_MONITOR
+int fQbgApid = -1;
+unsigned fQbgSamples;
+
+// Limited to one boot sample and seven five-second observations. A bus
+// error or identity mismatch parks only this diagnostic until the next boot.
+void
+reportQbg()
+{
+	using namespace nx769j_qbg;
+	if (fQbgApid < 0 || fQbgSamples >= 8 || fStreak || fParked) return;
+	Sample value = {};
+	const auto result = nx769j_qbg::sample([](unsigned reg, uint16_t &out) {
+		return allowed(reg) && readObserver(fQbgApid, reg, &out) == READ_OK;
+	}, value);
+	if (result != Ok) {
+		IOLog("NX769J QBG unavailable apid=%d status=%u\n", fQbgApid, unsigned(result));
+		fQbgApid = -1;
+		return;
+	}
+	IOLog("NX769J QBG n=%u apid=%d ocv=%04x,%04x pon_mv=%d,%d ibat_raw=%04x\n",
+	    ++fQbgSamples, fQbgApid, unsigned(value.ocv[0]), unsigned(value.ocv[1]),
+	    millivolts(value.ocv[0]), millivolts(value.ocv[1]), unsigned(value.ibat));
+}
+#endif
 
 void
 reportEdge(unsigned key, bool down, bool recovery)
@@ -312,6 +346,7 @@ loop(void *, wait_result_t)
 			    fParked ? " parked" : "");
 #else
 			nx769j_keys_report();
+			reportQbg();
 #ifdef NX769J_KEY_HID
 			nx769j_hid_status();
 #endif
@@ -422,6 +457,12 @@ nx769j_keys_start(void)
 		fBclApid[1] = findApid(0x747);
 		__atomic_store_n(&fBclReady, true, __ATOMIC_RELEASE);
 		IOLog("NX769J BCL routes sid1=%d sid7=%d\n", fBclApid[0], fBclApid[1]);
+		if (bootArg("nx769j-qbg-ro") == 1 && bootArg("nx769j-cdc-wd") == 1 &&
+		    bootArg("nx769j-cdc-early") == 1 && bootArg("nx769j-ufs-ro") == 1) {
+			fQbgApid = findApid(nx769j_qbg::Ppid);
+			if (fQbgApid < 0) IOLog("NX769J QBG unavailable no route\n");
+			else reportQbg();
+		}
 	}
 	reportPonHistory();
 #endif

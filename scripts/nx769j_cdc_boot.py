@@ -91,7 +91,7 @@ class KernelProgress:
         rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX deferred|CX skipped|CX|GR0|GMU plan|GMU tables|SMMU scan)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
-        rb'BAT boot|BCL (?:routes|sid=[17] state=[a-z-]+)|'
+        rb'BAT boot|QBG (?:unavailable|n=[1-8])|BCL (?:routes|sid=[17] state=[a-z-]+)|'
         rb'OPP (?:read-only|mapped|governor)|DVFS stop d=[0-3]|LUT d=[0-3]|THERM n=1|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'

@@ -257,6 +257,13 @@ class DiagnosticTests(unittest.TestCase):
         stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred', b'NX769J GPU GMU tables=')
         kernel = planned + b'NX769J GPU CX status=\0nx769j-gpu-cx\0' + b'\0'.join(stages)
         boot.check_early_console(kernel, paired, inventory, root)
+        qbg = ['nx769j-qbg-ro=1']
+        gauge = kernel + b'NX769J QBG n=\0NX769J QBG unavailable\0nx769j-qbg-ro\0ibat_raw='
+        boot.check_early_console(gauge, paired, inventory + qbg, root)
+        for img, invalid in ((kernel, inventory + qbg), (gauge, inventory + qbg * 2),
+                             (gauge, gpu + qbg), (gauge, inventory + ['nx769j-qbg-ro=2'])):
+            with self.assertRaisesRegex(ValueError, 'QBG'):
+                boot.check_early_console(img, paired, invalid, root)
         for marker in stages:
             with self.subTest(missing=marker), self.assertRaisesRegex(ValueError, 'GMU'):
                 boot.check_early_console(kernel.replace(marker, b''), paired, inventory, root)

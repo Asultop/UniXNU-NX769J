@@ -349,6 +349,12 @@ def check_early_console(kernel, loader, arguments, root=None):
     modem = [a for a in arguments if a.partition('=')[0] == 'nx769j-modem-ro']
     bcl = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcl']
     plan = [a for a in arguments if a.partition('=')[0] == 'nx769j-gmu-plan']
+    qbg = [a for a in arguments if a.partition('=')[0] == 'nx769j-qbg-ro']
+    if qbg:
+        require(qbg == ['nx769j-qbg-ro=1'] and bcl == ['nx769j-bcl=1'] and
+                all(marker in kernel for marker in (b'NX769J QBG n=', b'NX769J QBG unavailable',
+                                                     b'nx769j-qbg-ro\0', b'ibat_raw=')),
+                'QBG needs the supervised BCL image and its read-only PM8550B observer')
     # Staging in CX mode also requests the read-only SMMU inventory. Older
     # CX-only images have no BCL guard and cannot enter this combination.
     cx_inventory = gpu == ['nx769j-gpu-cx=1'] and plan == ['nx769j-gmu-plan=1']
