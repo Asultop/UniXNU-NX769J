@@ -1136,3 +1136,42 @@ seconds. No desktop or screenshot was observed in this short run.
 The host received 22 watchdog ACKs and no panic. It explicitly requested
 EDL on COM20. COM10 `05c6:9008` returned on USB 1-2.2 after 0.449 s.
 See `out/ios27/ram30/hw.log` and `hw-ram30/verified.json`.
+
+## D94AP RAM run 31
+
+On December 14, 2026, `061b51e` produced the strict fileset
+`8266ec36b497960b4023f50daf2167e67f171dacb9c24af7ee3507cb7f5e16e3`.
+There were no missing or stubbed bindings. QEMU checked 839 argument
+bytes, the Android entry and 11 image cases. A short boot of the installed
+run 30 image gave SID7 readings of 3487, 3537 and 3537 mV. After a full
+backup, the host wrote only `boot_a`. Its 96 MiB readback matched
+`920ecf6f797e9f3e7d07c60eb79a35627744ac1b793457dfbaca0fc678a95f24`.
+
+The [SCPQ reader](official-qbg-current.md) resolved APIDs 505, 506, 507,
+510, 511 and 487. All eight pairs showed USB valid, DC invalid, the USB
+path and selector 1. Through sample 6 at 49.054597 device seconds, status
+was `1983` (FULLON, check 1). Samples 7 and 8 at 54.179255 and 59.308066
+seconds showed `0087` (DISABLED, check 0). The short interval bounds the
+transition. It does not identify its cause. QBG reported power-on values
+of 3620 and 3517 mV with raw current words `c07f c079 c07b c07a c07b c07a
+c07c c07a`. The codes overlap across charger states. Do not infer current
+direction or capacity from them.
+
+OS and SystemOS verified with RAM Data active. Seven XNU CPUs reached
+both masks `0x7f`. EPSS reported 108/28/195 requests and no failures.
+The peak was 49.8 C. SID7 reported 3487 or 3537 mV across 15 readings.
+The GMU worker checked the [TCM transfer plan](official-gmu-tcm.md) in
+memory with `words=119,10,6 dst=1b400,1d3e6,1d3f7 written=0`, 17 queues,
+139 private pages and six tables. CX was skipped after 12 reports.
+No live GPU mapping or command execution occurred.
+
+The keys had 1750 polls with zero faults or events. Goodix reported three
+frames and zero contacts at 15000 polls. SpringBoard and backboardd started.
+By 93.928 device seconds GOP had no opens or swaps. No preview frame was
+captured. See the [desktop evidence](ios27-desktop-analysis.md).
+
+The 162903-byte `hw-ram31/boot.cdc` had SHA-256
+`5566370f4134f18269c8caa12793b23e310236b6c3f3959d7dda5b54dd0692eb`.
+The host saw 26 ACKs and no panic. GO on COM20 preceded a fresh COM10
+`05c6:9008` on USB 1-2.2 by 0.496 s. This measured a commanded return.
+See `out/ios27/ram31/hw.log` and `hw-ram31/verified.json`.
