@@ -8,7 +8,7 @@
 using namespace nx_gpu::gmu;
 
 namespace {
-constexpr Iovas io = {0x61234000, 0xc0020000, 0x60002000};
+constexpr Iovas io = {0x61234000, 0xc0020000, 0x60002000, 0xc0030000};
 constexpr uint8_t Guard = 0xa5;
 alignas(4) uint8_t image[FirmwareBytes + 1];
 const Firmware fw = {image, FirmwareBytes};
@@ -32,7 +32,7 @@ constexpr Record records[] = {
     {0x1329c, 0x10007f98, 0x28, Region::Dtcm},
     {0x132d4, 0x10007fdc, 0x18, Region::Dtcm}
 };
-static_assert(BlockCount == 15 && MetadataCount == 11 && FirmwareExtents == 5 && ExtentCount == 8,
+static_assert(BlockCount == 15 && MetadataCount == 11 && FirmwareExtents == 5 && ExtentCount == 9,
               "A750 record and allocation counts");
 
 void put(unsigned offset, uint32_t word) {
@@ -63,7 +63,7 @@ void checkFirmware(const Layout &l) {
     assert(total == 104 * 4096);
 }
 
-static_assert(TableInputBits == 39 && TableMair == 0xff44 && BackingPages == 139 &&
+static_assert(TableInputBits == 39 && TableMair == 0xff44 && BackingPages == 143 &&
               TablePages == 6 && TableBytes == 0x6000, "private GMU table profile");
 
 void checkTables(const Stage &s) {
@@ -73,13 +73,15 @@ void checkTables(const Stage &s) {
         {0x4000,     19, 2,   4, code},   {0x100000,   27, 2, 256, code},
         {0x200000,   19, 3,   0, code},   {0x300000,   37, 3, 256, code},
         {0x60000000,  2, 5,   0, data},   {0x60002000, 18, 5,   2, shared},
-        {0x60014000, 16, 5,  20, shared}, {0x60024000,  1, 5,  36, shared}
+        {0x60014000, 16, 5,  20, shared}, {0x60024000,  1, 5,  36, shared},
+        {0x60025000,  4, 5,  37, shared}
     };
     static uint64_t raw[6 * 512 + 2], expected[6 * 512];
     uint64_t *words = raw + 1;
-    uint64_t frames[139 + 6];
-    uint64_t *tables = frames + 139;
-    TableFrames f = {frames, 139, tables, 6, 36};
+    constexpr size_t frameCount = BackingPages + TablePages;
+    uint64_t frames[frameCount];
+    uint64_t *tables = frames + BackingPages;
+    TableFrames f = {frames, BackingPages, tables, 6, 36};
     auto translate = [&](uint64_t va, uint64_t expectedPa) {
         uint64_t pa = UINT64_MAX;
         assert(walkTables(s, f, words, TableBytes, va, pa) == (expectedPa ? Status::Ok : Status::BadIova));
@@ -88,8 +90,8 @@ void checkTables(const Stage &s) {
     for (unsigned bits = 32; bits <= 36; bits += 4) {
         f.outputBits = bits;
         const uint64_t limit = uint64_t(1) << bits;
-        for (size_t i = 0; i < 145; ++i) frames[i] = limit / 2 + (i * 47 % 149) * 0x5000;
-        frames[138] = limit - 4096;
+        for (size_t i = 0; i < frameCount; ++i) frames[i] = limit / 2 + (i * 47 % 149) * 0x5000;
+        frames[BackingPages - 1] = limit - 4096;
         tables[5] = limit - 8192;
         memset(raw, Guard, sizeof(raw));
         assert(buildTables(s, f, words, TableBytes + 8) == Status::Ok);
@@ -110,11 +112,11 @@ void checkTables(const Stage &s) {
                 translate(va + 4095, frames[page] + 4095);
             }
         }
-        assert(page == 139 && !memcmp(expected, words, sizeof(expected)));
+        assert(page == BackingPages && !memcmp(expected, words, sizeof(expected)));
         translate(s.firstRing, frames[104] + 0x350);
         translate(s.lastRing, frames[120] + 0x350);
         const uint64_t holes[] = {0, 0x3fff, 0x17000, 0xfffff, 0x11b000, 0x1fffff, 0x213000,
-                                  0x2fffff, 0x325000, 0x10004000, 0x10007fff, 0x5fffffff, 0x60025000,
+                                  0x2fffff, 0x325000, 0x10004000, 0x10007fff, 0x5fffffff, 0x60029000,
                                   0x100004000ull, (1ull << 39) - 1, 1ull << 39, (1ull << 39) | 0x4000,
                                   0xffffff8000004000ull, UINT64_MAX};
         for (uint64_t va : holes) translate(va, 0);
@@ -137,6 +139,7 @@ void checkTables(const Stage &s) {
     corrupt(2 * 512, words[2 * 512 + 4]);       // ITCM.
     corrupt(3 * 512 + 24, 0x1000 | code);       // Extra valid leaf in a hole.
     corrupt(5 * 512 + 36, 0);                   // Missing VRB.
+    corrupt(5 * 512 + 40, 0);                   // Missing end of the trace buffer.
     corrupt(5 * 512 + 2, tables[0] | shared);   // Mapped root frame.
     corrupt(5 * 512 + 3, words[5 * 512 + 2]);   // Aliased HFI page.
     for (unsigned bit = 0; bit < 64; ++bit) {
@@ -144,8 +147,8 @@ void checkTables(const Stage &s) {
         corrupt(5 * 512 + 2, words[5 * 512 + 2] ^ (1ull << bit));
     }
     // Stale but individually valid frame lists must also fail the audit.
-    for (unsigned i = 0; i < 145; ++i) {
-        if (i == 139) continue; // The root PA is external to the descriptors.
+    for (unsigned i = 0; i < frameCount; ++i) {
+        if (i == BackingPages) continue; // The root PA is external to the descriptors.
         const uint64_t saved = frames[i];
         frames[i] = 0x1000;
         assert(auditTables(s, f, words, TableBytes) == Status::BadLayout);
@@ -159,7 +162,7 @@ void checkTables(const Stage &s) {
         assert(auditTables(staged, input, words, TableBytes) == error);
         assert(walkTables(staged, input, words, TableBytes, 0x4000, pa) == error && pa == 17);
     };
-    for (unsigned i = 0; i < 145; ++i) {
+    for (unsigned i = 0; i < frameCount; ++i) {
         const uint64_t saved = frames[i];
         frames[i] = 0;
         reject(s, f, Status::BadBuffer);
@@ -167,29 +170,29 @@ void checkTables(const Stage &s) {
         reject(s, f, Status::BadBuffer);
         frames[i] = 1ull << 36;
         reject(s, f, Status::BadBuffer);
-        frames[i] = frames[(i + 1) % 145];
+        frames[i] = frames[(i + 1) % frameCount];
         reject(s, f, Status::Alias);
         frames[i] = saved;
     }
-    reject(s, {frames, 138, tables, 6, 36}, Status::BadBuffer);
-    reject(s, {frames, 140, tables, 6, 36}, Status::BadBuffer);
-    reject(s, {frames, 139, tables, 5, 36}, Status::BadBuffer);
-    reject(s, {frames, 139, tables, 7, 36}, Status::BadBuffer);
-    reject(s, {frames, 139, tables, 6, 32}, Status::BadBuffer);
-    reject(s, {frames, 139, tables, 6, 0}, Status::BadGeometry);
-    reject(s, {frames, 139, tables, 6, 40}, Status::BadGeometry);
-    reject(s, {nullptr, 139, tables, 6, 36}, Status::BadBuffer);
-    reject(s, {frames, 139, nullptr, 6, 36}, Status::BadBuffer);
-    reject(s, {frames, 139, frames + 138, 6, 36}, Status::Alias);
-    reject(s, {words + 1, 139, tables, 6, 36}, Status::Alias);
-    reject(s, {frames, 139, words + 512, 6, 36}, Status::Alias);
+    reject(s, {frames, BackingPages - 1, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, BackingPages + 1, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, BackingPages, tables, 5, 36}, Status::BadBuffer);
+    reject(s, {frames, BackingPages, tables, 7, 36}, Status::BadBuffer);
+    reject(s, {frames, BackingPages, tables, 6, 32}, Status::BadBuffer);
+    reject(s, {frames, BackingPages, tables, 6, 0}, Status::BadGeometry);
+    reject(s, {frames, BackingPages, tables, 6, 40}, Status::BadGeometry);
+    reject(s, {nullptr, BackingPages, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, BackingPages, nullptr, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, BackingPages, frames + BackingPages - 1, 6, 36}, Status::Alias);
+    reject(s, {words + 1, BackingPages, tables, 6, 36}, Status::Alias);
+    reject(s, {frames, BackingPages, words + 512, 6, 36}, Status::Alias);
     assert(buildTables(s, f, nullptr, TableBytes) == Status::BadBuffer);
     assert(buildTables(s, f, words, TableBytes - 1) == Status::BadBuffer);
     assert(buildTables(s, f, words, SIZE_MAX) == Status::BadBuffer);
     auto *unaligned = reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(words) + 1);
     assert(buildTables(s, f, unaligned, TableBytes) == Status::BadBuffer);
-    reject(s, {unaligned, 139, tables, 6, 36}, Status::BadBuffer);
-    reject(s, {frames, 139, unaligned, 6, 36}, Status::BadBuffer);
+    reject(s, {unaligned, BackingPages, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, BackingPages, unaligned, 6, 36}, Status::BadBuffer);
     assert(auditTables(s, f, nullptr, TableBytes) == Status::BadBuffer);
     assert(auditTables(s, f, words, TableBytes - 1) == Status::BadBuffer);
     assert(walkTables(s, f, words, TableBytes, 0x4000, words[1]) == Status::Alias);
@@ -222,7 +225,7 @@ void checkTables(const Stage &s) {
     ++bad.lastRing;
     reject(bad, f, Status::BadLayout);
     assert(auditTables(s, f, words, TableBytes) == Status::Ok);
-    puts("PASS GMU 39-bit IOVA, 32/36-bit PA, 139 scattered leaves, 6 tables, 3072 slots, alias and corruption refusals");
+    puts("PASS GMU 39-bit IOVA, 32/36-bit PA, 143 scattered leaves, 6 tables, 3072 slots, alias and corruption refusals");
 }
 
 void checkParser() {
@@ -240,7 +243,7 @@ void checkParser() {
     // Exercise the full software walker even on hosts without the firmware file.
     Stage synthetic = {};
     synthetic.layout = work;
-    assert(detail::place({0x60002000, 0x60014000, 0x60024000}, synthetic.layout) == Status::Ok);
+    assert(detail::place({0x60002000, 0x60014000, 0x60024000, 0x60025000}, synthetic.layout) == Status::Ok);
     for (unsigned i = 1; i < ExtentCount; ++i)
         synthetic.offsets[i] = synthetic.offsets[i - 1] + synthetic.layout.extents[i - 1].bytes;
     synthetic.firstRing = 0x60002350;
@@ -306,13 +309,14 @@ template <size_t N> struct Guarded {
     void check(bool untouched) const {
         for (size_t i = 0; i < sizeof(raw); ++i) {
             if (untouched || i < 4 || i >= 4 + N) assert(raw[i] == Guard);
-            else if (N != 0x12000) assert(raw[i] == 0);
+            else if (N == 0x10000) assert(raw[i] == 0);
         }
     }
 };
 Guarded<0x12000> hfi;
 Guarded<0x10000> logRam;
 Guarded<0x1000> vrb;
+Guarded<0x4000> trace;
 
 void rejectPlan(Firmware input, Iovas addresses, Status expected) {
     Layout out;
@@ -333,21 +337,23 @@ void checkAddresses() {
     const uint64_t outside[] = {0, 0x4000, 0x10004000, 0x6000a001, 0x80000000, 0xbffff000,
                                 0xe0000000, 0xfffff000, 0x161234000ull, UINT64_MAX};
     for (uint64_t bad : outside) {
-        rejectPlan(fw, {bad, io.log, io.vrb}, Status::BadIova);
-        rejectPlan(fw, {io.hfi, bad, io.vrb}, Status::BadIova);
-        rejectPlan(fw, {io.hfi, io.log, bad}, Status::BadIova);
+        rejectPlan(fw, {bad, io.log, io.vrb, io.trace}, Status::BadIova);
+        rejectPlan(fw, {io.hfi, bad, io.vrb, io.trace}, Status::BadIova);
+        rejectPlan(fw, {io.hfi, io.log, bad, io.trace}, Status::BadIova);
+        rejectPlan(fw, {io.hfi, io.log, io.vrb, bad}, Status::BadIova);
     }
-    rejectPlan(fw, {0x7ffef000, io.log, io.vrb}, Status::BadIova);
-    rejectPlan(fw, {io.hfi, 0xdfff1000, io.vrb}, Status::BadIova);
+    rejectPlan(fw, {0x7ffef000, io.log, io.vrb, io.trace}, Status::BadIova);
+    rejectPlan(fw, {io.hfi, 0xdfff1000, io.vrb, io.trace}, Status::BadIova);
     const Iovas conflict[] = {
-        {0x60000000, io.log, io.vrb}, {io.hfi, 0x60001000, io.vrb}, {io.hfi, io.log, 0x60001000},
-        {io.hfi, io.hfi + 0x11000, io.vrb}, {io.hfi, io.hfi - 0xf000, io.vrb},
-        {io.hfi, io.log, io.hfi}, {io.hfi, io.log, io.log + 0xf000}
+        {0x60000000, io.log, io.vrb, io.trace}, {io.hfi, 0x60001000, io.vrb, io.trace}, {io.hfi, io.log, 0x60001000, io.trace},
+        {io.hfi, io.hfi + 0x11000, io.vrb, io.trace}, {io.hfi, io.hfi - 0xf000, io.vrb, io.trace},
+        {io.hfi, io.log, io.hfi, io.trace}, {io.hfi, io.log, io.log + 0xf000, io.trace},
+        {io.hfi, io.log, io.vrb, io.vrb}, {io.hfi, io.log, io.vrb, io.log - 0x3000}
     };
     for (Iovas bad : conflict) rejectPlan(fw, bad, Status::Conflict);
     Layout l;
-    assert(plan(fw, {0x7ffee000, 0xdfff0000, 0x7ffed000}, l) == Status::Ok);
-    assert(plan(fw, {0x60002000, 0x60014000, 0x60024000}, l) == Status::Ok);
+    assert(plan(fw, {0x7ffee000, 0xdfff0000, 0x7ffed000, 0x7ffe9000}, l) == Status::Ok);
+    assert(plan(fw, {0x60002000, 0x60014000, 0x60024000, 0x60025000}, l) == Status::Ok);
     assert(l.extents[5].use == Use::Hfi && l.extents[7].use == Use::Vrb);
     puts("PASS length, IOVA limits, firmware conflicts, adjacency and atomic rejection");
 }
@@ -358,6 +364,7 @@ void checkRejection(const Layout &l, const Buffers &b) {
         hfi.check(true);
         logRam.check(true);
         vrb.check(true);
+        trace.check(true);
     };
     const Firmware invalid[] = {{nullptr, FirmwareBytes}, {image, FirmwareBytes - 1},
                                 {image, FirmwareBytes + 1}, {image, SIZE_MAX}};
@@ -366,6 +373,7 @@ void checkRejection(const Layout &l, const Buffers &b) {
         hfi.check(true);
         logRam.check(true);
         vrb.check(true);
+        trace.check(true);
     }
     reject({}, b, Status::BadLayout);
     Layout changed = l;
@@ -387,9 +395,10 @@ void checkRejection(const Layout &l, const Buffers &b) {
     reject(l, bad, Status::BadBuffer);
     bad.hfi.bytes = 0x11358;
     reject(l, bad, Status::BadBuffer);
-    for (unsigned i = 0; i < 3; ++i) {
+    Buffer *const spans[] = {&bad.hfi, &bad.log, &bad.vrb, &bad.trace};
+    for (Buffer *span : spans) {
         bad = b;
-        Buffer &s = i == 0 ? bad.hfi : i == 1 ? bad.log : bad.vrb;
+        Buffer &s = *span;
         const Buffer original = s;
         s.iova += 1;
         reject(l, bad, Status::BadIova);
@@ -408,6 +417,9 @@ void checkRejection(const Layout &l, const Buffers &b) {
         s.data = image + 4;
         reject(l, bad, Status::Alias);
     }
+    bad = b;
+    bad.trace.data = b.vrb.data;
+    reject(l, bad, Status::Alias);
     bad = b;
     bad.vrb.data = hfi.raw + 0x12000;
     reject(l, bad, Status::Alias);
@@ -428,10 +440,21 @@ void checkRejection(const Layout &l, const Buffers &b) {
     puts("PASS changed firmware, stale plans, short or aliased buffers, no partial writes");
 }
 
-void checkWire(uint32_t base) {
+void checkVrb(const uint8_t *v, const uint8_t *t, uint32_t traceIova) {
+    // Independent KGSL stores, including the zero high half at trace + 0x24.
+    const uint32_t header[] = {0, 0x40000001, 0x50, 0x4000, 0, 0, 0, 0, traceIova, 0, 5, 1};
+    for (unsigned i = 0; i < 0x1000 / 4; ++i)
+        assert(detail::le32(v + 4 * i) == (i == 0 ? 1024 : i == 2 ? traceIova : 0));
+    for (unsigned i = 0; i < 0x4000 / 4; ++i)
+        assert(detail::le32(t + 4 * i) == (i < 12 ? header[i] : 0));
+}
+
+void checkWire(uint32_t base, uint32_t traceIova) {
     hfi.check(false);
     logRam.check(false);
     vrb.check(false);
+    trace.check(false);
+    checkVrb(vrb.raw + 4, trace.raw + 4, traceIova);
     // Every word, including the table alignment gap, indices, rings and page tail.
     const uint32_t header[] = {0, 210, 6, 12, 17, 17};
     const uint32_t priority[] = {0,0,0,0,0,0,0,1,1,1,1,2,2,2,3,3,4};
@@ -460,24 +483,26 @@ void checkLocal(const char *path) {
     checkFirmware(layout);
     checkAddresses();
     const Extent *e = layout.extents + 5;
-    for (unsigned i = 0; i < 3; ++i) assert(e[i].lifetime == Lifetime::Caller);
+    for (unsigned i = 0; i < 4; ++i) assert(e[i].lifetime == Lifetime::Caller);
     assert(e[0].iova == io.vrb && e[0].use == Use::Vrb && e[0].bytes == 0x1000);
     assert(e[1].iova == io.hfi && e[1].use == Use::Hfi && e[1].bytes == 0x12000);
     assert(e[2].iova == io.log && e[2].use == Use::Log && e[2].bytes == 0x10000);
     assert(e[1].region == Region::Kernel && e[2].region == Region::KernelExt);
+    assert(e[3].iova == io.trace && e[3].use == Use::Trace && e[3].bytes == 0x4000);
     hfi.reset();
     logRam.reset();
     vrb.reset();
-    const Buffers b = {hfi.buffer(io.hfi), logRam.buffer(io.log), vrb.buffer(io.vrb)};
+    trace.reset();
+    const Buffers b = {hfi.buffer(io.hfi), logRam.buffer(io.log), vrb.buffer(io.vrb), trace.buffer(io.trace)};
     checkRejection(layout, b);
     assert(initHwsched(fw, layout, b) == Status::Ok);
-    checkWire(uint32_t(io.hfi));
+    checkWire(uint32_t(io.hfi), uint32_t(io.trace));
     // Exact capacity, different IOVAs and ordering. Replace an existing table.
     const Buffers next = {{0xdffee000, b.hfi.data, 0x12000}, {0x70000000, b.log.data, 0x10000},
-                          {0x70010000, b.vrb.data, 0x1000}};
-    assert(plan(fw, {next.hfi.iova, next.log.iova, next.vrb.iova}, layout) == Status::Ok);
+                          {0x70010000, b.vrb.data, 0x1000}, {0x70011000, b.trace.data, 0x4000}};
+    assert(plan(fw, {next.hfi.iova, next.log.iova, next.vrb.iova, next.trace.iova}, layout) == Status::Ok);
     assert(initHwsched(fw, layout, next) == Status::Ok);
-    checkWire(uint32_t(next.hfi.iova));
+    checkWire(uint32_t(next.hfi.iova), uint32_t(next.trace.iova));
     assert(detail::pinned(fw));
     alignas(4) static uint8_t memory[StageBytes + 4];
     Stage staged = {};
@@ -495,7 +520,9 @@ void checkLocal(const char *path) {
     assert(staged.firstRing == 0x60002350 && staged.lastRing == 0x60012350);
     assert(!memcmp(memory, image + 0x2ac, 77808));
     for (size_t i = 77808; i < FirmwareBacking; ++i) assert(!memory[i]);
-    for (size_t i = FirmwareBacking + RingOffset; i < StageBytes; ++i) assert(!memory[i]);
+    constexpr size_t vrbStart = FirmwareBacking + 0x12000 + 0x10000;
+    for (size_t i = FirmwareBacking + RingOffset; i < vrbStart; ++i) assert(!memory[i]);
+    checkVrb(memory + vrbStart, memory + vrbStart + 0x1000, 0x60025000);
     for (size_t i = StageBytes; i < sizeof(memory); ++i) assert(memory[i] == Guard);
     puts("PASS pinned GMU 15 blocks, 5 firmware extents, 77808 external + 540 TCM bytes, 17 rings in 0x12000");
 }

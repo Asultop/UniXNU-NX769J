@@ -79,6 +79,35 @@ struct NxSplitHash {
     bool finish(uint8_t *digest) { SHA384_Final(digest, &context); return true; }
 };
 
+// PAS consumes contiguous metadata, separate from the sparse PT_LOAD image.
+// Both allocations stay private in staging mode. No address is submitted.
+struct NxPasMetadata {
+    IOBufferMemoryDescriptor *buffer;
+    bool prepared;
+    bool pack(const void *mdt, size_t bytes) {
+        const size_t size = round_page(bytes);
+        buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+            IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) |
+            IOOptionBits(kIOMemoryMapperNone), size, 4096);
+        if (!buffer || buffer->prepare() != kIOReturnSuccess) return false;
+        prepared = true;
+        IOByteCount contiguous = 0;
+        const auto phys = buffer->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+        void *data = buffer->getBytesNoCopy();
+        if (!data || !phys || (phys & 4095) || contiguous < size) return false;
+        memset(data, 0, size);
+        memcpy(data, mdt, bytes);
+        cacheCivac(data, size);
+        return !memcmp(data, mdt, bytes);
+    }
+    void release() {
+        if (prepared) buffer->complete();
+        if (buffer) buffer->release();
+        buffer = nullptr;
+        prepared = false;
+    }
+};
+
 static void nxModemSurvey()
 {
     static nx_modem::Reader reader;
@@ -100,10 +129,28 @@ static void nxModemSurvey()
     static nx_modem::SplitAudit audit;
     NxSplitHash sha;
     auto *scratch = static_cast<uint8_t *>(IOMallocData(nx_modem::RunBytes));
-    const auto status = audit.run(reader, scratch, nx_modem::RunBytes, sha);
+    const bool staging = arg("nx769j-adsp-stage", 1);
+    vm_offset_t memory = 0;
+    constexpr auto size = nx_modem::AdspStage::Capacity;
+    if (staging && scratch && kmem_alloc(kernel_map, &memory, size,
+        static_cast<kma_flags_t>(KMA_KOBJECT | KMA_DATA | KMA_NOPAGEWAIT), VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
+        memory = 0;
+    nx_modem::AdspStage stage = {reinterpret_cast<uint8_t *>(memory), size, 0, 0, 0, false};
+    const auto status = audit.run(reader, scratch, nx_modem::RunBytes, sha, memory ? &stage : nullptr);
     if (scratch) IOFreeData(scratch, nx_modem::RunBytes);
     printf("NX769J ADSP split status=%u image=%u program=%u files=%u hashed=%u bytes=%u reads=%u calls=%u\n",
            unsigned(status), audit.image, audit.program, audit.files, audit.hashed, audit.bytes, reader.reads, reader.calls);
+    if (!staging) return;
+    NxPasMetadata dtb = {}, dsp = {};
+    const bool sealed = stage.ready && mach_vm_protect(kernel_map, memory, size, TRUE, VM_PROT_READ) == KERN_SUCCESS;
+    const bool config = sealed && dtb.pack(reader.dtbFile, sizeof(reader.dtbFile));
+    const bool firmware = config && dsp.pack(reader.file, sizeof(reader.file));
+    printf("NX769J ADSP stage alloc=%u loads=%u copied=%u zero=%u sealed=%u meta=%u,%u submitted=0\n",
+           unsigned(memory != 0), stage.loads, stage.copied, stage.zeroed,
+           unsigned(sealed), unsigned(config), unsigned(firmware));
+    dsp.release();
+    dtb.release();
+    if (memory) kmem_free(kernel_map, memory, size);
 }
 #endif
 

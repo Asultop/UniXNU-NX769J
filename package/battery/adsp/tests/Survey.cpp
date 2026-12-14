@@ -38,9 +38,19 @@ static void survey() {
     HoujiSmemReader r = {readWord, nullptr, SmemSize, 0, 8192, 0, 0};
     assert(!out.scan(r) && out.present == 12 && out.valid == 12 && !out.hasSlave);
     assert(r.reads == 89 && r.last_offset == 0x19f010);
+    assert(out.offsets[Survey::Desc] == part + 48 && out.offsets[Survey::Tx] == part + 96);
+    assert(!out.offsets[Survey::Rx] && out.txLayout() && !out.fifoLayout());
+    SmemWindow mapped{smem, sizeof(smem)};
+    auto reader = mapped.reader();
+    assert(!out.scan(reader) && out.txLayout() && !out.fifoLayout() && reader.reads == 89);
+    mapped.bytes -= 4;
+    reader = mapped.reader();
+    assert(out.scan(reader) == HoujiSmemInvalid && !reader.reads && !out.txLayout());
+    assert(!scan(out));
     assert(out.cursors.txValid(out.sizes[3]) && !out.cursors.rxValid(out.sizes[4]));
     moveCursor = true;
     assert(scan(out) == HoujiSmemChanged && !out.valid);
+    assert(!out.offsets[Survey::Desc] && !out.offsets[Survey::Tx] && !out.part.offset);
     moveCursor = false;
     assert(scan(out, 10) == HoujiSmemBudget && !out.present);
     auto item = p + p[3] / 4;
@@ -56,6 +66,22 @@ static void survey() {
     assert(!scan(out) && !out.observe(link).ready);
     in[9] = 2;
     assert(!scan(out) && out.observe(link).ready);
+    // A peer-sized RX slot can arrive after ready. Survey skips its payload.
+    auto rx = p + p[3] / 4;
+    p[3] += 16 + 256;
+    rx[0] = 480u << 16 | 0xa5a5; rx[1] = 256;
+    assert(!scan(out) && out.fifoLayout() && out.sizes[Survey::Rx] == 256);
+    assert(out.offsets[Survey::Rx] == part + p[3] - 256);
+    p[15] = 256;
+    assert(!scan(out) && !out.fifoLayout());
+    p[15] = 0;
+    p[3] -= 16 + 256;
+    // A cached allocation is diagnostic only, even with valid cursors.
+    p[4] = p[2] - 32 - 256;
+    auto cached = p + (p[2] - 32) / 4;
+    cached[0] = rx[0]; cached[1] = 256;
+    assert(!scan(out) && out.sizes[Survey::Rx] == 256 && !out.fifoLayout());
+    p[4] = p[2];
     in[2] = 1;
     assert(!scan(out) && !out.hasSlave && out.present == 13 && out.valid == 12);
     assert(!out.observe(link).ready && !link.ready());

@@ -48,7 +48,7 @@ int main() {
         // Reverse address order, leave a gap, and advertise spare bytes on both sides.
         verify(storage + TableBytes + PageBytes, StageBytes + 1, storage, TableBytes + 37, line);
     }
-    puts("PASS GMU cache 139+6 pages, exact addresses, no tails, three ordered barriers");
+    puts("PASS GMU cache 143+6 pages, exact addresses, no tails, three ordered barriers");
 
     constexpr unsigned invalid[] = {0, 1, 4, 8, 15, 24, 63, 96, 2049, 4096, UINT32_MAX};
     for (unsigned line : invalid) reject(data, StageBytes, pt, TableBytes, line);

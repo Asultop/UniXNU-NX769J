@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exercise production headers against Houji's portable peer in ordinary RAM.
 #include "../Transport.h"
+#include "MappedEdge.h"
 #include "QcomGlink.h"
 #include "QcomSmp2p.h"
 #include <cassert>
@@ -35,8 +36,14 @@ struct Adsp {
         a.answer[16] = i == 0 ? 75 : 1;
         a.pending = true;
     }
-    Adsp() {
-        qcom_glink_init(&link, {&rxHead, &rxTail, rx, Size}, {&txHead, &txTail, tx, Size}, nullptr, nullptr);
+    explicit Adsp(MappedEdge *m = nullptr) {
+        if (m) {
+            // Reverse the AP directions. Only the peer advances d[0] and d[3].
+            qcom_glink_init(&link, {m->d + 3, m->d + 2, reinterpret_cast<uint8_t *>(m->rx), m->RxSize},
+                            {m->d + 1, m->d, reinterpret_cast<uint8_t *>(m->tx), m->TxSize}, nullptr, nullptr);
+        } else {
+            qcom_glink_init(&link, {&rxHead, &rxTail, rx, Size}, {&txHead, &txTail, tx, Size}, nullptr, nullptr);
+        }
         const QcomGlinkClient client{state, receive};
         channel = qcom_glink_channel(&link, "PMIC_RTR_ADSP_APPS", 256, 4, storage, &client, this, 1);
         assert(channel);
@@ -56,7 +63,40 @@ struct Adsp {
     }
 };
 
+static void mappedPeer() {
+    MappedEdge m;
+    Adsp adsp(&m);
+    GlinkAdapter a;
+    QcomSmp2p peer{};
+    qcom_smp2p_init_out(&peer, m.in, 2, 0);
+    assert(qcom_smp2p_add_entry(&peer, "slave-kernel") == 0);
+    assert(a.bind(7, m.owner()) && !a.up() && !m.kicks);
+    assert(qcom_smp2p_update(&peer, 0, 2, 2));
+    unsigned cycles = 0;
+    Battmgr::Result event{};
+    for (unsigned ms = 1; ms <= 512 && cycles < 8; ++ms) {
+        const BatteryTransport::Stamp time{7, ms};
+        for (unsigned step = 0; step < 16; ++step) {
+            const auto rc = a.service(time, event);
+            if (rc == Step::Idle || rc == Step::Blocked) break;
+            assert(rc == Step::Progress);
+            if (event == Battmgr::Result::Done) {
+                const auto *s = a.fresh(time);
+                assert(a.up() && s && s->valid == 2047 && s->value[0] == 75);
+                assert(!a.refresh(6));
+                if (++cycles < 8) assert(a.refresh(7));
+            }
+        }
+        adsp.pump();
+    }
+    assert(cycles == 8 && adsp.gets == 88 && adsp.link.rx_data == 88 && m.kicks >= 88);
+    assert(qcom_smp2p_update(&peer, 0, 1, 1));
+    assert(!a.fresh({7, 600}) && !a.up() && !a.bound());
+    assert(a.service({7, 601}, event) == Step::Stale);
+}
+
 int main() {
+    mappedPeer();
     BatteryTransport t;
     uint32_t words[QCOM_SMP2P_ITEM_BYTES / 4];
     QcomSmp2p peer{};

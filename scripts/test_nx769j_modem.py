@@ -90,6 +90,7 @@ class ModemTests(unittest.TestCase):
                 self.assertLessEqual(split[6], 7168)
                 self.assertLessEqual(split[7], 8192)
                 self.assertLess(split[8], 1024)
+                self.assertEqual(replay(exe, os.environ['NX769J_GPT4'], modem, 'stage'), split)
                 if family == 1:
                     for fault, expected in [('corrupt', (6, 1, 1)), ('fault', (4, 1)), ('tail', (5, 1, 56)),
                                             ('bss', (2, 1, 25)), ('mixed', (2, 2, 0))]:

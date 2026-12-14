@@ -5,7 +5,7 @@
 #include "CxPrepare.h"
 #include "GmuOwnership.h"
 #ifdef NX769J_STAGE_GMU
-#include "GmuTcm.h"
+#include "GmuRuntime.h"
 #include "GmuCache.h"
 #include <machine/machine_routines.h>
 #include "Nx769jGmuImage.h"
@@ -23,14 +23,7 @@ extern "C" unsigned nx769j_opp_cx_ready(void);
 namespace {
 #ifdef NX769J_STAGE_GMU
 namespace gmu = nx_gpu::gmu;
-struct Scratch {
-    uint8_t backing[gmu::StageBytes];
-    uint64_t words[gmu::TableBytes / sizeof(uint64_t)];
-    uint64_t pages[gmu::BackingPages], tables[gmu::TablePages];
-    gmu::Stage staged;
-    gmu::TcmStage tcm;
-};
-static_assert(__builtin_offsetof(Scratch, words) == gmu::StageBytes, "page aligned tables");
+using Scratch = gmu::PrivateImage;
 // A single SMP worker owns this private image until it finishes the survey.
 // The hardware never receives a TTBR or IOVA on this path.
 Scratch *pending;
@@ -172,15 +165,14 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
         }
     }
     if (status == gmu::Status::Ok) {
-        const vm_offset_t base = reinterpret_cast<vm_offset_t>(tmp);
+        auto physical = [](const void *p) { return ml_vtophys(reinterpret_cast<vm_offset_t>(p)); };
         for (size_t i = 0; i < gmu::BackingPages; ++i)
-            tmp->pages[i] = ml_vtophys(base + i * gmu::PageBytes);
+            tmp->pages[i] = physical(tmp->backing + i * gmu::PageBytes);
         for (size_t i = 0; i < gmu::TablePages; ++i)
-            tmp->tables[i] = ml_vtophys(base + gmu::StageBytes + i * gmu::PageBytes);
-        const gmu::TableFrames frames = {tmp->pages, gmu::BackingPages, tmp->tables, gmu::TablePages, 36};
+            tmp->tables[i] = physical(tmp->words + i * (gmu::PageBytes / sizeof(uint64_t)));
+        const auto frames = tmp->frames();
         status = gmu::buildTables(staged, frames, tmp->words, gmu::TableBytes);
-        if (status == gmu::Status::Ok)
-            status = gmu::auditTables(staged, frames, tmp->words, gmu::TableBytes);
+        if (status == gmu::Status::Ok) status = gmu::bindRuntime(firmware, *tmp, physical);
         printf("NX769J GPU GMU tables=%u pages=%u pt=%u ias=%u oas=%u mapped=0\n",
                unsigned(status), unsigned(gmu::BackingPages), unsigned(gmu::TablePages),
                gmu::TableInputBits, frames.outputBits);

@@ -7,7 +7,7 @@ namespace nx_gpu { namespace gmu {
 // 104 firmware pages in the pinned 70900 image. The backing is ordinary
 // memory. Real IOVAs require an independently owned GMU translation domain.
 constexpr size_t FirmwareBacking = 104 * PageBytes;
-constexpr size_t StageBytes = FirmwareBacking + HfiBytes + LogBytes + VrbBytes;
+constexpr size_t StageBytes = FirmwareBacking + HfiBytes + LogBytes + VrbBytes + TraceBytes;
 
 struct Stage {
     Layout layout;
@@ -26,14 +26,15 @@ inline Status stage(Firmware fw, uint8_t *storage, size_t capacity, Stage &out) 
         detail::aliases(&out, sizeof(out), fw.data, fw.bytes)) return Status::Alias;
     Stage work = {};
     // A fresh logical address space has only the reservations in the file.
-    // Place all three caller ranges after the final kernel reservation.
+    // Place the caller ranges after the final kernel reservation.
     if (!detail::pinned(fw)) return Status::BadDigest;
     auto &l = work.layout;
     if (!detail::decode(fw, l) || !detail::reservations(l)) return Status::BadGeometry;
     const Extent &last = l.extents[FirmwareExtents - 1];
     if (last.region != Region::Kernel) return Status::BadGeometry;
     const uint64_t base = uint64_t(last.iova) + last.bytes;
-    const Iovas io = {base, base + HfiBytes, base + HfiBytes + LogBytes};
+    const uint64_t vrbBase = base + HfiBytes + LogBytes;
+    const Iovas io = {base, base + HfiBytes, vrbBase, vrbBase + VrbBytes};
     const Status placed = detail::place(io, l);
     if (placed != Status::Ok) return placed;
     size_t used = 0;
@@ -44,8 +45,9 @@ inline Status stage(Firmware fw, uint8_t *storage, size_t capacity, Stage &out) 
     }
     if (used != StageBytes || work.offsets[FirmwareExtents] != FirmwareBacking) return Status::BadGeometry;
     auto *hfi = storage + FirmwareBacking;
+    auto *vrb = hfi + HfiBytes + LogBytes;
     const Buffers spans = {{io.hfi, hfi, HfiBytes}, {io.log, hfi + HfiBytes, LogBytes},
-                           {io.vrb, hfi + HfiBytes + LogBytes, VrbBytes}};
+                           {io.vrb, vrb, VrbBytes}, {io.trace, vrb + VrbBytes, TraceBytes}};
     const Status status = initHwsched(fw, l, spans);
     if (status != Status::Ok) return status;
     // reservations() already checked complete coverage. Leave the TCM

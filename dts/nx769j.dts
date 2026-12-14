@@ -84,6 +84,26 @@
     // same number of framebuffer services. AppleCLCD binds this board node and
     // publishes the GOP-backed iPhone X canvas.
     soc {
+        // ADSP proxy resources from the pineapple vendor DT and ABL handoff.
+        // Only the AOSS descriptor and apps DRV2 status are sampled here.
+        ipcc: mailbox@406000 {
+            compatible = "qcom,ipcc";
+            reg = <0 0x406000 0 0x1000>;
+            #mbox-cells = <2>;
+        };
+        aoss: power-controller@c300000 {
+            compatible = "qcom,aoss-qmp";
+            reg = <0 0xc300000 0 0x400>;
+            mboxes = <&ipcc 0 0>;
+        };
+        rsc: rsc@17a00000 {
+            compatible = "qcom,rpmh-rsc";
+            reg = <0 0x17a00000 0 0x10000>, <0 0x17a10000 0 0x10000>,
+                  <0 0x17a20000 0 0x10000>;
+            reg-names = "drv-0", "drv-1", "drv-2";
+            qcom,drv-count = <3>;
+        };
+
         // Measured on NX769J vendor_boot and the live Android tree. The
         // board monitor reads only the four EPSS domains, not the L3 vote.
         epss: cpufreq@17d91000 {

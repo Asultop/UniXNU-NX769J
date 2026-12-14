@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cassert>
+#include <vector>
 #include <initializer_list>
 #include <cstdio>
 #include <cstring>
@@ -124,7 +125,34 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[3], "tail")) r.file[sizeof(r.file) - 1] ^= 1;
         if (!strcmp(argv[3], "bss")) r.file[NxAdspHeaderBytes + 288 + 48 * 25] ^= 1;
         assert(audit.run(r, buffer, RunBytes - 1, sha) == SplitAudit::NotReady);
-        auto status = audit.run(r, buffer, RunBytes, sha);
+        const bool stageMode = strcmp(argv[3], "audit") != 0;
+        std::vector<uint8_t> bytes(stageMode ? AdspStage::Capacity + 2 : 0, 0xa5);
+        AdspStage stage = {};
+        if (stageMode) {
+            stage = {bytes.data() + 1, AdspStage::Capacity - 1, 0, 0, 0, true};
+            assert(audit.run(r, buffer, RunBytes, sha, &stage) == SplitAudit::Placement);
+            assert(!stage.ready && !r.streaming && r.step == 6);
+            ++stage.capacity;
+        }
+        auto status = audit.run(r, buffer, RunBytes, sha, stageMode ? &stage : nullptr);
+        assert(stage.ready == (stageMode && status == SplitAudit::Ok));
+        if (stageMode) assert(bytes.front() == 0xa5 && bytes.back() == 0xa5);
+        if (stage.ready) {
+            assert(stage.loads == 56 && stage.copied == r.loaded + r.config && stage.zeroed == r.zero);
+            // Test the resulting memory independently of the per-file hashing.
+            size_t end = r.config;
+            for (unsigned i = 1; i <= r.plan.last_load_program; ++i) {
+                const auto &item = r.plan.items[i];
+                const size_t start = item.address - NX_ADSP_DTB_BASE;
+                for (; end < start; ++end) assert(stage.memory[end] == 0xa5);
+                end = start + item.memory_size;
+                for (size_t at = start + item.file_size; at < end; ++at) assert(stage.memory[at] == 0);
+            }
+            assert(end == stage.capacity);
+            assert(!stage.segment(true, r.plan.items[1]));
+            SplitAudit repeated = {};
+            assert(repeated.run(r, buffer, RunBytes, sha, &stage) == SplitAudit::NotReady && !stage.ready);
+        }
         assert(!r.streaming && !r.cached && r.step == 7);
         printf("result %u %u %u %u %u %u %u %u %u\n", unsigned(status), audit.image, audit.program,
                audit.files, audit.hashed, audit.bytes, r.reads, r.calls, dataCommands);

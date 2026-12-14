@@ -16,11 +16,13 @@ class AdspTests(unittest.TestCase):
         cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
         if not cxx:
             self.skipTest('C++ compiler required')
-        source = Path(__file__).resolve().parents[1] / 'package/battery/adsp/tests/Survey.cpp'
+        tests = Path(__file__).resolve().parents[1] / 'package/battery/adsp/tests'
         with tempfile.TemporaryDirectory() as work:
             binary = Path(work) / 'survey.exe'
-            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)], check=True)
-            subprocess.run([binary], check=True, timeout=5)
+            for name in ('Survey.cpp', 'ProxyPower.cpp'):
+                subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(tests / name),
+                                '-o', str(binary)], check=True)
+                subprocess.run([binary], check=True, timeout=5)
 
     def test_metadata_and_bss_extents(self):
         def fixture(size, tail=b'hash', data=b'fw'):
@@ -57,6 +59,10 @@ class AdspTests(unittest.TestCase):
                b'NX769J ADSP cmd-db ok=1 reads=1091 lcx=8 lmx=5 xo=4\n'
                b'NX769J ADSP link n=1 rc=0 items=0xc tx=1,0,0 rx=0,0,0 pending=0 slave=0 state=0x0 ready=0 restart=0\n'
                b'NX769J ADSP link n=12 rc=0 items=0xc tx=1,0,0 rx=0,0,0 pending=0 slave=0 state=0x0 ready=0 restart=0\n'
+               b'NX769J ADSP fifo n=1 desc=0x1234 tx=0x4567 rx=0x0 layout=0 ro=1\n'
+               b'NX769J ADSP stage alloc=1 loads=56 copied=24287528 zero=43396913 sealed=1 meta=1,1 submitted=0\n'
+               b'NX769J ADSP proxy ok=1\n'
+               b'NX769J ADSP aoss status=0\n'
                b'NX769J ADSP split status=0 image=0 program=0 files=58 hashed=56 bytes=24299936 reads=6150 calls=1900\n')
         for i in range(0, len(raw), 3):
             probe.console(raw[i:i+3])

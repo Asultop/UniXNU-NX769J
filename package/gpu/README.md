@@ -36,8 +36,8 @@ be 0, 1, 2 and 5 with zero masks. See the [stock binding](../../docs/official-gm
 
 After an ARC match, the kernel rechecks the file and builds a disposable
 CPU image of a fresh GMU address space. The 104 firmware pages precede
-18 HFI, 16 log and one VRB page. Queue storage starts after the last
-kernel reservation. All 17 rings must fit. External data goes to its
+18 HFI, 16 log, one VRB and four trace pages. VRB word 2 points to the
+trace header. Queue storage starts after the last kernel reservation. All 17 rings must fit. External data goes to its
 backing extent. [TCM staging](../../docs/official-gmu-tcm.md) verifies
 the three payloads and preserves the seven-word DTCM gap. Expect
 `GPU GMU tcm=0 words=119,10,6 dst=1b400,1d3e6,1d3f7 written=0`. A successful CDC record
@@ -49,10 +49,11 @@ and the stream survey. It releases the private image after the survey,
 on lost topology or after twelve reports without the full prerequisites.
 
 `GmuTables.h` builds a private three-level tree from the physical
-addresses of all 139 backing pages and six table pages. The software walk
-checks every descriptor with 39 input and 36 output bits. Require
-`GPU GMU tables=0 pages=139 pt=6 ias=39 oas=36 mapped=0`. The device
-never receives a table address. HFI, log and VRB descriptors use Normal NC.
+addresses of 143 backing pages and six table pages. The [cold binding](../../docs/official-gmu-runtime.md)
+checks the descriptors, payloads and headers, translates each CPU page again
+and retains the root and five GMU register values in private memory. Expect
+`GPU GMU tables=0 pages=143 pt=6 ias=39 oas=36 mapped=0`. The device
+never receives a table address. HFI, log, VRB and trace descriptors use Normal NC.
 After audit, [GmuCache.h](observer/GmuCache.h) checks the two disjoint,
 page-aligned spans. The worker checks `CTR_EL0` for 64-byte lines and
 cleans backing then tables to the point of coherency with a `dsb sy`
@@ -61,8 +62,9 @@ held=1 mapped=0` and a later `GPU GMU released private=1 mapped=0`.
 This covers initial CPU writes only. Live DMA still needs explicit ownership,
 consistent memory attributes and queue synchronization in both directions.
 
-Run `python -B scripts/test_nx769j_gmu_layout.py` with the local image in
-`.cache/gpu-firmware/` for the full geometry and queue fixtures.
+Run `python -B scripts/test_nx769j_gmu_layout.py` and
+`python -B scripts/test_nx769j_gpu_runtime.py` with the local image in
+`.cache/gpu-firmware/` for the layout and cold binding fixtures.
 
 ## 24A446 supervised CX preparation
 

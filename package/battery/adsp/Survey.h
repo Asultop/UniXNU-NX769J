@@ -8,6 +8,32 @@
 namespace nx769j_power {
 constexpr uint64_t SmemBase = 0x81d00000;
 constexpr uint32_t SmemSize = 0x200000;
+
+// Borrow only the board window. The sparse reader checks each word and its
+// budget before calling read(). A cursor load precedes any FIFO access.
+struct SmemWindow {
+    const volatile uint32_t *base;
+    size_t bytes;
+
+    bool valid() const {
+        return base && !(reinterpret_cast<uintptr_t>(base) & 3) && bytes == SmemSize;
+    }
+
+    static int read(void *ctx, uint32_t off, uint32_t *value) {
+        *value = static_cast<SmemWindow *>(ctx)->base[off / 4];
+#if defined(__aarch64__) || defined(__arm64__)
+        __asm__ volatile("dmb oshld" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+        return 1;
+    }
+
+    HoujiSmemReader reader(uint32_t limit = 8192) {
+        return {valid() ? read : nullptr, this, SmemSize, 0, limit, 0, 0};
+    }
+};
+
 // QcomChargerDxeLA can publish a 32-byte global record. A snapshot
 // cannot establish present charging state or authorize a frequency change.
 struct BootBattery {
@@ -77,7 +103,9 @@ struct BootBattery {
 };
 
 struct Survey {
-    uint32_t sizes[5], present, valid, slave;
+    enum Item : unsigned { In, Out, Desc, Tx, Rx, Count };
+    uint32_t offsets[Count], sizes[Count], present, valid, slave;
+    HoujiSmemPart part;
     bool hasSlave;
     GlinkCursors cursors;
     uint32_t inbound[Smp2p::ItemBytes / 4];
@@ -96,26 +124,47 @@ struct Survey {
         return HoujiSmemOk;
     }
 
+    const uint8_t *incoming() const {
+        return (valid & 1) ? reinterpret_cast<const uint8_t *>(inbound) : nullptr;
+    }
+
     Smp2p::Event observe(Smp2p &link) const {
-        return link.observe((valid & 1) ? reinterpret_cast<const uint8_t *>(inbound) : nullptr, sizeof(inbound));
+        return link.observe(incoming(), sizeof(inbound));
+    }
+
+    // Metadata only. Cached items remain visible to diagnostics. The FIFO
+    // adapter has no cache maintenance contract for them.
+    bool uncached(Item item) const {
+        return (valid & (1u << item)) && !(offsets[item] & 7) &&
+               offsets[item] >= part.offset + 32 && offsets[item] < part.offset + part.uncached &&
+               sizes[item] <= part.offset + part.uncached - offsets[item];
+    }
+
+    bool txLayout() const {
+        return uncached(Desc) && sizes[Desc] == 32 && uncached(Tx) && sizes[Tx] == 0x4000 &&
+               cursors.txValid(sizes[Tx]);
+    }
+
+    bool fifoLayout() const {
+        return txLayout() && uncached(Rx) && cursors.rxValid(sizes[Rx]);
     }
 
     int scan(HoujiSmemReader &r) {
         *this = {};
-        HoujiSmemPart part = {};
-        int rc = houji_smem_partition_ro(&r, 0, 2, &part);
+        if (r.size > SmemSize) return HoujiSmemInvalid;
+        Survey result = {};
+        int rc = houji_smem_partition_ro(&r, 0, 2, &result.part);
         if (rc) return rc;
         constexpr uint16_t ids[] = {443, 429, 478, 479, 480};
-        constexpr uint32_t minimum[] = {340, 340, 32, 0x4000, 0x4000};
-        Survey result = {};
-        for (unsigned i = 0; i < 5; ++i) {
-            uint32_t off = 0;
-            rc = houji_smem_item_ro(&r, &part, ids[i], &off, &result.sizes[i]);
+        constexpr uint32_t minimum[] = {Smp2p::ItemBytes, Smp2p::ItemBytes, 32, 0x4000, 32};
+        for (unsigned i = 0; i < Count; ++i) {
+            auto &off = result.offsets[i];
+            rc = houji_smem_item_ro(&r, &result.part, ids[i], &off, &result.sizes[i]);
             if (rc == HoujiSmemMissing) continue;
             if (rc) return rc;
             result.present |= 1u << i;
             if (result.sizes[i] < minimum[i]) continue;
-            if (!i) {
+            if (i == In) {
                 rc = stable(r, off, result.inbound, Smp2p::ItemBytes / 4);
                 if (rc) return rc;
                 Smp2p check;
@@ -123,7 +172,7 @@ struct Survey {
                 if (!event.valid) continue;
                 result.hasSlave = event.hasSlave;
                 result.slave = event.value;
-            } else if (i == 2) {
+            } else if (i == Desc) {
                 uint32_t words[4];
                 rc = stable(r, off, words, 4);
                 if (rc) return rc;
@@ -131,7 +180,7 @@ struct Survey {
             }
             result.valid |= 1u << i;
         }
-        rc = houji_smem_same_header(&r, &part);
+        rc = houji_smem_same_header(&r, &result.part);
         if (!rc) *this = result;
         return rc;
     }

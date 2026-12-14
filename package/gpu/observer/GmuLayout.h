@@ -63,19 +63,19 @@ POSSIBILITY OF SUCH DAMAGE.
 namespace nx_gpu { namespace gmu {
 
 constexpr uint32_t FirmwareBytes = 78588, PageBytes = 4096;
-constexpr uint32_t HfiBytes = 0x12000, LogBytes = 0x10000, VrbBytes = 0x1000;
+constexpr uint32_t HfiBytes = 0x12000, LogBytes = 0x10000, VrbBytes = 0x1000, TraceBytes = 0x4000;
 constexpr unsigned BlockCount = 15, MetadataCount = 11;
-constexpr unsigned FirmwareExtents = 5, ExtentCount = FirmwareExtents + 3;
+constexpr unsigned FirmwareExtents = 5, CallerExtents = 4, ExtentCount = FirmwareExtents + CallerExtents;
 
 enum class Status { Ok, BadFirmware, BadDigest, BadGeometry, BadIova, Conflict, BadLayout, BadBuffer, Alias };
 enum class Region { Invalid, Itcm, Icache, Dtcm, Kernel, KernelExt };
-enum class Use { Firmware, Hfi, Log, Vrb };
+enum class Use { Firmware, Hfi, Log, Vrb, Trace };
 enum class Lifetime { Prealloc, Persistent, Caller };
 
 // The caller keeps the full input readable and immutable for each operation.
 // Layout retains offsets only. IOVAs enter at full width to detect truncation.
 struct Firmware { const uint8_t *data; size_t bytes; };
-struct Iovas { uint64_t hfi, log, vrb; };
+struct Iovas { uint64_t hfi, log, vrb, trace; };
 struct Block {
     uint32_t address, bytes, type, value, payloadOffset;
     Region region;
@@ -88,7 +88,7 @@ struct Extent {
 };
 struct Layout {
     Block blocks[BlockCount];     // File order. Zero bytes denotes a reservation of value bytes.
-    Extent extents[ExtentCount]; // GMU IOVA order, including HFI, log and VRB. No TCM backing.
+    Extent extents[ExtentCount]; // GMU IOVA order, including HFI, log, VRB and trace. No TCM backing.
     uint32_t externalBytes, tcmBytes; // Payload bytes, excluding headers and page padding.
 };
 
@@ -222,8 +222,10 @@ inline bool reservations(Layout &work) {
 
 inline Status place(Iovas io, Layout &work) {
     const struct { uint64_t iova; uint32_t bytes; Use use; } requests[] = {
-        {io.hfi, HfiBytes, Use::Hfi}, {io.log, LogBytes, Use::Log}, {io.vrb, VrbBytes, Use::Vrb}
+        {io.hfi, HfiBytes, Use::Hfi}, {io.log, LogBytes, Use::Log},
+        {io.vrb, VrbBytes, Use::Vrb}, {io.trace, TraceBytes, Use::Trace}
     };
+    static_assert(sizeof(requests) / sizeof(requests[0]) == CallerExtents, "GMU caller reservations");
     unsigned n = FirmwareExtents;
     for (const auto &r : requests) {
         if (r.iova > UINT32_MAX || (r.iova & (PageBytes - 1))) return Status::BadIova;
@@ -241,7 +243,7 @@ inline Status place(Iovas io, Layout &work) {
 
 } // namespace detail
 
-// Supply three disjoint 4 KiB aligned GMU IOVAs in Kernel or KernelExt.
+// Supply four disjoint 4 KiB aligned GMU IOVAs in Kernel or KernelExt.
 // Failure leaves out unchanged. Only consume it on Status::Ok. No allocation,
 // physical address, context selection, device I/O or firmware load.
 inline Status plan(Firmware fw, Iovas io, Layout &out) {

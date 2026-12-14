@@ -43,6 +43,7 @@ def check_handoff(blob):
     ipcc = nodes.get('/soc/qcom,ipcc@406000', {})
     handle = ipcc.get('phandle', b'')
     require(len(handle) == 4 and ipcc.get('reg') == struct.pack('>II', 0x406000, 0x1000), 'Bad IPCC')
+    check_power(nodes, dsp, handle)
     smp = nodes.get('/soc/qcom,smp2p-adsp', {})
     edge = nodes.get(remote + '/glink-edge', {})
     for route, signal in ((smp, 2), (edge, 0)):
@@ -58,6 +59,38 @@ def check_handoff(blob):
             pmic.get('qcom,protection-domain') == b'tms/servreg\0msm/adsp/charger_pd\0' and
             nodes.get('/soc/qcom,pmic_glink/qcom,battery_charger', {}).get('compatible') == b'qcom,battery-charger\0',
             'Unexpected PMIC GLINK endpoint')
+
+
+def check_power(nodes, dsp, ipcc):
+    """Follow the actual ABL phandles. Their numbers can vary across DTBs."""
+    def linked(node, prop, target, args=b''):
+        phandle = target.get('phandle', b'')
+        return len(phandle) == 4 and phandle not in (bytes(4), b'\xff' * 4) and node.get(prop) == phandle + args
+
+    aoss = nodes.get('/soc/power-controller@c300000', {})
+    require(aoss.get('compatible') == b'qcom,aoss-qmp\0' and
+            aoss.get('reg') == struct.pack('>II', 0xc300000, 0x400) and
+            aoss.get('mboxes') == ipcc + bytes(8) and linked(dsp, 'qcom,qmp', aoss) and
+            dsp.get('qcom,signal-aop') == b'', 'Unexpected ADSP AOSS route')
+    path = '/soc/rsc@17a00000'
+    rsc = nodes.get(path, {})
+    drv = path + '/drv@2'
+    require(rsc.get('compatible') == b'qcom,rpmh-rsc\0' and
+            rsc.get('reg-names') == b'drv-0\0drv-1\0drv-2\0' and
+            rsc.get('reg') == struct.pack('>6I', 0x17a00000, 65536, 0x17a10000, 65536, 0x17a20000, 65536) and
+            nodes.get(drv, {}).get('qcom,drv-id') == struct.pack('>I', 2) and
+            nodes.get(drv, {}).get('qcom,tcs-offset') == struct.pack('>I', 0xd00), 'Unexpected apps RSC DRV2')
+    clock = nodes.get(drv + '/clock-controller', {})
+    require(clock.get('compatible') == b'qcom,pineapple-rpmh-clk\0' and dsp.get('clock-names') == b'xo\0' and
+            linked(dsp, 'clocks', clock, bytes(4)), 'Unexpected ADSP XO clock')
+    for rail, output in [('cx', 's4'), ('mx', 'l2')]:
+        arc = drv + '/rpmh-regulator-l' + rail + 'lvl'
+        owner = nodes.get(arc, {})
+        supply = nodes.get(arc + '/regulator-pm-v6d-' + output + '-level', {})
+        require(owner.get('compatible') == b'qcom,rpmh-arc-regulator\0' and
+                owner.get('qcom,resource-name') == ('l' + rail + '.lvl\0').encode() and
+                linked(dsp, rail + '-supply', supply) and
+                dsp.get(rail + '-uV-uA') == struct.pack('>II', 0x180, 0), 'Unexpected ADSP proxy ' + rail)
 
 
 def check_service(data):

@@ -2,18 +2,19 @@
 // Stream hashes from the read-only firmware volume. Never map DSP memory.
 #pragma once
 #include "Nx769jModemReader.h"
+#include "Nx769jAdspStage.h"
 
 namespace nx_modem {
 // Both pinned MDT tails have the same v7 layout. Each program has a slot,
 // including the pure BSS programs and the terminal hash program.
 struct SplitAudit {
-    enum Status : unsigned { Ok, NotReady, Table, Directory, Chain, Metadata, Digest, Totals };
+    enum Status : unsigned { Ok, NotReady, Table, Directory, Chain, Metadata, Digest, Totals, Placement };
     static constexpr unsigned DigestBytes = 48, TableOffset = 0x120;
     unsigned image, program, files, bytes, hashed;
     FatFile pieces[NxAdspPrograms];
 
     template<class Sha384>
-    Status checkImage(Reader &reader, uint8_t *buffer, Sha384 &sha) {
+    Status checkImage(Reader &reader, uint8_t *buffer, Sha384 &sha, AdspStage *stage) {
         const bool dtb = image == 2;
         const uint8_t *metadata = dtb ? reader.dtbFile : reader.file;
         const uint32_t prefix = dtb ? NxAdspDtbHeaderBytes : NxAdspHeaderBytes;
@@ -44,18 +45,29 @@ struct SplitAudit {
         }
         for (program = 0; program < plan.count; ++program) {
             const auto &item = plan.items[program];
+            const bool terminal = program == plan.count - 1;
+            uint8_t *dst = nullptr;
+            if (stage && program && !terminal) {
+                dst = stage->segment(dtb, item);
+                if (!dst) return Placement;
+            }
             if (!item.file_size) continue;
             FatFile cursor = pieces[program];
-            const bool terminal = program == plan.count - 1;
             if (!terminal) sha.start();
             while (cursor.size) {
                 size_t used = 0;
-                if (fat_read_run(&reader.fat, &cursor, buffer, RunBytes, &used) || !used) return Chain;
+                const uint32_t remaining = cursor.size;
+                if (fat_read_run(&reader.fat, &cursor, buffer, RunBytes, &used) || !used ||
+                    used > remaining || remaining - used != cursor.size) return Chain;
                 if (!program || terminal) {
                     const uint8_t *reference = terminal ? hashes : metadata;
                     if (used != item.file_size || memcmp(buffer, reference, used)) return Metadata;
                 }
-                if (!terminal) sha.update(buffer, used);
+                if (dst) {
+                    memcpy(dst, buffer, used);
+                    sha.update(dst, used);
+                    dst += used;
+                } else if (!terminal) sha.update(buffer, used);
             }
             if (!terminal) {
                 uint8_t digest[DigestBytes];
@@ -71,8 +83,9 @@ struct SplitAudit {
 
     // A single pass per metadata acquisition. Retire the grant on every exit.
     template<class Sha384>
-    Status run(Reader &reader, uint8_t *buffer, size_t capacity, Sha384 &sha) {
+    Status run(Reader &reader, uint8_t *buffer, size_t capacity, Sha384 &sha, AdspStage *stage = nullptr) {
         image = program = files = bytes = hashed = 0;
+        if (stage && !stage->begin()) return Placement;
         if (!buffer || capacity < RunBytes || reader.streaming || reader.step != 6 ||
             (reader.matched != 1 && reader.matched != 2) || reader.reads > 256 || reader.calls > 2048)
             return NotReady;
@@ -81,7 +94,7 @@ struct SplitAudit {
         Status rc = Ok;
         // FULL_ADSP names FULL_ADSP_DTB as its preimage in uefipil.cfg.
         for (image = 2; image; --image) {
-            rc = checkImage(reader, buffer, sha);
+            rc = checkImage(reader, buffer, sha, stage);
             if (rc != Ok) break;
         }
         reader.streaming = false;
@@ -91,6 +104,7 @@ struct SplitAudit {
         image = program = 0;
         if (files != 58 || hashed != 56 || bytes != reader.loaded + reader.config +
             sizeof(reader.file) + sizeof(reader.dtbFile)) return Totals;
+        if (stage && !stage->finish(reader.loaded + reader.config, reader.zero)) return Placement;
         return Ok;
     }
 };

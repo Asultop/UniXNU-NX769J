@@ -27,6 +27,15 @@ struct GlinkCursors {
         return free > 24 ? free - 24 : 0;
     }
 
+    // Compare with the last AP publication. Only the peer may have drained
+    // TX or filled RX. With one reserved slot neither can lap the AP.
+    constexpr bool follows(const GlinkCursors &last, size_t txSize, size_t rxSize) const {
+        return valid(txSize, rxSize) && last.valid(txSize, rxSize) &&
+               txHead == last.txHead && rxTail == last.rxTail &&
+               used(uint32_t(txSize), txTail, txHead) <= used(uint32_t(txSize), last.txTail, txHead) &&
+               rxBytes(rxSize) >= last.rxBytes(rxSize);
+    }
+
 private:
     static constexpr bool fits(size_t bytes, uint32_t tail, uint32_t head) {
         return bytes >= 32 && bytes <= 0xffffffffu && tail < bytes && head < bytes &&

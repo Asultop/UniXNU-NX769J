@@ -66,10 +66,22 @@ public:
         return bm_.fresh(when.generation, when.ms);
     }
 
-    // Call at startup, after draining input, and on timer or TX space events.
-    Step poll(Stamp when, size_t room, Output &out) {
+    // Check the GET deadline even on a busy, blocked or partial RX stream.
+    // A timer alone must never send ahead of queued input.
+    Step timer(Stamp when, Output &out) {
         out = {};
         if (!current(when)) return Step::Stale;
+        if (up() && waiting_) {
+            const auto event = bm_.timeout(generation_, when.ms);
+            if (event != Battmgr::Result::Ignored) return result(event, out);
+        }
+        return Step::Idle;
+    }
+
+    // Call at startup, after draining input, and on timer or TX space events.
+    Step poll(Stamp when, size_t room, Output &out) {
+        const Step tick = timer(when, out);
+        if (tick != Step::Idle) return tick;
         if (phase_ == Phase::Start) {
             if (room < 8) return Step::Blocked;
             command(out, glink::Version, 1, features_);
@@ -77,10 +89,6 @@ public:
             return Step::Progress;
         }
         if (!up()) return Step::Idle;
-        if (waiting_) {
-            const auto event = bm_.timeout(generation_, when.ms);
-            if (event != Battmgr::Result::Ignored) return result(event, out);
-        }
         // A non-reusable DONE frees a local slot for a new INTENT.
         unsigned count = 0;
         for (const auto &s : local_) if (!s.advertised) ++count;

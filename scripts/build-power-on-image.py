@@ -385,6 +385,12 @@ def check_early_console(kernel, loader, arguments, root=None):
                                                      b'NX769J BAT boot rc=', b'nx769j-bcl\0')),
                 'BCL requires the supervised governor, SPMI keys and a guarded GPU mode')
     split = [a for a in arguments if a.partition('=')[0] == 'nx769j-split-ro']
+    stage = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-stage']
+    if stage:
+        require(stage == ['nx769j-adsp-stage=1'] and split == ['nx769j-split-ro=1'] and
+                all(marker in kernel for marker in (b'nx769j-adsp-stage\0', b'NX769J ADSP stage alloc=',
+                                                     b'NX769J ADSP proxy ', b'NX769J ADSP aoss ')),
+                'ADSP staging requires split verification and the read-only power survey')
     if split:
         require(split == ['nx769j-split-ro=1'] and modem == ['nx769j-modem-ro=1'] and
                 all(marker in kernel for marker in (b'nx769j-split-ro\0', b'NX769J ADSP split status=',

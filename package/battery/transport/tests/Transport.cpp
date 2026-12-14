@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../Transport.h"
+#include "MappedEdge.h"
 #include <cassert>
 #include <cstring>
 #include <initializer_list>
@@ -396,7 +397,210 @@ static void frameBoundaries() {
     assert(p.input(16) == Step::Corrupt && !p.t.up());
 }
 
+struct Edge : MappedEdge {
+    using MappedEdge::MappedEdge;
+    GlinkAdapter link;
+    Stamp time{4, 20};
+    Result event{};
+
+    Step step() { return link.service(time, event); }
+    void push(std::initializer_list<uint32_t> words) {
+        assert(!(words.size() & 1));
+        for (auto word : words) {
+            rx[d[3] / 4] = word;
+            d[3] = (d[3] + 4) % RxSize;
+            assert(d[3] != d[2]);
+        }
+    }
+    void start() {
+        assert(link.bind(time.generation, owner()) && !kicks);
+        assert(step() == Step::Idle && !d[1]);
+        in[9] = 2;
+        assert(step() == Step::Progress && kicks == 1 && bellHead == 8 && !bellTail);
+        assert(tx[0] == Peer::AP && tx[1] == 1);
+    }
+    void get() {
+        start();
+        push({Peer::AP | 1, 1});
+        assert(step() == Step::Progress && kicks == 1);
+        push({Peer::DSP | 2, 19, 0, 0, 0, 0, 0, 0});
+        std::memcpy(rx + 4, "PMIC_RTR_ADSP_APPS", 19);
+        assert(step() == Step::Progress && kicks == 2);
+        push({Peer::AP | 4, 0, Peer::DSP | 5, 1, 256, 73});
+        assert(step() == Step::Progress && link.up());
+        assert(step() == Step::Progress && step() == Step::Progress); // peer and local offers
+        assert(step() == Step::Progress && bellHead == 160 && tx[30] == (Peer::AP | 9));
+        assert(tx[31] == 73 && tx[34] == 0x800a && tx[36] == 0x30 && tx[38] == 4);
+    }
+};
+
+static void adapterGates() {
+    Edge e(false);
+    auto o = e.owner();
+    o.doorbell = nullptr;
+    assert(!e.link.bind(4, o));
+    o = e.owner(); o.owns = nullptr;
+    assert(!e.link.bind(4, o));
+    o = e.owner(); o.bytes -= 4;
+    assert(!e.link.bind(4, o));
+    o = e.owner(); o.smem = nullptr;
+    assert(!e.link.bind(4, o));
+    o = e.owner();
+    assert(!e.link.bind(0, o));
+    e.revokeAt = 1;
+    assert(!e.link.bind(4, o));
+    const auto extent = e.part[3];
+    e.part[3] = 96 + e.TxSize; // RAM33, mask 0xc
+    assert(!e.link.bind(4, o));
+    e.part[3] = extent;
+    e.part[1] = e.mem[e.Table / 4 + 11] = 3u << 16;
+    assert(!e.link.bind(4, o)); // a different remote host
+    e.part[1] = e.mem[e.Table / 4 + 11] = 2u << 16;
+    e.in[9] = 2; // first high or inherited queue cannot bootstrap
+    assert(!e.link.bind(4, o));
+    e.in[9] = 0;
+    e.d[1] = 8;
+    assert(!e.link.bind(4, o) && e.d[1] == 8);
+    e.d[1] = 0;
+    assert(e.link.bind(4, o) && !e.link.bind(5, o));
+    e.in[9] = 2;
+    assert(e.step() == Step::Idle && !e.kicks && !e.d[1] && !e.tx[0]);
+    e.addRx();
+    assert(e.step() == Step::Progress && e.kicks == 1 && e.d[1] == 8);
+    assert(e.link.service({3, 21}, e.event) == Step::Stale);
+    assert(e.link.service({4, 19}, e.event) == Step::Stale);
+    e.link.disconnect(3);
+    assert(e.link.bound() && e.step() == Step::Idle);
+    e.d[0] = 8;
+    e.in[4] = 1;
+    assert(e.step() == Step::Reconnect && !e.link.bound() && e.kicks == 1);
+    e.in[9] = 0;
+    assert(!e.link.bind(4, o) && e.link.bind(5, o));
+    e.time = {5, 0};
+    e.in[9] = 2;
+    assert(e.step() == Step::Progress && e.d[1] == 16);
+    e.in[9] = 0;
+    assert(e.step() == Step::Reconnect && !e.link.bound());
+}
+
+static void adapterWrap() {
+    Edge e;
+    e.d[0] = e.d[1] = e.TxSize - 24;
+    e.d[2] = e.d[3] = e.RxSize - 16;
+    e.d[4] = 0xabcdef01;
+    assert(e.link.bind(4, e.owner()) && e.d[1] == e.TxSize - 24 && e.d[2] == e.RxSize - 16);
+    e.in[9] = 2;
+    assert(e.step() == Step::Progress && e.bellHead == e.TxSize - 16);
+    e.push({Peer::AP | 1, 1});
+    assert(e.step() == Step::Progress && e.kicks == 1 && e.d[2] == e.RxSize - 8);
+    e.push({Peer::DSP | 2, 19});
+    assert(e.step() == Step::Partial && e.d[2] == e.RxSize - 8 && e.kicks == 1);
+    e.push({0, 0, 0, 0, 0, 0});
+    std::memcpy(e.rx, "PMIC_RTR_ADSP_APPS", 19);
+    assert(e.step() == Step::Progress && e.bellHead == 24 && e.bellTail == 24 && e.kicks == 2);
+    assert(e.tx[e.TxSize / 4 - 4] == (Peer::DSP | 4) && e.tx[e.TxSize / 4 - 2] == (Peer::AP | 2));
+    assert(!std::memcmp(e.tx, "PMIC_RTR_ADSP_APPS", 19));
+    e.push({13, 0});
+    assert(e.step() == Step::Progress && e.bellTail == 32 && e.bellHead == 24 && e.kicks == 3);
+    assert(e.d[0] == e.TxSize - 24 && e.d[3] == 32 && e.d[4] == 0xabcdef01);
+    e.push({Peer::DSP | 3, 0});
+    assert(e.step() == Step::Reconnect && !e.link.bound() && e.bellTail == 40 && e.bellHead == 40);
+    assert(e.tx[6] == (Peer::DSP | 11) && e.tx[8] == (Peer::AP | 3) && e.kicks == 4);
+}
+
+static void adapterBackpressure() {
+    Edge e;
+    e.start();
+    for (unsigned at = 8; at < e.TxSize - 24; at += 8) {
+        e.push({Peer::AP, 1});
+        assert(e.step() == Step::Progress && e.d[1] == at + 8);
+    }
+    const auto tail = e.d[2], kicks = e.kicks;
+    e.push({Peer::AP, 1});
+    assert(e.step() == Step::Blocked && e.d[1] == e.TxSize - 24 && e.d[2] == tail && e.kicks == kicks);
+    e.d[0] = 8;
+    assert(e.step() == Step::Progress && e.d[2] == e.d[3] && e.kicks == kicks + 1);
+}
+
+static void adapterLargeRx() {
+    Edge e;
+    constexpr unsigned size = 0x8000;
+    e.item(e.Rx, 480, size);
+    e.part[3] = e.Rx + size - e.Part;
+    e.d[3] = 8;
+    assert(!e.link.bind(4, e.owner()) && !e.d[2] && !e.kicks);
+    e.d[2] = e.d[3] = size - 8;
+    assert(e.link.bind(4, e.owner()));
+    e.in[9] = 2;
+    assert(e.step() == Step::Progress);
+    // A complete maximum offer wraps. The next command is outside the
+    // scratch prefix and must remain queued until the next service call.
+    e.rx[size / 4 - 2] = Peer::DSP | 5;
+    e.rx[size / 4 - 1] = 48;
+    e.rx[96] = 13;
+    e.d[3] = 392;
+    assert(e.step() == Step::Progress && e.d[2] == 384 && e.kicks == 1);
+    assert(e.step() == Step::Progress && e.bellTail == 392 && e.kicks == 2);
+    e.rx[98] = Peer::DSP | 5;
+    e.rx[99] = 49;
+    e.d[3] += 8;
+    assert(e.step() == Step::Corrupt && !e.link.bound() && e.d[2] == 392);
+}
+
+static void adapterFailures() {
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        Edge e;
+        e.start();
+        e.push({Peer::AP, 1});
+        switch (mode) {
+        case 0: e.d[1] = 16; break; // foreign AP writer
+        case 1: e.d[2] = 8; break;  // foreign AP reader
+        case 2: e.d[0] = 16; break; // peer advanced past our head
+        case 3: e.d[3] = 7; break;
+        case 4: e.in[9] = 10; break;
+        case 5: e.revokeAt = e.checks + 2; break; // between decode and publication
+        case 6: e.part[3] -= 16 + e.RxSize; break;
+        case 7: e.rx[-2] = 8; break; // valid but resized RX item
+        }
+        const auto head = e.d[1], tail = e.d[2];
+        assert(e.step() == Step::Reconnect && !e.link.bound() && !e.link.up());
+        assert(e.d[1] == head && e.d[2] == tail && !e.tx[2] && e.kicks == 1);
+        assert(e.step() == Step::Stale && !e.link.bind(4, e.owner()));
+    }
+    {
+        Edge e;
+        e.start();
+        e.push({0xffff, 0});
+        assert(e.step() == Step::Corrupt && !e.link.bound() && !e.d[2] && e.kicks == 1);
+    }
+    {
+        Edge e;
+        e.get();
+        e.deliver = false;
+        e.push({Peer::DSP | 9, 1, 24, 0, 0x800a, 1, 0x30, 4, 7900, 0});
+        assert(e.step() == Step::Reconnect && !e.link.bound() && e.event == Result::Ignored);
+        assert(e.bellHead == 168 && e.d[1] == 168 && e.bellTail == e.d[2] && e.d[2] == e.d[3]);
+        assert(e.step() == Step::Stale && !e.link.refresh(4) && !e.link.fresh(e.time));
+    }
+    {
+        Edge e;
+        e.get();
+        const auto tail = e.d[2];
+        e.push({Peer::DSP | 9, 1});
+        e.time.ms += Battmgr::TimeoutMs - 1;
+        assert(e.step() == Step::Partial && e.link.up());
+        ++e.time.ms;
+        assert(e.step() == Step::Reconnect && e.event == Result::Reconnect && !e.link.bound());
+        assert(e.d[2] == tail && e.d[1] == 160);
+    }
+}
+
 int main() {
+    adapterGates();
+    adapterWrap();
+    adapterBackpressure();
+    adapterLargeRx();
+    adapterFailures();
     cycle();
     creditsAndTimeouts();
     wrapAndFragments();

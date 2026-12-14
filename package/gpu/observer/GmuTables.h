@@ -36,7 +36,7 @@ constexpr uint64_t TableMair = 0xff44; // AttrIndx 0 Normal NC, 1 Normal WB/WA.
 constexpr size_t BackingPages = StageBytes / PageBytes;
 constexpr size_t TablePages = 6; // One L1, two L2, three L3.
 constexpr size_t TableBytes = TablePages * PageBytes;
-static_assert(PageBytes == 4096 && StageBytes == 139 * PageBytes, "70900 stage geometry");
+static_assert(PageBytes == 4096 && StageBytes == 143 * PageBytes, "70900 stage geometry");
 
 // One physical byte address per 4 KiB in CPU buffer order, including on
 // hosts with larger pages. tables[0] is the root. No contiguity is assumed.
@@ -77,7 +77,7 @@ inline bool tableStage(const Stage &s) {
         if (isTcm(b.region)) expected.tcmBytes += b.bytes;
         else expected.externalBytes += b.bytes;
     }
-    constexpr Iovas io = {0x60002000, 0x60014000, 0x60024000};
+    constexpr Iovas io = {0x60002000, 0x60014000, 0x60024000, 0x60025000};
     if (offset != FirmwareBytes || !reservations(expected) || place(io, expected) != Status::Ok ||
         !sameLayout(expected, s.layout)) return false;
     size_t used = 0;

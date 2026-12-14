@@ -296,6 +296,13 @@ class DiagnosticTests(unittest.TestCase):
         split = modem + ['nx769j-split-ro=1']
         audited = reader + b'nx769j-split-ro\0NX769J ADSP split status=\0NX769J ADSP plan status=\0NX769J ADSP link n=\0'
         boot.check_early_console(audited, paired, split, root)
+        stage = ['nx769j-adsp-stage=1']
+        staged = audited + b'nx769j-adsp-stage\0NX769J ADSP stage alloc=\0NX769J ADSP proxy \0NX769J ADSP aoss \0'
+        boot.check_early_console(staged, paired, split + stage, root)
+        for img, invalid in ((staged, modem + stage), (staged, split + stage * 2), (audited, split + stage),
+                          (staged, split + ['nx769j-adsp-stage=0'])):
+            with self.assertRaisesRegex(ValueError, 'ADSP staging'):
+                boot.check_early_console(img, paired, invalid, root)
         for bad in (split + ['nx769j-split-ro=1'], gpu + ['nx769j-split-ro=1'], modem + ['nx769j-split-ro=2']):
             with self.assertRaisesRegex(ValueError, 'ADSP split'):
                 boot.check_early_console(audited, paired, bad, root)
