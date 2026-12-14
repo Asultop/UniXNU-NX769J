@@ -30,6 +30,12 @@ without a new copy. A missing gauge or GPU trace is not a failed hardware test.
 ram07 and ram08 each returned two complete previews. They show a white Apple logo with
 horizontal gaps on black. No later UI or physical panel result was verified.
 
+On ram09 the batch page-attribute update also synchronized dirty cache lines
+when leaving write-back memory for a non-RT mode. With the same capture
+code, all three GOP previews showed an intact white logo, with identical
+RGB565 bytes across three independent copies. This does not establish that
+the lock screen appeared or that the hardware display engine scanned out.
+
 ## 20F66 full-frame capture
 
 The panel path is verified end to end on the 20F66 build. Boot image `c3cc4266` (boot_a readback matched the written image) boots the diagnostic kernel through the Apple logo into the iOS lock screen, and three capture runs returned 26 frames of 8,303,040 validated bytes each. The frames show the kernel console, the Apple logo on black and the lock-screen wallpaper, so the panel, the display copy workloop and the CDC transfer are all confirmed on hardware. Lock-screen input and GPU composition are still separate work.

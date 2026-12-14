@@ -3,7 +3,9 @@ Use Normal memory for D94AP real-time surfaces on the NX769J.
 Adapted from UniXNU-sheng 639d6a0, zzzz-sheng-ipados27-bringup.patch.
 The EFI allocation can be above the first DRAM window. A managed page is
 still RAM. Keep the Device attributes for non-DRAM I/O and leave all
-other memory modes, permissions and translation granules alone.
+other memory modes, permissions and translation granules alone. Match
+single-page cache maintenance in the batch path for non-RT transitions.
+XNU already has a separate cache pass for pages entering RT.
 
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
@@ -27,6 +29,23 @@ other memory modes, permissions and translation granules alone.
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
+@@ -11015,9 +11017,16 @@ pmap_batch_set_cache_attributes_internal(
+ 			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
+ 				rt_cache_flush_pass_needed = true;
+ 			}
+ 
+ 			pvh_unlock(pai);
+ 
++			/* A stale write-back zero fill can overwrite later non-cacheable
++			 * IOSurface stores. Use the single-page helper outside the PV lock.
++			 * The RT case already has its own pass after the TLB flush. */
++			if (wimg_bits_new != wimg_bits_prev && wimg_bits_new != VM_WIMG_RT) {
++				pmap_sync_wimg(pn, wimg_bits_prev, wimg_bits_new);
++			}
++
+ 			page_index++;
+ 
+ #if XNU_MONITOR
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
 @@ -1829,7 +1829,8 @@
