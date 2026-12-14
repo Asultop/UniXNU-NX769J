@@ -19,6 +19,7 @@ import zlib
 
 from pyfatfs.PyFatFS import PyFatFS
 import fdt
+import nx769j_adsp
 
 ROOT = Path(__file__).resolve().parents[1]
 REC = runpy.run_path(str(ROOT / 'scripts/build-recovery-menu-image.py'))
@@ -259,6 +260,14 @@ def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
     probe = [a for a in arguments if a.partition('=')[0] == 'nx769j-opp-ro']
     control = [a for a in arguments if a.partition('=')[0] == 'nx769j-epss']
+    survey = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-ro']
+    if survey:
+        needed = (*OBSERVER_SMP, 'nx769j-cdc-early=1', 'nx769j-cdc-wd=1', 'nx769j-fb=1',
+                  'nx769j-ufs-ro=1', 'sheng-data-persist=0', 'data-persist=0', 'offline-legacy-cpu-present=1')
+        require(survey == ['nx769j-adsp-ro=1'] and all(
+            [a for a in arguments if a.partition('=')[0] == flag.partition('=')[0]] == [flag] for flag in needed
+        ) and all(marker in kernel for marker in (b'NX769J ADSP smem rc=', b'NX769J ADSP cmd-db ok=')),
+                'ADSP survey requires the supervised RAM image and sparse readers')
     if control:
         required = (*OBSERVER_SMP, 'nx769j-cdc-early=1', 'nx769j-fb=1', 'offline-legacy-cpu-present=1',
                     'nx769j-cdc-wd=1', 'data-persist=0', 'sheng-data-persist=0', 'nx769j-ufs-ro=1')
@@ -410,6 +419,9 @@ def large_fat(args, dest, loader):
         check_kernel(kernel, record, profile)
         root = check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']), has_data)
         check_early_console(kernel, loader, spec['kernel_args'], root)
+        if 'nx769j-adsp-ro=1' in spec['kernel_args']:
+            require(has_data, 'ADSP survey needs a RAM Data seed')
+            nx769j_adsp.check_handoff(args.abl_fdt.read_bytes())
         require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
         if has_data:
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])

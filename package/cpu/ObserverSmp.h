@@ -3,6 +3,7 @@
 #pragma once
 #include <stdint.h>
 
+extern void nx769j_adsp_survey(void);
 extern void nx769j_opp_tick(unsigned ready);
 extern void nx769j_opp_report(unsigned ready, unsigned active);
 extern unsigned int processor_count;
@@ -17,7 +18,7 @@ extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
 static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsigned control)
 {
     static uint32_t timers[7], ipis[7];
-    static unsigned last_state, reported;
+    static unsigned last_state, reported, surveyed;
     static unsigned timer_mask, ipi_mask, seen_timers, seen_ipis;
     unsigned ready = 0;
     for (unsigned i = 0; i < 7; ++i) {
@@ -57,4 +58,10 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
     nx769j_opp_report(complete, seen_timers == 0x7f && seen_ipis == 0x7f);
     timer_mask = ipi_mask = 0;
     if (control) nx769j_opp_tick(complete);
+    if (complete && !surveyed) {
+        surveyed = 1;
+        unsigned opt = 0;
+        if (PE_parse_boot_argn("nx769j-adsp-ro", &opt, sizeof(opt)) && opt == 1)
+            nx769j_adsp_survey();
+    }
 }

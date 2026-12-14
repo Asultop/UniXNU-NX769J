@@ -362,6 +362,8 @@ compile_cpp(preview, OUT / 'GopPreview.o')
 # link the 20F66 governor or its ApplePMGR adapters into the D94AP fileset.
 opp = ROOT / 'kits/nx769j/cpu/ObserverEpss.cpp'
 compile_cpp(opp, OUT / 'ObserverEpss.o')
+adsp = ROOT / 'kits/nx769j/battery/adsp'
+compile_cpp(adsp / 'Survey.cpp', OUT / 'AdspSurvey.o')
 
 touch = ROOT / 'kits/nx769j/touch'
 touch_sources = [touch / 'GoodixBus.cpp', touch / 'GoodixTouch.cpp']
@@ -425,9 +427,9 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
-     OUT / 'ObserverEpss.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
+     OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
-sources = [original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
+sources = [adsp / 'Survey.cpp', *sorted(adsp.glob('*.h')), original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
            opp, opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 

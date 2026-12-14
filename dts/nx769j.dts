@@ -52,6 +52,27 @@
         #size-cells = <2>;
         ranges;
 
+        // The vendor FDT, Android handoff and UEFI reserve the same ranges.
+        // Only cmd-db and SMEM metadata are read during the D94AP survey.
+        cmd_db: cmd-db@81c60000 {
+            compatible = "qcom,cmd-db";
+            reg = <0 0x81c60000 0 0x20000>;
+            no-map;
+        };
+        smem: smem@81d00000 {
+            compatible = "qcom,smem";
+            reg = <0 0x81d00000 0 0x200000>;
+            no-map;
+        };
+        adsp_dtb: adsp-dtb@9de80000 {
+            reg = <0 0x9de80000 0 0x80000>;
+            no-map;
+        };
+        adsp_fw: adsp@9df00000 {
+            reg = <0 0x9df00000 0 0x4080000>;
+            no-map;
+        };
+
         splash_region: framebuffer@e3940000 {
             label = "cont_splash_region";
             reg = <0 0xe3940000 0 0x2b00000>;

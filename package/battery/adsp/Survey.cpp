@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <IOKit/IOLib.h>
+#include <mach/vm_prot.h>
+#include "Survey.h"
+#include "CmdDb.h"
+
+extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
+extern "C" void nx769j_adsp_survey(void);
+
+namespace {
+int readWord(void *ctx, uint32_t off, uint32_t *value) {
+    *value = static_cast<const volatile uint32_t *>(ctx)[off / 4];
+    __asm__ volatile("dmb oshld" ::: "memory");
+    return 1;
+}
+} // namespace
+
+// Called once by the supervised SMP thread, outside the CDC and display paths.
+extern "C" void nx769j_adsp_survey(void) {
+    using namespace nx769j_power;
+    void *base = reinterpret_cast<void *>(ml_io_map_with_prot(SmemBase, SmemSize, VM_PROT_READ));
+    printf("NX769J ADSP survey smem=%u\n", unsigned(base != nullptr));
+    HoujiSmemReader reader = {readWord, base, SmemSize, 0, 8192, 0, 0};
+    Survey survey = {};
+    const int rc = base ? survey.scan(reader) : HoujiSmemReadFailed;
+    printf("NX769J ADSP smem rc=%d reads=%u last=0x%x items=0x%x valid=0x%x slave=%u state=0x%x\n",
+           rc, reader.reads, reader.last_offset, survey.present, survey.valid, unsigned(survey.hasSlave), survey.slave);
+    printf("NX769J ADSP sizes in=%u out=%u desc=%u tx=%u rx=%u\n",
+           survey.sizes[0], survey.sizes[1], survey.sizes[2], survey.sizes[3], survey.sizes[4]);
+    auto db = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(CmdDbBase, CmdDbSize, VM_PROT_READ));
+    CmdDb words = {db, 0};
+    Resource cx = {}, mx = {}, xo = {};
+    const bool ok = words.find("lcx.lvl\0", 3, cx) && words.find("lmx.lvl\0", 3, mx) &&
+                    words.find("xo.lvl\0\0", 3, xo);
+    printf("NX769J ADSP cmd-db ok=%u reads=%u lcx=%u lmx=%u xo=%u\n",
+           unsigned(ok), words.reads, cx.count, mx.count, xo.count);
+}

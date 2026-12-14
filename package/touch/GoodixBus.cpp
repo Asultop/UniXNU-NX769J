@@ -9,6 +9,8 @@
 // TCS, voltage/mode/enable with completion) after checking the command DB entry. Both were verified on the device:
 // rpmh "ok", Berlin handshake ok, version block "BERLIN" / patch 9916R.
 #include "GoodixBus.h"
+#include "../battery/adsp/CmdDb.h"
+#include <mach/vm_prot.h>
 
 #include <stdarg.h>
 #include <string.h>
@@ -16,12 +18,12 @@
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 }
 
 namespace nx769j_touch {
 namespace {
 constexpr uint64_t kTlmm = 0xf100000, kTlmmSize = 0xb0000;
-constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;   // reserved-memory aop_cmd_db_region
 constexpr uint64_t kRscDrv2 = 0x17a20000, kRscSize = 0x10000;   // apps_rsc drv-2 (HLOS)
 constexpr uint32_t kTcsOffset = 0xd00;                          // qcom,tcs-offset
 constexpr unsigned kActiveTcs = 3;                              // tcs-config: ACTIVE 3 first, so TCS 0..2
@@ -57,56 +59,20 @@ uint8_t xfer_byte(uint8_t out)
 	return in;
 }
 
-// Command DB (cmd-db.c layout): version, magic 0x0c0330db, 8 slave headers of 16 bytes, checksum, reserved, then data at
-// 144. Entry headers are 24 bytes: id[8], priority[2], addr, len, offset. Returns the ldob14 address or 0.
-uint32_t find_ldob14(const uint8_t *copy)
-{
-	if (le32(copy + 4) != 0x0c0330db) {
-		line("cmddb: bad magic 0x%08x", le32(copy + 4));
-		return 0;
-	}
-	uint32_t found = 0, hits = 0, slave = 0;
-	for (unsigned h = 0; h < 8; h++) {
-		const uint8_t *r = copy + 8 + 16 * h;
-		unsigned id = le16(r), count = le16(r + 6);
-		if (!id) {
-			break;
-		}
-		size_t start = 144u + le16(r + 2);
-		if (start + (size_t)count * 24 > kCmdDbSize) {
-			line("cmddb: slave %u table out of range", id);
-			return 0;
-		}
-		for (unsigned e = 0; e < count; e++) {
-			const uint8_t *ent = copy + start + 24 * e;
-			if (!memcmp(ent, "ldob14\0\0", 8)) {
-				found = le32(ent + 16);
-				slave = id;
-				hits++;
-			}
-		}
-	}
-	if (hits != 1 || slave != kVrmSlave || ((found >> 16) & 7) != kVrmSlave || (found & 3)) {
-		line("cmddb: ldob14 0x%05x slave %u hits %u not trusted, no vote", found, slave, hits);
-		return 0;
-	}
-	return found;
-}
-
+// Only look up ldob14. Preserve the single VRM match and address checks.
 uint32_t cmd_db_ldob14()
 {
-	const volatile uint32_t *db = map(kCmdDb, kCmdDbSize);
-	if (!db) return 0;
-	// A static 128 KiB copy would collide with the retained D94AP __DATA.
-	auto copy = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
-	if (!copy) return 0;
-	for (size_t i = 0; i < kCmdDbSize; i += 4) {
-		uint32_t word = db[i / 4];
-		memcpy(copy + i, &word, 4);
+	using namespace nx769j_power;
+	auto base = reinterpret_cast<const volatile uint32_t *>(
+	    ml_io_map_with_prot(CmdDbBase, CmdDbSize, VM_PROT_READ));
+	CmdDb db = {base, 0};
+	Resource resource = {};
+	if (!db.find("ldob14\0\0", kVrmSlave, resource) || (resource.address & 3)) {
+		line("cmddb: ldob14 invalid after %u reads, no vote", db.reads);
+		return 0;
 	}
-	uint32_t resource = find_ldob14(copy);
-	IOFreeData(copy, kCmdDbSize);
-	return resource;
+	line("cmddb: ldob14 0x%05x reads=%u", resource.address, db.reads);
+	return resource.address;
 }
 
 // apps RSC DRV2 register layout (rpmh-rsc.c): v3 moved the per-TCS registers.

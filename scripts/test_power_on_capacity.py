@@ -188,6 +188,14 @@ class DiagnosticTests(unittest.TestCase):
         governor = smp + flags[1:] + ['nx769j-epss=1', 'data-persist=0', 'sheng-data-persist=0', 'nx769j-ufs-ro=1']
         bounded = probe + b'NX769J DVFS n=\0NX769J DVFS stop\0'
         boot.check_early_console(bounded, paired, governor, root)
+        survey = governor + ['nx769j-adsp-ro=1']
+        power = bounded + b'NX769J ADSP smem rc=\0NX769J ADSP cmd-db ok=\0'
+        boot.check_early_console(power, paired, survey, root)
+        for bad in (survey + ['nx769j-adsp-ro=1'], survey + ['data-persist=1'], survey[:-2] + survey[-1:]):
+            with self.assertRaisesRegex(ValueError, 'ADSP survey'):
+                boot.check_early_console(power, paired, bad, root)
+        with self.assertRaisesRegex(ValueError, 'ADSP survey'):
+            boot.check_early_console(bounded, paired, survey, root)
         with self.assertRaisesRegex(ValueError, 'Missing bounded EPSS'):
             boot.check_early_console(probe, paired, governor, root)
         for bad in (governor[:-1], governor + flags[:1], governor + ['nx769j-epss=1'],

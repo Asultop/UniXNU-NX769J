@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Check NX769J modem FAT split images and the Android handoff. Read only."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+import fdt
+
+REGIONS = {
+    'cmd-db': ('aop_cmd_db_region@81c60000', 0x81c60000, 0x20000),
+    'smem': ('smem_region@81d00000', 0x81d00000, 0x200000),
+    'adsp_dtb': ('q6_adsp_dtb_region@9de80000', 0x9de80000, 0x80000),
+    'adsp': ('adspslpi_region@9df00000', 0x9df00000, 0x4080000),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def check_handoff(blob):
+    require(len(blob) >= 40 and struct.unpack_from('>I', blob)[0] == fdt.DTB_MAGIC,
+            'Expected an Android ABL device tree')
+    nodes = dict(fdt.walk(blob))
+    handles = {}
+    for region, (name, address, length) in REGIONS.items():
+        props = nodes.get('/reserved-memory/' + name, {})
+        require(props.get('reg') == struct.pack('>QQ', address, length) and props.get('no-map') == b'',
+                f'Unexpected NX769J {region} reservation')
+        handles[region] = props.get('phandle', b'')
+    remote = '/soc/remoteproc-adsp@03000000'
+    dsp = nodes.get(remote, {})
+    require(dsp.get('compatible') == b'qcom,pineapple-adsp-pas\0' and
+            dsp.get('status', b'ok') in (b'ok\0', b'okay\0', b'ok') and
+            all(len(handles[k]) == 4 for k in ('adsp', 'adsp_dtb')) and
+            dsp.get('memory-region') == handles['adsp'] + handles['adsp_dtb'],
+            'Unexpected ADSP firmware and DTB order')
+    ipcc = nodes.get('/soc/qcom,ipcc@406000', {})
+    handle = ipcc.get('phandle', b'')
+    require(len(handle) == 4 and ipcc.get('reg') == struct.pack('>II', 0x406000, 0x1000), 'Bad IPCC')
+    smp = nodes.get('/soc/qcom,smp2p-adsp', {})
+    edge = nodes.get(remote + '/glink-edge', {})
+    for route, signal in ((smp, 2), (edge, 0)):
+        require(route.get('qcom,remote-pid') == struct.pack('>I', 2) and
+                route.get('mboxes') == handle + struct.pack('>II', 3, signal), 'Bad ADSP mailbox')
+    require(smp.get('qcom,local-pid') == bytes(4) and smp.get('qcom,smem') == struct.pack('>II', 443, 429),
+            'Unexpected SMP2P endpoint')
+    pmic = nodes.get('/soc/qcom,pmic_glink', {})
+    channel = b'PMIC_RTR_ADSP_APPS\0'
+    require(edge.get('transport') == b'smem\0' and edge.get('qcom,glink-label') == b'lpass\0' and
+            nodes.get(remote + '/glink-edge/qcom,pmic_glink_rpmsg', {}).get('qcom,glink-channels') == channel and
+            pmic.get('qcom,pmic-glink-channel') == channel and
+            pmic.get('qcom,protection-domain') == b'tms/servreg\0msm/adsp/charger_pd\0' and
+            nodes.get('/soc/qcom,pmic_glink/qcom,battery_charger', {}).get('compatible') == b'qcom,battery-charger\0',
+            'Unexpected PMIC GLINK endpoint')
+
+
+def check_service(data):
+    service = json.loads(data)
+    require(service.get('sr_domain') == dict(soc='msm', domain='adsp', subdomain='charger_pd', qmi_instance_id=74)
+            and any(s.get('provider') == 'tms' and s.get('service') == 'servreg'
+                    for s in service.get('sr_service', [])), 'Unexpected battmgr service registration')
+
+
+def check_split(stem, read):
+    """Check all PT_LOAD extents including BSS and identify this particular split set."""
+    _, base, length = REGIONS[stem]
+    header = read(stem + '.b00', 8192)
+    mdt = read(stem + '.mdt', 65536)
+    require(len(header) >= 52 and header[:7] == b'\x7fELF\x01\x01\x01', f'{stem}: expected ELF32 LE')
+    offset, = struct.unpack_from('<I', header, 28)
+    stride, count = struct.unpack_from('<HH', header, 42)
+    require(offset == 52 and stride == 32 and 3 <= count <= 100 and len(header) == offset + count * stride,
+            f'{stem}: inconsistent program header table')
+    digest = hashlib.sha256(header)
+    high, loads, copied, zeroed = base, 0, 0, 0
+    for i in range(count):
+        kind, _, _, pa, size, memory, flags, _ = struct.unpack_from('<8I', header, offset + stride * i)
+        name = f'{stem}.b{i:02d}'
+        if i == 0:
+            require(kind == 0 and size == len(header) and flags == 0x07000000, f'{name}: bad header segment')
+            continue
+        if i == count - 1:
+            require(kind == 0 and flags == 0x02000000 and 0 < size <= 65536, f'{name}: missing hash segment')
+            tail = read(name, size)
+            require(len(tail) == size and mdt == header + tail, f'{name}: MDT metadata mismatch')
+            digest.update(tail)
+            continue
+        require(kind == 1 and size <= memory and memory and high <= pa and pa + memory <= base + length and
+                (loads or pa == base), f'{name}: invalid or overlapping load range')
+        if size:
+            data = read(name, size)
+            require(len(data) == size, f'{name}: segment size mismatch')
+            digest.update(data)
+        high = pa + memory
+        loads += 1
+        copied += size
+        zeroed += memory - size
+    if stem == 'adsp':
+        require(high == base + length, 'ADSP does not match the NX769J reservation')
+    return dict(start=hex(base), end=hex(high), segments=loads, file_bytes=copied, zero_fill=zeroed,
+                split_sha256=digest.hexdigest(), mdt_sha256=hashlib.sha256(mdt).hexdigest())
+
+
+def inspect(path):
+    from pyfatfs.PyFatFS import PyFatFS
+    with path.open('rb') as fp:
+        sha = hashlib.file_digest(fp, 'sha256').hexdigest()
+    with PyFatFS(str(path), read_only=True) as fs:
+        def read(name, maximum):
+            path = '/image/' + name
+            require(fs.getsize(path) <= maximum, f'{name}: file exceeds limit')
+            return fs.readbytes(path)
+        check_service(read('battmgr.jsn', 16384))
+        return dict(modem_sha256=sha, charger_pd=74, adsp=check_split('adsp', read),
+                    adsp_dtb=check_split('adsp_dtb', read))
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--abl-fdt', type=Path, required=True)
+    cli.add_argument('modem', type=Path, nargs='+')
+    args = cli.parse_args()
+    check_handoff(args.abl_fdt.read_bytes())
+    print(json.dumps([inspect(p) for p in args.modem], indent=2))
