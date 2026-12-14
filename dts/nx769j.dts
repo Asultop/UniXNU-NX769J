@@ -25,9 +25,9 @@
 
 / {
     model = "nubia RedMagic 9 Pro+ (NX769J)";
-    // Confirmed from the NX769J stock DTB overlay: compatible = "qcom,pineapple-qrd",
-    // "qcom,pineapple". The base board is the Qualcomm Pineapple QRD design.
-    compatible = "nubia,nx769j", "qcom,pineapple-qrd", "qcom,pineapple";
+    // Official DTBO entry 16 and the Android ABL handoff select MTP, not QRD.
+    compatible = "nubia,nx769j", "qcom,pineapple-mtp", "qcom,pineapple",
+                 "qcom,pineapplep-mtp", "qcom,pineapplep", "qcom,mtp";
 
     // DRAM handoff window, not the installed RAM. NX769J ships 8 to 24 GiB
     // depending on SKU; 0x80000000 is the window the payload asks the firmware
@@ -119,6 +119,12 @@
             #thermal-sensor-cells = <1>;
         };
 
+        clock-controller@3d90000 {
+            compatible = "qcom,pineapple-gpucc", "syscon";
+            reg = <0 0x03d90000 0 0x9800>;
+            status = "disabled";
+        };
+
         display {
             compatible = "nx769j,display";
             device_type = "display-subsystem";
@@ -160,10 +166,31 @@
 &ufs { status = "okay"; };
 &ufsphy { status = "okay"; };
 
-// Adreno 750 (qcom,adreno-43051401) with GMU qcom,adreno-gmu-750.1 stays
-// disabled: the catalog GPU stack targets Adreno 740 on SM8550 and no driver
-// has been qualified for this generation. Enable these nodes together with the
-// driver selection.
-// &gpu { status = "okay"; };
-// &gmu { status = "okay"; };
-// &gpu_smmu { status = "okay"; };
+// Pineapple MTP, KGSL gen7_9_1. Do not bind the catalog A740 services.
+&gpu {
+    compatible = "qcom,adreno-43051401", "qcom,adreno-gpu-gen7-9-1", "qcom,adreno";
+    qcom,chipid = <0x43051401>;
+    qcom,gpu-model = "Adreno750v2";
+    reg = <0 0x03d00000 0 0x40000>, <0 0x03d61000 0 0x3000>,
+          <0 0x03d50000 0 0x10000>, <0 0x03d9e000 0 0x2000>;
+    reg-names = "kgsl_3d0_reg_memory", "cx_dbgc", "rscc", "cx_misc";
+    interrupt-names = "kgsl_3d0_irq";
+    status = "disabled";
+};
+
+&gmu {
+    compatible = "qcom,adreno-gmu-750.1", "qcom,gen7-gmu", "qcom,adreno-gmu";
+    // The mainline GMU register offsets start 0x2000 inside the vendor range.
+    // Keep that subwindow first for the existing driver and DTSI unit address.
+    reg = <0 0x03d6a000 0 0x35000>, <0 0x03d50000 0 0x10000>,
+          <0 0x0b280000 0 0x10000>, <0 0x03d40000 0 0x10000>;
+    reg-names = "gmu", "rscc", "gmu_pdc", "gmu_ao_blk_dec0";
+    qcom,gmu-freq-table = <260000000 0x40>, <625000000 0x80>;
+    status = "disabled";
+};
+
+&gpu_smmu {
+    compatible = "qcom,sm8650-smmu-500", "qcom,qsmmu-v500", "qcom,adreno-smmu", "arm,mmu-500";
+    reg = <0 0x03da0000 0 0x40000>;
+    status = "disabled";
+};

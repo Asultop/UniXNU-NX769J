@@ -26,7 +26,7 @@ _Static_assert(NX_LOG_X + NX_LOG_WIDTH <= NX_PANEL_W && NX_LOG_Y + NX_LOG_HEIGHT
 
 /* The scanout producer increments the generation BEFORE overwriting a
  * frame. Odd tickets block rendering. Only a verified logo reopens it. */
-static unsigned generation, released, report_smp;
+static unsigned generation, released;
 static IOSimpleLock *row_lock;
 static struct nx_boot_log logbook;
 static unsigned cursor;
@@ -166,26 +166,36 @@ static void smp_worker(void *unused, wait_result_t result)
 static unsigned enabled;
 void nx769j_panel_start(void)
 {
-    PE_Video v = {0};
+    static unsigned started;
+    if (!flag("nx769j-cdc-wd") || !flag("nx769j-cdc-early") ||
+        __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+
+    // EPSS, TSENS and the board surveys do not depend on a usable console.
+    // Keep a single sampler even when the display path is retried.
     uint64_t mask = 0;
-    report_smp = PE_parse_boot_argn("cpumask", &mask, sizeof(mask)) && mask == 0xfd && flag("smp") &&
+    const int report_smp = PE_parse_boot_argn("cpumask", &mask, sizeof(mask)) && mask == 0xfd && flag("smp") &&
         flag("armcpu-spi-ipi") && flag("armcpu-self-ipi") && flag("armcpu-diagnostics");
-    if (!flag("nx769j-fb") || !flag("nx769j-cdc-wd") || !flag("nx769j-cdc-early") || (!report_smp && !flag("cpus")) ||
-        !flag("offline-legacy-cpu-present") || PE_current_console(&v) || v.v_display != 1 ||
-        v.v_baseAddr != NX_PANEL_PA || v.v_width != NX_PANEL_W || v.v_height != NX_PANEL_H ||
-        v.v_depth != 32 || v.v_rotate || v.v_offset || v.v_rowBytes != NX_PANEL_W * 4) return;
+    if (report_smp) {
+        thread_t sampler = THREAD_NULL;
+        int status = kernel_thread_start(smp_worker, NULL, &sampler);
+        if (status == KERN_SUCCESS) thread_deallocate(sampler);
+        else printf("NX769J SMP worker failed=%d\n", status);
+    }
+
+    PE_Video v = {0};
+    if (!flag("nx769j-fb") || (!report_smp && !flag("cpus")) || !flag("offline-legacy-cpu-present") ||
+        PE_current_console(&v) || v.v_display != 1 || v.v_baseAddr != NX_PANEL_PA ||
+        v.v_width != NX_PANEL_W || v.v_height != NX_PANEL_H || v.v_depth != 32 ||
+        v.v_rotate || v.v_offset || v.v_rowBytes != NX_PANEL_W * 4) return;
     row_lock = IOSimpleLockAlloc();
     if (!row_lock) return;
     thread_t thread = THREAD_NULL;
-    __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
     int rc = kernel_thread_start(panel_worker, NULL, &thread);
-    if (rc == KERN_SUCCESS) thread_deallocate(thread);
-    printf("NX769J panel start=%d mapped=%d\n", rc, mapping_valid());
-    if (report_smp) {
-        rc = kernel_thread_start(smp_worker, NULL, &thread);
-        if (rc == KERN_SUCCESS) thread_deallocate(thread);
-        else printf("NX769J SMP worker failed=%d\n", rc);
+    if (rc == KERN_SUCCESS) {
+        __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
+        thread_deallocate(thread);
     }
+    printf("NX769J panel start=%d mapped=%d\n", rc, mapping_valid());
 }
 
 /* The panic CPU is about to park. Avoid the scheduler, allocation, recursive
