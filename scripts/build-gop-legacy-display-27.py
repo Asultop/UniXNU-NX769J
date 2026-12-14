@@ -4,7 +4,7 @@
 
 The ABI generator and fixture follow hannana-26/UniXNU-houji-ios27 7f433e5
 and UniXNU-sheng. Keep the original IOSurface and IOMobileGraphicsFamily.
-Only the owned GOP and HID subclasses run late constructors. No GPU or DPU client is linked.
+Only the owned GOP, state and HID classes run late constructors. No GPU or DPU client is linked.
 """
 import hashlib
 import json
@@ -327,6 +327,17 @@ def compile_cpp(src, dst, extra=()):
     check_object(dst.read_bytes(), src.stem)
 
 
+# AppleKeyStoreState is built by the preceding catalog recipe. Do not link
+# the standalone archive as well: the component must initialize exactly once.
+require(os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1' and os.environ.get('XNU_OWNER_DATA_MOUNT') == '1',
+        'D94AP key events require the RAM Data configuration')
+events = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.o'
+check_object(events.read_bytes(), 'AppleKeyStoreState')
+events_late = OUT / 'NativeKeyStoreEvents.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp', events, events_late])
+state = ROOT / 'kits/nx769j/KeyStoreBoard.cpp'
+compile_cpp(state, OUT / 'KeyStoreBoard.o', extra=('-DNX769J_D94AP_RAM_EVENTS=1',))
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
 support = ROOT / 'kits/nx769j/display/LegacyDisplaySupport27.cpp'
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
@@ -393,12 +404,13 @@ print(f'NX769J HID: {len(hid_slots)} IOHIDDevice slots, {len(hid_bindings)} orig
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-run(['xcrun', 'ar', 'rcs', archive, late, hid_late, *adapters,
+run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
      OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
 gop = ROOT / 'drivers/GopFramebuffer'
 sources = [gop / 'NativeLegacyDisplay.cpp', *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
+           state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 
 

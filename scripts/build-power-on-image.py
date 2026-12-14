@@ -184,11 +184,12 @@ def check_gop_display(root, record, arguments):
     for arg in ('offline-mobile-graphics-load=1', 'offline-legacy-register=1', 'offline-legacy-phase=4',
                 'offline-legacy-gop=1', 'offline-legacy-pm=1', 'offline-legacy-validate=1',
                 'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=60', 'nx769j-keys=1', 'nx769j-hid=1',
-                'nx769j-touch=1'):
+                'nx769j-touch=1', 'offline-key-events=1', 'sheng-aks=1'):
         require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
                 'CPU display requires exactly one ' + arg)
-    forbidden = ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home')
-    require(not any(a.partition('=')[0] in forbidden for a in arguments), 'Direct scanout, GPU presentation and key injection are not enabled')
+    forbidden = ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home',
+                 'offline-keystore', 'sheng-aks-sls')
+    require(not any(a.partition('=')[0] in forbidden for a in arguments), 'Unsupported display, input or RAM state override')
     preview = [a for a in arguments if a.partition('=')[0] == 'nx769j-fb']
     require(not preview or preview == ['nx769j-fb=1'] and 'nx769j-cdc-early=1' in arguments and
             'nx769j-cdc-wd=1' in arguments, 'GOP preview requires one explicit flag and a supervised CDC boot')
@@ -363,6 +364,7 @@ def large_fat(args, dest, loader):
         require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
         if has_data:
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])
+            require(b'NX769J RAM events status=' in kernel, 'Missing D94AP RAM notification provider')
             check_gop_display(root, record, spec['kernel_args'])
         # The shared payload builder adds reset and shutdown. Keep only XNU
         # and the board action that restores the original Linux Image header.

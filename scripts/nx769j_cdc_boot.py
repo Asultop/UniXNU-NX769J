@@ -40,12 +40,18 @@ class KernelProgress:
         rb'TOUCH (?:rpmh:|cmddb:|rsc:|bus|handshake|chip|ic info|running:|unexpected|unverified|worker|polls)|'
         rb'KEYS (?:start|baseline|polls|fault|parked|recovered|no|PON|(?:recovery )?(?:power|volume up|volume down) (?:down|up)))'
         rb'[ =][ -~]{1,160}\r?$')
+    # These events explain stalled presentation, not a terminal UI fault.
+    # Never trigger EDL from a helper crash or from service diagnostics.
+    ui_helper = re.compile(rb'(liveactivitiesd|chronod)\[([1-9]\d{0,5})\] Corpse (?:allowed|failure)\b')
     ui_services = (b'SpringBoard', b'backboardd')
     boot_exit = re.compile(rb'NX769J exit pid=([1-9]\d{0,3}) name=([\w.+-]{1,31}) '
                            rb'status=0x([0-9a-f]{1,8}) reason=(\d{1,10}/0x[0-9a-f]{1,16})\r?$')
     task_trace = re.compile(rb'NX769J (init|SpringBoard|backboardd) (images|frame (?:1[0-5]|\d)) '
                             rb'([ -~]{1,180})\r?$')
     milestones = (
+        (rb'NX769J RAM events status=(0x[0-9a-f]{1,8})\b', 'RAM event provider status '),
+        (rb'NX769J AKS: first open\b', 'RAM state client opened'),
+        (rb'failed to find AppleKeyStore service', 'launchd missing AppleKeyStore service'),
         (rb'FIPSPOST_KEXT .*: all tests PASSED', 'corecrypto POST passed'),
         (rb'Security policy loaded: AppleImage4 hooks', 'AppleImage4 policy loaded'),
         (rb'Security policy loaded: Apple Mobile File Integrity', 'AMFI policy loaded'),
@@ -76,6 +82,7 @@ class KernelProgress:
         self.in_header = False
         self.requested_uuid = None
         self.ready = {}
+        self.helper_pids = {}
         self.ui_failures = {}
         self.ui_pids = set()
         self.ui_loop = None
@@ -138,6 +145,13 @@ class KernelProgress:
             self.diagnostic_title = None
 
     def _userspace(self, line):
+        if match := self.ui_helper.search(line):
+            name, pid = match.groups()
+            seen = self.helper_pids.setdefault(name, set())
+            if len(seen) < 64:
+                seen.add(pid)
+                if len(seen) in (1, 3):
+                    self._record(('helper', name, len(seen)), f'{name.decode()} corpse PIDs: {len(seen)}')
         if match := self.boot_exit.search(line):
             pid, name, status, reason = match.groups()
             if int(pid) > (1024 if name in self.ui_services else 64):

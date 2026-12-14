@@ -33,7 +33,7 @@ kit = "nx769j"
 
 # ARM64e uses one read-only ShengUfs transport. Media builds require local owner policies.
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState"]
 
 [kernel]
 defconfig = "nx769j_ios27_defconfig"
@@ -53,6 +53,7 @@ archives = [
   "build-nx769j-cdc.py",
   "build-nx769j-fileset-reference.py",
   "build-nx769j-keys.py",
+  "component:AppleKeyStoreState",
   "build-gop-legacy-display-27.py",
   "build-nx769j-sheng-ufs.py",
 ]
@@ -283,6 +284,8 @@ kernel_args = [
   "nx769j-ufs-ro=1", "nx769j-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
   # Diagnostic RAM image only: send up to five small post-copy GOP previews.
   "nx769j-fb=1",
+  # Provide keybag notifications for the blank RAM volume. No wrapping identity.
+  "offline-key-events=1", "sheng-aks=1",
   # The RAM defconfig links the D94AP GOP provider. The shared client probe
   # is not needed for registration. Never enable direct scanout on this path.
   "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-phase=4",

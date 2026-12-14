@@ -81,6 +81,19 @@ class BootProgressTest(unittest.TestCase):
         self.assertEqual(rows[0][1], 'PARTIAL')
         self.assertEqual([row[2] for row in rows if row[0] == 'DarwinBoot'], fields)
 
+    def test_ui_helper_failures_are_distinct_from_the_edl_trigger(self):
+        messages = []
+        stream = ObserverText(messages.append)
+        stream.console(b'NX769J RAM events status=0x0\nNX769J AKS: first open\n')
+        for pid in (125, 125, 129, 142, 142):
+            stream.console(b'liveactivitiesd[' + str(pid).encode() + b'] Cor\r\nNX769J WD ACK 01234567\r\npse allowed 2 of 5\n')
+        stream.console(b'chronod[107] Corpse failure, too many 6\nchronod[108] running\n')
+        self.assertEqual(stream.progress.helper_pids, {b'liveactivitiesd': {b'125', b'129', b'142'}, b'chronod': {b'107'}})
+        self.assertEqual(messages.count('XNU: liveactivitiesd corpse PIDs: 3'), 1)
+        self.assertIn('XNU: RAM state client opened', messages)
+        self.assertIn('XNU: RAM event provider status 0x0', messages)
+        self.assertFalse(stream.failure or stream.progress.ui_loop)
+
     def test_gop_and_key_samples_are_separate_from_swap_and_hid_delivery(self):
         lines = [b'NX769J GOP mapping=1 1116x2480 row=4464 bytes=11070720 scale=3',
                  b'NX769J GOP registered=1', b'NX769J GOP disp0 match=1 attach=1 start=1',
@@ -620,6 +633,55 @@ class MarkerCaptureTest(unittest.TestCase):
                 self.assertEqual(any('after CDC-EDL GO' in msg for msg in messages), ui or mode == 'ready')
                 self.assertNotIn('Watchdog return was not verified.', messages)
 
+    def test_normal_end_requires_both_markers_and_an_explicit_request(self):
+        g = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture'].__globals__
+        cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
+                              location='1-2.2:1.0')
+        edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
+        prepare = b'NX769J EDL PREPARE\n'
+        go = b'NX769J EDL GO 0123456789abcdef\n'
+        for mode in ('busy', 'default', 'no-irq', 'no-lease', 'late-fault', 'no-ready'):
+            sent, received, messages, now = [], [], [], [0.0]
+
+            def read(_size):
+                if len(received) < 2:
+                    now[0] += 3
+                    data = b'\r\nNX769J WD ACK ' + sent[-1][-9:-1] + b'\r\n'
+                    if not received:
+                        data = (b'' if mode == 'no-lease' else BOOT_LEASE) + (
+                            b'' if mode == 'no-irq' else g['XNU_MARKERS']['24A446'] + b'\n') + data
+                    elif mode == 'late-fault':
+                        data += b'\r\nNX769J EARLY panic\r\n'
+                elif go in sent or now[0] >= 21.4:
+                    raise OSError('detached')
+                else:
+                    now[0] += .2
+                    data = b'busy\n'
+                    if prepare in sent and mode == 'busy':
+                        data = b'\r\nNX769J EDL READY 0123456789abcdef\r\n'
+                received.append(data)
+                return data
+
+            def ports():
+                return [edl] if go in sent or now[0] >= 21.4 else [cdc]
+
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(g, usb_ports=ports, report=messages.append), \
+                    patch.object(g['serial'], 'Serial') as opened, patch('time.monotonic', side_effect=lambda: now[0]):
+                opened.return_value.in_waiting = 1024
+                opened.return_value.write.side_effect = lambda data: sent.append(data) or len(data)
+                opened.return_value.read.side_effect = read
+                output = Path(tmp) / 'log'
+                rc = g['capture'](g['CDC'], None, output, 31, watchdog=True, build='24A446', early=True,
+                                  until_fault=True, location='1-2.2', edl_at_end=mode != 'default', edl_on_fault=True)
+                self.assertEqual(rc, int(mode in ('no-lease', 'late-fault')))
+                self.assertEqual(output.read_bytes(), b''.join(received))
+                opened.assert_called_once()
+                self.assertEqual(prepare in sent, mode in ('busy', 'no-ready'))
+                self.assertEqual([w for w in sent if b' GO ' in w], [go] if mode == 'busy' else [])
+                self.assertEqual(any('after CDC-EDL GO' in line for line in messages), mode == 'busy')
+                self.assertTrue(any('05c6:9008 on USB 1-2.2' in line for line in messages))
+
     def test_until_fault_reports_disconnect_without_claiming_a_timed_reset(self):
         g = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture'].__globals__
         cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
@@ -644,6 +706,7 @@ class MarkerCaptureTest(unittest.TestCase):
         with patch.dict(g, usb_ports=Mock(side_effect=AssertionError('unexpected USB access'))):
             for change in (dict(early=False), dict(watchdog=False), dict(verify_unfed=True),
                            dict(build='20F66'), dict(seconds=25), dict(watchdog_acks=1),
+                           dict(edl_at_end=True), dict(edl_at_end=True, until_fault=False, location='1-2.2'),
                            dict(edl_on_ui_loop=True, location='1-2.2'),
                            dict(edl_on_fault=True), dict(edl_on_fault=True, until_fault=False, location='1-2.2')):
                 with self.subTest(change=change), self.assertRaises(ValueError):

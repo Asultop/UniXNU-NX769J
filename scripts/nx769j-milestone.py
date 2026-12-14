@@ -259,6 +259,9 @@ def verdicts(text, *, frame=None):
         out.append(('XNU checkpoints', 'INFO', ' -> '.join(observer.progress.events.values())))
     if observer:
         out.extend(('DarwinBoot', 'INFO', detail) for detail in observer.progress.handoff)
+        for name, pids in sorted(observer.progress.helper_pids.items()):
+            count = str(len(pids)) + ('+' if len(pids) == 64 else '')
+            out.append((name.decode(), 'INFO', f'{count} distinct PIDs with corpse records'))
         out.append(('cdc frames', *observer_frames(raw)))
         out.extend(observer_hardware(text))
         return out

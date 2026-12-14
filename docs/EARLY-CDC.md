@@ -94,6 +94,20 @@ budget. This ends the test boot. Allow more time with `--seconds` for a
 longer run. Do not combine this mode with `--watchdog-acks`. Exit status 1
 can mean XNU failed even when the recovery check passed.
 
+For an explicit return at the end of a healthy capture, add `--edl-at-end`.
+It requires a pinned USB location and `--watchdog-until-fault`. It uses the
+existing CDC handle only after the armed banner, XNU IRQ marker and a recent
+completed FEED. A missing marker, late fault or stale ACK does not qualify.
+Without a fresh READY response the host sends no GO and lets the lease expire.
+The host still requires a new 9008 on the same physical path. Omitting the
+flag preserves the watchdog-only expiry test.
+
+```sh
+python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
+  --build 24A446 --early --watchdog --watchdog-until-fault --edl-on-fault \
+  --edl-on-ui-loop --edl-at-end --seconds 490 --out boot-ui.cdc
+```
+
 ### Distinguish process failures from a kernel panic
 
 The 24A446 DEVELOPMENT build with `nx769j-cdc-early=1` prints exit status
@@ -271,6 +285,34 @@ preview rows passed CRC, but the white logo was fragmented in both images.
 No lock screen or desktop was observed. SpringBoard and backboardd did not
 log an exit. The 772,577-byte capture had 115 ACKs and no reported drops.
 After the last ACK the phone returned to COM10 on USB 1-2.2 in 15.479 s.
+
+### Next 24A446 test: visible boot logs and native swipe
+
+On `ram10` the operator saw no scrolling XNU text on the panel before or
+while the Apple logo was visible. The phone reached a lock screen that
+asked for Home. CDC captured 1,388,684 bytes and 143 watchdog ACKs. All five
+post-copy previews showed the same logo. They missed the lock screen.
+
+The payload already carries `-v serial=3`. The CDC hooks in
+`patches/xnu-12377/nx769j-cdc.patch` run before `disableConsoleOutput`.
+XNU selects graphics mode for `v_display = 1`. The D94AP GOP provider
+checks that value in `package/display/LegacyDisplayProbe.cpp`. The 20F66
+text-console patch changes it to zero, so recheck the graphics handoff
+before reusing any part of that patch.
+
+Check both items on the next diagnostic image after QEMU screening.
+
+1. Show recent kernel lines locally from the first safe framebuffer mapping.
+   Keep a readable log area updating across logo redraws until the UI takes
+   over. Check a storage milestone and a later line against the same CDC
+   capture. Keep the last stage and any fault summary readable during a
+   stall without waiting on USB or delaying watchdog recovery. Stop drawing
+   over the lock screen. Confirm the panel directly and keep a preview slot
+   for the first changed frame. Verify CDC and the return to 9008 separately.
+2. Inspect the packed ADT for a single `/buttons` node with `home-button-type`
+   set to 2 and no `menu` button. Use a real bottom-edge swipe. Check touch
+   down, movement and lift against a visible transition to the Home Screen
+   or the normal passcode prompt. Keep synthetic Home input off.
 
 ## Phone evidence
 

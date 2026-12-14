@@ -60,7 +60,9 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None):
 
 def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None,
             *, early=False, verify_return=False, location=None, verify_unfed=False, watchdog_acks=None,
-            until_fault=False, edl_on_fault=False, edl_on_ui_loop=False):
+            until_fault=False, edl_on_fault=False, edl_on_ui_loop=False, edl_at_end=False):
+    if edl_at_end and (not until_fault or not location):
+        raise ValueError('--edl-at-end requires --watchdog-until-fault and --location')
     if edl_on_ui_loop and not edl_on_fault:
         raise ValueError('--edl-on-ui-loop requires --edl-on-fault')
     if edl_on_fault and (not until_fault or not location):
@@ -138,6 +140,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     observer = ObserverText(report) if build == '24A446' else None
     stopped = verify_unfed
     request = None
+    normal_return = False
     ui_failure = None
     last_rx = None
     link_failed = False
@@ -202,7 +205,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     request = None
                 # A running system can keep logging without a quiet gap.
                 elif (request.next_query is not None or now - last_rx >= 0.6 or
-                      (ui_failure and now - wd.last_ack >= 2.0)):
+                      ((ui_failure or normal_return) and now - wd.last_ack >= 2.0)):
                     try:
                         if request.poll(data):
                             report('CDC-EDL GO sent. Waiting for fresh 9008.')
@@ -223,7 +226,11 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     if until_fault:
                         report('Fresh post-fault watchdog ACK verified.' if reached else
                                'Capture budget reached. Reserving time for 9008.')
-                    if reached and edl_on_fault and found_handoff:
+                    # Never treat an unconfirmed fault or a pending FEED as a normal end.
+                    # Use the live handle only, after both the lease and IRQ marker.
+                    normal_return = (edl_at_end and stop_after is None and bool(found_marker) and
+                                     time.monotonic() - wd.last_ack < HostWatchdog.INTERVAL + 1)
+                    if found_handoff and ((reached and edl_on_fault) or normal_return):
                         request = EdlHandshake(reader)
                     stopped = True
                     deadline = min(deadline, wd.last_ack + RETURN_BUDGET)
@@ -280,6 +287,9 @@ def main():
     parser.add_argument('--edl-on-fault', action='store_true',
                         help='after a fresh post-fault ACK and quiet capture, request CDC-EDL on the open port. '
                              'Requires --watchdog-until-fault and --location. Retains timeout recovery.')
+    parser.add_argument('--edl-at-end', action='store_true',
+                        help='on normal capture expiry after XNU IRQs, use CDC-EDL on the same port. '
+                             'Requires --watchdog-until-fault and --location. Keep the lease as fallback.')
     parser.add_argument('--edl-on-ui-loop', action='store_true',
                         help='with --edl-on-fault, also stop on three matching nonzero exits of distinct '
                              'SpringBoard or backboardd PIDs. A single exit never triggers this policy.')
@@ -294,7 +304,7 @@ def main():
         if (args.out or args.port or args.require_xnu_marker or args.watchdog or args.build
                 or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return
                 or args.watchdog_acks is not None or args.watchdog_until_fault or args.edl_on_fault
-                or args.edl_on_ui_loop):
+                or args.edl_on_ui_loop or args.edl_at_end):
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
@@ -314,7 +324,7 @@ def main():
                        early=args.early, verify_return=args.verify_watchdog_return, location=args.location,
                        verify_unfed=args.verify_unfed_return, watchdog_acks=args.watchdog_acks,
                        until_fault=args.watchdog_until_fault, edl_on_fault=args.edl_on_fault,
-                       edl_on_ui_loop=args.edl_on_ui_loop)
+                       edl_on_ui_loop=args.edl_on_ui_loop, edl_at_end=args.edl_at_end)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 
