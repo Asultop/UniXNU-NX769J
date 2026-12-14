@@ -92,13 +92,21 @@ static void checkGovernor() {
     nx769j_opp_report(1, 0);
     assert(!performance);
     nx769j_opp_report(1, 1);
-    assert(maps == 3 && performance);
+    assert(maps == 3 && performance && !nx769j_opp_cx_ready());
     auto tick = [](unsigned active) {
         clockNs += 50000000;
         for (unsigned c = 0; c < 7; ++c) if (!(active & (1u << c))) idleMach[c] += 50000000;
         nx769j_opp_tick(1);
     };
     tick(0);
+    assert(nx769j_opp_cx_ready());
+    const int gpu = temperature[4];
+    temperature[4] = 700;
+    assert(!nx769j_opp_cx_ready());
+    temperature[4] = gpu;
+    clockNs += 150000001;
+    assert(!nx769j_opp_cx_ready());
+    clockNs -= 150000001;
     for (unsigned d = 1; d < 4; ++d) {
         auto &p = policies[d]; auto &lut = tables[d];
         assert(!p.failed && p.votes == 1 && p.current == p.ceiling);
@@ -117,6 +125,7 @@ static void checkGovernor() {
     assert(policies[3].hints && !policies[1].hints);
     sensors[1024 + 0xa0/4 + 2] = 0;
     tick(0xff); tick(0xff);
+    assert(!nx769j_opp_cx_ready());
     for (unsigned d = 1; d < 4; ++d) assert(policies[d].current == 0);
     sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 420;
     tick(0xff); tick(0xff);

@@ -313,7 +313,7 @@ def check_early_console(kernel, loader, arguments, root=None):
     probe = [a for a in arguments if a.partition('=')[0] == 'nx769j-opp-ro']
     control = [a for a in arguments if a.partition('=')[0] == 'nx769j-epss']
     survey = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-ro']
-    gpu = [a for a in arguments if a.partition('=')[0] == 'nx769j-gpu-ro']
+    gpu = [a for a in arguments if a.partition('=')[0] in ('nx769j-gpu-ro', 'nx769j-gpu-cx')]
     modem = [a for a in arguments if a.partition('=')[0] == 'nx769j-modem-ro']
     if modem:
         require(modem == ['nx769j-modem-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
@@ -322,10 +322,16 @@ def check_early_console(kernel, loader, arguments, root=None):
                                                      b'image/adsp_dtb.mdt', b'image/adsp.mdt')),
                 'Modem survey requires supervised RAM, verified root and the read-only metadata reader')
     if gpu:
-        require(gpu == ['nx769j-gpu-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
+        cx = gpu == ['nx769j-gpu-cx=1']
+        if cx:
+            require(control == ['nx769j-epss=1'] and
+                    [a for a in arguments if a.partition('=')[0] == 'nx769j-root'] == ['nx769j-root=1'] and
+                    b'NX769J GPU CX status=' in kernel and b'nx769j-gpu-cx' in kernel,
+                    'GPU CX requires the supervised governor, verified root and guarded CX driver')
+        require((cx or gpu == ['nx769j-gpu-ro=1']) and survey == ['nx769j-adsp-ro=1'] and
                 not any(a.partition('=')[0] in ('nx769j-gpu', 'gpu-addon') for a in arguments) and
                 all(marker in kernel for marker in (b'NX769J GPU gates stage=', b'NX769J GPU ARC match=')),
-                'GPU survey requires supervised RAM and the read-only clock observer')
+                'GPU survey requires supervised RAM and exactly one clock mode')
     if survey:
         needed = (*OBSERVER_SMP, 'nx769j-cdc-early=1', 'nx769j-cdc-wd=1', 'nx769j-fb=1',
                   'nx769j-ufs-ro=1', 'sheng-data-persist=0', 'data-persist=0', 'offline-legacy-cpu-present=1')
@@ -498,7 +504,7 @@ def large_fat(args, dest, loader):
         if 'nx769j-adsp-ro=1' in spec['kernel_args']:
             require(has_data, 'ADSP survey needs a RAM Data seed')
             nx769j_adsp.check_handoff(args.abl_fdt.read_bytes())
-            if 'nx769j-gpu-ro=1' in spec['kernel_args']:
+            if {'nx769j-gpu-ro=1', 'nx769j-gpu-cx=1'}.intersection(spec['kernel_args']):
                 check_gpu_handoff(args.abl_fdt.read_bytes())
         require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
         if has_data:

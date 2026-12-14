@@ -15,6 +15,7 @@ extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 #endif
 
 extern "C" uint32_t nx769j_gop_copy_number(void);
+extern "C" unsigned nx769j_opp_cx_ready(void);
 extern "C" void nx769j_opp_touch(uint64_t now);
 extern "C" void nx769j_opp_tick(unsigned ready);
 extern "C" void nx769j_opp_report(unsigned ready, unsigned active);
@@ -203,6 +204,16 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
     ++p.votes;
 }
 } // namespace
+
+// Same SMP worker, immediately after the EPSS tick. Never start a new
+// power domain on stale, incomplete or hot samples, or a failed governor.
+extern "C" unsigned nx769j_opp_cx_ready(void) {
+    if (!performance || nsSince(mach_absolute_time(), lastThermal) > 150000000) return 0;
+    for (unsigned i = 1; i < kDomains; ++i)
+        if (!policies[i].started || policies[i].failed) return 0;
+    for (int t : temperature) if (t == ts::Missing || t < 0 || t >= 700) return 0;
+    return 1;
+}
 
 // Goodix has a single producer. A long drag must not renew the burst hint.
 extern "C" void nx769j_opp_touch(uint64_t now) {

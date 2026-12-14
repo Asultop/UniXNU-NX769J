@@ -20,6 +20,27 @@ Check one complete SQE, GMU, AQE and ZAP set with
 [stock comparison](../../docs/official-vendor-drivers.md) for release IDs.
 The survey does not load these files.
 
+## 24A446 supervised CX preparation
+
+`nx769j-gpu-cx=1` replaces `nx769j-gpu-ro=1` in the RAM development
+image. Never combine these flags. Restore the latter for no GPU writes.
+The worker waits for all seven timer and IPI bits. It requires the complete
+ARC tables, a live EPSS governor and five fresh TSENS groups below 70 C.
+It accepts only the [run 25 cold state](../../docs/EARLY-CDC.md#d94ap-ram-run-25).
+
+`CxPrepare.h` uses the 20F66 board sequence without the old driver ABI.
+All retention bits are already set. Clear only collapse at GPUCC `0x9108`,
+wait up to 2 ms for `0x9168`, then request AHB `0x911c` and the SMMU
+vote `0x7000`. Allow 500 us for vote readback. The latter must run. AHB
+can read zero as on this handset in 20F66. Never write GCC, SMMU, GX, GMU
+or PLL registers. Recheck the live value before each change. A failure
+stops the sequence without retrying or dropping a shared vote.
+
+The first `GPU gates` line describes inherited state. `GPU CX status=0`
+requires the five GR0 reads, the measured ID triple, and no global fault.
+Mask `0x1f7f` omits the unused GMU clock. A mismatch is not permission to
+program page tables. This step does not initialize a queue or supply Metal.
+
 ## 20F66 staged driver
 
 Adreno 750 (`qcom,adreno-43051401`, gen7_9_1) bring-up on SM8650. The code runs in the kernel because the minimal UEFI
