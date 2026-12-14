@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../AdspRails.h"
+#include "AdspBandwidthTest.h"
 #include <cassert>
 #include <cstdio>
 #include <type_traits>
@@ -240,6 +241,7 @@ void bandwidth() {
         data[2*i] = unit[i];
         data[2*i+1] = geom[i];
     }
+    bcm_test::run(words);
     AdspBandwidth sample{};
     for (unsigned flip = 8; flip <= 16; ++flip) {
         Bus b;

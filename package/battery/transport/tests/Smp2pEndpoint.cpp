@@ -179,15 +179,20 @@ static void preserve() {
     expected[3] = 0x30010;
     std::memcpy(expected + 15, "master-kernel", 14);
     assert(!std::memcmp(before, m.mem, sizeof(before)));
-    m.ap[19] = expected[19] = 0x80000002;
+    m.ap[19] = 0x80000002;
+    assert(e.setStop(1, true) == Result::Waiting && !e.stopping() && m.bells == 1);
+    m.addPeer();
+    std::memcpy(before, m.mem, sizeof(before));
     assert(e.setStop(1, true) == Result::Ok && e.stopping() && m.action == Action::RequestStop);
     assert(m.ap[19] == 0x80000003 && m.bells == 2);
     assert(e.setStop(1, true) == Result::Ok && m.bells == 2);
     assert(e.setStop(1, false) == Result::Ok && !e.stopping() && m.action == Action::ClearStop);
+    assert(e.lifecycle().cleared && !e.lifecycle().stopAck);
     assert(m.bells == 3 && !std::memcmp(before, m.mem, sizeof(before)));
     assert(e.setStop(1, false) == Result::Ok && m.bells == 3 && m.releases == m.attempts);
     e.disconnect(1);
     assert(e.prepare(2, m.smpOwner()) == Result::Ok && !std::memcmp(before, m.mem, sizeof(before)));
+    assert(e.lifecycle().baseline && !e.lifecycle().cleared && !e.lifecycle().stopAck);
 }
 
 static void handshake() {
@@ -198,34 +203,202 @@ static void handshake() {
     m.item(m.Peer, 443, 344, 4);
     m.part[3] += 360;
     assert(e.service(1, event) == Result::Waiting && !event.valid && m.bells == 1);
+    assert(e.setStop(1, true) == Result::Waiting && !m.ap[9]);
     m.in[0] = 0x504d5324;
     m.in[1] = 0x101;
     m.in[2] = 2;
     m.in[3] = 16;
     assert(e.service(1, event) == Result::Waiting && event.valid && !event.hasSlave);
+    assert(e.setStop(1, true) == Result::Waiting && !e.lifecycle().baseline && !m.ap[9]);
     std::memcpy(m.in + 5, "slave-kernel", 13);
     m.in[3] = 0x10010;
-    m.in[9] = Smp2p::Ready;
+    m.in[9] = Smp2p::Ready | Smp2p::Handover;
     assert(e.service(1, event) == Result::Ok && !event.ready);
+    assert(!e.lifecycle().baseline && !e.lifecycle().handover && !event.changed);
+    assert(e.setStop(1, true) == Result::Waiting && !m.ap[9]);
     m.in[9] = 0;
     assert(e.service(1, event) == Result::Ok && !event.ready);
     m.in[9] = Smp2p::Ready;
     assert(e.service(1, event) == Result::Ok && event.ready && m.bells == 1);
     m.ap[4] = 0x80;
     m.in[4] = Smp2p::RestartDone;
-    assert(e.service(1, event) == Result::Ok && event.restart && !event.ready && m.ap[4] == 0x82);
-    assert(e.service(1, event) == Result::Ok && !event.restart && !event.ready && m.bells == 2);
+    assert(e.service(1, event) == Result::PeerFault && event.restart && !event.ready && m.ap[4] == 0x82);
+    assert(e.service(1, event) == Result::PeerFault && !event.restart && !event.ready && m.bells == 2);
     m.in[4] = 0;
-    assert(e.service(1, event) == Result::Ok && event.restart && m.ap[4] == 0x80 && m.bells == 3);
-    assert(e.setStop(1, true) == Result::Ok && m.ap[9] == 1);
-    m.in[9] |= Smp2p::StopAck;
-    assert(e.service(1, event) == Result::Ok && (event.value & Smp2p::StopAck) && !event.ready);
-    assert(e.setStop(1, false) == Result::Ok && !m.ap[9] && m.bells == 5);
+    assert(e.service(1, event) == Result::PeerFault && event.restart && m.ap[4] == 0x80 && m.bells == 3);
+    assert(e.setStop(1, true) == Result::PeerFault && e.lifecycle().lost && !m.ap[9]);
     m.in[1] = 1; m.in[4] = 1;
-    assert(e.service(1, event) == Result::Ok && m.ap[1] == 1 && m.ap[4] == 0x80 && m.bells == 6);
-    assert(e.service(1, event) == Result::Ok && m.bells == 6 && m.attempts == m.releases);
+    assert(e.service(1, event) == Result::PeerFault && m.ap[1] == 1 && m.ap[4] == 0x80 && m.bells == 4);
+    assert(e.service(1, event) == Result::PeerFault && m.bells == 4 && m.attempts == m.releases);
     std::memset(m.in, 0, 340);
-    assert(e.service(1, event) == Result::Invalid && !event.valid && !e.bound() && m.bells == 6);
+    assert(e.service(1, event) == Result::Invalid && !event.valid && !e.bound() && m.bells == 4);
+}
+
+static void startup() {
+    const uint32_t both = Smp2p::Ready | Smp2p::Handover;
+    const uint32_t first[] = {Smp2p::Handover, Smp2p::Ready, both, both | Smp2p::Fatal};
+    for (auto bits : first) {
+        Edge m;
+        Endpoint e;
+        Smp2p::Event event{};
+        m.addAp();
+        m.addPeer();
+        assert(e.prepare(1, m.smpOwner()) == Result::Ok && e.lifecycle().baseline);
+        const auto &s = e.lifecycle();
+        m.in[9] = bits;
+        if (bits & Smp2p::Fatal) {
+            assert(e.service(1, event) == Result::PeerFault && s.fatal && !s.ready && !s.handover);
+            m.in[9] = 0;
+            assert(e.service(1, event) == Result::PeerFault && s.fatal && !event.ready);
+            assert(e.setStop(1, true) == Result::PeerFault && !m.ap[9]);
+            continue;
+        }
+        assert(e.service(1, event) == Result::Ok && event.changed == bits);
+        assert(s.ready == bool(bits & Smp2p::Ready) && s.handover == bool(bits & Smp2p::Handover));
+        m.in[9] = bits == Smp2p::Handover ? Smp2p::Ready : both; // Handover may be a pulse.
+        assert(e.service(1, event) == Result::Ok && event.ready && s.ready && s.handover);
+        assert(e.service(1, event) == Result::Ok && !event.changed && s.handover && m.bells == 1);
+        m.in[9] = 0;
+        assert(e.service(1, event) == Result::PeerFault && s.lost && !s.ready);
+        m.in[9] = both;
+        assert(e.service(1, event) == Result::PeerFault && !event.ready && !s.ready);
+    }
+}
+
+static void stopAck() {
+    Edge m;
+    Endpoint e;
+    Smp2p::Event event{};
+    assert(e.prepare(3, m.smpOwner()) == Result::Ok);
+    m.addPeer();
+    m.in[3] = 0x20010;
+    std::memcpy(m.in + 10, m.in + 5, 20);
+    std::memcpy(m.in + 5, "other\0", 6);
+    m.in[9] = Smp2p::StopAck;
+    assert(e.service(3, event) == Result::Ok && event.slot == 1 && e.lifecycle().slot == 1);
+    m.in[14] = Smp2p::Ready;
+    assert(e.service(3, event) == Result::Ok && event.ready);
+    m.in[14] |= 0x100; // Capture the request-time word even without another service call.
+    assert(e.setStop(3, true) == Result::Ok && e.stopping() && m.ap[9] == 1);
+    const auto &s = e.lifecycle();
+    assert(!s.ready && !s.stopAck && !s.cleared && s.stopBaseline == 0x102);
+    m.in[14] = 0x100 | Smp2p::StopAck; // Ready may fall with the immediate ACK.
+    assert(e.setStop(3, true) == Result::Ok && !s.stopAck && m.bells == 2);
+    assert(e.service(2, event) == Result::Stale && !event.valid && !s.stopAck);
+    assert(e.setStop(4, false) == Result::Stale && e.stopping() && m.ap[9] == 1);
+    m.busy = true;
+    assert(e.service(3, event) == Result::Busy && !event.valid && !s.stopAck);
+    m.busy = false;
+    assert(e.service(3, event) == Result::Ok && event.changed == (Smp2p::Ready | Smp2p::StopAck));
+    assert(s.stopAck && s.stopValue == 0x108 && !event.ready && !s.cleared);
+    assert(e.service(3, event) == Result::Ok && !event.changed && s.stopAck);
+    m.in[14] = 0;
+    assert(e.service(3, event) == Result::Ok && s.stopAck && s.stopValue == 0x108);
+    assert(e.setStop(3, false) == Result::Ok && !e.stopping() && !m.ap[9] && s.cleared && s.stopAck);
+    assert(e.setStop(3, true) == Result::Stale && m.bells == 3 && !m.ap[9]);
+    e.disconnect(3);
+    assert(!s.baseline && !s.ready && !s.stopAck && !s.cleared && s.slot == Smp2p::MaxEntries);
+}
+
+static void stopBaseline() {
+    for (unsigned i = 0; i < 6; ++i) {
+        Edge m;
+        Endpoint e;
+        Smp2p::Event event{};
+        assert(e.prepare(1, m.smpOwner()) == Result::Ok);
+        m.addPeer();
+        assert(e.service(1, event) == Result::Ok && e.lifecycle().baseline);
+        switch (i) {
+        case 0: m.in[9] = Smp2p::StopAck; break;
+        case 1: m.in[9] = Smp2p::Fatal; break;
+        case 2: m.in[4] = Smp2p::RestartDone; break;
+        case 3: m.in[3] = 16; break;
+        case 4: m.onCheck = [](Edge &x) { x.in[9] = Smp2p::StopAck; }; break;
+        case 5: m.in[9] = Smp2p::StopAck;
+                assert(e.service(1, event) == Result::PeerFault && !e.lifecycle().stopAck);
+                m.in[9] = 0; break;
+        }
+        assert(e.setStop(1, true) == (i == 4 ? Result::Invalid : Result::PeerFault));
+        assert(!e.stopping() && !e.lifecycle().stopAck && !m.ap[9] && m.bells == 1 && m.attempts == m.releases);
+    }
+}
+
+static void stopContinuity() {
+    for (unsigned i = 0; i < 11; ++i) {
+        Edge m;
+        Endpoint e;
+        Smp2p::Event event{};
+        assert(e.prepare(1, m.smpOwner()) == Result::Ok);
+        m.addPeer();
+        assert(e.setStop(1, true) == Result::Ok && m.ap[9] == 1);
+        assert(e.service(1, event) == Result::Ok && !e.lifecycle().stopAck);
+        m.in[9] = Smp2p::StopAck;
+        switch (i) {
+        case 0: break; // Deadline passed. Clear must never credit a late high.
+        case 1: m.in[9] |= Smp2p::Fatal; break;
+        case 2: m.in[4] = Smp2p::RestartDone; break;
+        case 3: m.in[1] = 1; break;
+        case 4: m.in[3] = 16; break;
+        case 5: m.in[3] = 0x20010; std::memcpy(m.in + 10, m.in + 5, 20); m.in[5] ^= 1; break;
+        case 6: m.in[3] = 0x20010; std::memcpy(m.in + 10, m.in + 5, 20); break;
+        case 7: std::memset(m.in, 0, 340); break;
+        case 8: m.onCheck = [](Edge &x) { x.in[9] ^= Smp2p::Fatal; }; break;
+        case 9: m.in[3] = 0x1000f; break;
+        case 10: // Fault after the rising edge but before clear.
+            assert(e.service(1, event) == Result::Ok && e.lifecycle().stopAck);
+            m.in[9] |= Smp2p::Fatal;
+            break;
+        }
+        if (i && i != 10) {
+            assert(e.service(1, event) == Result::PeerFault && e.stopping() && !e.lifecycle().stopAck);
+            assert(e.lifecycle().fault() && !event.ready && m.ap[9] == 1);
+            m.onCheck = nullptr;
+            m.in[9] = Smp2p::StopAck;
+            assert(e.service(1, event) == Result::PeerFault && !e.lifecycle().stopAck);
+        }
+        assert(e.setStop(1, false) == Result::Ok && e.lifecycle().cleared && !m.ap[9] && !e.stopping());
+        assert(!e.lifecycle().stopAck && e.lifecycle().fault() == bool(i));
+        assert(e.service(1, event) == Result::Stale && !event.valid && !e.lifecycle().stopAck);
+        assert(e.setStop(1, true) == Result::Stale && m.attempts == m.releases);
+    }
+}
+
+static void stopOwnership() {
+    for (unsigned i = 0; i < 8; ++i) {
+        Edge m;
+        Endpoint e;
+        auto owner = m.smpOwner();
+        if (i == 0) owner.unlock = [](void *ctx, uint32_t index) {
+            auto &x = *static_cast<Edge *>(ctx);
+            if (x.action == Action::ClearStop) x.ap[9] ^= 1;
+            return Edge::release(ctx, index);
+        };
+        assert(e.prepare(1, owner) == Result::Ok);
+        m.addPeer();
+        if (i == 1) {
+            m.signalOk = false;
+            assert(e.setStop(1, true) == Result::NotifyFailed && !e.bound() && m.bells == 2);
+            assert(e.setStop(1, false) == Result::Stale && m.ap[9] == 1);
+            continue;
+        }
+        assert(e.setStop(1, true) == Result::Ok && e.stopping());
+        m.in[9] = Smp2p::StopAck;
+        Smp2p::Event event{};
+        assert(e.service(1, event) == Result::Ok && e.lifecycle().stopAck);
+        auto expected = Result::Invalid;
+        switch (i) {
+        case 0: break; // Bad readback after clear.
+        case 2: m.ap[9] = 0; break; // Another writer cleared it.
+        case 3: m.denyAt = m.grants + 2; expected = Result::Denied; break;
+        case 4: m.unlockOk = false; expected = Result::UnlockFailed; break;
+        case 5: m.signalOk = false; expected = Result::NotifyFailed; break;
+        case 6: m.onCheck = [](Edge &x) { x.ap[9] = 3; }; break;
+        case 7: m.part[3] -= 360; break; // Partition continuity lost.
+        }
+        assert(e.setStop(1, false) == expected && !e.bound() && !e.lifecycle().cleared && !e.lifecycle().stopAck);
+        assert(m.bells == (i == 5 ? 3u : 2u) && !m.held && m.attempts == m.releases);
+        assert(e.setStop(1, false) == Result::Stale);
+    }
 }
 
 static void faults() {
@@ -268,5 +441,10 @@ int main() {
     cached();
     preserve();
     handshake();
+    startup();
+    stopAck();
+    stopBaseline();
+    stopContinuity();
+    stopOwnership();
     faults();
 }

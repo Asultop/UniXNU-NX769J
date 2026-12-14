@@ -18,21 +18,20 @@ public:
         uint32_t value, changed;
         // Desired AP feature and flag bits only. All other AP flags belong to the owner.
         uint32_t features, ackFlags;
+        unsigned slot = MaxEntries;
     };
 
     Event observe(const uint8_t *item, size_t size) {
-        uint8_t index = MaxEntries;
-        Event e = decode(item, size, index);
+        Event e = decode(item, size);
         if (e.valid && previous_.valid) {
             e.restart = e.features != previous_.features || e.ackFlags != previous_.ackFlags;
-            if (e.hasSlave && previous_.hasSlave && index == previousIndex_ && !e.restart) {
+            if (e.hasSlave && e.slot == previous_.slot && !e.restart) {
                 e.changed = e.value ^ previous_.value;
                 // A high bit in the initial capture cannot date a live transition.
                 e.ready = (e.value & (Fatal | Ready | StopAck)) == Ready &&
                           (previous_.ready || ((e.changed & Ready) && !(previous_.value & (Fatal | StopAck))));
             }
         }
-        previousIndex_ = index;
         previous_ = e;
         return e;
     }
@@ -44,7 +43,7 @@ private:
         return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
     }
 
-    static Event decode(const uint8_t *p, size_t size, uint8_t &index) {
+    static Event decode(const uint8_t *p, size_t size) {
         if (!p || size < ItemBytes || word(p) != 0x504d5324 || (word(p + 4) & 255) != 1 ||
             word(p + 8) != 2) return {}; // ADSP 2 to AP 0
         const uint32_t counts = word(p + 12), total = counts & 0xffff, used = counts >> 16;
@@ -60,7 +59,7 @@ private:
             while (j < sizeof(name) && entry[j] == name[j]) ++j;
             if (j != sizeof(name)) continue;
             if (e.hasSlave) return {};
-            index = uint8_t(i);
+            e.slot = i;
             e.hasSlave = true;
             e.value = word(entry + 16);
         }
@@ -68,6 +67,5 @@ private:
     }
 
     Event previous_ = {};
-    uint8_t previousIndex_ = MaxEntries;
 };
 } // namespace nx769j_power

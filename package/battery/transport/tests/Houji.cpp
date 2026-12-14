@@ -64,7 +64,7 @@ struct Adsp {
     }
 };
 
-static void mappedPeer() {
+static void mappedPeer(bool fatal) {
     using Result = Smp2pEndpoint::Result;
     Smp2pEdge m;
     Smp2pEndpoint endpoint;
@@ -112,19 +112,30 @@ static void mappedPeer() {
         adsp.pump();
     }
     assert(cycles == 8 && adsp.gets == 88 && adsp.link.rx_data == 88 && m.kicks >= 88);
-    assert(qcom_smp2p_update(&peer, 0, 1, 1));
+    if (fatal) assert(qcom_smp2p_update(&peer, 0, Smp2p::Fatal, Smp2p::Fatal));
+    else a.disconnect(7);
     assert(!a.fresh({7, 600}) && !a.up() && !a.bound());
     assert(a.service({7, 601}, event) == Step::Stale);
+    if (fatal) {
+        assert(endpoint.setStop(7, true) == Result::PeerFault && endpoint.lifecycle().fatal);
+        assert(!qcom_smp2p_in_value(&peer, 0) && m.bells == 1 && m.attempts == m.releases);
+        endpoint.disconnect(7);
+        return;
+    }
     assert(endpoint.setStop(7, true) == Result::Ok && qcom_smp2p_in_value(&peer, 0) == 1);
+    assert(endpoint.lifecycle().stopBaseline == Smp2p::Ready && !endpoint.lifecycle().stopAck);
     assert(qcom_smp2p_update(&peer, 0, 8, 8));
-    assert(endpoint.service(7, state) == Result::Ok && (state.value & Smp2p::StopAck) && !state.ready);
+    assert(endpoint.service(7, state) == Result::Ok && state.changed == Smp2p::StopAck && !state.ready);
+    assert(endpoint.lifecycle().stopAck && endpoint.lifecycle().stopValue == state.value);
     assert(endpoint.setStop(7, false) == Result::Ok && qcom_smp2p_in_value(&peer, 0) == 0);
+    assert(endpoint.lifecycle().cleared && endpoint.lifecycle().stopAck);
     assert(m.bells == 3 && m.attempts == m.releases && !m.held);
     endpoint.disconnect(7);
 }
 
 int main() {
-    mappedPeer();
+    mappedPeer(true);
+    mappedPeer(false);
     BatteryTransport t;
     uint32_t words[QCOM_SMP2P_ITEM_BYTES / 4];
     QcomSmp2p peer{};

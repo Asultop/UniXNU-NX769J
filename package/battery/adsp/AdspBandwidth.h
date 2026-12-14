@@ -6,7 +6,9 @@
 
 namespace nx769j_power {
 struct AdspBandwidth {
-    enum : unsigned { Lpass = 1, Crypto = 2, Shared = Lpass | Crypto, Count = 8 };
+    enum : unsigned { Lpass = 1, Crypto = 2, Shared = Lpass | Crypto };
+    // IDs also index the diagnostic rows. Keep their wire order stable.
+    enum : unsigned { LP0, CE0, SN3, SN0, SH1, SH0, MC0, ACV, Count };
     struct Entry {
         char name[9];
         uint32_t address, unit;
@@ -40,5 +42,40 @@ struct AdspBandwidth {
         }
         return true;
     }
+};
+
+// Active-command evidence and wire format for AdspBandwidthTransaction.
+struct AdspBcm {
+    static constexpr uint32_t Payload = 0x0fffffff, Valid = 1u << 29, Commit = 1u << 30;
+    // Only the exclusive writer can attest a completed active command. There
+    // is deliberately no conversion from the raw DRV2 READ pairs to State.
+    enum class Source : unsigned { Unknown, ReadResponse, External, OwnedActive };
+    struct Record {
+        uint32_t address = 0, data = ~0u;
+        Source source = Source::Unknown;
+
+        bool supported(unsigned id) const {
+            using A = AdspBandwidth;
+            if (id >= A::Count || source != Source::OwnedActive || address != A::entries[id].address ||
+                (data & ~(Payload | Valid | Commit))) return false;
+            // The stock post-sync voter keeps these three resources nonzero.
+            const uint32_t xy = data & Payload;
+            if (bool(data & Valid) != bool(xy)) return false;
+            if (!xy && (id == A::MC0 || id == A::SH0 || id == A::SN0)) return false;
+            if (id == A::SH1) return xy <= 1;
+            if (id == A::ACV) return xy <= 1 || xy == 3; // Enable, optionally with performance.
+            return true;
+        }
+    };
+    struct State { Record rows[AdspBandwidth::Count]{}; };
+    struct Command { uint32_t address, data, wait = 0; };
+    struct Batch {
+        Command commands[AdspBandwidth::Count]{};
+        unsigned count = 0;
+    };
+    // Complete covers every command and slot retirement. Any uncertainty,
+    // including a partial VCD, keeps the original batch and reservation.
+    enum class Reply : unsigned { Uncertain, NotIssued, Complete };
+    enum class Result : unsigned { Ok, Busy, Invalid, Unknown, Lost, NotIssued, Pending };
 };
 } // namespace nx769j_power

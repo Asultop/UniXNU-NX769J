@@ -292,3 +292,29 @@ and `8bb1336cf6da36a8e8105ee11465747ac191ed9c018ba76e267e12f73b576906`.
   `c01abd355c6acfaa31fbbbb6ad55c8a7a26874f6ca859be4f3d4504731de473c`.
   The startup ADT SHA-256 is
   `4af3d5932aef34fd07917177504a6186df5f8832b0289dadd8c7987b6f07bd8b`.
+
+## RAM39 PAS coverage
+
+After querying support for both peripherals, [ProxyBus](../package/battery/adsp/ProxyBus.h)
+uses `INFO_IS_CALL_AVAIL` for each command below. It leaves the function
+number at `0x42000601` and passes `0x02000200 | command` as the query.
+The masks use bit `command`. `checked=66 available=66` in hex covers all
+four operations. A transport error or non-boolean answer terminates the
+survey. Missing commands prevent the following proxy exercise. These results
+cannot establish cold ownership or the visibility of the metadata pages.
+
+| Operation | Command | Android descriptor in `qcom-scm.ko` | Argument info |
+| --- | --- | --- | --- |
+| INIT_IMAGE | 1 | `0x120c..0x1240` | `0x82` |
+| MEM_SETUP | 2 | `0x152c..0x1564` | `3` |
+| AUTH_AND_RESET | 5 | `0x1780..0x17a8` | `1` |
+| SHUTDOWN | 6 | `0x19c8..0x19f0` | `1` |
+
+The [host replay](../package/battery/adsp/tests/PasReplay.h) uses the real
+firmware layout with a simulated platform. The first crypto reference ends
+after DTB placement. LPASS precedes `on`. The second crypto reference spans
+both authentications through Ready. A late Handover may release proxies once.
+A stop must first retire GLINK and obtain the [Q6 exchange](official-adsp-stop.md).
+Only then can the owner acquire shutdown bandwidth, stop 1 and 36 in order,
+withdraw bandwidth, send `off` and release any remaining proxies. Failures
+terminate that attempt. The live survey still stops before firmware submission.

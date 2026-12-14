@@ -203,3 +203,71 @@ in turn. REA PE records `ev_7c0a2a1c353b` and `ev_9514aff84570` identify
 the Official and HyperOS4 ICBDxe extracts. The two `.text` ranges have
 SHA-256 `c4a3e73ae9a0206ed061dd57ba491d5b2bbe2018e9db86889d0b6a8f53e0c11a`.
 The route assignments come from the device trees and QNoC relocations.
+
+## RAM39 active bandwidth transactions
+
+**Production BCM writes remain disabled.** The saved RAM38 console at
+`hw-ram38/console.log` lines 1164-1181 reports eight matches, 16 completions,
+no changes and `raw=0,0` for every resource. The samples establish repeatable
+responses. They give no calibration for the active command format or proof of
+exclusive ownership. The paired reader stays independent of the
+[transaction](../package/battery/adsp/AdspBandwidthTransaction.h).
+
+`AdspBandwidthTransaction<Owner>` models the two post-sync active requests.
+Use one instance on a serialized worker. Check `AdspBcm::Result` after every
+operation. Only `Ok` permits the next step.
+
+| Boundary | Operation |
+| --- | --- |
+| Before DTB loading | `begin(db)` checks all eight records and reserves the owner. `request(AdspBandwidth::Crypto)` takes the first SCM reference. |
+| DTB placed | `withdraw(AdspBandwidth::Crypto)` drops that reference. |
+| Q6 prepared, before `load_state` | `request(AdspBandwidth::Lpass)` |
+| XO, CX and MX enabled | `request(AdspBandwidth::Crypto)` for authentication and startup. |
+| SCM work finished | `withdraw(AdspBandwidth::Crypto)` on the normal ready path. Shutdown needs its own crypto reference. |
+| Confirmed handover | `withdraw(AdspBandwidth::Lpass)` independently of the crypto reference. |
+| All uses finished or a confirmed safe abort | `rollback()` restores remaining changes and closes the reservation. |
+
+Crypto is reference counted. LPASS has one owner. A path withdrawal leaves
+shared votes intact while the other path needs them. The transaction keeps
+the exact previous valid bit and X/Y, including an existing ACV performance
+request. It skips unchanged entries and rebuilds commit and wait on the last
+changed command per VCD. Numeric votes reach `0x3fff` in both fields. SH1
+and ACV request enable only. The voter appends BCMs at `0x49c..0x4c0`,
+sorts by ascending VCD at `0x8a8..0x8b8` and `0x108c..0x1098`, and sets
+active wait on the tail at `0x910..0x94c`. The adapter covers active state
+only. It leaves wake and sleep programming untouched.
+
+### Production owner contract
+
+```cpp
+uint64_t acquire();
+bool owned(uint64_t generation) const;
+bool snapshot(uint64_t generation, AdspBcm::State &state);
+AdspBcm::Reply submit(uint64_t generation, const AdspBcm::Batch &batch);
+AdspBcm::Reply retire(uint64_t generation, const AdspBcm::Batch &batch);
+bool release(uint64_t generation);
+```
+
+A nonzero generation must cover the entire HLOS command history, DRV2 slots
+and IRQ handling. `snapshot` supplies eight address-matched `OwnedActive`
+records from the exclusive writer's confirmed commands in diagnostic ID
+order. It runs at acquisition, before changes and after a definitive reply.
+READ responses, external records, unknown bits, inconsistent valid bits,
+unsupported masks and zero post-sync keepalives block the transaction.
+
+`Complete` requires fresh completion of the entire batch and slot retirement.
+`NotIssued` requires proof of no effects. Partial execution or timeout returns
+`Uncertain`. Keep the owner, mapping and batch alive while `held()` is true.
+`resume()` may only retire the pending batch under its original grant. It
+never reissues the request. A mismatch or lost grant blocks all further
+access, including rollback. `paths()` reports only confirmed references.
+
+No live owner supplies this history or a verified BCM batch transport yet.
+A production integration must coordinate rails and Goodix under the same
+reservation, retain supply and launch gates and propagate withdrawal errors.
+`AdspBoot` now checks every `dropScm()` in launch, abort and stop. The
+[RAM38 read pairs](EARLY-CDC.md#d94ap-ram-run-38) were all zero and do
+not establish an owned active command history.
+The [host tests](../package/battery/adsp/tests/AdspBandwidthTest.h) exercise
+1,536 overlap and restoration cases plus invalid records, partial execution,
+late completions and ownership changes through the existing ADSP test runner.

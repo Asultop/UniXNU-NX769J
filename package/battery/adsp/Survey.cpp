@@ -130,8 +130,7 @@ static void proxyPass() {
         }
         if (rc != AdspRailResult::Ok || rails.held() || !Smp2pBoot<AopBus>::published(bus, base)) return;
     }
-    probePas();
-    if (!Smp2pBoot<AopBus>::published(bus, base)) return;
+    if (!probePas() || !Smp2pBoot<AopBus>::published(bus, base)) return;
     AdspLoadState load{};
     if (!loadMessage(load, true)) return;
     if (!Smp2pBoot<AopBus>::published(bus, base)) return;

@@ -40,12 +40,15 @@ struct RailBus {
 struct ScmReply { int64_t status; uint64_t value; };
 static ScmReply scmQuery(bool available, unsigned pas) {
     const uint64_t fn = available ? 0x42000601 : 0x42000207;
-    if (!available && pas != 36 && pas != 1) return {-1, 0};
+    // Availability takes an owner/service/command ID. The actual SMC
+    // remains INFO_IS_CALL_AVAIL for all five operations.
+    if (available ? !AdspBoot::knownCommand(pas) : (pas != AdspBoot::Dtb && pas != AdspBoot::Dsp))
+        return {-1, 0};
     uint64_t first = fn, session = 0;
     unsigned busy = 0;
     for (unsigned resume = 0; resume < 128; ++resume) {
         register uint64_t x0 asm("x0") = first, x1 asm("x1") = 1;
-        register uint64_t x2 asm("x2") = available ? 0x02000207 : pas, x3 asm("x3") = 0;
+        register uint64_t x2 asm("x2") = available ? (0x02000200u | pas) : pas, x3 asm("x3") = 0;
         register uint64_t x4 asm("x4") = 0, x5 asm("x5") = 0, x6 asm("x6") = session, x7 asm("x7") = 0;
         asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
                      :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
@@ -55,8 +58,8 @@ static ScmReply scmQuery(bool available, unsigned pas) {
     }
     return {-1000, 0};
 }
-static void probePas() {
-    const auto api = scmQuery(true, 0);
+static bool probePas() {
+    const auto api = scmQuery(true, AdspBoot::Supported);
     ScmReply dtb{-1, 0}, dsp{-1, 0};
     if (!api.status && api.value == 1) {
         dtb = scmQuery(false, AdspBoot::Dtb);
@@ -65,5 +68,10 @@ static void probePas() {
     printf("NX769J ADSP support api=%lld,%llx dtb=%lld,%llx dsp=%lld,%llx submitted=0\n",
            (long long)api.status, (unsigned long long)api.value, (long long)dtb.status,
            (unsigned long long)dtb.value, (long long)dsp.status, (unsigned long long)dsp.value);
+    if (dtb.status || dsp.status || dtb.value != 1 || dsp.value != 1) return false;
+    const auto caps = AdspBoot::capabilities([](unsigned op) { return scmQuery(true, op); });
+    printf("NX769J ADSP calls checked=%x available=%x failed=%u rc=%lld value=%llx submitted=0\n",
+           caps.checked, caps.available, caps.failed, (long long)caps.status, (unsigned long long)caps.value);
+    return caps.complete();
 }
 } // namespace

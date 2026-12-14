@@ -11,19 +11,30 @@ struct Replay {
     AdspBoot::Reply failure = AdspBoot::Rejected;
     bool coldOwner() const { return owner; }
     bool supply() const { return true; }
-    bool bandwidth() const { return bw; }
-    void dropScm() { drop = true; }
-    bool prepareQ6() const { return calls == 2 && loads == 1; }
-    bool request(bool value) { assert(value != on); on = value; return true; }
+    unsigned drops = 0, failDrop = 0, failShutdown = 0, releaseCount = 0;
+    bool scm = false, lpass = false, stopAck = true, retired = false;
+    bool bandwidth() { assert(!scm); return scm = bw; }
+    bool rprocBandwidth() { assert(!scm && !on && !lpass); return lpass = true; }
+    bool dropScm() {
+        assert(scm);
+        if (++drops == failDrop) return false;
+        scm = false;
+        return drop = true;
+    }
+    bool prepareQ6() const { return !scm && calls == 2 && loads == 1; }
+    bool retirePeer() { assert(on && !scm && !retired); return retired = true; }
+    bool stopPeer() const { assert(retired); return stopAck; }
+    bool request(bool value) { assert(!scm && value != on && (!value || lpass)); on = value; return true; }
     bool raise() { assert(on && loads == 1 && calls == 2); return raised = true; }
-    bool releaseProxies() { released = true; raised = false; return true; }
+    bool releaseProxies() { assert(!scm && !releaseCount++); released = true; raised = lpass = false; return true; }
     bool publish() const { return calls == 5 && loads == 56; }
     AdspBoot::Peer service() const { assert(on && raised && calls == 6); return result; }
     AdspBoot::Reply pas(AdspBoot::Op op, unsigned id, uint64_t a, uint64_t b) {
+        assert(scm);
         if (op == AdspBoot::Shutdown) {
             assert(!a && !b && (!shutdown || (shutdown == 1 && id == 36)));
             shutdown = shutdown * 100 + id;
-            return AdspBoot::Accepted;
+            return id == failShutdown ? AdspBoot::Unknown : AdspBoot::Accepted;
         }
         const bool dtb = calls < 3;
         assert(id == (dtb ? 36u : 1u));
@@ -60,7 +71,7 @@ inline void replayBoot(const FirmwarePair &pair, unsigned expected) {
             lost.fail = failure;
             lost.failure = AdspBoot::Unknown;
             assert(uncertain.start(lost, pair, base, 0x80000000) == AdspBoot::Uncertain);
-            assert(uncertain.pinned == (failure < 4 ? 1u : 3u) && !lost.shutdown && !lost.drop);
+            assert(uncertain.pinned == (failure < 4 ? 1u : 3u) && !lost.shutdown && lost.scm && !lost.released);
         }
     }
     for (auto peer : {AdspBoot::Started, AdspBoot::Fault, AdspBoot::Waiting}) {
@@ -70,7 +81,39 @@ inline void replayBoot(const FirmwarePair &pair, unsigned expected) {
         auto rc = boot.start(p, pair, base, 0x80000000);
         assert(boot.running && p.on && p.raised && !p.shutdown);
         if (peer == AdspBoot::Started) assert(rc == AdspBoot::Ready && !boot.pinned && !boot.handedOver);
-        else assert(rc == AdspBoot::NoReady && boot.pinned == 3 && !p.drop);
+        else assert(rc == AdspBoot::NoReady && boot.pinned == 3 && p.scm && boot.stop(p) == AdspBoot::Refused);
+    }
+    for (unsigned mode = 0; mode < 9; ++mode) {
+        Replay p{pair};
+        AdspBoot boot;
+        if (mode <= 1) p.failDrop = mode + 1;
+        if (mode >= 2 && mode <= 3) p.result = AdspBoot::Started;
+        auto rc = boot.start(p, pair, base, 0x80000000);
+        if (mode <= 1) {
+            assert(rc == AdspBoot::ReleaseFailed && p.scm && !p.released && !p.shutdown);
+            assert(mode ? boot.running && p.on : boot.pinned == 1 && !p.on && p.calls == 2);
+            assert(boot.stop(p) == AdspBoot::Refused);
+            continue;
+        }
+        assert(rc == AdspBoot::Ready && p.drops == 2);
+        if (mode == 2) {
+            assert(boot.handover(p) == AdspBoot::Refused && !p.released);
+            p.result = AdspBoot::HandedOver;
+            assert(boot.handover(p) == AdspBoot::Ready && p.released);
+            assert(boot.handover(p) == AdspBoot::Refused);
+        }
+        p.stopAck = mode != 4;
+        if (mode == 5 || mode == 6) p.failShutdown = mode == 5 ? 1 : 36;
+        if (mode == 7) p.failDrop = 3;
+        rc = boot.stop(p);
+        assert(boot.stop(p) == AdspBoot::Refused && p.retired);
+        if (mode == 4) assert(rc == AdspBoot::StopFailed && !p.shutdown && p.on && boot.running);
+        else if (mode == 5 || mode == 6) {
+            assert(rc == AdspBoot::Uncertain && p.on && p.scm);
+            assert(p.shutdown == (mode == 5 ? 1u : 136u) && boot.running == (mode == 5));
+        } else if (mode == 7) assert(rc == AdspBoot::ReleaseFailed && p.on && p.scm);
+        else assert(rc == AdspBoot::Stopped && !boot.running && !p.on && !p.scm && !p.lpass &&
+                    p.shutdown == 136 && p.releaseCount == 1 && p.drops == 3);
     }
     for (bool owner : {false, true}) {
         Replay p{pair};

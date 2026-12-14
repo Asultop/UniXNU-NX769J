@@ -66,6 +66,61 @@ at `CONFIG_HZ=250` (Image `IKCFG_ST` at `0x108c530`).
    `0x1bfc`). Unprepare disables handover and tests the latch (Q6 `0x58..0x68`).
    PAS calls release at `0x1c10` only if handover was missing.
 
+## XNU endpoint lifecycle
+
+Keep one [Smp2pEndpoint](../package/battery/transport/Smp2pEndpoint.h) on
+the serialized AP worker from `prepare(generation, owner)` through
+`disconnect(generation)`. The [owner contract](official-smp2p.md#owner-integration)
+applies to each operation. Check the return code before using `lifecycle()`.
+It borrows state for this generation. Copy the evidence before disconnect.
+
+1. After authentication, call `service(generation, event)` on notifications
+   and a bounded timer. `event.slot` identifies `slave-kernel` in item 443.
+   `Smp2p::MaxEntries` means absent. `baseline` requires all four bits low
+   in a real slot. A first high ready or handover supplies no edge. A clean
+   ready rise sets `ready`. A handover rise latches `handover` independently,
+   including a pulse before ready or a simultaneous rise. Map ready alone to
+   `AdspBoot::Started` and both to `HandedOver`. Release proxies once.
+2. `Result::PeerFault` invalidates the launch. `fatal` takes priority over
+   simultaneous rises. `lost` covers restart, changed features or capacity,
+   fewer entries, a missing or moved slot, unsolicited ACK and loss of ready
+   before stop. Both flags persist. Retire GLINK. A live binding can still
+   service SSR and clear an owned request under separate grants.
+3. Retire GLINK before an authorized shutdown. Call `setStop(generation, true)`.
+   It checks the peer again under mutex 3 and saves `stopBaseline`
+   with bit 3 low before setting only `master-kernel` bit 0. `Waiting` leaves
+   the request low. The owner decides whether the DSP is running. Neither
+   ready nor handover grants shutdown permission.
+4. With `stopping()` true, check the owner's deadline before each `service`.
+   `ready` stays false. Only a later bit 3 rise in the same slot latches
+   `stopAck` and its first `stopValue`. The first poll can capture it. A
+   repeated request leaves the baseline intact. A fault revokes the ACK.
+   Record watchdog events separately. Sampling can miss an intervening pulse
+   or reset. Revoke the grant on external loss of ownership.
+5. Call `setStop(generation, false)` while authorized, including on timeout
+   or peer fault. Clear cannot credit a late ACK. A torn or invalid peer
+   during stop invalidates the proof while allowing cleanup if the AP item,
+   layout and grant remain intact. Set and clear check bit 0 after unlock
+   before ringing `(3, 2)`. Require `Ok`, `cleared`, `stopAck` and no fault
+   for a completed exchange. After clear, service and a new request return
+   `Stale`. Use a new generation for another launch.
+
+`Busy` permits a bounded retry. A damaged AP binding, failed release, lost
+grant or failed notification retires the endpoint. The store may be visible.
+Preserve reservations and reconcile the AP request before reuse.
+
+[Survey.cpp](../package/battery/adsp/Survey.cpp) currently calls the one-shot
+`Smp2pBoot::publish()` and samples a separate read-only observer. Publication
+disconnects immediately. Live use needs a persistent endpoint and owner with
+authenticated service and shutdown grants. The existing pre-start layout
+check requires 443 to be absent. Keep it out of the live polling path.
+
+Run `python -B -m unittest scripts.test_nx769j_transport -v` from the board
+root. The [endpoint replay](../package/battery/transport/tests/Smp2pEndpoint.cpp)
+exercises startup ordering, stale and fresh ACKs, continuity, clear and
+publication failures. The optional [Houji peer](../package/battery/transport/tests/Houji.cpp)
+exercises normal stop and refusal after fatal using the reference codec.
+
 ## Next hardware checkpoints
 
 - Verify one owner for the shared IPCC receiver before clearing IDs. The
