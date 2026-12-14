@@ -13,11 +13,12 @@ static unsigned copies;
 extern "C" uint32_t nx769j_gop_copy_number(void) { return copies; }
 static bool control, bcl;
 static unsigned badSid, polls[8];
-static uint8_t bclRegs[8][128];
+static uint8_t bclRegs[8][256];
 extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *value) {
     assert(bcl && (sid == 1 || sid == 7));
-    assert(offset == 1 || offset == 14 || offset == 0x46 || offset == 8 || offset == 0x76);
-    ++polls[sid];
+    assert(offset == 1 || offset == 14 || offset == 0x46 || offset == 8 || offset == 0x76 ||
+           (offset == 0x86 && sid == 7));
+    if (offset != 0x86) ++polls[sid];
     if (badSid == sid) return false;
     *value = bclRegs[sid][offset];
     return true;
@@ -132,9 +133,63 @@ static void checkGovernor() {
         assert(!nx769j_adsp_power_ready());
         tick(0xff);
         assert(nx769j_adsp_power_ready());
+        uint8_t raw;
+        int ma;
+        auto &adc = bclRegs[7][0x86];
+        assert(!supply.current(nx769j_bcl_read, raw, ma) && !ma);
+        adc = 0x10;
+        assert(supply.current(nx769j_bcl_read, raw, ma) && ma == 1500);
+        adc = 0xf0;
+        assert(supply.current(nx769j_bcl_read, raw, ma) && ma == -1500);
+        adc = 0xff;
+        assert(!supply.current(nx769j_bcl_read, raw, ma) && raw == 255 && !ma);
+        badSid = 7;
+        assert(!supply.current(nx769j_bcl_read, raw, ma) && !ma && !raw);
+        badSid = 0;
+        assert(nx769j_adsp_power_ready() && !b.faults);
+        // Replay the RAM38 descent under sustained load and frame hints.
+        auto voltage = [&](unsigned raw, unsigned count, Band expected) {
+            bclRegs[7][0x76] = uint8_t(raw);
+            for (unsigned n = 0; n < count; ++n) {
+                ++copies;
+                tick(0xff);
+                assert(supply.band == expected);
+                for (unsigned d = 1; d < 4; ++d) {
+                    const auto &p = policies[d];
+                    const auto &lut = tables[d];
+                    const unsigned top = expected == Minimum ? 0 : expected == Third ? lut.highest / 3 :
+                                         expected == Half ? lut.highest / 2 : lut.highest * 3 / 4;
+                    assert(!p.failed && p.ceiling == lut.atMost(top) && p.current == p.ceiling);
+                    assert(domains[d * 1024 + 0x320/4] == lut.index[p.current]);
+                }
+                assert(domains[0x320/4] == 18);
+                assert(bool(nx769j_adsp_power_ready()) == (expected == Normal));
+            }
+        };
+        supply.resetWindow();
+        voltage(72, 1, Half);     // 3587
+        voltage(70, 1, Third);    // 3487
+        voltage(69, 1, Third);    // 3438
+        voltage(67, 1, Minimum);  // 3338, before any 3300 mV stop
+        assert(!supply.low && !supply.tripped() && !nx769j_opp_cx_ready());
+        voltage(69, 8, Minimum);  // Below the first recovery threshold
+        voltage(70, 7, Minimum);
+        assert(supply.samples == 19 && supply.minimumMv == 3338 && supply.floorTicks == 16);
+        voltage(70, 1, Third);
+        voltage(71, 8, Third);    // 3537 cannot lift the second limit
+        voltage(72, 7, Third);
+        voltage(72, 1, Half);
+        voltage(73, 7, Half);
+        voltage(73, 1, Normal);
+        assert(nx769j_opp_cx_ready());
         bclRegs[7][0x76] = 0x7f;
         tick(0xff);
         assert(!nx769j_opp_cx_ready() && !nx769j_adsp_power_ready() && b.state == NoSample && !b.mv);
+        assert(supply.band == Minimum && supply.invalid == 1 && !policies[2].current);
+        voltage(80, 7, Minimum);
+        supply.gap();
+        voltage(80, 7, Minimum);
+        voltage(80, 1, Normal);
         bclRegs[7][0x76] = 66; // 3288 mV
         for (unsigned i = 0; i < 3; ++i) tick(0xff);
         assert(supply.low == 3 && !supply.lowMv && !policies[2].current);
@@ -145,6 +200,8 @@ static void checkGovernor() {
         for (unsigned i = 0; i < 4; ++i) tick(0xff);
         bclRegs[7][0x76] = 80;
         tick(0xff);
+        supply.gap();
+        voltage(80, 8, Minimum);
         assert(supply.lowMv == 3238 && !policies[2].current && !nx769j_opp_cx_ready());
         supply = {}; supply.enabled = true;
         badSid = 1;
@@ -153,7 +210,7 @@ static void checkGovernor() {
         badSid = 0;
         unsigned count = polls[1];
         for (unsigned i = 0; i < 19; ++i) tick(0xff);
-        assert(polls[1] == count && b.state == Valid);
+        assert(polls[1] == count && b.state == Valid && supply.band == Minimum && !supply.good);
         bclRegs[1][0x46] = 0;
         bclRegs[1][8] = 7;
         tick(0xff);

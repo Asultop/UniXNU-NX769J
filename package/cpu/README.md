@@ -177,7 +177,10 @@ recovery. The separate host ceiling and observer lease still apply.
   tenths of a degree Celsius. `-401` means an incomplete group. No SROT,
   L3 or GPU control register is accessed. These are sparse snapshots, not
   a peak temperature guarantee.
-* `DVFS` gives the current policy target and thermal cap in kHz, cumulative
+* `BCL window` reports the lowest valid SID7 reading and time spent at the
+  minimum supply band in 50 ms ticks. `BCL current` samples the independent
+  signed current channel. See the [supply policy](../../docs/official-bcl.md#ram39-supply-policy).
+* `DVFS` gives the target and combined thermal and supply cap in kHz, cumulative
   confirmed changes, hint windows and the write failure latch. Compare
   these against OPP request indices. A request alone cannot establish speed.
 

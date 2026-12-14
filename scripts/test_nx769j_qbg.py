@@ -44,6 +44,22 @@ class QbgTests(unittest.TestCase):
                 self.assertIsNone(stream.progress.supply_low)
                 self.assertIsNone(stream.progress.supply_trip)
 
+    def test_ui_power_window(self):
+        stream = ObserverText()
+        rows = ['NX769J BCL window samples=98 invalid=1 min_mv=3288 floor=9 band=1 good=0',
+                'NX769J BCL current sid=7 valid=1 raw=f0 scaled_ma=-1500',
+                'NX769J SCPQ n=9 usb=1 dc=0 path=usb state=DISABLED',
+                'NX769J SCPQ input n=10 icl_max_ma=500 icl_final_ma=500',
+                'NX769J SCPQ usbin n=10 rt=1 plug=1 collapse=0 uv=0 ov=0',
+                'NX769J SCPQ n=39 usb=1 dc=0 path=usb state=FULLON',
+                'NX769J QBG n=40 apid=521 ibat_raw=c07b']
+        data = ''.join(f'{s}\r\n{s}\n' for s in rows + ['NX769J QBG n=41 apid=521']).encode()
+        for i in range(0, len(data), 13):
+            stream.console(data[i:i+13])
+        self.assertEqual(list(stream.progress.events.values()), rows)
+        self.assertIsNone(stream.progress.supply_min)
+        self.assertIsNone(stream.progress.supply_low)
+
     def test_gauge_data_does_not_affect_bcl(self):
         stream = ObserverText()
         rows = [f'NX769J QBG n={n} apid=600 ocv=4e20,ffff pon_mv=3892,-1 ibat_raw=ff00 ibat2=8000 present2=0 mode=00' for n in range(1, 9)]

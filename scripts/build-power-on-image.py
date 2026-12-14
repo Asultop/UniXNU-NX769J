@@ -308,6 +308,10 @@ def check_bcl_handoff(blob):
                 nodes[child].get('compatible') == b'qcom,bcl-v5\0' and
                 nodes[child].get('reg') == struct.pack('>II', 0x4700, 0x100),
                 f'Unexpected NX769J BCL binding at SID{sid}')
+        # The stock signed current conversion assumes the default range.
+        # The QG selector is global to both banks in bcl_pmic5.ko.
+        for prop in ('qcom,ibat-use-qg-adc-5a', 'qcom,ibat-ccm-hw-support', 'nvmem-cell-names'):
+            require(prop not in nodes[child], f'Unexpected BCL current scale at SID{sid} from {prop}')
 
 
 def check_gpu_handoff(blob):

@@ -99,3 +99,60 @@ echoes. Replaying run 27 in 113-byte chunks requested a stop at 150671316
 device us and 3238 mV. The full log reached 3089 mV. A live automatic
 return still needs a GO and a fresh same-path 9008. Compare SMEM item 81
 only as a [boot snapshot](official-battery-sources.md#passive-boot-record).
+
+## RAM39 supply policy
+
+The stock BCL and CPU modules come from the two `vendor_boot.img` files
+listed above. The stock image has SHA-256
+`c479245c1623d8ed1f41697c44c71a42251b6b1350d5d9a59d2fe0f45f60b1b4`.
+Compare the current, voltage and USBIN records from the same boot.
+
+| Band | Entry | Recovery | Maximum CPU request |
+| --- | --- | --- | --- |
+| 0 | Missing pair, alert, late tick or SID7 at most 3400 mV | Eight readings above 3450 mV | First non-boost row |
+| 1 | SID7 at most 3500 mV | Eight readings above 3550 mV | One third of the highest non-boost frequency |
+| 2 | SID7 at most 3600 mV | Eight readings above 3600 mV | Half the highest non-boost frequency |
+| 3 | Eight readings above 3600 mV | Drop immediately on a lower reading | Normal thermal controller |
+
+The lowest applicable ceiling wins. Recovery counters run together. A gap
+above 300 ms clears streaks but preserves latched trips. These trial settings
+follow the [RAM38 voltage trace](EARLY-CDC.md#d94ap-ram-run-38) and the ADC
+step of about 50 mV. The 3300 mV stop and both hardware comparators retain
+their original behavior. Touch and frame hints cannot override the cap.
+
+`BCL window` summarizes the prior five seconds of worker ticks. The first
+report contains one tick. `min_mv` ignores invalid SID7 samples and uses
+zero for an empty interval. `invalid` counts missing pairs. `floor` counts
+band 0 ticks. The host still uses the original timestamped voltage and trip
+rows to decide when to return to EDL.
+
+### Current channel
+
+`bcl_pmic5.ko` reads `base + 0x86` and sign extends the byte at `.text`
+`0xb7c..0xba8`. The captured ABL tree has neither `qcom,ibat-use-qg-adc-5a`
+nor `qcom,ibat-ccm-hw-support` on either BCL node. Both lack
+`nvmem-cell-names`. Probe selects the default factor 10 at `0xcc..0x160`
+and `0x1e4`. The normal revision 4 branch at `0xbfc..0xc2c` and
+`0xc88..0xc98` computes `signed_byte * 10 * 93753 / 10000` mA with signed
+truncation. The packer rejects overrides. `BCL current` samples only the
+identified, enabled SID7 bank with a valid voltage and parameter `0x47`.
+Zero would reuse a previous sample in Android. The observer treats zero,
+`0xff` and transport errors as unknown. Polarity and freshness need live
+correlation. No current sample affects a vote or stop decision.
+
+### CPU register check
+
+The captured ABL and stock vendor tree at `0x8b5cac` select
+`qcom,cpufreq-epss` and physical domains `0,0,3,3,3,1,1,2`. The stock
+`qcom-cpufreq-hw.ko` SHA-256 is
+`2e37ac82d0d6669c88a8ec1d95ee229aa5381f6d55507b577b8c802dd3f33f0e`.
+Its `.text` and `.rela.text` match HyperOS4. The relocation at `.rodata+0x190`
+selects `epss_soc_data` at `+0x350`. `qcom_cpufreq_hw_target_index` loads
+field `+0x1c` at `0x1388` and writes the index at `0x1390` to domain offset
+`0x320`. The LMH poll at `0x195c..0x1998` selects `+0x20` and masks the low
+byte. These agree with the existing EPSS windows. Domain 0 stays read-only.
+
+`out/ios27/ram39/rea/` contains the ELF section and relocation analysis.
+REA `inspect-pe-resources` identified the stock `ClockDxe` payload as
+`ev_205d6f79e41465b62914396e9882756fe9fa66c6057057771aba8632b667d381`.
+The register evidence comes from the Android module and device trees.

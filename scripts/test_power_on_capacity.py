@@ -47,6 +47,11 @@ class CapacityTests(unittest.TestCase):
                 with patch.dict(nodes[node], {field: bad}), self.assertRaisesRegex(ValueError, 'BCL'):
                     boot.check_bcl_handoff(b'')
 
+            for node in (key for key in nodes if key.endswith('/bcl@4700')):
+                for prop in ('qcom,ibat-use-qg-adc-5a', 'qcom,ibat-ccm-hw-support', 'nvmem-cell-names'):
+                    with patch.dict(nodes[node], {prop: b''}), self.assertRaisesRegex(ValueError, 'current scale'):
+                        boot.check_bcl_handoff(b'')
+
     def test_gmu_route_tracks_the_provider_and_rejects_a_shared_stream(self):
         def cells(*values):
             return struct.pack('>' + 'I' * len(values), *values)

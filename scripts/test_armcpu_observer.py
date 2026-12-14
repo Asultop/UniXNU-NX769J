@@ -29,6 +29,7 @@ class ObserverTests(unittest.TestCase):
             guarded = subprocess.check_output([binary, 'bcl'], timeout=5)
             self.assertIn(b'CX blocked map=1 supply=0 mv=3986 good=1 trip=0', guarded)
             self.assertIn(b'CX blocked map=1 supply=0 mv=3986 good=0 trip=1', guarded)
+            self.assertIn(b'BCL window samples=1 invalid=0 min_mv=3986 floor=1 band=0 good=1', guarded)
             self.assertIn(b'BCL sid=1 state=no-adc', guarded)
             self.assertIn(b'BCL trip sid=7 levels=2', guarded)
             self.assertIn(b'BCL low sid=7 mv=3238 samples=4', guarded)

@@ -50,15 +50,43 @@ struct Bank {
     }
 };
 
+// These bands are board policy for the quantized SID7 channel. A zero
+// ceiling selects the first validated XO row. Domain 0 remains read-only.
+enum Band : unsigned { Minimum, Third, Half, Normal };
 struct Guard {
     Bank banks[2];
     unsigned good, low, lowMv;
     bool enabled;
+    Band band;
+    unsigned aboveFloor, aboveThird;
+    // Five-second report window. Capture dips between printed samples.
+    unsigned samples, invalid, minimumMv, floorTicks;
+
+    // Stock bcl_read_ibat uses a signed byte at SID7:4786. Keep this
+    // separate from safety decisions. Never carry forward a stale zero.
+    template<class Read> bool current(Read read, uint8_t &raw, int &ma) const {
+        const Bank &b = banks[1];
+        raw = 0;
+        ma = 0;
+        if (!enabled || b.state != Valid || b.major != 4 || b.param != 0x47 ||
+            !read(7, 0x86, &raw) || !raw || raw == 0xff) return false;
+        const int code = raw < 128 ? int(raw) : int(raw) - 256;
+        ma = code * 93753 / 1000;
+        return true;
+    }
+
+    void gap() {
+        good = low = aboveFloor = aboveThird = 0;
+        band = Minimum;
+    }
+    void resetWindow() { samples = invalid = minimumMv = floorTicks = 0; }
 
     bool tripped() const { return lowMv || banks[0].tripped || banks[1].tripped; }
     bool ready() const { return !enabled || (!tripped() && good == 8); }
     unsigned cap(unsigned highest) const {
-        if (tripped() || low) return 0;
+        if (!enabled) return highest;
+        if (tripped() || low || band == Minimum) return 0;
+        if (band == Third) return highest / 3;
         return ready() ? highest : highest / 2;
     }
     template<class Read> void poll(Read read) {
@@ -73,8 +101,31 @@ struct Guard {
             if (low < 4) ++low;
             if (low == 4 && !lowMv) lowMv = b.mv;
         } else low = 0;
-        if (a.state != NoAdc || a.param != 0x30 || !valid || b.mv <= 3600 || tripped()) good = 0;
-        else if (good < 8) ++good;
+        ++samples;
+        if (valid && (!minimumMv || b.mv < minimumMv)) minimumMv = b.mv;
+        const bool complete = a.state == NoAdc && a.param == 0x30 && valid;
+        if (!complete) ++invalid;
+        if (!complete || tripped()) {
+            good = aboveFloor = aboveThird = 0;
+            band = Minimum;
+        } else {
+            // Downgrade in this tick. Require a full window above each
+            // recovery threshold. One ADC code is about 50 mV.
+            auto streak = [&](unsigned &count, unsigned threshold) {
+                if (b.mv <= threshold) count = 0;
+                else if (count < 8) ++count;
+            };
+            streak(aboveFloor, 3450);
+            streak(aboveThird, 3550);
+            streak(good, 3600);
+            if (b.mv <= 3400) band = Minimum;
+            else if (b.mv <= 3500 && band > Third) band = Third;
+            else if (b.mv <= 3600 && band > Half) band = Half;
+            if (good == 8) band = Normal;
+            else if (aboveThird == 8) band = Half;
+            else if (aboveFloor == 8 && band < Third) band = Third;
+        }
+        if (band == Minimum) ++floorTicks;
     }
 };
 } // namespace nx769j_bcl

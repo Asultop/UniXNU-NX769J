@@ -56,6 +56,17 @@ void monitorSupply(bool report) {
     const unsigned before[] = {supply.banks[0].tripped, supply.banks[1].tripped};
     const auto low = supply.lowMv;
     supply.poll(nx769j_bcl_read);
+    if (report) {
+        printf("NX769J BCL window samples=%u invalid=%u min_mv=%u floor=%u band=%u good=%u\n",
+               supply.samples, supply.invalid, supply.minimumMv, supply.floorTicks,
+               unsigned(supply.band), supply.good);
+        uint8_t raw;
+        int ma;
+        const bool valid = supply.current(nx769j_bcl_read, raw, ma);
+        printf("NX769J BCL current sid=7 valid=%u raw=%02x scaled_ma=%d\n",
+               unsigned(valid), unsigned(raw), ma);
+        supply.resetWindow();
+    }
     if (supply.lowMv && (report || !low))
         printf("NX769J BCL low sid=7 mv=%u samples=4\n", supply.lowMv);
     for (unsigned i = 0; i < 2; ++i) {
@@ -277,7 +288,7 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     }
     const auto now = mach_absolute_time();
     const bool late = lastSample && nsSince(now, lastSample) > 300000000;
-    if (late) supply.low = supply.good = 0;
+    if (late) supply.gap();
     const bool report = nsSince(now, lastSupplyReport) >= 5000000000ULL;
     monitorSupply(report);
     if (report) lastSupplyReport = now;

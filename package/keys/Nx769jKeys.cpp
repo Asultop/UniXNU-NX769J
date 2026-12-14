@@ -195,14 +195,14 @@ readScpq(nx769j_scpq::Field field, uint16_t &value)
 	return true;
 }
 
-// One boot sample and seven periodic observations. Neither reader controls
+// Cover late GOP startup with up to 40 samples. Neither reader controls
 // charging, BCL or key delivery. A transport error parks the affected reader.
 void
 reportPower()
 {
 	namespace sc = nx769j_scpq;
 	namespace bg = nx769j_qbg;
-	if ((fQbgApid < 0 && !fScpqEnabled) || fPowerSamples >= 8 || fStreak || fParked) return;
+	if ((fQbgApid < 0 && !fScpqEnabled) || fPowerSamples >= 40 || fStreak || fParked) return;
 	const unsigned n = ++fPowerSamples;
 	bg::Sample value = {};
 	bg::Status result = bg::Transport;
@@ -229,6 +229,9 @@ reportPower()
 			// The numbered CDC row can already fill its 160-byte suffix. Pair by n in the raw log.
 			IOLog("NX769J SCPQ input n=%u icl_max_ma=%d icl_final_ma=%d batif_rt=%d missing=%d\n",
 			    n, power.iclMaxMa(), power.iclFinalMa(), power.batifRt, power.batteryMissing());
+			IOLog("NX769J SCPQ usbin n=%u rt=%d plug=%d collapse=%d uv=%d ov=%d\n",
+			    n, power.usbinRt, power.usbinPlugged(), power.usbinCollapse(),
+			    power.usbinUndervoltage(), power.usbinOvervoltage());
 		} else {
 			IOLog("NX769J SCPQ n=%u unavailable status=%u\n", n, unsigned(status));
 			if (status != sc::Changed) fScpqEnabled = false;
@@ -449,6 +452,8 @@ nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *value)
 {
 	if (!value || (sid != 1 && sid != 7) || !__atomic_load_n(&fBclReady, __ATOMIC_ACQUIRE)) return false;
 	switch (offset) {
+	case 0x86:
+		return sid == 7 && read8(fBclApid[1], offset, value) == READ_OK;
 	case 0x01: case 0x0e: case 0x46: case 0x08: case 0x76:
 		return read8(fBclApid[sid == 7], offset, value) == READ_OK;
 	default:

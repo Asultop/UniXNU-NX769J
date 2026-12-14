@@ -8,7 +8,7 @@ namespace nx769j_scpq {
 enum Field : unsigned {
     Identity, State, Path, Dc, Usb, Selector, Plug, Reason, Watchdog, Command, Status0f,
     BatifIdentity, BatifTemp, BatifRt, FastTimer, DcdcIdentity, DcdcRt, IclMax, IclFinal,
-    MiscIdentity, MiscTemp, Count
+    MiscIdentity, MiscTemp, UsbinIdentity, UsbinRt, Count
 };
 struct Register { unsigned ppid, offset, bytes; };
 constexpr Register Registers[Count] = {
@@ -27,11 +27,14 @@ constexpr Register Registers[Count] = {
     // DCDC ICLMax and ICLFinal from the firmware status block. See docs/official-input-current.md.
     {0x727, 0x06, 1}, {0x727, 0x09, 1},
     {0x72c, 0x04, 2}, {0x72c, 0x08, 1},
+    // USBIN real-time status only. See docs/official-scpq-faults.md.
+    {0x729, 0x04, 2}, {0x729, 0x10, 1},
 };
 constexpr uint16_t Expected = 0xa802;
 constexpr uint16_t ExpectedDcdc = 0xaa02;
 constexpr uint16_t ExpectedBatif = 0xab02;
 constexpr uint16_t ExpectedMisc = 0xaf02;
+constexpr uint16_t ExpectedUsbin = 0xac02;
 constexpr int Unknown = -1;
 
 struct Snapshot {
@@ -40,8 +43,14 @@ struct Snapshot {
     int selector = Unknown, plug = Unknown, reason = Unknown, watchdog = Unknown;
     int command = Unknown, status0f = Unknown, batifTemp = Unknown, batifRt = Unknown;
     int fastTimer = Unknown, dcdcRt = Unknown, iclMax = Unknown, iclFinal = Unknown, miscTemp = Unknown;
+    int usbinRt = Unknown;
 
     int plugged() const { return plug == Unknown ? Unknown : int(bool(plug & 0x20)); }
+    // USBIN plug-in is separate from the Type-C plug flag above.
+    int usbinPlugged() const { return usbinRt == Unknown ? Unknown : usbinRt & 1; }
+    int usbinCollapse() const { return usbinRt == Unknown ? Unknown : int(bool(usbinRt & 0x02)); }
+    int usbinUndervoltage() const { return usbinRt == Unknown ? Unknown : int(bool(usbinRt & 0x04)); }
+    int usbinOvervoltage() const { return usbinRt == Unknown ? Unknown : int(bool(usbinRt & 0x08)); }
     int commandEnabled() const { return command == Unknown ? Unknown : command & 1; }
     // Neither the status bit nor the timer codes establish watchdog expiry.
     int status0fBit0() const { return status0f == Unknown ? Unknown : status0f & 1; }
@@ -114,6 +123,7 @@ template<class Read> Status snapshot(Read read, Snapshot &out) {
         out.iclFinal = optional(IclFinal);
     }
     if (optional(MiscIdentity) == ExpectedMisc) out.miscTemp = optional(MiscTemp);
+    if (optional(UsbinIdentity) == ExpectedUsbin) out.usbinRt = optional(UsbinRt);
     return Ok;
 }
 
@@ -142,6 +152,7 @@ template<class Read, class Gauge> Status sample(Read read, Gauge gauge, Snapshot
     if (before.iclMax != after.iclMax) after.iclMax = Unknown;
     if (before.iclFinal != after.iclFinal) after.iclFinal = Unknown;
     if (before.miscTemp != after.miscTemp) after.miscTemp = Unknown;
+    if (before.usbinRt != after.usbinRt) after.usbinRt = Unknown;
     out = after;
     return Ok;
 }

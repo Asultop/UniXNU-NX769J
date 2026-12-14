@@ -7,20 +7,29 @@ int main() {
     using namespace nx769j_scpq;
     const unsigned addresses[] = {0x72504, 0x72606, 0x7270b, 0x72a10, 0x72b0b, 0x086bf,
                                   0x72b09, 0x7260a, 0x72694, 0x72646, 0x7260f, 0x72804, 0x7280d, 0x72810,
-                                  0x72690, 0x72704, 0x72710, 0x72706, 0x72709, 0x72c04, 0x72c08};
+                                  0x72690, 0x72704, 0x72710, 0x72706, 0x72709, 0x72c04, 0x72c08,
+                                  0x72904, 0x72910};
     static_assert(sizeof(addresses) / sizeof(*addresses) == Count);
     for (unsigned i = 0; i < Count; ++i) {
         const auto &reg = Registers[i];
         assert((reg.ppid << 8 | reg.offset) == addresses[i]);
-        const bool word = i < 2 || i == Watchdog || i == BatifIdentity || i == DcdcIdentity || i == MiscIdentity;
+        const bool word = i < 2 || i == Watchdog || i == BatifIdentity || i == DcdcIdentity ||
+                          i == MiscIdentity || i == UsbinIdentity;
         assert(reg.bytes == (word ? 2u : 1u));
     }
     uint16_t words[] = {0xa802, 0x1983, 0xe2, 0x04, 0x29, 0x01, 0x63, 4, 0x1f81, 1, 1, 0xab02, 0, 0,
-                        0x0b, 0xaa02, 0xc0, 0x0a, 0x0a, 0xaf02, 0x02};
+                        0x0b, 0xaa02, 0xc0, 0x0a, 0x0a, 0xaf02, 0x02, 0xac02, 0x11};
     static_assert(sizeof(words) / sizeof(*words) == Count);
     Snapshot out = {};
     unsigned fail = 0, change = 0;
     uint16_t changeMask = 1;
+    auto checkUsbin = [&](int raw) {
+        assert(out.usbinRt == raw);
+        assert(out.usbinPlugged() == (raw == Unknown ? Unknown : raw & 1));
+        assert(out.usbinCollapse() == (raw == Unknown ? Unknown : (raw >> 1) & 1));
+        assert(out.usbinUndervoltage() == (raw == Unknown ? Unknown : (raw >> 2) & 1));
+        assert(out.usbinOvervoltage() == (raw == Unknown ? Unknown : (raw >> 3) & 1));
+    };
     auto run = [&]() {
         unsigned step = 0, gauges = 0;
         auto result = sample([&](Field field, uint16_t &value) {
@@ -33,6 +42,7 @@ int main() {
             if (field == DcdcIdentity && (!ok || value != 0xaa02)) step += 3;
             if (field == BatifIdentity && (!ok || value != 0xab02)) step += 2;
             if (field == MiscIdentity && (!ok || value != 0xaf02)) ++step;
+            if (field == UsbinIdentity && (!ok || value != 0xac02)) ++step;
             return ok;
         }, [&] { ++gauges; }, out);
         assert(gauges == 1);
@@ -45,6 +55,7 @@ int main() {
             assert(out.fastTimerConfig() == Unknown && out.inputCurrentLimited() == Unknown);
             assert(out.iclMaxMa() == Unknown && out.iclFinalMa() == Unknown);
             assert(out.regulationActive() == Unknown && out.tempRange() == Unknown);
+            checkUsbin(Unknown);
         }
         return result;
     };
@@ -59,6 +70,7 @@ int main() {
     assert(out.regulationActive() == 0 && out.tempRange() == 1);
     // Both phases in the saved transition have the same 500 mA limits and RT flag.
     assert(out.iclMaxMa() == 500 && out.iclFinalMa() == 500);
+    checkUsbin(0x11);
     words[State] = 0x0087;
     words[Reason] = 5;
     assert(run() == Ok && out.usbValid() && !out.recheck() && !strcmp(out.phase(), "DISABLED"));
@@ -68,6 +80,15 @@ int main() {
     assert(out.fastTimerConfig() == 11 && out.inputCurrentLimited() == 1);
     assert(out.regulationActive() == 0 && out.tempRange() == 1);
     assert(out.iclMaxMa() == 500 && out.iclFinalMa() == 500);
+    checkUsbin(0x11);
+    // USBIN is independent of Type-C plug, USB validity and DCDC ICL.
+    words[UsbinRt] = 0x0e;
+    assert(run() == Ok && out.plugged() == 1 && out.usbValid() && out.inputCurrentLimited() == 1);
+    checkUsbin(0x0e);
+    words[UsbinIdentity] = 0xab02;
+    assert(run() == Ok && out.plugged() == 1 && out.usbValid() && out.batteryMissing() == 0);
+    checkUsbin(Unknown);
+    words[UsbinIdentity] = 0xac02;
     words[IclMax] = 30;
     words[IclFinal] = 0;
     assert(run() == Ok && out.iclMaxMa() == 1500 && out.iclFinalMa() == 0);
@@ -110,6 +131,7 @@ int main() {
         const bool miscFailed = which == MiscIdentity || which == MiscTemp;
         assert(out.regulationActive() == (miscFailed ? Unknown : 1));
         assert(out.tempRange() == (miscFailed ? Unknown : 5));
+        checkUsbin(which == UsbinIdentity || which == UsbinRt ? Unknown : 0x0e);
         return true;
     };
     for (fail = 1; fail <= Count * 2; ++fail) {
@@ -138,6 +160,8 @@ int main() {
     assert(optional(change));
     change = Count + MiscTemp + 1;
     assert(optional(change));
+    change = Count + UsbinRt + 1;
+    assert(optional(change));
     changeMask = 0x02;
     change = Count + BatifRt + 1;
     assert(optional(change));
@@ -152,6 +176,8 @@ int main() {
     change = Count + DcdcIdentity + 1;
     assert(optional(change));
     change = Count + MiscIdentity + 1;
+    assert(optional(change));
+    change = Count + UsbinIdentity + 1;
     assert(optional(change));
     change = 0;
     const char *states[] = {"INHIBIT", "TRICKLE", "PRECHG", "FULLON", "TAPER", "TERMINATION", "PAUSE", "DISABLED"};
@@ -168,7 +194,9 @@ int main() {
         words[IclMax] = i;
         words[IclFinal] = 255 - i;
         words[Watchdog] = (i << 8) | (255 - i);
+        words[UsbinRt] = 255 - i;
         assert(run() == Ok && out.selector == int(i));
+        checkUsbin(255 - int(i));
         assert(out.commandEnabled() == int(i % 2) && out.status0fBit0() == int(1 - i % 2));
         assert(out.barkCode() == int(i % 32) && out.biteCode() == int(i / 32));
         assert(out.fastTimerConfig() == int((i & 8) + i % 4));
