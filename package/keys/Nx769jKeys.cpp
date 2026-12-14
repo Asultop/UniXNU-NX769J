@@ -38,6 +38,7 @@
 #include "PonHistory.h"
 #include "Qbg.h"
 #include "Scpq.h"
+#include "../cpu/Bcl.h"
 #endif
 
 #ifndef NX769J_KEY_MONITOR
@@ -447,13 +448,24 @@ reportPonHistory()
 }  /* namespace */
 
 #ifdef NX769J_KEY_MONITOR
+// Preserve the transaction status. The stock driver substitutes a cached
+// value on a successful zero. XNU leaves that observation unavailable.
+extern "C" nx769j_bcl::Current nx769j_bcl_current(uint8_t *value);
+extern "C" nx769j_bcl::Current
+nx769j_bcl_current(uint8_t *value)
+{
+	using Current = nx769j_bcl::Current;
+	if (!value || !__atomic_load_n(&fBclReady, __ATOMIC_ACQUIRE) || fBclApid[1] < 0) return Current::Skipped;
+	const auto status = read8(fBclApid[1], 0x86, value);
+	if (status == READ_TIMEOUT) return Current::Timeout;
+	return status == READ_OK ? Current::Valid : Current::Error;
+}
+
 extern "C" bool
 nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *value)
 {
 	if (!value || (sid != 1 && sid != 7) || !__atomic_load_n(&fBclReady, __ATOMIC_ACQUIRE)) return false;
 	switch (offset) {
-	case 0x86:
-		return sid == 7 && read8(fBclApid[1], offset, value) == READ_OK;
 	case 0x01: case 0x0e: case 0x46: case 0x08: case 0x76:
 		return read8(fBclApid[sid == 7], offset, value) == READ_OK;
 	default:

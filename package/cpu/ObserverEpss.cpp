@@ -15,6 +15,7 @@ extern "C" uint64_t nx769j_cpu_idle_mach(unsigned int);
 extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 #endif
 
+extern "C" nx769j_bcl::Current nx769j_bcl_current(uint8_t *out);
 extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *out);
 extern "C" uint32_t nx769j_gop_copy_number(void);
 extern "C" unsigned nx769j_opp_cx_ready(void);
@@ -62,9 +63,9 @@ void monitorSupply(bool report) {
                unsigned(supply.band), supply.good);
         uint8_t raw;
         int ma;
-        const bool valid = supply.current(nx769j_bcl_read, raw, ma);
-        printf("NX769J BCL current sid=7 valid=%u raw=%02x scaled_ma=%d\n",
-               unsigned(valid), unsigned(raw), ma);
+        const auto status = supply.current(nx769j_bcl_current, raw, ma);
+        printf("NX769J BCL current sid=7 valid=%u raw=%02x scaled_ma=%d result=%s\n",
+               unsigned(status == nx769j_bcl::Current::Valid), unsigned(raw), ma, nx769j_bcl::name(status));
         supply.resetWindow();
     }
     if (supply.lowMv && (report || !low))

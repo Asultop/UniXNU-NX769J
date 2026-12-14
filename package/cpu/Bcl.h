@@ -11,6 +11,12 @@ inline const char *name(State s) {
     return names[s];
 }
 
+enum class Current : unsigned { Skipped, Timeout, Error, Zero, Rejected, Valid };
+inline const char *name(Current state) {
+    constexpr const char *names[] = {"skipped", "timeout", "error", "zero", "rejected", "valid"};
+    return names[unsigned(state)];
+}
+
 // One owner, the 50 ms EPSS worker. Cache only immutable identification.
 struct Bank {
     State state;
@@ -64,15 +70,20 @@ struct Guard {
 
     // Stock bcl_read_ibat uses a signed byte at SID7:4786. Keep this
     // separate from safety decisions. Never carry forward a stale zero.
-    template<class Read> bool current(Read read, uint8_t &raw, int &ma) const {
+    template<class Read> Current current(Read read, uint8_t &raw, int &ma) const {
         const Bank &b = banks[1];
         raw = 0;
         ma = 0;
-        if (!enabled || b.state != Valid || b.major != 4 || b.param != 0x47 ||
-            !read(7, 0x86, &raw) || !raw || raw == 0xff) return false;
+        if (!enabled || b.state != Valid || b.major != 4 || b.param != 0x47) return Current::Skipped;
+        uint8_t value = 0;
+        const auto status = read(&value);
+        if (status != Current::Valid) return status;
+        raw = value;
+        if (!raw) return Current::Zero;
+        if (raw == 0xff) return Current::Rejected;
         const int code = raw < 128 ? int(raw) : int(raw) - 256;
         ma = code * 93753 / 1000;
-        return true;
+        return Current::Valid;
     }
 
     void gap() {

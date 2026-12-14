@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../Bcl.h"
 #define NX769J_OPP_HOST_TEST 1
 constexpr int VM_PROT_READ = 1, VM_PROT_WRITE = 2;
 static uint64_t clockNs = 1000000000;
@@ -14,11 +15,18 @@ extern "C" uint32_t nx769j_gop_copy_number(void) { return copies; }
 static bool control, bcl;
 static unsigned badSid, polls[8];
 static uint8_t bclRegs[8][256];
+static bool currentTimeout;
+extern "C" nx769j_bcl::Current nx769j_bcl_current(uint8_t *out) {
+    using nx769j_bcl::Current;
+    assert(bcl);
+    *out = bclRegs[7][0x86]; // Even a stale transport byte must not escape on error.
+    if (currentTimeout) return Current::Timeout;
+    return badSid == 7 ? Current::Error : Current::Valid;
+}
 extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *value) {
     assert(bcl && (sid == 1 || sid == 7));
-    assert(offset == 1 || offset == 14 || offset == 0x46 || offset == 8 || offset == 0x76 ||
-           (offset == 0x86 && sid == 7));
-    if (offset != 0x86) ++polls[sid];
+    assert(offset == 1 || offset == 14 || offset == 0x46 || offset == 8 || offset == 0x76);
+    ++polls[sid];
     if (badSid == sid) return false;
     *value = bclRegs[sid][offset];
     return true;
@@ -136,15 +144,23 @@ static void checkGovernor() {
         uint8_t raw;
         int ma;
         auto &adc = bclRegs[7][0x86];
-        assert(!supply.current(nx769j_bcl_read, raw, ma) && !ma);
+        const auto sample = [&]() { return supply.current(nx769j_bcl_current, raw, ma); };
+        assert(sample() == Current::Zero && !ma && !raw);
         adc = 0x10;
-        assert(supply.current(nx769j_bcl_read, raw, ma) && ma == 1500);
+        assert(sample() == Current::Valid && ma == 1500);
         adc = 0xf0;
-        assert(supply.current(nx769j_bcl_read, raw, ma) && ma == -1500);
+        assert(sample() == Current::Valid && ma == -1500);
+        adc = 0x80;
+        assert(sample() == Current::Valid && ma == -12000);
         adc = 0xff;
-        assert(!supply.current(nx769j_bcl_read, raw, ma) && raw == 255 && !ma);
+        assert(sample() == Current::Rejected && raw == 255 && !ma);
+        currentTimeout = true;
+        assert(sample() == Current::Timeout && !ma && !raw);
+        currentTimeout = false;
         badSid = 7;
-        assert(!supply.current(nx769j_bcl_read, raw, ma) && !ma && !raw);
+        assert(sample() == Current::Error && !ma && !raw);
+        Guard idle{};
+        assert(idle.current(nx769j_bcl_current, raw, ma) == Current::Skipped && !ma && !raw);
         badSid = 0;
         assert(nx769j_adsp_power_ready() && !b.faults);
         // Replay the RAM38 descent under sustained load and frame hints.
