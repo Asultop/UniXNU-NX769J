@@ -1364,3 +1364,46 @@ in 1500 polls. SpringBoard PID 30 appeared. GOP had no opens or swaps at
 `13e98932a1d831eee76cfe435b9d19fbd452cbfc05577c1824f94635a3e9a58d`.
 The host saw 22 watchdog ACKs and no panic. COM10 returned on USB `1-2.2`
 0.464 seconds after CDC-EDL GO. This measured a commanded return.
+
+## D94AP RAM run 38
+
+On December 15, 2026 (Shanghai), `d892bfc` produced the fileset
+`7c2e09fcd41c41854476beb182c32ebf8d1ecb86a21e42fbd83f1bb92d00102c`.
+The host passed 103 tests, 265 branch checks, 11 QEMU image cases,
+both menu paths and 946 bytes of boot arguments. The last three RAM37
+preflight samples read 3587 mV. The host backed up all 96 MiB of `boot_a`,
+wrote only that partition and verified the full readback against
+`a9dd9de6526cd499688428051020fcf612f01e92f9c596066c59edbb6277805e`.
+
+Both root volumes verified and RAM Data mounted. All 56 private loads and
+both metadata buffers passed staging. LCX, LMX and XO each returned zero.
+All eight [BCM records](official-adsp-bandwidth.md) matched. The AP saw 16
+completions across two passes, all raw responses zero, and released DRV2.
+These values alone cannot establish bandwidth. The SCM and both PAS support
+queries returned `(0,1)`. AOP consumed each 64-byte message in five polls.
+The supply gate deferred rail increases. No PAS image was submitted.
+Sample 12 still had mask `0xe`, no slave, no RX and no Ready.
+
+Goodix used TCS0 for L14B with three `0x10101` completions in 180 us.
+Both HID interfaces registered. Goodix saw three frames in 27500 polls
+without contacts or errors. The keys saw no events or errors in 3250 polls.
+Seven CPUs reached timer and IPI masks `0x7f`. TSENS peaked at 51.3 C.
+Supply blocked all 51 GPU CX checks. No GMU work ran.
+
+SpringBoard (30) and backboardd (61) started. GOP opened at 115.081097 s,
+accepted the first surface at 149.330549 s, copied it at 149.352972 s and
+retired it at 149.384120 s. Three swaps completed without rejection or error.
+`hw-ram38/panel/gop-1-copy-1.png` shows the Apple logo at 1116 by 2480.
+The capture ends before a confirmed desktop or physical input test.
+
+All eight SCPQ samples selected USB, reported DISABLED with `missing=0`
+and showed both input limits at 500 mA. SID7 read 3338 mV at 153.999291 s
+and 159.017530 s. At 155.516 s the performance domains still requested
+1401600, 1478400 and 1497600 kHz. At 164.031795 and 169.060767 s SID7
+read 3288 mV. All three requests reached the lowest rows by 165.664 s.
+
+`hw-ram38/boot.cdc` contains 365059 bytes with SHA-256
+`7f0d874806c9e11a42ba3e6d350a66ef942722af0a7d1dddaf27ca858f3f3247`.
+The host received 45 watchdog ACKs and saw no panic. Sustained low voltage
+ended capture with exit 1. COM10 returned on USB `1-2.2` 0.467 seconds
+after CDC-EDL GO. This run measured a commanded return only.
