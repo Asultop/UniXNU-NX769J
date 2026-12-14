@@ -23,12 +23,29 @@ and confirm the physical screen separately.
 The two-slot queue accepts up to five samples. Keep the initial logo and
 the first different frame, then wait at least 2, 10 and 30 seconds from
 the preceding accepted sample. Repeated later images are retried at most
-twice a second. Capturing stops when the budget is spent. This is **not** a
+twice a second. Image capture stops after the fifth sample. This is **not** a
 video. A gap does not demonstrate a freeze, an unchanged screen or a later
 unlock. `GOP timing` measures only the span between confirmed logo samples.
 The `other` marker may still show a fading logo. Use the last clear image
 and the first clear new image to bound a visual transition, not the CDC
 receive time, swap number, overlay handoff or duration of the host run.
+
+The D94AP observer also checks a narrow bright bar with dark margins near
+the bottom of every CPU copy. The probe uses the measured coordinates from
+both run 13 swipe prompts. It records the initial state and up to 15 changes,
+including changes after the fifth preview. Each record identifies the current
+copy and the preceding observation on the same device clock.
+
+```text
+NX769J GOP bar=1 copy=10 us=224005000 prev=9 prev_us=224001000
+```
+
+In this example the pattern appeared between two copies 4000 microseconds
+apart. `GOP bar` reports that interval only for adjacent copies. A missing
+baseline, repeated state change or skipped copy makes the result partial.
+The bar can move, dim or appear on another screen. Check the nearest PNG for
+context. Verify physical input and unlock independently. Once the log budget
+is spent, a missing edge provides no information about later frames.
 
 The worker emits the following versioned line. No extra poller, host port
 or feed channel is needed. A full queue never makes the copy path wait.

@@ -96,6 +96,22 @@ class ObserverMilestoneTests(unittest.TestCase):
         self.assertEqual(self.rows(start + other.replace(b'84000000', b'99000000'))['GOP timing'], 'FAIL')
         self.assertEqual(self.rows(start + other + other.replace(b'copy=8', b'copy=9'))['GOP timing'], 'PARTIAL')
 
+    def test_bar_edges_use_adjacent_device_copies_not_host_or_overlay_times(self):
+        start = b'NX769J GOP bar=0 copy=1 us=1200 prev=0 prev_us=0\n'
+        up = b'NX769J GOP bar=1 copy=10 us=224005000 prev=9 prev_us=224001000\n'
+        down = b'NX769J GOP bar=0 copy=28 us=260000000 prev=27 prev_us=259960000\n'
+        rows = self.verdicts(BOOT_LEASE + start + b'[  900.123]: ' + up + up + down)
+        detail, = [d for name, state, d in rows if name == 'GOP bar' and state == 'INFO']
+        self.assertIn('present at copy 10, edge in (224001000, 224005000] us (gap 4000 us)', detail)
+        self.assertIn('absent at copy 28', detail)
+        self.assertNotIn('unlock', detail)
+        self.assertEqual(self.rows(start)['GOP bar'], 'INFO')
+        self.assertEqual(self.rows(up)['GOP bar'], 'PARTIAL')
+        self.assertEqual(self.rows(start + up.replace(b'prev=9', b'prev=8'))['GOP bar'], 'PARTIAL')
+        self.assertEqual(self.rows(start + up + down.replace(b'bar=0', b'bar=1'))['GOP bar'], 'PARTIAL')
+        self.assertEqual(self.rows(start + up.replace(b'224001000', b'224005001'))['GOP bar'], 'FAIL')
+        self.assertEqual(self.rows(start + up + up.replace(b'224005000', b'224005001'))['GOP bar'], 'FAIL')
+
     def test_observer_uses_embedded_frames_not_the_legacy_sidecar(self):
         frame = b''.join(line(y=y) for y in range(HEIGHT))
         ack = b'\r\nNX769J WD ACK 01234567\r\n'
@@ -197,7 +213,21 @@ int main() {
     assert(produced == 3);
     assert(send(queue->frames[1],2));
     assert(send(queue->frames[0],3));
+    // Simulate a drained, freed preview queue. Edge observation must not
+    // read it or depend on the USB worker completing a new sample.
+    produced = consumed = limit;
     IOFreeData(queue,sizeof(Queue));
+    queue = nullptr;
+    for (unsigned y = 1202; y <= 1209; y++)
+        for (unsigned x = 179; x <= 377; x++) image[(2*y+1)*1116+2*x+1] = 0xffffff;
+    ticks += 8000000;
+    assert(!nx769j_preview_copy(image,1116,2480,13));
+    ticks += 9000000;
+    assert(!nx769j_preview_copy(image,1116,2480,14));
+    memset(image, 0xff, sizeof(image));
+    ticks += 11000000;
+    assert(!nx769j_preview_copy(image,1116,2480,15));
+    assert(produced == limit);
 }
 '''
         with tempfile.TemporaryDirectory() as work:
@@ -207,6 +237,9 @@ int main() {
                                              if not line.startswith('#include')) + harness, encoding='ascii')
             subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(unit), '-o', str(program)], check=True)
             raw = subprocess.check_output([str(program)], timeout=10)
+        self.assertEqual(raw.count(b'NX769J GOP bar='), 3)
+        self.assertIn(b'bar=1 copy=13 us=5003020347 prev=12 prev_us=5003012347', raw)
+        self.assertIn(b'bar=0 copy=15 us=5003040347 prev=14 prev_us=5003029347', raw)
         frames = list(captures(BOOT_LEASE + raw))
         self.assertEqual([(f.copy, f.us) for f in frames], [(9, 5000000002), (10, 5000012347), (12, 5003012347)])
         expected = b'\xe0\x07\x00\xf8' * 279 + bytes(558 * 1239 * 2 - 2) + b'\x1f\x00'

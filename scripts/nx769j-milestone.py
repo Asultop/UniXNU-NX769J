@@ -171,9 +171,39 @@ def observer_timing(text):
                                  f'first other copy {changed} at {other} us; not a lock-screen timestamp')
 
 
+def observer_bar(text):
+    """Report edges of the measured pixel pattern, never an unlock or a dwell time."""
+    pattern = (r'^(?:\[ *\d+\.\d+\]: )?NX769J GOP bar=([01]) copy=(\d{1,10}) us=(\d{1,20}) '
+               r'prev=(\d{1,10}) prev_us=(\d{1,20})\r?$')
+    # XNU commonly publishes each line once with and once without a timestamp.
+    events = dict.fromkeys(re.findall(pattern, text, re.M))
+    if not events:
+        return
+    last_copy = last_us = 0
+    last_bar = None
+    edges = []
+    for record in events:
+        bar, copy, us, prev, prev_us = map(int, record)
+        if not (last_copy < copy <= 0xffffffff and last_copy <= prev < copy and
+                last_us <= prev_us < us < 1 << 64 and bool(prev) == bool(prev_us) and
+                (prev != last_copy or prev_us == last_us)):
+            yield 'GOP bar', 'FAIL', 'inconsistent pixel sample order or timestamps'
+            return
+        if prev:
+            if copy != prev + 1 or last_bar is None or bar == last_bar:
+                yield 'GOP bar', 'PARTIAL', 'missing pixel observations; no timing inferred'
+                return
+            state = 'present' if bar else 'absent'
+            edges.append(f'{state} at copy {copy}, edge in ({prev_us}, {us}] us (gap {us - prev_us} us)')
+        last_copy, last_us, last_bar = copy, us, bar
+    detail = '; '.join(edges) if edges else f'initial sample={last_bar}, no edge observed'
+    yield 'GOP bar', 'INFO', f'{detail}; pixel pattern only'
+
+
 def observer_hardware(text):
     """Report the D94AP hardware stages independently. Never infer user-visible actions."""
     yield from observer_timing(text)
+    yield from observer_bar(text)
     totals = re.findall(r'NX769J GOP totals swaps=(\d+) refused=(\d+) copies=(\d+) retired=(\d+) '
                         r'blanks=(\d+) errors=(\d+)\b', text)
     # ram07 predates periodic totals. Do not infer any unreported counts.

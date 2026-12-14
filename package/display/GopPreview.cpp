@@ -28,6 +28,39 @@ uint32_t enabled, produced, consumed, sampling;
 uint64_t last, lastLogo, nextAttempt;
 bool handedOff;
 
+// Probe the gesture bar geometry seen on both ram13 prompt frames. The
+// coordinates below use the same odd GOP pixels as the 558x1240 previews.
+// Require dark margins to reject bright pages and full-width bands.
+bool brightBar(const volatile uint32_t *pixels) {
+    auto level = [pixels](unsigned x, unsigned y) {
+        uint32_t p = pixels[(2 * y + 1) * 1116 + 2 * x + 1];
+        return ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255);
+    };
+    for (unsigned x = 186; x <= 372; x += 31) {
+        if (level(x, 1204) < 3 * 128 || level(x, 1207) < 3 * 128 ||
+            level(x, 1199) > 3 * 48 || level(x, 1212) > 3 * 48) return false;
+    }
+    return level(174, 1205) <= 3 * 48 && level(382, 1205) <= 3 * 48;
+}
+
+// Sample every accepted copy even when the worker is busy or has freed
+// the preview queue. Each edge brackets a pixel change, not a user action.
+void observeBar(const volatile uint32_t *pixels, uint32_t copy, uint64_t us) {
+    static uint32_t previousCopy, events;
+    static uint64_t previousUs;
+    static bool previousBar;
+    if (events >= 16) return;
+    const bool bar = brightBar(pixels);
+    if (!previousCopy || previousBar != bar) {
+        printf("NX769J GOP bar=%u copy=%u us=%llu prev=%u prev_us=%llu\n",
+               (unsigned)bar, copy, (unsigned long long)us, previousCopy, (unsigned long long)previousUs);
+        ++events;
+    }
+    previousCopy = copy;
+    previousUs = us;
+    previousBar = bar;
+}
+
 uint32_t crc(uint32_t sum, const void *data, unsigned length) {
     const auto bytes = static_cast<const uint8_t *>(data);
     for (unsigned i = 0; i < length; i++) {
@@ -156,6 +189,7 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     const uint64_t us = ns / 1000;
+    observeBar(pixels, copy, us);
     uint32_t index = __atomic_load_n(&produced, __ATOMIC_RELAXED);
     // Decide ownership on every boot copy even when USB has a backlog.
     bool logo = !handedOff && bootLogo(pixels);
@@ -189,7 +223,6 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
         } else {
             printf("NX769J GOP sample=%u copy=%u us=%llu\n", index + 1, copy, (unsigned long long)us);
             last = us;
-            if (index + 1 == limit) __atomic_store_n(&enabled, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&produced, index + 1, __ATOMIC_RELEASE);
         }
     }
