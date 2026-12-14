@@ -1105,3 +1105,34 @@ The host received 155734 bytes with SHA-256
 24 watchdog ACKs and no captured panic. At the capture budget it sent GO
 on COM20. COM10 `05c6:9008` returned on USB 1-2.2 after 0.451 s. This
 was a commanded return. See `out/ios27/ram29/hw.log` and `hw-ram29/`.
+
+## D94AP RAM run 30
+
+On December 14, 2026, the sources in `16fe773` produced fileset
+`e525efccf257f029d241408827b5be11f2f6fb087cf25cdf47a70b8a10390fc1`.
+Strict prelink had zero missing or stubbed bindings. QEMU checked 822
+argument bytes, the Android entry and 11 image cases. A full run 29 backup
+preceded the only write to `boot_a`. The 96 MiB readback matched
+`7e1a8f789d471c06c2f308f0228773dc91422f00e95c5b11d8ad2bc7dc5fe5d2`.
+
+OS and SystemOS verified. Seven XNU CPUs reached timer and IPI masks
+`0x7f`. The last EPSS vote counts were 93/26/183 without failures. Peak
+TSENS was 49.0 C. SID7 reported 3487 or 3537 mV. SMEM item 81 was absent.
+[QBG](official-qbg-current.md) on APID 521 reported `489f,46a7` for all
+eight OCV samples (3618 and 3520 mV at power-on). In order, IBAT words were
+`c07b c07c c07b c07d c07d c079 c07a c07c`. The paired read worked. Cell
+capacity, current calibration and net charging remain unresolved.
+
+The private GMU audit passed with 139 pages, six tables and 17 rings.
+CX stayed deferred through 12 reports. No live stream inventory ran.
+Goodix reported two frames and no contacts or errors after 12500 polls.
+The keys had 1500 polls without faults or events. HID interfaces were
+active, with registration still zero in the captured report. SpringBoard
+and backboardd started. GOP reported no opens or swaps by 96.967 device
+seconds. No desktop or screenshot was observed in this short run.
+
+`hw-ram30/boot.cdc` contained 152759 bytes with SHA-256
+`2d9568ab4f74ecae9b14f99d2be1f826fa4f5dd9201bf86a0d2c4b3e6d61c904`.
+The host received 22 watchdog ACKs and no panic. It explicitly requested
+EDL on COM20. COM10 `05c6:9008` returned on USB 1-2.2 after 0.449 s.
+See `out/ios27/ram30/hw.log` and `hw-ram30/verified.json`.
