@@ -72,8 +72,8 @@ static void bootBattery() {
     };
     BootBattery boot = {};
     HoujiSmemReader r = {};
-    auto check = [&](int rc, const char *reason = nullptr, unsigned budget = 2048) {
-        r = {read, &image, SmemSize, 0, budget, 0, 0};
+    auto check = [&](int rc, const char *reason = nullptr, unsigned budget = 2048, unsigned extent = SmemSize) {
+        r = {read, &image, extent, 0, budget, 0, 0};
         assert(boot.scan(r) == rc && r.reads <= budget && r.reads <= 2048);
         if (rc) {
             assert(boot.reason && reason && !std::strcmp(boot.reason, reason));
@@ -81,6 +81,8 @@ static void bootBattery() {
         } else assert(!boot.reason);
     };
     constexpr unsigned base = 0x1000, size = 0xb2000, entry = toc + 32 + 13 * 48;
+    check(HoujiSmemInvalid, "smem-size", 2048, SmemSize + 4096);
+    assert(!r.reads);
     w[toc] = 0; w[toc + 4] = 1; w[toc + 8] = 15;
     check(HoujiSmemNoTable, "toc-invalid");
     w[toc] = 0x434f5424;
@@ -114,6 +116,9 @@ static void bootBattery() {
     image.trigger = last; image.mutate = base + 12;
     check(HoujiSmemChanged, "smem-changed");
     w[base + 12] ^= 8;
+    w[last] ^= 1;
+    check(HoujiSmemInvalid, "items-invalid");
+    w[last] ^= 1;
     w[last + 4] = UINT32_MAX;
     check(HoujiSmemInvalid, "items-invalid");
     add(last, 81, 4);
@@ -123,15 +128,23 @@ static void bootBattery() {
     w[data] = 1; w[data + 4] = w[data + 8] = UINT32_MAX;
     w[data + 12] = 7854; w[data + 16] = 101; w[data + 20] = 7855; w[data + 24] = 58;
     check(HoujiSmemOk);
+    assert(r.reads == 100); // 76 header reads, 2 partition checks, 2 x 7 data words.
     assert(boot.mv[0] == -1 && boot.soc[0] == -1 && boot.mv[1] == 7854 && boot.soc[1] == -1);
     assert(boot.mv[2] == 7855 && boot.soc[2] == 58);
     image.trigger = data + 24; image.mutate = data + 20;
+    check(HoujiSmemChanged, "item81-changed");
+    image.trigger = data + 20; image.mutate = base + 12;
     check(HoujiSmemChanged, "smem-changed");
+    w[base + 12] ^= 8;
     image.fail = data + 12;
     check(HoujiSmemReadFailed, "read-failed");
     image.fail = 0;
     w[data + 12] = 0; w[data + 20] = 12001;
     check(HoujiSmemMissing, "item81-no-voltage");
+    w[data + 12] = 7854; w[data + 16] = UINT32_MAX;
+    check(HoujiSmemOk);
+    assert(boot.mv[1] == 7854 && boot.soc[1] == -1 && boot.soc[2] == -1);
+    check(HoujiSmemBudget, "read-budget", 99);
 
     // Cached data lies below its header. Skip the unrelated top slot.
     for (unsigned i = 0; i < 7; ++i) w.erase(data + 4 * i);
@@ -149,6 +162,8 @@ static void bootBattery() {
     w[base + 16] = size - 68;
     check(HoujiSmemInvalid, "items-invalid");
     w[base + 16] = size - 64; w[top + 8] = 33;
+    check(HoujiSmemInvalid, "items-invalid");
+    w[top + 8] = 8u << 16;
     check(HoujiSmemInvalid, "items-invalid");
     w[top + 8] = 16u << 16;
     check(HoujiSmemMissing, "item81-missing");

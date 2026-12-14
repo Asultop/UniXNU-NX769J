@@ -94,14 +94,16 @@ inline Status tableInputs(const Stage &s, TableFrames f, const uint64_t *words, 
     if (f.outputBits != 32 && f.outputBits != 36) return Status::BadGeometry;
     if (f.backingCount != BackingPages || f.tableCount != TablePages || capacity < TableBytes)
         return Status::BadBuffer;
-    const struct { const void *data; size_t bytes; } spans[] = {
-        {words, capacity}, {f.backing, BackingPages * sizeof(uint64_t)},
-        {f.tables, TablePages * sizeof(uint64_t)}, {&s, sizeof(s)}, {result, sizeof(uint64_t)}
+    const struct { const void *data; size_t bytes, alignment; } spans[] = {
+        {words, capacity, 8}, {&s, sizeof(s), alignof(Stage)},
+        {f.backing, BackingPages * sizeof(uint64_t), alignof(uint64_t)},
+        {f.tables, TablePages * sizeof(uint64_t), alignof(uint64_t)}
     };
-    for (unsigned i = 0; i < (result ? 5u : 4u); ++i) {
+    for (unsigned i = 0; i < sizeof(spans) / sizeof(spans[0]); ++i) {
         const auto &a = spans[i];
-        if (!validSpan(a.data, a.bytes) || (a.data != &s && (reinterpret_cast<uintptr_t>(a.data) & 7)))
+        if (!validSpan(a.data, a.bytes) || reinterpret_cast<uintptr_t>(a.data) % a.alignment)
             return Status::BadBuffer;
+        if (result && aliases(a.data, a.bytes, result, sizeof(*result))) return Status::Alias;
         for (unsigned j = 0; j < i; ++j)
             if (aliases(a.data, a.bytes, spans[j].data, spans[j].bytes)) return Status::Alias;
     }
@@ -190,7 +192,10 @@ struct TableWalk {
                 const Extent &e = stage.layout.extents[extent];
                 const size_t offset = pages * PageBytes - stage.offsets[extent];
                 if (va != e.iova + offset || d != (frames.backing[pages] | leafFlags(e))) return false;
-                if (target >= va && target - va < PageBytes) found = (d & ~leafFlags(e)) + (target - va);
+                if (target >= va && target - va < PageBytes) {
+                    const uint64_t frameMask = (uint64_t(1) << frames.outputBits) - PageBytes;
+                    found = (d & frameMask) | (target - va);
+                }
                 ++pages;
                 if (offset + PageBytes == e.bytes) ++extent;
             }

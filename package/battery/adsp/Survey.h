@@ -16,52 +16,58 @@ struct BootBattery {
     const char *reason;
 
     int fail(int rc, const char *detail) {
-        switch (rc) {
-        case HoujiSmemNoTable: reason = "toc-invalid"; break;
-        case HoujiSmemReadFailed: reason = "read-failed"; break;
-        case HoujiSmemChanged: reason = "smem-changed"; break;
-        case HoujiSmemBudget: reason = "read-budget"; break;
-        default: reason = detail; break;
-        }
+        reason = detail;
         return rc;
+    }
+
+    int smemError(int rc, const char *invalid) {
+        switch (rc) {
+        case HoujiSmemNoTable: return fail(rc, "toc-invalid");
+        case HoujiSmemReadFailed: return fail(rc, "read-failed");
+        case HoujiSmemChanged: return fail(rc, "smem-changed");
+        case HoujiSmemBudget: return fail(rc, "read-budget");
+        default: return fail(rc, invalid);
+        }
     }
 
     int scan(HoujiSmemReader &r) {
         *this = {};
+        if (r.size > SmemSize) return fail(HoujiSmemInvalid, "smem-size");
         if (r.limit > MaxReads) r.limit = MaxReads;
         HoujiSmemPart part = {};
         constexpr uint16_t global = 0xfffe; // QCOM_SMEM_HOST_GLOBAL in sheng
         int rc = houji_smem_partition_ro(&r, global, global, &part);
-        if (rc) return fail(rc, rc == HoujiSmemMissing ? "global-missing" : "global-invalid");
+        if (rc == HoujiSmemMissing) return fail(rc, "global-missing");
+        if (rc) return smemError(rc, "global-invalid");
         globalOffset = part.offset;
         uint32_t off, size;
         rc = houji_smem_walk_ro(&r, &part, 81, &off, &size, &headers);
         if (rc == HoujiSmemMissing) {
             // A concurrent allocation must not look like a missing boot record.
             rc = houji_smem_same_header(&r, &part);
-            if (!rc) return fail(HoujiSmemMissing, "item81-missing");
+            if (rc) return smemError(rc, "global-invalid");
+            return fail(HoujiSmemMissing, "item81-missing");
         }
-        if (rc) return fail(rc, "items-invalid");
+        if (rc) return smemError(rc, "items-invalid");
         if (size != 32) return fail(HoujiSmemInvalid, "item81-size");
-        uint32_t words[7]; // Word 7 is not a measurement.
+        uint32_t words[7]; // Leave the firmware flag at +0x1c unread.
         for (unsigned pass = 0; pass < 2; ++pass) {
             for (unsigned i = 0; i < 7; ++i) {
                 uint32_t word;
-                if (!houji_smem_read(&r, off + 4 * i, &word)) return fail(r.error, "item81-read");
+                if (!houji_smem_read(&r, off + 4 * i, &word)) return smemError(r.error, "item81-read");
                 if (pass && word != words[i]) return fail(HoujiSmemChanged, "item81-changed");
                 if (!i && word != 1) return fail(HoujiSmemInvalid, "item81-version");
                 words[i] = word;
             }
         }
         rc = houji_smem_same_header(&r, &part);
-        if (rc) return fail(rc, "global-invalid");
-        bool any = false;
-        for (unsigned i = 1; i < 7; i += 2)
-            if (words[i] && words[i] <= 12000) any = true;
-        if (!any) return fail(HoujiSmemMissing, "item81-no-voltage");
+        if (rc) return smemError(rc, "global-invalid");
+        const auto validMv = [](uint32_t v) { return v > 0 && v <= 12000; };
+        if (!validMv(words[1]) && !validMv(words[3]) && !validMv(words[5]))
+            return fail(HoujiSmemMissing, "item81-no-voltage");
         for (unsigned i = 0; i < 3; ++i) {
             uint32_t v = words[1 + 2 * i], q = words[2 + 2 * i];
-            mv[i] = v > 0 && v <= 12000 ? int(v) : -1;
+            mv[i] = validMv(v) ? int(v) : -1;
             soc[i] = q <= 100 && mv[i] > 0 ? int(q) : -1;
         }
         return HoujiSmemOk;
