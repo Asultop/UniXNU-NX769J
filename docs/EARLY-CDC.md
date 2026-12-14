@@ -885,3 +885,26 @@ The D94AP command line uses `validation_disables=0x10040`. The two bits in
 XNU 12377 `osfmk/kern/debug.h` select preemption and IRQ timing. This is
 the timing subset of the sheng DEVELOPMENT profile. The board keeps the
 madvise debug path, machine assertions, thermal limits and watchdogs.
+
+## D94AP RAM run 23
+
+On December 14, 2026 the 96 MiB readback matched the boot candidate
+`d7872efe399adce9271976fc9e817e813812f6493c380778a14aac177ba03887`.
+The backup matched run 22. The supervised capture contained 26 ACKs,
+15 THERM samples (peak 78.7 C) and 14 complete four-domain EPSS sets.
+Both HID drivers registered. No GOP copy completed. The final X4 sample
+reported 26% busy and request 36. The link failed 0.123 s after the last
+ACK. A fresh handoff followed. The host sent no FEED to that attachment.
+COM10 returned on USB 1-2.2 after 45.169 s, not directly from the first boot.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| boot.cdc | 222568 | `648c3b7f3ee3044607c5eb38e3a5b2edd8d6b346eab3125070eca574a2614060` |
+| reboot.cdc | 68309 | `ebaae1444383888e17dcfe728541435785eba0cafc4faa6dd471ce0e8f1e2a8f` |
+
+Run `python scripts/nx769j_pon.py boot.cdc reboot.cdc` for the delta.
+The two banks advanced from byte 6 to 102. All 34 surviving entries
+matched. The 24 new entries included SID0 PMIC_RB, SID1 UVLO and PMIC_RB
+(`10:0440`), then SMPL, RTC_ALARM and USB_CHARGER. This records an
+undervoltage event, not battery state of charge or its cause. The comparison
+assumes consecutive captures with less than one ring of new entries.

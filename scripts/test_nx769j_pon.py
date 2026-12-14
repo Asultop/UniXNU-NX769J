@@ -42,3 +42,25 @@ class PonHistoryTests(unittest.TestCase):
         probe.console(b'NX769J PON unavailable status=3\nNX769J PON i=12 state=7 event=fe data=ffff\n')
         self.assertEqual(list(probe.progress.events.values()), [
             'NX769J PON unavailable status=3', 'NX769J PON i=12 state=7 event=fe data=ffff'])
+
+    def test_delta_checks_headers_overlap_and_counter_wrap(self):
+        from nx769j_pon import compare
+        from nx769j_cdc_boot import BOOT_LEASE
+
+        def capture(end, values):
+            header = f'NX769J PON history banks=2 end={end} entries=58\n'.encode()
+            rows = [f'NX769J PON i={i} state=6 event=10 data={v:04x}\n'.encode()
+                    for i, v in enumerate(values)]
+            return BOOT_LEASE + header * 2 + b''.join(row * 2 for row in rows)
+
+        before = capture(230, range(58))
+        after = capture(4, [*range(2, 58), 0x440, 0x400])
+        result = compare(before, after)
+        self.assertEqual(result['overlap'], 56)
+        self.assertEqual(len(result['new']), 2)
+        self.assertIn('UVLO', result['new'][0])
+        for bad in (before, after + after, after.replace(b'end=4', b'end=8'),
+                    after.replace(b'data=0002', b'data=0003'), after[:-90],
+                    after.replace(b'i=50 ', b'i=58 '), after.replace(b'i=50 ', b'i=40 ', 1)):
+            with self.assertRaises(ValueError):
+                compare(before, bad)

@@ -10,7 +10,7 @@ def pon_label(event, data):
     """Decode individual PMK8550 records. Several boots can share one FIFO."""
     if event == 1:
         return {0x84: 'PS_HOLD', 0x85: 'HARD_RESET', 0x86: 'RESIN_N', 0x87: 'KPDPWR_N',
-                0x640: 'SMPL', 0x71C2: 'USB_CHARGER'}.get(data, 'PON_TRIGGER')
+                0x621: 'RTC_ALARM', 0x640: 'SMPL', 0x71C2: 'USB_CHARGER'}.get(data, 'PON_TRIGGER')
     if event == 6:
         return {0x80: 'KPDPWR_N_S2', 0x81: 'RESIN_N_S2', 0x82: 'KPDPWR_N_AND_RESIN_N_S2',
                 0x83: 'PMIC_WATCHDOG_S2', 0x84: 'PS_HOLD', 0x85: 'SW_RESET',
@@ -72,12 +72,11 @@ class KernelProgress:
         rb'TOUCH (?:rpmh:|cmddb:|rsc:|bus|handshake|chip|ic info|running:|unexpected|unverified|worker|polls)|'
         rb'KEYS (?:start|baseline|polls|fault|parked|recovered|no|PON|(?:recovery )?(?:power|volume up|volume down) (?:down|up)))'
         rb'[ =][ -~]{1,160}\r?$')
-    # Thermal sampling can precede EPSS. Keep the first row per domain,
-    # not just rows with sequence 1. A mount and a real asset open differ.
     power = re.compile(
         rb'NX769J (?:PON (?:history banks=[12] end=\d{1,3} entries=(?:29|58)|unavailable status=[123]|'
         rb'i=\d{1,2} state=\d{1,3} event=([a-f0-9]{2}) data=([a-f0-9]{4}))|'
         rb'reboot pid=\d{1,8} name=[\w.+-]{1,31} flags=0x[a-f0-9]{1,8}|halt type=\d{1,10})\r?$')
+    # Thermal sampling can precede EPSS. Keep the first row per domain.
     opp = re.compile(rb'NX769J OPP n=[1-9]\d{0,9} d=([0-3]) [ -~]{1,120}\r?$')
     desktop = re.compile(
         rb'NX769J (?:apps (?:union=\d+ status=-?\d+|root_id=\d+ bundle_id=\d+|'
