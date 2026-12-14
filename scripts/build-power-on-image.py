@@ -370,7 +370,8 @@ def check_early_console(kernel, loader, arguments, root=None):
                 b'NX769J GPU GMU plan=' in kernel and b'nx769j-gmu-plan\0' in kernel,
                 'GMU staging requires the pinned RAM kernel, BCL and a single GPU mode')
         if cx_inventory:
-            require(all(marker in kernel for marker in (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred',
+            require(all(marker in kernel for marker in (b'NX769J GPU GMU tcm=', b'NX769J GPU SMMU scan=',
+                                                        b'NX769J GPU CX deferred',
                                                         b'NX769J GPU GMU tables=')),
                     'GMU inventory requires the monitored CX worker and private translation tables')
     if bcl:

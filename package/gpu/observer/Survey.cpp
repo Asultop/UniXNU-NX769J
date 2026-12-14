@@ -5,7 +5,7 @@
 #include "CxPrepare.h"
 #include "GmuOwnership.h"
 #ifdef NX769J_STAGE_GMU
-#include "GmuTables.h"
+#include "GmuTcm.h"
 #include <machine/machine_routines.h>
 #include "Nx769jGmuImage.h"
 #endif
@@ -136,6 +136,7 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
         uint64_t words[gmu::TableBytes / sizeof(uint64_t)];
         uint64_t pages[gmu::BackingPages], tables[gmu::TablePages];
         gmu::Stage staged;
+        gmu::TcmStage tcm;
     };
     static_assert(__builtin_offsetof(Scratch, words) == gmu::StageBytes, "page aligned tables");
     auto *tmp = static_cast<Scratch *>(IOMallocAligned(sizeof(Scratch), gmu::PageBytes));
@@ -145,10 +146,22 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
     }
     auto &staged = tmp->staged;
     staged = {};
-    auto status = gmu::stage({nx769jGmuImage, sizeof(nx769jGmuImage)}, tmp->backing, gmu::StageBytes, staged);
+    const gmu::Firmware firmware = {nx769jGmuImage, sizeof(nx769jGmuImage)};
+    auto status = gmu::stage(firmware, tmp->backing, gmu::StageBytes, staged);
     printf("NX769J GPU GMU plan=%u ext=%u tcm=%u queues=%u first=%x last=%x mapped=0\n",
            unsigned(status), staged.layout.externalBytes, staged.layout.tcmBytes,
            status == gmu::Status::Ok ? gmu::QueueCount : 0, staged.firstRing, staged.lastRing);
+    if (status == gmu::Status::Ok) {
+        status = gmu::stageTcm(firmware, staged, tmp->tcm);
+        if (status == gmu::Status::Ok) {
+            const auto *t = tmp->tcm.transfers;
+            printf("NX769J GPU GMU tcm=0 words=%u,%u,%u dst=%x,%x,%x written=0\n",
+                   t[0].wordCount, t[1].wordCount, t[2].wordCount,
+                   t[0].kgslWord, t[1].kgslWord, t[2].kgslWord);
+        } else {
+            printf("NX769J GPU GMU tcm=%u written=0\n", unsigned(status));
+        }
+    }
     if (status == gmu::Status::Ok) {
         const vm_offset_t base = reinterpret_cast<vm_offset_t>(tmp);
         for (size_t i = 0; i < gmu::BackingPages; ++i)

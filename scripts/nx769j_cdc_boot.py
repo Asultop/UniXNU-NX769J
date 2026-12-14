@@ -88,7 +88,7 @@ class KernelProgress:
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-5]|incomplete|source|pm=[1-4]|'
         rb'swap valid=[01]|vsync event=[0-5]|cpu-copy|transfer failure)|'
-        rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX deferred|CX skipped|CX|GR0|GMU plan|GMU tables|SMMU scan)|'
+        rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX deferred|CX skipped|CX|GR0|GMU plan|GMU tcm|GMU tables|SMMU scan)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
         rb'BAT boot|QBG (?:unavailable|n=[1-8])|SCPQ (?:routes|n=[1-8])|BCL (?:routes|sid=[17] state=[a-z-]+)|'

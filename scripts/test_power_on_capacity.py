@@ -254,7 +254,8 @@ class DiagnosticTests(unittest.TestCase):
         guarded = observed + b'NX769J GPU CX status=\0nx769j-gpu-cx\0'
         boot.check_early_console(guarded, paired, cx, root)
         inventory = cx + plan + ['nx769j-keys=1', 'nx769j-bcl=1']
-        stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred', b'NX769J GPU GMU tables=')
+        stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred',
+                  b'NX769J GPU GMU tcm=', b'NX769J GPU GMU tables=')
         kernel = planned + b'NX769J GPU CX status=\0nx769j-gpu-cx\0' + b'\0'.join(stages)
         boot.check_early_console(kernel, paired, inventory, root)
         qbg = ['nx769j-qbg-ro=1']

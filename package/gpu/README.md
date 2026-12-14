@@ -38,7 +38,9 @@ After an ARC match, the kernel rechecks the file and builds a disposable
 CPU image of a fresh GMU address space. The 104 firmware pages precede
 18 HFI, 16 log and one VRB page. Queue storage starts after the last
 kernel reservation. All 17 rings must fit. External data goes to its
-backing extent and TCM bytes remain in the file. A successful CDC record
+backing extent. [TCM staging](../../docs/official-gmu-tcm.md) verifies
+the three payloads and preserves the seven-word DTCM gap. Expect
+`GPU GMU tcm=0 words=119,10,6 dst=1b400,1d3e6,1d3f7 written=0`. A successful CDC record
 reads `GPU GMU plan=0 ext=77808 tcm=540 queues=17 first=60002350 last=60012350 mapped=0`.
 The values describe an inactive image. No live IOVA, ASID, context bank,
 DMA mapping, GMU reset, firmware execution or rendering follows. The
