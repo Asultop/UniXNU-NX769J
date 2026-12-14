@@ -908,3 +908,29 @@ matched. The 24 new entries included SID0 PMIC_RB, SID1 UVLO and PMIC_RB
 (`10:0440`), then SMPL, RTC_ALARM and USB_CHARGER. This records an
 undervoltage event, not battery state of charge or its cause. The comparison
 assumes consecutive captures with less than one ring of new entries.
+
+## D94AP RAM run 24
+
+The December 14, 2026 boot used `3ca304f` with the seven-core EPSS policy.
+The backup matched run 23. The complete 96 MiB `boot_a` readback matched
+`6ec70a64a3f00fbb223ce80206c6849eff3c72cb3f16e18006234f7f1c4a2c30`.
+The supervised COM20 stream contained 308233 bytes and 40 watchdog ACKs.
+Its SHA-256 was `7d1e41e571eb42a0f9efd955e326d911f927e086f5e3f2113157b9f729a505b2`.
+CDC-EDL GO returned COM10 on USB 1-2.2 in 0.485 s. No panic was seen.
+This run ended by command. It did not exercise feed expiry.
+
+The final sample had seven online CPUs and full timer and IPI masks. Domain
+0 stayed at request 12. Domains 1, 2 and 3 reported 300, 111 and 413 votes
+and zero failures. The host peak was 54.4 C during this shorter capture.
+The different workload and observation time leave the earlier UVLO open.
+
+Both signed root volumes verified. RAM OwnerData mounted. Goodix found
+`ldob14` at `0x41600` in 356 reads and identified 9916R. Both HID services
+registered. SMEM returned a 32-byte GLINK descriptor and 16384-byte TX FIFO,
+with no RX FIFO or SMP2P pair. Command DB returned 8 LCX, 5 LMX and 4 XO
+levels. There was no charger reading.
+
+The first GOP preview showed the logo. The last totals were four swaps,
+four copies, four retires and zero errors. Five application lookups and all
+ten wallpaper layer checks passed. The 174 s host budget included time
+reserved for EDL. It ended before any desktop preview or interaction test.
