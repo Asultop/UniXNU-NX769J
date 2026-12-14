@@ -55,28 +55,32 @@ struct Aoss {
     static constexpr uint32_t Base = 0xc300000, Size = 0x400, Up = 0xffff;
     enum Status : unsigned { Open, Invalid, Changed, Closed, Busy };
     uint32_t magic, version, up, offset, size, pending;
+    uint32_t channel, ack, peerOffset, peerSize, peerPending, features;
 
-    // Only sample the AP length word after validating the descriptor. Do
-    // not read message payload, take an interrupt or acknowledge the AOP.
+    // Validate both spans before reading either length word. Leave payloads,
+    // interrupt state and acknowledgements alone.
     template<class Read>
     Status inspect(Read read) {
         *this = {};
         uint32_t d[15];
         for (unsigned i = 0; i < 15; ++i) d[i] = read(4 * i);
         magic = d[0]; version = d[1]; size = d[13]; offset = d[14];
+        features = d[2]; peerSize = d[7]; peerOffset = d[8]; channel = d[11]; ack = d[12];
         if (magic != 0x4d41494c || version != 1 || (offset & 3) || offset < sizeof(d) ||
             offset > Size || size < 104 || size > Size - offset) return Invalid;
-        if (d[7] && (d[8] < sizeof(d) || d[8] > Size || (d[8] & 3) || d[7] > Size - d[8] ||
-            (d[8] < offset + size && offset < d[8] + d[7]))) return Invalid;
+        if (peerSize && (peerSize < 4 || peerOffset < sizeof(d) || peerOffset > Size ||
+            (peerOffset & 3) || peerSize > Size - peerOffset ||
+            (peerOffset < offset + size && offset < peerOffset + peerSize))) return Invalid;
         for (unsigned i = 0; i < 8; ++i) {
             const uint32_t word = d[(i < 4 ? 3 : 5) + i];
             if (word == Up) up |= 1u << i;
         }
         pending = read(offset);
+        if (peerSize) peerPending = read(peerOffset);
         for (unsigned i = 0; i < 15; ++i) if (d[i] != read(4 * i)) return Changed;
-        if (pending != read(offset)) return Changed;
+        if (pending != read(offset) || (peerSize && peerPending != read(peerOffset))) return Changed;
         if (up != 255) return Closed;
-        return pending ? Busy : Open;
+        return (pending || peerPending) ? Busy : Open;
     }
 };
 } // namespace nx769j_power

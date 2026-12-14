@@ -299,6 +299,12 @@ class DiagnosticTests(unittest.TestCase):
         stage = ['nx769j-adsp-stage=1']
         staged = audited + b'nx769j-adsp-stage\0NX769J ADSP stage alloc=\0NX769J ADSP proxy \0NX769J ADSP aoss \0'
         boot.check_early_console(staged, paired, split + stage, root)
+        link = ['nx769j-aop-link=1']
+        owner = staged + b'nx769j-aop-link\0NX769J ADSP qmp result=\0NX769J ADSP qmp blocked\0'
+        boot.check_early_console(owner, paired, split + stage + link, root)
+        for img, invalid in ((staged, split + stage + link), (owner, split + link), (owner, split + stage + link * 2)):
+            with self.assertRaisesRegex(ValueError, 'AOP channel'):
+                boot.check_early_console(img, paired, invalid, root)
         for img, invalid in ((staged, modem + stage), (staged, split + stage * 2), (audited, split + stage),
                           (staged, split + ['nx769j-adsp-stage=0'])):
             with self.assertRaisesRegex(ValueError, 'ADSP staging'):

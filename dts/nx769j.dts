@@ -85,7 +85,7 @@
     // publishes the GOP-backed iPhone X canvas.
     soc {
         // ADSP proxy resources from the pineapple vendor DT and ABL handoff.
-        // Only the AOSS descriptor and apps DRV2 status are sampled here.
+        // The AOP channel uses client 0, signal 0. DRV2 status stays read-only.
         ipcc: mailbox@406000 {
             compatible = "qcom,ipcc";
             reg = <0 0x406000 0 0x1000>;

@@ -44,6 +44,7 @@ static uint8_t *bounce;
 
 #ifdef NX769J_RAM_DATA
 #include "Nx769jAdspSplit.h"
+extern "C" void nx769j_adsp_pair_verified(void);
 static_assert(nx_modem::RunBytes <= kDataMax, "firmware read exceeds the transport slot");
 
 // Enter only after both root windows are published. The firmware reader
@@ -151,6 +152,7 @@ static void nxModemSurvey()
     dsp.release();
     dtb.release();
     if (memory) kmem_free(kernel_map, memory, size);
+    if (firmware) nx769j_adsp_pair_verified();
 }
 #endif
 

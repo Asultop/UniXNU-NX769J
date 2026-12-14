@@ -5,7 +5,7 @@
 #include "CxPrepare.h"
 #include "GmuOwnership.h"
 #ifdef NX769J_STAGE_GMU
-#include "GmuRuntime.h"
+#include "GmuHandoff.h"
 #include "GmuCache.h"
 #include <machine/machine_routines.h>
 #include "Nx769jGmuImage.h"
@@ -26,7 +26,10 @@ namespace gmu = nx_gpu::gmu;
 using Scratch = gmu::PrivateImage;
 // A single SMP worker owns this private image until it finishes the survey.
 // The hardware never receives a TTBR or IOVA on this path.
-Scratch *pending;
+gmu::Handoff pending;
+
+uint64_t physical(const void *p) { return ml_vtophys(reinterpret_cast<vm_offset_t>(p)); }
+gmu::Firmware firmware() { return {nx769jGmuImage, sizeof(nx769jGmuImage)}; }
 #endif
 
 struct Windows {
@@ -140,7 +143,7 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
 #ifdef NX769J_STAGE_GMU
     // The SMMU uses 4K frames even with a larger host page size. Translate
     // each separately and keep all addresses private to this wired buffer.
-    if (pending) return 0;
+    if (!pending.empty()) return 0;
     auto *tmp = static_cast<Scratch *>(IOMallocAligned(sizeof(Scratch), gmu::PageBytes));
     if (!tmp) {
         printf("NX769J GPU GMU tables=allocation failed mapped=0\n");
@@ -148,13 +151,13 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
     }
     auto &staged = tmp->staged;
     staged = {};
-    const gmu::Firmware firmware = {nx769jGmuImage, sizeof(nx769jGmuImage)};
-    auto status = gmu::stage(firmware, tmp->backing, gmu::StageBytes, staged);
+    const auto fw = firmware();
+    auto status = gmu::stage(fw, tmp->backing, gmu::StageBytes, staged);
     printf("NX769J GPU GMU plan=%u ext=%u tcm=%u queues=%u first=%x last=%x mapped=0\n",
            unsigned(status), staged.layout.externalBytes, staged.layout.tcmBytes,
            status == gmu::Status::Ok ? gmu::QueueCount : 0, staged.firstRing, staged.lastRing);
     if (status == gmu::Status::Ok) {
-        status = gmu::stageTcm(firmware, staged, tmp->tcm);
+        status = gmu::stageTcm(fw, staged, tmp->tcm);
         if (status == gmu::Status::Ok) {
             const auto *t = tmp->tcm.transfers;
             printf("NX769J GPU GMU tcm=0 words=%u,%u,%u dst=%x,%x,%x written=0\n",
@@ -165,14 +168,13 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
         }
     }
     if (status == gmu::Status::Ok) {
-        auto physical = [](const void *p) { return ml_vtophys(reinterpret_cast<vm_offset_t>(p)); };
         for (size_t i = 0; i < gmu::BackingPages; ++i)
             tmp->pages[i] = physical(tmp->backing + i * gmu::PageBytes);
         for (size_t i = 0; i < gmu::TablePages; ++i)
             tmp->tables[i] = physical(tmp->words + i * (gmu::PageBytes / sizeof(uint64_t)));
         const auto frames = tmp->frames();
         status = gmu::buildTables(staged, frames, tmp->words, gmu::TableBytes);
-        if (status == gmu::Status::Ok) status = gmu::bindRuntime(firmware, *tmp, physical);
+        if (status == gmu::Status::Ok) status = gmu::bindRuntime(fw, *tmp, physical);
         printf("NX769J GPU GMU tables=%u pages=%u pt=%u ias=%u oas=%u mapped=0\n",
                unsigned(status), unsigned(gmu::BackingPages), unsigned(gmu::TablePages),
                gmu::TableInputBits, frames.outputBits);
@@ -188,10 +190,7 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
             [](uintptr_t address) { __asm__ volatile("dc cvac, %0" :: "r"(address) : "memory"); },
             []() { __asm__ volatile("dsb sy" ::: "memory"); });
         printf("NX769J GPU GMU clean=%u line=%u held=%u mapped=0\n", unsigned(clean), line, unsigned(clean));
-        if (clean) {
-            pending = tmp;
-            return 1;
-        }
+        if (clean && pending.hold(*tmp)) return 1;
     }
     IOFreeAligned(tmp, sizeof(Scratch));
     return 0;
@@ -200,13 +199,11 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
 #endif
 }
 
-// This release is valid only while the image is private. DMA attachment
-// requires a separate owner and proof of quiescence before freeing pages.
+// A partial install, live root or unconfirmed retirement pins the image.
 extern "C" void nx769j_gpu_release_private(void) {
 #ifdef NX769J_STAGE_GMU
-    if (!pending) return;
-    Scratch *tmp = pending;
-    pending = nullptr;
+    Scratch *tmp = pending.takePrivate();
+    if (!tmp) return;
     IOFreeAligned(tmp, sizeof(Scratch));
     printf("NX769J GPU GMU released private=1 mapped=0\n");
 #endif
@@ -227,6 +224,16 @@ extern "C" void nx769j_gpu_survey(unsigned prepare_cx) {
     printf("NX769J GPU clocks cfg=%x memnoc=%x dvm=%x cx=%x hw=%x ahb=%x smmu=%x gmu=%x\n",
            r.cfg, r.memnoc, r.dvm, r.cx, r.cx_hw, r.ahb, r.smmu_clock, r.gmu_clock);
     if (windows.request && r.stage == GGP_CX_OFF) {
+#ifdef NX769J_STAGE_GMU
+        // The worker can wait many reports between staging and dispatch.
+        // Reject a stale private binding before the first CX change.
+        unsigned plan = 0;
+        if (PE_parse_boot_argn("nx769j-gmu-plan", &plan, sizeof(plan)) &&
+            (plan != 1 || !pending.verify(firmware(), physical))) {
+            printf("NX769J GPU CX refused: stale GMU image\n");
+            return;
+        }
+#endif
         nx_gpu::Progress p = {};
         const nx_gpu::CxIo bus = {io, change, [](unsigned us) { IODelay(us); }};
         ggp_report after = {};

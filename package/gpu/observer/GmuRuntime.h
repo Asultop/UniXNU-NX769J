@@ -76,13 +76,10 @@ inline bool coldPointers(const PrivateImage &image, const Extent *caller) {
     return true;
 }
 
-} // namespace detail
-
-// Use after stage(), stageTcm() and buildTables(), before cleanImage().
-// translate must look up the live CPU mapping independently of the saved PAs.
-// Only a successful call supplies a binding. No MMIO or DMA publication.
+// Recompute into a separate output so a delayed handoff cannot silently
+// repair a corrupted binding. The caller retains the original allocation.
 template<class Translate>
-inline Status bindRuntime(Firmware fw, PrivateImage &image, Translate translate) {
+inline Status deriveRuntime(Firmware fw, const PrivateImage &image, Translate translate, Runtime &out) {
     if (!detail::validFirmwareSpan(fw)) return Status::BadFirmware;
     if (detail::aliases(&image, sizeof(image), fw.data, fw.bytes)) return Status::Alias;
     if (reinterpret_cast<uintptr_t>(&image) & (PageBytes - 1)) return Status::BadBuffer;
@@ -106,10 +103,36 @@ inline Status bindRuntime(Firmware fw, PrivateImage &image, Translate translate)
     // ArmSmmu4K lower-only 4K profile. T0SZ=25, outer-shareable NC walk,
     // EPD1, TG1=4K. TCR2.PASIZE=1 for 36 bits. No ASID is implied.
     static_assert(TableInputBits == 39 && LogBytes == 16 * PageBytes, "70900 runtime profile");
-    image.runtime = {image.tables[0], 0x80802000u | (64 - TableInputBits), 0x38011, uint32_t(TableMair),
-                     {0x1f985, caller[0].iova}, {0x1f984, 1}, {0x1f9d0, caller[2].iova},
-                     {0x1f9cf, 0x70901u << 8}, {0x1f9cd, caller[1].iova | (caller[1].bytes / PageBytes - 1)}};
+    out = {image.tables[0], 0x80802000u | (64 - TableInputBits), 0x38011, uint32_t(TableMair),
+           {0x1f985, caller[0].iova}, {0x1f984, 1}, {0x1f9d0, caller[2].iova},
+           {0x1f9cf, 0x70901u << 8}, {0x1f9cd, caller[1].iova | (caller[1].bytes / PageBytes - 1)}};
     return Status::Ok;
+}
+
+} // namespace detail
+
+// Use after stage(), stageTcm() and buildTables(), before cleanImage().
+// translate must look up the live CPU mapping independently of the saved PAs.
+// Only a successful call supplies a binding. No MMIO or DMA publication.
+template<class Translate>
+inline Status bindRuntime(Firmware fw, PrivateImage &image, Translate translate) {
+    return detail::deriveRuntime(fw, image, translate, image.runtime);
+}
+
+// Recheck all 149 translations and both payload destinations after waiting
+// for CX. Include the boot words without comparing structure padding.
+template<class Translate>
+inline bool verifyRuntime(Firmware fw, const PrivateImage &image, Translate translate) {
+    Runtime expected;
+    if (detail::deriveRuntime(fw, image, translate, expected) != Status::Ok) return false;
+    const Runtime &r = image.runtime;
+    auto same = [](Runtime::Word a, Runtime::Word b) {
+        return a.kgslWord == b.kgslWord && a.value == b.value;
+    };
+    return r.ttbr0Base == expected.ttbr0Base && r.tcr == expected.tcr &&
+           r.tcr2 == expected.tcr2 && r.mair0 == expected.mair0 &&
+           same(r.queueTable, expected.queueTable) && same(r.queueInfo, expected.queueInfo) &&
+           same(r.vrb, expected.vrb) && same(r.core, expected.core) && same(r.log, expected.log);
 }
 
 }} // namespace nx_gpu::gmu

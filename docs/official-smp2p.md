@@ -1,0 +1,110 @@
+# NX769J outbound SMP2P and GLINK startup
+
+## RAM34 baseline
+
+The saved `24A446/hw-ram34/console.log` has 172625 bytes and SHA-256
+`286e06993b8ce43ab05d37230cb25af1add30d9c11319ca8596909196ca85312`.
+All 12 numbered observations appear twice. The first scan took 89 reads.
+Item 478 was at SMEM offset `0x19f030` (32 bytes) and 479 at `0x19f060`
+(16384 bytes). Every sample had mask `0xc`, empty TX and no RX, slave or
+ready transition. The private firmware stage reported `submitted=0`.
+These observations give no free-space measurement or permission to write.
+
+The four pineapple trees in the [stock replay](../scripts/test_nx769j_transport.py)
+and the saved ABL tree agree on the following routes.
+
+| Resource | NX769J binding |
+| --- | --- |
+| SMEM | `0x81d00000`, length `0x200000`, AP 0 and ADSP 2 |
+| SMEM hardware lock | `hwlocks` selects TCSR mutex 3. The syscon base is `0x1f40000`, offset 0, stride `0x1000`, giving `0x1f43000`. |
+| SMP2P | IPCC `0x406000`, client 3, signal 2. ADSP owns 443. AP owns 429. |
+| Shutdown | `master-kernel` bit 0 requests stop. `slave-kernel` bit 3 acknowledges it. |
+| GLINK | Client 3, signal 0. The AP endpoint leaves 478, 479 and 480 alone. |
+
+The reference files are `QcomSmem.c` and `QcomSmp2p.c` from houji-lonzzi
+`99beb109` and Sheng `639d6a00`. Both pairs match after line ending
+normalization. See `HoujiAdspTransport.cpp`, Sheng `AdspProbe.cpp` and the
+[retained license](../package/battery/adsp/LICENSE). The board trees supply
+the mailbox address.
+
+## Read-only preflight
+
+Use [Smp2pLayout.h](../package/battery/transport/Smp2pLayout.h) with a fresh
+`auto reader = window.reader()` and `Smp2pLayout slots{}`. `slots.scan(reader)`
+reads only metadata. It checks the final 4 KiB `$TOC`, a unique non-overlapping
+AP/ADSP `$PRT`, the complete ascending uncached and descending cached lists,
+and the partition again. It rejects duplicate or cached 429/443 and requires
+344 stored bytes with four bytes of data padding for each. Failure clears
+`slots`. Keep this budget separate from the [survey](official-adsp.md).
+
+On success `slots.in` and `slots.out` are SMEM-relative payload offsets.
+Zero means absent. Compare `slots.part.cached - slots.part.uncached` with
+`Smp2pLayout::Extent` (360) for a missing 429. An observed gap can change.
+Never pass a read-only mapping to the writer.
+
+## Owner integration
+
+[Smp2pEndpoint.h](../package/battery/transport/Smp2pEndpoint.h) has no mapping,
+MMIO, interrupt or startup code. The caller serializes one endpoint per AP
+edge and pins an aligned, writable, uncached mapping of exactly the board
+window. Keep the mapping, callbacks and context alive through disconnect.
+Callbacks must be bounded and non-reentrant.
+
+1. Call `prepare(generation, owner)` with a strictly increasing nonzero
+   generation. `allows(context, generation, action)` must attest exclusive
+   AP ownership and authorization for that operation. `Prepare` requires a
+   controlled, quiescent pre-start epoch. `Service` requires authenticated
+   startup. Grant `RequestStop` and `ClearStop` separately during shutdown.
+   A successful audit, empty queue or low ready bit grants no access.
+2. `tryLock(context, 3)` must serialize local AP users, take hardware mutex
+   3 with a bounded wait and verify ownership. The references use AP token 1.
+   Return false with no lock held on failure. Every successful acquisition
+   gets exactly one `unlock(context, 3)`, including on validation failure.
+   The owner verifies release. This endpoint takes the lock for each operation,
+   rechecks the grant, layout and snapshots under it, then signals only after
+   release. `Busy` allows a bounded retry. `Stale` leaves the active epoch alone.
+3. A new 429 consumes a 16-byte header and 344 bytes. The AP writes the
+   `0xa5a5` canary, ID, extent, padding and reserved word. It initializes the
+   340-byte `$SMP` v1 payload with AP/ADSP PIDs, SSR ACK support and one
+   `master-kernel` entry. It orders the name before the count, the version
+   after the payload and the free pointer last. ARM64 uses `dmb osh` and
+   `dsb oshst` before release. Existing all-zero payloads can be initialized.
+   A valid item keeps every other entry. Append only into a zero slot. Reject
+   malformed headers, duplicate masters, inherited stop and occupied slots.
+4. Feed `service(generation, event)` on notifications and bounded timers.
+   `Waiting` covers absent 443, an initially zero payload or a missing
+   `slave-kernel`. The AP intersects SSR support and mirrors restart-done
+   in its ACK flag. Changes use `doorbell(context, 3, 2)` once per batch.
+   A first high ready level cannot establish a transition. At a clean low
+   baseline bind the [GLINK adapter](official-glink-adapter.md) for the same
+   generation. Service SMP2P before GLINK. Wait for the ready rise and RX.
+   Retire GLINK on restart, fatal, stop, lost ownership or loss of continuity.
+5. After retiring GLINK, `setStop(generation, true)` sets only bit 0. Observe
+   a new stop-ack against a low baseline with a caller-supplied deadline.
+   Clear the request with `setStop(generation, false)` while authorized,
+   including on timeout. `disconnect(generation)` drops borrowed state and
+   never writes, frees 429 or revokes another generation.
+
+A failed release, lost grant or failed notification can leave a visible
+publication, including a stop request. The endpoint retires the session.
+Do not retry the store or roll back the free pointer. Reconcile ownership,
+lock state and any pending stop before establishing another generation.
+
+## Host replay
+
+Run from the board root with the local Houji checkout and stock images.
+
+```powershell
+$env:NX769J_FIRMWARE = 'D:\FastBOOT\NX769J'
+python -B -m unittest scripts.test_nx769j_transport scripts.test_nx769j_battmgr -v
+python -B -m unittest discover -s scripts -p test_nx769j_adsp.py -v
+```
+
+The [host fixture](../package/battery/transport/tests/Smp2pEdge.h) reconstructs
+478 and 479 in RAM. Its synthetic gap places 429 at `0x1a3070`. The
+[endpoint tests](../package/battery/transport/tests/Smp2pEndpoint.cpp) compare
+whole windows, check exact fit, corruption, lock failure, lease changes,
+late 443, restart and stop cleanup. The [Houji peer](../package/battery/transport/tests/Houji.cpp)
+finds 429 with its own parser, adds 443 and late 480, completes 88 GETs in
+eight cycles and reads both stop edges. Hardware lock acquisition, IPCC
+delivery and DSP startup remain unverified on NX769J.

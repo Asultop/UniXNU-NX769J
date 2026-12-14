@@ -6,14 +6,17 @@
 int main() {
     using namespace nx769j_scpq;
     const unsigned addresses[] = {0x72504, 0x72606, 0x7270b, 0x72a10, 0x72b0b, 0x086bf,
-                                  0x72b09, 0x7260a, 0x72694, 0x72646, 0x7260f, 0x72804, 0x7280d};
+                                  0x72b09, 0x7260a, 0x72694, 0x72646, 0x7260f, 0x72804, 0x7280d,
+                                  0x72690, 0x72704, 0x72710, 0x72c04, 0x72c08};
     static_assert(sizeof(addresses) / sizeof(*addresses) == Count);
     for (unsigned i = 0; i < Count; ++i) {
         const auto &reg = Registers[i];
         assert((reg.ppid << 8 | reg.offset) == addresses[i]);
-        assert(reg.bytes == (i < 2 || i == Watchdog || i == BatifIdentity ? 2u : 1u));
+        const bool word = i < 2 || i == Watchdog || i == BatifIdentity || i == DcdcIdentity || i == MiscIdentity;
+        assert(reg.bytes == (word ? 2u : 1u));
     }
-    uint16_t words[] = {0xa802, 0x1983, 0xe2, 0x04, 0x29, 0x01, 0x63, 4, 0x1f81, 1, 1, 0xab02, 0};
+    uint16_t words[] = {0xa802, 0x1983, 0xe2, 0x04, 0x29, 0x01, 0x63, 4, 0x1f81, 1, 1, 0xab02, 0,
+                        0x0b, 0xaa02, 0xc0, 0xaf02, 0x02};
     static_assert(sizeof(words) / sizeof(*words) == Count);
     Snapshot out = {};
     unsigned fail = 0, change = 0;
@@ -26,8 +29,10 @@ int main() {
             value = words[field];
             if (++step == change) value ^= changeMask;
             const bool ok = step != fail;
-            // A failed or foreign BATIF must skip the status read on this pass.
-            if (field == BatifIdentity && (!ok || value != 0xab02)) ++step;
+            // A failed or foreign peripheral must skip its status read on this pass.
+            if ((field == BatifIdentity && (!ok || value != 0xab02)) ||
+                (field == DcdcIdentity && (!ok || value != 0xaa02)) ||
+                (field == MiscIdentity && (!ok || value != 0xaf02))) ++step;
             return ok;
         }, [&] { ++gauges; }, out);
         assert(gauges == 1);
@@ -37,6 +42,8 @@ int main() {
             assert(out.commandEnabled() == Unknown && out.status0fBit0() == Unknown);
             assert(out.barkCode() == Unknown && out.biteCode() == Unknown);
             assert(out.batteryTempCode() == Unknown);
+            assert(out.fastTimerConfig() == Unknown && out.inputCurrentLimited() == Unknown);
+            assert(out.regulationActive() == Unknown && out.tempRange() == Unknown);
         }
         return result;
     };
@@ -46,11 +53,18 @@ int main() {
     assert(out.commandEnabled() == 1 && out.status0fBit0() == 1);
     assert(out.barkCode() == 31 && out.biteCode() == 0);
     assert(!out.usbSuspended() && out.batteryTempCode() == 0);
+    assert(out.fastTimerConfig() == 11 && out.inputCurrentLimited() == 1);
+    assert(out.regulationActive() == 0 && out.tempRange() == 1);
     words[State] = 0x0087;
     words[Reason] = 5;
     assert(run() == Ok && out.usbValid() && !out.recheck() && !strcmp(out.phase(), "DISABLED"));
     assert(out.commandEnabled() == 1 && out.status0fBit0() == 1 && out.reason == 5);
     assert(!out.usbSuspended() && out.batteryTempCode() == 0);
+    assert(out.fastTimerConfig() == 11 && out.inputCurrentLimited() == 1);
+    assert(out.regulationActive() == 0 && out.tempRange() == 1);
+    words[MiscTemp] = 0x40; // Regulation bit alone fails the firmware range check.
+    assert(run() == Ok && out.regulationActive() == Unknown && out.tempRange() == Unknown);
+    words[MiscTemp] = 0x62;
     words[Path] = 0xea;
     assert(run() == Ok && out.usbValid() && out.usbSuspended() && !strcmp(out.source(), "usb"));
     words[Path] = 0xe2;
@@ -75,6 +89,11 @@ int main() {
         assert(out.commandEnabled() == (which == Command ? Unknown : 1));
         assert(out.status0fBit0() == (which == Status0f ? Unknown : 1));
         assert(out.batteryTempCode() == (which == BatifIdentity || which == BatifTemp ? Unknown : 1));
+        assert(out.fastTimerConfig() == (which == FastTimer ? Unknown : 11));
+        assert(out.inputCurrentLimited() == (which == DcdcIdentity || which == DcdcRt ? Unknown : 1));
+        const bool miscFailed = which == MiscIdentity || which == MiscTemp;
+        assert(out.regulationActive() == (miscFailed ? Unknown : 1));
+        assert(out.tempRange() == (miscFailed ? Unknown : 5));
         return true;
     };
     for (fail = 1; fail <= Count * 2; ++fail) {
@@ -95,6 +114,12 @@ int main() {
     assert(optional(change));
     change = Count + BatifTemp + 1;
     assert(optional(change));
+    change = Count + FastTimer + 1;
+    assert(optional(change));
+    change = Count + DcdcRt + 1;
+    assert(optional(change));
+    change = Count + MiscTemp + 1;
+    assert(optional(change));
     changeMask = 0x08;
     change = Count + Path + 1;
     assert(run() == Changed);
@@ -102,6 +127,10 @@ int main() {
     change = Count + Watchdog + 1;
     assert(optional(change));
     change = Count + BatifIdentity + 1;
+    assert(optional(change));
+    change = Count + DcdcIdentity + 1;
+    assert(optional(change));
+    change = Count + MiscIdentity + 1;
     assert(optional(change));
     change = 0;
     const char *states[] = {"INHIBIT", "TRICKLE", "PRECHG", "FULLON", "TAPER", "TERMINATION", "PAUSE", "DISABLED"};
@@ -113,10 +142,16 @@ int main() {
         words[Command] = i;
         words[Status0f] = i ^ 1;
         words[BatifTemp] = i;
+        words[FastTimer] = words[DcdcRt] = words[MiscTemp] = i;
         words[Watchdog] = (i << 8) | (255 - i);
         assert(run() == Ok && out.selector == int(i));
         assert(out.commandEnabled() == int(i % 2) && out.status0fBit0() == int(1 - i % 2));
         assert(out.barkCode() == int(i % 32) && out.biteCode() == int(i / 32));
+        assert(out.fastTimerConfig() == int((i & 8) + i % 4));
+        assert(out.inputCurrentLimited() == int((i >> 6) & 1));
+        const unsigned range = i & 0x3e;
+        const int code = range >= 32 ? 5 : range >= 16 ? 4 : range >= 8 ? 3 : range >= 4 ? 2 : range ? 1 : Unknown;
+        assert(out.tempRange() == code && out.regulationActive() == (range ? int((i >> 6) & 1) : Unknown));
         assert(out.usbValid() == bool(i & 32) && out.dcValid() == bool(i & 1));
         assert(out.usbSuspended() == bool(i & 8) && out.batteryTempCode() == tempCodes[(i >> 1) & 15]);
         assert(out.recheck() == bool(i & 16) && !strcmp(out.phase(), states[i % 8]));

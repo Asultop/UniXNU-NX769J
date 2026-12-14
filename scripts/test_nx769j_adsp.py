@@ -1,5 +1,7 @@
 """Offline checks for the D94AP ADSP observer and firmware boundaries."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -19,7 +21,7 @@ class AdspTests(unittest.TestCase):
         tests = Path(__file__).resolve().parents[1] / 'package/battery/adsp/tests'
         with tempfile.TemporaryDirectory() as work:
             binary = Path(work) / 'survey.exe'
-            for name in ('Survey.cpp', 'ProxyPower.cpp'):
+            for name in ('Survey.cpp', 'ProxyPower.cpp', 'AopLink.cpp'):
                 subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(tests / name),
                                 '-o', str(binary)], check=True)
                 subprocess.run([binary], check=True, timeout=5)
@@ -52,6 +54,22 @@ class AdspTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_service(json.dumps(data))
 
+    @unittest.skipUnless(os.getenv('NX769J_FIRMWARE'), 'NX769J firmware directory required')
+    def test_factory_aop_descriptor(self):
+        # See docs/official-aop-link.md for the RV32 address translation.
+        for directory, table in [('Official/9008', 0x11e78), ('HyperOS4/Firmware/Firmware', 0x11e90)]:
+            with self.subTest(directory=directory):
+                image = (Path(os.environ['NX769J_FIRMWARE']) / directory / 'aop.img').read_bytes()
+                self.assertEqual(struct.unpack_from('<H', image, 18)[0], 243)
+                self.assertEqual(hashlib.sha256(image[0x163e:0x16dc]).hexdigest(),
+                                 '768156ad340f99c20347c507f6119418397dc18ebb279b4938f430023f3036ec')
+                app, endpoint, size, peer, client, signal, base = struct.unpack_from('<7I', image, table)
+                self.assertEqual(image[app - 0x81ff000:][:5], b'apps\0')
+                self.assertEqual(image[endpoint - 0x81ff000:][:9], b'aop_apps\0')
+                self.assertEqual((size, peer, client, signal, base), (1024, 104, 8, 0, 0x01300000))
+                offset = (0xc0 + peer + 7) & ~7
+                self.assertEqual((offset, size - offset), (0x128, 728))
+
     def test_fragmented_cdc(self):
         probe = ObserverText()
         raw = (b'NX769J ADSP smem rc=0 reads=81 last=0x19f010 items=0xc valid=0xc slave=0 state=0x0\n'
@@ -62,7 +80,9 @@ class AdspTests(unittest.TestCase):
                b'NX769J ADSP fifo n=1 desc=0x1234 tx=0x4567 rx=0x0 layout=0 ro=1\n'
                b'NX769J ADSP stage alloc=1 loads=56 copied=24287528 zero=43396913 sealed=1 meta=1,1 submitted=0\n'
                b'NX769J ADSP proxy ok=1\n'
-               b'NX769J ADSP aoss status=0\n'
+               b'NX769J ADSP aoss status=3 map=1 magic=4d41494c ver=1 up=0x3f box=0x128 size=728 pending=0 peer=c0,104,0 feat=0 ch=ffff0000,ffff0000\n'
+               b'NX769J ADSP smp2p unique=1 base=0x19f000 gap=8192 need=360 line=32 reads=70 err=0 ro=1\n'
+               b'NX769J ADSP qmp result=0 before=0,0 after=ffff,ffff up=0xff kicks=1 polls=2 pending=0,0\n'
                b'NX769J ADSP split status=0 image=0 program=0 files=58 hashed=56 bytes=24299936 reads=6150 calls=1900\n')
         for i in range(0, len(raw), 3):
             probe.console(raw[i:i+3])

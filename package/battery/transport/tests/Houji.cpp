@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exercise production headers against Houji's portable peer in ordinary RAM.
 #include "../Transport.h"
-#include "MappedEdge.h"
+#include "Smp2pEdge.h"
+#include "QcomSmem.h"
 #include "QcomGlink.h"
 #include "QcomSmp2p.h"
 #include <cassert>
@@ -64,14 +65,35 @@ struct Adsp {
 };
 
 static void mappedPeer() {
-    MappedEdge m;
-    Adsp adsp(&m);
-    GlinkAdapter a;
+    using Result = Smp2pEndpoint::Result;
+    Smp2pEdge m;
+    Smp2pEndpoint endpoint;
+    Smp2p::Event state{};
+    assert(endpoint.prepare(7, m.smpOwner()) == Result::Ok);
+    assert(endpoint.service(7, state) == Result::Waiting && !state.valid);
+    QcomSmem smem{reinterpret_cast<uint8_t *>(m.mem), sizeof(m.mem)};
+    QcomSmemPartition part{};
+    uint32_t at, size;
+    assert(!qcom_smem_partition(&smem, 0, 2, &part));
+    assert(!qcom_smem_find(&smem, &part, 429, &at, &size) && at == m.Ap && size == QCOM_SMP2P_ITEM_BYTES);
+    assert(qcom_smem_alloc(&smem, &part, 429, size) == QcomSmemExists);
+    assert(!qcom_smem_alloc(&smem, &part, 443, size));
+    assert(!qcom_smem_find(&smem, &part, 443, &at, &size) && at == m.Peer && size == QCOM_SMP2P_ITEM_BYTES);
     QcomSmp2p peer{};
     qcom_smp2p_init_out(&peer, m.in, 2, 0);
+    peer.in = m.ap;
+    assert(!qcom_smp2p_check_in(peer.in, 2, 0) && qcom_smp2p_find_in(&peer, "master-kernel") == 0);
     assert(qcom_smp2p_add_entry(&peer, "slave-kernel") == 0);
+    assert(endpoint.service(7, state) == Result::Ok && state.hasSlave && !state.ready);
+    GlinkAdapter a;
     assert(a.bind(7, m.owner()) && !a.up() && !m.kicks);
     assert(qcom_smp2p_update(&peer, 0, 2, 2));
+    assert(endpoint.service(7, state) == Result::Ok && state.ready);
+    Battmgr::Result waiting{};
+    assert(a.service({7, 0}, waiting) == Step::Idle && !m.kicks);
+    assert(!qcom_smem_alloc(&smem, &part, 480, m.RxSize));
+    assert(!qcom_smem_find(&smem, &part, 480, &at, &size) && at == m.Rx && size == m.RxSize);
+    Adsp adsp(&m);
     unsigned cycles = 0;
     Battmgr::Result event{};
     for (unsigned ms = 1; ms <= 512 && cycles < 8; ++ms) {
@@ -93,6 +115,12 @@ static void mappedPeer() {
     assert(qcom_smp2p_update(&peer, 0, 1, 1));
     assert(!a.fresh({7, 600}) && !a.up() && !a.bound());
     assert(a.service({7, 601}, event) == Step::Stale);
+    assert(endpoint.setStop(7, true) == Result::Ok && qcom_smp2p_in_value(&peer, 0) == 1);
+    assert(qcom_smp2p_update(&peer, 0, 8, 8));
+    assert(endpoint.service(7, state) == Result::Ok && (state.value & Smp2p::StopAck) && !state.ready);
+    assert(endpoint.setStop(7, false) == Result::Ok && qcom_smp2p_in_value(&peer, 0) == 0);
+    assert(m.bells == 3 && m.attempts == m.releases && !m.held);
+    endpoint.disconnect(7);
 }
 
 int main() {

@@ -386,6 +386,12 @@ def check_early_console(kernel, loader, arguments, root=None):
                 'BCL requires the supervised governor, SPMI keys and a guarded GPU mode')
     split = [a for a in arguments if a.partition('=')[0] == 'nx769j-split-ro']
     stage = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-stage']
+    aop = [a for a in arguments if a.partition('=')[0] == 'nx769j-aop-link']
+    if aop:
+        require(aop == ['nx769j-aop-link=1'] and stage == ['nx769j-adsp-stage=1'] and
+                all(marker in kernel for marker in (b'nx769j-aop-link\0', b'NX769J ADSP qmp result=',
+                                                     b'NX769J ADSP qmp blocked')),
+                'AOP channel requires the verified ADSP stage and the bounded channel owner')
     if stage:
         require(stage == ['nx769j-adsp-stage=1'] and split == ['nx769j-split-ro=1'] and
                 all(marker in kernel for marker in (b'nx769j-adsp-stage\0', b'NX769J ADSP stage alloc=',

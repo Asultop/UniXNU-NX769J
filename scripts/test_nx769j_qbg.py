@@ -29,7 +29,7 @@ class QbgTests(unittest.TestCase):
     def test_gauge_data_does_not_affect_bcl(self):
         stream = ObserverText()
         rows = [f'NX769J QBG n={n} apid=600 ocv=4e20,ffff pon_mv=3892,-1 ibat_raw=ff00 ibat2=8000 present2=0 mode=00' for n in range(1, 9)]
-        rows.extend(['NX769J SCPQ routes id=499 state=501 path=502 dc=505 usb=506 sel=634 batif=503',
+        rows.extend(['NX769J SCPQ routes id=499 state=501 path=502 dc=505 usb=506 sel=634 batif=503 misc=507',
                      'NX769J SCPQ n=1 usb=1 dc=0 path=usb state=FULLON check=1 sel=1 raw=29,04,e2,1983 plug=1 sts4=4 wcfg=8065',
                      'NX769J SCPQ n=2 usb=1 dc=0 path=usb state=DISABLED check=0 sel=-1 raw=29,04,e2,0087 '
                      'plug=1 sts4=5 wcfg=8065 cmd_en=1 s0f_b0=0 bark_code=31 bite_code=0',
@@ -37,7 +37,14 @@ class QbgTests(unittest.TestCase):
                      'plug=1 sts4=5 wcfg=8065 cmd_en=1 s0f_b0=1 bark_code=31 bite_code=0 us=0 bt=2',
                      'NX769J SCPQ n=4 usb=1 dc=1 path=wireless state=TERMINATION check=1 sel=255 raw=ff,ff,ff,fffd '
                      'plug=-1 sts4=255 wcfg=65535 cmd_en=-1 s0f_b0=-1 bark_code=31 bite_code=7 us=1 bt=-1',
+                     'NX769J SCPQ n=5 usb=1 dc=1 path=wireless state=TERMINATION check=1 sel=255 raw=ff,ff,ff,fffd '
+                     'plug=-1 sts4=255 wcfg=65535 cmd_en=-1 s0f_b0=-1 us=1 bt=-1 ft=11 icl=-1 ra=-1 ts=-1',
+                     'NX769J SCPQ n=6 usb=1 dc=0 path=usb state=FULLON check=1 sel=1 raw=29,04,e2,1983 '
+                     'plug=1 sts4=4 wcfg=8065 cmd_en=1 s0f_b0=1 us=0 bt=0 ft=0 icl=1 ra=0 ts=1',
+                     'NX769J SCPQ n=7 usb=1 dc=0 path=usb state=DISABLED check=0 sel=1 raw=29,04,e2,0087 '
+                     'plug=1 sts4=5 wcfg=8065 cmd_en=1 s0f_b0=1 us=0 bt=0 ft=0 icl=1 ra=0 ts=1',
                      'NX769J SCPQ n=8 unavailable status=3'])
+        self.assertEqual(len(rows[-4].split(' n=5 ')[1]), 160)
         rows.append('NX769J QBG unavailable apid=600 status=3')
         raw = ''.join(f'[   39.110010]: {s}\r\n{s}\n' for s in rows).encode()
         for i in range(0, len(raw), 19):

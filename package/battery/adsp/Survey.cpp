@@ -3,16 +3,64 @@
 #include <mach/vm_prot.h>
 #include "Survey.h"
 #include <pexpert/pexpert.h>
-#include "ProxyPower.h"
+#include "AopLink.h"
+#include "../transport/Smp2pLayout.h"
+#include <mach/mach_time.h>
+#include <kern/clock.h>
 
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 extern "C" void nx769j_adsp_survey(void);
+
+namespace {
+using namespace nx769j_power;
+// The UFS worker owns the staging buffers. It passes only the completed
+// result to the SMP worker. The result cannot act as a PAS or GLINK lease.
+unsigned pairVerified;
+struct AopBus {
+    volatile uint32_t *ram, *ipcc;
+    uint64_t deadline;
+    uint32_t read(unsigned off) const {
+        const uint32_t v = ram[off / 4];
+        __asm__ volatile("dmb oshld" ::: "memory");
+        return v;
+    }
+    bool mapSender() {
+        ipcc = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
+            AopLink::Ipcc, 0x1000, VM_PROT_READ | VM_PROT_WRITE));
+        return ipcc != nullptr;
+    }
+    void openChannel() {
+        ram[AopLink::Channel / 4] = Aoss::Up;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void kick() {
+        clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+        __asm__ volatile("dsb sy" ::: "memory");
+        ipcc[AopLink::Send / 4] = AopLink::AopQmp;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    bool wait(unsigned poll) const {
+        if (mach_absolute_time() >= deadline) return false;
+        if (poll < 16) IODelay(10);
+        else IOSleep(1);
+        return mach_absolute_time() < deadline;
+    }
+};
+} // namespace
+
+extern "C" void nx769j_adsp_pair_verified(void);
+extern "C" void nx769j_adsp_pair_verified(void) {
+    __atomic_store_n(&pairVerified, 1u, __ATOMIC_RELEASE);
+}
 
 // The SMP worker owns this state. Reuse one mapping and check for late
 // remote allocations without acknowledging any IRQ or advancing a FIFO.
 extern "C" void nx769j_adsp_survey(void) {
     using namespace nx769j_power;
     static unsigned samples;
+    static AopBus bus;
+    static Aoss initial;
+    static bool pending;
     static Smp2p link;
     static const volatile uint32_t *base;
     if (samples >= 12) return;
@@ -39,7 +87,35 @@ extern "C" void nx769j_adsp_survey(void) {
                survey.offsets[Survey::Desc], survey.offsets[Survey::Tx], survey.offsets[Survey::Rx], unsigned(layout));
         lastLayout = layout;
     }
-    if (samples != 1) return;
+    if (samples != 1) {
+        if (!pending) return;
+        if (!__atomic_load_n(&pairVerified, __ATOMIC_ACQUIRE)) {
+            if (samples == 12) printf("NX769J ADSP qmp blocked stage=0\n");
+            return;
+        }
+        pending = false;
+        if (rc || survey.present != 0xc || !survey.txLayout() || c.txHead || c.txTail || c.rxHead || c.rxTail) {
+            printf("NX769J ADSP qmp blocked items=0x%x rc=%d\n", survey.present, rc);
+            return;
+        }
+        // Check the complete partition after the metadata audit. This mapping
+        // stays read-only. Only a locked owner can allocate the outbound item.
+        auto edge = window.reader();
+        Smp2pLayout slots = {};
+        const bool unique = slots.scan(edge) && !slots.in && !slots.out &&
+            slots.part.offset == survey.part.offset && slots.part.size == survey.part.size &&
+            slots.part.uncached == survey.part.uncached && slots.part.cached == survey.part.cached;
+        const unsigned gap = unique ? slots.part.cached - slots.part.uncached : 0;
+        printf("NX769J ADSP smp2p unique=%u base=0x%x gap=%u need=%u line=%u reads=%u err=%d ro=1\n",
+               unsigned(unique), slots.part.offset, gap, Smp2pLayout::Extent, slots.part.cacheline,
+               edge.reads, edge.error);
+        AopLink channel = {};
+        const auto result = channel.connect(bus, initial);
+        printf("NX769J ADSP qmp result=%u before=%x,%x after=%x,%x up=0x%x kicks=%u polls=%u pending=%u,%u\n",
+               unsigned(result), channel.first.channel, channel.first.ack, channel.last.channel, channel.last.ack,
+               channel.last.up, channel.kicks, channel.polls, channel.last.pending, channel.last.peerPending);
+        return;
+    }
     printf("NX769J ADSP smem rc=%d reads=%u last=0x%x items=0x%x valid=0x%x slave=%u state=0x%x\n",
            rc, reader.reads, reader.last_offset, survey.present, survey.valid, unsigned(survey.hasSlave), survey.slave);
     printf("NX769J ADSP sizes in=%u out=%u desc=%u tx=%u rx=%u\n",
@@ -74,14 +150,18 @@ extern "C" void nx769j_adsp_survey(void) {
     printf("NX769J ADSP proxy ok=%u cx=%x,%u,%u mx=%x,%u,%u xo=%x rsc=%x valid=%u idle=0x%x pending=0x%x\n",
            unsigned(resolved), cx.address, plan.cxIndex, plan.cxLevel, mx.address, plan.mxIndex, plan.mxLevel,
            xo.address, apps.id, unsigned(known), apps.idle, apps.pending);
-    auto ram = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(Aoss::Base, Aoss::Size, VM_PROT_READ));
-    Aoss aoss = {};
-    const auto state = ram ? aoss.inspect([ram](unsigned off) {
-        const uint32_t value = ram[off / 4];
-        __asm__ volatile("dmb oshld" ::: "memory");
-        return value;
-    }) : Aoss::Invalid;
-    printf("NX769J ADSP aoss status=%u map=%u magic=%x ver=%u up=0x%x box=0x%x size=%u pending=%u\n",
-           unsigned(state), unsigned(ram != nullptr), aoss.magic, aoss.version, aoss.up,
-           aoss.offset, aoss.size, aoss.pending);
+    uint32_t opt = 0;
+    const bool requested = PE_parse_boot_argn("nx769j-aop-link", &opt, sizeof(opt)) && opt == 1;
+    const bool enable = requested && resolved && known && apps.id == 0x30200 && !rc &&
+        cx.address == 0x30030 && mx.address == 0x30040 && xo.address == 0x300d0 &&
+        survey.present == 0xc && survey.txLayout() && !c.txHead && !c.txTail && !c.rxHead && !c.rxTail;
+    bus.ram = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
+        Aoss::Base, Aoss::Size, enable ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ));
+    const auto state = bus.ram ? initial.inspect([](unsigned off) { return bus.read(off); }) : Aoss::Invalid;
+    pending = enable && (state == Aoss::Closed || state == Aoss::Open) && AopLink::idle(initial);
+    if (requested && !pending) printf("NX769J ADSP qmp blocked route=%u status=%u\n", unsigned(enable), unsigned(state));
+    printf("NX769J ADSP aoss status=%u map=%u magic=%x ver=%u up=0x%x box=0x%x size=%u pending=%u peer=%x,%u,%u feat=%x ch=%x,%x\n",
+           unsigned(state), unsigned(bus.ram != nullptr), initial.magic, initial.version, initial.up,
+           initial.offset, initial.size, initial.pending, initial.peerOffset, initial.peerSize,
+           initial.peerPending, initial.features, initial.channel, initial.ack);
 }

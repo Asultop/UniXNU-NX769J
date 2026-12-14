@@ -15,6 +15,8 @@ TESTS = ROOT / 'package/battery/transport/tests'
 HOUJI = ROOT / '3rds/UniXNU-houji-lonzzi/kernel/overlay/iokit/Kernel/houji-ufs-root/battery'
 # source-manifest.json at 99beb109. Compile only these portable codecs, when present.
 PEER = {
+    'QcomSmem.c': '4e9eb0ee22458dad30e1fcb7edb74a9d762222aff0623a6d5b85fb4a6e08bd03',
+    'QcomSmem.h': 'f2a25e807bfa0556f2ec19258d8b2f47782acdc5fe1d9bdab23ecbb9f948ae37',
     'QcomGlink.c': '3d7e18c2cae2c6136b1b7bf43f8d69e49c99ed8e60d3ee7cd98c37891df9b1ba',
     'QcomGlink.h': '7e617c764e11ba7ca08e9976e39c35710515a16613ea66f3e845da538ad2df07',
     'QcomSmp2p.c': 'f91c38e60fe86c5a55cbf9e822e0486997f7104d564ea90d6afe6ab40ac9d60b',
@@ -29,6 +31,9 @@ class TransportTests(unittest.TestCase):
     def test_smp2p(self):
         self.run_cpp('Smp2p.cpp')
 
+    def test_smp2p_endpoint(self):
+        self.run_cpp('Smp2pEndpoint.cpp')
+
     def test_transport(self):
         self.run_cpp('Transport.cpp')
 
@@ -42,7 +47,7 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(sha256(data).hexdigest(), digest, name)
         with tempfile.TemporaryDirectory() as work:
             objects = []
-            for source in ('QcomSmp2p.c', 'QcomGlink.c'):
+            for source in ('QcomSmem.c', 'QcomSmp2p.c', 'QcomGlink.c'):
                 obj = str(Path(work) / (source + '.o'))
                 subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-c',
                                 str(HOUJI / source), '-o', obj], check=True)
@@ -78,6 +83,17 @@ class TransportTests(unittest.TestCase):
                 dsp = '/soc/remoteproc-adsp@03000000'
                 edges = dsp + '/glink-edge/'
                 self.assertEqual(nodes[edges + 'qcom,adsp_qrtr']['qcom,glink-channels'], b'IPCRTR\0')
+                smem = nodes['/reserved-memory/smem_region@81d00000']
+                lock = nodes['/soc/hwlock']
+                tcsr = nodes['/soc/syscon@1f40000']
+                self.assertEqual(smem['hwlocks'], lock['phandle'] + struct.pack('>I', 3))
+                self.assertEqual(lock['compatible'], b'qcom,tcsr-mutex\0')
+                self.assertEqual(lock['syscon'], tcsr['phandle'] + struct.pack('>II', 0, 0x1000))
+                self.assertEqual(tcsr['reg'], struct.pack('>II', 0x1f40000, 0x20000))
+                master = nodes['/soc/qcom,smp2p-adsp/master-kernel']
+                self.assertEqual(master['qcom,entry-name'], b'master-kernel\0')
+                self.assertEqual(nodes[dsp]['qcom,smem-states'], master['phandle'] + bytes(4))
+                self.assertEqual(nodes[dsp]['qcom,smem-state-names'], b'stop\0')
                 slave = nodes['/soc/qcom,smp2p-adsp/slave-kernel']
                 self.assertEqual(slave['qcom,entry-name'], b'slave-kernel\0')
                 names = nodes[dsp]['interrupt-names'].rstrip(b'\0').split(b'\0')

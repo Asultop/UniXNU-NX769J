@@ -7,20 +7,26 @@ namespace nx769j_scpq {
 // One APID per register. Width is part of the allowlist.
 enum Field : unsigned {
     Identity, State, Path, Dc, Usb, Selector, Plug, Reason, Watchdog, Command, Status0f,
-    BatifIdentity, BatifTemp, Count
+    BatifIdentity, BatifTemp, FastTimer, DcdcIdentity, DcdcRt, MiscIdentity, MiscTemp, Count
 };
 struct Register { unsigned ppid, offset, bytes; };
 constexpr Register Registers[Count] = {
     {0x725, 0x04, 2}, {0x726, 0x06, 2}, {0x727, 0x0b, 1},
     {0x72a, 0x10, 1}, {0x72b, 0x0b, 1}, {0x086, 0xbf, 1},
     {0x72b, 0x09, 1}, {0x726, 0x0a, 1}, {0x726, 0x94, 2},
-    // Single-byte command readback and status. No pet or IRQ register.
+    // Single-byte command readback and status. No watchdog service.
     {0x726, 0x46, 1}, {0x726, 0x0f, 1},
     // Optional BATIF identity and temperature flags. See docs/official-charger-inhibit.md.
     {0x728, 0x04, 2}, {0x728, 0x0d, 1},
+    // Fast-charge timer config, DCDC real-time status and MISC temperature range.
+    // See docs/official-charger-transition.md. No latched or clear registers.
+    {0x726, 0x90, 1}, {0x727, 0x04, 2}, {0x727, 0x10, 1},
+    {0x72c, 0x04, 2}, {0x72c, 0x08, 1},
 };
 constexpr uint16_t Expected = 0xa802;
+constexpr uint16_t ExpectedDcdc = 0xaa02;
 constexpr uint16_t ExpectedBatif = 0xab02;
+constexpr uint16_t ExpectedMisc = 0xaf02;
 constexpr int Unknown = -1;
 
 struct Snapshot {
@@ -28,6 +34,7 @@ struct Snapshot {
     uint8_t path, dc, usb;
     int selector = Unknown, plug = Unknown, reason = Unknown, watchdog = Unknown;
     int command = Unknown, status0f = Unknown, batifTemp = Unknown;
+    int fastTimer = Unknown, dcdcRt = Unknown, miscTemp = Unknown;
 
     int plugged() const { return plug == Unknown ? Unknown : int(bool(plug & 0x20)); }
     int commandEnabled() const { return command == Unknown ? Unknown : command & 1; }
@@ -35,6 +42,17 @@ struct Snapshot {
     int status0fBit0() const { return status0f == Unknown ? Unknown : status0f & 1; }
     int barkCode() const { return watchdog == Unknown ? Unknown : (watchdog >> 8) & 0x1f; }
     int biteCode() const { return watchdog == Unknown ? Unknown : (watchdog >> 13) & 7; }
+    // Fast-charge safety timer enable and period bits. They do not indicate expiry.
+    int fastTimerConfig() const { return fastTimer == Unknown ? Unknown : fastTimer & 0x0b; }
+    int inputCurrentLimited() const { return dcdcRt == Unknown ? Unknown : int(bool(dcdcRt & 0x40)); }
+    // GetTempRangeStatus takes the highest set range and fails if none is set.
+    int tempRange() const {
+        if (miscTemp == Unknown) return Unknown;
+        for (int code = 5; code >= 1; --code)
+            if (miscTemp & (1 << code)) return code;
+        return Unknown;
+    }
+    int regulationActive() const { return tempRange() == Unknown ? Unknown : int(bool(miscTemp & 0x40)); }
     bool usbValid() const { return usb & 0x20; }
     bool usbSuspended() const { return path & 0x08; }
     bool dcValid() const { return dc & 1; }
@@ -76,6 +94,9 @@ template<class Read> Status snapshot(Read read, Snapshot &out) {
     out = {state, uint8_t(path), uint8_t(dc), uint8_t(usb), optional(Selector),
            optional(Plug), optional(Reason), optional(Watchdog), optional(Command), optional(Status0f)};
     if (optional(BatifIdentity) == ExpectedBatif) out.batifTemp = optional(BatifTemp);
+    out.fastTimer = optional(FastTimer);
+    if (optional(DcdcIdentity) == ExpectedDcdc) out.dcdcRt = optional(DcdcRt);
+    if (optional(MiscIdentity) == ExpectedMisc) out.miscTemp = optional(MiscTemp);
     return Ok;
 }
 
@@ -98,6 +119,9 @@ template<class Read, class Gauge> Status sample(Read read, Gauge gauge, Snapshot
     if (before.command != after.command) after.command = Unknown;
     if (before.status0f != after.status0f) after.status0f = Unknown;
     if (before.batifTemp != after.batifTemp) after.batifTemp = Unknown;
+    if (before.fastTimer != after.fastTimer) after.fastTimer = Unknown;
+    if (before.dcdcRt != after.dcdcRt) after.dcdcRt = Unknown;
+    if (before.miscTemp != after.miscTemp) after.miscTemp = Unknown;
     out = after;
     return Ok;
 }

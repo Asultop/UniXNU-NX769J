@@ -218,14 +218,15 @@ reportPower()
 		sc::Snapshot power;
 		const auto status = sc::sample(readScpq, gauge, power);
 		if (status == sc::Ok) {
-			// USB suspend and BATIF temperature code fill the 160-byte CDC suffix at worst.
+			// Keep the 160-byte CDC suffix. Both watchdog timer codes are already in wcfg.
 			IOLog("NX769J SCPQ n=%u usb=%u dc=%u path=%s state=%s check=%u sel=%d raw=%02x,%02x,%02x,%04x"
-			    " plug=%d sts4=%d wcfg=%d cmd_en=%d s0f_b0=%d bark_code=%d bite_code=%d us=%u bt=%d\n",
+			    " plug=%d sts4=%d wcfg=%d cmd_en=%d s0f_b0=%d us=%u bt=%d ft=%d icl=%d ra=%d ts=%d\n",
 			    n, unsigned(power.usbValid()), unsigned(power.dcValid()), power.source(), power.phase(),
 			    unsigned(power.recheck()), power.selector, unsigned(power.usb), unsigned(power.dc),
 			    unsigned(power.path), unsigned(power.state), power.plugged(),
 			    power.reason, power.watchdog, power.commandEnabled(), power.status0fBit0(),
-			    power.barkCode(), power.biteCode(), unsigned(power.usbSuspended()), power.batteryTempCode());
+			    unsigned(power.usbSuspended()), power.batteryTempCode(), power.fastTimerConfig(),
+			    power.inputCurrentLimited(), power.regulationActive(), power.tempRange());
 		} else {
 			IOLog("NX769J SCPQ n=%u unavailable status=%u\n", n, unsigned(status));
 			if (status != sc::Changed) fScpqEnabled = false;
@@ -511,9 +512,9 @@ nx769j_keys_start(void)
 					while (j < i && nx769j_scpq::Registers[j].ppid != nx769j_scpq::Registers[i].ppid) ++j;
 					fScpqApid[i] = j < i ? fScpqApid[j] : findApid(nx769j_scpq::Registers[i].ppid);
 				}
-				IOLog("NX769J SCPQ routes id=%d state=%d path=%d dc=%d usb=%d sel=%d batif=%d\n",
+				IOLog("NX769J SCPQ routes id=%d state=%d path=%d dc=%d usb=%d sel=%d batif=%d misc=%d\n",
 				    fScpqApid[0], fScpqApid[1], fScpqApid[2], fScpqApid[3], fScpqApid[4], fScpqApid[5],
-				    fScpqApid[nx769j_scpq::BatifIdentity]);
+				    fScpqApid[nx769j_scpq::BatifIdentity], fScpqApid[nx769j_scpq::MiscIdentity]);
 				fScpqEnabled = true;
 			}
 			reportPower();
