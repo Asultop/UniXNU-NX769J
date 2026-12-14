@@ -133,5 +133,12 @@ Run `python -B -m unittest discover -s scripts -p test_nx769j_qbg.py -v`.
 The [C++ fixture](../package/keys/tests/Scpq.cpp) checks all 256 byte values,
 field failures on either pass, identity checks and changes outside the
 decoded bits. The [text fixture](../scripts/test_nx769j_qbg.py) includes
-the longest 160-byte suffix after `SCPQ n=4 `. The RAM34 fields have host
-coverage only.
+the longest 160-byte suffix after `SCPQ n=4 `. See the device observations below.
+
+## D94AP RAM34
+
+[Run 34](EARLY-CDC.md#d94ap-ram-run-34) sampled FULLON six times from
+30.503 to 56.264 seconds. Samples 7 and 8 reported DISABLED from 61.392
+seconds. All eight had `cmd_en=1 us=0 bt=0`. Status 4 moved from 4 to 5.
+No sampled USB suspension or tested BATIF flag explains this transition.
+The time bracket alone cannot identify a timer.

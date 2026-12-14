@@ -78,3 +78,13 @@ Repeat `test_nx769j_modem.py` with `NX769J_FIRMWARE` and `NX769J_GPT4` set
 as in the [split audit](official-adsp-plan.md#split-audit). The replay checks
 all gaps and BSS, end guards, failed reads, digest faults and stale reuse.
 `test_nx769j_adsp.py` also checks invalid descriptors and both RSC layouts.
+
+## D94AP RAM34
+
+[Run 34](EARLY-CDC.md#d94ap-ram-run-34) resolved CX `0x30030` index 7
+and MX `0x30040` index 4 at level 384. XO was `0x300d0`. DRV2 ID `0x30200`
+returned `idle=0x7 pending=0x0`. The AOSS descriptor was version 1 with
+magic `0x4d41494c`, box `0x128`, size 728, pending 0 and mask `0x3f`.
+The two AP channel words did not indicate UP. RAM34 did not log their raw
+values. The private load passed with 24287528 bytes copied, 43396913
+zeroed and `sealed=1 meta=1,1 submitted=0`.

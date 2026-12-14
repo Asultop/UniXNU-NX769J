@@ -1237,3 +1237,32 @@ The trial has no panel image. The 167350-byte `hw-ram33/boot.cdc` has SHA-256
 The capture had 22 ACKs and no panic. COM20 GO preceded fresh COM10
 `05c6:9008` on USB 1-2.2 by 0.476 s. This was a commanded return. See
 `out/ios27/ram33/hw.log` and `hw-ram33/verified.json`.
+
+## D94AP RAM run 34
+
+On December 15, 2026 (Shanghai), `013d31a` produced strict MH_FILESET
+`01c07f7fd73ad9a166f45c2c840e7d7d34dd270d247e31e25202d0d4b4ba34f6`.
+There were no missing or stubbed bindings. QEMU passed 11 image cases,
+both menu entries and 877 argument bytes. Run 33 ended its supply check
+with three 3537 mV samples. The host saved all 96 MiB of run 33, wrote
+only `boot_a` and verified the full readback SHA-256
+`c68f548732734a5aac1e2fe264e019c2092bcb9f23cfb6693befc485bd5fbfcd`.
+
+Both OS volumes verified. RAM Data started. All 56 [ADSP loads](official-adsp-loading.md)
+passed private staging. The [AP endpoint](official-glink-adapter.md)
+had a descriptor and TX region but no RX in 12 reports. The proxy levels
+resolved. The AP QMP channel was closed. All 14 SID7 rows showed 3537 mV.
+[Charging](official-charger-inhibit.md) switched from FULLON to DISABLED
+between device times 56.264 and 61.392 seconds. Seven CPUs reached both
+`0x7f` masks. EPSS ended at 91/16/194 votes without failures. TSENS peaked
+at 49.0 C. The [GMU binding](official-gmu-runtime.md) passed, then CX
+skipped after 12 reports. All 51 blocked rows reported `supply=0`.
+
+The keys had zero faults or events in 1625 polls. Goodix saw three frames
+with zero contacts or errors in 15000 polls. SpringBoard (30) and
+backboardd (61) started. GOP had zero opens or swaps at 91.012 seconds.
+The capture has no panel image. `hw-ram34/boot.cdc` contains 174263 bytes
+with SHA-256 `472b40a3d1ed6f15149ac601779adfba1e9f33a0ae899e3916671d2679e1d2af`.
+The host counted 24 ACKs and no panic. COM20 GO preceded fresh COM10
+`05c6:9008` on USB 1-2.2 by 0.394 s. See `out/ios27/ram34/hw.log` and
+`hw-ram34/verified.json`.

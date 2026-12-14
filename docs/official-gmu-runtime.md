@@ -117,9 +117,16 @@ Use the local pinned file for the full replay. No firmware is distributed.
 
 With `NX769J_STAGE_GMU`, expect `GPU GMU tables=0 pages=143 pt=6 ias=39
 oas=36 mapped=0` followed by `GPU GMU clean=1 line=64 held=1 mapped=0`
-and eventual private release. These are RAM34 expectations. The worker
+and eventual private release. The worker
 still requires [CX eligibility](gpu-cx-eligibility.md). Live use needs an
 exclusive stream, bank and ASID lease, retained DMA storage, compatible CPU
 attributes and queue synchronization, stopped-master checks and independent
 readback before release. Firmware ready, HFI ready and a reply each need
 separate device evidence.
+
+## D94AP RAM34
+
+[Run 34](EARLY-CDC.md#d94ap-ram-run-34) reported `tables=0 pages=143 pt=6`
+and `clean=1 line=64 held=1 mapped=0`. CX blocked on supply 51 times,
+49 at 3537 mV and two at 3587 mV. The private image was released at
+83.765 seconds. No TTBR was published.

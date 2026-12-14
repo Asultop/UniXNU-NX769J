@@ -109,3 +109,9 @@ The [failure tests](../package/battery/transport/tests/Transport.cpp) cover
 late RX, wrap, backpressure, ownership loss, cursor drift, partial input at
 the deadline, close and failed notification. These runs provide no device
 evidence for writable SMEM, IPCC delivery or battery readings.
+
+## D94AP RAM34
+
+[Run 34](EARLY-CDC.md#d94ap-ram-run-34) observed descriptor `0x19f030`,
+TX `0x19f060`, missing RX and `layout=0 ro=1`. The link stayed at `0xc`
+for all 12 reports. No FIFO data was consumed.
