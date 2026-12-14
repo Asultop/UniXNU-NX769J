@@ -213,7 +213,7 @@ class DiagnosticTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'provider'):
                 boot.check_gop_display(dt, record, args)
         for flag in ('nx769j-keyinject=2', 'fb-gpu=1', 'dpu-scanout=2', 'vsync=120', 'nx769j-hid=0',
-                     'offline-hid-home=1', 'offline-hid-auto-home=30', 'nx769j-fb=1'):
+                     'offline-hid-home=1', 'offline-hid-auto-home=30', 'nx769j-fb=1', 'nx769j-touch=0'):
             with self.assertRaises(ValueError):
                 boot.check_gop_display(tree(display), record, args + [flag])
         for bad in (dict(record, collection_slide='-0x1000000'), dict(record, native_original_branches=branches[:-1]),

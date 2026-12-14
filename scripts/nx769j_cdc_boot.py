@@ -34,8 +34,10 @@ class KernelProgress:
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
         rb'NX769J (GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
-        rb'default surface|registered|preview|pm|client|swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
-        rb'HID (?:family|meta|no metaclass|interface=[01] driver=[01] registered=[01]|report=2 mask=0x[02468ace])|'
+        rb'default surface|registered|preview|source|totals|pm|client|swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
+        rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'
+        rb'report=3 contacts=\d{1,2} status=0x[0-9a-f]{1,8}|report=2 mask=0x[02468ace])|'
+        rb'TOUCH (?:rpmh:|cmddb:|rsc:|bus|handshake|chip|ic info|running:|unexpected|unverified|worker|polls)|'
         rb'KEYS (?:start|baseline|polls|fault|parked|recovered|no|PON|(?:recovery )?(?:power|volume up|volume down) (?:down|up)))'
         rb'[ =][ -~]{1,160}\r?$')
     ui_services = (b'SpringBoard', b'backboardd')

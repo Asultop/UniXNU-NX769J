@@ -1,6 +1,12 @@
 # Keys
 
-The side button and both volume keys, forwarded to the HID button service in
+On 24A446, `NativeHidInput.cpp` sends the three physical buttons to the
+original IOHIDFamily as Consumer report 2. The masks are `0x02` (power),
+`0x04` (volume up) and `0x08` (volume down). A successful callback means
+`handleReport` accepted the current mask, not that a UI action occurred.
+Check the key provider and [digitizer](../touch/README.md) separately.
+
+On 20F66, the side button and both volume keys are forwarded to the HID button service in
 `package/hid/SweetHID.cpp` through `sweet_hid_key_at()`. `scripts/build-nx769j-keys.py`
 builds the archive with the target IOKit compile record, `board.toml` adds it to
 the archive order and `configs/nx769j_defconfig` links it with `-force_load`, so

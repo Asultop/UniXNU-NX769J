@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX769J touch screen: Goodix GT9916R (Berlin-D) contacts to the iOS HID event system through sweet_hid_touch()
-// (package/hid/SweetHID.cpp). Bus and power are in GoodixBus.cpp.
+// NX769J Goodix GT9916R (Berlin-D). Bus and power are in GoodixBus.cpp.
+// 20F66 uses SweetHID. 24A446 uses one original IOHIDDevice report per frame.
 //
-// Start (from bsd_init, unless nx769j-touch=0): vote L14B, power the chip in the vendor order, run the Berlin
+// Start: vote L14B, power the chip in the vendor order, run the Berlin
 // handshake (0xAA x8 to 0x10000, read back), read the version block (0x10014) and the IC info (0x10070) for the touch
 // data address, then start a kernel thread that polls the interrupt latch and reads the event block:
 //   header 8 bytes: status (bit 7 touch, bit 6 request), -, request_type (low nibble = contact count), -, checksum
@@ -10,9 +10,12 @@
 // and writes 0 to the status byte to acknowledge it (mainline goodix_berlin_core.c follows the same layout).
 //
 // Coordinates: the controller reports 16 units per panel pixel (goodix,panel-max-x/y 17856 x 39680 on the 1116 x 2480
-// panel). package/display centres the 1125 x 2436 iOS canvas on the panel, so canvas = panel + (4, -22).
+// panel). Only 20F66 offsets the 1125 x 2436 canvas by (4, -22).
 #include "GoodixBus.h"
 #include "GoodixContacts.h"
+#ifdef NX769J_HID_27
+#include "GoodixDigitizer.h"
+#endif
 
 #include <stdarg.h>
 #include <string.h>
@@ -22,8 +25,12 @@
 extern "C" {
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
+#ifdef NX769J_HID_27
+int nx769j_hid_touch(const uint8_t *report, unsigned size);
+#else
 void sweet_hid_touch(int finger, int down, int x, int y);
 void nx769j_dvfs_touch(void);
+#endif
 void nx769j_touch_start(void);
 void nx769j_touch_report(void);
 }
@@ -33,8 +40,10 @@ namespace {
 constexpr unsigned kLines = 12, kWidth = 168;
 constexpr uint32_t kBootOption = 0x10000, kVersion = 0x10014, kIcInfo = 0x10070;
 constexpr unsigned kHeader = 8, kInitial = kHeader + 2 * kContact + kChecksum;
+#ifndef NX769J_HID_27
 constexpr int kUnitsPerPixel = 16, kPanelW = 1116, kPanelH = 2480, kCanvasW = 1125, kCanvasH = 2436;
 constexpr int kOffX = (kCanvasW - kPanelW) / 2, kOffY = (kCanvasH - kPanelH) / 2;
+#endif
 constexpr unsigned kIdlePollMs = 4, kActivePollMs = 1;
 
 char gLines[kLines][kWidth];
@@ -71,7 +80,7 @@ bool handshake()
 	return false;
 }
 
-void read_version()
+bool read_version()
 {
 	uint8_t ver[28] = {0};                                         // rom_pid[6] rom_vid[3] . patch_pid[8] patch_vid[4] ...
 	spi_read(kVersion, ver, sizeof(ver));
@@ -81,6 +90,7 @@ void read_version()
 	}
 	line("chip %.6s patch %s vid %02x%02x%02x%02x sensor %u%s", reinterpret_cast<const char *>(ver), pid, ver[18],
 	    ver[19], ver[20], ver[21], ver[23], sum_ok(ver, sizeof(ver)) ? "" : " (checksum bad)");
+	return sum_ok(ver, sizeof(ver)) && !memcmp(ver, "BERLIN", 6) && !memcmp(ver + 10, "9916R", 5);
 }
 
 // IC info: le16 length, version block (16), feature block (10), drv/sen/button/force counts (4), then five
@@ -112,9 +122,30 @@ uint32_t read_touch_addr()
 	}
 	uint32_t addr = le32(info + offset + 44);
 	line("ic info %u bytes: drv %u sen %u, touch data 0x%x", length, info[28], info[29], addr);
+#ifdef NX769J_HID_27
+	// Only acknowledge the event buffer observed on this NX769J. Never use
+	// an unknown controller's suggestion as a write address.
+	if (info[28] != 18 || info[29] != 40 || addr != 0x10308) return 0;
+#endif
 	return addr;
 }
 
+#ifdef NX769J_HID_27
+void publish(ContactTracker &contacts, const ContactFrame &frame)
+{
+	DigitizerReport report;
+	contacts.update(frame, [&](const Contact &contact, bool down, bool first) {
+		report.append(contact, down);
+		if (first) gDowns = gDowns + 1;
+		if (down) {
+			gContacts = gContacts + 1;
+			gLastX = contact.x / 16;
+			gLastY = contact.y / 16;
+		}
+	});
+	if (report.count()) nx769j_hid_touch(report.bytes, sizeof(report.bytes));
+}
+#else
 int canvas_x(int raw) { return raw / kUnitsPerPixel + kOffX; }
 int canvas_y(int raw) { return raw / kUnitsPerPixel + kOffY; }
 
@@ -124,14 +155,20 @@ void deliver(const Contact &contact, bool down, bool first)
 	if (down) {
 		gLastX = x;
 		gLastY = y;
-		gContacts++;
+		gContacts = gContacts + 1;
 	}
 	if (first) {
-		gDowns++;
+		gDowns = gDowns + 1;
 		nx769j_dvfs_touch();
 	}
 	sweet_hid_touch(int(contact.id), down, x, y);
 }
+
+void publish(ContactTracker &contacts, const ContactFrame &frame)
+{
+	contacts.update(frame, deliver);
+}
+#endif
 
 void handle_event(ContactTracker &contacts)
 {
@@ -142,11 +179,11 @@ void handle_event(ContactTracker &contacts)
 	}
 	const uint8_t zero = 0;
 	if (!sum_ok(buf, kHeader)) {
-		gBadHead++;
+		gBadHead = gBadHead + 1;
 		spi_write(gTouchAddr, &zero, 1);
 		return;
 	}
-	gFrames++;
+	gFrames = gFrames + 1;
 	if (buf[0] & 0x80) {
 		const unsigned n = buf[2] & 0x0f;
 		size_t size = kInitial;
@@ -157,14 +194,14 @@ void handle_event(ContactTracker &contacts)
 		}
 		ContactFrame frame;
 		if (!decode_contacts(buf + kHeader, size - kHeader, n, frame)) {
-			gBadData++;
+			gBadData = gBadData + 1;
 		} else {
-			contacts.update(frame, deliver);
+			publish(contacts, frame);
 		}
 	}
 	if ((buf[0] & 0x40) && buf[2] == 3) {                          // request: reset
-		contacts.reset(deliver);
-		gResets++;
+		publish(contacts, ContactFrame{});
+		gResets = gResets + 1;
 		chip_reset_pulse();
 	}
 	spi_write(gTouchAddr, &zero, 1);
@@ -174,7 +211,10 @@ void worker(void *, wait_result_t)
 {
 	ContactTracker contacts;
 	for (;;) {
-		gPolls++;
+		gPolls = gPolls + 1;
+#ifdef NX769J_HID_27
+		if (gPolls % 2500 == 0) nx769j_touch_report();
+#endif
 		if (irq_pending()) {
 			handle_event(contacts);
 			IOSleep(kActivePollMs);
@@ -186,8 +226,8 @@ void worker(void *, wait_result_t)
 
 void start()
 {
-	bus_init();
-	if (!avdd_on()) {
+	if (!bus_init() || !avdd_on()) {
+		line("bus or L14B unavailable");
 		return;
 	}
 	chip_power(true);
@@ -196,9 +236,19 @@ void start()
 		return;
 	}
 	IOSleep(100);                                                   // the firmware finishes booting
+#ifdef NX769J_HID_27
+	if (!read_version()) {
+		line("unexpected version, stopping");
+		chip_power(false);
+		return;
+	}
+#else
 	read_version();
+#endif
 	gTouchAddr = read_touch_addr();
 	if (!gTouchAddr) {
+		line("unverified event buffer, stopping");
+		chip_power(false);
 		return;
 	}
 	const uint8_t zero = 0;
@@ -206,6 +256,7 @@ void start()
 	thread_t thread;
 	if (kernel_thread_start(worker, nullptr, &thread) != KERN_SUCCESS) {
 		line("worker thread not started");
+		chip_power(false);
 		return;
 	}
 	thread_deallocate(thread);
@@ -231,20 +282,26 @@ void line(const char *fmt, ...)
 void
 nx769j_touch_start(void)
 {
+#ifdef NX769J_HID_27
+	int enabled = 0;
+	if (!PE_parse_boot_argn("nx769j-touch", &enabled, sizeof(enabled)) || enabled != 1) return;
+#else
 	int enabled = 1;
 	PE_parse_boot_argn("nx769j-touch", &enabled, sizeof(enabled));
-	if (enabled) {
-		nx769j_touch::start();
-	}
+	if (!enabled) return;
+#endif
+	nx769j_touch::start();
 }
 
 void
 nx769j_touch_report(void)
 {
 	using namespace nx769j_touch;
+#ifndef NX769J_HID_27
 	for (unsigned i = 0; i < gCount; i++) {
 		printf("NX769J TOUCH %s\n", gLines[i]);
 	}
+#endif
 	if (gTouchAddr) {
 		printf("NX769J TOUCH polls %u frames %u contacts %u downs %u bad %u/%u resets %u last %d,%d irq %d\n", gPolls,
 		    gFrames, gContacts, gDowns, gBadHead, gBadData, gResets, gLastX, gLastY, irq_level());

@@ -183,7 +183,8 @@ def check_gop_display(root, record, arguments):
     """A RAM boot must pair the D94AP framebuffer provider with one real DT nub."""
     for arg in ('offline-mobile-graphics-load=1', 'offline-legacy-register=1', 'offline-legacy-phase=4',
                 'offline-legacy-gop=1', 'offline-legacy-pm=1', 'offline-legacy-validate=1',
-                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=60', 'nx769j-keys=1', 'nx769j-hid=1'):
+                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=60', 'nx769j-keys=1', 'nx769j-hid=1',
+                'nx769j-touch=1'):
         require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
                 'CPU display requires exactly one ' + arg)
     forbidden = ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home')

@@ -59,14 +59,8 @@ uint8_t xfer_byte(uint8_t out)
 
 // Command DB (cmd-db.c layout): version, magic 0x0c0330db, 8 slave headers of 16 bytes, checksum, reserved, then data at
 // 144. Entry headers are 24 bytes: id[8], priority[2], addr, len, offset. Returns the ldob14 address or 0.
-uint32_t cmd_db_ldob14()
+uint32_t find_ldob14(const uint8_t *copy)
 {
-	const volatile uint8_t *db = reinterpret_cast<const volatile uint8_t *>(map(kCmdDb, kCmdDbSize));
-	static uint8_t copy[kCmdDbSize];
-	for (size_t i = 0; i < sizeof(copy); i += 4) {
-		uint32_t w = *reinterpret_cast<const volatile uint32_t *>(db + i);
-		memcpy(copy + i, &w, 4);
-	}
 	if (le32(copy + 4) != 0x0c0330db) {
 		line("cmddb: bad magic 0x%08x", le32(copy + 4));
 		return 0;
@@ -79,7 +73,7 @@ uint32_t cmd_db_ldob14()
 			break;
 		}
 		size_t start = 144u + le16(r + 2);
-		if (start + (size_t)count * 24 > sizeof(copy)) {
+		if (start + (size_t)count * 24 > kCmdDbSize) {
 			line("cmddb: slave %u table out of range", id);
 			return 0;
 		}
@@ -99,6 +93,22 @@ uint32_t cmd_db_ldob14()
 	return found;
 }
 
+uint32_t cmd_db_ldob14()
+{
+	const volatile uint32_t *db = map(kCmdDb, kCmdDbSize);
+	if (!db) return 0;
+	// A static 128 KiB copy would collide with the retained D94AP __DATA.
+	auto copy = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+	if (!copy) return 0;
+	for (size_t i = 0; i < kCmdDbSize; i += 4) {
+		uint32_t word = db[i / 4];
+		memcpy(copy + i, &word, 4);
+	}
+	uint32_t resource = find_ldob14(copy);
+	IOFreeData(copy, kCmdDbSize);
+	return resource;
+}
+
 // apps RSC DRV2 register layout (rpmh-rsc.c): v3 moved the per-TCS registers.
 struct RscRegs {
 	uint32_t tcs_stride, cmd_stride, irq_en, irq_stat, irq_clr, control, status, cmd_enable, msgid, addr, data, cmd_status;
@@ -109,7 +119,12 @@ constexpr RscRegs kRscV3 = {672, 24, 0x00, 0x04, 0x08, 0x24, 0x28, 0x2c, 0x34, 0
 bool rpmh_vote_ldo(uint32_t res)
 {
 	volatile uint32_t *drv = map(kRscDrv2, kRscSize);
+	if (!drv) return false;
 	unsigned major = (rd(drv, 0) >> 16) & 0xff;
+	if (major != 2 && major != 3) {
+		line("rsc: unsupported version %u, no vote", major);
+		return false;
+	}
 	const RscRegs &r = major == 3 ? kRscV3 : kRscV2;
 	auto tcs = [&](unsigned t, uint32_t reg) { return kTcsOffset + r.tcs_stride * t + reg; };
 	auto cmd = [&](unsigned t, unsigned c, uint32_t reg) { return tcs(t, reg) + r.cmd_stride * c; };
@@ -162,9 +177,10 @@ bool rpmh_vote_ldo(uint32_t res)
 uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p + 2) << 16; }
 
-void bus_init()
+bool bus_init()
 {
 	gTlmm = map(kTlmm, kTlmmSize);
+	if (!gTlmm) return false;
 	wr(gTlmm, kMiso * 0x1000, (2u << 6) | 1u);                        // MISO: input, pull-down
 	make_output(kMosi, 0);
 	make_output(kClk, 0);
@@ -175,6 +191,7 @@ void bus_init()
 	// Falling edge (detection 2, polarity 1) latched in INTR_STATUS by the raw status enable; not enabled to the GIC.
 	wr(gTlmm, kIrq * 0x1000 + 8, (1u << 4) | (2u << 2) | (1u << 1));
 	wr(gTlmm, kIrq * 0x1000 + 0xc, 0);
+	return true;
 }
 
 void chip_power(bool on)

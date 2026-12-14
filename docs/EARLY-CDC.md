@@ -256,6 +256,22 @@ The [preview decoder](CDC-SCREENSHOT.md) recovered two images from one
 624,103-byte attachment with 67 ACKs and no reported ring drops. Stopping
 FEED returned the phone to 9008 in 15.463 s without GO.
 
+### D94AP physical input providers
+
+ram08 read the GT9916R version and 18 by 40 IC record at 36.52 s.
+AppleUserHIDEventDriver opened the SPMI keys and SPI digitizer at 178.33 s.
+Both reported `interface=1 driver=1 registered=1 active=1` at 178.60 s.
+The [touch worker](../package/touch/README.md) logged 77,500 polls, two
+frames and no contacts, errors or resets. The keys logged 8,625 polls,
+no faults and no edges. Neither result proves a physical action reached UI.
+
+The three BGRA copies retired by 146.92 s. Totals were unchanged at 384.28 s.
+The source stride was 4,608 bytes, the destination stride 4,464. All 640
+preview rows passed CRC, but the white logo was fragmented in both images.
+No lock screen or desktop was observed. SpringBoard and backboardd did not
+log an exit. The 772,577-byte capture had 115 ACKs and no reported drops.
+After the last ACK the phone returned to COM10 on USB 1-2.2 in 15.479 s.
+
 ## Phone evidence
 
 These local runs used the normal dual-boot image. Each changed image had

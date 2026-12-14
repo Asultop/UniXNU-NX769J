@@ -22,6 +22,8 @@ IOService *native_legacy_display_allocate(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void nx769j_keys_start(void);
 void nx769j_preview_start(void);
+uint64_t native_legacy_surface_stride(OSObject *);
+uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
 void nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t);
 }
 
@@ -150,8 +152,19 @@ void native_legacy_client_enter(task_t, uint32_t) {}
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
     if (sample(clients, 64)) printf("NX769J GOP client pid=%d status=0x%x open=%u\n", proc_selfpid(), status, client != nullptr);
 }
-void native_legacy_swap_validation_observed(bool ok, unsigned reason, const void *, const void *) {
-    if (sample(ok ? accepted : rejected, 600)) printf("NX769J GOP swap valid=%u reason=%u\n", ok, reason);
+void native_legacy_swap_validation_observed(bool ok, unsigned reason, const void *, const void *surface) {
+    if (!sample(ok ? accepted : rejected, 600)) return;
+    printf("NX769J GOP swap valid=%u reason=%u\n", ok, reason);
+    if (ok && !reason && surface) {
+        // The family has just validated this live IOSurface. Never retain it.
+        auto object = static_cast<OSObject *>(const_cast<void *>(surface));
+        printf("NX769J GOP source format=0x%x planes=%u stride=%llu\n", native_legacy_surface_format(object),
+            native_legacy_surface_planes(object), native_legacy_surface_stride(object));
+    }
+}
+void nx769j_preview_status(void) {
+    printf("NX769J GOP totals swaps=%u refused=%u copies=%u retired=%u blanks=%u errors=%u\n",
+        count(accepted), count(rejected), count(copies), count(retired), count(blanks), count(errors));
 }
 void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uint32_t planes,
                                     uint64_t stride, uint64_t allocation, uint64_t length) {

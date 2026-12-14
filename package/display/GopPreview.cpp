@@ -6,6 +6,7 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 
+extern "C" void nx769j_preview_status(void);
 extern "C" void nx769j_cdc_console(const char *, unsigned);
 
 namespace {
@@ -52,8 +53,12 @@ void send(const Preview &frame, uint32_t sequence) {
 }
 
 void worker(void *, wait_result_t) {
+    unsigned idle = 0;
     for (uint32_t i = 0; i < limit; i++) {
-        while (__atomic_load_n(&produced, __ATOMIC_ACQUIRE) == i) IOSleep(100);
+        while (__atomic_load_n(&produced, __ATOMIC_ACQUIRE) == i) {
+            IOSleep(100);
+            if (++idle % 100 == 0) nx769j_preview_status();
+        }
         send(queue[i & 1], i + 1);
         __atomic_store_n(&consumed, i + 1, __ATOMIC_RELEASE);
     }

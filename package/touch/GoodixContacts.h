@@ -10,7 +10,7 @@ constexpr unsigned kMaxContacts = 10, kContact = 8, kChecksum = 2;
 
 inline uint16_t contact_word(const uint8_t *data)
 {
-	return uint16_t(data[0]) | uint16_t(data[1]) << 8;
+	return uint16_t(data[0] | (uint16_t(data[1]) << 8));
 }
 
 inline bool sum_ok(const uint8_t *data, size_t size)

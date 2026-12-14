@@ -11,7 +11,7 @@ void line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Maps TLMM and puts the touch pins in their GPIO roles: SPI lines, reset held low, IO supply off, interrupt pin
 // input with pull-up and its falling-edge latch armed (raw status only, not routed to the GIC).
-void bus_init();
+bool bus_init();
 // IO supply on, wait for the rails, release reset. Off holds reset and drops the IO supply.
 void chip_power(bool on);
 void chip_reset_pulse();

@@ -333,6 +333,11 @@ compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 preview = source.with_name('GopPreview.cpp')
 compile_cpp(preview, OUT / 'GopPreview.o')
 
+touch = ROOT / 'kits/nx769j/touch'
+touch_sources = [touch / 'GoodixBus.cpp', touch / 'GoodixTouch.cpp']
+for unit in touch_sources:
+    compile_cpp(unit, OUT / (unit.stem + '.o'), extra=('-DNX769J_HID_27=1',))
+
 # Same source-API strategy as UniXNU-sheng 639d6a0. Use the profile's
 # pinned IOHIDFamily headers, not an iPadOS 17 class or a second checkout.
 hid_path = ABI_PATH.with_name('hid-device-24A446-d94ap.json')
@@ -389,11 +394,12 @@ print(f'NX769J HID: {len(hid_slots)} IOHIDDevice slots, {len(hid_bindings)} orig
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, *adapters,
-     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o'])
+     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
+     OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
 gop = ROOT / 'drivers/GopFramebuffer'
 sources = [gop / 'NativeLegacyDisplay.cpp', *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
-           hid_source, hid_path, Path(__file__).resolve()]
+           hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 
 
 def source_name(path):

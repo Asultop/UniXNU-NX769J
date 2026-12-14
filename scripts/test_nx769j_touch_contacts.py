@@ -11,6 +11,7 @@ CXX = next((p for name in ('c++', 'g++', 'clang++') if (p := shutil.which(name))
 
 FIXTURE = r'''
 #include "GoodixContacts.h"
+#include "GoodixDigitizer.h"
 #include <cassert>
 #include <initializer_list>
 #include <vector>
@@ -37,6 +38,32 @@ static std::vector<uint8_t> packet(std::initializer_list<Raw> points)
 
 int main()
 {
+    // D94AP: no 20F66 canvas offsets. A surviving contact and a lift share
+    // one report, even when the surviving ID moves to a different slot.
+    ContactTracker hardware;
+    auto send = [&](std::initializer_list<Raw> points) {
+        auto raw = packet(points);
+        ContactFrame frame;
+        assert(decode_contacts(raw.data(), raw.size(), unsigned(points.size()), frame));
+        DigitizerReport report;
+        hardware.update(frame, [&](const Contact &p, bool down, bool) { report.append(p, down); });
+        return report;
+    };
+    auto first = send({{9, 0, 17855, 39679}, {1, 0, 0, 0}});
+    assert(first.bytes[0] == 3 && first.count() == 2 && first.bytes[61] == 2);
+    assert(first.bytes[1] == 3 && first.bytes[2] == 9 && contact_word(first.bytes + 3) == 32767);
+    assert(contact_word(first.bytes + 5) == 32767 && contact_word(first.bytes + 9) == 0);
+    auto moved = send({{1, 0, 8928, 19840}});
+    assert(moved.count() == 2 && moved.bytes[1] == 3 && moved.bytes[2] == 1);
+    assert(contact_word(moved.bytes + 3) == 16384 && contact_word(moved.bytes + 5) == 16383);
+    assert(moved.bytes[7] == 2 && moved.bytes[8] == 9 && contact_word(moved.bytes + 9) == 32767);
+    auto up = send({});
+    assert(up.count() == 1 && up.bytes[1] == 2 && up.bytes[2] == 1);
+    assert(contact_word(up.bytes + 3) == contact_word(moved.bytes + 3) && send({}).count() == 0);
+    DigitizerReport maximum;
+    for (unsigned i = 0; i < 11; i++) maximum.append({i, 65535, 65535}, true);
+    assert(maximum.count() == 10 && maximum.bytes[56] == 9 && contact_word(maximum.bytes + 59) == 32767);
+
     ContactTracker tracker;
     ContactFrame frame;
     std::vector<Edge> events;

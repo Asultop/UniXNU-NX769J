@@ -87,6 +87,9 @@ class BootProgressTest(unittest.TestCase):
                  b'NX769J KEYS polls 125 events 0 faults 0 worst 44 ms down 0 pon 00 gpio 01',
                  b'NX769J KEYS volume up down ts 42 callback no',
                  b'NX769J HID family=0x0 size=0xd0 resource=1', b'NX769J HID meta=0x0 init=1 attach=1 start=1',
+                 b'NX769J HID digitizer init=1 attach=1 start=1', b'NX769J TOUCH chip BERLIN patch 9916R',
+                 b'NX769J HID touch interface=1 driver=1 registered=1 active=1',
+                 b'NX769J HID report=3 contacts=1 status=0x0 accepted=1 refused=0',
                  b'NX769J HID interface=1 driver=0 registered=0 active=1',
                  b'NX769J HID interface=1 driver=1 registered=1 active=1',
                  b'NX769J HID report=2 mask=0x4 status=0x0', b'NX769J HID report=2 mask=0x0 status=0x0']
