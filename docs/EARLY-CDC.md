@@ -982,3 +982,33 @@ It did not prove icon placement. The two previews at 135855603 and
 287363331 device microseconds showed a bright then dim logo. The last
 sample reported 17 swaps, 15 copies, 16 retires, one blank and no errors.
 No wallpaper open or desktop preview was captured before the host deadline.
+
+## D94AP RAM run 26
+
+On December 14, 2026, `da4a566` built the 24A446 fileset
+`b48db3342607ec1847575a717c2a294573a7b9186f673a59c9397456b73aca8a`.
+QEMU checked the Android action and all 775 bytes of kernel arguments.
+The backup matched run 25. The full 96 MiB `boot_a` readback matched
+`9570e3fa1f782538532f61dda98b5a6b938221fdc402a03d18049aaba207d2c7`.
+Only `boot_a` was programmed.
+
+Both root policies verified. Data mounted in RAM. Cryptex reached stage 5,
+both WebKit lookups succeeded and the LS scan found no cache. The ADSP
+reader identified family 2. The 55 load segments cover 24231064 file
+bytes and 43396913 zero-fill bytes. This was a plan only. SMEM still
+lacked RX and the SMP2P pair. Goodix identified 9916R. Both HID interfaces
+registered. No physical contact was recorded.
+
+Seven CPUs reported full timer and IPI masks. The final d1/d2/d3 counts
+were 669/229/912 confirmed votes with no failures. The A750 ARC tables
+matched. From cold CX, three writes and 3 us of polling reached `f822f800`,
+AHB 0 and SMMU vote 1. GR0 returned `4c017e18 40000016 5511` and GFSR 0.
+No GPU queue ran. The sole complete GOP capture at 136494799 device us
+showed the logo. The last totals were four swaps, copies and retires each,
+zero blanks and zero errors. There was no desktop evidence.
+
+The first session failed. The last of 81 ACKs preceded link loss by 1.604 s.
+No GO or panic was captured. A second, unfed CDC appeared before COM10
+returned on USB 1-2.2. The [two captures and PMIC FIFO delta](official-reset-evidence.md)
+record another SID1 UVLO. Do not count this as a direct return or infer
+state of charge from the USB_CHARGER trigger.
