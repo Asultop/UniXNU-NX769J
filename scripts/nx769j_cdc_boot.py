@@ -30,6 +30,9 @@ class KernelProgress:
                        rb'root preparation failed|root publisher stopped at window)\b[ -~]{0,220})')
     diagnostic = re.compile(rb'(UFS ROOT FAILURE|UFS CACHED SNAPSHOT): ([ -~]{1,220})')
     snapshot = re.compile(rb'(stage=[ -~]{1,96} result=[0-9a-fA-F]{8})\s*$')
+    thermal = re.compile(
+        rb'(?:\[ *\d+\.\d+\]: )?NX769J THERM n=([1-9]\d{0,9}) deciC=(-?\d{1,4}),(-?\d{1,4}),'
+        rb'(-?\d{1,4}),(-?\d{1,4}) gpu=(-?\d{1,4}) retry=\d{1,2}\r?')
     # Keep one example per hardware stage. Raw captures retain every sample.
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
@@ -91,6 +94,9 @@ class KernelProgress:
         self.ui_failures = {}
         self.ui_pids = set()
         self.ui_loop = None
+        self.temperature_sequence = 0
+        self.temperature_peak = None
+        self.temperature_incomplete = False
         self.diagnostic_title = None
         self.report = report
 
@@ -198,6 +204,15 @@ class KernelProgress:
                 self.in_header = False
             self._storage(line)
             self._userspace(line)
+            if match := self.thermal.fullmatch(line):
+                sequence, *values = map(int, match.groups())
+                if sequence > self.temperature_sequence:
+                    self.temperature_sequence = sequence
+                    if min(values) < -400 or max(values) > 1500:
+                        self.temperature_incomplete = True
+                    # A later, cooler sample in the same USB read cannot hide a trip.
+                    if self.temperature_peak is None or max(values) > self.temperature_peak[0]:
+                        self.temperature_peak = (max(values), sequence)
             if match := self.hardware.search(line):
                 self._record(('hardware', match[1]), match[0].rstrip().decode('ascii'))
             for pattern, label in self.milestones:

@@ -60,7 +60,9 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None):
 
 def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None,
             *, early=False, verify_return=False, location=None, verify_unfed=False, watchdog_acks=None,
-            until_fault=False, edl_on_fault=False, edl_on_ui_loop=False, edl_at_end=False):
+            until_fault=False, edl_on_fault=False, edl_on_ui_loop=False, edl_at_end=False, thermal_stop_c=None):
+    if thermal_stop_c is not None and (not edl_at_end or not 1 <= thermal_stop_c <= 90):
+        raise ValueError('--thermal-stop-c requires --edl-at-end and a test limit of 1 to 90 C')
     if edl_at_end and (not until_fault or not location):
         raise ValueError('--edl-at-end requires --watchdog-until-fault and --location')
     if edl_on_ui_loop and not edl_on_fault:
@@ -141,7 +143,9 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     stopped = verify_unfed
     request = None
     normal_return = False
-    ui_failure = None
+    ui_failure = thermal_failure = None
+    temperature_sequence = 0
+    temperature_deadline = opened_at + 35
     last_rx = None
     link_failed = False
     keep = max(map(len, markers)) - 1
@@ -156,7 +160,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
             report('Keeping DTR high without sending FEED. Checking the first 45 s lease.')
         while time.monotonic() < deadline:
             try:
-                if wd and not stopped and (not wd.count or time.monotonic() + 1 < feed_until):
+                if wd and not stopped and not thermal_failure and (not wd.count or time.monotonic() + 1 < feed_until):
                     wd.tick()
                 data = reader.read(min(max(reader.in_waiting, 1), 16384))
             except OSError as error:
@@ -196,6 +200,22 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     tail = block[-keep:]
                     if found_marker:
                         report('Received ' + found_marker.decode('ascii'))
+            if thermal_stop_c is not None and not stopped and not thermal_failure:
+                progress = observer.progress
+                if progress.temperature_sequence > temperature_sequence:
+                    temperature_sequence = progress.temperature_sequence
+                    temperature_deadline = time.monotonic() + 35
+                    peak, sequence = progress.temperature_peak
+                    if progress.temperature_incomplete:
+                        thermal_failure = 'incomplete temperature group'
+                    elif peak >= thermal_stop_c * 10:
+                        thermal_failure = f'TSENS sample {sequence} reached {peak / 10:.1f} C'
+                    else:
+                        report(f'TSENS sample {temperature_sequence}, session peak {peak / 10:.1f} C.')
+                elif time.monotonic() >= temperature_deadline:
+                    thermal_failure = 'no new TSENS sample for 35 s'
+                if thermal_failure:
+                    report('Thermal stop requested: ' + thermal_failure)
             if request and request.sent is None:
                 # Drain the panic tail before PREPARE. Keep both directions on
                 # this handle so reopening CDC cannot purge queued log bytes.
@@ -204,7 +224,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     report('CDC-EDL handshake expired. Waiting for the watchdog.')
                     request = None
                 # A running system can keep logging without a quiet gap.
-                elif (request.next_query is not None or now - last_rx >= 0.6 or
+                elif (thermal_failure or request.next_query is not None or now - last_rx >= 0.6 or
                       ((ui_failure or normal_return) and now - wd.last_ack >= 2.0)):
                     try:
                         if request.poll(data):
@@ -221,9 +241,9 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     break
                 if verify_return and not stopped and wd.count and not wd.pending:
                     reached = stop_after is not None and wd.count >= stop_after
-                    if not reached and (not until_fault or time.monotonic() < feed_until):
+                    if not thermal_failure and not reached and (not until_fault or time.monotonic() < feed_until):
                         continue
-                    if until_fault:
+                    if until_fault and not thermal_failure:
                         report('Fresh post-fault watchdog ACK verified.' if reached else
                                'Capture budget reached. Reserving time for 9008.')
                     # Never treat an unconfirmed fault or a pending FEED as a normal end.
@@ -253,7 +273,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                                                            requested=request.sent if request else None)):
         report('Watchdog return was not verified.')
         return 1
-    if failure or link_failed:
+    if failure or link_failed or thermal_failure:
         return 1
     if wd and (not wd.count or wd.pending):
         report('Incomplete watchdog exchange.')
@@ -290,6 +310,8 @@ def main():
     parser.add_argument('--edl-at-end', action='store_true',
                         help='on normal capture expiry after XNU IRQs, use CDC-EDL on the same port. '
                              'Requires --watchdog-until-fault and --location. Keep the lease as fallback.')
+    parser.add_argument('--thermal-stop-c', type=int, metavar='C',
+                        help='with --edl-at-end, stop on a TSENS group at C (1..90), invalid data or 35 s without samples')
     parser.add_argument('--edl-on-ui-loop', action='store_true',
                         help='with --edl-on-fault, also stop on three matching nonzero exits of distinct '
                              'SpringBoard or backboardd PIDs. A single exit never triggers this policy.')
@@ -304,7 +326,7 @@ def main():
         if (args.out or args.port or args.require_xnu_marker or args.watchdog or args.build
                 or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return
                 or args.watchdog_acks is not None or args.watchdog_until_fault or args.edl_on_fault
-                or args.edl_on_ui_loop or args.edl_at_end):
+                or args.edl_on_ui_loop or args.edl_at_end or args.thermal_stop_c is not None):
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
@@ -324,7 +346,8 @@ def main():
                        early=args.early, verify_return=args.verify_watchdog_return, location=args.location,
                        verify_unfed=args.verify_unfed_return, watchdog_acks=args.watchdog_acks,
                        until_fault=args.watchdog_until_fault, edl_on_fault=args.edl_on_fault,
-                       edl_on_ui_loop=args.edl_on_ui_loop, edl_at_end=args.edl_at_end)
+                       edl_on_ui_loop=args.edl_on_ui_loop, edl_at_end=args.edl_at_end,
+                       thermal_stop_c=args.thermal_stop_c)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 

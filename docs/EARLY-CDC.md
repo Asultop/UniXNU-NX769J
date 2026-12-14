@@ -102,6 +102,16 @@ It requires a pinned USB location and `--watchdog-until-fault`. It uses the
 existing CDC handle only after the armed banner, XNU IRQ marker and a recent
 completed FEED. A missing marker, late fault or stale ACK does not qualify.
 Without a fresh READY response the host sends no GO and lets the lease expire.
+
+For the D94AP RAM image with `nx769j-opp-ro=1`, add `--thermal-stop-c 90`
+to a supervised `--edl-at-end` capture. The host accepts a whole-degree
+test ceiling from 1 through 90. It stops FEED at the first reading at or
+above the ceiling, an incomplete group, or 35 seconds without a new THERM
+sequence from open or the previous sample. Duplicate messages do not renew
+the deadline. It uses the same lease, IRQ and ACK checks for GO, then checks
+the original USB path. A thermal stop returns 1 even after successful EDL.
+This is an experiment stop condition, not thermal regulation. Sampling is
+sparse and the host cannot observe a peak between reports.
 The host still requires a new 9008 on the same physical path. Omitting the
 flag preserves the watchdog-only expiry test.
 
