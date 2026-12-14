@@ -443,3 +443,21 @@ Preserve the pre-24A446 dual-boot backup at `out/ios27/hw-native-01/before/boot_
 Tango Android at `out/android-restore-20261211-080401/after/boot_a.img`
 (`5934e1c72fdf76a24cf6ebf85ba3bdfde0584e8bbd27c0e02b0eb7a4170d5110`).
 These files and USB captures stay outside Git.
+
+## D94AP RAM run 11
+
+The supervised run on December 14, 2026 captured 1,470,737 bytes and 181
+watchdog ACKs. CDC SHA-256 was
+`8ff3fc951644b516159598d24f05ed3209d1960c069b6e03cf8829361f69103d`.
+No kernel panic was recorded. The explicit EDL command returned COM10 on
+USB 1-2.2 in 0.509 seconds. This run did not exercise the timeout.
+
+The panel title read back before GOP and after copies 1 through 4. Copy 5
+was a second logo variant (RGB565 CRC `5d7c2c28`), which ended logging.
+Copies 110 and 278 showed the gesture bar. A sampled HID line reported 1280
+accepted and zero refused. The counters do not establish a successful swipe.
+At 444.16 seconds backboardd exited with SIGABRT. Its unslid QuartzCore PC
+`0x1844642ac` maps to the `push_surface` assertion `found != slist->end ()`
+in `ogl-context.cpp` at line 1309. SpringBoard exited at 459.41 seconds.
+A new backboardd appeared. The last totals included 2292 CPU copies, zero
+refusals and zero transfer errors. The surface failure remains unexplained.
