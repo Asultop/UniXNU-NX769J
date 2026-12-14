@@ -15,14 +15,30 @@ int readWord(void *ctx, uint32_t off, uint32_t *value) {
 }
 } // namespace
 
-// Called once by the supervised SMP thread, outside the CDC and display paths.
+// The SMP worker owns this state. Reuse one mapping and check for late
+// remote allocations without acknowledging any IRQ or advancing a FIFO.
 extern "C" void nx769j_adsp_survey(void) {
     using namespace nx769j_power;
-    void *base = reinterpret_cast<void *>(ml_io_map_with_prot(SmemBase, SmemSize, VM_PROT_READ));
-    printf("NX769J ADSP survey smem=%u\n", unsigned(base != nullptr));
+    static unsigned samples;
+    static Smp2p link;
+    static void *base;
+    if (samples >= 12) return;
+    if (++samples == 1) {
+        base = reinterpret_cast<void *>(ml_io_map_with_prot(SmemBase, SmemSize, VM_PROT_READ));
+        printf("NX769J ADSP survey smem=%u\n", unsigned(base != nullptr));
+    }
     HoujiSmemReader reader = {readWord, base, SmemSize, 0, 8192, 0, 0};
     Survey survey = {};
     const int rc = base ? survey.scan(reader) : HoujiSmemReadFailed;
+    const auto event = survey.observe(link);
+    const auto &c = survey.cursors;
+    unsigned tx = (survey.valid & 12) == 12 && c.txValid(survey.sizes[3]);
+    unsigned rx = (survey.valid & 20) == 20 && c.rxValid(survey.sizes[4]);
+    printf("NX769J ADSP link n=%u rc=%d items=0x%x tx=%u,%u,%u rx=%u,%u,%u pending=%u slave=%u state=0x%x ready=%u restart=%u\n",
+           samples, rc, survey.valid, tx, c.txTail, c.txHead, rx, c.rxTail, c.rxHead,
+           rx ? c.rxBytes(survey.sizes[4]) : 0, unsigned(event.hasSlave), event.value,
+           unsigned(event.ready), unsigned(event.restart));
+    if (samples != 1) return;
     printf("NX769J ADSP smem rc=%d reads=%u last=0x%x items=0x%x valid=0x%x slave=%u state=0x%x\n",
            rc, reader.reads, reader.last_offset, survey.present, survey.valid, unsigned(survey.hasSlave), survey.slave);
     printf("NX769J ADSP sizes in=%u out=%u desc=%u tx=%u rx=%u\n",

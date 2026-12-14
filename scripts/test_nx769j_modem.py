@@ -24,13 +24,25 @@ def build(work):
     return exe
 
 
-def replay(exe, table, modem):
-    with subprocess.Popen([exe, table, modem], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+def replay(exe, table, modem, *mode):
+    sha = None
+    with subprocess.Popen([exe, table, modem, *mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         for line in p.stdout:
             if line.startswith(b'result '):
                 result = tuple(map(int, line.split()[1:]))
                 break
-            p.stdin.write(hashlib.sha256(bytes.fromhex(line.decode())).hexdigest().encode() + b'\n')
+            if line.strip() == b'begin':
+                sha = hashlib.sha384()
+                continue
+            if line.strip() == b'end':
+                digest = sha.hexdigest()
+                sha = None
+            elif sha is not None:
+                sha.update(bytes.fromhex(line.decode()))
+                continue
+            else:
+                digest = hashlib.sha256(bytes.fromhex(line.decode())).hexdigest()
+            p.stdin.write(digest.encode() + b'\n')
             p.stdin.flush()
         else:
             raise AssertionError('no result')
@@ -73,3 +85,13 @@ class ModemTests(unittest.TestCase):
                 self.assertLessEqual(result[3], 256)
                 counts = (24215265, 43412688) if family == 1 else (24231064, 43396913)
                 self.assertEqual(result[5:], (0, 55, *counts, 56464))
+                split = replay(exe, os.environ['NX769J_GPT4'], modem, 'audit')
+                self.assertEqual(split[:6], (0, 0, 0, 58, 56, counts[0] + 56464 + 8364 + 4044), split)
+                self.assertLessEqual(split[6], 7168)
+                self.assertLessEqual(split[7], 8192)
+                self.assertLess(split[8], 1024)
+                if family == 1:
+                    for fault, expected in [('corrupt', (6, 1, 1)), ('fault', (4, 1)), ('tail', (5, 1, 56)),
+                                            ('bss', (2, 1, 25)), ('mixed', (2, 2, 0))]:
+                        failed = replay(exe, os.environ['NX769J_GPT4'], modem, fault)
+                        self.assertEqual(failed[:len(expected)], expected, (fault, failed))

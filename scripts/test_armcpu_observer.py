@@ -1,4 +1,4 @@
-"""Check D94AP OPP sampling and bounded performance requests with a host harness and CDC parser."""
+"""Check D94AP OPP, GPU and ADSP scheduling with host harnesses and the CDC parser."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,7 +23,12 @@ class ObserverTests(unittest.TestCase):
             self.assertNotIn(b'OPP n=', failed)
             controlled = subprocess.check_output([binary, 'control'], timeout=5)
             self.assertIn(b'DVFS stop d=2 reason=external-request', controlled)
+            self.assertIn(b'CX blocked map=1 supply=1 mv=0 good=0 trip=0 stale=1 domains=0xe', controlled)
+            self.assertIn(b'stale=0 domains=0x0 sensors=0x10', controlled)
+            self.assertIn(b'stale=1 domains=0x0 sensors=0x0', controlled)
             guarded = subprocess.check_output([binary, 'bcl'], timeout=5)
+            self.assertIn(b'CX blocked map=1 supply=0 mv=3986 good=1 trip=0', guarded)
+            self.assertIn(b'CX blocked map=1 supply=0 mv=3986 good=0 trip=1', guarded)
             self.assertIn(b'BCL sid=1 state=no-adc', guarded)
             self.assertIn(b'BCL trip sid=7 levels=2', guarded)
             self.assertIn(b'BCL low sid=7 mv=3238 samples=4', guarded)
@@ -46,3 +51,88 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(sum(row.startswith('NX769J THERM n=1 ') for row in events), 1)
         self.assertFalse(any(' n=3 ' in row for row in events))
         self.assertIsNone(probe.failure)
+
+
+class SmpScheduleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cc = shutil.which('cc') or shutil.which('clang') or shutil.which('gcc')
+        if not cc:
+            raise unittest.SkipTest('C compiler required')
+        work = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(work.cleanup)
+        cls.binary = Path(work.name) / 'smp.exe'
+        source = Path(__file__).resolve().parents[1] / 'package/cpu/tests/ObserverSmp.c'
+        subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(cls.binary)], check=True)
+
+    def capture(self, scenario):
+        raw = subprocess.check_output([self.binary, scenario], timeout=5)
+        probe = ObserverText()
+        for pos in range(0, len(raw), 7):
+            probe.console(raw[pos:pos + 7])
+        self.assertIsNone(probe.failure)
+        gpu = [line for line in raw.decode().splitlines() if line.startswith('NX769J GPU ')]
+        return gpu, list(probe.progress.events.values())
+
+    def test_deferred_reason_changes_and_final_gate_survives_cdc_deduplication(self):
+        gpu, events = self.capture('ram32')
+        waits = [line for line in gpu if 'CX deferred' in line]
+        self.assertEqual(len(waits), 2, gpu)
+        self.assertIn('reason=smp', waits[0])
+        self.assertIn('seen_timer=0xf seen_ipi=0x7e', waits[0])
+        self.assertIn('reason=opp', waits[1])
+        self.assertIn('seen_timer=0x7f seen_ipi=0x7f', waits[1])
+        for wait in waits:
+            self.assertIn(wait, events)
+        self.assertIn('CX skipped after 12 reports reason=opp', gpu[-1])
+        self.assertIn(gpu[-1], events)
+        self.assertIn('NX769J GPU GMU released private=1 mapped=0', events)
+
+    def test_last_report_can_still_dispatch(self):
+        gpu, events = self.capture('last')
+        self.assertIn('NX769J GPU dispatch mode=cx reports=12 poll=0', events)
+        self.assertFalse(any('skipped' in line for line in gpu))
+        self.assertIn('GMU released', gpu[-1])
+
+    def test_no_control_skips_after_twelve_reports_without_opp_calls(self):
+        gpu, events = self.capture('control')
+        self.assertEqual(len(gpu), 3, gpu)
+        self.assertIn('CX deferred reason=control', gpu[0])
+        self.assertIn(gpu[0], events)
+        self.assertIn('CX skipped after 12 reports reason=control', gpu[-1])
+
+    def test_read_only_and_terminal_modes(self):
+        for scenario, expected in (
+            ('off', []),
+            ('conflict', ['NX769J GPU skipped reason=mode']),
+            ('preflight', ['NX769J GPU CX skipped reason=preflight']),
+            ('ro', ['NX769J GPU GMU released private=1 mapped=0']),
+        ):
+            with self.subTest(scenario=scenario):
+                gpu, events = self.capture(scenario)
+                self.assertEqual(gpu, expected)
+                for line in gpu:
+                    self.assertIn(line, events)
+
+    def test_adsp_scans_twelve_complete_reports_even_after_gpu_exit(self):
+        self.capture('adsp')
+
+    def test_adsp_stays_stopped_after_transient_topology_loss(self):
+        self.capture('adsp-lost')
+
+    def test_poll_dispatches_once_without_consuming_reports_or_hiding_cx_status(self):
+        gpu, events = self.capture('poll')
+        blocked = [line for line in gpu if 'CX blocked' in line]
+        self.assertEqual(len(blocked), 5, gpu)  # Report, then ticks 20, 40, 60 and 80.
+        self.assertIn(blocked[0], events)
+        self.assertEqual(sum('CX deferred reason=opp reports=1' in line for line in gpu), 1)
+        self.assertIn('NX769J GPU dispatch mode=cx reports=1 poll=1', events)
+        self.assertIn('NX769J GPU CX status=4 writes=1', events)
+        self.assertIn('GMU released', gpu[-1])
+
+    def test_poll_releases_before_topology_recovers(self):
+        gpu, events = self.capture('lost')
+        self.assertEqual(sum('CX blocked' in line for line in gpu), 1)
+        self.assertIn('GMU released', gpu[-2])
+        self.assertIn('CX skipped reason=topology reports=1', gpu[-1])
+        self.assertIn(gpu[-1], events)

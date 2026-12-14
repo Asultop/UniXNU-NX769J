@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "../Transport.h"
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+
+using namespace nx769j_power;
+using Step = BatteryTransport::Step;
+using Output = BatteryTransport::Output;
+using Stamp = BatteryTransport::Stamp;
+using Result = Battmgr::Result;
+
+// Independent peer words, including different AP and ADSP channel numbers.
+static void put(uint8_t *p, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (i * 8));
+}
+
+static uint32_t get(const uint8_t *p) {
+    return p[0] | (p[1] << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+struct Peer {
+    BatteryTransport t;
+    Stamp time{1, 100};
+    Output out{};
+    uint8_t item[340] = {}, wire[512] = {};
+    static constexpr uint32_t AP = 0x10000, DSP = 0x270000;
+
+    Peer() {
+        put(item, 0x504d5324);
+        put(item + 4, 0x101);
+        put(item + 8, 2);
+        put(item + 12, 0x10010);
+        std::memcpy(item + 20, "slave-kernel", 13);
+    }
+
+    Smp2p::Event slave(uint32_t bits) {
+        put(item + 36, bits);
+        return t.smp2p(item, sizeof(item));
+    }
+
+    void start() {
+        assert(!t.start(time.generation));
+        assert(!slave(0).ready && slave(2).ready);
+        assert(t.start(time.generation));
+        assert(t.poll(time, 8, out) == Step::Progress && out.bytes == 8);
+        assert(get(out.tx) == 0x10000 && get(out.tx + 4) == 1);
+    }
+
+    Step input(unsigned n, unsigned room = 128) {
+        return t.receive(time, {wire, sizeof(wire), 0, n}, room, out);
+    }
+
+    Step command(uint32_t header, uint32_t param, unsigned n = 8, unsigned room = 128) {
+        put(wire, header);
+        put(wire + 4, param);
+        return input(n, room);
+    }
+
+    void open(bool reuse = true) {
+        start();
+        negotiate(reuse);
+    }
+
+    void negotiate(bool reuse = true) {
+        assert(command(0x10000, reuse) == Step::Progress);
+        assert(get(out.tx) == 0x10001 && get(out.tx + 4) == reuse);
+        assert(command(0x10001, reuse) == Step::Progress);
+        std::memcpy(wire + 8, "PMIC_RTR_ADSP_APPS", 19);
+        assert(command(DSP | 2, 19, 32) == Step::Progress && out.consumed == 32);
+        assert(out.bytes == 40 && get(out.tx) == (DSP | 4) && get(out.tx + 8) == (AP | 2));
+        assert(get(out.tx + 12) == 19 && !std::memcmp(out.tx + 16, wire + 8, 19));
+        assert(command(AP | 4, 0) == Step::Progress && t.up());
+        assert(t.poll(time, 128, out) == Step::Progress && out.bytes == 72);
+        assert(get(out.tx) == (AP | 5) && get(out.tx + 4) == 8);
+        for (unsigned j = 0; j < 8; ++j) {
+            assert(get(out.tx + 8 + j * 8) == 256 && get(out.tx + 12 + j * 8) == j + 1);
+        }
+    }
+
+    void offer(uint32_t id = 73) {
+        put(wire + 8, 256);
+        put(wire + 12, id);
+        assert(command(DSP | 5, 1, 16) == Step::Progress);
+    }
+
+    void request(uint32_t op, uint32_t property, uint32_t id = 73) {
+        assert(t.poll(time, 40, out) == Step::Progress && out.bytes == 40);
+        const uint32_t words[] = {AP | 9, id, 24, 0, 0x800a, 1, op, 0, property, 0};
+        for (unsigned i = 0; i < 10; ++i) assert(get(out.tx + 4 * i) == words[i]);
+        assert(t.poll(time, 40, out) == Step::Idle && !out.bytes);
+    }
+
+    void answer(uint32_t op, uint32_t property, int32_t value) {
+        const uint32_t words[] = {DSP | 9, 1, 24, 0, 0x800a, 1, op, property, uint32_t(value), 0};
+        for (unsigned i = 0; i < 10; ++i) put(wire + 4 * i, words[i]);
+    }
+};
+
+static void cycle() {
+    Peer p;
+    p.open();
+    p.offer();
+    const unsigned ids[] = {4, 2, 0, 0, 7, 12, 9, 14, 17, 16, 15};
+    const int32_t values[] = {6825, 1, 2, 0, 8075000, -125, -644000, 31000, 4400000, 4500000, 99};
+    for (unsigned i = 0; i < 11; ++i) {
+        const unsigned op = i == 3 ? 0x32 : 0x30;
+        p.request(op, ids[i]);
+        assert(p.command(Peer::DSP | 14, 73) == Step::Progress);
+        assert(!p.t.fresh(p.time));
+        ++p.time.ms;
+        p.answer(op, ids[i], values[i]);
+        assert(p.input(40) == Step::Progress && p.out.consumed == 40);
+        assert(p.out.bytes == 8 && get(p.out.tx) == (Peer::AP | 14) && get(p.out.tx + 4) == 1);
+        assert(p.out.event == (i == 10 ? Result::Done : Result::Next));
+    }
+    const auto *s = p.t.fresh(p.time);
+    assert(s && s->valid == 2047 && s->sampledMs == 101);
+    for (unsigned i = 0; i < 11; ++i) assert(s->value[i] == values[i]);
+    assert(p.t.fresh({1, 15101}) && !p.t.fresh({1, 15102}));
+}
+
+static void creditsAndTimeouts() {
+    Peer p;
+    p.open();
+    assert(p.t.poll(p.time, 0, p.out) == Step::Blocked && !p.out.bytes);
+    assert(p.t.poll(p.time, 8, p.out) == Step::Progress && get(p.out.tx) == (Peer::AP | 7));
+    assert(get(p.out.tx + 4) == 24);
+    assert(p.command(Peer::DSP | 8, 1) == Step::Progress); // Promise alone is not a credit.
+    p.time.ms += 3000;
+    assert(p.t.poll(p.time, 40, p.out) == Step::Idle && !p.out.bytes);
+    for (unsigned i = 0; i < 48; ++i) {
+        put(p.wire + 8 + 8 * i, 16);
+        put(p.wire + 12 + 8 * i, i + 1);
+    }
+    assert(p.command(Peer::DSP | 5, 48, 392) == Step::Progress);
+    assert(p.t.poll(p.time, 40, p.out) == Step::Idle);
+    p.offer();
+    p.offer(73);
+    assert(p.t.poll(p.time, 39, p.out) == Step::Blocked && !p.out.bytes);
+    p.time.ms += 3000;
+    p.request(0x30, 4);
+    p.offer(73); // Duplicate advertisement cannot release a busy intent.
+    p.answer(0x30, 4, 52);
+    assert(p.input(40, 7) == Step::Blocked && !p.out.consumed && !p.out.bytes);
+    assert(p.input(40, 8) == Step::Progress && p.out.event == Result::Next);
+    assert(p.t.poll(p.time, 40, p.out) == Step::Progress && get(p.out.tx) == (Peer::AP | 7));
+    assert(p.command(Peer::DSP | 14, 72) == Step::Progress);
+    assert(p.t.poll(p.time, 40, p.out) == Step::Idle);
+    assert(p.command(Peer::DSP | 14, 73) == Step::Progress);
+    p.request(0x30, 2);
+    p.time.ms += 1999;
+    assert(p.t.poll(p.time, 40, p.out) == Step::Idle);
+    ++p.time.ms;
+    assert(p.t.poll(p.time, 0, p.out) == Step::Reconnect && p.out.event == Result::Reconnect);
+    assert(!p.t.up() && !p.t.start(1) && !p.t.fresh(p.time));
+    p.answer(0x30, 2, 1);
+    assert(p.input(40) == Step::Stale && !p.out.bytes && !p.out.consumed);
+    assert(p.t.start(2));
+    assert(p.input(40) == Step::Stale);
+    p.time = {2, 200};
+    assert(p.t.poll(p.time, 8, p.out) == Step::Progress);
+    p.negotiate(false);
+    p.t.disconnect(1);
+    assert(p.t.up());
+    p.offer(0); // Remote IDs are opaque, including zero.
+    p.request(0x30, 4, 0);
+    assert(p.command(Peer::DSP | 6, 0) == Step::Progress);
+    p.answer(0x30, 4, 55);
+    assert(p.input(40) == Step::Progress && get(p.out.tx) == (Peer::AP | 6));
+    assert(p.t.poll(p.time, 15, p.out) == Step::Blocked);
+    assert(p.t.poll(p.time, 16, p.out) == Step::Progress && get(p.out.tx) == (Peer::AP | 5));
+    assert(get(p.out.tx + 4) == 1 && get(p.out.tx + 12) == 1);
+    assert(p.t.poll(p.time, 40, p.out) == Step::Progress && get(p.out.tx) == (Peer::AP | 7));
+    p.t.disconnect(2);
+    assert(!p.t.up() && !p.t.start(2));
+}
+
+static void wrapAndFragments() {
+    Peer p;
+    p.open();
+    p.offer();
+    p.request(0x30, 4);
+    p.answer(0x30, 4, 9888);
+    // A chunk that crosses the end of an unaligned snapshot. Padding has no meaning.
+    put(p.wire + 8, 11);
+    put(p.wire + 12, 13);
+    uint8_t ring[65] = {};
+    for (unsigned i = 0; i < 32; ++i) ring[1 + (40 + i) % 64] = p.wire[i];
+    for (unsigned i = 8; i < 32; i += 8) {
+        assert(p.t.receive(p.time, {ring + 1, 64, 40, (40 + i) % 64}, 8, p.out) == Step::Partial);
+        assert(!p.out.consumed && !p.out.bytes);
+    }
+    assert(p.t.receive(p.time, {ring + 1, 64, 40, 8}, 0, p.out) == Step::Progress);
+    assert(!p.out.bytes && p.out.consumed == 32);
+    const uint32_t hint[] = {Peer::DSP | 9, 8, 16, 0, 0x800a, 2, 7, 0x30};
+    for (unsigned i = 0; i < 8; ++i) put(p.wire + 4 * i, hint[i]);
+    assert(p.input(32) == Step::Progress && p.out.event == Result::Notification);
+    assert(get(p.out.tx + 4) == 8 && !p.t.refresh(1));
+    p.answer(0x30, 4, 9888);
+    std::memmove(p.wire + 16, p.wire + 27, 13);
+    put(p.wire + 8, 13);
+    put(p.wire + 12, 0);
+    assert(p.command(Peer::DSP | 12, 1, 32, 7) == Step::Blocked);
+    assert(p.input(32, 8) == Step::Progress && p.out.event == Result::Next);
+    assert(p.out.bytes == 8 && get(p.out.tx + 4) == 1);
+    p.answer(0x30, 2, 1);
+    put(p.wire + 8, 16);
+    put(p.wire + 12, 8);
+    assert(p.input(32) == Step::Progress); // No GET pending when this began.
+    assert(p.command(Peer::DSP | 14, 73) == Step::Progress);
+    p.request(0x30, 2);
+    put(p.wire + 8, 8);
+    put(p.wire + 12, 0);
+    put(p.wire + 16, 1);
+    put(p.wire + 20, 0);
+    assert(p.command(Peer::DSP | 12, 1, 24) == Step::Progress && p.out.event == Result::Ignored);
+    p.answer(0x30, 2, 1);
+    assert(p.input(40) == Step::Progress && p.out.event == Result::Next);
+}
+
+static void channelIsolation() {
+    Peer p;
+    p.start();
+    assert(p.command(0x10001, 0) == Step::Progress && get(p.out.tx) == 0x10000);
+    assert(get(p.out.tx + 4) == 0);
+    assert(p.command(0x10001, 0) == Step::Progress && !p.out.bytes);
+    std::memcpy(p.wire + 8, "IPCRTR", 7);
+    assert(p.command(0x330002, 7, 16) == Step::Progress && !p.out.bytes && !p.t.up());
+    std::memcpy(p.wire + 8, "PMIC_RTR_ADSP_APPSx", 20);
+    assert(p.command(Peer::DSP | 2, 20, 32) == Step::Progress && !p.out.bytes);
+    p.wire[26] = 0;
+    assert(p.command(Peer::DSP | 2, 0x10013, 24) == Step::Partial);
+    assert(p.input(32, 39) == Step::Blocked && !p.out.consumed && !p.out.bytes);
+    assert(p.input(32, 40) == Step::Progress && p.out.bytes == 40 && !p.t.up());
+    assert(p.command(Peer::DSP | 4, 0) == Step::Progress && !p.t.up());
+    p.offer(); // The peer can send intents before our OPEN_ACK.
+    assert(p.command(Peer::AP | 4, 0) == Step::Progress && p.t.up());
+    assert(p.t.poll(p.time, 71, p.out) == Step::Blocked && !p.out.bytes);
+    assert(p.t.poll(p.time, 72, p.out) == Step::Progress && p.out.bytes == 72);
+    p.request(0x30, 4);
+    p.answer(0x30, 4, 55);
+    assert(p.command(0x330009, 1, 40) == Step::Progress && !p.out.bytes);
+    assert(p.command(Peer::DSP | 9, 1, 40) == Step::Progress && p.out.event == Result::Next);
+    assert(p.command(13, 0) == Step::Progress && p.out.readNotif && !p.out.bytes);
+    assert(p.command(0x330003, 0) == Step::Progress && !p.out.readNotif && p.t.up());
+    assert(p.command(Peer::DSP | 3, 0, 8, 15) == Step::Blocked && !p.out.consumed && !p.t.up());
+    assert(p.t.poll(p.time, 40, p.out) == Step::Idle && !p.out.bytes);
+    assert(p.input(8, 16) == Step::Reconnect && p.out.bytes == 16 && p.out.consumed == 8);
+    assert(get(p.out.tx) == (Peer::DSP | 11) && get(p.out.tx + 8) == (Peer::AP | 3));
+}
+
+static void invalidWire() {
+    Peer p;
+    p.start();
+    for (const GlinkRx bad : {GlinkRx{nullptr, 128, 0, 8}, GlinkRx{p.wire, 128, 0, 128},
+                             GlinkRx{p.wire, 128, 4, 8}, GlinkRx{p.wire, size_t(-1), 0, 8},
+                             GlinkRx{p.wire, 127, 8, 16}}) {
+        assert(p.t.receive(p.time, bad, 72, p.out) == Step::Corrupt && !p.out.consumed);
+        assert(p.t.start(++p.time.generation));
+    }
+    for (unsigned test = 0; test < 15; ++test) {
+        Peer q;
+        q.open();
+        q.offer();
+        q.request(0x30, 4);
+        q.answer(0x30, 4, 15);
+        Step step;
+        switch (test) {
+        case 0: step = q.command(99, 0); break;
+        case 1: step = q.command(Peer::DSP | 2, 0); break;
+        case 2: step = q.command(Peer::DSP | 2, 0xffff); break;
+        case 3: step = q.command(Peer::DSP | 5, 0xffffffff); break;
+        case 4: step = q.command(Peer::DSP | 9, 0, 40); break;
+        case 5: step = q.command(Peer::DSP | 9, 9, 40); break;
+        case 6: step = q.command(Peer::DSP | 12, 1, 40); break;
+        case 7: put(q.wire + 8, 0); step = q.input(16); break;
+        case 8: put(q.wire + 8, 0xffffffff); step = q.input(16); break;
+        case 9: put(q.wire + 12, 0xffffffff); step = q.input(40); break;
+        case 10: put(q.wire + 8, 257); step = q.input(280); break;
+        case 11: put(q.wire + 12, 233); step = q.input(40); break;
+        case 12: put(q.wire + 8, 128); put(q.wire + 12, 73); step = q.command(Peer::DSP | 5, 1, 16); break;
+        case 13: case 14:
+            put(q.wire + 12, 10);
+            assert(q.input(40) == Step::Progress && !q.out.bytes);
+            put(q.wire + 12, 0);
+            step = q.command(Peer::DSP | (test == 13 ? 9 : 12), 1, 40);
+            break;
+        default: assert(false); return;
+        }
+        assert(step == Step::Corrupt && !q.out.bytes && !q.out.consumed && !q.t.up());
+        assert(q.input(40) == Step::Stale && !q.t.start(1));
+    }
+}
+
+static void filtersAndReset() {
+    Peer p;
+    p.open();
+    p.offer();
+    p.request(0x30, 4);
+    p.answer(0x30, 4, 55);
+    assert(p.t.receive({2, 200}, {p.wire, 512, 0, 40}, 8, p.out) == Step::Stale);
+    assert(p.t.receive({1, 99}, {p.wire, 512, 0, 40}, 8, p.out) == Step::Stale);
+    for (unsigned i : {16u, 20u, 24u, 28u}) {
+        p.wire[i] ^= 1;
+        assert(p.input(40) == Step::Progress && p.out.event == Result::Ignored && p.out.bytes == 8);
+        p.wire[i] ^= 1;
+    }
+    assert(p.input(40) == Step::Progress && p.out.event == Result::Next);
+    assert(p.input(40) == Step::Progress && p.out.event == Result::Ignored);
+    put(p.item + 16, 1);
+    assert(p.slave(2).restart && !p.t.up());
+    assert(!p.t.start(2) && !p.t.fresh(p.time));
+    assert(!p.slave(0).ready && p.slave(2).ready);
+    assert(p.t.start(2));
+    p.time.generation = 2;
+    assert(p.t.poll(p.time, 8, p.out) == Step::Progress);
+    p.negotiate();
+    assert(p.t.poll(p.time, 40, p.out) == Step::Progress && get(p.out.tx) == (Peer::AP | 7));
+    assert(!p.slave(3).ready && !p.t.up() && !p.t.start(3));
+}
+
+static void optionalTimeout() {
+    Peer p;
+    p.open();
+    p.offer();
+    const unsigned ids[] = {4, 2, 0, 0, 7, 12, 9, 14, 17, 16, 15};
+    for (unsigned cycle = 0; cycle < 2; ++cycle) {
+        for (unsigned i = 0; i < 11; ++i) {
+            if (i == 4 && cycle) continue;
+            const unsigned op = i == 3 ? 0x32 : 0x30;
+            p.request(op, ids[i]);
+            assert(p.command(Peer::DSP | 14, 73) == Step::Progress);
+            if (i == 4) {
+                p.time.ms += 2000;
+                assert(p.t.poll(p.time, 0, p.out) == Step::Progress && p.out.event == Result::Next);
+                assert(!p.out.bytes && p.t.up());
+                p.answer(op, ids[i], 7900000);
+                assert(p.input(40) == Step::Progress && p.out.event == Result::Ignored);
+                continue;
+            }
+            p.answer(op, ids[i], 1);
+            assert(p.input(40) == Step::Progress);
+        }
+        const auto *s = p.t.fresh(p.time);
+        assert(s && s->valid == 2031 && !s->has(Battmgr::Voltage));
+        assert(!p.t.refresh(2) && p.t.refresh(1) && !p.t.refresh(1));
+    }
+    p.request(0x30, 4);
+    assert(p.t.fresh(p.time));
+    p.time.ms += 2000;
+    p.answer(0x30, 4, 99);
+    assert(p.input(40) == Step::Reconnect && p.out.event == Result::Reconnect);
+    assert(!p.t.fresh(p.time) && !p.t.up());
+}
+
+static void intentRequest() {
+    Peer p;
+    p.open(false);
+    assert(p.command(Peer::DSP | 7, 24) == Step::Progress && p.out.bytes == 8);
+    assert(get(p.out.tx) == (Peer::AP | 8) && get(p.out.tx + 4) == 0);
+    p.answer(0x30, 4, 5);
+    assert(p.input(40) == Step::Progress && p.out.event == Result::Ignored);
+    assert(get(p.out.tx) == (Peer::AP | 6));
+    assert(p.command(Peer::DSP | 7, 257) == Step::Progress && p.out.bytes == 8);
+    assert(get(p.out.tx + 4) == 0);
+    assert(p.command(Peer::DSP | 7, 256, 8, 23) == Step::Blocked && !p.out.consumed && !p.out.bytes);
+    assert(p.input(8, 24) == Step::Progress && p.out.bytes == 24);
+    const uint32_t reply[] = {Peer::AP | 5, 1, 256, 1, Peer::AP | 8, 1};
+    for (unsigned i = 0; i < 6; ++i) assert(get(p.out.tx + 4 * i) == reply[i]);
+    assert(p.command(Peer::DSP | 7, 1) == Step::Progress && p.out.bytes == 8 && !get(p.out.tx + 4));
+}
+
+static void frameBoundaries() {
+    // Every aligned origin and incomplete cut of a data frame. The peer can
+    // expose a larger FIFO than the AP's 16 KiB allocation.
+    static uint8_t ring[0x8000];
+    Peer p;
+    p.open();
+    p.answer(0x30, 4, 123);
+    for (unsigned size : {64u, 80u, 0x4000u, 0x8000u}) {
+        for (unsigned at = 0; at < size; at += 8) {
+            for (unsigned i = 0; i < 40; ++i) ring[(at + i) % size] = p.wire[i];
+            for (unsigned cut = 0; cut <= 40; cut += 8) {
+                const auto step = p.t.receive(p.time, {ring, size, at, (at + cut) % size}, 8, p.out);
+                if (cut == 40) {
+                    assert(step == Step::Progress && p.out.consumed == 40 && p.out.bytes == 8);
+                } else {
+                    assert(step == (cut ? Step::Partial : Step::Idle));
+                    assert(!p.out.consumed && !p.out.bytes);
+                }
+            }
+        }
+    }
+    put(p.wire + 8, 257); // Impossible for this channel even with a partial payload.
+    assert(p.input(16) == Step::Corrupt && !p.t.up());
+}
+
+int main() {
+    cycle();
+    creditsAndTimeouts();
+    wrapAndFragments();
+    channelIsolation();
+    invalidWire();
+    filtersAndReset();
+    optionalTimeout();
+    intentRequest();
+    frameBoundaries();
+}

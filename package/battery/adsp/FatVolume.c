@@ -65,6 +65,38 @@ static int next_cluster(FatVolume *v, uint32_t cluster, uint32_t *next)
     return FatOk;
 }
 
+int fat_read_run(FatVolume *v, FatFile *cursor, void *to, size_t capacity, size_t *used)
+{
+    if (!used) return FatReadError;
+    *used = 0;
+    if (!v || !cursor || !to || !v->cluster_bytes || capacity < v->cluster_bytes) return FatRange;
+    if (cursor->directory) return FatIsDirectory;
+    if (!cursor->size) return FatOk;
+    uint32_t last = cursor->first_cluster, next;
+    const uint32_t end = v->fat32 ? 0x0ffffff8u : 0xfff8u;
+    if (!valid(v, last) || last >= end - 8) return FatDamaged;
+    size_t bytes = 0;
+    for (;;) {
+        int rc = next_cluster(v, last, &next);
+        if (rc) return rc;
+        if (cursor->size - bytes <= v->cluster_bytes) {
+            if (next < end) return FatDamaged;
+            bytes = cursor->size;
+            break;
+        }
+        if (!valid(v, next) || next >= end - 8) return FatDamaged;
+        bytes += v->cluster_bytes;
+        if (next != last + 1 || capacity - bytes < v->cluster_bytes) break;
+        last = next;
+    }
+    int rc = vread(v, cluster_offset(v, cursor->first_cluster), to, bytes);
+    if (rc) return rc;
+    cursor->size -= (uint32_t)bytes;
+    cursor->first_cluster = cursor->size ? next : 0;
+    *used = bytes;
+    return FatOk;
+}
+
 static uint8_t upper(char c) {return (uint8_t)(c >= 'a' && c <= 'z' ? c - 32 : c);}
 
 /* The 11-byte directory form of one path component; 0 when it is no 8.3 name. */

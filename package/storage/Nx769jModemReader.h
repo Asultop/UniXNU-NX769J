@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// FAT and GPT readers from houji-lonzzi 99beb10. Only these three files are
-// inspected. A match identifies metadata, not the segments or PAS state.
+// FAT and GPT readers from houji-lonzzi 99beb10. Keep the metadata-only
+// grant separate from the optional, bounded split image pass.
 #pragma once
 #include "Nx769jModemPolicy.h"
 #include "../battery/adsp/FatVolume.h"
@@ -11,7 +11,9 @@ struct Reader {
     using Transfer = bool (*)(Request, void *);
     Transfer transfer;
     FatVolume fat;
-    uint8_t header[4096], entries[EntryBytes], page[4096], file[8364];
+    uint8_t header[4096], entries[EntryBytes], page[4096];
+    uint8_t file[NxAdspHeaderBytes + NxAdspHashBytes], dtbFile[NxAdspDtbHeaderBytes + NxAdspDtbHashBytes];
+    bool streaming;
     uint32_t cached, reads, calls;
     unsigned step, matched;
     // Reuse a single program table in the fixed reader, off the kernel stack.
@@ -22,7 +24,7 @@ struct Reader {
         const unsigned prefix = dtb ? NxAdspDtbHeaderBytes : NxAdspHeaderBytes;
         const unsigned tail = dtb ? NxAdspDtbHashBytes : NxAdspHashBytes;
         if (bytes != prefix + tail) { planStatus = NxAdspBadMetadata; return false; }
-        planStatus = nx_adsp_parse(dtb ? "adsp_dtb" : "adsp", file, prefix, &plan);
+        planStatus = nx_adsp_parse(dtb ? "adsp_dtb" : "adsp", dtb ? dtbFile : file, prefix, &plan);
         if (planStatus) return false;
         if (!nx_adsp_matches_family(&plan, family)) { planStatus = NxAdspBadFamily; return false; }
         if (dtb) {
@@ -37,13 +39,26 @@ struct Reader {
 
     static int read(void *ctx, uint64_t offset, void *dst, size_t length) {
         auto &self = *static_cast<Reader *>(ctx);
-        if (++self.calls > 2048 || offset > Bytes || length > Bytes - offset) return 1;
+        const uint32_t maxReads = self.streaming ? 7168 : 256;
+        if (++self.calls > (self.streaming ? 8192u : 2048u) || offset > Bytes || length > Bytes - offset ||
+            (length && !dst)) return 1;
         auto out = static_cast<uint8_t *>(dst);
         while (length) {
             const uint32_t sector = First + uint32_t(offset / 4096), start = offset % 4096;
+            if (self.streaming && !start && length >= 4096) {
+                const uint32_t blocks = length >= RunBytes ? RunBlocks : uint32_t(length / 4096);
+                if (self.reads > maxReads - blocks) return 1;
+                self.reads += blocks;
+                if (!self.transfer({3, sector, blocks}, out)) return 1;
+                offset += blocks * 4096;
+                out += blocks * 4096;
+                length -= blocks * 4096;
+                continue;
+            }
             if (self.cached != sector) {
                 self.cached = 0;
-                if (++self.reads > 256 || !self.transfer({2, sector, 1}, self.page)) return 1;
+                if (self.reads >= maxReads || !self.transfer({2, sector, 1}, self.page)) return 1;
+                ++self.reads;
                 self.cached = sector;
             }
             const size_t take = length < 4096 - start ? length : 4096 - start;
@@ -58,6 +73,7 @@ struct Reader {
     template<class Hash>
     bool inspect(Transfer io, Hash hash) {
         transfer = io;
+        streaming = false;
         cached = reads = calls = matched = 0;
         planStatus = NxAdspBadMetadata;
         segments = loaded = zero = config = 0;
@@ -88,8 +104,10 @@ struct Reader {
             ++step;
             FatFile item = {};
             uint8_t digest[32];
-            if (fat_open(&fat, f.path, &item) || item.directory || item.size != f.size || item.size > sizeof(file) ||
-                fat_read(&fat, &item, 0, file, item.size) || !hash(file, item.size, digest)) return false;
+            uint8_t *buffer = step == 6 ? dtbFile : file;
+            if (fat_open(&fat, f.path, &item) || item.directory || item.size != f.size ||
+                item.size > (step == 6 ? sizeof(dtbFile) : sizeof(file)) ||
+                fat_read(&fat, &item, 0, buffer, item.size) || !hash(buffer, item.size, digest)) return false;
             family &= (same(digest, f.stock) ? 1u : 0u) | (same(digest, f.hyper ? f.hyper : f.stock) ? 2u : 0u);
             if (!family) return false;
             if (step >= 5 && !geometry(step == 6, family, f.size)) return false;

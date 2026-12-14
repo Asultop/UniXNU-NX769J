@@ -8,13 +8,14 @@ using namespace nx769j_power;
 
 static uint32_t smem[SmemSize / 4], db[CmdDbSize / 4];
 static constexpr unsigned part = 0x19f000, toc = SmemSize - 0x1000;
-static bool change;
+static bool change, moveCursor;
 static int readWord(void *, uint32_t offset, uint32_t *word) {
     assert(offset % 4 == 0 && offset < SmemSize);
-    // Neither the GLINK descriptor nor a byte of TX data can be read.
-    assert(offset < part + 48 || offset >= part + 80);
+    // Only the first four cursor words. No TX bytes or unused descriptor words.
+    assert(offset < part + 64 || offset >= part + 80);
     assert(offset < part + 96 || offset >= part + 96 + 16384);
     *word = smem[offset / 4];
+    if (moveCursor && offset == part + 48) smem[offset / 4] += 8;
     if (change && offset == part + 32) smem[(part + 12) / 4] += 8;
     return 1;
 }
@@ -36,7 +37,11 @@ static void survey() {
     p[20] = 479u << 16 | 0xa5a5; p[21] = 16384;
     HoujiSmemReader r = {readWord, nullptr, SmemSize, 0, 8192, 0, 0};
     assert(!out.scan(r) && out.present == 12 && out.valid == 12 && !out.hasSlave);
-    assert(r.reads == 81 && r.last_offset == 0x19f010);
+    assert(r.reads == 89 && r.last_offset == 0x19f010);
+    assert(out.cursors.txValid(out.sizes[3]) && !out.cursors.rxValid(out.sizes[4]));
+    moveCursor = true;
+    assert(scan(out) == HoujiSmemChanged && !out.valid);
+    moveCursor = false;
     assert(scan(out, 10) == HoujiSmemBudget && !out.present);
     auto item = p + p[3] / 4;
     p[3] += 360;
@@ -45,8 +50,15 @@ static void survey() {
     in[0] = 0x504d5324; in[1] = 1; in[2] = 2; in[3] = 16 | (1u << 16);
     std::memcpy(in + 5, "slave-kernel", 13); in[9] = 2;
     assert(!scan(out) && out.hasSlave && out.slave == 2 && out.valid == 13);
+    Smp2p link;
+    assert(!out.observe(link).ready);
+    in[9] = 0;
+    assert(!scan(out) && !out.observe(link).ready);
+    in[9] = 2;
+    assert(!scan(out) && out.observe(link).ready);
     in[2] = 1;
     assert(!scan(out) && !out.hasSlave && out.present == 13 && out.valid == 12);
+    assert(!out.observe(link).ready && !link.ready());
     item[1] = UINT32_MAX;
     assert(scan(out) == HoujiSmemInvalid && !out.present);
     item[1] = 344; change = true;

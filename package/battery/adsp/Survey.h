@@ -2,6 +2,8 @@
 // D94AP read-only inventory. See docs/official-adsp.md for provenance.
 #pragma once
 #include "HoujiSmemSurvey.h"
+#include "../transport/Smp2p.h"
+#include "../transport/Glink.h"
 
 namespace nx769j_power {
 constexpr uint64_t SmemBase = 0x81d00000;
@@ -77,37 +79,25 @@ struct BootBattery {
 struct Survey {
     uint32_t sizes[5], present, valid, slave;
     bool hasSlave;
+    GlinkCursors cursors;
+    uint32_t inbound[Smp2p::ItemBytes / 4];
 
-    int inbound(HoujiSmemReader &r, uint32_t at) {
-        // Only query the ADSP-owned SMP2P header and slave-kernel state.
-        uint32_t head[4];
-        for (unsigned i = 0; i < 4; ++i)
-            if (!houji_smem_read(&r, at + 4 * i, &head[i])) return r.error;
-        unsigned total = head[3] & 0xffff, used = head[3] >> 16;
-        if (head[0] != 0x504d5324 || (head[1] & 255) != 1 || head[2] != 2 ||
-            !total || total > 16 || used > total) return HoujiSmemInvalid;
-        for (unsigned i = 0; i < used; ++i) {
-            constexpr char name[16] = "slave-kernel";
-            uint32_t off = at + 20 + i * 20;
-            bool match = true;
-            for (unsigned j = 0; j < 4; ++j) {
+    // AP and DSP share these words. Never combine changing cursors or
+    // slave flags with data from another observation.
+    static int stable(HoujiSmemReader &r, uint32_t at, uint32_t *words, unsigned count) {
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < count; ++i) {
                 uint32_t word;
-                if (!houji_smem_read(&r, off + j * 4, &word)) return r.error;
-                for (unsigned k = 0; k < 4 && j * 4 + k < 13; ++k)
-                    if (uint8_t(word >> (8 * k)) != name[j * 4 + k]) match = false;
+                if (!houji_smem_read(&r, at + 4 * i, &word)) return r.error;
+                if (pass && words[i] != word) return HoujiSmemChanged;
+                words[i] = word;
             }
-            if (match) {
-                if (hasSlave) return HoujiSmemInvalid;
-                if (!houji_smem_read(&r, off + 16, &slave)) return r.error;
-                hasSlave = true;
-            }
-        }
-        for (unsigned i = 0; i < 4; ++i) {
-            uint32_t again;
-            if (!houji_smem_read(&r, at + 4 * i, &again)) return r.error;
-            if (again != head[i]) return HoujiSmemChanged;
         }
         return HoujiSmemOk;
+    }
+
+    Smp2p::Event observe(Smp2p &link) const {
+        return link.observe((valid & 1) ? reinterpret_cast<const uint8_t *>(inbound) : nullptr, sizeof(inbound));
     }
 
     int scan(HoujiSmemReader &r) {
@@ -125,11 +115,19 @@ struct Survey {
             if (rc) return rc;
             result.present |= 1u << i;
             if (result.sizes[i] < minimum[i]) continue;
-            if (!i && (rc = result.inbound(r, off))) {
-                if (rc != HoujiSmemInvalid) return rc;
-                result.hasSlave = false;
-                result.slave = 0;
-                continue;
+            if (!i) {
+                rc = stable(r, off, result.inbound, Smp2p::ItemBytes / 4);
+                if (rc) return rc;
+                Smp2p check;
+                const auto event = check.observe(reinterpret_cast<const uint8_t *>(result.inbound), sizeof(result.inbound));
+                if (!event.valid) continue;
+                result.hasSlave = event.hasSlave;
+                result.slave = event.value;
+            } else if (i == 2) {
+                uint32_t words[4];
+                rc = stable(r, off, words, 4);
+                if (rc) return rc;
+                result.cursors = {words[0], words[1], words[2], words[3]};
             }
             result.valid |= 1u << i;
         }

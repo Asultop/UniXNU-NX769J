@@ -219,11 +219,12 @@ reportPower()
 		const auto status = sc::sample(readScpq, gauge, power);
 		if (status == sc::Ok) {
 			IOLog("NX769J SCPQ n=%u usb=%u dc=%u path=%s state=%s check=%u sel=%d raw=%02x,%02x,%02x,%04x"
-			    " plug=%d sts4=%d wcfg=%d\n",
+			    " plug=%d sts4=%d wcfg=%d cmd_en=%d s0f_b0=%d bark_code=%d bite_code=%d\n",
 			    n, unsigned(power.usbValid()), unsigned(power.dcValid()), power.source(), power.phase(),
 			    unsigned(power.recheck()), power.selector, unsigned(power.usb), unsigned(power.dc),
 			    unsigned(power.path), unsigned(power.state), power.plugged(),
-			    power.reason, power.watchdog);
+			    power.reason, power.watchdog, power.commandEnabled(), power.status0fBit0(),
+			    power.barkCode(), power.biteCode());
 		} else {
 			IOLog("NX769J SCPQ n=%u unavailable status=%u\n", n, unsigned(status));
 			if (status != sc::Changed) fScpqEnabled = false;

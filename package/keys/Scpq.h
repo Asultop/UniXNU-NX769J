@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PM8550B SCPQ status and QBG scale. See docs/official-qbg-current.md.
+// PM8550B SCPQ status and QBG scale. See docs/official-charger-status.md.
 #pragma once
 #include <stdint.h>
 
 namespace nx769j_scpq {
 // One APID per register. Width is part of the allowlist.
-enum Field : unsigned { Identity, State, Path, Dc, Usb, Selector, Plug, Reason, Watchdog, Count };
+enum Field : unsigned {
+    Identity, State, Path, Dc, Usb, Selector, Plug, Reason, Watchdog, Command, Status0f, Count
+};
 struct Register { unsigned ppid, offset, bytes; };
 constexpr Register Registers[Count] = {
     {0x725, 0x04, 2}, {0x726, 0x06, 2}, {0x727, 0x0b, 1},
     {0x72a, 0x10, 1}, {0x72b, 0x0b, 1}, {0x086, 0xbf, 1},
-    // Status byte 4 and watchdog configuration only. No pet or IRQ register.
     {0x72b, 0x09, 1}, {0x726, 0x0a, 1}, {0x726, 0x94, 2},
+    // Single-byte command readback and status. No pet or IRQ register.
+    {0x726, 0x46, 1}, {0x726, 0x0f, 1},
 };
 constexpr uint16_t Expected = 0xa802;
 constexpr int Unknown = -1;
@@ -19,9 +22,15 @@ constexpr int Unknown = -1;
 struct Snapshot {
     uint16_t state;
     uint8_t path, dc, usb;
-    int selector, plug, reason, watchdog;
+    int selector = Unknown, plug = Unknown, reason = Unknown, watchdog = Unknown;
+    int command = Unknown, status0f = Unknown;
 
     int plugged() const { return plug == Unknown ? Unknown : int(bool(plug & 0x20)); }
+    int commandEnabled() const { return command == Unknown ? Unknown : command & 1; }
+    // Neither the status bit nor the timer codes establish watchdog expiry.
+    int status0fBit0() const { return status0f == Unknown ? Unknown : status0f & 1; }
+    int barkCode() const { return watchdog == Unknown ? Unknown : (watchdog >> 8) & 0x1f; }
+    int biteCode() const { return watchdog == Unknown ? Unknown : (watchdog >> 13) & 7; }
     bool usbValid() const { return usb & 0x20; }
     bool dcValid() const { return dc & 1; }
     bool recheck() const { return state & 0x1000; }
@@ -38,10 +47,9 @@ struct Snapshot {
 
 enum Status : unsigned { Ok, Transport, WrongIdentity, Changed };
 
-// A failed scale read does not invalidate independent charger status.
+// Failed optional reads leave independent charger status available.
 template<class Read> Status snapshot(Read read, Snapshot &out) {
     out = {};
-    out.selector = out.plug = out.reason = out.watchdog = Unknown;
     uint16_t id, state, path, dc, usb;
     if (!read(Identity, id)) return Transport;
     if (id != Expected) return WrongIdentity;
@@ -51,7 +59,7 @@ template<class Read> Status snapshot(Read read, Snapshot &out) {
         return read(field, raw) ? int(raw) : Unknown;
     };
     out = {state, uint8_t(path), uint8_t(dc), uint8_t(usb), optional(Selector),
-           optional(Plug), optional(Reason), optional(Watchdog)};
+           optional(Plug), optional(Reason), optional(Watchdog), optional(Command), optional(Status0f)};
     return Ok;
 }
 
@@ -60,7 +68,6 @@ template<class Read> Status snapshot(Read read, Snapshot &out) {
 template<class Read, class Gauge> Status sample(Read read, Gauge gauge, Snapshot &out) {
     Snapshot before, after;
     out = {};
-    out.selector = out.plug = out.reason = out.watchdog = Unknown;
     auto status = snapshot(read, before);
     gauge();
     if (status != Ok) return status;
@@ -72,6 +79,8 @@ template<class Read, class Gauge> Status sample(Read read, Gauge gauge, Snapshot
     if (before.plug != after.plug) after.plug = Unknown;
     if (before.reason != after.reason) after.reason = Unknown;
     if (before.watchdog != after.watchdog) after.watchdog = Unknown;
+    if (before.command != after.command) after.command = Unknown;
+    if (before.status0f != after.status0f) after.status0f = Unknown;
     out = after;
     return Ok;
 }

@@ -40,7 +40,7 @@ which split files the phone would read at runtime.
 
 ## D94AP survey
 
-`nx769j-adsp-ro=1` runs once when the supervised SMP worker sees seven CPUs.
+`nx769j-adsp-ro=1` starts when the supervised SMP worker sees seven CPUs.
 Remove the argument to disable the survey. The image builder checks the ABL
 reservations, ADSP region order, SMEM PIDs, IPCC mailboxes, PMIC channel and
 charger domain. IPCC is at `0x406000`. GLINK uses client 3 signal 0 and
@@ -53,6 +53,16 @@ words in the AP/ADSP partition at SMEM `0x81d00000 + 0x200000`. The `items`
 mask covers 443, 429, 478, 479 and 480 in bit order. `valid` requires a
 minimum size and, for inbound SMP2P, a matching header. Neither mask proves
 live traffic. The walker rechecks the partition and skips GLINK payloads.
+
+The first scan maps SMEM once and reads the global battery record and cmd-db.
+The worker samples the AP/ADSP partition on up to 12 complete reports. A loss
+of topology ends observation. `NX769J ADSP link` records the valid item mask,
+TX and RX triples (valid, tail, head), pending RX bytes and slave state.
+The first four cursor words of item 478 and the 340-byte inbound SMP2P item
+443 each require two matching reads. The first high ready state does not
+qualify as a transition. A missing or changed sample invalidates history.
+See the [transport tests](official-adsp-transport.md) for the in-memory peer.
+The kernel leaves both FIFO payloads, doorbells and ACK bits untouched.
 
 The AOP reader at `0x81c60000 + 0x20000` adapts houji's sparse cmd-db lookup
 and retains the NX769J Goodix duplicate and VRM checks. The reader limits
@@ -72,7 +82,7 @@ polarity on this handset. Keep the older estimated battery source out of D94AP.
 
 `nx769j-modem-ro=1` runs only in the supervised RAM kernel with both
 persistence switches off, after the two authenticated LUN 0 volumes are
-published. Remove this flag for a LUN 0 only build at runtime. The slot 0
+published. The slot 0
 lock protects one LUN 4 command at a time. The final submission gate checks
 the exact command, direction, byte count and LBA before ringing the doorbell.
 
@@ -88,6 +98,9 @@ the exact command, direction, byte count and LBA before ringing the doorbell.
    does not copy segments into DSP memory, authenticate or start the DSP.
 4. Check the [split firmware geometry](official-adsp-plan.md) in the ADSP
    plan line. This uses the same three files and adds no UFS reads.
+5. The RAM profile also selects `nx769j-split-ro=1`. Check the additional
+   [streaming pass](official-adsp-plan.md#split-audit) against the selected
+   family. Omit both modem and split flags for a LUN 0 only build.
 
 The FAT, GPT and read-command helpers use houji-lonzzi `99beb10` under
 `kernel/overlay/iokit/Kernel/houji-ufs-root/battery`. The FAT reader also

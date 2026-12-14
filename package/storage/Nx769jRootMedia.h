@@ -43,7 +43,8 @@ static IOLock *readLock;
 static uint8_t *bounce;
 
 #ifdef NX769J_RAM_DATA
-#include "Nx769jModemReader.h"
+#include "Nx769jAdspSplit.h"
+static_assert(nx_modem::RunBytes <= kDataMax, "firmware read exceeds the transport slot");
 
 // Enter only after both root windows are published. The firmware reader
 // owns no queue or DMA buffers. The shared grant ends before unlocking.
@@ -51,7 +52,7 @@ static bool nxFirmwareTransfer(nx_modem::Request request, void *to)
 {
     uint8_t cdb[10] = {};
     if (request.blocks) {
-        if (!to || request.blocks > 3) return false;
+        if (!to || request.blocks > nx_modem::RunBlocks) return false;
         cdb[0] = 0x28;
         putBe32(cdb + 2, request.lba);
         cdb[8] = uint8_t(request.blocks);
@@ -71,6 +72,13 @@ static bool nxFirmwareTransfer(nx_modem::Request request, void *to)
     return ok;
 }
 
+struct NxSplitHash {
+    SHA384_CTX context;
+    void start() { SHA384_Init(&context); }
+    void update(const uint8_t *data, size_t length) { SHA384_Update(&context, data, length); }
+    bool finish(uint8_t *digest) { SHA384_Final(digest, &context); return true; }
+};
+
 static void nxModemSurvey()
 {
     static nx_modem::Reader reader;
@@ -88,6 +96,14 @@ static void nxModemSurvey()
     if (ok || (reader.step >= 5 && reader.planStatus))
         printf("NX769J ADSP plan status=%u loads=%u bytes=%u zero=%u config=%u\n",
                reader.planStatus, reader.segments, reader.loaded, reader.zero, reader.config);
+    if (!ok || !arg("nx769j-split-ro", 1)) return;
+    static nx_modem::SplitAudit audit;
+    NxSplitHash sha;
+    auto *scratch = static_cast<uint8_t *>(IOMallocData(nx_modem::RunBytes));
+    const auto status = audit.run(reader, scratch, nx_modem::RunBytes, sha);
+    if (scratch) IOFreeData(scratch, nx_modem::RunBytes);
+    printf("NX769J ADSP split status=%u image=%u program=%u files=%u hashed=%u bytes=%u reads=%u calls=%u\n",
+           unsigned(status), audit.image, audit.program, audit.files, audit.hashed, audit.bytes, reader.reads, reader.calls);
 }
 #endif
 

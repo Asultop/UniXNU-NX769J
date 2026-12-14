@@ -45,6 +45,9 @@ typedef struct {
 int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context);
 /* path: names separated by '/', each matched in any case against the long name, else the 8.3 name ("image/adsp.b00"). */
 int fat_open(FatVolume *v, const char *path, FatFile *file);
+/* Consume a contiguous run of an exact-length file. Pass a copy of the
+ * directory entry as the cursor. Only a successful read advances it. */
+int fat_read_run(FatVolume *v, FatFile *cursor, void *to, size_t capacity, size_t *used);
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length);
 
 #ifdef __cplusplus

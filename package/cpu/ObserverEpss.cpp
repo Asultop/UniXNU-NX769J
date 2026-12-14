@@ -235,11 +235,20 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
 // Same SMP worker, immediately after the EPSS tick. Never start a new
 // power domain on stale, incomplete or hot samples, or a failed governor.
 extern "C" unsigned nx769j_opp_cx_ready(void) {
-    if (!performance || !supply.ready() || nsSince(mach_absolute_time(), lastThermal) > 150000000) return 0;
+    const uint64_t age = nsSince(mach_absolute_time(), lastThermal);
+    unsigned domains = 0, sensors = 0;
     for (unsigned i = 1; i < kDomains; ++i)
-        if (!policies[i].started || policies[i].failed) return 0;
-    for (int t : temperature) if (t == ts::Missing || t < 0 || t >= 700) return 0;
-    return 1;
+        if (!policies[i].started || policies[i].failed) domains |= 1u << i;
+    for (unsigned i = 0; i < ts::Groups; ++i) {
+        int t = temperature[i];
+        if (t == ts::Missing || t < 0 || t >= 700) sensors |= 1u << i;
+    }
+    const bool stale = age > 150000000;
+    if (performance && supply.ready() && !stale && !domains && !sensors) return 1;
+    printf("NX769J GPU CX blocked map=%u supply=%u mv=%u good=%u trip=%u stale=%u domains=0x%x sensors=0x%x\n",
+           unsigned(performance != nullptr), unsigned(supply.ready()), supply.banks[1].mv, supply.good,
+           unsigned(supply.tripped()), unsigned(stale), domains, sensors);
+    return 0;
 }
 
 // Goodix has a single producer. A long drag must not renew the burst hint.

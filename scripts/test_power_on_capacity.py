@@ -293,6 +293,14 @@ class DiagnosticTests(unittest.TestCase):
         modem = gpu + ['nx769j-root=1', 'nx769j-modem-ro=1']
         reader = observed + b'NX769J ADSP modem ok=\0image/adsp.mdt\0image/adsp_dtb.mdt\0image/battmgr.jsn\0'
         boot.check_early_console(reader, paired, modem, root)
+        split = modem + ['nx769j-split-ro=1']
+        audited = reader + b'nx769j-split-ro\0NX769J ADSP split status=\0NX769J ADSP plan status=\0NX769J ADSP link n=\0'
+        boot.check_early_console(audited, paired, split, root)
+        for bad in (split + ['nx769j-split-ro=1'], gpu + ['nx769j-split-ro=1'], modem + ['nx769j-split-ro=2']):
+            with self.assertRaisesRegex(ValueError, 'ADSP split'):
+                boot.check_early_console(audited, paired, bad, root)
+        with self.assertRaisesRegex(ValueError, 'ADSP split'):
+            boot.check_early_console(reader, paired, split, root)
         for bad in (modem + ['nx769j-modem-ro=1'], modem + ['nx769j-root=0'], gpu + ['nx769j-modem-ro=1']):
             with self.assertRaisesRegex(ValueError, 'Modem survey'):
                 boot.check_early_console(reader, paired, bad, root)
