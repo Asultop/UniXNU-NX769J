@@ -1042,3 +1042,35 @@ trip. Capture was interrupted manually. The trial exited with capture code
 REQUESTED`, followed by a fresh `05c6:9008` on COM10 at USB 1-2.2. This
 verified a manual early return only. Preserve both `hw.log` and
 `early-return.log` under `out/ios27/ram27/`.
+
+## D94AP RAM run 28
+
+On December 14, 2026, `3d45503` plus the display sources committed in
+`4d77f02` produced fileset
+`cc59446217caa944f9c53a1367e9a1bace8d6dd680df28d515bce19c0b509e29`.
+The host summary changed after the capture. QEMU checked the Android
+entry, all 806 argument bytes and 11 image cases. The verified run 27
+backup preceded the only write to `boot_a`. The complete 96 MiB readback
+matched `6310e31e910e0b7933aa60cedc38f0e6539394e438696569d78ccecbd53bfb73`.
+
+Both OS policies verified. XNU started 1 GiB RAM Data and seven CPUs with
+both masks at `0x7f`. At the last report d1/d2/d3 had 169/28/251 votes
+and zero failures. Peak TSENS was 49.4 C. SID1 reported `no-adc` and SID7
+ranged from 3388 to 3537 mV. The boot snapshot returned `rc=-2 reads=76`.
+The ADSP survey saw items 478 and 479 only. The private GMU image staged
+77808 external bytes and 540 TCM bytes with 17 rings. CX was off and
+nothing was mapped. No GPU execution was tested.
+
+The side key and digitizer HID drivers reported registered and active.
+Goodix had three frames and no contacts at 20000 polls. At device time
+127.028 s the display reported four client entries and no prepare, swap,
+copy or retirement. The first entry and successful open were at 112348826
+and 112348881 device us. No screenshot or UI result was available within
+this capture. This window ends before run 27's first logo frame.
+
+`hw-ram28/boot.cdc` contained 217468 bytes with SHA-256
+`8ac55252e90ad81f15887e362b78f1d486653609898e8c6225fe22e9f55c5165`.
+There were 32 watchdog ACKs and no captured panic. The host ended capture
+on budget and explicitly requested EDL on COM20. USB 1-2.2 enumerated
+COM10 `05c6:9008` 0.502 s after GO. This verifies a commanded return only.
+See [9008 power limits](official-edl-power.md) before another long trial.
