@@ -71,3 +71,5 @@ class ModemTests(unittest.TestCase):
                 result = replay(exe, os.environ['NX769J_GPT4'], modem)
                 self.assertEqual(result[:3], (1, 6, family), result)
                 self.assertLessEqual(result[3], 256)
+                counts = (24215265, 43412688) if family == 1 else (24231064, 43396913)
+                self.assertEqual(result[5:], (0, 55, *counts, 56464))

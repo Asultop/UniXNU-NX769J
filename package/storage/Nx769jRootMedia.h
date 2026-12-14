@@ -85,6 +85,9 @@ static void nxModemSurvey()
     const bool ok = reader.inspect(nxFirmwareTransfer, vr_xnu_crypto.sha256);
     printf("NX769J ADSP modem ok=%u step=%u family=%u reads=%u calls=%u\n",
            unsigned(ok), reader.step, reader.matched, reader.reads, reader.calls);
+    if (ok || (reader.step >= 5 && reader.planStatus))
+        printf("NX769J ADSP plan status=%u loads=%u bytes=%u zero=%u config=%u\n",
+               reader.planStatus, reader.segments, reader.loaded, reader.zero, reader.config);
 }
 #endif
 

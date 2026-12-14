@@ -86,6 +86,8 @@ the exact command, direction, byte count and LBA before ringing the doorbell.
    and FAT. Steps 4 to 6 cover the three files in order. Family 1 identifies
    stock metadata and 2 identifies HyperOS4. Zero is unconfirmed. The read
    does not copy segments into DSP memory, authenticate or start the DSP.
+4. Check the [split firmware geometry](official-adsp-plan.md) in the ADSP
+   plan line. This uses the same three files and adds no UFS reads.
 
 The FAT, GPT and read-command helpers use houji-lonzzi `99beb10` under
 `kernel/overlay/iokit/Kernel/houji-ufs-root/battery`. The FAT reader also

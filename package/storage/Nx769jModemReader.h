@@ -4,6 +4,7 @@
 #pragma once
 #include "Nx769jModemPolicy.h"
 #include "../battery/adsp/FatVolume.h"
+#include "../battery/adsp/Nx769jAdspPlan.h"
 
 namespace nx_modem {
 struct Reader {
@@ -13,6 +14,26 @@ struct Reader {
     uint8_t header[4096], entries[EntryBytes], page[4096], file[8364];
     uint32_t cached, reads, calls;
     unsigned step, matched;
+    // Reuse a single program table in the fixed reader, off the kernel stack.
+    NxAdspPlan plan;
+    unsigned planStatus, segments, loaded, zero, config;
+
+    bool geometry(bool dtb, unsigned family, unsigned bytes) {
+        const unsigned prefix = dtb ? NxAdspDtbHeaderBytes : NxAdspHeaderBytes;
+        const unsigned tail = dtb ? NxAdspDtbHashBytes : NxAdspHashBytes;
+        if (bytes != prefix + tail) { planStatus = NxAdspBadMetadata; return false; }
+        planStatus = nx_adsp_parse(dtb ? "adsp_dtb" : "adsp", file, prefix, &plan);
+        if (planStatus) return false;
+        if (!nx_adsp_matches_family(&plan, family)) { planStatus = NxAdspBadFamily; return false; }
+        if (dtb) {
+            config = unsigned(plan.loaded_bytes);
+        } else {
+            segments = plan.load_segments;
+            loaded = unsigned(plan.loaded_bytes);
+            zero = unsigned(plan.zero_bytes);
+        }
+        return true;
+    }
 
     static int read(void *ctx, uint64_t offset, void *dst, size_t length) {
         auto &self = *static_cast<Reader *>(ctx);
@@ -38,6 +59,8 @@ struct Reader {
     bool inspect(Transfer io, Hash hash) {
         transfer = io;
         cached = reads = calls = matched = 0;
+        planStatus = NxAdspBadMetadata;
+        segments = loaded = zero = config = 0;
         step = 1;
         if (!io({1, 0, 0}, nullptr)) return false;
         step = 2;
@@ -69,6 +92,7 @@ struct Reader {
                 fat_read(&fat, &item, 0, file, item.size) || !hash(file, item.size, digest)) return false;
             family &= (same(digest, f.stock) ? 1u : 0u) | (same(digest, f.hyper ? f.hyper : f.stock) ? 2u : 0u);
             if (!family) return false;
+            if (step >= 5 && !geometry(step == 6, family, f.size)) return false;
         }
         matched = family;
         return family == 1 || family == 2;

@@ -65,7 +65,7 @@ class KernelProgress:
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-5]|incomplete|source|totals|pm|client|'
         rb'swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
-        rb'ADSP (?:survey|smem|sizes|cmd-db|modem)|GPU (?:ARC|gates|clocks|CX|GR0)|'
+        rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX|GR0)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
         rb'OPP (?:read-only|mapped|governor)|DVFS stop d=[0-3]|LUT d=[0-3]|THERM n=1|'

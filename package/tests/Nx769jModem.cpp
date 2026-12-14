@@ -68,7 +68,8 @@ int main(int argc, char **argv) {
     assert(table && image);
     static Reader r;
     const bool ok = r.inspect(transfer, hash);
-    printf("result %u %u %u %u %u\n", unsigned(ok), r.step, r.matched, r.reads, r.calls);
+    printf("result %u %u %u %u %u %u %u %u %u %u\n", unsigned(ok), r.step, r.matched, r.reads, r.calls,
+           r.planStatus, r.segments, r.loaded, r.zero, r.config);
     fclose(table);
     fclose(image);
     return 0;
