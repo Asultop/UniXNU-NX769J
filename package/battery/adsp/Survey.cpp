@@ -4,7 +4,8 @@
 #include "Survey.h"
 #include <pexpert/pexpert.h>
 #include "AopLink.h"
-#include "../transport/Smp2pLayout.h"
+#include "../transport/Smp2pBoot.h"
+#include <kern/cpu_data.h>
 #include <mach/mach_time.h>
 #include <kern/clock.h>
 
@@ -17,7 +18,7 @@ using namespace nx769j_power;
 // result to the SMP worker. The result cannot act as a PAS or GLINK lease.
 unsigned pairVerified;
 struct AopBus {
-    volatile uint32_t *ram, *ipcc;
+    volatile uint32_t *ram, *ipcc, *mutex;
     uint64_t deadline;
     uint32_t read(unsigned off) const {
         const uint32_t v = ram[off / 4];
@@ -33,10 +34,35 @@ struct AopBus {
         ram[AopLink::Channel / 4] = Aoss::Up;
         __asm__ volatile("dsb sy" ::: "memory");
     }
+    void ring(uint32_t message) const {
+        __asm__ volatile("dsb sy" ::: "memory");
+        ipcc[AopLink::Send / 4] = message;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     void kick() {
         clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+        ring(AopLink::AopQmp);
+    }
+    bool open() const {
+        Aoss current = {};
+        return ram && ipcc && current.inspect([this](unsigned at) { return read(at); }) == Aoss::Open &&
+               AopLink::idle(current);
+    }
+    bool mapMutex() {
+        mutex = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
+            Smp2pBoot<AopBus>::Address, 0x1000, VM_PROT_READ | VM_PROT_WRITE));
+        return mutex != nullptr;
+    }
+    void enter() const { disable_preemption(); }
+    void leave() const { enable_preemption(); }
+    uint32_t lockRead() const {
+        const uint32_t v = *mutex;
+        __asm__ volatile("dmb osh" ::: "memory");
+        return v;
+    }
+    void lockWrite(uint32_t v) const {
         __asm__ volatile("dsb sy" ::: "memory");
-        ipcc[AopLink::Send / 4] = AopLink::AopQmp;
+        *mutex = v;
         __asm__ volatile("dsb sy" ::: "memory");
     }
     bool wait(unsigned poll) const {
@@ -62,10 +88,15 @@ extern "C" void nx769j_adsp_survey(void) {
     static Aoss initial;
     static bool pending;
     static Smp2p link;
-    static const volatile uint32_t *base;
+    static volatile uint32_t *base;
+    static bool master;
     if (samples >= 12) return;
     if (++samples == 1) {
-        base = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(SmemBase, SmemSize, VM_PROT_READ));
+        uint32_t opt = 0;
+        master = PE_parse_boot_argn("nx769j-smp2p", &opt, sizeof(opt)) && opt == 1 &&
+                 PE_parse_boot_argn("nx769j-aop-link", &opt, sizeof(opt)) && opt == 1;
+        base = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(SmemBase, SmemSize,
+            master ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ));
         printf("NX769J ADSP survey smem=%u\n", unsigned(base != nullptr));
     }
     SmemWindow window{base, SmemSize};
@@ -98,8 +129,8 @@ extern "C" void nx769j_adsp_survey(void) {
             printf("NX769J ADSP qmp blocked items=0x%x rc=%d\n", survey.present, rc);
             return;
         }
-        // Check the complete partition after the metadata audit. This mapping
-        // stays read-only. Only a locked owner can allocate the outbound item.
+        // The layout scan is always read-only. Only the explicit pre-start
+        // owner can append the AP item after a fresh channel handshake.
         auto edge = window.reader();
         Smp2pLayout slots = {};
         const bool unique = slots.scan(edge) && !slots.in && !slots.out &&
@@ -114,6 +145,15 @@ extern "C" void nx769j_adsp_survey(void) {
         printf("NX769J ADSP qmp result=%u before=%x,%x after=%x,%x up=0x%x kicks=%u polls=%u pending=%u,%u\n",
                unsigned(result), channel.first.channel, channel.first.ack, channel.last.channel, channel.last.ack,
                channel.last.up, channel.kicks, channel.polls, channel.last.pending, channel.last.peerPending);
+        if (!master) return;
+        if (!unique || result != AopLink::Confirmed || channel.first.channel != AopLink::Down) {
+            printf("NX769J ADSP master blocked qmp=%u unique=%u\n", unsigned(result), unsigned(unique));
+            return;
+        }
+        Smp2pBoot<AopBus> owner(bus, base);
+        const auto rcMaster = owner.publish();
+        printf("NX769J ADSP master rc=%u lock=%x,%x,%x bell=%u expected=0x%x\n",
+               unsigned(rcMaster), owner.before, owner.claim, owner.after, unsigned(owner.notified), owner.Offset);
         return;
     }
     printf("NX769J ADSP smem rc=%d reads=%u last=0x%x items=0x%x valid=0x%x slave=%u state=0x%x\n",

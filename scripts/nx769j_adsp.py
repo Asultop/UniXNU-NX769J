@@ -67,6 +67,18 @@ def check_power(nodes, dsp, ipcc):
         phandle = target.get('phandle', b'')
         return len(phandle) == 4 and phandle not in (bytes(4), b'\xff' * 4) and node.get(prop) == phandle + args
 
+    lock = nodes.get('/soc/hwlock', {})
+    tcsr = nodes.get('/soc/syscon@1f40000', {})
+    shared = nodes.get('/reserved-memory/smem_region@81d00000', {})
+    master = nodes.get('/soc/qcom,smp2p-adsp/master-kernel', {})
+    require(tcsr.get('compatible') == b'syscon\0' and
+            tcsr.get('reg') == struct.pack('>II', 0x1f40000, 0x20000) and
+            lock.get('compatible') == b'qcom,tcsr-mutex\0' and lock.get('#hwlock-cells') == struct.pack('>I', 1) and
+            linked(lock, 'syscon', tcsr, struct.pack('>II', 0, 0x1000)) and
+            linked(shared, 'hwlocks', lock, struct.pack('>I', 3)) and
+            master.get('qcom,entry-name') == b'master-kernel\0' and
+            linked(dsp, 'qcom,smem-states', master, bytes(4)) and dsp.get('qcom,smem-state-names') == b'stop\0',
+            'Unexpected SMEM mutex or AP stop entry')
     aoss = nodes.get('/soc/power-controller@c300000', {})
     require(aoss.get('compatible') == b'qcom,aoss-qmp\0' and
             aoss.get('reg') == struct.pack('>II', 0xc300000, 0x400) and

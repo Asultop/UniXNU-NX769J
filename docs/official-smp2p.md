@@ -114,3 +114,29 @@ delivery and DSP startup remain unverified on NX769J.
 At 38.549425 s in [run 35](EARLY-CDC.md#d94ap-ram-run-35), the fresh walk
 returned `unique=1 base=0x19f000 gap=376736 need=360 line=32 reads=80 err=0 ro=1`.
 Both SMP2P items remained absent through sample 12. The gap is a snapshot.
+
+## D94AP pre-start publication
+
+Set `nx769j-smp2p=1` with `nx769j-aop-link=1` on the supervised RAM
+profile. Omitting the SMP2P option keeps the original read-only mapping.
+The one SMP worker owns the AP pre-start epoch after UEFI exit. This
+profile has no other SMEM allocator or DSP startup driver. A UFS completion,
+a fresh DOWN to UP AOP transition and the empty RAM35 edge must all agree.
+An inherited open channel does not authorize publication.
+
+[Smp2pBoot](../package/battery/transport/Smp2pBoot.h) checks the full
+partition, the two GLINK headers and the four FIFO cursors. It maps
+[mutex 3](official-smem-mutex.md) before disabling preemption. It tries
+one claim from zero and verifies token 1. After checking the same layout
+under the lock, the endpoint appends 360 bytes at relative offset `0x4060`
+inside the AP/ADSP partition. The new payload starts at SMEM offset
+`0x1a3070`. The driver keeps the initial stop bit clear. It checks ownership,
+releases once and verifies the result. It rereads the complete item before
+sending client 3 signal 2. No SMEM rollback runs on uncertain delivery.
+
+Check `ADSP master rc=0 lock=0,1,0 bell=1 expected=0x1a3070`. A field
+of `ffffffff` denotes an unavailable reading. The next link sample should
+show mask `0xe` for 429, 478 and 479. A remote ready transition still
+requires the ADSP boot path. The owner never starts the DSP or sends a
+stop request. Run `python -m unittest scripts.test_nx769j_transport` to
+replay the TCSR contention, release and readback cases on the host.

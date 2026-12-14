@@ -7,7 +7,7 @@ namespace nx769j_scpq {
 // One APID per register. Width is part of the allowlist.
 enum Field : unsigned {
     Identity, State, Path, Dc, Usb, Selector, Plug, Reason, Watchdog, Command, Status0f,
-    BatifIdentity, BatifTemp, FastTimer, DcdcIdentity, DcdcRt, MiscIdentity, MiscTemp, Count
+    BatifIdentity, BatifTemp, FastTimer, DcdcIdentity, DcdcRt, IclMax, IclFinal, MiscIdentity, MiscTemp, Count
 };
 struct Register { unsigned ppid, offset, bytes; };
 constexpr Register Registers[Count] = {
@@ -21,6 +21,8 @@ constexpr Register Registers[Count] = {
     // Fast-charge timer config, DCDC real-time status and MISC temperature range.
     // See docs/official-charger-transition.md. No latched or clear registers.
     {0x726, 0x90, 1}, {0x727, 0x04, 2}, {0x727, 0x10, 1},
+    // DCDC ICLMax and ICLFinal from the firmware status block. See docs/official-input-current.md.
+    {0x727, 0x06, 1}, {0x727, 0x09, 1},
     {0x72c, 0x04, 2}, {0x72c, 0x08, 1},
 };
 constexpr uint16_t Expected = 0xa802;
@@ -34,7 +36,7 @@ struct Snapshot {
     uint8_t path, dc, usb;
     int selector = Unknown, plug = Unknown, reason = Unknown, watchdog = Unknown;
     int command = Unknown, status0f = Unknown, batifTemp = Unknown;
-    int fastTimer = Unknown, dcdcRt = Unknown, miscTemp = Unknown;
+    int fastTimer = Unknown, dcdcRt = Unknown, iclMax = Unknown, iclFinal = Unknown, miscTemp = Unknown;
 
     int plugged() const { return plug == Unknown ? Unknown : int(bool(plug & 0x20)); }
     int commandEnabled() const { return command == Unknown ? Unknown : command & 1; }
@@ -45,6 +47,9 @@ struct Snapshot {
     // Fast-charge safety timer enable and period bits. They do not indicate expiry.
     int fastTimerConfig() const { return fastTimer == Unknown ? Unknown : fastTimer & 0x0b; }
     int inputCurrentLimited() const { return dcdcRt == Unknown ? Unknown : int(bool(dcdcRt & 0x40)); }
+    // Unsigned 50 mA steps describe input limits. Actual current remains unknown.
+    int iclMaxMa() const { return iclMax == Unknown ? Unknown : iclMax * 50; }
+    int iclFinalMa() const { return iclFinal == Unknown ? Unknown : iclFinal * 50; }
     // GetTempRangeStatus takes the highest set range and fails if none is set.
     int tempRange() const {
         if (miscTemp == Unknown) return Unknown;
@@ -95,7 +100,11 @@ template<class Read> Status snapshot(Read read, Snapshot &out) {
            optional(Plug), optional(Reason), optional(Watchdog), optional(Command), optional(Status0f)};
     if (optional(BatifIdentity) == ExpectedBatif) out.batifTemp = optional(BatifTemp);
     out.fastTimer = optional(FastTimer);
-    if (optional(DcdcIdentity) == ExpectedDcdc) out.dcdcRt = optional(DcdcRt);
+    if (optional(DcdcIdentity) == ExpectedDcdc) {
+        out.dcdcRt = optional(DcdcRt);
+        out.iclMax = optional(IclMax);
+        out.iclFinal = optional(IclFinal);
+    }
     if (optional(MiscIdentity) == ExpectedMisc) out.miscTemp = optional(MiscTemp);
     return Ok;
 }
@@ -121,6 +130,8 @@ template<class Read, class Gauge> Status sample(Read read, Gauge gauge, Snapshot
     if (before.batifTemp != after.batifTemp) after.batifTemp = Unknown;
     if (before.fastTimer != after.fastTimer) after.fastTimer = Unknown;
     if (before.dcdcRt != after.dcdcRt) after.dcdcRt = Unknown;
+    if (before.iclMax != after.iclMax) after.iclMax = Unknown;
+    if (before.iclFinal != after.iclFinal) after.iclFinal = Unknown;
     if (before.miscTemp != after.miscTemp) after.miscTemp = Unknown;
     out = after;
     return Ok;

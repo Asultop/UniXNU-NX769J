@@ -387,6 +387,12 @@ def check_early_console(kernel, loader, arguments, root=None):
     split = [a for a in arguments if a.partition('=')[0] == 'nx769j-split-ro']
     stage = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-stage']
     aop = [a for a in arguments if a.partition('=')[0] == 'nx769j-aop-link']
+    smp2p = [a for a in arguments if a.partition('=')[0] == 'nx769j-smp2p']
+    if smp2p:
+        require(smp2p == ['nx769j-smp2p=1'] and aop == ['nx769j-aop-link=1'] and
+                all(marker in kernel for marker in (b'nx769j-smp2p\0', b'NX769J ADSP smp2p ',
+                                                     b'NX769J ADSP master rc=', b'NX769J ADSP master blocked')),
+                'SMP2P requires the AOP owner and the guarded AP endpoint')
     if aop:
         require(aop == ['nx769j-aop-link=1'] and stage == ['nx769j-adsp-stage=1'] and
                 all(marker in kernel for marker in (b'nx769j-aop-link\0', b'NX769J ADSP qmp result=',

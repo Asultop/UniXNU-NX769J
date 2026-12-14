@@ -218,7 +218,6 @@ reportPower()
 		sc::Snapshot power;
 		const auto status = sc::sample(readScpq, gauge, power);
 		if (status == sc::Ok) {
-			// Keep the 160-byte CDC suffix. Both watchdog timer codes are already in wcfg.
 			IOLog("NX769J SCPQ n=%u usb=%u dc=%u path=%s state=%s check=%u sel=%d raw=%02x,%02x,%02x,%04x"
 			    " plug=%d sts4=%d wcfg=%d cmd_en=%d s0f_b0=%d us=%u bt=%d ft=%d icl=%d ra=%d ts=%d\n",
 			    n, unsigned(power.usbValid()), unsigned(power.dcValid()), power.source(), power.phase(),
@@ -227,6 +226,8 @@ reportPower()
 			    power.reason, power.watchdog, power.commandEnabled(), power.status0fBit0(),
 			    unsigned(power.usbSuspended()), power.batteryTempCode(), power.fastTimerConfig(),
 			    power.inputCurrentLimited(), power.regulationActive(), power.tempRange());
+			// The numbered CDC row can already fill its 160-byte suffix. Pair by n in the raw log.
+			IOLog("NX769J SCPQ input n=%u icl_max_ma=%d icl_final_ma=%d\n", n, power.iclMaxMa(), power.iclFinalMa());
 		} else {
 			IOLog("NX769J SCPQ n=%u unavailable status=%u\n", n, unsigned(status));
 			if (status != sc::Changed) fScpqEnabled = false;

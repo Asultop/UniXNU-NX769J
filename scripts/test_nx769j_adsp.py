@@ -83,6 +83,7 @@ class AdspTests(unittest.TestCase):
                b'NX769J ADSP aoss status=3 map=1 magic=4d41494c ver=1 up=0x3f box=0x128 size=728 pending=0 peer=c0,104,0 feat=0 ch=ffff0000,ffff0000\n'
                b'NX769J ADSP smp2p unique=1 base=0x19f000 gap=8192 need=360 line=32 reads=70 err=0 ro=1\n'
                b'NX769J ADSP qmp result=0 before=0,0 after=ffff,ffff up=0xff kicks=1 polls=2 pending=0,0\n'
+               b'NX769J ADSP master rc=0 lock=0,1,0 bell=1 expected=0x1a3070\n'
                b'NX769J ADSP split status=0 image=0 program=0 files=58 hashed=56 bytes=24299936 reads=6150 calls=1900\n')
         for i in range(0, len(raw), 3):
             probe.console(raw[i:i+3])

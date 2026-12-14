@@ -53,7 +53,7 @@
         ranges;
 
         // The vendor FDT, Android handoff and UEFI reserve the same ranges.
-        // Only cmd-db and SMEM metadata are read during the D94AP survey.
+        // D94AP uses mutex 3 for the optional AP SMP2P item.
         cmd_db: cmd-db@81c60000 {
             compatible = "qcom,cmd-db";
             reg = <0 0x81c60000 0 0x20000>;
@@ -61,6 +61,7 @@
         };
         smem: smem@81d00000 {
             compatible = "qcom,smem";
+            hwlocks = <&smem_mutex 3>;
             reg = <0 0x81d00000 0 0x200000>;
             no-map;
         };
@@ -86,6 +87,15 @@
     soc {
         // ADSP proxy resources from the pineapple vendor DT and ABL handoff.
         // The AOP channel uses client 0, signal 0. DRV2 status stays read-only.
+        tcsr_smem: syscon@1f40000 {
+            compatible = "syscon";
+            reg = <0 0x1f40000 0 0x20000>;
+        };
+        smem_mutex: hwlock {
+            compatible = "qcom,tcsr-mutex";
+            syscon = <&tcsr_smem 0 0x1000>;
+            #hwlock-cells = <1>;
+        };
         ipcc: mailbox@406000 {
             compatible = "qcom,ipcc";
             reg = <0 0x406000 0 0x1000>;

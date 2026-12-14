@@ -302,6 +302,12 @@ class DiagnosticTests(unittest.TestCase):
         link = ['nx769j-aop-link=1']
         owner = staged + b'nx769j-aop-link\0NX769J ADSP qmp result=\0NX769J ADSP qmp blocked\0'
         boot.check_early_console(owner, paired, split + stage + link, root)
+        master = ['nx769j-smp2p=1']
+        smem = owner + b'nx769j-smp2p\0NX769J ADSP smp2p \0NX769J ADSP master rc=\0NX769J ADSP master blocked\0'
+        boot.check_early_console(smem, paired, split + stage + link + master, root)
+        for img, switches in ((owner, link + master), (smem, master), (smem, link + master * 2)):
+            with self.assertRaisesRegex(ValueError, 'SMP2P'):
+                boot.check_early_console(img, paired, split + stage + switches, root)
         for img, invalid in ((staged, split + stage + link), (owner, split + link), (owner, split + stage + link * 2)):
             with self.assertRaisesRegex(ValueError, 'AOP channel'):
                 boot.check_early_console(img, paired, invalid, root)

@@ -26,6 +26,21 @@ class QbgTests(unittest.TestCase):
                            check=True, timeout=30)
             subprocess.run([exe], check=True, timeout=5)
 
+    def test_input_limits_preserve_cdc_rows(self):
+        # Only the existing numbered rows are progress markers. The companion stays in the log.
+        status = ('NX769J SCPQ n=5 usb=1 dc=1 path=wireless state=TERMINATION check=1 sel=255 raw=ff,ff,ff,fffd '
+                  'plug=-1 sts4=255 wcfg=65535 cmd_en=-1 s0f_b0=-1 us=1 bt=-1 ft=11 icl=-1 ra=-1 ts=-1')
+        self.assertEqual(len(status.split(' n=5 ')[1]), 160)
+        limits = 'NX769J SCPQ input n=5 icl_max_ma=12750 icl_final_ma=12750'
+        gauge = 'NX769J QBG n=5 apid=521 ocv=48d6,46f0 pon_mv=3629,3534 ibat_raw=c07b ibat2=8000 present2=0 mode=00'
+        raw = ''.join(f'[   36.312189]: {s}\r\n{s}\n' for s in (status, limits, gauge)).encode()
+        stream = ObserverText()
+        self.assertEqual(b''.join(stream.console(raw[i:i+19]) for i in range(0, len(raw), 19)), raw)
+        self.assertEqual(list(stream.progress.events.values()), [status, gauge])
+        self.assertIsNone(stream.progress.supply_min)
+        self.assertIsNone(stream.progress.supply_low)
+        self.assertIsNone(stream.progress.supply_trip)
+
     def test_gauge_data_does_not_affect_bcl(self):
         stream = ObserverText()
         rows = [f'NX769J QBG n={n} apid=600 ocv=4e20,ffff pon_mv=3892,-1 ibat_raw=ff00 ibat2=8000 present2=0 mode=00' for n in range(1, 9)]
