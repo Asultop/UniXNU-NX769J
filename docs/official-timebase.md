@@ -48,3 +48,15 @@ fragmentation, duplicate echoes and sustained low voltage. On RAM39, the
 old `[  158.1002880]` SID7 row decodes to 158,992,433 us and 3438 mV.
 Replay accepted 29 bank rows. The independent BCL window minimum was
 3388 mV. An instantaneous bank sample need not equal a window minimum.
+
+## 24A446 pairing
+
+Changing the conversion removes one structural match required by
+`com.apple.driver.AppleARMPlatform`. In the pinned decompressed kernelcache,
+`LC_FUNCTION_STARTS` bounds the original leaf at `0xfffffff00ad4d8dc` to
+44 bytes. All 11 instructions match the RAM39 named RELEASE function after
+relocating `adrp`. The original uses `udiv` for whole seconds, `msub` for the
+remainder and another `udiv` for microseconds. It stores 64 bits through
+`x1` and 32 bits through `x2`. The [reviewed symbol](../patches/xnuprelink/fileset-d94ap-24A446-symbols.json)
+checks the original digest and selects `_absolutetime_to_microtime` by
+name in the new build. Recheck the mapping on every kernelcache change.

@@ -705,6 +705,13 @@
       "evidence": "Reads CNTVCTSS_EL0 plus the per-CPU timebase offset at [tpidr_el1+0x1b8]+0x58 with a re-read loop and returns the sum; directly precedes the matched _clock_get_system_microtime and _absolutetime_to_microtime (osfmk/arm64 rtclock). corecrypto_kext_start calls it right after the fips_mode boot-arg. The native one reads the SM8550 timer (ArmCpu native arch timer)."
     },
     {
+      "original": "0xfffffff00ad4d8dc",
+      "original_size": 44,
+      "original_sha256": "fad03cfbcf5be1084ede621235dc62c8cfe930169c80e2e563880716d993e4dc",
+      "native_symbol": "_absolutetime_to_microtime",
+      "evidence": "D94AP 24A446. Between clock_get_system_microtime and clock_get_system_nanotime, this leaf stores x0 / RTClockData[0] through x1, forms the remainder with msub and stores its quotient by RTClockData[1] through x2. The RAM39 named RELEASE function matches all 11 instructions except the relocated ADRP. The SM8650 patch changes fractional scaling and preserves both output types."
+    },
+    {
       "original": "0xfffffff00ad1e170",
       "original_size": 172,
       "original_sha256": "3acebfb55ec964c3a547fbbcca07ed5d3ffefc5091aa09c3137bce583db96dbc",
