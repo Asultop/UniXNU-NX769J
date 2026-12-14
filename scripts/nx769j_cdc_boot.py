@@ -34,7 +34,8 @@ class KernelProgress:
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
         rb'NX769J (GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
-        rb'default surface|registered|preview|source|totals|pm|client|swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
+        rb'default surface|registered|preview|phase=(?:logo|other)|sample=[1-5]|incomplete|source|totals|pm|client|'
+        rb'swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'
         rb'report=3 contacts=\d{1,2} status=0x[0-9a-f]{1,8}|report=2 mask=0x[02468ace])|'

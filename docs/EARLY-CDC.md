@@ -309,7 +309,7 @@ checks that value in `package/display/LegacyDisplayProbe.cpp`. The 20F66
 text-console patch changes it to zero, so recheck the graphics handoff
 before reusing any part of that patch.
 
-On ram11 the RAM build keeps graphics mode. With `nx769j-fb=1` and the
+The supervised RAM build keeps graphics mode. With `nx769j-fb=1` and the
 supervised boot arguments, a worker reads the published mailbox tail
 at most four times a second. It uses XNU's ISO font and the existing video
 mapping. The strip at (46,96) shows a header and ten 64-column lines. Long
@@ -317,17 +317,22 @@ lines are clipped. The worker skips preview packets and old bytes after a
 long scheduling gap. Check `cdc_busy` for lost console chunks as well as observer ring gaps.
 
 Before each full GOP copy the board blocks new panel writes and drains
-the current scanline under a spin lock. The callback
-recognizes the measured logos by CRC-32 `de86e34d` or `5d7c2c28` over the raw
-144x320 RGB565 sample, not by a time delay. A blank, different picture,
-failed copy or unavailable sample permanently stops the overlay. Keep
-`fb-diff` off, so the next frame always replaces the entire strip. The
-panic path makes a best-effort final redraw before UI handoff only.
+the current scanline under a spin lock. The callback checks the original
+144x320 grid even if the USB queue is full. Grey RGB565 samples are reduced
+to black, dim and bright (green codes 0, 1..31 and 32..63). The measured
+stencil has CRC-32 `d0ea7d82`. This recognizes all three ram11/12 variants
+without accepting an arbitrary bright rectangle. Blank, coloured, unknown
+or unavailable frames and transfer errors permanently stop the overlay.
+Keep `fb-diff` off so the next frame fully replaces the log. The panic path
+attempts a final redraw before handoff only.
 
-`panel start=0 mapped=1` reports the initial thread and geometry checks.
-`panel readback=0` is the pre-swap header check. Later numbers count logo
-redraws, not swaps shown to the user. `panel handoff` means drawing stopped.
-None proves physical panel visibility or an unlocked UI.
+`panel start=0 mapped=1` reports the thread and geometry checks. The panel
+worker reads at most 32 KiB of recent console bytes per tick, skipping USB
+image rows. `panel readback=0` is the pre-swap title check. Later values
+count logo generations. `body` counts sampled lit glyph scanlines in the
+latest text row, not characters or successful screen refreshes. `handoff`
+means drawing stopped. The [timed GOP previews](CDC-SCREENSHOT.md) precede
+the overlay; neither the mapping nor a preview proves physical visibility.
 
 After QEMU screening:
 

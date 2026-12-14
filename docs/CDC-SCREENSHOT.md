@@ -13,19 +13,40 @@ python scripts/nx769j-milestone.py out/ios27/ram08/boot.cdc
 python scripts/nx769j_gop_preview.py out/ios27/ram08/boot.cdc --out out/ios27/ram08/previews
 ```
 
-The display callback samples aligned pixels after a full CPU copy, before
-any boot text is repainted. A worker sends up to five 144x320 RGB565
-previews. Both measured logo variants share one slot. The first two
-different pictures need no delay. The last three slots require 10, 30 and
-60 seconds respectively since the previous accepted sample. The worker
-can retry a busy mailbox for up to seven sleeps of 1 ms per row. A repeat
-of the last accepted pixel array
-does not consume a slot. GOP totals continue after the last preview. `NX769J FB` carries the
-sequence, copy number, zero-based row, CRC-32 and hex pixels. The checksum
-covers three little-endian 32-bit indices followed by 144 little-endian
-16-bit pixels. The decoder removes interleaved observer ACKs, rejects
-mixed boots and corrupt rows and skips incomplete frames. It does not
-invent missing pixels or overwrite files.
+The callback timestamps CPU copies on the device with `mach_absolute_time`
+converted to microseconds. It samples odd rows and columns of the 1116x2480
+GOP after the store barrier and **before** the log redraw. The image is
+558x1240 RGB565, not a photograph of the panel. The log strip therefore
+will not appear in these PNGs. Use the [panel checks](EARLY-CDC.md#d94ap-panel-log-and-native-swipe)
+and confirm the physical screen separately.
+
+The two-slot queue accepts up to five samples. Keep the initial logo and
+the first different frame, then wait at least 2, 10 and 30 seconds from
+the preceding accepted sample. Repeated later images are retried at most
+twice a second. Capturing stops when the budget is spent. This is **not** a
+video. A gap does not demonstrate a freeze, an unchanged screen or a later
+unlock. `GOP timing` measures only the span between confirmed logo samples.
+The `other` marker may still show a fading logo. Use the last clear image
+and the first clear new image to bound a visual transition, not the CDC
+receive time, swap number, overlay handoff or duration of the host run.
+
+The worker emits the following versioned line. No extra poller, host port
+or feed channel is needed. A full queue never makes the copy path wait.
+
+```text
+NX769J FB V2 sequence copy device_us row repeats crc32 hex_payload
+```
+
+Each packet covers identical consecutive rows starting at zero-based `row`.
+A 1116-byte payload is 558 little-endian RGB565 pixels. A shorter payload
+contains LE16 run length and LE16 pixel pairs totaling 558 pixels. CRC-32
+covers little-endian `u32 sequence, u32 copy, u64 device_us, u32 row,
+u32 repeats` followed by the encoded bytes. The worker sleeps in proportion
+to packet size. It retries a busy console at most seven times per packet.
+Do not count a partial frame. Reject bad CRCs, mixed boots or versions,
+conflicting timestamps, row overlaps and non-monotonic copy order. An
+identical retransmission is harmless. The decoder still accepts untimed
+144x320 `NX769J FB` captures from earlier images and never synthesizes times.
 
 The milestone report separates transport, GOP retirement, HID registration,
 physical input and user-visible results. `cdc frames PASS` checks row integrity,

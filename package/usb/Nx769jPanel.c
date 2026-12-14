@@ -68,8 +68,10 @@ static void consume(struct nx_boot_log *log, unsigned *position)
 {
     struct nx_early_console *m = &nx769j_cdc_mailbox;
     unsigned end = __atomic_load_n(&m->head, __ATOMIC_ACQUIRE);
-    if (end - *position > 8192) {
-        *position = end - 8192;
+    // A V2 preview can publish about 20 KiB between panel refreshes.
+    // Leave half the ring to live writers and filter USB rows in nx_log_byte.
+    if (end - *position > NX_EARLY_BYTES / 2) {
+        *position = end - NX_EARLY_BYTES / 2;
         log->skip = 1;
         log->length = 0;
     }
@@ -84,7 +86,7 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
 {
     const char *title = fault ? "NX769J   XNU PANIC   |   USB CDC" :
         (ticket ? "NX769J   iOS 27   |   XNU + GOP   |   USB CDC" : "NX769J   iOS 27   |   XNU   |   USB CDC");
-    unsigned checked = 0;
+    unsigned checked = 0, body = 0;
     for (unsigned y = 0; y < NX_LOG_HEIGHT; y++) {
         unsigned row = y / 32;
         const char *text = row ? log->lines[(log->next + row - 1) % NX_LOG_ROWS] : title;
@@ -100,13 +102,20 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
                 unsigned bits = iso_font['N' * 16 + y / 2];
                 for (unsigned bit = 0; bit < 8; bit++)
                     if ((bits & (1u << bit)) && line[2 * bit] == ink) checked++;
+            } else if (row == NX_LOG_ROWS && !(y & 1)) {
+                // Verify that the newest line has actual glyphs in the GOP
+                // mapping. Never echo its potentially sensitive text to USB.
+                for (unsigned x = 0; x < NX_LOG_COLUMNS && text[x]; x++) {
+                    unsigned bits = iso_font[(unsigned char)text[x] * 16 + (y % 32) / 2];
+                    if (bits && line[x * 16 + 2 * __builtin_ctz(bits)] == ink) body++;
+                }
             }
         }
         IOSimpleLockUnlock(row_lock);
         if (!ok) return 0;
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    return checked != 0;
+    return checked ? (int)body + 1 : 0;
 }
 
 static void panel_worker(void *unused, wait_result_t result)
@@ -125,8 +134,10 @@ static void panel_worker(void *unused, wait_result_t result)
         unsigned ticket = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
         if (!(ticket & 1)) {
             consume(&logbook, &cursor);
-            if ((ticket != last_ticket || last_serial != logbook.serial) && paint(&logbook, ticket, 0)) {
-                if (ticket != last_ticket) printf("NX769J panel readback=%u lines=%u\n", ticket / 2, logbook.serial);
+            int check = (ticket != last_ticket || last_serial != logbook.serial) ? paint(&logbook, ticket, 0) : 0;
+            if (check && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == ticket) {
+                if (ticket != last_ticket) printf("NX769J panel readback=%u lines=%u body=%u\n",
+                    ticket / 2, logbook.serial, (unsigned)(check - 1));
                 last_ticket = ticket;
                 last_serial = logbook.serial;
             }

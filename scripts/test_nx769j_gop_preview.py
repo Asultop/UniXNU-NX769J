@@ -3,12 +3,15 @@ import contextlib
 import io
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
 import struct
+import tempfile
 import unittest
 import zlib
 
 from nx769j_cdc_boot import BOOT_LEASE
-from nx769j_gop_preview import HEIGHT, WIDTH, previews, rgb888
+from nx769j_gop_preview import HEIGHT, WIDTH, V2_HEIGHT, V2_WIDTH, captures, previews, rgb888
 
 
 def line(seq=1, copy=4, y=0, color=0xf800):
@@ -17,7 +20,33 @@ def line(seq=1, copy=4, y=0, color=0xf800):
     return f'\nNX769J FB {seq} {copy} {y} {crc:08x} {raw.hex()}\n'.encode()
 
 
+def timed(seq=1, copy=9, us=5_000_000_002, y=0, repeat=V2_HEIGHT, encoded=None):
+    if encoded is None:
+        encoded = struct.pack('<HH', V2_WIDTH, 0xf800)
+    crc = zlib.crc32(struct.pack('<IIQII', seq, copy, us, y, repeat) + encoded)
+    return f'\nNX769J FB V2 {seq} {copy} {us} {y} {repeat} {crc:08x} {encoded.hex()}\n'.encode()
+
+
 class PreviewTests(unittest.TestCase):
+    def test_timed_rows_grouped_runs_literals_and_ack(self):
+        literal = struct.pack('<H', 0x07e0) * V2_WIDTH
+        first = timed(repeat=1, encoded=literal)
+        tail = timed(y=1, repeat=V2_HEIGHT - 1)
+        ack = b'\r\nNX769J WD ACK 01234567\r\n'
+        frame, = captures(BOOT_LEASE + tail + first[:93] + ack + first[93:] + tail)
+        self.assertEqual((frame.width, frame.height, frame.copy, frame.us), (558, 1240, 9, 5_000_000_002))
+        self.assertEqual(frame.pixels, literal + b'\x00\xf8' * V2_WIDTH * (V2_HEIGHT - 1))
+        self.assertEqual(list(captures(BOOT_LEASE + tail, on_incomplete=lambda _: None)), [])
+
+    def test_timed_rejects_invalid_metadata_runs_or_overlap(self):
+        for bad in (timed(y=1), timed(repeat=1) + timed(), timed() + line(),
+                    timed().replace(b'5000000002', b'5000000003'), timed() + timed(us=1),
+                    timed() + timed(seq=2, copy=10, us=1), timed() + timed(seq=2, copy=9),
+                    timed(encoded=bytes(4)), timed(encoded=bytes(6)),
+                    timed(encoded=struct.pack('<HH', 559, 1)), timed(encoded=struct.pack('<HH', 557, 1))):
+            with self.assertRaises(ValueError):
+                list(captures(BOOT_LEASE + bad))
+
     def test_ack_mid_row_and_duplicates(self):
         rows = b''.join(line(y=i) for i in reversed(range(HEIGHT))) + line()
         raw = BOOT_LEASE + rows[:97] + b'\r\nNX769J WD ACK a0b1c2d3\r\n' + rows[97:]
@@ -48,6 +77,24 @@ class ObserverMilestoneTests(unittest.TestCase):
             rows = self.verdicts(BOOT_LEASE + body)
         self.assertEqual(output.getvalue(), '')
         return {name: state for name, state, detail in rows}
+
+    def test_timed_transport_does_not_prove_unlock(self):
+        rows = self.rows(timed())
+        self.assertEqual(rows['cdc frames'], 'PASS')
+        self.assertNotIn('unlock', rows)
+        self.assertEqual(self.rows(timed(repeat=9))['cdc frames'], 'PARTIAL')
+
+    def test_only_device_clocks_determine_phase_span(self):
+        start = b'[   58.12]: NX769J GOP phase=logo copy=1 us=71000000\n'
+        other = b'NX769J GOP phase=other copy=8 us=97444000 last_logo_us=84000000\n'
+        interleaved = b'NX769J panel handoff copy=8\nNX769J WD ACK ffffffff\n'
+        rows = self.verdicts(BOOT_LEASE + start * 2 + interleaved + other * 2)
+        timing, = [detail for name, state, detail in rows if name == 'GOP timing' and state == 'INFO']
+        self.assertIn('span 13000000 us', timing)
+        self.assertNotIn('GOP timing', self.rows(interleaved))
+        self.assertEqual(self.rows(start)['GOP timing'], 'PARTIAL')
+        self.assertEqual(self.rows(start + other.replace(b'84000000', b'99000000'))['GOP timing'], 'FAIL')
+        self.assertEqual(self.rows(start + other + other.replace(b'copy=8', b'copy=9'))['GOP timing'], 'PARTIAL')
 
     def test_observer_uses_embedded_frames_not_the_legacy_sidecar(self):
         frame = b''.join(line(y=y) for y in range(HEIGHT))
@@ -96,3 +143,73 @@ class ObserverMilestoneTests(unittest.TestCase):
         self.assertEqual((rows['GOP transfers'], rows['cdc frames']), ('PASS', 'PARTIAL'))
         self.assertEqual(self.rows(counters.replace(b'errors=0', b'errors=1'))['GOP transfers'], 'FAIL')
         self.assertEqual(self.rows(counters.replace(b'copies=3', b'copies=0'))['GOP transfers'], 'PARTIAL')
+
+
+CXX = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
+
+
+class WireEncoderTests(unittest.TestCase):
+    @unittest.skipUnless(CXX, 'C++ compiler required')
+    def test_kernel_encoder_against_host(self):
+        # Exercise the production sampler, two-slot queue, row codec and CRC.
+        # Stub only IOKit, the clock and output. Do not emulate a USB driver.
+        source = Path(__file__).resolve().parents[1] / 'package/display/GopPreview.cpp'
+        shim = r'''
+#include <cstdint>
+#include <cassert>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+using wait_result_t = int;
+using thread_t = int;
+const int THREAD_NULL = 0, KERN_SUCCESS = 0;
+uint64_t ticks = 5000000002000ULL;
+uint64_t mach_absolute_time() { return ticks; }
+void absolutetime_to_nanoseconds(uint64_t n, uint64_t *out) { *out = n; }
+void IOSleep(unsigned) {}
+void *IOMallocZeroData(size_t n) { return calloc(1, n); }
+void IOFreeData(void *p, size_t) { free(p); }
+bool PE_parse_boot_argn(const char *, unsigned *v, size_t) { *v = 1; return true; }
+int kernel_thread_start(void (*)(void *, int), void *, int *) { return KERN_SUCCESS; }
+void thread_deallocate(thread_t) {}
+extern "C" void nx769j_preview_status() {}
+extern "C" int nx769j_cdc_preview_row(const char *p, unsigned n) {
+    assert(n <= 96 + 558 * 4);
+    return fwrite(p, 1, n, stdout) == n;
+}
+'''
+        harness = r'''
+int main() {
+    nx769j_preview_start();
+    static uint32_t image[1116 * 2480];
+    for (unsigned x = 0; x < 1116; x++) image[1116+x] = (x & 2) ? 0xff0000 : 0x00ff00;
+    image[1116*2480-1] = 0x0000ff;
+    assert(!nx769j_preview_copy(image,1116,2480,9));
+    ticks += 12345000;
+    assert(!nx769j_preview_copy(image,1116,2480,10));
+    ticks += 3000000000ULL;
+    image[1117] = 0;
+    assert(!nx769j_preview_copy(image,1116,2480,11));
+    assert(produced == 2 && handedOff);
+    assert(send(queue->frames[0],1));
+    consumed = 1;
+    assert(!nx769j_preview_copy(image,1116,2480,12));
+    assert(produced == 3);
+    assert(send(queue->frames[1],2));
+    assert(send(queue->frames[0],3));
+    IOFreeData(queue,sizeof(Queue));
+}
+'''
+        with tempfile.TemporaryDirectory() as work:
+            unit = Path(work) / 'timed.cpp'
+            program = Path(work) / 'timed.exe'
+            unit.write_text(shim + '\n'.join(line for line in source.read_text().splitlines()
+                                             if not line.startswith('#include')) + harness, encoding='ascii')
+            subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(unit), '-o', str(program)], check=True)
+            raw = subprocess.check_output([str(program)], timeout=10)
+        frames = list(captures(BOOT_LEASE + raw))
+        self.assertEqual([(f.copy, f.us) for f in frames], [(9, 5000000002), (10, 5000012347), (12, 5003012347)])
+        expected = b'\xe0\x07\x00\xf8' * 279 + bytes(558 * 1239 * 2 - 2) + b'\x1f\x00'
+        self.assertEqual(frames[0].pixels, expected)
+        self.assertEqual(frames[1].pixels, expected)
+        self.assertEqual(frames[2].pixels, b'\0\0' + expected[2:])

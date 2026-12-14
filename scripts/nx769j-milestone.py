@@ -15,7 +15,7 @@ from pathlib import Path
 
 from nx769j_cdc_boot import EARLY_MARKER, ObserverText
 from nx769j_cdc_panic import PanicDetector
-from nx769j_gop_preview import previews
+from nx769j_gop_preview import captures
 
 HERE = Path(__file__).resolve().parent
 RING_POINTERS = re.compile(r"rptr/wptr ([0-9a-f]+)/([0-9a-f]+) shadow ([0-9a-f]+)")
@@ -140,17 +140,40 @@ def gauge_auto_verdict(text):
 def observer_frames(raw):
     partial = []
     try:
-        copies = [str(copy) for _, copy, _ in previews(raw, on_incomplete=partial.append)]
+        copies = [f'{frame.copy} {frame.width}x{frame.height}' +
+                  (f' at {frame.us} us' if frame.us is not None else ' (untimed)')
+                  for frame in captures(raw, on_incomplete=partial.append)]
     except ValueError as exc:
         return 'FAIL', str(exc)
     if not copies:
         return 'PARTIAL', '; '.join(partial) or 'no complete GOP preview captured'
-    detail = 'CRC-checked 144x320 GOP copies: ' + ', '.join(copies) + '; inspect pixels separately'
+    detail = 'CRC-checked GOP copies: ' + ', '.join(copies) + '; inspect pixels separately'
     return ('PARTIAL' if partial else 'PASS'), '; '.join([detail, *partial])
+
+
+def observer_timing(text):
+    # Only compare the copy callback's monotonic clock. USB arrival, host
+    # wall time and a stopped panel overlay are not display timers.
+    prefix = r'^(?:\[ *\d+\.\d+\]: )?NX769J GOP phase='
+    first = set(re.findall(prefix + r'logo copy=(\d{1,10}) us=(\d{1,20})\r?$', text, re.M))
+    end = set(re.findall(prefix + r'other copy=(\d{1,10}) us=(\d{1,20}) last_logo_us=(\d{1,20})\r?$', text, re.M))
+    if not first and not end:
+        return
+    if len(first) != 1 or len(end) != 1:
+        yield 'GOP timing', 'PARTIAL', 'missing or conflicting phase markers; no duration inferred'
+        return
+    initial, start = map(int, first.pop())
+    changed, other, last = map(int, end.pop())
+    if not (0 < initial < changed <= 0xffffffff and 0 < start <= last <= other < 1 << 64):
+        yield 'GOP timing', 'FAIL', 'inconsistent device copy order or timestamps'
+        return
+    yield 'GOP timing', 'INFO', (f'logo samples {start}..{last} us (span {last - start} us); '
+                                 f'first other copy {changed} at {other} us; not a lock-screen timestamp')
 
 
 def observer_hardware(text):
     """Report the D94AP hardware stages independently. Never infer user-visible actions."""
+    yield from observer_timing(text)
     totals = re.findall(r'NX769J GOP totals swaps=(\d+) refused=(\d+) copies=(\d+) retired=(\d+) '
                         r'blanks=(\d+) errors=(\d+)\b', text)
     # ram07 predates periodic totals. Do not infer any unreported counts.

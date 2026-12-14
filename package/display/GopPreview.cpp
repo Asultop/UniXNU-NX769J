@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Small post-copy previews for the supervised 24A446 RAM diagnostic image.
+// Timed post-copy previews for the supervised 24A446 RAM diagnostic image.
 // No mapping of user memory and no second USB poller. CPU1 still owns DWC3.
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -10,18 +10,24 @@ extern "C" void nx769j_preview_status(void);
 extern "C" int nx769j_cdc_preview_row(const char *, unsigned);
 
 namespace {
-constexpr unsigned width = 144, height = 320, limit = 5;
+constexpr unsigned width = 558, height = 1240, limit = 5;
 struct Preview {
+    uint64_t us;
     uint32_t copy;
     uint16_t rows[height][width];
 };
-// Do not grow the fixed D94AP __DATA interval with image buffers.
-constexpr size_t queueBytes = 2 * sizeof(Preview);
-Preview *queue;
+// Keep snapshots and encoding scratch off the kernel stack and out of the
+// fixed D94AP __DATA interval. Only the worker uses the scratch space.
+struct Queue {
+    Preview frames[2];
+    uint16_t runs[width];
+    char line[96 + width * 4];
+};
+Queue *queue;
 uint32_t enabled, produced, consumed, sampling;
-uint64_t last;
+uint64_t last, lastLogo, nextAttempt;
+bool handedOff;
 
-// CRC-32 over sequence, copy, row (three LE32s) and packed LE RGB565.
 uint32_t crc(uint32_t sum, const void *data, unsigned length) {
     const auto bytes = static_cast<const uint8_t *>(data);
     for (unsigned i = 0; i < length; i++) {
@@ -31,16 +37,53 @@ uint32_t crc(uint32_t sum, const void *data, unsigned length) {
     return sum;
 }
 
-void send(const Preview &frame, uint32_t sequence) {
+// The original 144x320 sample grid is independent of the USB resolution.
+// ram11 and ram12 have different grey edge intensities, but the same black,
+// dim and bright stencil. Reject colour and any change to that stencil.
+bool bootLogo(const volatile uint32_t *pixels) {
+    uint32_t sum = ~0u;
+    for (unsigned y = 0; y < 320; y++) {
+        auto row = pixels + ((2 * y + 1) * 2480 / 640) * 1116;
+        uint8_t mask[144];
+        for (unsigned x = 0; x < 144; x++) {
+            uint32_t p = row[(2 * x + 1) * 1116 / 288];
+            unsigned g = (p >> 10) & 63;
+            if (((p >> 19) & 31) != g / 2 || ((p >> 3) & 31) != g / 2) return false;
+            mask[x] = !g ? 0 : (g < 32 ? 1 : 2);
+        }
+        sum = crc(sum, mask, sizeof(mask));
+    }
+    return ~sum == 0xd0ea7d82u;
+}
+
+// A short row is a sequence of LE16 (length, pixel) pairs. Send literal
+// pixels when runs would take as many bytes as the original row or more.
+unsigned encode(const uint16_t *row, uint16_t *out) {
+    unsigned n = 0;
+    for (unsigned x = 0; x < width;) {
+        unsigned start = x++;
+        while (x < width && row[x] == row[start]) x++;
+        if (n + 2 >= width) return width;
+        out[n++] = (uint16_t)(x - start);
+        out[n++] = row[start];
+    }
+    return n;
+}
+
+bool send(const Preview &frame, uint32_t sequence) {
     static const char hex[] = "0123456789abcdef";
-    char line[64 + width * 4];
-    for (unsigned y = 0; y < height; y++) {
-        const uint32_t header[] = {sequence, frame.copy, y};
-        const auto pixels = reinterpret_cast<const uint8_t *>(frame.rows[y]);
-        const unsigned size = sizeof(frame.rows[y]);
+    char *line = queue->line;
+    for (unsigned y = 0; y < height;) {
+        unsigned end = y + 1;
+        while (end < height && !memcmp(frame.rows[y], frame.rows[end], sizeof(frame.rows[y]))) end++;
+        const uint32_t header[] = {sequence, frame.copy, (uint32_t)frame.us, (uint32_t)(frame.us >> 32), y, end - y};
+        unsigned words = encode(frame.rows[y], queue->runs);
+        const auto pixels = reinterpret_cast<const uint8_t *>(words == width ? frame.rows[y] : queue->runs);
+        unsigned size = words * 2;
         uint32_t sum = ~crc(crc(~0u, header, sizeof(header)), pixels, size);
-        int n = snprintf(line, 64, "\nNX769J FB %u %u %u %08x ", sequence, frame.copy, y, sum);
-        if (n < 1 || n >= 64) return;
+        int n = snprintf(line, 96, "\nNX769J FB V2 %u %u %llu %u %u %08x ", sequence, frame.copy,
+                         (unsigned long long)frame.us, y, end - y, sum);
+        if (n < 1 || n >= 96) return false;
         for (unsigned i = 0; i < size; i++) {
             line[n++] = hex[pixels[i] >> 4];
             line[n++] = hex[pixels[i] & 15];
@@ -49,12 +92,14 @@ void send(const Preview &frame, uint32_t sequence) {
         // Only this worker may retry a busy mailbox. Console and panic
         // writers never wait. Do not duplicate a successfully published row.
         for (unsigned attempt = 0; !nx769j_cdc_preview_row(line, (unsigned)n); ++attempt) {
-            if (attempt == 7) return;
+            if (attempt == 7) return false;
             IOSleep(1);
         }
         // Leave room for kernel messages, watchdog ACKs and recovery traffic.
-        IOSleep(8);
+        y = end;
+        IOSleep(1 + (unsigned)n / 80);
     }
+    return true;
 }
 
 void worker(void *, wait_result_t) {
@@ -62,11 +107,11 @@ void worker(void *, wait_result_t) {
     uint64_t start = mach_absolute_time();
     for (;;) {
         if (i < limit && __atomic_load_n(&produced, __ATOMIC_ACQUIRE) != i) {
-            send(queue[i & 1], i + 1);
+            if (!send(queue->frames[i & 1], i + 1)) printf("NX769J GOP incomplete=%u\n", i + 1);
             __atomic_store_n(&consumed, ++i, __ATOMIC_RELEASE);
             if (i == limit) {
                 // The last release publication was the producer's final access.
-                IOFreeData(queue, queueBytes);
+                IOFreeData(queue, sizeof(Queue));
                 queue = nullptr;
             }
         } else {
@@ -90,52 +135,60 @@ bool requested(const char *arg) {
 extern "C" void nx769j_preview_start(void) {
     if (!requested("nx769j-fb") || !requested("nx769j-cdc-early") || !requested("nx769j-cdc-wd")) return;
     thread_t thread = THREAD_NULL;
-    queue = static_cast<Preview *>(IOMallocZeroData(queueBytes));
+    queue = static_cast<Queue *>(IOMallocZeroData(sizeof(Queue)));
     if (!queue) return;
     if (kernel_thread_start(worker, nullptr, &thread) != KERN_SUCCESS) {
-        IOFreeData(queue, queueBytes);
+        IOFreeData(queue, sizeof(Queue));
         queue = nullptr;
         return;
     }
     thread_deallocate(thread);
     __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
-    printf("NX769J GOP preview=1 %ux%u RGB565 max=%u\n", width, height, limit);
+    printf("NX769J GOP preview=2 %ux%u RGB565 max=%u\n", width, height, limit);
 }
 
 // The copy callback runs after the component's store barrier. Do not sleep,
 // enqueue raw pointers or ever wait for a consumer on the display work loop.
-// Accept the two measured boot logos only before the first UI capture.
-// Busy, unsupported or different frames end the panel log conservatively.
+// An unknown frame stops drawing permanently. It does not establish UI state.
 extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy) {
     if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != 1116 || h != 2480 ||
         !copy || __atomic_exchange_n(&sampling, 1, __ATOMIC_ACQUIRE)) return false;
-    bool logo = false;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t us = ns / 1000;
     uint32_t index = __atomic_load_n(&produced, __ATOMIC_RELAXED);
-    uint64_t now = mach_absolute_time(), elapsed = 0;
-    absolutetime_to_nanoseconds(now - last, &elapsed);
-    // Reserve later frames for a possible UI restart. Do not repaint a
-    // previously unknown frame, even when the preview budget is exhausted.
-    constexpr uint64_t spacing[limit] = {0, 0, 10, 30, 60};
-    if (index < limit && index - __atomic_load_n(&consumed, __ATOMIC_ACQUIRE) < 2 &&
-        elapsed >= spacing[index] * 1000000000ULL) {
-        Preview &frame = queue[index & 1];
+    // Decide ownership on every boot copy even when USB has a backlog.
+    bool logo = !handedOff && bootLogo(pixels);
+    if (logo) {
+        if (!lastLogo) printf("NX769J GOP phase=logo copy=%u us=%llu\n", copy, (unsigned long long)us);
+        lastLogo = us;
+    } else if (!handedOff) {
+        handedOff = true;
+        printf("NX769J GOP phase=other copy=%u us=%llu last_logo_us=%llu\n", copy,
+               (unsigned long long)us, (unsigned long long)lastLogo);
+    }
+    // Reserve a sample for the transition and a short follow-up. Intervals
+    // are between capture instants, independent of CDC arrival time.
+    constexpr uint64_t spacing[limit] = {0, 0, 2, 10, 30};
+    if (index < limit && (!index || !logo) && us >= nextAttempt &&
+        us - last >= spacing[index] * 1000000ULL && index - __atomic_load_n(&consumed, __ATOMIC_ACQUIRE) < 2) {
+        Preview &frame = queue->frames[index & 1];
+        frame.us = us;
         frame.copy = copy;
         for (unsigned y = 0; y < height; y++) {
-            auto row = pixels + ((2 * y + 1) * h / (2 * height)) * w;
+            auto row = pixels + (2 * y + 1) * w;
             for (unsigned x = 0; x < width; x++) {
-                uint32_t bgr = row[(2 * x + 1) * w / (2 * width)];
+                uint32_t bgr = row[2 * x + 1];
                 frame.rows[y][x] = ((bgr >> 8) & 0xf800) | ((bgr >> 5) & 0x07e0) | ((bgr >> 3) & 31);
             }
         }
-        // The other slot is stable until we publish this one. Comparing
-        // pixels excludes the increasing swap number and the row CRCs.
-        bool repeated = index && !memcmp(frame.rows, queue[(index - 1) & 1].rows, sizeof(frame.rows));
-        if (index < 2) {
-            const uint32_t signature = ~crc(~0u, frame.rows, sizeof(frame.rows));
-            logo = signature == 0xde86e34du || signature == 0x5d7c2c28u;
-        }
-        if (!repeated && (!index || !logo)) {
-            last = now;
+        // Throttle repeated static UI reads. Always keep the first other
+        // sample even if the new grid missed the pixel that ended logging.
+        if (index >= 2 && !memcmp(frame.rows, queue->frames[(index - 1) & 1].rows, sizeof(frame.rows))) {
+            nextAttempt = us + 500000;
+        } else {
+            printf("NX769J GOP sample=%u copy=%u us=%llu\n", index + 1, copy, (unsigned long long)us);
+            last = us;
             if (index + 1 == limit) __atomic_store_n(&enabled, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&produced, index + 1, __ATOMIC_RELEASE);
         }
