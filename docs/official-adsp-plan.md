@@ -142,3 +142,11 @@ executed UEFI branch or demonstrate a client connection.
 | PmicGlinkDxe | `ev_71e52f5046387cbcbfaa3b2fb8c74939aa79035ec0d362ccb15f296b87300a8e` | `ev_1eb310d60d272cd04228a06c001f52848f6984c49423f7303dfb6ed7acf4913e` |
 | GlinkDxe | `ev_fc7d6a0b7a83729e1828099df06d34d6ea13d46ac7b9d8612dea2f10c834736a` | `ev_f824acb13e46a8a90e818b35e8c39994c7d70e799d5e3a0d92d2a46d0dafca81` |
 | PILDxe | `ev_cd8473dfb9d68796d1cf16bda4c28a1b489fe773be575ad7675ad3cfdb8d4d84` | `ev_4b89d6517e0a147e70db7d0e819ce2e7542b133ede1419cb45cae5df0969bb21` |
+
+## D94AP RAM33
+
+[Run 33](EARLY-CDC.md#d94ap-ram-run-33) read family 2 through the physical
+UFS driver. The split pass ended at 36.612 device seconds with `status=0`,
+58 files, 56 hashes, 24299936 bytes, 6183 sectors and 1462 callbacks.
+The firmware was never submitted. All 12 link samples had `items=0xc`,
+empty TX cursors and no RX or `slave-kernel`.

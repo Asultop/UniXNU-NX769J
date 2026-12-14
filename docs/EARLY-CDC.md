@@ -1210,3 +1210,30 @@ No panel frame was captured. The 155688-byte `hw-ram32/boot.cdc` has hash
 The host counted 22 ACKs and no panic. COM20 GO preceded a fresh COM10
 `05c6:9008` on USB 1-2.2 by 0.506 s. This was a commanded return. See
 `out/ios27/ram32/hw.log` and `hw-ram32/verified.json`.
+
+## D94AP RAM run 33
+
+On December 15, 2026 (Shanghai), `aa1a296` produced strict MH_FILESET
+`bb8f5d407db59d09615c5cfd584da9f42052edaafd22d16300ffb5ac8b008bef`
+with no missing or stubbed bindings. QEMU checked both menu entries, 857
+argument bytes and 11 image cases. The installed run 32 gave eight valid
+3537 mV readings. The host saved the complete run 32 image, wrote only
+`boot_a` and compared all 96 MiB. The readback SHA-256 was
+`7dabf24b1197eab33f5eafecdcc53d30c1db1a50f3acccf9a1c1c776cf349d69`.
+
+OS and SystemOS verified. 1 GiB RAM Data started. The [ADSP split audit](official-adsp-plan.md)
+passed on family 2. All 12 SMEM snapshots had only descriptor and TX.
+Seven CPUs reached timer and IPI masks `0x7f`. EPSS ended at 64/17/147 votes
+with zero failures. TSENS peaked at 49.4 C. All eight [charger samples](official-charger-status.md)
+showed DISABLED with `cmd_en=1`. All 46 [GPU waits](gpu-cx-eligibility.md)
+reported `supply=0`. The worker cleaned and released the 139 private pages
+and six table pages without mapping them or writing TCM.
+
+Side keys had zero events or faults in 1500 polls. Goodix recorded three
+frames with no contacts or errors in 12500 polls. SpringBoard (30) and
+backboardd (61) started. GOP still had zero opens and swaps at 96.869 s.
+The trial has no panel image. The 167350-byte `hw-ram33/boot.cdc` has SHA-256
+`332b8715b4a8ec0923bc27e15713e096c1794838faf32e46b478753cd5704c28`.
+The capture had 22 ACKs and no panic. COM20 GO preceded fresh COM10
+`05c6:9008` on USB 1-2.2 by 0.476 s. This was a commanded return. See
+`out/ios27/ram33/hw.log` and `hw-ram33/verified.json`.

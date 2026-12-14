@@ -416,6 +416,13 @@ revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "Seven XNU CPUs reached timer and IPI masks 0x7f. EPSS recorded 93/15/174 votes with no failures."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "Seven CPUs reached timer and IPI masks 0x7f. The final EPSS counts were 64/17/147 with zero failures."
+
 [[area]]
 id = "memory"
 status = "implemented"
@@ -492,6 +499,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "The 139 private pages and six page tables passed the 64-byte cache line check and were released with mapped=0."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "GMU staged 139 backing pages and six page table pages. The allocation was cleaned and released with mapped=0."
 
 [[area]]
 id = "storage"
@@ -705,6 +719,13 @@ revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "OS and SystemOS verified. RAM Data started. The modem reader identified family 2 and 55 ADSP loads in 18 sector reads."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "OS and SystemOS verified and RAM Data started. The family 2 split audit passed for 58 files and 56 hashes in 6183 sector reads."
+
 [[area]]
 id = "display"
 status = "implemented"
@@ -901,6 +922,13 @@ revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "SpringBoard and backboardd started. GOP still had zero opens and swaps at 96.766 seconds. No preview was captured."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "SpringBoard and backboardd started. GOP still showed zero opens and swaps at 96.869 s. No panel image was captured."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1083,6 +1111,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "The side keys had 1500 polls without faults or events. Goodix had two frames in 12500 polls with zero contacts or errors."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "1500 key polls had no events or faults. Goodix reported three frames and no contacts or errors in 12500 polls."
 
 [[area]]
 id = "gpu"
@@ -1294,6 +1329,13 @@ revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "The GMU plan, three TCM extents and cache clean passed. CX was skipped after 12 reports. GPU command execution remains untested."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "All 46 blocked rows show supply=0 with stale=0 and no failed domains or sensors. CX was skipped after 12 reports."
+
 [[area]]
 id = "network"
 status = "planned"
@@ -1488,6 +1530,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "USB and plug stayed asserted while all eight samples showed DISABLED, sts4=5 and wcfg=8065. QBG slot two was absent (8000) with mode 00. TSENS peaked at 45.1 C."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "All 12 ADSP samples lacked RX and slave-kernel. All eight SCPQ samples had USB, DISABLED and cmd_en=1. SID7 reported 3487 or 3537 mV. Peak temperature was 49.4 C."
 
 [[area]]
 id = "packaging"
@@ -1949,6 +1998,13 @@ revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "QEMU passed both menu paths, 839 argument bytes and 11 cases. The complete 96 MiB boot_a readback matched RAM32."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "QEMU checked 857 argument bytes, both menu choices and 11 image cases. Full 96 MiB boot_a readback matched RAM33."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2297,3 +2353,10 @@ reference = "docs/EARLY-CDC.md"
 revision = "44e6d277093efadcfeff11732b4f63b396842189"
 command = "Compare out/ios27/ram32/hw.log with hw-ram32/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 32."
 result = "The 155688-byte stream had 22 ACKs and no captured panic. A fresh COM10 appeared on USB 1-2.2 0.506 s after GO."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "aa1a2968cb7cb73efdbd6d2e8b0b0d9949c2b89a"
+command = "Compare out/ios27/ram33/hw.log with hw-ram33/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 33."
+result = "The 167350-byte CDC capture had 22 ACKs and no captured panic. COM10 on USB 1-2.2 reappeared 0.476 s after GO."

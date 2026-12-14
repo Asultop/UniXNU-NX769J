@@ -150,3 +150,11 @@ at `31ac8/320b8` through `8aec0-8aef0` to `PmScpqChgr_SetBarkBiteWdCfg`
   (`712b4/72364`, `6f374/70424`). Neither path supplies a passive expiry
   indication for the observed transition. A named status consumer or an
   independently timed expiry with matched status samples is still missing.
+
+## D94AP RAM33
+
+[Run 33](EARLY-CDC.md#d94ap-ram-run-33) returned `cmd_en=1`, `sts4=5`,
+`bark_code=31` and `bite_code=0` in all eight DISABLED samples with USB
+and plug asserted. Sample 7 had `s0f_b0=0` while the other seven had 1.
+The command remained asserted throughout the sampled interval. Neither
+the timer encoding nor the change at `0f` proves a timeout.

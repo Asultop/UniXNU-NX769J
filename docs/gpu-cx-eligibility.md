@@ -114,3 +114,11 @@ They cannot establish hardware readiness. Run them from the repository root.
 ```sh
 python -B -m unittest discover -s scripts -p test_armcpu_observer.py -v
 ```
+
+## D94AP RAM33
+
+[Run 33](EARLY-CDC.md#d94ap-ram-run-33) deferred first on SMP and then on
+OPP. The 46 blocked rows all had `map=1 supply=0 good=0 trip=0 stale=0`
+and empty failed domain and sensor masks. Two rows reported 3487 mV and
+44 reported 3537 mV. The worker skipped CX after 12 reports. No SMMU
+survey or hardware command ran.
