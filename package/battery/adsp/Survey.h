@@ -6,32 +6,59 @@
 namespace nx769j_power {
 constexpr uint64_t SmemBase = 0x81d00000;
 constexpr uint32_t SmemSize = 0x200000;
-// Stock QcomChargerDxeLA publishes a 32-byte global record. A snapshot
+// QcomChargerDxeLA can publish a 32-byte global record. A snapshot
 // cannot establish present charging state or authorize a frequency change.
 struct BootBattery {
+    static constexpr uint32_t MaxReads = 2048;
     int mv[3], soc[3];
+    uint32_t globalOffset;
+    HoujiSmemWalk headers;
+    const char *reason;
+
+    int fail(int rc, const char *detail) {
+        switch (rc) {
+        case HoujiSmemNoTable: reason = "toc-invalid"; break;
+        case HoujiSmemReadFailed: reason = "read-failed"; break;
+        case HoujiSmemChanged: reason = "smem-changed"; break;
+        case HoujiSmemBudget: reason = "read-budget"; break;
+        default: reason = detail; break;
+        }
+        return rc;
+    }
 
     int scan(HoujiSmemReader &r) {
         *this = {};
+        if (r.limit > MaxReads) r.limit = MaxReads;
         HoujiSmemPart part = {};
         constexpr uint16_t global = 0xfffe; // QCOM_SMEM_HOST_GLOBAL in sheng
         int rc = houji_smem_partition_ro(&r, global, global, &part);
-        if (rc) return rc;
+        if (rc) return fail(rc, rc == HoujiSmemMissing ? "global-missing" : "global-invalid");
+        globalOffset = part.offset;
         uint32_t off, size;
-        rc = houji_smem_item_ro(&r, &part, 81, &off, &size);
-        if (rc) return rc;
-        if (size != 32) return HoujiSmemInvalid;
-        uint32_t words[7]; // Leave the reserved word untouched.
-        for (unsigned i = 0; i < 7; ++i)
-            if (!houji_smem_read(&r, off + 4 * i, words + i)) return r.error;
-        if (words[0] != 1) return HoujiSmemInvalid;
-        for (unsigned i = 0; i < 7; ++i) {
-            uint32_t again;
-            if (!houji_smem_read(&r, off + 4 * i, &again)) return r.error;
-            if (again != words[i]) return HoujiSmemChanged;
+        rc = houji_smem_walk_ro(&r, &part, 81, &off, &size, &headers);
+        if (rc == HoujiSmemMissing) {
+            // A concurrent allocation must not look like a missing boot record.
+            rc = houji_smem_same_header(&r, &part);
+            if (!rc) return fail(HoujiSmemMissing, "item81-missing");
+        }
+        if (rc) return fail(rc, "items-invalid");
+        if (size != 32) return fail(HoujiSmemInvalid, "item81-size");
+        uint32_t words[7]; // Word 7 is not a measurement.
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < 7; ++i) {
+                uint32_t word;
+                if (!houji_smem_read(&r, off + 4 * i, &word)) return fail(r.error, "item81-read");
+                if (pass && word != words[i]) return fail(HoujiSmemChanged, "item81-changed");
+                if (!i && word != 1) return fail(HoujiSmemInvalid, "item81-version");
+                words[i] = word;
+            }
         }
         rc = houji_smem_same_header(&r, &part);
-        if (rc) return rc;
+        if (rc) return fail(rc, "global-invalid");
+        bool any = false;
+        for (unsigned i = 1; i < 7; i += 2)
+            if (words[i] && words[i] <= 12000) any = true;
+        if (!any) return fail(HoujiSmemMissing, "item81-no-voltage");
         for (unsigned i = 0; i < 3; ++i) {
             uint32_t v = words[1 + 2 * i], q = words[2 + 2 * i];
             mv[i] = v > 0 && v <= 12000 ? int(v) : -1;

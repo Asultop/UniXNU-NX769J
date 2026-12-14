@@ -29,11 +29,13 @@ extern "C" void nx769j_adsp_survey(void) {
            survey.sizes[0], survey.sizes[1], survey.sizes[2], survey.sizes[3], survey.sizes[4]);
     // Separate budget and result. The global table can be absent even when
     // the private AP/ADSP descriptor is present.
-    HoujiSmemReader global = {readWord, base, SmemSize, 0, 2048, 0, 0};
+    HoujiSmemReader global = {readWord, base, SmemSize, 0, BootBattery::MaxReads, 0, 0};
     BootBattery battery = {};
     const int status = base ? battery.scan(global) : HoujiSmemReadFailed;
     if (status)
-        printf("NX769J BAT boot rc=%d reads=%u\n", status, global.reads);
+        printf("NX769J BAT boot rc=%d reads=%u reason=%s global=0x%x uncached=%u cached=%u last=0x%x\n",
+               status, global.reads, base ? battery.reason : "map-failed", battery.globalOffset,
+               battery.headers.uncached, battery.headers.cached, global.last_offset);
     else
         printf("NX769J BAT boot rc=0 reads=%u mv=%d,%d,%d soc=%d,%d,%d\n", global.reads,
                battery.mv[0], battery.mv[1], battery.mv[2], battery.soc[0], battery.soc[1], battery.soc[2]);

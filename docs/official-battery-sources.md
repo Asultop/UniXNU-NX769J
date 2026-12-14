@@ -111,7 +111,40 @@ Q's `ChargerPlatform_SaveChargeInfoToSmem` (`160b8`) looks up item **81**
 version 1 and both SBL fields to −1 on allocation. The 32-bit mV/SOC pairs
 are SBL entry `+04/+08`, UEFI entry `+0c/+10` and UEFI exit `+14/+18`
 (`3c18–3cc8`, strings `16153, 161b2`). Both UEFI SOC fields can also be
-−1 (`35e0–3608`, `36a8–36c0`). No continuous producer is established.
+−1 (`35e0–3608`, `36a8–36c0`). Q also copies a flag at `+1c` (`3c44–3c48`).
+
+**Saving is conditional.** In both packages, Q's `TakeAction` dispatch
+(`34fc–3528`, table `14e70`) reaches the two direct save calls for actions
+3 and 14 (`3728, 38d0`). Q can select 3 when charger firmware loading is
+unnecessary (`2514–2564`). On the first query, `QcomChargerApp` (inner FFS
+`378658`) branches to cleanup for 3 or 9 (PE `1a1c–1ae0, 20f8–2174`),
+skipping `TakeAction` (protocol `+28` at `1e44–1e58`). A later action 3 can
+reach the save. The earlier `out/power-on/trial5/before-abl.log:326`
+records the load decision. RAM28 has no trace of the action taken.
+
+### RAM28 read count
+
+Both `xbl_config.img` trees in O and H specify SMEM v12, TOC v1 and 12
+nonempty private partitions under `/sw/smem`. XBL (`636fc–6373c, 63830–639e8`)
+builds 15 TOC entries including the TOC itself, global at index 13 (offset
+`1000`, size `b2000`) and a reserved entry. Q maps hosts `fffe/fffe` to
+the global heap and walks uncached then cached allocations (`7e94–7ec0`,
+`8150–82bc, 8544–8584`). Both `SmemDxe` payloads check the same host pair
+and item canary (inner FFS `3505e8`, PE `320c–3228, 3040–304c`). The layout
+matches `QcomSmem.c` in `3rds/UniXNU-sheng/package/` and
+[houji-lonzzi](official-adsp.md#d94ap-survey).
+
+`D:/UniXNU-NX769J/24A446/hw-ram28/console.log:461–466` shows the private
+AP/ADSP scan ending at `19f010` as expected, then `BAT boot rc=-2 reads=76`.
+The saved `ram28/development.macho` requests the global pair and item 81
+(`bd6194–bd61cc`). With that layout the original reader (`cfc15ed`) takes
+18 reads for a missing global partition. Reaching the global item list takes 31
+(3 TOC words, 14 host pairs, 3 entry fields, two 5-word partition checks
+and one count recheck). **76 = 31 + 15 × 3** fits 15 item headers without
+item 81. A synthetic replay reproduced these counts. RAM28 lacks a raw
+SMEM dump. The cache split and the reason for the absence remain unknown.
+
+### Survey results
 
 `3rds/nx789j-hakios-ios26/dualboot/uefi/BootManagerLib/` uses the same
 layout in `DualBootHandoff.h:172–182` and a UEFI lookup in
@@ -119,8 +152,17 @@ layout in `DualBootHandoff.h:172–182` and a UEFI lookup in
 ([board DTS](../dts/nx769j.dts), lines 62–66). The [RAM survey](../package/battery/adsp/Survey.cpp)
 checks global host pair `fffe/fffe` independently of AP/ADSP items 443,
 429 and 478–480. [BootBattery](../package/battery/adsp/Survey.h) allows
-2048 word reads. It requires version 1, size 32, two matching reads of
-words 0 through 6 and a stable partition header. Word 7 stays unread.
+2048 aligned word reads, including the final 5-word partition recheck
+on an item miss. A replay of the 15-header miss now takes 81 reads.
+The failure line includes SMEM-relative `global` and `last` offsets and
+validated `uncached` and `cached` header counts. For `rc=-2`, `reason`
+distinguishes `global-missing`, `item81-missing` and `item81-no-voltage`.
+No fallback searches other partitions or addresses.
+
+Success requires version 1, size 32, two matching reads of words 0 through
+6, a stable partition header and at least one voltage in 1–12000 mV.
+Word 7 stays unread. SOC must be in 0–100% and have a valid voltage at the
+same stage. The voltage filter is a sanity check only.
 `NX769J BAT boot rc=0` reports SBL entry, UEFI entry and UEFI exit in
 order. A missing or implausible value is `-1`. A nonzero return code
 means no snapshot. Confirm presence and retention on the handset before

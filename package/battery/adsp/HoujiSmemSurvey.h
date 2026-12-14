@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Read-only SMEM metadata walker. Layout follows pinned QcomSmem.c; unrelated
+/* Adapted from UniXNU-houji-lonzzi 99beb10. See docs/official-adsp.md.
+ * Read-only SMEM metadata walker. Layout follows pinned QcomSmem.c; unrelated
  * partition bodies and item payloads are never read. No allocation or writes. */
 #ifndef HOUJI_SMEM_SURVEY_H
 #define HOUJI_SMEM_SURVEY_H
@@ -18,6 +19,9 @@ typedef struct {
 typedef struct {
     uint32_t offset, size, hosts, cacheline, uncached, cached;
 } HoujiSmemPart;
+typedef struct {
+    uint32_t uncached, cached; /* Validated item headers, including a match. */
+} HoujiSmemWalk;
 
 static int houji_smem_read(HoujiSmemReader *r,uint32_t offset,uint32_t *value) {
     if(r->error)return 0;
@@ -63,15 +67,18 @@ static int houji_smem_partition_ro(HoujiSmemReader *r,uint16_t host,uint16_t rem
         if(again!=count)return HoujiSmemChanged;
         *out=p;return HoujiSmemOk;
     }
-    return HoujiSmemMissing;
+    uint32_t again;
+    if(!houji_smem_read(r,toc+8,&again))return r->error;
+    return again==count?HoujiSmemMissing:HoujiSmemChanged;
 }
 static int houji_smem_same_header(HoujiSmemReader *r,const HoujiSmemPart *p) {
     HoujiSmemPart now=*p;int rc=houji_smem_part_header(r,&now);
     if(rc)return rc;
     return now.uncached==p->uncached&&now.cached==p->cached?HoujiSmemOk:HoujiSmemChanged;
 }
-static int houji_smem_item_ro(HoujiSmemReader *r,const HoujiSmemPart *p,uint16_t item,
-                              uint32_t *offset,uint32_t *size) {
+static int houji_smem_walk_ro(HoujiSmemReader *r,const HoujiSmemPart *p,uint16_t item,
+                              uint32_t *offset,uint32_t *size,HoujiSmemWalk *walk) {
+    if(walk)walk->uncached=walk->cached=0;
     if(!r||!p||!offset||!size||r->size<0x1000||p->offset>r->size-0x1000||
        p->size>r->size-0x1000-p->offset||p->size<64||(p->offset&7)||
        p->uncached<32||p->uncached>p->cached||p->cached>p->size||
@@ -85,7 +92,8 @@ static int houji_smem_item_ro(HoujiSmemReader *r,const HoujiSmemPart *p,uint16_t
            !houji_smem_read(r,p->offset+at+8,&pads))return r->error;
         uint32_t pad_header=pads>>16,pad_data=pads&0xffff;
         uint64_t end=(uint64_t)at+16+pad_header+bytes;
-        if((tag&0xffff)!=0xa5a5||pad_data>bytes||end>p->uncached||(end&7))return HoujiSmemInvalid;
+        if((tag&0xffff)!=0xa5a5||pad_data>=bytes||end>p->uncached||(end&7))return HoujiSmemInvalid;
+        if(walk)walk->uncached++;
         if((tag>>16)==item) {
             uint32_t data=p->offset+at+16+pad_header;
             if(data&3)return HoujiSmemInvalid;
@@ -96,21 +104,28 @@ static int houji_smem_item_ro(HoujiSmemReader *r,const HoujiSmemPart *p,uint16_t
     }
     uint32_t header=(16+p->cacheline-1)&~(p->cacheline-1);
     if(header>p->size)return HoujiSmemInvalid;
-    at=p->size-header;
+    /* Consume whole cached slots down to the free mark. A partial header
+     * at the bottom of the list indicates corrupt metadata. */
+    at=p->size;
     while(at>p->cached) {
         uint32_t tag,bytes,pads;
-        if((at&3)||p->size-at<16)return HoujiSmemInvalid;
+        if((at&3)||at-p->cached<=header)return HoujiSmemInvalid;
+        at-=header;
         if(!houji_smem_read(r,p->offset+at,&tag)||!houji_smem_read(r,p->offset+at+4,&bytes)||
            !houji_smem_read(r,p->offset+at+8,&pads))return r->error;
-        if((tag&0xffff)!=0xa5a5||bytes>at-p->cached||(pads&0xffff)>bytes)return HoujiSmemInvalid;
+        if((tag&0xffff)!=0xa5a5||bytes>at-p->cached||(pads&0xffff)>=bytes||(bytes&3)||
+           ((pads>>16)&&(pads>>16)!=header-16))return HoujiSmemInvalid;
+        if(walk)walk->cached++;
+        at-=bytes;
         if((tag>>16)==item) {
-            if((at-bytes)&3)return HoujiSmemInvalid;
             rc=houji_smem_same_header(r,p);if(rc)return rc;
-            *offset=p->offset+at-bytes;*size=bytes-(pads&0xffff);return HoujiSmemOk;
+            *offset=p->offset+at;*size=bytes-(pads&0xffff);return HoujiSmemOk;
         }
-        if((uint64_t)bytes+header>at)return HoujiSmemInvalid;
-        at-=bytes+header;
     }
     return HoujiSmemMissing;
+}
+static int houji_smem_item_ro(HoujiSmemReader *r,const HoujiSmemPart *p,uint16_t item,
+                              uint32_t *offset,uint32_t *size) {
+    return houji_smem_walk_ro(r,p,item,offset,size,0);
 }
 #endif
