@@ -7,7 +7,8 @@ namespace nx769j_scpq {
 // One APID per register. Width is part of the allowlist.
 enum Field : unsigned {
     Identity, State, Path, Dc, Usb, Selector, Plug, Reason, Watchdog, Command, Status0f,
-    BatifIdentity, BatifTemp, FastTimer, DcdcIdentity, DcdcRt, IclMax, IclFinal, MiscIdentity, MiscTemp, Count
+    BatifIdentity, BatifTemp, BatifRt, FastTimer, DcdcIdentity, DcdcRt, IclMax, IclFinal,
+    MiscIdentity, MiscTemp, Count
 };
 struct Register { unsigned ppid, offset, bytes; };
 constexpr Register Registers[Count] = {
@@ -18,6 +19,8 @@ constexpr Register Registers[Count] = {
     {0x726, 0x46, 1}, {0x726, 0x0f, 1},
     // Optional BATIF identity and temperature flags. See docs/official-charger-inhibit.md.
     {0x728, 0x04, 2}, {0x728, 0x0d, 1},
+    // BATIF real-time status only. See docs/official-charge-inhibit.md.
+    {0x728, 0x10, 1},
     // Fast-charge timer config, DCDC real-time status and MISC temperature range.
     // See docs/official-charger-transition.md. No latched or clear registers.
     {0x726, 0x90, 1}, {0x727, 0x04, 2}, {0x727, 0x10, 1},
@@ -35,7 +38,7 @@ struct Snapshot {
     uint16_t state;
     uint8_t path, dc, usb;
     int selector = Unknown, plug = Unknown, reason = Unknown, watchdog = Unknown;
-    int command = Unknown, status0f = Unknown, batifTemp = Unknown;
+    int command = Unknown, status0f = Unknown, batifTemp = Unknown, batifRt = Unknown;
     int fastTimer = Unknown, dcdcRt = Unknown, iclMax = Unknown, iclFinal = Unknown, miscTemp = Unknown;
 
     int plugged() const { return plug == Unknown ? Unknown : int(bool(plug & 0x20)); }
@@ -62,6 +65,8 @@ struct Snapshot {
     bool usbSuspended() const { return path & 0x08; }
     bool dcValid() const { return dc & 1; }
     bool recheck() const { return state & 0x1000; }
+    // The external gauge path treats a clear BATIF bit 1 as battery present.
+    int batteryMissing() const { return batifRt == Unknown ? Unknown : int(bool(batifRt & 0x02)); }
     // Follow the firmware priority for simultaneous flags. The QBG thermal
     // check tests codes 1 and 2 for battery zero in JEITA modes 1 and 2.
     int batteryTempCode() const {
@@ -98,7 +103,10 @@ template<class Read> Status snapshot(Read read, Snapshot &out) {
     };
     out = {state, uint8_t(path), uint8_t(dc), uint8_t(usb), optional(Selector),
            optional(Plug), optional(Reason), optional(Watchdog), optional(Command), optional(Status0f)};
-    if (optional(BatifIdentity) == ExpectedBatif) out.batifTemp = optional(BatifTemp);
+    if (optional(BatifIdentity) == ExpectedBatif) {
+        out.batifTemp = optional(BatifTemp);
+        out.batifRt = optional(BatifRt);
+    }
     out.fastTimer = optional(FastTimer);
     if (optional(DcdcIdentity) == ExpectedDcdc) {
         out.dcdcRt = optional(DcdcRt);
@@ -128,6 +136,7 @@ template<class Read, class Gauge> Status sample(Read read, Gauge gauge, Snapshot
     if (before.command != after.command) after.command = Unknown;
     if (before.status0f != after.status0f) after.status0f = Unknown;
     if (before.batifTemp != after.batifTemp) after.batifTemp = Unknown;
+    if (before.batifRt != after.batifRt) after.batifRt = Unknown;
     if (before.fastTimer != after.fastTimer) after.fastTimer = Unknown;
     if (before.dcdcRt != after.dcdcRt) after.dcdcRt = Unknown;
     if (before.iclMax != after.iclMax) after.iclMax = Unknown;

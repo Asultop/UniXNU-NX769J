@@ -10,6 +10,9 @@
 // rpmh "ok", Berlin handshake ok, version block "BERLIN" / patch 9916R.
 #include "GoodixBus.h"
 #include "../battery/adsp/CmdDb.h"
+#ifdef NX769J_HID_27
+#include "../battery/adsp/Drv2.h"
+#endif
 #include <mach/vm_prot.h>
 
 #include <stdarg.h>
@@ -184,7 +187,16 @@ void chip_reset_pulse()
 bool avdd_on()
 {
 	uint32_t res = cmd_db_ldob14();
+#ifdef NX769J_HID_27
+	using namespace nx769j_power;
+	if (!res || !appsDrv2.acquire(Drv2::Touch)) return false;
+	const bool ok = rpmh_vote_ldo(res);
+	// An unconfirmed LDO command must never be recycled by the DSP worker.
+	if (ok) appsDrv2.release(Drv2::Touch);
+	return ok;
+#else
 	return res && rpmh_vote_ldo(res);
+#endif
 }
 
 void spi_read(uint32_t addr, uint8_t *buf, size_t len)

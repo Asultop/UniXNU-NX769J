@@ -3,7 +3,7 @@
 #include <mach/vm_prot.h>
 #include "Survey.h"
 #include <pexpert/pexpert.h>
-#include "AopLink.h"
+#include "ProxyBus.h"
 #include "../transport/Smp2pBoot.h"
 #include <kern/cpu_data.h>
 #include <mach/mach_time.h>
@@ -11,11 +11,15 @@
 
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 extern "C" void nx769j_adsp_survey(void);
+// Same declaration as MACH_KERNEL_PRIVATE mach/arm/vm_param.h. The
+// driver compile record does not expose the private pmap declarations.
+extern "C" unsigned long gPhysBase, gPhysSize;
 
 namespace {
 using namespace nx769j_power;
-// The UFS worker owns the staging buffers. It passes only the completed
-// result to the SMP worker. The result cannot act as a PAS or GLINK lease.
+BootGrant grant{};
+volatile uint32_t *base;
+Resource cx{}, mx{}, xo{};
 unsigned pairVerified;
 struct AopBus {
     volatile uint32_t *ram, *ipcc, *mutex;
@@ -38,6 +42,14 @@ struct AopBus {
         __asm__ volatile("dsb sy" ::: "memory");
         ipcc[AopLink::Send / 4] = message;
         __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void writeBox(unsigned at, uint32_t value) const {
+        ram[at / 4] = value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void messageKick() {
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        ring(AopLink::AopQmp);
     }
     void kick() {
         clock_interval_to_deadline(100, kMillisecondScale, &deadline);
@@ -72,11 +84,73 @@ struct AopBus {
         return mach_absolute_time() < deadline;
     }
 };
+AopBus bus{};
+static bool requestedProxy() {
+    uint32_t opt = 0;
+    return PE_parse_boot_argn("nx769j-adsp-proxy", &opt, sizeof(opt)) && opt == 1 &&
+           PE_parse_boot_argn("nx769j-smp2p", &opt, sizeof(opt)) && opt == 1 &&
+           PE_parse_boot_argn("nx769j-bcl", &opt, sizeof(opt)) && opt == 1;
+}
+static bool loadMessage(AdspLoadState &load, bool on) {
+    const auto result = load.send(bus, on);
+    printf("NX769J ADSP load on=%u rc=%u phase=%u polls=%u kicks=%u pending=%u\n",
+           unsigned(on), unsigned(result), unsigned(load.phase), load.polls, load.kicks, load.pending);
+    return result == AdspLoadState::Ack;
+}
+static void proxyPass() {
+    if (!Smp2pBoot<AopBus>::published(bus, base)) {
+        printf("NX769J ADSP grant changed=1\n");
+        return;
+    }
+    static RailBus rsc{};
+    static AdspRails<RailBus> rails(rsc);
+    rsc.regs = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
+        AppsRsc::Base, AppsRsc::Size, VM_PROT_READ | VM_PROT_WRITE));
+    if (!rsc.regs || !Smp2pBoot<AopBus>::published(bus, base)) return;
+    AdspVotes prior{};
+    const auto read = rails.snapshot(prior);
+    printf("NX769J ADSP votes rc=%u cx=%x mx=%x xo=%x held=%u cmds=%u last=%x status=%x resp=%x\n",
+           unsigned(read), prior.cx, prior.mx, prior.xo, unsigned(rails.held()), rsc.triggers,
+           rsc.command, rsc.status, rsc.response);
+    if (read != AdspRailResult::Ok || !Smp2pBoot<AopBus>::published(bus, base)) return;
+    probePas();
+    if (!Smp2pBoot<AopBus>::published(bus, base)) return;
+    AdspLoadState load{};
+    if (!loadMessage(load, true)) return;
+    if (!Smp2pBoot<AopBus>::published(bus, base)) return;
+    // A matched on/off transaction does not launch a processor. Only
+    // exercise active votes if the independent EPSS worker grants power.
+    const unsigned clear = nx769j_adsp_power_ready();
+    if (clear) {
+        const auto rc = rails.activate(cx, mx, xo);
+        const auto release = rails.rollback();
+        printf("NX769J ADSP rails rc=%u release=%u held=%u cmds=%u\n",
+               unsigned(rc), unsigned(release), unsigned(rails.held()), rsc.triggers);
+        if (rails.held() || release != AdspRailResult::Ok) return;
+    } else printf("NX769J ADSP rails deferred supply=0\n");
+    if (Smp2pBoot<AopBus>::published(bus, base)) loadMessage(load, false);
+}
 } // namespace
 
-extern "C" void nx769j_adsp_pair_verified(void);
-extern "C" void nx769j_adsp_pair_verified(void) {
+extern "C" unsigned nx769j_adsp_pair_verified(const nx769j_power::FirmwarePair *pair) {
+    if (!requestedProxy()) {
+        __atomic_store_n(&pairVerified, 1u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    static AdspBoot boot{};
+    const bool valid = pair && boot.inspect(*pair, gPhysBase, gPhysSize);
+    printf("NX769J ADSP grant valid=%u ram=%llx,%llx mdt64=%u,%u\n", unsigned(valid),
+           (unsigned long long)gPhysBase, (unsigned long long)gPhysSize,
+           unsigned(pair && pair->dtb.physical > UINT32_MAX), unsigned(pair && pair->dsp.physical > UINT32_MAX));
+    if (!valid || !grant.offer()) return 0;
     __atomic_store_n(&pairVerified, 1u, __ATOMIC_RELEASE);
+    uint64_t deadline;
+    clock_interval_to_deadline(18000, kMillisecondScale, &deadline);
+    while (grant.state() == BootGrant::Waiting && mach_absolute_time() < deadline) IOSleep(10);
+    grant.cancel();
+    if (grant.take()) proxyPass();
+    else printf("NX769J ADSP grant expired=1\n");
+    return 0;
 }
 
 // The SMP worker owns this state. Reuse one mapping and check for late
@@ -84,12 +158,10 @@ extern "C" void nx769j_adsp_pair_verified(void) {
 extern "C" void nx769j_adsp_survey(void) {
     using namespace nx769j_power;
     static unsigned samples;
-    static AopBus bus;
     static Aoss initial;
     static bool pending;
     static Smp2p link;
-    static volatile uint32_t *base;
-    static bool master;
+    static bool master, published;
     if (samples >= 12) return;
     if (++samples == 1) {
         uint32_t opt = 0;
@@ -119,7 +191,13 @@ extern "C" void nx769j_adsp_survey(void) {
         lastLayout = layout;
     }
     if (samples != 1) {
-        if (!pending) return;
+        if (!pending) {
+            // EPSS starts after endpoint publication. Wait for its normal
+            // eight-sample clearance, then fall back to the no-raise pass.
+            if (grant.state() == BootGrant::Waiting && published &&
+                (nx769j_adsp_power_ready() || samples >= 4)) grant.grant();
+            return;
+        }
         if (!__atomic_load_n(&pairVerified, __ATOMIC_ACQUIRE)) {
             if (samples == 12) printf("NX769J ADSP qmp blocked stage=0\n");
             return;
@@ -152,6 +230,7 @@ extern "C" void nx769j_adsp_survey(void) {
         }
         Smp2pBoot<AopBus> owner(bus, base);
         const auto rcMaster = owner.publish();
+        published = rcMaster == Smp2pEndpoint::Result::Ok && owner.notified;
         printf("NX769J ADSP master rc=%u lock=%x,%x,%x bell=%u expected=0x%x\n",
                unsigned(rcMaster), owner.before, owner.claim, owner.after, unsigned(owner.notified), owner.Offset);
         return;
@@ -174,7 +253,6 @@ extern "C" void nx769j_adsp_survey(void) {
                battery.mv[0], battery.mv[1], battery.mv[2], battery.soc[0], battery.soc[1], battery.soc[2]);
     auto db = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(CmdDbBase, CmdDbSize, VM_PROT_READ));
     CmdDb words = {db, 0};
-    Resource cx = {}, mx = {}, xo = {};
     const bool ok = words.find("lcx.lvl\0", 3, cx) && words.find("lmx.lvl\0", 3, mx) &&
                     words.find("xo.lvl\0\0", 3, xo);
     printf("NX769J ADSP cmd-db ok=%u reads=%u lcx=%u lmx=%u xo=%u\n",

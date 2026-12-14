@@ -8,6 +8,7 @@
 #define NX769J_RAM_DATA 1
 #include "../storage/Nx769jUfsReadOnly.h"
 #include "../storage/Nx769jAdspSplit.h"
+#include "../battery/adsp/tests/PasReplay.h"
 
 using namespace nx_modem;
 static FILE *table, *image;
@@ -149,6 +150,8 @@ int main(int argc, char **argv) {
                 for (size_t at = start + item.file_size; at < end; ++at) assert(stage.memory[at] == 0);
             }
             assert(end == stage.capacity);
+            nx769j_power::replayBoot({{r.dtbFile, 0x8c1000000ULL, 4096}, {r.file, 0x8c2000000ULL, 12288},
+                                      stage.memory, stage.capacity, r.matched}, stage.copied + stage.zeroed);
             assert(!stage.segment(true, r.plan.items[1]));
             SplitAudit repeated = {};
             assert(repeated.run(r, buffer, RunBytes, sha, &stage) == SplitAudit::NotReady && !stage.ready);

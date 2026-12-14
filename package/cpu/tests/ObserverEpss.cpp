@@ -127,10 +127,14 @@ static void checkGovernor() {
         assert(!nx769j_opp_cx_ready());
         for (unsigned i = 1; i < 4; ++i) assert(tables[i].khz[policies[i].current] <= tables[i].highest / 2);
         for (unsigned i = 1; i < 8; ++i) tick(0xff);
-        assert(nx769j_opp_cx_ready());
+        assert(nx769j_opp_cx_ready() && nx769j_adsp_power_ready());
+        clockNs += 151000000;
+        assert(!nx769j_adsp_power_ready());
+        tick(0xff);
+        assert(nx769j_adsp_power_ready());
         bclRegs[7][0x76] = 0x7f;
         tick(0xff);
-        assert(!nx769j_opp_cx_ready() && b.state == NoSample && !b.mv);
+        assert(!nx769j_opp_cx_ready() && !nx769j_adsp_power_ready() && b.state == NoSample && !b.mv);
         bclRegs[7][0x76] = 66; // 3288 mV
         for (unsigned i = 0; i < 3; ++i) tick(0xff);
         assert(supply.low == 3 && !supply.lowMv && !policies[2].current);

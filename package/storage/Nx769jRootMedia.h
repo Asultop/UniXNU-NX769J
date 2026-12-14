@@ -44,7 +44,7 @@ static uint8_t *bounce;
 
 #ifdef NX769J_RAM_DATA
 #include "Nx769jAdspSplit.h"
-extern "C" void nx769j_adsp_pair_verified(void);
+#include "../battery/adsp/FirmwarePair.h"
 static_assert(nx_modem::RunBytes <= kDataMax, "firmware read exceeds the transport slot");
 
 // Enter only after both root windows are published. The firmware reader
@@ -85,6 +85,7 @@ struct NxSplitHash {
 struct NxPasMetadata {
     IOBufferMemoryDescriptor *buffer;
     bool prepared;
+    nx769j_power::FirmwarePair::Metadata view;
     bool pack(const void *mdt, size_t bytes) {
         const size_t size = round_page(bytes);
         buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
@@ -99,6 +100,7 @@ struct NxPasMetadata {
         memset(data, 0, size);
         memcpy(data, mdt, bytes);
         cacheCivac(data, size);
+        view = {static_cast<const uint8_t *>(data), phys, size};
         return !memcmp(data, mdt, bytes);
     }
     void release() {
@@ -149,10 +151,13 @@ static void nxModemSurvey()
     printf("NX769J ADSP stage alloc=%u loads=%u copied=%u zero=%u sealed=%u meta=%u,%u submitted=0\n",
            unsigned(memory != 0), stage.loads, stage.copied, stage.zeroed,
            unsigned(sealed), unsigned(config), unsigned(firmware));
-    dsp.release();
-    dtb.release();
+    // Root publication and the last readLock release precede this handoff.
+    // Never wait for a grant with a UFS command or the shared slot held.
+    const nx769j_power::FirmwarePair pair{dtb.view, dsp.view, stage.memory, size, reader.matched};
+    const unsigned retained = firmware ? nx769j_adsp_pair_verified(&pair) : 0;
+    if (!(retained & 2)) dsp.release();
+    if (!(retained & 1)) dtb.release();
     if (memory) kmem_free(kernel_map, memory, size);
-    if (firmware) nx769j_adsp_pair_verified();
 }
 #endif
 

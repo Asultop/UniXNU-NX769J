@@ -18,6 +18,7 @@ extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *out);
 extern "C" uint32_t nx769j_gop_copy_number(void);
 extern "C" unsigned nx769j_opp_cx_ready(void);
+extern "C" unsigned nx769j_adsp_power_ready(void);
 extern "C" void nx769j_opp_touch(uint64_t now);
 extern "C" void nx769j_opp_tick(unsigned ready);
 extern "C" void nx769j_opp_report(unsigned ready, unsigned active);
@@ -232,19 +233,26 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
 }
 } // namespace
 
-// Same SMP worker, immediately after the EPSS tick. Never start a new
-// power domain on stale, incomplete or hot samples, or a failed governor.
-extern "C" unsigned nx769j_opp_cx_ready(void) {
-    const uint64_t age = nsSince(mach_absolute_time(), lastThermal);
-    unsigned domains = 0, sensors = 0;
+// Only the EPSS worker reads the mutable sensor and policy arrays. Publish
+// a timestamp for the UFS thread. Zero revokes the previous clearance.
+static uint64_t adspClearance;
+extern "C" unsigned nx769j_adsp_power_ready(void) {
+    const auto stamp = __atomic_load_n(&adspClearance, __ATOMIC_ACQUIRE);
+    return nsSince(mach_absolute_time(), stamp) <= 150000000;
+}
+static bool powerReady(unsigned &domains, unsigned &sensors) {
     for (unsigned i = 1; i < kDomains; ++i)
         if (!policies[i].started || policies[i].failed) domains |= 1u << i;
     for (unsigned i = 0; i < ts::Groups; ++i) {
         int t = temperature[i];
         if (t == ts::Missing || t < 0 || t >= 700) sensors |= 1u << i;
     }
-    const bool stale = age > 150000000;
-    if (performance && supply.ready() && !stale && !domains && !sensors) return 1;
+    return performance && supply.ready() && !domains && !sensors;
+}
+extern "C" unsigned nx769j_opp_cx_ready(void) {
+    unsigned domains = 0, sensors = 0;
+    const bool stale = nsSince(mach_absolute_time(), lastThermal) > 150000000;
+    if (powerReady(domains, sensors) && !stale) return 1;
     printf("NX769J GPU CX blocked map=%u supply=%u mv=%u good=%u trip=%u stale=%u domains=0x%x sensors=0x%x\n",
            unsigned(performance != nullptr), unsigned(supply.ready()), supply.banks[1].mv, supply.good,
            unsigned(supply.tripped()), unsigned(stale), domains, sensors);
@@ -261,6 +269,7 @@ extern "C" void nx769j_opp_touch(uint64_t now) {
 extern "C" void nx769j_opp_tick(unsigned ready) {
     if (!performance) return;
     if (!ready) {
+        __atomic_store_n(&adspClearance, 0, __ATOMIC_RELEASE);
         for (auto &l : fastLoads) l = {};
         for (unsigned d = 1; d < kDomains; ++d)
             if (!policies[d].failed) stop(d, "topology");
@@ -299,6 +308,9 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
         if (b > peak) peak = b;
     }
     for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample);
+    unsigned domains = 0, sensors = 0;
+    const bool clear = supply.enabled && !late && powerReady(domains, sensors);
+    __atomic_store_n(&adspClearance, clear ? lastThermal : 0, __ATOMIC_RELEASE);
 }
 
 extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {

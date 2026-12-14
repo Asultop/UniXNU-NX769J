@@ -388,6 +388,14 @@ def check_early_console(kernel, loader, arguments, root=None):
     stage = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-stage']
     aop = [a for a in arguments if a.partition('=')[0] == 'nx769j-aop-link']
     smp2p = [a for a in arguments if a.partition('=')[0] == 'nx769j-smp2p']
+    proxy = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-proxy']
+    if proxy:
+        require(proxy == ['nx769j-adsp-proxy=1'] and smp2p == ['nx769j-smp2p=1'] and
+                bcl == ['nx769j-bcl=1'] and not any(a.partition('=')[0] == 'outside-unused-pil' for a in arguments) and
+                all(marker in kernel for marker in (b'nx769j-adsp-proxy\0', b'NX769J ADSP grant valid=',
+                                                     b'NX769J ADSP votes rc=', b'NX769J ADSP support api=',
+                                                     b'NX769J ADSP load on=', b'NX769J ADSP rails ')),
+                'ADSP proxy requires BCL, the AP endpoint and the supervised single memory window')
     if smp2p:
         require(smp2p == ['nx769j-smp2p=1'] and aop == ['nx769j-aop-link=1'] and
                 all(marker in kernel for marker in (b'nx769j-smp2p\0', b'NX769J ADSP smp2p ',

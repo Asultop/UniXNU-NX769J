@@ -1,0 +1,181 @@
+# NX769J ADSP bandwidth and inherited votes
+
+**RAM36 leaves all eight HLOS bandwidth requests unknown.** Both NX769J
+firmware sets route `rproc_ddr` and `crypto_ddr` through the Apps DRV2 BCM
+voter. `LP0` distinguishes the LPASS branch and `CE0` the crypto branch.
+The paths share `SH0`, `MC0` and `ACV`. A DDR reading alone cannot establish
+that either branch has a vote. No evidence here establishes a bandwidth
+failure or a safe value to write at handover.
+
+## What would verify inheritance
+
+`hw-ram36/console.log` lines 471-474 show the ARC lookup, DRV ID `0x30200`,
+idle mask `0x7` and pending mask `0`. Lines 773-774 show Goodix using TCS0
+later. None contains a BCM response. Completion clears slot controls in
+`qcom_rpmh.ko` at `0x4234..0x4284`. Idle slots and retained command words
+cannot recover the current requests.
+
+The best candidate is a **fresh active RPMh read of each of the eight
+resources** under a single DRV2 owner. The [rail readback evidence](official-adsp-rails.md#what-the-ap-can-read)
+identifies the expected result as the HLOS request. The existing
+[rail adapter](../package/battery/adsp/AdspRails.h) covers CX, MX and XO.
+BCM response encoding and access still need validation on NX769J.
+
+1. Check the live CMD-DB at `0x81c60000` against the slave 5 entries below,
+   including the eight auxiliary bytes per entry. [CmdDb.h](../package/battery/adsp/CmdDb.h)
+   currently decodes auxiliary data only for ARC. A match identifies the
+   resources but gives no current value.
+2. Capture the first set before any local bandwidth change. Exclude other
+   DRV2 writers and IRQ consumers, including Goodix. Record each address,
+   raw response, status and fresh completion before releasing its slot.
+   Repeat under the same ownership to detect changing values. Keep missing,
+   unstable or unvalidated results unknown. RPMh reads program and trigger
+   TCS control registers. They are outside a passive survey.
+3. Compare with a second set at a known handover. A sample at XNU entry
+   establishes only the state visible then. Matching samples on both sides
+   of the loader handoff would support persistence. Even a valid HLOS vote
+   cannot identify the client, other DRVs, sleep votes or achieved bandwidth.
+   Preserve shared requests. A zero baseline or a blanket release is unsafe
+   to assume.
+
+## Pineapple routes
+
+All four `vendor_boot.img` trees per release and the saved `android-abl.dtb`
+agree. `/soc/remoteproc-adsp@03000000` has four endpoint specifiers with
+one argument each. The raw pairs in hex are `<ae 2b> <40 200>` and
+`<3f 29> <40 200>`. The providers are `lpass_lpicx_noc` at `7430000`,
+`aggre2_noc` at `1700000` and `mc_virt` at `1`. Every provider along both
+routes resolves voter index 0, `hlos`, via phandle `0x27` to
+`/soc/rsc@17a00000/drv@2/bcm_voter`. This node has no `qcom,no-amc`,
+`qcom,tcs-wait` or `qcom,crm-name`. `icc-bcm-voter.ko` at `0x338..0x390`
+and `0x126c..0x12e8` selects the voter, enables active commands and defaults
+the wait mask to 3. Apps DRV2 starts at `0x17a20000` with TCS offset `0xd00`.
+
+The node IDs below are hexadecimal. Brackets mark actual BCM memberships
+in `qnoc-pineapple.ko`. Both branches continue through the common tail.
+
+```text
+rproc_ddr   2b qxm_lpinoc_dsp_axim -> 234 qns_lpi_aon_noc
+            13 qnm_lpass_lpinoc [LP0] -> 233 qns_lpass_aggnoc [LP0]
+            14 qnm_lpiaon_noc -> 232 qns_lpass_ag_noc_gemnoc
+            12 qnm_lpass_gemnoc
+crypto_ddr  29 qxm_crypto [CE0] -> 22e qns_a2noc_snoc
+            0a qnm_aggre2_noc [SN3] -> 230 qns_gemnoc_sf [SN0]
+            1c qnm_snoc_sf [SH1]
+common     231 qns_llcc [SH0] -> 04 llcc_mc -> 200 ebi [MC0, ACV]
+```
+
+Count `LP0` once. `qnm_lpass_gemnoc` has no `SH1` membership. The LPASS
+SMMU QTB uses the same LPASS endpoints. QCE, SPSS, MSS and CDSP share the
+crypto endpoints. `/firmware/qcom_scm` lacks `interconnects` in all nine
+trees. The unnamed optional path in `qcom-scm.ko` at `0x6fcc` supplies no
+third route here.
+
+## BCM resources and vote semantics
+
+The addresses are RPMh command addresses. The two offset columns locate the
+BCM object in `qnoc-pineapple.ko` and the resource record in `aop.img`.
+Unit, width and virtual clock domain (VCD) are raw CMD-DB values.
+
+| BCM | Route | `.data` | AOP file | Address | Unit | Width | VCD | Policy |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| LP0 | LPASS | `0x2f3e0` | `0x1ef38` | `0x50050` | 2400000 | 64 | 10 | Numeric |
+| CE0 | Crypto | `0x43d0` | `0x1ee90` | `0x50034` | 7935 | 8 | 6 | Numeric |
+| SN3 | Crypto | `0x5d330` | `0x1ede8` | `0x5001c` | 530000 | 8 | 3 | Numeric |
+| SN0 | Crypto | `0x5d1c0` | `0x1eda0` | `0x50010` | 530000 | 16 | 3 | Keepalive |
+| SH1 | Crypto | `0x2bfb0` | `0x1ed28` | `0x50008` | 4200000 | 64 | 1 | Enable 1 |
+| SH0 | Both | `0x2bef8` | `0x1ed10` | `0x50004` | 4200000 | 64 | 1 | Keepalive |
+| MC0 | Both | `0x3eeb8` | `0x1ec98` | `0x50000` | 4200000 | 16 | 0 | Keepalive |
+| ACV | Both | `0x3ee00` | `0x1ef68` | `0x50068` | 1 | 0 | 12 | Enable 1, performance 2 |
+
+`icc-rpmh.ko` at `0x3e0..0x4dc` reads CMD-DB, substitutes 1 for a zero
+unit or width, defaults the scale to 1000 and attaches BCMs to their nodes.
+At `0xb8..0x188` an untagged request selects mask 7. Each node sums average
+requests and takes the maximum peak. `icc-bcm-voter.ko` at `0x620..0x7a4`
+takes the largest normalized average and peak among each BCM's members.
+Average divides by channels times bus width. Peak divides by bus width.
+Both use the BCM width and scale divided by unit. Small nonzero results
+round up to one. Keepalive members use 16000 during initialization and
+have an idle floor of one in active and wake after synchronization.
+
+For an isolated, untagged Android maximum request after synchronization,
+the calculated active X and Y each saturate at `0x3fff` for numeric BCMs,
+including keepalives. `SH1` and `ACV` instead give `(0,1)`. The performance
+bit needs a separate tag. These are modeled requests. At `0x8a8..0xa68`
+the voter groups pending commands by VCD, packs X in bits 27-14 and Y in
+13-0, sets valid bit 29 for nonzero demand and commits on bit 30 of the
+last command in each group. `SH0/SH1` and `SN0/SN3` can share groups.
+Other consumers and pending commands affect the batch.
+
+**An Android success code cannot verify the vote.** `icc-rpmh.ko` discards
+the BCM commit result at `0x2b4..0x2cc`. Its `qcom_icc_get_bw_stub` writes
+zero to both outputs at `0x350..0x35c`. Neither result observes hardware.
+
+## Android and firmware lifetimes
+
+In the [Android cold start](official-adsp-startup.md#android-cold-start),
+`qcom_q6v5_pas.ko` obtains shared `crypto_ddr` at `0xfd4` and per-instance
+`rproc_ddr` at `0xff0`. Both request `UINT32_MAX` average and peak.
+
+- The DTB load takes a crypto reference at `0x22a4` and drops it on return
+  (`0x2388` on the last reference). Start takes another after XO, CX and MX
+  at `0x1530` through PAS 36 and PAS 1 authentication and the ready wait.
+  Release is at `0x17e4/0x2bdc`. Shutdown uses crypto again at `0x1afc..0x1ba0`.
+  The helper logs a failed vote and requests zero at `0x2834` without
+  propagating the error.
+- Q6 preparation at `0x13fc` precedes `rproc_ddr` at `0x148c` and AOP
+  `load_state` at `0x14cc`. A negative bandwidth return unwinds before
+  the message. Handover drops this request at `0x121c`, with a separate
+  failure path at `0x18b4`.
+
+Both `xbl_config.img` trees at file offset `0x1353c` contain
+`/soc/pil/pil_proxy_vote/pil_proxy_vote_1`. `PIL_ADSP` selects `/icb/arbiter`,
+master/slave `<0x19 0>`, type 4, two 64-bit values of 100000000 and flags
+`<3 3>`. `PILProxyDxe` reads the properties at `0x1df4..0x1e58`, requests
+ICB at `0x23a8..0x2424` and can withdraw it at `0x258c..0x25c4`. Both
+`DALSys` images map this pair at `0x50678` to all ten LPASS nodes above.
+The separate `<0x17 0>` route at `0x50970` matches all eight crypto nodes.
+The ADSP proxy specifies only the first pair. No PAS 36 proxy entry was found.
+
+The RAM36 readback matches its candidate. The decompressed payload contains
+`dual.fd` at `0x28200c0`. Its 43 entries include no `ICBDxe`, `PILProxyDxe`
+or `RpmhDxe`. The local RAM37 FD matches byte for byte. Earlier firmware may
+have changed votes. The stock configuration cannot establish which survived.
+
+## Limits of alternative observations
+
+- **DDR statistics.** `qcom_stats.ko` at `0x6a8..0x7b8` sends a 64-byte QMP
+  message `{class: ddr, res: drvs_ddr_votes}` before reading 28 words from
+  `0x0c3f0000 + 0xb8 + 8 + 16 * count`. Both AOPs initialize magic
+  `0xa1157a75` and count 19. Their identical handler at `0x9f80..0xa03a`
+  fills only rows 0-22, leaving sentinels `0xdeaddead` or `0xffffdead` for
+  skipped rows. Rows 23-27 have no freshness guarantee. Each sampled row
+  supplies only column zero, masked to 28 bits. CMD-DB suggests `MC0`.
+  `sys_pm_vx.ko` names row 2 HLOS and row 5 AUDIO at `.rodata+0x658` and
+  `+0x670`. With count 19 the HLOS word is at `0x0c3f01f8`. An old SRAM
+  word may be stale. Even a fresh sample misses both distinguishing BCMs.
+- **Vote table.** `DALSys` at `0x40cc0` gives AOSS base `0x0b000000`.
+  The table at `0x37088` has offset `0xa00000` and length `0x1e0000`.
+  AOP's `0x10000` row stride suggests HLOS column zero at `0x0ba20000`.
+  AP read permission and the other columns remain unverified. Do not probe
+  this inferred address. AOP-local `0xa00000` aliases GPI DMA on the AP.
+- **BCM status.** `DALSys` at `0x37118` and the camera `cam_rpmh` DT range
+  agree on `0x0bbf0000/0x1f00`. Official `camera.ko` parses `rpmh-bcm-info`
+  at `0x51ecc..0x51fe4`. `cam_cpas_log_vote` at `0x5d194..0x5d250` reads
+  FE and BE values at offsets `4 + 4*i` and `0x800 + 4*i` for selected
+  indices below 13. It selects no DRV row. These values cannot isolate HLOS.
+
+## Offline checks
+
+Inputs were `Official/9008` and `HyperOS4/Firmware/Firmware` under
+`D:/FastBOOT/NX769J`, the saved `out/menu-hardware-20261211-175320/android-abl.dtb`
+and `D:/UniXNU-NX769J/24A446` artifacts. Module offsets refer to `.text`
+unless marked otherwise. PE and AOP offsets are file offsets.
+
+`out/ios27/ram37-startup/bandwidth.py` walked 188 nodes per module using
+relocations, checked all nine trees and matched both paths and memberships
+against fresh UEFI extracts and `ram37-rails` copies. The two modules share
+`.data` SHA-256 `a0d4931c02dc070c14534e115e2f3d00f5b0fb6615e54544c0e7777606c7c100`.
+Both AOPs have 31 slave 5 records at `0x1ec98` with auxiliary base `0x1eba0`.
+The combined range `[0x1eba0,0x1ef80)` has SHA-256
+`04ee0653e7491c2c2be4f0ef5b6e713f7039b5079612cf9420e09b1903096000`.

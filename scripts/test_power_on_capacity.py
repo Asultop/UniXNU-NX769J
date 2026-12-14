@@ -305,6 +305,16 @@ class DiagnosticTests(unittest.TestCase):
         master = ['nx769j-smp2p=1']
         smem = owner + b'nx769j-smp2p\0NX769J ADSP smp2p \0NX769J ADSP master rc=\0NX769J ADSP master blocked\0'
         boot.check_early_console(smem, paired, split + stage + link + master, root)
+        power_chain = split + stage + link + master + ['nx769j-keys=1', 'nx769j-bcl=1']
+        proxy = ['nx769j-adsp-proxy=1']
+        ready = (smem + monitored + b'nx769j-adsp-proxy\0NX769J ADSP grant valid=\0NX769J ADSP votes rc=\0'
+                 b'NX769J ADSP support api=\0NX769J ADSP load on=\0NX769J ADSP rails ')
+        boot.check_early_console(ready, paired, power_chain + proxy, root)
+        for img, switches in ((smem + monitored, power_chain), (ready, power_chain + proxy),
+                          (ready, power_chain[:-1]), (ready, power_chain + ['outside-unused-pil=1']),
+                          (ready, [a for a in power_chain if a not in master])):
+            with self.assertRaisesRegex(ValueError, 'ADSP proxy'):
+                boot.check_early_console(img, paired, switches + proxy, root)
         for img, switches in ((owner, link + master), (smem, master), (smem, link + master * 2)):
             with self.assertRaisesRegex(ValueError, 'SMP2P'):
                 boot.check_early_console(img, paired, split + stage + switches, root)

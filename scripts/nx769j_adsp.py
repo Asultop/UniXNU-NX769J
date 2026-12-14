@@ -79,6 +79,14 @@ def check_power(nodes, dsp, ipcc):
             master.get('qcom,entry-name') == b'master-kernel\0' and
             linked(dsp, 'qcom,smem-states', master, bytes(4)) and dsp.get('qcom,smem-state-names') == b'stop\0',
             'Unexpected SMEM mutex or AP stop entry')
+    slave = nodes.get('/soc/qcom,smp2p-adsp/slave-kernel', {})
+    routes = dsp.get('interrupts-extended', b'')
+    require(dsp.get('reg-names') == b'cx\0mx\0' and
+            dsp.get('interconnect-names') == b'rproc_ddr\0crypto_ddr\0' and
+            dsp.get('interrupt-names') == b'wdog\0fatal\0handover\0ready\0stop-ack\0' and
+            slave.get('qcom,entry-name') == b'slave-kernel\0' and len(routes) == 60 and
+            all(routes[12*i:12*i+12] == slave.get('phandle', b'') + struct.pack('>II', bit, 0)
+                for i, bit in enumerate((0, 2, 1, 3), 1)), 'Unexpected ADSP proxy order or remote signals')
     aoss = nodes.get('/soc/power-controller@c300000', {})
     require(aoss.get('compatible') == b'qcom,aoss-qmp\0' and
             aoss.get('reg') == struct.pack('>II', 0xc300000, 0x400) and

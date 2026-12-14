@@ -42,6 +42,10 @@ int main() {
     static_assert(Smp2pBoot<Bus>::Address == 0x1f43000 && Smp2pBoot<Bus>::Offset == Bus::Ap);
     Bus live;
     assert(live.run() == Result::Ok && live.bells == 1 && live.writes == 2);
+    assert(Smp2pBoot<Bus>::published(live, live.mem));
+    live.ap[6] ^= 1;
+    assert(!Smp2pBoot<Bus>::published(live, live.mem));
+    live.ap[6] ^= 1;
     assert(live.run() == Result::Denied && live.writes == 2 && live.bells == 1);
     Bus busy;
     for (auto held : {1u, 2u, ~0u}) {

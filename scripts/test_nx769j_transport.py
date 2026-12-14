@@ -37,6 +37,9 @@ class TransportTests(unittest.TestCase):
     def test_smp2p_boot(self):
         self.run_cpp('Smp2pBoot.cpp')
 
+    def test_peer_service(self):
+        self.run_cpp('PeerService.cpp')
+
     def test_transport(self):
         self.run_cpp('Transport.cpp')
 

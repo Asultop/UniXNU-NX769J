@@ -21,7 +21,7 @@ class AdspTests(unittest.TestCase):
         tests = Path(__file__).resolve().parents[1] / 'package/battery/adsp/tests'
         with tempfile.TemporaryDirectory() as work:
             binary = Path(work) / 'survey.exe'
-            for name in ('Survey.cpp', 'ProxyPower.cpp', 'AopLink.cpp'):
+            for name in ('Survey.cpp', 'ProxyPower.cpp', 'AopLink.cpp', 'AdspLoadState.cpp', 'AdspRails.cpp', 'AdspBoot.cpp'):
                 subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(tests / name),
                                 '-o', str(binary)], check=True)
                 subprocess.run([binary], check=True, timeout=5)
@@ -84,6 +84,13 @@ class AdspTests(unittest.TestCase):
                b'NX769J ADSP smp2p unique=1 base=0x19f000 gap=8192 need=360 line=32 reads=70 err=0 ro=1\n'
                b'NX769J ADSP qmp result=0 before=0,0 after=ffff,ffff up=0xff kicks=1 polls=2 pending=0,0\n'
                b'NX769J ADSP master rc=0 lock=0,1,0 bell=1 expected=0x1a3070\n'
+               b'NX769J ADSP grant valid=1 ram=8c0004000,80000000 mdt64=1,1\n'
+               b'NX769J ADSP votes rc=0 cx=0 mx=0 xo=3 held=0\n'
+               b'NX769J ADSP support api=0,1 dtb=0,1 dsp=0,1 submitted=0\n'
+               b'NX769J ADSP load on=1 rc=0 phase=2 polls=2 kicks=1 pending=0\n'
+               b'NX769J ADSP rails deferred supply=0\n'
+               b'NX769J ADSP load on=0 rc=0 phase=4 polls=2 kicks=2 pending=0\n'
+               b'NX769J SCPQ input n=1 icl_max_ma=500 icl_final_ma=500 batif_rt=0 missing=0\n'
                b'NX769J ADSP split status=0 image=0 program=0 files=58 hashed=56 bytes=24299936 reads=6150 calls=1900\n')
         for i in range(0, len(raw), 3):
             probe.console(raw[i:i+3])

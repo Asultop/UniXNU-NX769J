@@ -227,7 +227,8 @@ reportPower()
 			    unsigned(power.usbSuspended()), power.batteryTempCode(), power.fastTimerConfig(),
 			    power.inputCurrentLimited(), power.regulationActive(), power.tempRange());
 			// The numbered CDC row can already fill its 160-byte suffix. Pair by n in the raw log.
-			IOLog("NX769J SCPQ input n=%u icl_max_ma=%d icl_final_ma=%d\n", n, power.iclMaxMa(), power.iclFinalMa());
+			IOLog("NX769J SCPQ input n=%u icl_max_ma=%d icl_final_ma=%d batif_rt=%d missing=%d\n",
+			    n, power.iclMaxMa(), power.iclFinalMa(), power.batifRt, power.batteryMissing());
 		} else {
 			IOLog("NX769J SCPQ n=%u unavailable status=%u\n", n, unsigned(status));
 			if (status != sc::Changed) fScpqEnabled = false;

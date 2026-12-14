@@ -91,6 +91,11 @@ public:
     uint32_t before = ~0u, claim = ~0u, after = ~0u;
     bool notified = false;
     Smp2pBoot(Bus &b, volatile uint32_t *ram) : bus(b), memory(ram) {}
+    // Revalidate the complete published object and inherited idle endpoints
+    // after the UFS worker wakes. Never adopt an existing remote processor.
+    static bool published(Bus &bus, volatile uint32_t *ram) {
+        return ram && bus.open() && Smp2pBoot(bus, ram).layout(true);
+    }
     Endpoint::Result publish() {
         if (phase != Phase::Initial) return Endpoint::Result::Stale;
         const auto result = endpoint.prepare(1, {memory, SmemBase, SmemSize, this, allowed, acquire, release, notify});
