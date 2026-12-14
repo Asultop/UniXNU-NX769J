@@ -1328,3 +1328,39 @@ The 170772-byte `hw-ram36/boot.cdc` has SHA-256
 CDC received 22 watchdog ACKs without a panic. COM20 GO preceded fresh
 COM10 `05c6:9008` on USB 1-2.2 by 0.487 s. See `out/ios27/ram36/hw.log`
 and `hw-ram36/verified.json`.
+
+## D94AP RAM run 37
+
+On December 15, 2026 (Shanghai), `7989dc8` built the D94AP fileset
+`b82c648c3f9a2588819108bda679d8efbf67b7aa83fac9fb62220b9d86b5d465`.
+The binding report had no missing or stubbed entries. All 100 host tests,
+265 branch checks, 11 QEMU image cases, both menu paths and 930 argument
+bytes passed. RAM36 preflight ended at 3537, 3587 and 3587 mV. The host
+saved all 96 MiB of RAM36, updated only `boot_a` and verified the readback
+`98ea23111fb79b36773893572451459759b85ad090a140241e566fddd626ab73`.
+
+OS and SystemOS verified. RAM Data mounted. The 56 private loads passed.
+The paired grant confirmed XNU base `0x8c0004000`, size `0x80000000` and
+both metadata PAs above 4 GiB. The AP confirmed AOP in two polls, published
+item 429 and retained mask `0xe` through sample 12. The slave stayed absent.
+
+All three [DRV2 reads](official-adsp-rails.md) completed. The raw AP responses
+for LCX, LMX and XO were zero. The last command had address `0x300d0`,
+status `0x10101` and response zero. The AP released its reservation. The
+SCM availability and PAS 36 and 1 support queries each returned `(0,1)`.
+The 64-byte on and off messages each reached zero length in four polls.
+Voltage clearance deferred all increases. No firmware was submitted.
+These observations leave the eight interconnect requests unknown.
+
+All eight SCPQ samples had `batif_rt=0 missing=0`, USB selected, both limits
+at 500 mA and phase DISABLED. SID7 ranged from 3537 to 3587 mV and blocked
+51 CX checks. TSENS peaked at 50.5 C. Seven CPUs reached both masks `0x7f`.
+EPSS reached 100/28/162 votes without a failure. Goodix saw three frames in
+12500 polls without errors or contacts. The key worker saw no faults or events
+in 1500 polls. SpringBoard PID 30 appeared. GOP had no opens or swaps at
+96.843 seconds. The capture contains no panel frame.
+
+`hw-ram37/boot.cdc` contains 173454 bytes with SHA-256
+`13e98932a1d831eee76cfe435b9d19fbd452cbfc05577c1824f94635a3e9a58d`.
+The host saw 22 watchdog ACKs and no panic. COM10 returned on USB `1-2.2`
+0.464 seconds after CDC-EDL GO. This measured a commanded return.
