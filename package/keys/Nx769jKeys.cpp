@@ -37,6 +37,7 @@
 #ifdef NX769J_KEY_MONITOR
 #include "PonHistory.h"
 #include "Qbg.h"
+#include "Scpq.h"
 #endif
 
 #ifndef NX769J_KEY_MONITOR
@@ -178,27 +179,63 @@ read8(int apid, uint32_t reg, uint8_t *value)
 
 #ifdef NX769J_KEY_MONITOR
 int fQbgApid = -1;
-unsigned fQbgSamples;
+unsigned fPowerSamples;
+int fScpqApid[nx769j_scpq::Count];
+bool fScpqEnabled;
 
-// Limited to one boot sample and seven five-second observations. A bus
-// error or identity mismatch parks only this diagnostic until the next boot.
-void
-reportQbg()
+bool
+readScpq(nx769j_scpq::Field field, uint16_t &value)
 {
-	using namespace nx769j_qbg;
-	if (fQbgApid < 0 || fQbgSamples >= 8 || fStreak || fParked) return;
-	Sample value = {};
-	const auto result = nx769j_qbg::sample([](unsigned reg, uint16_t &out) {
-		return allowed(reg) && readObserver(fQbgApid, reg, &out) == READ_OK;
-	}, value);
-	if (result != Ok) {
+	if (field >= nx769j_scpq::Count || fScpqApid[field] < 0) return false;
+	const auto &reg = nx769j_scpq::Registers[field];
+	if (reg.bytes == 2) return readObserver(fScpqApid[field], reg.offset, &value) == READ_OK;
+	uint8_t byte;
+	if (reg.bytes != 1 || read8(fScpqApid[field], reg.offset, &byte) != READ_OK) return false;
+	value = byte;
+	return true;
+}
+
+// One boot sample and seven periodic observations. Neither reader controls
+// charging, BCL or key delivery. A transport error parks the affected reader.
+void
+reportPower()
+{
+	namespace sc = nx769j_scpq;
+	namespace bg = nx769j_qbg;
+	if ((fQbgApid < 0 && !fScpqEnabled) || fPowerSamples >= 8 || fStreak || fParked) return;
+	const unsigned n = ++fPowerSamples;
+	bg::Sample value = {};
+	bg::Status result = bg::Transport;
+	auto gauge = [&]() {
+		if (fQbgApid < 0) return;
+		result = bg::sample([](unsigned reg, uint16_t &out) {
+			return bg::allowed(reg) && readObserver(fQbgApid, reg, &out) == READ_OK;
+		}, value);
+	};
+	if (fScpqEnabled) {
+		sc::Snapshot power;
+		const auto status = sc::sample(readScpq, gauge, power);
+		if (status == sc::Ok) {
+			IOLog("NX769J SCPQ n=%u usb=%u dc=%u path=%s state=%s check=%u sel=%d raw=%02x,%02x,%02x,%04x\n",
+			    n, unsigned(power.usbValid()), unsigned(power.dcValid()), power.source(), power.phase(),
+			    unsigned(power.recheck()), power.selector, unsigned(power.usb), unsigned(power.dc),
+			    unsigned(power.path), unsigned(power.state));
+		} else {
+			IOLog("NX769J SCPQ n=%u unavailable status=%u\n", n, unsigned(status));
+			if (status != sc::Changed) fScpqEnabled = false;
+		}
+	} else {
+		gauge();
+	}
+	if (fQbgApid < 0) return;
+	if (result != bg::Ok) {
 		IOLog("NX769J QBG unavailable apid=%d status=%u\n", fQbgApid, unsigned(result));
 		fQbgApid = -1;
 		return;
 	}
 	IOLog("NX769J QBG n=%u apid=%d ocv=%04x,%04x pon_mv=%d,%d ibat_raw=%04x\n",
-	    ++fQbgSamples, fQbgApid, unsigned(value.ocv[0]), unsigned(value.ocv[1]),
-	    millivolts(value.ocv[0]), millivolts(value.ocv[1]), unsigned(value.ibat));
+	    n, fQbgApid, unsigned(value.ocv[0]), unsigned(value.ocv[1]),
+	    bg::millivolts(value.ocv[0]), bg::millivolts(value.ocv[1]), unsigned(value.ibat));
 }
 #endif
 
@@ -346,7 +383,7 @@ loop(void *, wait_result_t)
 			    fParked ? " parked" : "");
 #else
 			nx769j_keys_report();
-			reportQbg();
+			reportPower();
 #ifdef NX769J_KEY_HID
 			nx769j_hid_status();
 #endif
@@ -461,7 +498,14 @@ nx769j_keys_start(void)
 		    bootArg("nx769j-cdc-early") == 1 && bootArg("nx769j-ufs-ro") == 1) {
 			fQbgApid = findApid(nx769j_qbg::Ppid);
 			if (fQbgApid < 0) IOLog("NX769J QBG unavailable no route\n");
-			else reportQbg();
+			if (bootArg("nx769j-scpq-ro") == 1) {
+				for (unsigned i = 0; i < nx769j_scpq::Count; ++i)
+					fScpqApid[i] = findApid(nx769j_scpq::Registers[i].ppid);
+				IOLog("NX769J SCPQ routes id=%d state=%d path=%d dc=%d usb=%d sel=%d\n",
+				    fScpqApid[0], fScpqApid[1], fScpqApid[2], fScpqApid[3], fScpqApid[4], fScpqApid[5]);
+				fScpqEnabled = true;
+			}
+			reportPower();
 		}
 	}
 	reportPonHistory();

@@ -10,10 +10,16 @@ from nx769j_cdc_boot import ObserverText
 
 class QbgTests(unittest.TestCase):
     def test_paired_registers(self):
+        self.compile_reader('Qbg')
+
+    def test_charger_registers(self):
+        self.compile_reader('Scpq')
+
+    def compile_reader(self, name):
         cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
         if not cxx:
             self.skipTest('C++ compiler required')
-        source = Path(__file__).resolve().parents[1] / 'package/keys/tests/Qbg.cpp'
+        source = Path(__file__).resolve().parents[1] / f'package/keys/tests/{name}.cpp'
         with tempfile.TemporaryDirectory() as temp:
             exe = Path(temp) / 'qbg.exe'
             subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(exe)],
@@ -23,6 +29,10 @@ class QbgTests(unittest.TestCase):
     def test_gauge_data_does_not_affect_bcl(self):
         stream = ObserverText()
         rows = [f'NX769J QBG n={n} apid=600 ocv=4e20,ffff pon_mv=3892,-1 ibat_raw=ff00' for n in range(1, 9)]
+        rows.extend(['NX769J SCPQ routes id=499 state=501 path=502 dc=505 usb=506 sel=634',
+                     'NX769J SCPQ n=1 usb=1 dc=0 path=usb state=FULLON check=1 sel=1 raw=29,04,e2,1983',
+                     'NX769J SCPQ n=2 usb=1 dc=0 path=usb state=DISABLED check=0 sel=-1 raw=29,04,e2,0087',
+                     'NX769J SCPQ n=8 unavailable status=3'])
         rows.append('NX769J QBG unavailable apid=600 status=3')
         raw = ''.join(f'[   39.110010]: {s}\r\n{s}\n' for s in rows).encode()
         for i in range(0, len(raw), 19):

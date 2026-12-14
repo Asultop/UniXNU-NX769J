@@ -260,6 +260,13 @@ class DiagnosticTests(unittest.TestCase):
         qbg = ['nx769j-qbg-ro=1']
         gauge = kernel + b'NX769J QBG n=\0NX769J QBG unavailable\0nx769j-qbg-ro\0ibat_raw='
         boot.check_early_console(gauge, paired, inventory + qbg, root)
+        scpq = ['nx769j-scpq-ro=1']
+        charger = gauge + b'nx769j-scpq-ro\0NX769J SCPQ routes\0NX769J SCPQ n=\0path=%s state=%s check='
+        boot.check_early_console(charger, paired, inventory + qbg + scpq, root)
+        for img, invalid in ((gauge, inventory + qbg + scpq), (charger, inventory + scpq),
+                             (charger, inventory + qbg + scpq * 2), (charger, inventory + qbg + ['nx769j-scpq-ro=0'])):
+            with self.assertRaisesRegex(ValueError, 'SCPQ'):
+                boot.check_early_console(img, paired, invalid, root)
         for img, invalid in ((kernel, inventory + qbg), (gauge, inventory + qbg * 2),
                              (gauge, gpu + qbg), (gauge, inventory + ['nx769j-qbg-ro=2'])):
             with self.assertRaisesRegex(ValueError, 'QBG'):

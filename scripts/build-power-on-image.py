@@ -350,6 +350,12 @@ def check_early_console(kernel, loader, arguments, root=None):
     bcl = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcl']
     plan = [a for a in arguments if a.partition('=')[0] == 'nx769j-gmu-plan']
     qbg = [a for a in arguments if a.partition('=')[0] == 'nx769j-qbg-ro']
+    scpq = [a for a in arguments if a.partition('=')[0] == 'nx769j-scpq-ro']
+    if scpq:
+        require(scpq == ['nx769j-scpq-ro=1'] and qbg == ['nx769j-qbg-ro=1'] and
+                all(marker in kernel for marker in (b'nx769j-scpq-ro\0', b'NX769J SCPQ routes',
+                                                     b'NX769J SCPQ n=', b'path=%s state=%s check=')),
+                'SCPQ needs the read-only charger observer and the paired QBG reader')
     if qbg:
         require(qbg == ['nx769j-qbg-ro=1'] and bcl == ['nx769j-bcl=1'] and
                 all(marker in kernel for marker in (b'NX769J QBG n=', b'NX769J QBG unavailable',
