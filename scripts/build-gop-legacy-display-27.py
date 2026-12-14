@@ -358,12 +358,14 @@ support = ROOT / 'kits/nx769j/display/LegacyDisplaySupport27.cpp'
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 preview = source.with_name('GopPreview.cpp')
 compile_cpp(preview, OUT / 'GopPreview.o')
-# The supervised panel worker samples the seven-core topology. Do not
+# The supervised SMP worker samples the seven-core topology. Do not
 # link the 20F66 governor or its ApplePMGR adapters into the D94AP fileset.
 opp = ROOT / 'kits/nx769j/cpu/ObserverEpss.cpp'
 compile_cpp(opp, OUT / 'ObserverEpss.o')
 adsp = ROOT / 'kits/nx769j/battery/adsp'
 compile_cpp(adsp / 'Survey.cpp', OUT / 'AdspSurvey.o')
+gpu = ROOT / 'kits/nx769j/gpu/observer'
+compile_cpp(gpu / 'Survey.cpp', OUT / 'GpuSurvey.o')
 
 touch = ROOT / 'kits/nx769j/touch'
 touch_sources = [touch / 'GoodixBus.cpp', touch / 'GoodixTouch.cpp']
@@ -427,9 +429,10 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
-     OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
+     OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'GpuSurvey.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
-sources = [adsp / 'Survey.cpp', *sorted(adsp.glob('*.h')), original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
+sources = [gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')),
+           adsp / 'Survey.cpp', *sorted(adsp.glob('*.h')), original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
            opp, opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 

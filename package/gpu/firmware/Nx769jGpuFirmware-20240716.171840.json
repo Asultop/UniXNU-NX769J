@@ -1,0 +1,28 @@
+{
+  "firmware": {
+    "package": "NX769J-EEA 20240716.171840 (REDMAGICOS9.5.8_NX769S_EEA)",
+    "fingerprint": "nubia/NX769J-EEA/NX769J:14/UKQ1.230917.001/20240716.171840:user/release-keys",
+    "files": {
+      "gen70900_sqe.fw": {
+        "bytes": 84756,
+        "sha256": "557859a5f5adef35263c6ef1ec8eced8ced0bcdb8e0d446d4162d8500ac065c1",
+        "source": "super.img vendor_a /vendor/firmware/gen70900_sqe.fw"
+      },
+      "gmu_gen70900.bin": {
+        "bytes": 78588,
+        "sha256": "9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72",
+        "source": "super.img vendor_a /vendor/firmware/gmu_gen70900.bin"
+      },
+      "gen70900_aqe.fw": {
+        "bytes": 33176,
+        "sha256": "25237c161d727b8ea92b4beb837a31651b44ea78bfc34d95672af8f346a45825",
+        "source": "super.img vendor_a /vendor/firmware/gen70900_aqe.fw"
+      },
+      "gen70900_zap.mbn": {
+        "bytes": 12088,
+        "sha256": "0e99cb5c96a927f9a3fc2750287b2fbc6a83e97c976742a40e4c86d8cc23eeed",
+        "source": "super.img vendor_a /vendor/firmware/gen70900_zap.mbn"
+      }
+    }
+  }
+}

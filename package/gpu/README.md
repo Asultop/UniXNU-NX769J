@@ -1,5 +1,27 @@
 # GPU
 
+## 24A446 inherited clocks
+
+`nx769j-gpu-ro=1` selects a single read-only survey after all seven XNU
+cores report ready. `observer/GpuPowerObserve.h` and `GpuReadPolicy.h` come
+from houji-lonzzi `99beb109d66d24d3a1780901cb8958ec3fb24b06` under
+`kernel/overlay/iokit/Kernel/houji-ufs-root`. The board checks the ABL
+register ranges at packaging and checks the live CX, MX and GFX ARC tables
+against [both AOP images](../../docs/official-power-firmware.md) before MMIO.
+
+The `NX769J GPU gates` stage is 1 for disabled CFG AHB, 2 for unavailable
+CX, 3 for stopped clocks, 4 after reading GR0 and 5 for invalid reads.
+Use the valid mask, not an unread zero. The 13 allowed reads exclude GX,
+GMU and SMMU context banks. No clocks, domains or streams are changed.
+Even stage 4 is not a rendering result. GOP still uses the CPU.
+
+Check one complete SQE, GMU, AQE and ZAP set with
+`python scripts/nx769j_gpu_firmware.py DIRECTORY`. See the
+[stock comparison](../../docs/official-vendor-drivers.md) for release IDs.
+The survey does not load these files.
+
+## 20F66 staged driver
+
 Adreno 750 (`qcom,adreno-43051401`, gen7_9_1) bring-up on SM8650. The code runs in the kernel because the minimal UEFI
 firmware has none of the vendor clock, RPMh or SCM drivers that houji's handoff path relies on.
 

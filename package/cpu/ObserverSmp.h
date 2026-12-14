@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 extern void nx769j_adsp_survey(void);
+extern void nx769j_gpu_survey(void);
 extern void nx769j_opp_tick(unsigned ready);
 extern void nx769j_opp_report(unsigned ready, unsigned active);
 extern unsigned int processor_count;
@@ -63,5 +64,8 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
         unsigned opt = 0;
         if (PE_parse_boot_argn("nx769j-adsp-ro", &opt, sizeof(opt)) && opt == 1)
             nx769j_adsp_survey();
+        opt = 0;
+        if (PE_parse_boot_argn("nx769j-gpu-ro", &opt, sizeof(opt)) && opt == 1)
+            nx769j_gpu_survey();
     }
 }

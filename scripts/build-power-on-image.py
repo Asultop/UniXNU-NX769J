@@ -256,11 +256,29 @@ def check_observer_cpus(root):
                 f'Unexpected CPU at ADT index {i}. Reserve MPIDR 0x100 for CDC')
 
 
+def check_gpu_handoff(blob):
+    nodes = dict(fdt.walk(blob))
+    def expect(name, *cells):
+        require(nodes.get('/soc/' + name, {}).get('reg') == struct.pack('>' + 'I' * len(cells), *cells),
+                'Unexpected NX769J GPU resource ' + name)
+    expect('clock-controller@100000', 0x100000, 0x1f4200)
+    expect('clock-controller@3d90000', 0x3d90000, 0x9800)
+    expect('kgsl-smmu@3da0000', 0x3da0000, 0x40000)
+    require(nodes.get('/soc/qcom,kgsl-3d0@3d00000', {}).get('qcom,chipid') == struct.pack('>I', 0x43051401),
+            'Unexpected NX769J KGSL chip ID')
+
+
 def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
     probe = [a for a in arguments if a.partition('=')[0] == 'nx769j-opp-ro']
     control = [a for a in arguments if a.partition('=')[0] == 'nx769j-epss']
     survey = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-ro']
+    gpu = [a for a in arguments if a.partition('=')[0] == 'nx769j-gpu-ro']
+    if gpu:
+        require(gpu == ['nx769j-gpu-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
+                not any(a.partition('=')[0] in ('nx769j-gpu', 'gpu-addon') for a in arguments) and
+                all(marker in kernel for marker in (b'NX769J GPU gates stage=', b'NX769J GPU ARC match=')),
+                'GPU survey requires supervised RAM and the read-only clock observer')
     if survey:
         needed = (*OBSERVER_SMP, 'nx769j-cdc-early=1', 'nx769j-cdc-wd=1', 'nx769j-fb=1',
                   'nx769j-ufs-ro=1', 'sheng-data-persist=0', 'data-persist=0', 'offline-legacy-cpu-present=1')
@@ -422,6 +440,8 @@ def large_fat(args, dest, loader):
         if 'nx769j-adsp-ro=1' in spec['kernel_args']:
             require(has_data, 'ADSP survey needs a RAM Data seed')
             nx769j_adsp.check_handoff(args.abl_fdt.read_bytes())
+            if 'nx769j-gpu-ro=1' in spec['kernel_args']:
+                check_gpu_handoff(args.abl_fdt.read_bytes())
         require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
         if has_data:
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])

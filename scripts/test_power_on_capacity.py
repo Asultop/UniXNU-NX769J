@@ -191,6 +191,15 @@ class DiagnosticTests(unittest.TestCase):
         survey = governor + ['nx769j-adsp-ro=1']
         power = bounded + b'NX769J ADSP smem rc=\0NX769J ADSP cmd-db ok=\0'
         boot.check_early_console(power, paired, survey, root)
+        gpu = survey + ['nx769j-gpu-ro=1']
+        observed = power + b'NX769J GPU gates stage=\0NX769J GPU ARC match=\0'
+        boot.check_early_console(observed, paired, gpu, root)
+        for bad in (gpu + ['nx769j-gpu-ro=1'], gpu + ['nx769j-gpu=1'], gpu + ['gpu-addon=1'],
+                    governor + ['nx769j-gpu-ro=1']):
+            with self.assertRaisesRegex(ValueError, 'GPU survey'):
+                boot.check_early_console(observed, paired, bad, root)
+        with self.assertRaisesRegex(ValueError, 'GPU survey'):
+            boot.check_early_console(power, paired, gpu, root)
         for bad in (survey + ['nx769j-adsp-ro=1'], survey + ['data-persist=1'], survey[:-2] + survey[-1:]):
             with self.assertRaisesRegex(ValueError, 'ADSP survey'):
                 boot.check_early_console(power, paired, bad, root)
