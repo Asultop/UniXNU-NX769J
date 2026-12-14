@@ -1074,3 +1074,34 @@ There were 32 watchdog ACKs and no captured panic. The host ended capture
 on budget and explicitly requested EDL on COM20. USB 1-2.2 enumerated
 COM10 `05c6:9008` 0.502 s after GO. This verifies a commanded return only.
 See [9008 power limits](official-edl-power.md) before another long trial.
+
+## D94AP RAM run 29
+
+On December 14, 2026, the RAM29 kernel sources in `bdc672c` produced
+`0e7ce23209175772d7699ee956bc33ab9c6b778550eda14c159c3cad1d6a15ec`.
+The native fileset had zero missing or stubbed bindings. QEMU checked the
+Android action, the full 806 bytes of arguments and eleven image cases.
+A short read-only boot of run 28 found SID7 readings of 3487, 3537 and
+3537 mV. The normal trial backed up run 28, wrote `boot_a` alone and
+verified its complete 96 MiB readback against
+`0b052295a72ef1d10533ab39e658d739a0384b22d7d481611dd618d7f8a2fa09`.
+
+OS and SystemOS verified. XNU started 1 GiB RAM Data. Seven CPUs reported
+both masks `0x7f` and 104/21/217 successful EPSS requests. Peak TSENS
+was 52.1 C. All 14 logged SID7 samples were 3487 or 3537 mV. The global
+SMEM partition at offset `0x1000` contained 15 uncached headers and zero
+cached headers. The observer returned `item81-missing` after 81 reads.
+The ADSP descriptor and TX FIFO were present. No RX FIFO was observed.
+
+The private GMU stage had 17 rings. Its software walk returned
+`GPU GMU tables=0 pages=139 pt=6 ias=39 oas=36 mapped=0`.
+CX was deferred and skipped after 12 reports. No live SMMU survey ran.
+The last display sample had no clients or swaps. At 15000 polls Goodix
+had three frames and no contacts. This short capture covered neither
+UI presentation nor gestures.
+
+The host received 155734 bytes with SHA-256
+`2f98f9d1dfc00d3ad6b297fbfa68e3a43485d134b0c79c55cd34fc8da4198719`,
+24 watchdog ACKs and no captured panic. At the capture budget it sent GO
+on COM20. COM10 `05c6:9008` returned on USB 1-2.2 after 0.451 s. This
+was a commanded return. See `out/ios27/ram29/hw.log` and `hw-ram29/`.

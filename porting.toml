@@ -388,6 +388,13 @@ revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "Seven XNU CPUs reached timer and IPI masks 0x7f. EPSS recorded 169/28/251 requests with no reported failures."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "Seven XNU CPUs reached timer and IPI masks 0x7f. EPSS recorded 104/21/217 requests with no reported failures."
+
 [[area]]
 id = "memory"
 status = "implemented"
@@ -436,6 +443,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "The unbound GMU stage reported first ring 0x60002350 and last ring 0x60012350 with mapped=0."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "The software audit of the 139 private backing pages and six translation pages succeeded with 39-bit input and 36-bit output. No stream was attached."
 
 [[area]]
 id = "storage"
@@ -621,6 +635,13 @@ revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "OS and SystemOS verification returned zero. RAM Data started with 1073741824 bytes."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "Both OS policies verified with RAM Data active."
+
 [[area]]
 id = "display"
 status = "implemented"
@@ -789,6 +810,13 @@ revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "First client entry to first successful open took 55 us. Four entries and zero prepares, swaps or copies at the final GOP report. No frame evidence in this capture."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "The last report showed zero client entries, prepares and swaps. No screen capture was produced during the short trial."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -943,6 +971,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "HID key and touch drivers registered. Goodix recorded three frames, zero contacts and no bad frames in 20000 polls."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "At 15000 polls Goodix reported three frames without contacts or errors."
 
 [[area]]
 id = "gpu"
@@ -1126,6 +1161,13 @@ revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "GMU staging returned zero for 17 rings, 77808 external bytes and 540 TCM bytes. CX was off. No DMA or firmware execution."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "All 17 rings staged. CX remained deferred for 12 reports. No live stream inventory or command execution occurred."
+
 [[area]]
 id = "network"
 status = "planned"
@@ -1292,6 +1334,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "SID1 was comparator-only. SID7 reported 3388 to 3537 mV. Boot battery lookup returned -2 after 76 reads. Peak TSENS was 49.4 C."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "At global offset 0x1000 the observer counted 15 uncached items and no cached entries. Item 81 was missing. The 14 logged SID7 samples were 3487 or 3537 mV."
 
 [[area]]
 id = "packaging"
@@ -1725,6 +1774,13 @@ revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "QEMU checked 11 cases, the Android action and 806 boot argument bytes. The complete boot_a readback matched the candidate."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "All 11 cases and both QEMU menu actions passed. The full 96 MiB boot_a readback matched RAM29."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2045,3 +2101,10 @@ reference = "docs/EARLY-CDC.md"
 revision = "4d77f02df64a2f4ef9ad55f3d087a253aca7510b"
 command = "Compare out/ios27/ram28/hw.log with hw-ram28/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 28."
 result = "217468 CDC bytes, 32 ACKs and no captured panic. COM10 appeared on the same path 0.502 s after CDC-EDL GO."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "bdc672c9b1b97ad4ee4b2a59ee8666ec390b1632"
+command = "Compare out/ios27/ram29/hw.log with hw-ram29/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 29."
+result = "The 155734-byte stream contained 24 ACKs. COM10 returned on the same physical path 0.451 s after GO."
