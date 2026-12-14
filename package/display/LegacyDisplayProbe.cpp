@@ -44,6 +44,14 @@ IOService *owner;
 const volatile uint32_t *pixels;
 bool attempted;
 uint32_t copies, retired, errors, accepted, rejected, clients, ticks, blanks;
+uint32_t vsyncEvents[6], clientEntries, prepares;
+// First timestamps are independent milestones. Opens can overlap and one
+// swap can prepare scanout twice. Never pair callbacks by array index.
+uint64_t firstOpen, firstClient, firstValidation, firstPrepare, firstCopy, firstRetire;
+void stamp(uint64_t &target, uint64_t now) {
+    uint64_t zero = 0;
+    __atomic_compare_exchange_n(&target, &zero, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
 
 // One display work loop owns these counters. Gaps include idle periods.
 struct Timing {
@@ -181,12 +189,16 @@ void native_legacy_registration_observed(IOService *display) {
 void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
     printf("NX769J GOP pm=%u status=0x%x state=%lu\n", stage, status, ordinal);
 }
-void native_legacy_client_enter(task_t, uint32_t) {}
+void native_legacy_client_enter(task_t, uint32_t) {
+    if (__atomic_add_fetch(&clientEntries, 1, __ATOMIC_RELAXED) == 1) stamp(firstOpen, mach_absolute_time());
+}
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
+    if (client && !status && !__atomic_load_n(&firstClient, __ATOMIC_RELAXED)) stamp(firstClient, mach_absolute_time());
     if (sample(clients, 64)) printf("NX769J GOP client pid=%d status=0x%x open=%u\n", proc_selfpid(), status, client != nullptr);
 }
 void native_legacy_swap_validation_observed(bool ok, unsigned reason, const void *, const void *surface) {
     if (!sample(ok ? accepted : rejected, 600)) return;
+    if (ok && count(accepted) <= 3) stamp(firstValidation, mach_absolute_time());
     printf("NX769J GOP swap valid=%u reason=%u\n", ok, reason);
     if (ok && !reason && surface) {
         // The family has just validated this live IOSurface. Never retain it.
@@ -199,6 +211,12 @@ uint32_t nx769j_gop_copy_number(void) { return count(copies); }
 void nx769j_preview_status(void) {
     printf("NX769J GOP totals swaps=%u refused=%u copies=%u retired=%u blanks=%u errors=%u\n",
         count(accepted), count(rejected), count(copies), count(retired), count(blanks), count(errors));
+    printf("NX769J GOP cadence armed=%u sent=%u idle=%u late=%u start=%u attrs=%u opens=%u prepares=%u\n",
+           count(vsyncEvents[0]), count(vsyncEvents[1]), count(vsyncEvents[2]), count(vsyncEvents[3]),
+           count(vsyncEvents[4]), count(vsyncEvents[5]), count(clientEntries), count(prepares));
+    auto us = [](uint64_t &t) { return elapsedUs(__atomic_load_n(&t, __ATOMIC_RELAXED)); };
+    printf("NX769J GOP first_us enter=%llu open=%llu valid=%llu prepare=%llu copy=%llu retire=%llu\n",
+           us(firstOpen), us(firstClient), us(firstValidation), us(firstPrepare), us(firstCopy), us(firstRetire));
 }
 void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uint32_t planes,
                                     uint64_t stride, uint64_t allocation, uint64_t length) {
@@ -208,6 +226,7 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uin
 // CPU copy only. No firmware progress animation owns the buffer at this phase.
 bool native_legacy_prepare_scanout(void) {
     if (!owner) return false;
+    if (__atomic_add_fetch(&prepares, 1, __ATOMIC_RELAXED) == 1) stamp(firstPrepare, mach_absolute_time());
     nx769j_panel_prepare();
     return true;
 }
@@ -217,6 +236,7 @@ void nx769j_bgra_copy_observed(uint64_t delta, uint64_t bytes, const uint32_t *s
                                uint64_t stride, uint64_t w, uint64_t h, uint32_t format, uint32_t planes) {
     const uint64_t now = mach_absolute_time();
     const bool report = sample(copies, 120);
+    if (report) stamp(firstCopy, now);
     const uint32_t copy = count(copies);
     bool cached = src && !(reinterpret_cast<uintptr_t>(src) & 3) && format == 0x42475241 && !planes &&
                   w == kWidth && h == kHeight && stride >= kStride && !(stride & 3) &&
@@ -246,8 +266,9 @@ void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t byt
     if (status && sample(errors, 100)) printf("NX769J GOP transfer failure=0x%x bytes=%llu\n", status, bytes);
 }
 void native_legacy_retirement_observed(IOService *display) {
-    if (owner == display && sample(retired, 300))
-        printf("NX769J GOP retired=%u copies=%u blanks=%u errors=%u\n", count(retired), count(copies), count(blanks), count(errors));
+    if (owner != display || !sample(retired, 300)) return;
+    stamp(firstRetire, mach_absolute_time());
+    printf("NX769J GOP retired=%u copies=%u blanks=%u errors=%u\n", count(retired), count(copies), count(blanks), count(errors));
 }
 void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
     if (kind == 1) {
@@ -259,6 +280,7 @@ void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, u
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
+    if (event < 6) __atomic_add_fetch(&vsyncEvents[event], 1, __ATOMIC_RELAXED);
     if (event == 4 || (event == 1 && sample(ticks, 3600))) printf("NX769J GOP vsync event=%u hz=%u\n", event, hz);
 }
 __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *, void *caller) {

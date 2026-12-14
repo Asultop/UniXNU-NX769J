@@ -187,7 +187,7 @@ bool send(const Preview &frame, uint32_t sequence) {
 }
 
 void worker(void *, wait_result_t) {
-    uint32_t i = 0;
+    uint32_t i = queue ? 0 : limit;
     uint64_t start = mach_absolute_time();
     for (;;) {
         if (i < limit && __atomic_load_n(&produced, __ATOMIC_ACQUIRE) != i) {
@@ -219,14 +219,17 @@ bool requested(const char *arg) {
 extern "C" void nx769j_preview_start(void) {
     if (!requested("nx769j-fb") || !requested("nx769j-cdc-early") || !requested("nx769j-cdc-wd")) return;
     thread_t thread = THREAD_NULL;
-    queue = static_cast<Queue *>(IOMallocZeroData(sizeof(Queue)));
-    if (queue && kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
+    if (!requested("nx769j-fb-timing")) queue = static_cast<Queue *>(IOMallocZeroData(sizeof(Queue)));
+    // The status thread also reports idle periods with no incoming swaps.
+    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
-        printf("NX769J GOP preview=3 %ux%u RGB565 max=%u\n", width, height, limit);
     } else {
-        // Preserve the overlay handoff and timing even under memory pressure.
         if (queue) IOFreeData(queue, sizeof(Queue));
         queue = nullptr;
+        printf("NX769J GOP status worker unavailable\n");
+    }
+    if (queue) printf("NX769J GOP preview=3 %ux%u RGB565 max=%u\n", width, height, limit);
+    else {
         produced = limit;
         printf("NX769J GOP preview=0 timing only\n");
     }

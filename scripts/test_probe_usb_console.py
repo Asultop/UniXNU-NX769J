@@ -121,6 +121,84 @@ class BootProgressTest(unittest.TestCase):
         self.assertIn('retired=1', stream.progress.last)
         self.assertFalse(stream.failure or stream.progress.ui_loop)
 
+    def test_gop_first_and_latest_samples_survive_split_ack_and_echoes(self):
+        zero = 'NX769J GOP totals swaps=0 refused=0 copies=0 retired=0 blanks=0 errors=0'
+        four = 'NX769J GOP totals swaps=4 refused=0 copies=4 retired=4 blanks=0 errors=0'
+        five = 'NX769J GOP totals swaps=5 refused=0 copies=5 retired=5 blanks=0 errors=0'
+        clients = [f'NX769J GOP client pid={pid} status=0x0 open=1' for pid in (59, 61, 115)]
+        pm = [f'NX769J GOP pm={stage} status=0x0 state={int(stage > 1)}' for stage in range(1, 5)]
+        copy = 'NX769J GOP time=copy n=1 avg_us=1771 max_us=1771 over16=0 over33=0 over100=0'
+        probe = 'NX769J GOP time=probe n=1 avg_us=8597 max_us=8597 over16=0 over33=0 over100=0'
+        gap = 'NX769J GOP time=gap n=1 avg_us=64247 max_us=64247 over16=1 over33=1 over100=0'
+        latest = 'NX769J GOP time=copy n=3 avg_us=4019 max_us=7612 over16=0 over33=0 over100=0'
+        rows = [*pm, zero, *clients, copy, probe, gap, latest, four, five]
+        raw = b''.join(f'[  143.103032]: {row}\r\n{row}\n'.encode() for row in rows)
+        raw = raw.replace(b'pid=61', b'pid=6\r\nNX769J WD ACK 1234abcd\r\n1')
+        for size in (1, 17, 1024, len(raw)):
+            with self.subTest(size=size):
+                messages = []
+                stream = ObserverText(messages.append)
+                for i in range(0, len(raw), size):
+                    stream.console(raw[i:i + size])
+                self.assertEqual(messages, ['XNU: ' + row for row in rows])
+                self.assertEqual(list(stream.progress.events.values()), [row for row in rows if row != four])
+                self.assertEqual(stream.progress.last, five)
+                self.assertFalse(stream.failure or stream.progress.ui_loop or stream.progress.supply_low)
+
+    def test_gop_snapshots_are_bounded_and_independent_of_boot_decisions(self):
+        stream = ObserverText()
+        for n in range(1, 201):
+            stream.console(f'NX769J GOP client pid={n} status=0x0 open=1\n'
+                           f'NX769J GOP retired={n} copies={n} blanks=0 errors=0\n'
+                           f'NX769J GOP time=probe n={n} avg_us=4 max_us=8 over16=0 over33=0 over100=0\n'.encode())
+        events = list(stream.progress.events.values())
+        self.assertEqual(sum('GOP client ' in row for row in events), 16)
+        self.assertEqual(len(events), 16 + 2 + 2)
+        self.assertIn('NX769J GOP retired=200 copies=200 blanks=0 errors=0', events)
+        self.assertIn('time=probe n=200 ', stream.progress.last)
+        self.assertFalse(any('GOP totals' in row for row in events))
+        stream.console(b'NX769J GOP client pid=1 status=0xe00002bc open=0\n')
+        self.assertIn('status=0xe00002bc open=0', stream.progress.last)
+        stream.console(b'NX769J BCL trip sid=7 levels=2\n'
+                       b'NX769J GOP totals swaps=1 refused=0 copies=1 retired=1 blanks=0 errors=0\n')
+        self.assertEqual(stream.progress.supply_trip, (7, 2))
+        self.assertFalse(stream.failure or stream.progress.ui_loop)
+
+    def test_first_timestamps_survive_stale_rows_and_split_cadence(self):
+        stream = ObserverText()
+        idle = 'NX769J GOP cadence armed=0 sent=0 idle=0 late=0 start=1 attrs=0 opens=0 prepares=0'
+        waiting = idle.replace('opens=0', 'opens=4')
+        empty = 'NX769J GOP first_us enter=0 open=0 valid=0 prepare=0 copy=0 retire=0'
+        opened = empty.replace('enter=0 open=0', 'enter=112348826 open=112348881')
+        sent = opened.replace('valid=0', 'valid=143005427')
+        vsync = 'NX769J GOP vsync event=5 hz=60'
+        plan = 'NX769J GPU GMU plan=0 ext=77808 tcm=540 queues=17 first=60002350 last=60012350 mapped=0'
+        rows = [idle, empty, vsync, plan, waiting, opened, idle, empty, sent, sent[:-1],
+                sent.replace('112348826', '112348828'), waiting.replace('opens=4', 'opens=3')]
+        data = ''.join('[  1.002000]: ' + row + '\r\n' + row + '\n' for row in rows).encode()
+        for i in range(0, len(data), 7):
+            stream.console(data[i:i+7])
+        self.assertEqual(list(stream.progress.events.values()), [idle, empty, vsync, plan, waiting, sent])
+        self.assertFalse(stream.progress.ui_loop or stream.failure)
+
+    def test_gop_partial_and_stale_rows_do_not_replace_complete_samples(self):
+        messages = []
+        stream = ObserverText(messages.append)
+        totals = b'NX769J GOP totals swaps=5 refused=0 copies=5 retired=4 blanks=0 errors=0'
+        timing = b'NX769J GOP time=copy n=3 avg_us=4019 max_us=7612 over16=0 over33=0 over100=0'
+        stream.console(totals + b'\n' + timing + b'\n')
+        retired = totals.replace(b'retired=4', b'retired=5')
+        stream.console(retired + b'\n')
+        stream.console(totals + b'\n' + timing.replace(b'n=3', b'n=1') + b'\n')
+        stream.console(totals[:-1] + b'\n' + timing[:-1] + b'\n' + timing.replace(b'copy', b'unknown') + b'\n')
+        pending = retired.replace(b'swaps=5', b'swaps=6')
+        stream.console(b'NX769J GOP client pid=99 status=0x0 open=\n' + pending)
+        self.assertEqual(messages, ['XNU: ' + row.decode() for row in (totals, timing, retired)])
+        self.assertEqual(stream.progress.last, retired.decode())
+        stream.console(b'\n')
+        self.assertEqual(stream.progress.last, pending.decode())
+        self.assertEqual(list(stream.progress.events.values()), [row.decode() for row in (totals, timing, pending)])
+
     def test_ram_desktop_distinguishes_mount_probes_from_asset_opens(self):
         messages = []
         stream = ObserverText(messages.append)

@@ -64,15 +64,31 @@ class KernelProgress:
     thermal = re.compile(
         rb'(?:\[ *\d+\.\d+\]: )?NX769J THERM n=([1-9]\d{0,9}) deciC=(-?\d{1,4}),(-?\d{1,4}),'
         rb'(-?\d{1,4}),(-?\d{1,4}) gpu=(-?\d{1,4}) retry=\d{1,2}\r?')
+    # Preserve the wire text. Each timing series has its own cumulative sample count.
+    gop_timing = re.compile(
+        rb'NX769J GOP time=(copy|gap|probe) n=([1-9]\d{0,9}) avg_us=\d{1,20} max_us=\d{1,20} '
+        rb'over16=\d{1,10} over33=\d{1,10} over100=\d{1,10}\r?$')
+    gop_totals = re.compile(
+        rb'NX769J GOP totals swaps=(\d{1,10}) refused=(\d{1,10}) copies=(\d{1,10}) '
+        rb'retired=(\d{1,10}) blanks=(\d{1,10}) errors=(\d{1,10})\r?$')
+    gop_cadence = re.compile(
+        rb'NX769J GOP cadence armed=(\d{1,10}) sent=(\d{1,10}) idle=(\d{1,10}) late=(\d{1,10}) '
+        rb'start=(\d{1,10}) attrs=(\d{1,10}) opens=(\d{1,10}) prepares=(\d{1,10})\r?$')
+    gop_first = re.compile(
+        rb'NX769J GOP first_us enter=(\d{1,20}) open=(\d{1,20}) valid=(\d{1,20}) '
+        rb'prepare=(\d{1,20}) copy=(\d{1,20}) retire=(\d{1,20})\r?$')
+    gop_retired = re.compile(
+        rb'NX769J GOP retired=(\d{1,10}) copies=(\d{1,10}) blanks=(\d{1,10}) errors=(\d{1,10})\r?$')
+    gop_client = re.compile(rb'NX769J GOP client pid=(\d{1,10}) status=0x[\da-fA-F]{1,8} open=([01])\r?$')
     # Keep one example per hardware stage. Raw captures retain every sample.
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
         rb'NX769J (GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
-        rb'sample=[1-5]|incomplete|source|totals|pm|client|'
-        rb'swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
-        rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX|GR0)|'
+        rb'sample=[1-5]|incomplete|source|pm=[1-4]|'
+        rb'swap valid=[01]|vsync event=[0-5]|cpu-copy|transfer failure)|'
+        rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX|GR0|GMU plan)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
         rb'BAT boot|BCL (?:routes|sid=[17] state=[a-z-]+)|'
@@ -137,6 +153,8 @@ class KernelProgress:
         self.requested_uuid = None
         self.ready = {}
         self.helper_pids = {}
+        self.gop_clients = set()
+        self.gop_counts = {}
         self.ui_failures = {}
         self.ui_pids = set()
         self.ui_loop = None
@@ -159,6 +177,41 @@ class KernelProgress:
         self.events[key] = message
         if self.report:
             self.report('XNU: ' + message)
+
+    def _gop(self, line):
+        if match := self.gop_client.search(line):
+            pid, opened = match.groups()
+            if pid in self.gop_clients or len(self.gop_clients) < 16:
+                self.gop_clients.add(pid)
+                self._record(('gop-client', pid, opened), match[0].rstrip().decode('ascii'))
+            return
+        if match := self.gop_totals.search(line):
+            stage, counts = b'GOP totals', tuple(map(int, match.groups()))
+        elif match := self.gop_cadence.search(line):
+            stage, counts = b'GOP cadence', tuple(map(int, match.groups()))
+        elif match := self.gop_first.search(line):
+            stage, counts = b'GOP first_us', tuple(map(int, match.groups()))
+            # A first timestamp can only transition from missing to present.
+            if any(a and a != b for a, b in zip(self.gop_counts.get(stage, ()), counts)):
+                return
+        elif match := self.gop_retired.search(line):
+            # Older boots only report retirement. Keep this separate from periodic totals.
+            stage, counts = b'GOP retired', tuple(map(int, match.groups()))
+        elif match := self.gop_timing.search(line):
+            stage, counts = b'GOP time=' + match[1], (int(match[2]),)
+        else:
+            return
+
+        # Ignore echoes and stale rows. Any counter can advance between polls.
+        previous = self.gop_counts.get(stage)
+        if previous is not None and (counts == previous or any(a < b for a, b in zip(counts, previous))):
+            return
+        self.gop_counts[stage] = counts
+        # Report each change live, but retain only the first and latest per series.
+        # Reinsert the latest in arrival order for progress.last and offline checkpoints.
+        key = ('hardware' if previous is None else 'gop-latest', stage)
+        self.events.pop(key, None)
+        self._record(key, match[0].rstrip().decode('ascii'))
 
     def _compare_root(self):
         # NativeUfs can finish asynchronous publication before or after the
@@ -304,6 +357,8 @@ class KernelProgress:
             if match := self.desktop.search(line):
                 detail = match[0].rstrip()
                 self._record(('desktop', detail), detail.decode('ascii'))
+            if b'NX769J GOP ' in line:
+                self._gop(line)
             if match := self.hardware.search(line):
                 self._record(('hardware', match[1]), match[0].rstrip().decode('ascii'))
             for pattern, label in self.milestones:

@@ -239,7 +239,11 @@ void absolutetime_to_nanoseconds(uint64_t n, uint64_t *out) { *out = n; }
 void IOSleep(unsigned) {}
 void *IOMallocZeroData(size_t n) { return calloc(1, n); }
 void IOFreeData(void *p, size_t) { free(p); }
-bool PE_parse_boot_argn(const char *, unsigned *v, size_t) { *v = 1; return true; }
+bool timingOnly;
+bool PE_parse_boot_argn(const char *name, unsigned *v, size_t) {
+    *v = 1;
+    return timingOnly || strcmp(name, "nx769j-fb-timing") != 0;
+}
 int kernel_thread_start(void (*)(void *, int), void *, int *) { return KERN_SUCCESS; }
 void thread_deallocate(thread_t) {}
 extern "C" void nx769j_preview_status() {}
@@ -249,9 +253,17 @@ extern "C" int nx769j_cdc_preview_row(const char *p, unsigned n) {
 }
 '''
         harness = r'''
-int main() {
+int main(int argc, char **) {
+    timingOnly = argc > 1;
     nx769j_preview_start();
     alignas(8) static uint32_t image[1116 * 2480];
+    if (timingOnly) {
+        assert(enabled && !queue && produced == limit);
+        assert(!nx769j_preview_copy(image, 1116, 2480, 1));
+        assert(handedOff && !queue && produced == limit && !consumed);
+        nx769j_preview_blank(1, 1);
+        return 0;
+    }
     for (unsigned x = 0; x < 1116; x++) image[x] = (x & 1) ? 0xff0000 : 0x00ff00;
     image[1116*2480-1] = 0x0000ff;
     // Real D94AP BGRA uses 4608 bytes per row. Make padding visibly wrong.
@@ -322,6 +334,11 @@ int main() {
                                              if not line.startswith('#include')) + harness, encoding='ascii')
             subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(unit), '-o', str(program)], check=True)
             raw = subprocess.check_output([str(program)], timeout=10)
+            timing = subprocess.check_output([str(program), 'timing'], timeout=5)
+            self.assertIn(b'preview=0 timing only', timing)
+            self.assertIn(b'GOP phase=other copy=1', timing)
+            self.assertIn(b'GOP blank=1', timing)
+            self.assertNotIn(b'GOP sample=', timing)
         self.assertEqual(raw.count(b'NX769J GOP blank='), 3)
         self.assertEqual(raw.count(b'NX769J GOP span=band'), 1)
         self.assertIn(b'span=band first=16 last=17 before_us=0 start_us=5003041347 last_us=5003044347 end_us=5003046347 by=clear', raw)

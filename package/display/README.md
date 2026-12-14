@@ -24,6 +24,12 @@ swap validation, CPU copies and retirement separately. None of these counters
 alone identifies visible content. Verify the panel before claiming a lock
 screen. See [early CDC](../../docs/EARLY-CDC.md).
 
+With `nx769j-fb=1`, add `nx769j-fb-timing=1` to skip the RGB565 queue
+and conversion. The status worker still reports cadence and first timestamps
+in device microseconds. Zero means the callback has not run. A client entry
+can fail, and one swap can prepare twice. Logo detection and panel handoff
+remain active. Omit the timing flag for screenshot evidence.
+
 ## iOS 16.5 (20F66)
 
 The built-in IOSurfaceRoot, IOMobileFramebuffer (AppleCLCD) and IOWatchdog that
