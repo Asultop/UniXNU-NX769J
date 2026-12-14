@@ -430,6 +430,13 @@ revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "Seven CPUs reached 0x7f in both masks. EPSS recorded 91/16/194 votes and no failure."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "Seven XNU CPUs reached both 0x7f masks. The last EPSS counts were 77/15/186 with no failed vote."
+
 [[area]]
 id = "memory"
 status = "implemented"
@@ -520,6 +527,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "The 143 GMU backing and six table pages passed the binding and cache checks. The private ADSP window was sealed and both metadata buffers prepared."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "A complete private SMEM walk found a 376736-byte gap and a 32-byte cache line. The AP endpoint requires 360 bytes. No allocation."
 
 [[area]]
 id = "storage"
@@ -747,6 +761,13 @@ revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "OS and SystemOS verified. RAM Data started. All 56 loads passed with 24287528 copied and 43396913 zero bytes. Both private MDT buffers passed."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "OS and SystemOS verified. RAM Data started and 56 ADSP segments passed private staging."
+
 [[area]]
 id = "display"
 status = "implemented"
@@ -957,6 +978,13 @@ revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "SpringBoard and backboardd started. GOP still showed zero opens and swaps at 91.012 seconds. No panel capture."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "SpringBoard and backboardd started. GOP still had no opens or swaps at 96.842 seconds. No frame was captured."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1153,6 +1181,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "1625 key polls had no events or faults. Goodix reported three frames in 15000 polls without contacts or errors."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "Goodix recorded three frames with no contacts or errors in 12500 polls. No key event or fault in 1500 polls."
 
 [[area]]
 id = "gpu"
@@ -1378,6 +1413,13 @@ revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "The 17 queues and three TCM transfers passed private staging. All 51 CX waits lacked supply eligibility. No GMU or TCM write."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "All 51 CX checks lacked supply clearance. The private pages passed initial binding. No SMMU installation or GMU execution."
+
 [[area]]
 id = "network"
 status = "planned"
@@ -1586,6 +1628,13 @@ reference = "docs/EARLY-CDC.md"
 revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "The rail indices were 7 and 4 at level 384. AOSS up=0x3f, pending=0. SCPQ went from FULLON to DISABLED between 56.264 and 61.392 seconds while cmd_en=1 us=0 bt=0."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "The AOP acknowledged a single doorbell in two polls, with both mailbox lengths zero. Eight DISABLED rows showed icl=1 and us=0."
 
 [[area]]
 id = "packaging"
@@ -2061,6 +2110,13 @@ revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "QEMU passed both entries, 877 argument bytes and 11 cases. Full boot_a readback matched RAM34."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "Both menu paths, 895 argument bytes and 11 QEMU image cases passed. All 96 MiB read back as RAM35."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2423,3 +2479,10 @@ reference = "docs/EARLY-CDC.md"
 revision = "013d31a4c66f1191241c09895578157e932485fc"
 command = "Compare out/ios27/ram34/hw.log with hw-ram34/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 34."
 result = "The 174263-byte CDC capture had 24 ACKs with no panic. The same USB path returned as COM10 0.394 s after GO."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "3d140c608477c52131d17203a132fc22f9278c65"
+command = "Compare out/ios27/ram35/hw.log with hw-ram35/verified.json and boot.cdc in the 24A446 trial directory. See D94AP RAM run 35."
+result = "CDC captured 171353 bytes and 22 watchdog ACKs without a panic. Fresh COM10 appeared on USB 1-2.2 0.486 seconds after GO."

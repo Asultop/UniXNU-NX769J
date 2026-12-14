@@ -1266,3 +1266,34 @@ with SHA-256 `472b40a3d1ed6f15149ac601779adfba1e9f33a0ae899e3916671d2679e1d2af`.
 The host counted 24 ACKs and no panic. COM20 GO preceded fresh COM10
 `05c6:9008` on USB 1-2.2 by 0.394 s. See `out/ios27/ram34/hw.log` and
 `hw-ram34/verified.json`.
+
+## D94AP RAM run 35
+
+On December 15, 2026 (Shanghai), `3d140c6` produced MH_FILESET
+`e7383f5ba252fceabf4d116e9659096f42c6e821414a515bbe1c335149f1e722`
+with no missing or stubbed bindings. The host passed 97 tests, 265 branch
+checks, 11 QEMU image cases, both menu entries and 895 argument bytes.
+RAM34 supply preflight ended at 3537, 3537 and 3587 mV. The host saved
+all 96 MiB of RAM34 and wrote only `boot_a`. The full readback matched
+`0dfbacda53245840828a8515728c049a9a4dd881d241cba02a0b1e7548ef7bbf`.
+
+OS and SystemOS verified and 1 GiB RAM Data started. Both ADSP images
+passed staging. The [AOP channel](official-aop-link.md) acknowledged one
+doorbell. The [SMP2P scan](official-smp2p.md) found room for the AP item.
+The driver left the partition unmodified. All 12 reports showed a GLINK
+descriptor and TX, no RX and no ready bit. The [charger](official-charger-transition.md)
+reported input current limiting in eight DISABLED samples. SID7 returned
+3487 mV once and 3537 mV 12 times. All 51 CX checks lacked supply clearance.
+The GMU image passed initial staging. The deferred context path did not run.
+
+Seven CPUs reached both cumulative `0x7f` masks. EPSS ended at 77/15/186
+votes with no failures. TSENS peaked at 51.3 C. The keys had no events or
+faults in 1500 polls. Goodix had three frames in 12500 polls, no contacts
+and no errors. SpringBoard (30) and backboardd (61) started. At 96.842 s
+GOP had zero opens and swaps. This trial has no panel image.
+
+The 171353-byte `hw-ram35/boot.cdc` has SHA-256
+`0694a62b52ecf647affb0cd8693df20ad3a673d00120a65920dcabea4afb017a`.
+The capture contained 22 watchdog ACKs and no panic. COM20 GO preceded
+fresh COM10 `05c6:9008` on USB 1-2.2 by 0.486 s. This was a commanded
+return. See `out/ios27/ram35/hw.log` and `hw-ram35/verified.json`.

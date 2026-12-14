@@ -78,3 +78,10 @@ A live allocator still needs the hardware lock and a fresh layout check.
 `blocked` reports a failed route, changed SMEM inventory or missing verified
 pair. Even a confirmed ACK leaves DSP authentication, launch and battery
 service registration outstanding.
+
+## RAM35 device result
+
+[Run 35](EARLY-CDC.md#d94ap-ram-run-35) confirmed the two box sizes,
+features 0 and the initial pair `ffff0000,ffff0000`. At 38.549706 seconds
+the AP observed `result=0 after=ffff,ffff up=0xff kicks=1 polls=2 pending=0,0`.
+This establishes a live AOP ACK. The DSP remained unsubmitted.

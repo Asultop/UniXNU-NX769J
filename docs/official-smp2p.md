@@ -108,3 +108,9 @@ late 443, restart and stop cleanup. The [Houji peer](../package/battery/transpor
 finds 429 with its own parser, adds 443 and late 480, completes 88 GETs in
 eight cycles and reads both stop edges. Hardware lock acquisition, IPCC
 delivery and DSP startup remain unverified on NX769J.
+
+## RAM35 device result
+
+At 38.549425 s in [run 35](EARLY-CDC.md#d94ap-ram-run-35), the fresh walk
+returned `unique=1 base=0x19f000 gap=376736 need=360 line=32 reads=80 err=0 ro=1`.
+Both SMP2P items remained absent through sample 12. The gap is a snapshot.

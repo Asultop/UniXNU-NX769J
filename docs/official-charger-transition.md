@@ -154,3 +154,11 @@ both log formats. A separate host replay of the route loop and reporting
 code with mock reads passed 266 streams of eight pairs. The parser accepted
 4522 distinct rows with echoes in 19-byte chunks and raised no BCL events.
 These are host checks. RAM35 hardware behavior is unverified.
+
+## RAM35 device result
+
+[Run 35](EARLY-CDC.md#d94ap-ram-run-35) resolved DCDC APID 507 and MISC
+APID 512. All eight samples showed `state=DISABLED cmd_en=1 us=0 bt=0
+ft=9 icl=1 ra=0 ts=1`. The input current limit flag was set even in the
+first sample. There was no enabled sample in this run to compare against.
+The observations do not establish why charging stopped.
