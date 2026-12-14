@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-/* D94AP diagnostics only. Logical 1..6 map to physical 2..7. */
+/* D94AP only. Logical 1..6 map to physical 2..7. */
 #pragma once
 #include <stdint.h>
 
+extern void nx769j_opp_tick(unsigned ready);
 extern void nx769j_opp_report(unsigned ready, unsigned active);
 extern unsigned int processor_count;
 extern uint32_t processor_avail_count;
@@ -12,13 +13,13 @@ extern volatile uint32_t armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8];
 extern volatile int32_t armcpu_smp_psci_rc[8];
 extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
 
-/* Sample from one diagnostics worker. Keep the eight-core 20F66 EPSS policy
- * completely separate from this read-only observer configuration. */
-static inline void nx_observer_smp_report(unsigned lost)
+/* One worker owns the counters, load baselines and EPSS mappings. */
+static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsigned control)
 {
     static uint32_t timers[7], ipis[7];
     static unsigned last_state, reported;
-    unsigned ready = 0, timer_mask = 0, ipi_mask = 0;
+    static unsigned timer_mask, ipi_mask, seen_timers, seen_ipis;
+    unsigned ready = 0;
     for (unsigned i = 0; i < 7; ++i) {
         uint32_t t = armcpu_core_timer[i], p = armcpu_core_sgi[i];
         if (t != timers[i]) timer_mask |= 1u << i;
@@ -29,6 +30,17 @@ static inline void nx_observer_smp_report(unsigned lost)
             (armcpu_smp_step[i] == 7 && !armcpu_smp_fail[i] && !armcpu_smp_psci_rc[i] &&
              armcpu_smp_mpidr[i] == ((i + 1) << 8) &&
              (armcpu_smp_seen_mpidr[i] & 0xffff) == armcpu_smp_mpidr[i])) ready |= 1u << i;
+    }
+    const unsigned complete = ready == 0x7f && processor_count == 7 && processor_avail_count == 7 && armcpu_smp_running == 6;
+    if (complete) {
+        seen_timers |= timer_mask;
+        seen_ipis |= ipi_mask;
+    } else {
+        seen_timers = seen_ipis = timer_mask = ipi_mask = 0;
+    }
+    if (!report) {
+        if (control) nx769j_opp_tick(complete);
+        return;
     }
     printf("NX769J SMP cpus=%u avail=%u running=%u ready=0x%x timer=0x%x ipi=0x%x cdc_busy=%u\n",
            processor_count, processor_avail_count, armcpu_smp_running, ready, timer_mask, ipi_mask, lost);
@@ -41,6 +53,8 @@ static inline void nx_observer_smp_report(unsigned lost)
         last_state = ready;
         reported = 1;
     }
-    nx769j_opp_report(ready == 0x7f && processor_count == 7 && processor_avail_count == 7 && armcpu_smp_running == 6,
-                      timer_mask == 0x7f && ipi_mask == 0x7f);
+    // Allow idle CPUs to demonstrate progress in different intervals.
+    nx769j_opp_report(complete, seen_timers == 0x7f && seen_ipis == 0x7f);
+    timer_mask = ipi_mask = 0;
+    if (control) nx769j_opp_tick(complete);
 }

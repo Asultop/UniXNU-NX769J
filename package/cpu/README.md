@@ -124,19 +124,21 @@ XNU's signal, idle and reinitialization checks intact. Repeat the ordinary,
 stop-FEED and unfed boots. Check each capture for a panic separately from
 its watchdog return, then verify recurring timer and IPI deltas under load.
 
-## D94AP read-only frequency and temperature samples
+## D94AP frequency and temperature control
 
-`nx769j-opp-ro=1` selects `ObserverEpss.cpp` in the supervised RAM image.
-Omit the switch to disable it. It does not link the eight-core governor.
+The supervised RAM image selects `nx769j-epss=1`. Replace it with
+`nx769j-opp-ro=1` for observation only. Omit both to disable EPSS and TM.
+The image checker rejects conflicting governors. This path uses the D94AP
+logical CPU map and keeps the eight-core 20F66 driver separate.
 The first temperature sample requires seven available CPUs, six running
 secondaries and verified MPIDRs. The timer and IPI masks can stay partial
 when a core idles. Only the initial EPSS mapping waits for both masks to
-reach `0x7f` in one interval. OPP may start after THERM. Compare matching
+have each covered `0x7f` across intervals with stable topology. OPP may start after THERM. Compare matching
 sequence numbers. Loss of topology resets load baselines and suspends both
 reports. A missing TM mapping reports `-401` for all groups.
 
-The panel worker takes SMP and temperature samples at about 1 and 4 seconds
-from worker start, then every 20 ticks (about 5 seconds). CDC and display
+The SMP worker reports at about 1 and 4 seconds from startup and every
+5 seconds afterwards. CDC and display
 copy callbacks do no sensor work. The host still fails the capture on an
 incomplete group, the configured ceiling or a 35-second gap.
 
@@ -144,8 +146,23 @@ The NX769J stock tree at vendor_boot index 2 and Android handoff FDT
 agree on four EPSS windows starting at `0x17d91000` with 4096-byte stride.
 The physical CPU order maps to domains `0,0,3,3,3,1,1,2`. Logical CPUs map
 to `0,3,3,3,1,1,2`. Domain 0 still has two hardware cores, but only logical
-CPU0 contributes scheduler load. This follows houji's read-only EPSS path
-without its L3 or frequency requests. All mappings use `VM_PROT_READ`.
+CPU0 contributes scheduler load. The first 4 KiB window stays read-only in both modes. The other three
+windows are mapped together. `nx769j-opp-ro=1` keeps them read-only too.
+
+The controller adapts `HoujiCpuDvfs.inc` and `HoujiDvfsPolicy.h` from
+UniXNU-houji-lonzzi 99beb10 and the board's `Tsens.h`. Check the RAM23
+row counts, minimum and maximum, boost endpoint and single request slot
+before writing. Use only the raw row number at +0x320. Recheck that row
+and the old request and read back every write. Stop on an external change,
+readback failure or topology loss. No request goes to L3, d0 or the GPU.
+
+A 50 ms load loop uses the busiest logical CPU in each domain. Allow four
+low samples before a downshift. Recent activity can raise the floor for a
+240 ms contact burst or a stream of GOP copies. A long drag cannot renew
+the initial touch window. Cap at 75 percent of the normal maximum and
+apply the thermal ceiling last. Sample TM every 100 ms. An invalid group,
+a delay over 300 ms or a reading of 85 C selects the minimum until gradual
+recovery. The separate host ceiling and observer lease still apply.
 
 * `LUT`: number of non-boost XO rows, range and last boost rate in kHz.
   Skip alternate-clock rows. Reject decreasing or invalid tables.
@@ -156,11 +173,15 @@ without its L3 or frequency requests. All mappings use `VM_PROT_READ`.
 * `THERM`: hottest channel per domain in order 0 through 3 and GPU, in
   tenths of a degree Celsius. `-401` means an incomplete group. No SROT,
   L3 or GPU control register is accessed. These are sparse snapshots, not
-  a peak temperature guarantee or a control loop.
+  a peak temperature guarantee.
+* `DVFS` gives the current policy target and thermal cap in kHz, cumulative
+  confirmed changes, hint windows and the write failure latch. Compare
+  these against OPP request indices. A request alone cannot establish speed.
 
 Compile `dts/nx769j.dts` with the pinned SoC include directory. Run the
 `check_tsens_dtb.py` comparison above and `python -m unittest discover -s
 scripts -p test_armcpu_observer.py`. The latter exercises the production
 observer with mock MMIO, invalid rows, missing sensors, counter rollover
 and the logical CPU mapping. On the phone check repeated sample numbers,
-request slots and all four enabled domains before considering any votes.
+request slots and all four enabled domains. Compare the unchanged d0 request
+with the previous read-only capture and check that CDC remains responsive.

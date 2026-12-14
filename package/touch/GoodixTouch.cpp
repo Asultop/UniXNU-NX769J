@@ -27,6 +27,7 @@ extern "C" {
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
 #ifdef NX769J_HID_27
+void nx769j_opp_touch(uint64_t now);
 uint32_t nx769j_gop_copy_number(void);
 int nx769j_hid_touch(const uint8_t *report, unsigned size);
 #else
@@ -151,6 +152,7 @@ void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = f
 	});
 	if (!report.count()) return;
 	bool accepted = nx769j_hid_touch(report.bytes, sizeof(report.bytes));
+	if (accepted && !reset && contacts.touching()) nx769j_opp_touch(now);
 	for (unsigned i = 0; i < report.count(); ++i) {
 		const auto *finger = report.bytes + 1 + 6 * i;
 		EdgeContact &edge = edges[finger[1]];

@@ -428,7 +428,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStore
      OUT / 'ObserverEpss.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
 sources = [original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
-           opp, opp.with_name('Tsens.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           opp, opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 
 

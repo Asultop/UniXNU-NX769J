@@ -65,7 +65,7 @@ class KernelProgress:
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-5]|incomplete|source|totals|pm|client|'
         rb'swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
-        rb'OPP (?:read-only|mapped)|LUT d=[0-3]|THERM n=1|'
+        rb'OPP (?:read-only|mapped|governor)|DVFS stop d=[0-3]|LUT d=[0-3]|THERM n=1|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'
         rb'report=3 contacts=\d{1,2} status=0x[0-9a-f]{1,8}|report=2 mask=0x[02468ace])|'
@@ -77,7 +77,7 @@ class KernelProgress:
         rb'i=\d{1,2} state=\d{1,3} event=([a-f0-9]{2}) data=([a-f0-9]{4}))|'
         rb'reboot pid=\d{1,8} name=[\w.+-]{1,31} flags=0x[a-f0-9]{1,8}|halt type=\d{1,10})\r?$')
     # Thermal sampling can precede EPSS. Keep the first row per domain.
-    opp = re.compile(rb'NX769J OPP n=[1-9]\d{0,9} d=([0-3]) [ -~]{1,120}\r?$')
+    opp = re.compile(rb'NX769J (OPP|DVFS) n=[1-9]\d{0,9} d=([0-3]) [ -~]{1,120}\r?$')
     desktop = re.compile(
         rb'NX769J (?:apps (?:union=\d+ status=-?\d+|root_id=\d+ bundle_id=\d+|'
         rb'prefs=\d+ phone=\d+ weather_id=\d+ photos_id=\d+ safari_id=\d+)|'
@@ -253,7 +253,7 @@ class KernelProgress:
                 label = pon_label(int(match[1], 16), int(match[2], 16)) if match[1] else ''
                 self._record(('power', detail), (detail + ' ' + label).rstrip())
             if match := self.opp.search(line):
-                self._record(('opp', match[1]), match[0].rstrip().decode('ascii'))
+                self._record(('opp', match[1], match[2]), match[0].rstrip().decode('ascii'))
             if match := self.desktop.search(line):
                 detail = match[0].rstrip()
                 self._record(('desktop', detail), detail.decode('ascii'))

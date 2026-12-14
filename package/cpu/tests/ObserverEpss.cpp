@@ -5,17 +5,37 @@
 #include <cstdio>
 #include <cstring>
 #define NX769J_OPP_HOST_TEST 1
-constexpr int VM_PROT_READ = 1;
+constexpr int VM_PROT_READ = 1, VM_PROT_WRITE = 2;
+static uint64_t clockNs = 1000000000;
+static uint64_t mach_absolute_time() { return clockNs; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static unsigned copies;
+extern "C" uint32_t nx769j_gop_copy_number(void) { return copies; }
+static bool control;
 static unsigned maps, reads, option = 1;
 static bool failTm;
 static uint32_t domains[4096], sensors[3072];
 static bool PE_parse_boot_argn(const char *name, unsigned *out, unsigned size) {
+    if (!std::strcmp(name, "nx769j-epss")) {
+        *out = control;
+        return control;
+    }
     assert(!std::strcmp(name, "nx769j-opp-ro") && size == sizeof(*out));
     *out = option;
     return true;
 }
 static uintptr_t ml_io_map_with_prot(uint64_t base, unsigned size, int prot) {
+    if (control && base == 0x17d92000) {
+        assert(prot == (VM_PROT_READ | VM_PROT_WRITE) && size == 3*4096);
+        ++maps;
+        return reinterpret_cast<uintptr_t>(domains + 1024);
+    }
     assert(prot == VM_PROT_READ);
+    if (control && base == 0x17d91000) {
+        assert(size == 4096);
+        ++maps;
+        return reinterpret_cast<uintptr_t>(domains);
+    }
     ++maps;
     if (base == 0x17d91000 && size == sizeof(domains)) return reinterpret_cast<uintptr_t>(domains);
     assert(base == 0x0c228000 && size == sizeof(sensors));
@@ -35,7 +55,62 @@ static void processor_cpu_load_info(processor *cpu, unsigned ticks[4]) {
 }
 #include "../ObserverEpss.cpp"
 
+static void checkGovernor() {
+    option = 0;
+    control = true;
+    for (auto &word : sensors) word = (1u << 21) | 425;
+    for (unsigned d = 0; d < 4; ++d) {
+        auto regs = domains + 1024 * d;
+        regs[0] = 1;
+        unsigned n[] = {18, 29, 31, 32}, lo[] = {19, 26, 25, 26}, hi[] = {118, 154, 159, 164};
+        // A skipped alternate-clock row distinguishes hardware from filtered indices.
+        for (unsigned i = 0; i < n[d]; ++i)
+            regs[0x100/4 + 1 + i] = 0x40020000 | (lo[d] + (hi[d]-lo[d])*i/(n[d]-1));
+        if (d == 2) regs[0x100/4 + 32] = 0x40010000 | 177;
+        regs[0x320/4] = d == 2 ? 36 : n[d];
+    }
+    nx769j_opp_report(1, 0);
+    assert(!performance);
+    nx769j_opp_report(1, 1);
+    assert(maps == 3 && performance);
+    auto tick = [](unsigned active) {
+        clockNs += 50000000;
+        for (unsigned c = 0; c < 7; ++c) cpus[c].ticks[(active & (1u << c)) ? 0 : 2] += 5;
+        nx769j_opp_tick(1);
+    };
+    tick(0);
+    for (unsigned d = 1; d < 4; ++d) {
+        auto &p = policies[d]; auto &lut = tables[d];
+        assert(!p.failed && p.votes == 1 && p.current == p.ceiling);
+        assert(lut.khz[p.current] <= lut.highest * 3 / 4 && p.current > 1);
+        assert(domains[d * 1024 + 0x320/4] == p.current + 1);
+    }
+    for (int i = 0; i < 4; ++i) tick(0);
+    for (unsigned d = 1; d < 4; ++d) assert(policies[d].current == 0);
+    tick(1u << 6);
+    assert(policies[2].current == policies[2].ceiling && policies[3].current == 0);
+    nx769j_opp_touch(clockNs);
+    auto burst = touchStart;
+    for (int i = 0; i < 6; ++i) { tick(0); nx769j_opp_touch(clockNs); }
+    assert(touchStart == burst && policies[2].hints && !policies[1].hints);
+    ++copies; tick(1u << 3); ++copies; tick(0);
+    assert(policies[3].hints && !policies[1].hints);
+    sensors[1024 + 0xa0/4 + 2] = 0;
+    tick(0xff); tick(0xff);
+    for (unsigned d = 1; d < 4; ++d) assert(policies[d].current == 0);
+    sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 420;
+    tick(0xff); tick(0xff);
+    assert(!policies[2].current);
+    domains[1024 + 0xb0/4] = 1;
+    domains[2048 + 0x320/4] = 8;
+    tick(0xff);
+    assert(policies[1].failed && policies[2].failed && !policies[3].failed);
+    nx769j_opp_tick(0);
+    assert(policies[3].failed && domains[0x320/4] == 18 && domains[2048 + 0x320/4] == 8);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "control")) { checkGovernor(); return 0; }
     if (argc > 1 && !std::strcmp(argv[1], "off")) option = 0;
     failTm = argc > 1 && !std::strcmp(argv[1], "no-tm");
     for (unsigned d = 0; d < 4; ++d) {

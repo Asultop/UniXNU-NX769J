@@ -185,6 +185,15 @@ class DiagnosticTests(unittest.TestCase):
         boot.check_early_console(probe, paired, smp + flags, root)
         with self.assertRaisesRegex(ValueError, 'Missing read-only OPP'):
             boot.check_early_console(image, paired, smp + flags, root)
+        governor = smp + flags[1:] + ['nx769j-epss=1', 'data-persist=0', 'sheng-data-persist=0', 'nx769j-ufs-ro=1']
+        bounded = probe + b'NX769J DVFS n=\0NX769J DVFS stop\0'
+        boot.check_early_console(bounded, paired, governor, root)
+        with self.assertRaisesRegex(ValueError, 'Missing bounded EPSS'):
+            boot.check_early_console(probe, paired, governor, root)
+        for bad in (governor[:-1], governor + flags[:1], governor + ['nx769j-epss=1'],
+                    governor + ['data-persist=1'], governor + ['nx769j-dvfs=1']):
+            with self.assertRaisesRegex(ValueError, 'Bounded EPSS'):
+                boot.check_early_console(bounded, paired, bad, root)
         for bad in (args + flags, smp + flags[:-1], smp + flags * 2, smp + flags + ['nx769j-dvfs=1'],
                     smp + flags + ['sheng-cpufreq=3'], smp + ['nx769j-opp-ro=2']):
             with self.assertRaisesRegex(ValueError, 'Read-only OPP'):

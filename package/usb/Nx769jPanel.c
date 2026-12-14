@@ -121,18 +121,7 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
 static void panel_worker(void *unused, wait_result_t result)
 {
     unsigned last_ticket = ~0u, last_serial = 0;
-    unsigned tick = 0;
-    for (;;) {
-        // First two samples at about 1 and 4 seconds, then every 5 seconds.
-        // One dropped row must not hide an entire 35 s host window.
-        if (report_smp && (tick == 4 || tick % 20 == 16))
-            nx_observer_smp_report(nx769j_cdc_busy_count());
-        tick++;
-        if (__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
-            if (!report_smp) break;
-            IOSleep(250);
-            continue;
-        }
+    while (!__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
         unsigned ticket = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
         if (!(ticket & 1)) {
             consume(&logbook, &cursor);
@@ -155,6 +144,25 @@ static int flag(const char *arg)
     return PE_parse_boot_argn(arg, &value, sizeof(value)) && value == 1;
 }
 
+// Keep policy sampling independent of boot text painting and GOP ownership.
+static void smp_worker(void *unused, wait_result_t result)
+{
+    unsigned control = flag("nx769j-epss") && !flag("nx769j-opp-ro");
+    unsigned interval = control ? 50 : 250;
+    unsigned next = 1000;
+    unsigned elapsed = 0;
+    for (;;) {
+        IOSleep(interval);
+        elapsed += interval;
+        unsigned report = elapsed >= next;
+        if (report) {
+            elapsed = 0;
+            next = next == 1000 ? 3000 : 5000;
+        }
+        nx_observer_smp_sample(report ? nx769j_cdc_busy_count() : 0, report, control);
+    }
+}
+
 static unsigned enabled;
 void nx769j_panel_start(void)
 {
@@ -173,6 +181,11 @@ void nx769j_panel_start(void)
     int rc = kernel_thread_start(panel_worker, NULL, &thread);
     if (rc == KERN_SUCCESS) thread_deallocate(thread);
     printf("NX769J panel start=%d mapped=%d\n", rc, mapping_valid());
+    if (report_smp) {
+        rc = kernel_thread_start(smp_worker, NULL, &thread);
+        if (rc == KERN_SUCCESS) thread_deallocate(thread);
+        else printf("NX769J SMP worker failed=%d\n", rc);
+    }
 }
 
 /* The panic CPU is about to park. Avoid the scheduler, allocation, recursive

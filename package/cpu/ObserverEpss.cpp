@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// D94AP only. The single diagnostics worker owns the mappings and baselines.
-// No performance requests, SROT accesses, clock setup or writes to MMIO.
-#include "Tsens.h"
+// D94AP only. One worker owns all reads, requests and baselines.
+// The CDC core shares d0 with CPU0. Its entire window stays read-only.
+#include "ObserverPolicy.h"
 #ifndef NX769J_OPP_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <mach/vm_prot.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 struct processor;
@@ -12,9 +13,14 @@ extern "C" struct processor *cpu_to_processor(int);
 extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 #endif
 
+extern "C" uint32_t nx769j_gop_copy_number(void);
+extern "C" void nx769j_opp_touch(uint64_t now);
+extern "C" void nx769j_opp_tick(unsigned ready);
+extern "C" void nx769j_opp_report(unsigned ready, unsigned active);
+
 namespace {
 namespace ts = nx769j_tsens;
-constexpr unsigned kCpus = 7, kDomains = 4, kRows = 40;
+constexpr unsigned kCpus = 7, kDomains = 4, kRows = nx769j_epss::Rows;
 constexpr unsigned kWindow = 0x1000, kXoKHz = 19200;
 constexpr uint64_t kEpss = 0x17d91000;
 // Physical 1 (0x100) runs CDC, outside the scheduler. Logical 1 is 0x200.
@@ -22,6 +28,10 @@ constexpr unsigned kLogicalDomain[kCpus] = {0, 3, 3, 3, 1, 1, 2};
 constexpr unsigned kCores[kDomains] = {2, 2, 1, 3};
 using Regs = const volatile uint32_t *;
 Regs epss, tm;
+volatile uint32_t *performance;
+Regs window(unsigned id) {
+    return performance && id ? performance + (id - 1) * (kWindow / 4) : epss + id * (kWindow / 4);
+}
 
 uint32_t readReg(Regs regs, unsigned offset) {
     const uint32_t value = regs[offset / sizeof(uint32_t)];
@@ -31,10 +41,9 @@ uint32_t readReg(Regs regs, unsigned offset) {
     return value;
 }
 
-struct Table {
-    unsigned rows, lowest, highest, boost;
-    bool scanned;
-};
+using nx769j_epss::Table;
+using nx769j_epss::Policy;
+Policy policies[kDomains];
 Table tables[kDomains];
 
 // Same source and core-count rules as the board's 20F66 CpuDvfs. Do not
@@ -55,7 +64,8 @@ Table scan(Regs regs) {
         } else {
             if (!table.rows) table.lowest = khz;
             table.highest = khz;
-            ++table.rows;
+            table.khz[table.rows] = khz;
+            table.index[table.rows++] = uint8_t(i);
         }
     }
     table.scanned = table.rows >= 2;
@@ -80,15 +90,18 @@ struct Load {
         cpu = current;
         work = busy;
         idle = ticks[2];
-        return known ? (int)(delta * 100 / elapsed) : -1;
+        // Unsigned subtraction accepts wrap. Ignore a regressing accounting
+        // snapshot rather than treating it as a fully busy CPU.
+        return known && elapsed < 0x80000000u ? (int)(delta * 100 / elapsed) : -1;
     }
 };
 Load loads[kCpus];
 
 void domain(unsigned seq, unsigned id, int busy) {
-    const auto regs = epss + id * (kWindow / 4);
+    const auto regs = window(id);
     const uint32_t enable = readReg(regs, 0);
     if (enable == UINT32_MAX || !(enable & 1)) {
+        if (performance && id) policies[id].failed = true;
         tables[id] = {};
         printf("NX769J OPP n=%u d=%u unavailable enable=0x%x\n", seq, id, enable);
         return;
@@ -112,12 +125,111 @@ void domain(unsigned seq, unsigned id, int busy) {
     }
     printf("NX769J OPP n=%u d=%u khz=%u busy=%d slots=%u req=%d,%d,%d\n",
            seq, id, (state & 255) * kXoKHz, busy, count, req[0], req[1], req[2]);
+    if (performance && id) {
+        const auto &p = policies[id];
+        printf("NX769J DVFS n=%u d=%u khz=%u cap=%u votes=%u hints=%u failed=%u\n", seq, id,
+               p.started ? lut.khz[p.current] : 0, p.started ? lut.khz[p.ceiling] : 0,
+               p.votes, p.hints, unsigned(p.failed));
+    }
+}
+
+Load fastLoads[kCpus];
+uint64_t touchStart, lastTouch, lastFrame, lastSample, lastThermal;
+unsigned lastCopy, frameHistory;
+int temperature[ts::Groups];
+
+uint64_t nsSince(uint64_t now, uint64_t then) {
+    if (!then || now < then) return UINT64_MAX;
+    uint64_t ns;
+    absolutetime_to_nanoseconds(now - then, &ns);
+    return ns;
+}
+
+void stop(unsigned id, const char *why) {
+    policies[id].failed = true;
+    printf("NX769J DVFS stop d=%u reason=%s\n", id, why);
+}
+
+void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
+    auto &p = policies[id];
+    if (p.failed) return;
+    auto &lut = tables[id];
+    auto regs = performance + (id - 1) * (kWindow / 4);
+    // All three performance domains had a single request slot on RAM23.
+    // Do not guess how another firmware assigns per-core requests.
+    uint32_t enable = readReg(regs, 0), ctrl = readReg(regs, 0xb0);
+    uint32_t req = readReg(regs, 0x320);
+    if (!lut.matches(id)) return stop(id, "inventory");
+    if (enable == UINT32_MAX || !(enable & 1) || (ctrl & 1) || req >= kRows ||
+        readReg(regs, 0x20) == UINT32_MAX) return stop(id, "layout");
+    if (!p.started) p.start(lut, req);
+    if (req != p.last) return stop(id, "external-request");
+    if (updateTemp) p.temperature(lut, temperature[id]);
+    unsigned target = p.choose(lut, busy, touch, frames);
+    unsigned raw = lut.index[target];
+    if (req == raw) return;
+    const uint32_t row = readReg(regs, 0x100 + 4 * raw);
+    if (!(row >> 30) || ((row >> 16) & 7) == 1 || (row & 255) * kXoKHz != lut.khz[target] ||
+        readReg(regs, 0x320) != req) return stop(id, "changed");
+    regs[0x320 / 4] = raw;
+#ifndef NX769J_OPP_HOST_TEST
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    if (readReg(regs, 0x320) != raw) return stop(id, "readback");
+    p.current = target;
+    p.last = raw;
+    ++p.votes;
 }
 } // namespace
 
+// Goodix has a single producer. A long drag must not renew the burst hint.
+extern "C" void nx769j_opp_touch(uint64_t now) {
+    if (nsSince(now, lastTouch) >= 80000000)
+        __atomic_store_n(&touchStart, now, __ATOMIC_RELEASE);
+    lastTouch = now;
+}
+
+extern "C" void nx769j_opp_tick(unsigned ready) {
+    if (!performance) return;
+    if (!ready) {
+        for (auto &l : fastLoads) l = {};
+        for (unsigned d = 1; d < kDomains; ++d)
+            if (!policies[d].failed) stop(d, "topology");
+        return;
+    }
+    const auto now = mach_absolute_time();
+    const bool late = lastSample && nsSince(now, lastSample) > 300000000;
+    lastSample = now;
+    const bool sample = nsSince(now, lastThermal) >= 100000000;
+    if (sample) {
+        unsigned retries = 0;
+        lastThermal = now;
+        for (unsigned i = 0; i < ts::Groups; ++i)
+            temperature[i] = ts::hottest(i, [](unsigned off) { return readReg(tm, off); }, retries);
+        // An incomplete sample can hide a hot spot anywhere on the die.
+        for (int t : temperature) if (t == ts::Missing || t >= 850 || late) {
+            for (auto &v : temperature) v = ts::Missing;
+            break;
+        }
+    }
+    const auto copy = nx769j_gop_copy_number();
+    frameHistory = late ? 0 : ((frameHistory << 1) | unsigned(copy != lastCopy)) & 15;
+    lastCopy = copy;
+    if (frameHistory & (frameHistory - 1)) lastFrame = now;
+    const bool frames = nsSince(now, lastFrame) < 200000000;
+    const bool touch = nsSince(now, __atomic_load_n(&touchStart, __ATOMIC_ACQUIRE)) < 240000000;
+    int busy[kDomains] = {-1, -1, -1, -1};
+    for (unsigned i = 1; i < kCpus; ++i) {
+        int b = fastLoads[i].update(i);
+        int &peak = busy[kLogicalDomain[i]];
+        if (b > peak) peak = b;
+    }
+    for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample);
+}
+
 extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {
     static unsigned sequence;
-    static bool initialized, enabled, epssStarted;
+    static bool initialized, enabled, epssStarted, control;
     if (!ready) {
         for (auto &load : loads) load = {};
         return;
@@ -126,8 +238,10 @@ extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {
         initialized = true;
         unsigned opt = 0;
         enabled = PE_parse_boot_argn("nx769j-opp-ro", &opt, sizeof(opt)) && opt == 1;
+        control = !enabled && PE_parse_boot_argn("nx769j-epss", &opt, sizeof(opt)) && opt == 1;
+        enabled = enabled || control;
         if (!enabled) return;
-        printf("NX769J OPP read-only mapping\n");
+        printf("NX769J OPP governor=%u\n", unsigned(control));
         tm = reinterpret_cast<Regs>(ml_io_map_with_prot(ts::Base, ts::Banks * ts::Stride, VM_PROT_READ));
     }
     if (!enabled) return;
@@ -144,7 +258,15 @@ extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {
     if (!epssStarted) {
         if (!active || !tm) return;
         epssStarted = true;
-        epss = reinterpret_cast<Regs>(ml_io_map_with_prot(kEpss, kDomains * kWindow, VM_PROT_READ));
+        epss = reinterpret_cast<Regs>(ml_io_map_with_prot(kEpss, control ? kWindow : kDomains * kWindow, VM_PROT_READ));
+        if (epss && control) {
+            performance = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
+                kEpss + kWindow, (kDomains - 1) * kWindow, VM_PROT_READ | VM_PROT_WRITE));
+            if (!performance) {
+                epss = nullptr;
+                printf("NX769J DVFS stop d=0 reason=map\n");
+            }
+        }
         printf("NX769J OPP mapped epss=%d tm=%d\n", epss != nullptr, tm != nullptr);
     }
     if (epss) {

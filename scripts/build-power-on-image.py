@@ -258,6 +258,17 @@ def check_observer_cpus(root):
 def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
     probe = [a for a in arguments if a.partition('=')[0] == 'nx769j-opp-ro']
+    control = [a for a in arguments if a.partition('=')[0] == 'nx769j-epss']
+    if control:
+        required = (*OBSERVER_SMP, 'nx769j-cdc-early=1', 'nx769j-fb=1', 'offline-legacy-cpu-present=1',
+                    'nx769j-cdc-wd=1', 'data-persist=0', 'sheng-data-persist=0', 'nx769j-ufs-ro=1')
+        require(control == ['nx769j-epss=1'] and not probe and all(
+            [a for a in arguments if a.partition('=')[0] == flag.partition('=')[0]] == [flag] for flag in required
+        ) and not any(a.partition('=')[0] in ('nx769j-dvfs', 'sheng-cpufreq') for a in arguments),
+                'Bounded EPSS requires the supervised RAM image and exclusive control')
+        require(all(marker in kernel for marker in (b'NX769J DVFS n=', b'NX769J DVFS stop',
+                                                    b'NX769J OPP n=', b'NX769J THERM n=')),
+                'Missing bounded EPSS governor')
     if probe:
         require(probe == ['nx769j-opp-ro=1'] and all(a in arguments for a in
                 (*OBSERVER_SMP, 'nx769j-cdc-early=1', 'nx769j-fb=1', 'offline-legacy-cpu-present=1')) and

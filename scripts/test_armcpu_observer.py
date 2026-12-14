@@ -1,4 +1,4 @@
-"""Check D94AP read-only OPP sampling with a host harness and CDC parser."""
+"""Check D94AP OPP sampling and bounded performance requests with a host harness and CDC parser."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,6 +21,8 @@ class ObserverTests(unittest.TestCase):
             failed = subprocess.check_output([binary, 'no-tm'], timeout=5)
             self.assertIn(b'THERM n=1 deciC=-401,-401,-401,-401 gpu=-401 retry=0', failed)
             self.assertNotIn(b'OPP n=', failed)
+            controlled = subprocess.check_output([binary, 'control'], timeout=5)
+            self.assertIn(b'DVFS stop d=2 reason=external-request', controlled)
             raw = subprocess.check_output([binary], timeout=5)
         self.assertLess(raw.index(b'THERM n=1 '), raw.index(b'OPP mapped'))
         self.assertNotIn(b'OPP n=1 ', raw)
