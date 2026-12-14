@@ -53,7 +53,10 @@ nx769j_bcl::Guard supply;
 void monitorSupply(bool report) {
     if (!supply.enabled) return;
     const unsigned before[] = {supply.banks[0].tripped, supply.banks[1].tripped};
+    const auto low = supply.lowMv;
     supply.poll(nx769j_bcl_read);
+    if (supply.lowMv && (report || !low))
+        printf("NX769J BCL low sid=7 mv=%u samples=4\n", supply.lowMv);
     for (unsigned i = 0; i < 2; ++i) {
         const auto &b = supply.banks[i];
         const unsigned sid = i ? 7 : 1;
@@ -256,7 +259,7 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     }
     const auto now = mach_absolute_time();
     const bool late = lastSample && nsSince(now, lastSample) > 300000000;
-    if (late) supply.good = 0;
+    if (late) supply.low = supply.good = 0;
     const bool report = nsSince(now, lastSupplyReport) >= 5000000000ULL;
     monitorSupply(report);
     if (report) lastSupplyReport = now;

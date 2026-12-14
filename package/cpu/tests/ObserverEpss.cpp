@@ -118,7 +118,7 @@ static void checkGovernor() {
         auto &b = supply.banks[1];
         for (unsigned i = 1; i <= 7; i += 6) {
             bclRegs[i][1] = 4;
-            bclRegs[i][14] = i == 1 ? 0x30 : 1;
+            bclRegs[i][14] = i == 1 ? 0x30 : 0x47;
             bclRegs[i][0x46] = 0x80;
             bclRegs[i][0x76] = 80;
         }
@@ -126,14 +126,23 @@ static void checkGovernor() {
         assert(a.state == NoAdc && !a.mv && polls[1] == 4 && b.state == Valid && b.mv == 3986);
         assert(!nx769j_opp_cx_ready());
         for (unsigned i = 1; i < 4; ++i) assert(tables[i].khz[policies[i].current] <= tables[i].highest / 2);
-        bclRegs[1][14] = 1;
-        a = {};
-        for (unsigned i = 0; i < 8; ++i) tick(0xff);
+        for (unsigned i = 1; i < 8; ++i) tick(0xff);
         assert(nx769j_opp_cx_ready());
         bclRegs[7][0x76] = 0x7f;
         tick(0xff);
         assert(!nx769j_opp_cx_ready() && b.state == NoSample && !b.mv);
+        bclRegs[7][0x76] = 66; // 3288 mV
+        for (unsigned i = 0; i < 3; ++i) tick(0xff);
+        assert(supply.low == 3 && !supply.lowMv && !policies[2].current);
         bclRegs[7][0x76] = 80;
+        tick(0xff);
+        assert(!supply.low && !supply.tripped());
+        bclRegs[7][0x76] = 65;
+        for (unsigned i = 0; i < 4; ++i) tick(0xff);
+        bclRegs[7][0x76] = 80;
+        tick(0xff);
+        assert(supply.lowMv == 3238 && !policies[2].current && !nx769j_opp_cx_ready());
+        supply = {}; supply.enabled = true;
         badSid = 1;
         tick(0xff);
         assert(a.state == Error && !a.mv && !a.tripped);

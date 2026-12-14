@@ -53,6 +53,7 @@ class AdspTests(unittest.TestCase):
     def test_fragmented_cdc(self):
         probe = ObserverText()
         raw = (b'NX769J ADSP smem rc=0 reads=81 last=0x19f010 items=0xc valid=0xc slave=0 state=0x0\n'
+               b'NX769J BAT boot rc=0 reads=72 mv=-1,7854,7855 soc=-1,58,58\n'
                b'NX769J ADSP cmd-db ok=1 reads=1091 lcx=8 lmx=5 xo=4\n')
         for i in range(0, len(raw), 3):
             probe.console(raw[i:i+3])

@@ -6,6 +6,41 @@
 namespace nx769j_power {
 constexpr uint64_t SmemBase = 0x81d00000;
 constexpr uint32_t SmemSize = 0x200000;
+// Stock QcomChargerDxeLA publishes a 32-byte global record. A snapshot
+// cannot establish present charging state or authorize a frequency change.
+struct BootBattery {
+    int mv[3], soc[3];
+
+    int scan(HoujiSmemReader &r) {
+        *this = {};
+        HoujiSmemPart part = {};
+        constexpr uint16_t global = 0xfffe; // QCOM_SMEM_HOST_GLOBAL in sheng
+        int rc = houji_smem_partition_ro(&r, global, global, &part);
+        if (rc) return rc;
+        uint32_t off, size;
+        rc = houji_smem_item_ro(&r, &part, 81, &off, &size);
+        if (rc) return rc;
+        if (size != 32) return HoujiSmemInvalid;
+        uint32_t words[7]; // Leave the reserved word untouched.
+        for (unsigned i = 0; i < 7; ++i)
+            if (!houji_smem_read(&r, off + 4 * i, words + i)) return r.error;
+        if (words[0] != 1) return HoujiSmemInvalid;
+        for (unsigned i = 0; i < 7; ++i) {
+            uint32_t again;
+            if (!houji_smem_read(&r, off + 4 * i, &again)) return r.error;
+            if (again != words[i]) return HoujiSmemChanged;
+        }
+        rc = houji_smem_same_header(&r, &part);
+        if (rc) return rc;
+        for (unsigned i = 0; i < 3; ++i) {
+            uint32_t v = words[1 + 2 * i], q = words[2 + 2 * i];
+            mv[i] = v > 0 && v <= 12000 ? int(v) : -1;
+            soc[i] = q <= 100 && mv[i] > 0 ? int(q) : -1;
+        }
+        return HoujiSmemOk;
+    }
+};
+
 struct Survey {
     uint32_t sizes[5], present, valid, slave;
     bool hasSlave;

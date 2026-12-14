@@ -52,24 +52,29 @@ struct Bank {
 
 struct Guard {
     Bank banks[2];
-    unsigned good;
+    unsigned good, low, lowMv;
     bool enabled;
 
-    bool tripped() const { return banks[0].tripped || banks[1].tripped; }
+    bool tripped() const { return lowMv || banks[0].tripped || banks[1].tripped; }
     bool ready() const { return !enabled || (!tripped() && good == 8); }
     unsigned cap(unsigned highest) const {
-        if (tripped()) return 0;
+        if (tripped() || low) return 0;
         return ready() ? highest : highest / 2;
     }
     template<class Read> void poll(Read read) {
         if (!enabled) return;
         banks[0].poll(1, read);
         banks[1].poll(7, read);
-        // This is a conservative test policy, not a pack voltage or PMIC trip.
-        for (const auto &bank : banks) {
-            if (bank.state != Valid || bank.mv <= 3600) { good = 0; return; }
-        }
-        if (good < 8) ++good;
+        // RAM27: SID1 is comparator-only. SID7 has a voltage channel. Do
+        // not infer pack voltage, charge state or a hardware trip threshold.
+        const Bank &a = banks[0], &b = banks[1];
+        const bool valid = b.state == Valid && b.param == 0x47;
+        if (valid && b.mv <= 3300) {
+            if (low < 4) ++low;
+            if (low == 4 && !lowMv) lowMv = b.mv;
+        } else low = 0;
+        if (a.state != NoAdc || a.param != 0x30 || !valid || b.mv <= 3600 || tripped()) good = 0;
+        else if (good < 8) ++good;
     }
 };
 } // namespace nx769j_bcl

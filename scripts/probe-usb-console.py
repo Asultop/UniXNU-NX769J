@@ -282,10 +282,14 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     tail = block[-keep:]
                     if found_marker:
                         report('Received ' + found_marker.decode('ascii'))
-            if edl_at_end and not stopped and not safety_stop and observer.progress.supply_trip:
-                sid, levels = observer.progress.supply_trip
-                safety_stop = f'BCL SID{sid} level bits {levels:#x}'
-                report('Power stop requested: ' + safety_stop)
+            if edl_at_end and not stopped and not safety_stop:
+                if observer.progress.supply_trip:
+                    sid, levels = observer.progress.supply_trip
+                    safety_stop = f'BCL SID{sid} level bits {levels:#x}'
+                elif observer.progress.supply_low:
+                    safety_stop = f'BCL SID7 sustained low reading {observer.progress.supply_low} mV'
+                if safety_stop:
+                    report('Power stop requested: ' + safety_stop)
             if thermal_stop_c is not None and not stopped and not safety_stop:
                 progress = observer.progress
                 if progress.temperature_sequence > temperature_sequence:
@@ -411,7 +415,7 @@ def main():
                         help='after a fresh post-fault ACK and quiet capture, request CDC-EDL on the open port. '
                              'Requires --watchdog-until-fault and --location. Retains timeout recovery.')
     parser.add_argument('--edl-at-end', action='store_true',
-                        help='after XNU IRQs, use CDC-EDL on a BCL trip or normal expiry. '
+                        help='after XNU IRQs, use CDC-EDL on a BCL trip, sustained low SID7 or normal expiry. '
                              'Requires --watchdog-until-fault and --location. Keep the lease as fallback.')
     parser.add_argument('--thermal-stop-c', type=int, metavar='C',
                         help='with --edl-at-end, stop on a TSENS group at C (1..90), invalid data or 35 s without samples')

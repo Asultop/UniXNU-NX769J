@@ -27,6 +27,16 @@ extern "C" void nx769j_adsp_survey(void) {
            rc, reader.reads, reader.last_offset, survey.present, survey.valid, unsigned(survey.hasSlave), survey.slave);
     printf("NX769J ADSP sizes in=%u out=%u desc=%u tx=%u rx=%u\n",
            survey.sizes[0], survey.sizes[1], survey.sizes[2], survey.sizes[3], survey.sizes[4]);
+    // Separate budget and result. The global table can be absent even when
+    // the private AP/ADSP descriptor is present.
+    HoujiSmemReader global = {readWord, base, SmemSize, 0, 2048, 0, 0};
+    BootBattery battery = {};
+    const int status = base ? battery.scan(global) : HoujiSmemReadFailed;
+    if (status)
+        printf("NX769J BAT boot rc=%d reads=%u\n", status, global.reads);
+    else
+        printf("NX769J BAT boot rc=0 reads=%u mv=%d,%d,%d soc=%d,%d,%d\n", global.reads,
+               battery.mv[0], battery.mv[1], battery.mv[2], battery.soc[0], battery.soc[1], battery.soc[2]);
     auto db = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(CmdDbBase, CmdDbSize, VM_PROT_READ));
     CmdDb words = {db, 0};
     Resource cx = {}, mx = {}, xo = {};

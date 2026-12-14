@@ -48,6 +48,36 @@ static void survey() {
     item[1] = 344; change = true;
     assert(scan(out) == HoujiSmemChanged && !out.present);
 }
+static void bootBattery() {
+    constexpr unsigned base = 0x20000;
+    auto table = smem + toc / 4;
+    auto p = smem + base / 4;
+    auto data = p + 12;
+    auto read = [](void *modify, uint32_t offset, uint32_t *word) -> int {
+        assert(offset >= toc || (offset >= base && offset < base + 76));
+        *word = smem[offset / 4];
+        if (modify && offset == base + 68) ++smem[offset / 4];
+        return 1;
+    };
+    BootBattery boot = {};
+    auto run = [&](bool modify = false, unsigned budget = 2048) {
+        HoujiSmemReader r = {read, modify ? p : nullptr, SmemSize, 0, budget, 0, 0};
+        return boot.scan(r);
+    };
+    assert(run() == HoujiSmemMissing);
+    table[8] = base; table[11] = 0xfffefffe;
+    p[0] = 0x54525024; p[1] = table[11]; p[2] = p[4] = table[9]; p[3] = 80;
+    p[8] = 81u << 16 | 0xa5a5; p[9] = 32;
+    data[0] = 1; data[1] = data[2] = UINT32_MAX;
+    data[3] = 7854; data[4] = 101; data[5] = 7855; data[6] = 58;
+    assert(!run() && boot.mv[0] == -1 && boot.soc[0] == -1 && boot.mv[1] == 7854 && boot.soc[1] == -1);
+    assert(boot.mv[2] == 7855 && boot.soc[2] == 58);
+    assert(run(true) == HoujiSmemChanged && !boot.mv[2]);
+    assert(run(false, 5) == HoujiSmemBudget);
+    data[0] = 2; assert(run() == HoujiSmemInvalid);
+    data[0] = 1; p[10] = 4; assert(run() == HoujiSmemInvalid);
+    p[10] = 0; p[8] += 1u << 16; assert(run() == HoujiSmemMissing);
+}
 static void commands() {
     CmdDb c = {db, 0};
     Resource r = {};
@@ -66,4 +96,4 @@ static void commands() {
     ent[5] = 34; assert(!c.find("xo.lvl\0\0", 3, r));
     c.reads = 8192; assert(!c.find("xo.lvl\0\0", 3, r));
 }
-int main() { survey(); commands(); }
+int main() { survey(); bootBattery(); commands(); }

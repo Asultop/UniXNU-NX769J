@@ -79,3 +79,23 @@ half-frequency cap for the whole run. The last limits on d1/d2/d3 were
 Comparing the run 26 reboot FIFO with the next boot retained 41 events and
 added 17. None of those 17 was a UVLO. The old SID1 entry cannot identify
 a new reset. See [the capture summary](EARLY-CDC.md#d94ap-ram-run-27).
+
+## Run 28 policy
+
+The 50 ms worker now accepts SID1 `30` with an enabled comparator and
+no ADC, and SID7 `47` with a valid ADC. Eight consecutive samples above
+3600 mV restore the normal TSENS ceiling. A missing channel, changed
+identity or lower reading keeps at most half the highest frequency. A
+valid SID7 reading at or below 3300 mV immediately requests the lowest
+non-boost row. Four such consecutive samples latch the limit and emit
+`NX769J BCL low sid=7`. A gap over 300 ms resets the sample streaks.
+Comparator levels still latch independently. These limits are conservative
+trial settings. No pack scale or factory cutoff has been established.
+
+With `--edl-at-end` the host treats the latched message as a power stop.
+For older kernels it also accepts two valid low readings 4 to 8 seconds
+apart in device time. It checks the raw conversion and ignores untimed
+echoes. Replaying run 27 in 113-byte chunks requested a stop at 150671316
+device us and 3238 mV. The full log reached 3089 mV. A live automatic
+return still needs a GO and a fresh same-path 9008. Compare SMEM item 81
+only as a [boot snapshot](official-battery-sources.md#passive-boot-record).

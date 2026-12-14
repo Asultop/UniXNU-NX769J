@@ -210,7 +210,12 @@ class DiagnosticTests(unittest.TestCase):
         boot.check_early_console(observed, paired, gpu, root)
         bcl = gpu + ['nx769j-keys=1', 'nx769j-bcl=1']
         monitored = observed + b'NX769J BCL routes sid1=\0NX769J BCL trip sid=\0NX769J BCL sid=\0nx769j-bcl\0'
+        markers = (b'NX769J BCL low sid=7', b'NX769J BAT boot rc=')
+        monitored += b'\0'.join(markers) + b'\0'
         boot.check_early_console(monitored, paired, bcl, root)
+        for marker in markers:
+            with self.subTest(missing=marker), self.assertRaisesRegex(ValueError, 'BCL'):
+                boot.check_early_console(monitored.replace(marker, b''), paired, bcl, root)
         with self.assertRaisesRegex(ValueError, 'BCL'):
             boot.check_early_console(observed, paired, bcl, root)
         for bad in (bcl + ['nx769j-bcl=1'], bcl + ['nx769j-keys=0'], bcl + ['nx769j-gpu-cx=1'],

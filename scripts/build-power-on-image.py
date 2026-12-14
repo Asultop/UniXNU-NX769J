@@ -334,7 +334,8 @@ def check_early_console(kernel, loader, arguments, root=None):
         require(bcl == ['nx769j-bcl=1'] and control == ['nx769j-epss=1'] and gpu == ['nx769j-gpu-ro=1'] and
                 [a for a in arguments if a.partition('=')[0] == 'nx769j-keys'] == ['nx769j-keys=1'] and
                 all(marker in kernel for marker in (b'NX769J BCL routes sid1=', b'NX769J BCL trip sid=',
-                                                     b'NX769J BCL sid=', b'nx769j-bcl\0')),
+                                                     b'NX769J BCL sid=', b'NX769J BCL low sid=7',
+                                                     b'NX769J BAT boot rc=', b'nx769j-bcl\0')),
                 'BCL requires the supervised governor, SPMI keys, guarded kernel and read-only GPU')
     if modem:
         require(modem == ['nx769j-modem-ro=1'] and survey == ['nx769j-adsp-ro=1'] and

@@ -26,6 +26,7 @@ class ObserverTests(unittest.TestCase):
             guarded = subprocess.check_output([binary, 'bcl'], timeout=5)
             self.assertIn(b'BCL sid=1 state=no-adc', guarded)
             self.assertIn(b'BCL trip sid=7 levels=2', guarded)
+            self.assertIn(b'BCL low sid=7 mv=3238 samples=4', guarded)
             self.assertNotIn(b'BCL trip sid=1', guarded)
             raw = subprocess.check_output([binary], timeout=5)
         self.assertLess(raw.index(b'THERM n=1 '), raw.index(b'OPP mapped'))

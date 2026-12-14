@@ -55,6 +55,12 @@ class KernelProgress:
     diagnostic = re.compile(rb'(UFS ROOT FAILURE|UFS CACHED SNAPSHOT): ([ -~]{1,220})')
     snapshot = re.compile(rb'(stage=[ -~]{1,96} result=[0-9a-fA-F]{8})\s*$')
     bcl_trip = re.compile(rb'(?:\[ *\d+\.\d+\]: )?NX769J BCL trip sid=([17]) levels=([1-7])\r?')
+    bcl_low = re.compile(rb'(?:\[ *\d+\.\d+\]: )?NX769J BCL low sid=7 mv=([1-9]\d{1,3}) samples=4\r?')
+    # Run 27 has no low-voltage latch. Count only timestamped readings. XNU
+    # also emits an unprefixed copy which cannot count as another sample.
+    voltage = re.compile(
+        rb'\[ *(\d{1,10})\.(\d{6})\]: NX769J BCL sid=7 state=valid rev=4 param=47 en=80 irq=([0-9a-f]{2}) '
+        rb'raw=([0-9a-f]{2}) mv=(\d{1,4}) errors=\d{1,10}\r?')
     thermal = re.compile(
         rb'(?:\[ *\d+\.\d+\]: )?NX769J THERM n=([1-9]\d{0,9}) deciC=(-?\d{1,4}),(-?\d{1,4}),'
         rb'(-?\d{1,4}),(-?\d{1,4}) gpu=(-?\d{1,4}) retry=\d{1,2}\r?')
@@ -69,7 +75,7 @@ class KernelProgress:
         rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX|GR0)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
-        rb'BCL (?:routes|sid=[17] state=[a-z-]+)|'
+        rb'BAT boot|BCL (?:routes|sid=[17] state=[a-z-]+)|'
         rb'OPP (?:read-only|mapped|governor)|DVFS stop d=[0-3]|LUT d=[0-3]|THERM n=1|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'
@@ -134,7 +140,9 @@ class KernelProgress:
         self.ui_failures = {}
         self.ui_pids = set()
         self.ui_loop = None
-        self.supply_trip = None
+        self.supply_trip = self.supply_low = None
+        self.supply_min = self.supply_last_us = None
+        self.low_since_us = None
         self.temperature_sequence = 0
         self.temperature_peak = None
         self.temperature_incomplete = False
@@ -226,6 +234,32 @@ class KernelProgress:
         if match := self.task_trace.search(line):
             self._record(('trace', match[1], match[2]), match[0].rstrip().decode('ascii'))
 
+    def _supply(self, line):
+        if match := self.bcl_low.fullmatch(line):
+            mv = int(match[1])
+            if mv <= 3300 and self.supply_low is None:
+                self.supply_low = mv
+                self._record('bcl-low', f'NX769J BCL low sid=7 mv={mv} samples=4')
+        if not (match := self.voltage.fullmatch(line)):
+            return
+        us = int(match[1]) * 1000000 + int(match[2])
+        raw, mv = int(match[4], 16), int(match[5])
+        if int(match[3], 16) & 7 or not 0 < raw < 127 or raw * 49827 // 1000 != mv:
+            return
+        if self.supply_last_us is not None and us <= self.supply_last_us:
+            return
+        self.supply_last_us = us
+        if self.supply_min is None or mv < self.supply_min:
+            self.supply_min = mv
+            if self.report:
+                self.report(f'BCL SID7 session minimum {mv} mV at {us} device us.')
+        if mv > 3300:
+            self.low_since_us = None
+        elif self.low_since_us is None or us - self.low_since_us > 8000000:
+            self.low_since_us = us
+        elif us - self.low_since_us >= 4000000 and self.supply_low is None:
+            self.supply_low = mv
+
     def observe(self, data):
         lines = (self.tail + data).split(b'\n')
         self.tail = lines.pop()[-1024:]
@@ -245,6 +279,8 @@ class KernelProgress:
                 self.in_header = False
             self._storage(line)
             self._userspace(line)
+            if b'NX769J BCL ' in line:
+                self._supply(line)
             if match := self.bcl_trip.fullmatch(line):
                 sid, levels = map(int, match.groups())
                 if self.supply_trip is None:

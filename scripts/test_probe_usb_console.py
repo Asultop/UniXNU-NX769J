@@ -711,6 +711,23 @@ class MarkerCaptureTest(unittest.TestCase):
                 self.assertEqual(any('Not a direct return' in m for m in messages), mode in ('reboot', 'quick'))
                 self.assertAlmostEqual(now[0], {'quick': 2, 'reboot': 90, 'two-boots': 100}.get(mode, 60), delta=.3)
 
+    def test_bcl_low_requires_distinct_consistent_readings(self):
+        stream = ObserverText()
+        row = b'NX769J BCL sid=7 state=valid rev=4 param=47 en=80 irq=10 raw=41 mv=3238 errors=0\n'
+        def sample(sec, data=row):
+            stream.console(f'[  {sec}.001234]: '.encode() + data + data)
+        sample(5)
+        sample(5)
+        sample(10, row.replace(b'3238', b'3012'))
+        sample(15)
+        sample(20, row.replace(b'41 mv=3238', b'47 mv=3537'))
+        sample(25)
+        self.assertIsNone(stream.progress.supply_low)
+        sample(30)
+        self.assertEqual(stream.progress.supply_low, 3238)
+        self.assertEqual(stream.progress.supply_min, 3238)
+        self.assertIsNone(stream.progress.supply_trip)
+
     def test_only_current_bcl_trip_stops_a_supervised_run(self):
         stream = ObserverText()
         stream.console(b'NX769J PON i=33 state=6 event=10 data=0440\nNX769J BCL sid=1 state=no-adc rev=4\n')
@@ -744,7 +761,7 @@ class MarkerCaptureTest(unittest.TestCase):
         edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
         prepare = b'NX769J EDL PREPARE\n'
         go = b'NX769J EDL GO 0123456789abcdef\n'
-        for mode in ('busy', 'default', 'no-irq', 'no-lease', 'late-fault', 'no-ready', 'thermal', 'bcl'):
+        for mode in ('busy', 'default', 'no-irq', 'no-lease', 'late-fault', 'no-ready', 'thermal', 'bcl', 'low'):
             sent, received, messages, now = [], [], [], [0.0]
 
             def read(_size):
@@ -754,6 +771,8 @@ class MarkerCaptureTest(unittest.TestCase):
                     if not received:
                         data = (b'' if mode == 'no-lease' else BOOT_LEASE) + (
                             b'' if mode == 'no-irq' else g['XNU_MARKERS']['24A446'] + b'\n') + data
+                    elif mode == 'low':
+                        data += b'NX769J BCL low sid=7 mv=3238 samples=4\n'
                     elif mode == 'bcl':
                         data += b'NX769J BCL trip sid=1 levels=5\n'
                     elif mode == 'thermal':
@@ -765,7 +784,7 @@ class MarkerCaptureTest(unittest.TestCase):
                 else:
                     now[0] += .2
                     data = b'busy\n'
-                    if prepare in sent and mode in ('busy', 'thermal', 'bcl'):
+                    if prepare in sent and mode in ('busy', 'thermal', 'bcl', 'low'):
                         data = b'\r\nNX769J EDL READY 0123456789abcdef\r\n'
                 received.append(data)
                 return data
@@ -780,11 +799,13 @@ class MarkerCaptureTest(unittest.TestCase):
                 opened.return_value.write.side_effect = lambda data: sent.append(data) or len(data)
                 opened.return_value.read.side_effect = read
                 output = Path(tmp) / 'log'
-                rc = g['capture'](g['CDC'], None, output, 90 if mode in ('thermal', 'bcl') else 31,
+                rc = g['capture'](g['CDC'], None, output, 90 if mode in ('thermal', 'bcl', 'low') else 31,
                                   watchdog=True, build='24A446', early=True, until_fault=True, location='1-2.2',
                                   edl_at_end=mode != 'default', edl_on_fault=True,
                                   thermal_stop_c=85 if mode == 'thermal' else None)
-                self.assertEqual(rc, int(mode in ('no-lease', 'late-fault', 'thermal', 'bcl')))
+                self.assertEqual(rc, int(mode in ('no-lease', 'late-fault', 'thermal', 'bcl', 'low')))
+                if mode == 'low':
+                    self.assertIn('Power stop requested: BCL SID7 sustained low reading 3238 mV', messages)
                 if mode == 'bcl':
                     self.assertIn('Power stop requested: BCL SID1 level bits 0x5', messages)
                     self.assertEqual(len([w for w in sent if b' FEED ' in w]), 2)
@@ -793,9 +814,9 @@ class MarkerCaptureTest(unittest.TestCase):
                     self.assertEqual(len([w for w in sent if b' FEED ' in w]), 2)
                 self.assertEqual(output.read_bytes(), b''.join(received))
                 opened.assert_called_once()
-                self.assertEqual(prepare in sent, mode in ('busy', 'no-ready', 'thermal', 'bcl'))
-                self.assertEqual([w for w in sent if b' GO ' in w], [go] if mode in ('busy', 'thermal', 'bcl') else [])
-                self.assertEqual(any('after CDC-EDL GO' in line for line in messages), mode in ('busy', 'thermal', 'bcl'))
+                self.assertEqual(prepare in sent, mode in ('busy', 'no-ready', 'thermal', 'bcl', 'low'))
+                self.assertEqual([w for w in sent if b' GO ' in w], [go] if mode in ('busy', 'thermal', 'bcl', 'low') else [])
+                self.assertEqual(any('after CDC-EDL GO' in line for line in messages), mode in ('busy', 'thermal', 'bcl', 'low'))
                 self.assertTrue(any('05c6:9008 on USB 1-2.2' in line for line in messages))
 
     def test_until_fault_reports_disconnect_without_claiming_a_timed_reset(self):

@@ -35,39 +35,21 @@ give the part. The two agree on the topology, so the arbiter map is the
 authoritative inventory of what exists, and the device tree says which part sits
 where.
 
-## The charger is not on that bus
+## Firmware and local measurements
 
-A scan of every flattened device tree inside `boot_a.img` and
-`vendor_boot_a.img` (six fragments plus the installed board tree) finds no
-charger, fuel gauge or ADC node at all: no `qpnp,smb5`, no `qcom,fg-gen4`, no
-`qcom,spmi-adc5`, no external part either. The only battery node is
+Android obtains battery properties from `qcom,battery-charger` under
+`/soc/qcom,pmic_glink`. That path needs the signed ADSP firmware and its
+charger service. The earlier scan of the base DTBs missed DTBO fragment 10.
+The merged tree includes ADC5 Gen3 at SID 0. Fresh ADC conversions need
+PMIC writes. See the [firmware comparison](official-battery-sources.md).
 
-    /soc/qcom,pmic_glink/qcom,battery_charger   compatible = "qcom,battery-charger"
+The D94AP development profile reads the two [BCL banks](official-bcl.md)
+through the observer without starting an ADC conversion. In RAM run 27,
+SID 1 reported comparator status and SID 7 supplied a voltage channel.
+The charger and gauge remain separate. No local measurement has established
+battery percentage, the sign of battery current or active charging.
 
-that is, a child of the PMIC GLINK transport, whose driver speaks to a service
-that runs on the ADSP firmware. On this design the charger and the fuel gauge
-are firmware owned: the vendor kernel never reads their registers, it asks the
-firmware.
-
-## What that means for iOS
-
-Two implementations exist.
-
-1. A GLINK client. Faithful to the vendor design, and it needs the ADSP running
-   with the vendor-signed firmware and its IPC transport. This port does not run
-   the ADSP, so the client would have nothing to talk to.
-2. A direct SPMI read. The registers are physically reachable: the arbiter maps
-   them, and `NX769J SPMI r` reads any window. What is missing is the address of
-   the charger block, which no local document names because the vendor never
-   needed it.
-
-The second path is the one this port can take, and the address is discoverable
-from the device: every SMB5-class charger answers at a fixed register layout
-(`CHGR_*_STATUS`, `BATTERY_STATUS`, `USBIN_*_VOLTAGE`), and the fuel gauge block
-exposes a monotonic battery-voltage pair. A sweep of the two power PMICs is what
-turns that into an address. `nx769j-spmi=3` does it at boot for slave 1 and
-slave 7, 32 bytes per peripheral, and `NX769J SPMI s <slave> <count>` does it at
-run time.
-
-Until that sweep runs, the power area stays `planned`: there is nothing to
-publish to iOS because nothing is yet known to be a battery.
+`nx769j-adsp-ro=1` also looks for the boot record in global SMEM item 81.
+Treat its three samples as historical. Keep any battery service unpublished
+until it has a verified fresh source. Do not use the older 20F66 peripheral
+sweep or the `0060:a0` candidate to publish a battery on 24A446.
