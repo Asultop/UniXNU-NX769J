@@ -349,17 +349,26 @@ def check_early_console(kernel, loader, arguments, root=None):
     modem = [a for a in arguments if a.partition('=')[0] == 'nx769j-modem-ro']
     bcl = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcl']
     plan = [a for a in arguments if a.partition('=')[0] == 'nx769j-gmu-plan']
+    # Staging in CX mode also requests the read-only SMMU inventory. Older
+    # CX-only images have no BCL guard and cannot enter this combination.
+    cx_inventory = gpu == ['nx769j-gpu-cx=1'] and plan == ['nx769j-gmu-plan=1']
     if plan:
-        require(plan == ['nx769j-gmu-plan=1'] and bcl == ['nx769j-bcl=1'] and gpu == ['nx769j-gpu-ro=1'] and
+        require(plan == ['nx769j-gmu-plan=1'] and bcl == ['nx769j-bcl=1'] and
+                (cx_inventory or gpu == ['nx769j-gpu-ro=1']) and
                 b'NX769J GPU GMU plan=' in kernel and b'nx769j-gmu-plan\0' in kernel,
-                'GMU staging requires the pinned RAM kernel, BCL and read-only GPU mode')
+                'GMU staging requires the pinned RAM kernel, BCL and a single GPU mode')
+        if cx_inventory:
+            require(all(marker in kernel for marker in (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred',
+                                                        b'NX769J GPU GMU tables=')),
+                    'GMU inventory requires the monitored CX worker and private translation tables')
     if bcl:
-        require(bcl == ['nx769j-bcl=1'] and control == ['nx769j-epss=1'] and gpu == ['nx769j-gpu-ro=1'] and
+        require(bcl == ['nx769j-bcl=1'] and control == ['nx769j-epss=1'] and
+                (gpu == ['nx769j-gpu-ro=1'] or cx_inventory) and
                 [a for a in arguments if a.partition('=')[0] == 'nx769j-keys'] == ['nx769j-keys=1'] and
                 all(marker in kernel for marker in (b'NX769J BCL routes sid1=', b'NX769J BCL trip sid=',
                                                      b'NX769J BCL sid=', b'NX769J BCL low sid=7',
                                                      b'NX769J BAT boot rc=', b'nx769j-bcl\0')),
-                'BCL requires the supervised governor, SPMI keys, guarded kernel and read-only GPU')
+                'BCL requires the supervised governor, SPMI keys and a guarded GPU mode')
     if modem:
         require(modem == ['nx769j-modem-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
                 [a for a in arguments if a.partition('=')[0] == 'nx769j-root'] == ['nx769j-root=1'] and

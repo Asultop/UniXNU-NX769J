@@ -23,9 +23,10 @@ Only the separate memory preparation step consumes the shared GMU file.
 ## 24A446 GMU memory preparation
 
 Set `NX769J_GMU_IMAGE` to the absolute path of `gmu_gen70900.bin` on the
-build host. The RAM profile uses `nx769j-gmu-plan=1` with `nx769j-gpu-ro=1`
-and `nx769j-bcl=1`. Omit the plan flag and unset the variable to build the
-clock survey alone. Keep the file and generated header out of Git. The
+build host. The RAM profile uses `nx769j-gmu-plan=1`, `nx769j-gpu-cx=1` and
+`nx769j-bcl=1`. Use `nx769j-gpu-ro=1` instead of the CX flag to keep
+memory preparation without clock writes. Omit the plan flag and unset
+the variable with the read-only mode to build the clock survey alone. Keep the file and generated header out of Git. The
 builder accepts only a regular 78588-byte image matching both manifests.
 No SQE, AQE or ZAP binary is included by this path.
 
@@ -43,6 +44,13 @@ The values describe an inactive image. No live IOVA, ASID, context bank,
 DMA mapping, GMU reset, firmware execution or rendering follows. The
 worker frees its storage before inspecting GPU clocks.
 
+`GmuTables.h` builds a private three-level tree from the physical
+addresses of all 139 backing pages and six table pages. The software walk
+checks every descriptor with 39 input and 36 output bits. Require
+`GPU GMU tables=0 pages=139 pt=6 ias=39 oas=36 mapped=0`. The device
+never receives a table address. HFI, log and VRB descriptors use Normal NC.
+Resolve cache visibility before making any of these pages accessible to DMA.
+
 Run `python -B scripts/test_nx769j_gmu_layout.py` with the local image in
 `.cache/gpu-firmware/` for the full geometry and queue fixtures.
 
@@ -52,7 +60,10 @@ Run `python -B scripts/test_nx769j_gmu_layout.py` with the local image in
 image. Never combine these flags. Restore the latter for no GPU writes.
 The worker waits for all seven timer and IPI bits. It requires the complete
 ARC tables, a live EPSS governor and five fresh TSENS groups below 70 C.
-It accepts only the [run 25 cold state](../../docs/EARLY-CDC.md#d94ap-ram-run-25).
+With BCL enabled, the first report can precede valid measurements.
+After the private table walk the worker waits up to 12 eligible reports
+for the governor to admit CX. `CX deferred` and `CX skipped` do not issue
+a request. It accepts only the [run 25 cold state](../../docs/EARLY-CDC.md#d94ap-ram-run-25).
 
 `CxPrepare.h` uses the 20F66 board sequence without the old driver ABI.
 All retention bits are already set. Clear only collapse at GPUCC `0x9108`,
@@ -66,6 +77,21 @@ The first `GPU gates` line describes inherited state. `GPU CX status=0`
 requires the five GR0 reads, the measured ID triple, and no global fault.
 Mask `0x1f7f` omits the unused GMU clock. A mismatch is not permission to
 program page tables. This step does not initialize a queue or supply Metal.
+
+### GMU stream and context survey
+
+With CX and GMU staging selected, the [ownership reader](observer/GmuOwnership.h)
+requires a successful cold request and the exact run 26 GR0 including
+`sCR0=0x2f0406`. It reads only 24 SMR and S2CR pairs and 22 SCTLRs,
+twice. Between groups it checks CX, AHB, the vote, the governor and GR0.
+No stream, TTBR or context register is written. `SMMU scan=0` means both
+passes agreed and the cold paths were idle. Values 1 through 5 indicate
+geometry, read, change, busy and lost prerequisites. Slot or CB 255 means
+no candidate. A candidate gives no authority to change the live routing.
+
+Compare the [stock allocation order](../../docs/official-gmu-smmu.md)
+and [UEFI modules](../../docs/official-uefi-comparison.md). Keep CB0 and
+CB1 for graphics. A masked match can already include SID 5.
 
 ## 20F66 staged driver
 

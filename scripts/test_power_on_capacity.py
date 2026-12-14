@@ -253,6 +253,17 @@ class DiagnosticTests(unittest.TestCase):
         cx = survey + ['nx769j-root=1', 'nx769j-gpu-cx=1']
         guarded = observed + b'NX769J GPU CX status=\0nx769j-gpu-cx\0'
         boot.check_early_console(guarded, paired, cx, root)
+        inventory = cx + plan + ['nx769j-keys=1', 'nx769j-bcl=1']
+        stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred', b'NX769J GPU GMU tables=')
+        kernel = planned + b'NX769J GPU CX status=\0nx769j-gpu-cx\0' + b'\0'.join(stages)
+        boot.check_early_console(kernel, paired, inventory, root)
+        for marker in stages:
+            with self.subTest(missing=marker), self.assertRaisesRegex(ValueError, 'GMU'):
+                boot.check_early_console(kernel.replace(marker, b''), paired, inventory, root)
+        for bad in (inventory + ['nx769j-gpu-ro=1'], inventory + plan,
+                    [v for v in inventory if v not in plan], inventory[:-1], inventory + ['nx769j-bcl=0']):
+            with self.assertRaisesRegex(ValueError, 'GMU|BCL'):
+                boot.check_early_console(kernel, paired, bad, root)
         for bad in (cx + ['nx769j-gpu-ro=1'], cx + ['nx769j-gpu-cx=1'], cx + ['gpu-addon=1'],
                     cx + ['nx769j-gpu=3'], survey + ['nx769j-gpu-cx=1'],
                     [a for a in cx if a != 'nx769j-epss=1']):

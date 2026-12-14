@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 extern void nx769j_adsp_survey(void);
+extern unsigned nx769j_gpu_preflight(void);
+extern unsigned nx769j_opp_cx_ready(void);
 extern void nx769j_gpu_survey(unsigned prepare_cx);
 extern void nx769j_opp_tick(unsigned ready);
 extern void nx769j_opp_report(unsigned ready, unsigned active);
@@ -19,7 +21,7 @@ extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
 static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsigned control)
 {
     static uint32_t timers[7], ipis[7];
-    static unsigned last_state, reported, surveyed, gpu_sampled;
+    static unsigned last_state, reported, surveyed, gpu_sampled, gpu_checked, gpu_wait;
     static unsigned timer_mask, ipi_mask, seen_timers, seen_ipis;
     unsigned ready = 0;
     for (unsigned i = 0; i < 7; ++i) {
@@ -69,9 +71,25 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
         unsigned ro = 0, cx = 0;
         int observe = PE_parse_boot_argn("nx769j-gpu-ro", &ro, sizeof(ro));
         int request = PE_parse_boot_argn("nx769j-gpu-cx", &cx, sizeof(cx));
-        if (request && (!control || seen_timers != 0x7f || seen_ipis != 0x7f)) return;
+        if ((observe && request) || (!observe && !request) || (observe ? ro : cx) != 1) return;
+        if (!gpu_checked) {
+            gpu_checked = 1;
+            if (!nx769j_gpu_preflight()) { gpu_sampled = 1; return; }
+        }
+        if (request) {
+            if (!control || seen_timers != 0x7f || seen_ipis != 0x7f) return;
+            // The first report precedes valid BCL readings. Defer only
+            // before any request. Never retry a partial CX transaction.
+            if (!nx769j_opp_cx_ready()) {
+                if (!gpu_wait++) printf("NX769J GPU CX deferred supply or thermal state\n");
+                if (gpu_wait == 12) {
+                    gpu_sampled = 1;
+                    printf("NX769J GPU CX skipped after 12 reports\n");
+                }
+                return;
+            }
+        }
         gpu_sampled = 1;
-        if (observe && ro == 1 && !request) nx769j_gpu_survey(0);
-        if (request && cx == 1 && !observe) nx769j_gpu_survey(1);
+        nx769j_gpu_survey(request ? 1 : 0);
     }
 }

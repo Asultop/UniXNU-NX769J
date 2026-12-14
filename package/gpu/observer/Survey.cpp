@@ -3,8 +3,10 @@
 #include <IOKit/IOLib.h>
 #include <mach/vm_prot.h>
 #include "CxPrepare.h"
+#include "GmuOwnership.h"
 #ifdef NX769J_STAGE_GMU
-#include "GmuStage.h"
+#include "GmuTables.h"
+#include <machine/machine_routines.h>
 #include "Nx769jGmuImage.h"
 #endif
 #include <pexpert/pexpert.h>
@@ -13,6 +15,7 @@
 
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 extern "C" void nx769j_gpu_survey(unsigned prepare_cx);
+extern "C" unsigned nx769j_gpu_preflight(void);
 extern "C" unsigned nx769j_opp_cx_ready(void);
 
 namespace {
@@ -61,6 +64,43 @@ bool supervised() {
            !PE_parse_boot_argn("gpu-addon", &other, sizeof(other));
 }
 
+// Separate from the five-register GR0 policy and only reachable after a
+// successful cold CX transaction. Map context pages read-only on demand.
+void surveyOwnership(Windows &windows, const ggp_report &s) {
+    namespace own = nx_gpu::ownership;
+    const volatile uint32_t *contexts = nullptr;
+    auto ready = [&]() {
+        if (!windows.request || !nx769j_opp_cx_ready()) return false;
+        auto same = [&](unsigned window, uint32_t off, uint32_t expected) {
+            uint32_t v;
+            return !readRegister(&windows, window, off, &v) && v == expected;
+        };
+        return same(GGP_GPUCC, nx_gpu::Hw, s.cx_hw) && same(GGP_GPUCC, nx_gpu::Cx, s.cx) &&
+               same(GGP_GPUCC, nx_gpu::Ahb, s.ahb) && same(GGP_GPUCC, nx_gpu::Vote, 1) &&
+               same(GGP_SMMU, 0, s.scr0) && same(GGP_SMMU, 0x48, 0);
+    };
+    auto read = [&](uint32_t off, uint32_t &value) {
+        if (!own::allowed(off)) return false;
+        if (off < own::Context) {
+            value = windows.word[GGP_SMMU][off / 4];
+        } else {
+            if (!contexts) {
+                contexts = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(
+                    hgr_base[GGP_SMMU] + own::Context, own::Banks * own::Stride, VM_PROT_READ));
+                if (!contexts || !ready()) return false;
+            }
+            value = contexts[(off - own::Context) / 4];
+        }
+        __asm__ volatile("dmb oshld" ::: "memory");
+        return true;
+    };
+    own::Report report;
+    const auto status = own::inspect(s, read, ready, report);
+    printf("NX769J GPU SMMU scan=%u reads=%u last=%x valid=%x nonfault=%x sid5=%x active=%x slot=%u cb=%u mapped=0\n",
+           unsigned(status), report.reads, report.last, report.valid, report.nonfault,
+           report.matches, report.active, report.slot, report.bank);
+}
+
 // Compare with the ARC resources common to both stock AOP images. An ARC
 // index is meaningful only within that resource. Never submit a vote here.
 template<unsigned N>
@@ -71,7 +111,7 @@ bool matches(const nx769j_power::Resource &r, uint32_t address, const uint16_t (
 }
 } // namespace
 
-extern "C" void nx769j_gpu_survey(unsigned prepare_cx) {
+extern "C" unsigned nx769j_gpu_preflight(void) {
     using namespace nx769j_power;
     static constexpr uint16_t system[] = {0, 16, 64, 128, 192, 256, 320, 384, 416, 480};
     static constexpr uint16_t gfx[] = {0, 52, 56, 60, 64, 80, 128, 144, 192, 224, 256, 320, 384, 416, 432};
@@ -83,22 +123,55 @@ extern "C" void nx769j_gpu_survey(unsigned prepare_cx) {
                        words.find("gfx.lvl\0", 3, gpu) && matches(gpu, 0x30050, gfx);
     printf("NX769J GPU ARC match=%u reads=%u cx=%u mx=%u gfx=%u\n",
            unsigned(rails), words.reads, cx.count, mx.count, gpu.count);
-    if (!rails) return;
-#ifdef NX769J_STAGE_GMU
-    // One inactive CPU image. No IOVA is installed, no clock or stream is
-    // requested and the memory is released before any register access.
+    if (!rails) return 0;
     unsigned opt = 0;
-    if (!prepare_cx && PE_parse_boot_argn("nx769j-gmu-plan", &opt, sizeof(opt)) && opt == 1) {
-        namespace gmu = nx_gpu::gmu;
-        auto *storage = static_cast<uint8_t *>(IOMallocData(gmu::StageBytes));
-        gmu::Stage staged = {};
-        const auto status = gmu::stage({nx769jGmuImage, sizeof(nx769jGmuImage)}, storage, gmu::StageBytes, staged);
-        if (storage) IOFreeData(storage, gmu::StageBytes);
-        printf("NX769J GPU GMU plan=%u ext=%u tcm=%u queues=%u first=%x last=%x mapped=0\n",
-               unsigned(status), staged.layout.externalBytes, staged.layout.tcmBytes,
-               status == gmu::Status::Ok ? gmu::QueueCount : 0, staged.firstRing, staged.lastRing);
+    if (!PE_parse_boot_argn("nx769j-gmu-plan", &opt, sizeof(opt))) return 1;
+    if (opt != 1 || !PE_parse_boot_argn("nx769j-bcl", &opt, sizeof(opt)) || opt != 1) return 0;
+#ifdef NX769J_STAGE_GMU
+    // The SMMU uses 4K frames even with a larger host page size. Translate
+    // each separately and keep all addresses private to this wired buffer.
+    namespace gmu = nx_gpu::gmu;
+    struct Scratch {
+        uint8_t backing[gmu::StageBytes];
+        uint64_t words[gmu::TableBytes / sizeof(uint64_t)];
+        uint64_t pages[gmu::BackingPages], tables[gmu::TablePages];
+        gmu::Stage staged;
+    };
+    static_assert(__builtin_offsetof(Scratch, words) == gmu::StageBytes, "page aligned tables");
+    auto *tmp = static_cast<Scratch *>(IOMallocAligned(sizeof(Scratch), gmu::PageBytes));
+    if (!tmp) {
+        printf("NX769J GPU GMU tables=allocation failed mapped=0\n");
+        return 0;
     }
+    auto &staged = tmp->staged;
+    staged = {};
+    auto status = gmu::stage({nx769jGmuImage, sizeof(nx769jGmuImage)}, tmp->backing, gmu::StageBytes, staged);
+    printf("NX769J GPU GMU plan=%u ext=%u tcm=%u queues=%u first=%x last=%x mapped=0\n",
+           unsigned(status), staged.layout.externalBytes, staged.layout.tcmBytes,
+           status == gmu::Status::Ok ? gmu::QueueCount : 0, staged.firstRing, staged.lastRing);
+    if (status == gmu::Status::Ok) {
+        const vm_offset_t base = reinterpret_cast<vm_offset_t>(tmp);
+        for (size_t i = 0; i < gmu::BackingPages; ++i)
+            tmp->pages[i] = ml_vtophys(base + i * gmu::PageBytes);
+        for (size_t i = 0; i < gmu::TablePages; ++i)
+            tmp->tables[i] = ml_vtophys(base + gmu::StageBytes + i * gmu::PageBytes);
+        const gmu::TableFrames frames = {tmp->pages, gmu::BackingPages, tmp->tables, gmu::TablePages, 36};
+        status = gmu::buildTables(staged, frames, tmp->words, gmu::TableBytes);
+        if (status == gmu::Status::Ok)
+            status = gmu::auditTables(staged, frames, tmp->words, gmu::TableBytes);
+        printf("NX769J GPU GMU tables=%u pages=%u pt=%u ias=%u oas=%u mapped=0\n",
+               unsigned(status), unsigned(gmu::BackingPages), unsigned(gmu::TablePages),
+               gmu::TableInputBits, frames.outputBits);
+    }
+    // No TTBR publication. Never release this way once a device can DMA.
+    IOFreeAligned(tmp, sizeof(Scratch));
+    return status == gmu::Status::Ok;
+#else
+    return 0;
 #endif
+}
+
+extern "C" void nx769j_gpu_survey(unsigned prepare_cx) {
     Windows windows = {};
     if (prepare_cx && (!supervised() || !nx769j_opp_cx_ready())) {
         printf("NX769J GPU CX refused: supervisor or thermal state\n");
@@ -120,7 +193,11 @@ extern "C" void nx769j_gpu_survey(unsigned prepare_cx) {
         printf("NX769J GPU CX status=%u writes=%u wait_us=%u off=%x value=%x mask=%x cx=%x hw=%x ahb=%x vote=%x\n",
                unsigned(result), p.writes, p.waited, p.offset, p.value, after.valid_fields,
                after.cx, after.cx_hw, after.ahb, after.smmu_clock);
+        if (result != nx_gpu::Ready) return;
         r = after;
+        unsigned opt = 0;
+        if (PE_parse_boot_argn("nx769j-gmu-plan", &opt, sizeof(opt)) && opt == 1)
+            surveyOwnership(windows, r);
     }
     if (r.stage == GGP_OBSERVED)
         printf("NX769J GPU GR0 scr0=%x id=%x,%x,%x gfsr=%x\n", r.scr0, r.id0, r.id1, r.id2, r.fault);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Offline CPU-only tests. The optional argument is the original local GMU file.
-#include "../GmuStage.h"
+#include "../GmuTables.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -63,6 +63,168 @@ void checkFirmware(const Layout &l) {
     assert(total == 104 * 4096);
 }
 
+static_assert(TableInputBits == 39 && TableMair == 0xff44 && BackingPages == 139 &&
+              TablePages == 6 && TableBytes == 0x6000, "private GMU table profile");
+
+void checkTables(const Stage &s) {
+    // Independent L1/L2/L3 slots, backing order and privileged RW attributes.
+    constexpr uint64_t code = 0xf07, data = 0x0060000000000f07ull, shared = 0x0060000000000f03ull;
+    constexpr struct { uint32_t va, pages, table, slot; uint64_t flags; } ranges[] = {
+        {0x4000,     19, 2,   4, code},   {0x100000,   27, 2, 256, code},
+        {0x200000,   19, 3,   0, code},   {0x300000,   37, 3, 256, code},
+        {0x60000000,  2, 5,   0, data},   {0x60002000, 18, 5,   2, shared},
+        {0x60014000, 16, 5,  20, shared}, {0x60024000,  1, 5,  36, shared}
+    };
+    static uint64_t raw[6 * 512 + 2], expected[6 * 512];
+    uint64_t *words = raw + 1;
+    uint64_t frames[139 + 6];
+    uint64_t *tables = frames + 139;
+    TableFrames f = {frames, 139, tables, 6, 36};
+    auto translate = [&](uint64_t va, uint64_t expectedPa) {
+        uint64_t pa = UINT64_MAX;
+        assert(walkTables(s, f, words, TableBytes, va, pa) == (expectedPa ? Status::Ok : Status::BadIova));
+        assert(pa == (expectedPa ? expectedPa : UINT64_MAX));
+    };
+    for (unsigned bits = 32; bits <= 36; bits += 4) {
+        f.outputBits = bits;
+        const uint64_t limit = uint64_t(1) << bits;
+        for (size_t i = 0; i < 145; ++i) frames[i] = limit / 2 + (i * 47 % 149) * 0x5000;
+        frames[138] = limit - 4096;
+        tables[5] = limit - 8192;
+        memset(raw, Guard, sizeof(raw));
+        assert(buildTables(s, f, words, TableBytes + 8) == Status::Ok);
+        assert(raw[0] == 0xa5a5a5a5a5a5a5a5ull && raw[6 * 512 + 1] == raw[0]);
+        assert(auditTables(s, f, words, TableBytes) == Status::Ok);
+        memset(expected, 0, sizeof(expected));
+        expected[0] = tables[1] | 3;
+        expected[1] = tables[4] | 3;
+        expected[512] = tables[2] | 3;
+        expected[513] = tables[3] | 3;
+        expected[4 * 512 + 256] = tables[5] | 3;
+        unsigned page = 0;
+        for (const auto &r : ranges) {
+            for (unsigned j = 0; j < r.pages; ++j, ++page) {
+                const uint64_t va = r.va + j * 4096;
+                expected[r.table * 512 + r.slot + j] = frames[page] | r.flags;
+                translate(va, frames[page]);
+                translate(va + 4095, frames[page] + 4095);
+            }
+        }
+        assert(page == 139 && !memcmp(expected, words, sizeof(expected)));
+        translate(s.firstRing, frames[104] + 0x350);
+        translate(s.lastRing, frames[120] + 0x350);
+        const uint64_t holes[] = {0, 0x3fff, 0x17000, 0xfffff, 0x11b000, 0x1fffff, 0x213000,
+                                  0x2fffff, 0x325000, 0x10004000, 0x10007fff, 0x5fffffff, 0x60025000,
+                                  0x100004000ull, (1ull << 39) - 1, 1ull << 39, (1ull << 39) | 0x4000,
+                                  0xffffff8000004000ull, UINT64_MAX};
+        for (uint64_t va : holes) translate(va, 0);
+    }
+
+    // The complete image must match even for a lookup in a different branch.
+    auto corrupt = [&](size_t slot, uint64_t replacement) {
+        uint64_t pa = 17;
+        words[slot] = replacement;
+        assert(auditTables(s, f, words, TableBytes) == Status::BadLayout);
+        assert(walkTables(s, f, words, TableBytes, 0x4000, pa) == Status::BadLayout && pa == 17);
+        words[slot] = expected[slot];
+    };
+    for (size_t slot = 0; slot < 6 * 512; ++slot) corrupt(slot, words[slot] ^ 1);
+    corrupt(0, tables[0] | 3);                  // Root cycle.
+    corrupt(1, words[0]);                       // Shared child.
+    corrupt(512, frames[0] | 3);                // Data as a table.
+    corrupt(513, tables[3] | 1);                // L2 block.
+    corrupt(511, words[1]);                     // High 39-bit root slot.
+    corrupt(2 * 512, words[2 * 512 + 4]);       // ITCM.
+    corrupt(3 * 512 + 24, 0x1000 | code);       // Extra valid leaf in a hole.
+    corrupt(5 * 512 + 36, 0);                   // Missing VRB.
+    corrupt(5 * 512 + 2, tables[0] | shared);   // Mapped root frame.
+    corrupt(5 * 512 + 3, words[5 * 512 + 2]);   // Aliased HFI page.
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        corrupt(4 * 512 + 256, words[4 * 512 + 256] ^ (1ull << bit));
+        corrupt(5 * 512 + 2, words[5 * 512 + 2] ^ (1ull << bit));
+    }
+    // Stale but individually valid frame lists must also fail the audit.
+    for (unsigned i = 0; i < 145; ++i) {
+        if (i == 139) continue; // The root PA is external to the descriptors.
+        const uint64_t saved = frames[i];
+        frames[i] = 0x1000;
+        assert(auditTables(s, f, words, TableBytes) == Status::BadLayout);
+        frames[i] = saved;
+    }
+
+    auto reject = [&](const Stage &staged, TableFrames input, Status error) {
+        uint64_t pa = 17;
+        assert(buildTables(staged, input, words, TableBytes) == error);
+        assert(!memcmp(words, expected, TableBytes));
+        assert(auditTables(staged, input, words, TableBytes) == error);
+        assert(walkTables(staged, input, words, TableBytes, 0x4000, pa) == error && pa == 17);
+    };
+    for (unsigned i = 0; i < 145; ++i) {
+        const uint64_t saved = frames[i];
+        frames[i] = 0;
+        reject(s, f, Status::BadBuffer);
+        frames[i] = saved + 1;
+        reject(s, f, Status::BadBuffer);
+        frames[i] = 1ull << 36;
+        reject(s, f, Status::BadBuffer);
+        frames[i] = frames[(i + 1) % 145];
+        reject(s, f, Status::Alias);
+        frames[i] = saved;
+    }
+    reject(s, {frames, 138, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, 140, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, 139, tables, 5, 36}, Status::BadBuffer);
+    reject(s, {frames, 139, tables, 7, 36}, Status::BadBuffer);
+    reject(s, {frames, 139, tables, 6, 32}, Status::BadBuffer);
+    reject(s, {frames, 139, tables, 6, 0}, Status::BadGeometry);
+    reject(s, {frames, 139, tables, 6, 40}, Status::BadGeometry);
+    reject(s, {nullptr, 139, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, 139, nullptr, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, 139, frames + 138, 6, 36}, Status::Alias);
+    reject(s, {words + 1, 139, tables, 6, 36}, Status::Alias);
+    reject(s, {frames, 139, words + 512, 6, 36}, Status::Alias);
+    assert(buildTables(s, f, nullptr, TableBytes) == Status::BadBuffer);
+    assert(buildTables(s, f, words, TableBytes - 1) == Status::BadBuffer);
+    assert(buildTables(s, f, words, SIZE_MAX) == Status::BadBuffer);
+    auto *unaligned = reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(words) + 1);
+    assert(buildTables(s, f, unaligned, TableBytes) == Status::BadBuffer);
+    reject(s, {unaligned, 139, tables, 6, 36}, Status::BadBuffer);
+    reject(s, {frames, 139, unaligned, 6, 36}, Status::BadBuffer);
+    assert(auditTables(s, f, nullptr, TableBytes) == Status::BadBuffer);
+    assert(auditTables(s, f, words, TableBytes - 1) == Status::BadBuffer);
+    assert(walkTables(s, f, words, TableBytes, 0x4000, words[1]) == Status::Alias);
+    assert(walkTables(s, f, words, TableBytes, 0x4000, tables[5]) == Status::Alias);
+    assert(walkTables(s, f, words, TableBytes, 0x4000, frames[1]) == Status::Alias);
+    Stage bad = s;
+    for (unsigned i = 0; i < ExtentCount; ++i) {
+        bad.offsets[i] += 4096;
+        reject(bad, f, Status::BadLayout);
+        bad = s;
+        bad.layout.extents[i].iova += 4096;
+        reject(bad, f, Status::BadLayout);
+        bad = s;
+    }
+    bad.layout.blocks[12].payloadOffset++;
+    reject(bad, f, Status::BadLayout);
+    bad = s;
+    bad.layout.extents[0].region = Region::Itcm;
+    reject(bad, f, Status::BadLayout);
+    bad = s;
+    bad.layout.extents[5].use = Use::Firmware;
+    reject(bad, f, Status::BadLayout);
+    bad = s;
+    bad.layout.extents[7].bytes = UINT32_MAX;
+    reject(bad, f, Status::BadLayout);
+    bad = s;
+    ++bad.firstRing;
+    reject(bad, f, Status::BadLayout);
+    bad = s;
+    ++bad.lastRing;
+    reject(bad, f, Status::BadLayout);
+    assert(auditTables(s, f, words, TableBytes) == Status::Ok);
+    puts("PASS GMU 39-bit IOVA, 32/36-bit PA, 139 scattered leaves, 6 tables, 3072 slots, alias and corruption refusals");
+}
+
 void checkParser() {
     for (unsigned i = 0; i < 15; ++i) {
         const Record &r = records[i];
@@ -75,6 +237,15 @@ void checkParser() {
     assert(detail::decode(fw, work) && detail::reservations(work));
     checkFirmware(work);
     assert(plan(fw, io, out) == Status::BadDigest); // Correct geometry alone cannot authorize a plan.
+    // Exercise the full software walker even on hosts without the firmware file.
+    Stage synthetic = {};
+    synthetic.layout = work;
+    assert(detail::place({0x60002000, 0x60014000, 0x60024000}, synthetic.layout) == Status::Ok);
+    for (unsigned i = 1; i < ExtentCount; ++i)
+        synthetic.offsets[i] = synthetic.offsets[i - 1] + synthetic.layout.extents[i - 1].bytes;
+    synthetic.firstRing = 0x60002350;
+    synthetic.lastRing = 0x60012350;
+    checkTables(synthetic);
     assert(detail::region(0x10007ffc, 4) == Region::Dtcm);
     assert(detail::region(0x10008000, 4) == Region::Invalid);
     assert(detail::region(0xdffffffc, 4) == Region::KernelExt);
@@ -320,6 +491,7 @@ void checkLocal(const char *path) {
     for (uint8_t byte : memory) assert(byte == Guard);
     assert(stage(fw, memory, sizeof(memory), staged) == Status::Ok);
     checkFirmware(staged.layout);
+    checkTables(staged);
     assert(staged.firstRing == 0x60002350 && staged.lastRing == 0x60012350);
     assert(!memcmp(memory, image + 0x2ac, 77808));
     for (size_t i = 77808; i < FirmwareBacking; ++i) assert(!memory[i]);
