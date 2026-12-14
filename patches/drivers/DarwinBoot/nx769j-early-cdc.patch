@@ -25,9 +25,9 @@
    Print (L"DARWINBOOT: command line: %a\n", CommandLine);
 +  if (DarwinBootArgDisabled (CommandLine, "nx769j-cdc-early=1") &&
 +      (Address >= 0x8C0000000ULL) && (Address < 0x9C0000000ULL) && (Video[0] == 0xE3940000)) {
-+    if (!DarwinBootArgDisabled (CommandLine, "nx769j-cdc=1") ||
-+        !DarwinBootArgDisabled (CommandLine, "nx769j-cdc-wd=1") ||
-+        !DarwinBootArgDisabled (CommandLine, "cpus=1") || DarwinBootArgDisabled (CommandLine, "smp=1") ||
++    // The observer owns physical CPU1 throughout the XNU boot.
++    // Reject duplicate keys before making a PSCI call.
++    if (!NxObserverCpuArgs (CommandLine) ||
 +        (Excluded != NULL) || (OutsideOffset != MAX_UINTN) || (WindowSize != 0x80000000ULL) ||
 +        ((READ_SYSREG (mpidr_el1) & 0xff00ffffffULL) != 0)) {
 +      Status = EFI_UNSUPPORTED;

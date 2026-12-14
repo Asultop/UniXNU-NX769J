@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
-/* 24A446 supervised RAM boot only. CPU0 runs XNU. CPU1 never waits for
+/* 24A446 supervised RAM boot only. CPU1 never waits for
  * or draws console text. No new framebuffer mappings or USB readers. */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <console/video_console.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
@@ -9,6 +10,9 @@
 #include <pexpert/pexpert.h>
 #include "Nx769jEarlyConsole.h"
 #include "Nx769jBootLog.h"
+#include "../cpu/ObserverSmp.h"
+
+extern unsigned nx769j_cdc_busy_count(void);
 
 extern struct vc_info vinfo;
 extern unsigned char iso_font[256 * 16];
@@ -22,13 +26,20 @@ _Static_assert(NX_LOG_X + NX_LOG_WIDTH <= NX_PANEL_W && NX_LOG_Y + NX_LOG_HEIGHT
 
 /* The scanout producer increments the generation BEFORE overwriting a
  * frame. Odd tickets block rendering. Only a verified logo reopens it. */
-static unsigned generation, released;
+static unsigned generation, released, report_smp;
+static IOSimpleLock *row_lock;
 static struct nx_boot_log logbook;
 static unsigned cursor;
 
 void nx769j_panel_prepare(void)
 {
     __atomic_fetch_or(&generation, 1u, __ATOMIC_ACQ_REL);
+    // Drain a scanline begun on another XNU core. The odd ticket prevents
+    // new writers until the entire frame has been copied and classified.
+    if (row_lock && !__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockLock(row_lock);
+        IOSimpleLockUnlock(row_lock);
+    }
 }
 
 void nx769j_panel_complete(int logo, unsigned copy)
@@ -79,9 +90,8 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
         const char *text = row ? log->lines[(log->next + row - 1) % NX_LOG_ROWS] : title;
         unsigned ink = !row ? (fault ? 0xffff7050u : 0xff53e0f0u) :
             (row == NX_LOG_ROWS ? 0xffffffffu : 0xffc5d4e0u);
-        /* One scanline at a time. On this single-XNU-CPU target neither a
-         * display task nor a mapping change can slip between check and store. */
-        if (!fault) disable_preemption();
+        // Never wait for a possibly parked CPU in panic context.
+        if (!IOSimpleLockTryLock(row_lock)) return 0;
         int ok = __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == ticket && mapping_valid();
         if (ok) {
             volatile uint32_t *line = (volatile uint32_t *)vinfo.v_baseaddr + (NX_LOG_Y + y) * NX_PANEL_W + NX_LOG_X;
@@ -92,7 +102,7 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
                     if ((bits & (1u << bit)) && line[2 * bit] == ink) checked++;
             }
         }
-        if (!fault) enable_preemption();
+        IOSimpleLockUnlock(row_lock);
         if (!ok) return 0;
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -102,7 +112,16 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
 static void panel_worker(void *unused, wait_result_t result)
 {
     unsigned last_ticket = ~0u, last_serial = 0;
-    while (!__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
+    unsigned tick = 0;
+    for (;;) {
+        if (report_smp && (tick == 4 || tick == 16 || (tick && tick % 60 == 0)))
+            nx_observer_smp_report(nx769j_cdc_busy_count());
+        tick++;
+        if (__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
+            if (!report_smp) break;
+            IOSleep(250);
+            continue;
+        }
         unsigned ticket = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
         if (!(ticket & 1)) {
             consume(&logbook, &cursor);
@@ -127,10 +146,15 @@ static unsigned enabled;
 void nx769j_panel_start(void)
 {
     PE_Video v = {0};
-    if (!flag("nx769j-fb") || !flag("nx769j-cdc-wd") || !flag("nx769j-cdc-early") || !flag("cpus") ||
+    uint64_t mask = 0;
+    report_smp = PE_parse_boot_argn("cpumask", &mask, sizeof(mask)) && mask == 0xfd && flag("smp") &&
+        flag("armcpu-spi-ipi") && flag("armcpu-self-ipi") && flag("armcpu-diagnostics");
+    if (!flag("nx769j-fb") || !flag("nx769j-cdc-wd") || !flag("nx769j-cdc-early") || (!report_smp && !flag("cpus")) ||
         !flag("offline-legacy-cpu-present") || PE_current_console(&v) || v.v_display != 1 ||
         v.v_baseAddr != NX_PANEL_PA || v.v_width != NX_PANEL_W || v.v_height != NX_PANEL_H ||
         v.v_depth != 32 || v.v_rotate || v.v_offset || v.v_rowBytes != NX_PANEL_W * 4) return;
+    row_lock = IOSimpleLockAlloc();
+    if (!row_lock) return;
     thread_t thread = THREAD_NULL;
     __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
     int rc = kernel_thread_start(panel_worker, NULL, &thread);

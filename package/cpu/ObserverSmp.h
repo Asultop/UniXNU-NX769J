@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: MIT */
+/* D94AP diagnostics only. Logical 1..6 map to physical 2..7. */
+#pragma once
+#include <stdint.h>
+
+extern unsigned int processor_count;
+extern uint32_t processor_avail_count;
+extern volatile uint32_t armcpu_smp_running, armcpu_boot_mpidr;
+extern volatile uint32_t armcpu_smp_step[8], armcpu_smp_fail[8];
+extern volatile uint32_t armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8];
+extern volatile int32_t armcpu_smp_psci_rc[8];
+extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
+
+/* Sample from one diagnostics worker. Keep the eight-core 20F66 EPSS policy
+ * completely separate from this read-only observer configuration. */
+static inline void nx_observer_smp_report(unsigned lost)
+{
+    static uint32_t timers[7], ipis[7];
+    static unsigned last_state, reported;
+    unsigned ready = 0, timer_mask = 0, ipi_mask = 0;
+    for (unsigned i = 0; i < 7; ++i) {
+        uint32_t t = armcpu_core_timer[i], p = armcpu_core_sgi[i];
+        if (t != timers[i]) timer_mask |= 1u << i;
+        if (p != ipis[i]) ipi_mask |= 1u << i;
+        timers[i] = t;
+        ipis[i] = p;
+        if (i == 0 ? !(armcpu_boot_mpidr & 0xffff) :
+            (armcpu_smp_step[i] == 7 && !armcpu_smp_fail[i] && !armcpu_smp_psci_rc[i] &&
+             armcpu_smp_mpidr[i] == ((i + 1) << 8) &&
+             (armcpu_smp_seen_mpidr[i] & 0xffff) == armcpu_smp_mpidr[i])) ready |= 1u << i;
+    }
+    printf("NX769J SMP cpus=%u avail=%u running=%u ready=0x%x timer=0x%x ipi=0x%x cdc_busy=%u\n",
+           processor_count, processor_avail_count, armcpu_smp_running, ready, timer_mask, ipi_mask, lost);
+    if (!reported || last_state != ready || ready != 0x7f) {
+        printf("NX769J SMP cpu=0 boot=0x%x observer=0x100\n", armcpu_boot_mpidr);
+        for (unsigned i = 1; i < 7; ++i)
+            printf("NX769J SMP cpu=%u target=0x%x seen=0x%x step=%u psci=%d fail=%u\n", i,
+                   armcpu_smp_mpidr[i], armcpu_smp_seen_mpidr[i], armcpu_smp_step[i],
+                   armcpu_smp_psci_rc[i], armcpu_smp_fail[i]);
+        last_state = ready;
+        reported = 1;
+    }
+}

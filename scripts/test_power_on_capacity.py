@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -128,6 +130,37 @@ class DiagnosticTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 boot.check_kernel(kernel, {**report, key: value}, profile)
 
+    @unittest.skipUnless(shutil.which('g++') or shutil.which('clang++'), 'Need a C++ compiler')
+    def test_darwinboot_observer_topologies(self):
+        # The QEMU GOP address skips the handset-only observer branch.
+        header = (HERE.parent / 'firmware/early-cdc/Launch.h').read_text(encoding='utf8')
+        validator = header[header.index('STATIC\nBOOLEAN\nNxObserverCpuArgs'):header.index('STATIC CONST UINT8 NxObserverCode')]
+        source = r"""
+#include <cstring>
+#define STATIC static
+#define CONST const
+#define BOOLEAN bool
+#define CHAR8 char
+#define UINTN size_t
+#define FALSE false
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define AsciiStrnCmp strncmp
+#define AsciiStrLen strlen
+#define CompareMem memcmp
+""" + validator + 'int main(int, char **argv) { return !NxObserverCpuArgs(argv[1]); }'
+        flags = 'nx769j-cdc=1 nx769j-cdc-wd=1 nx769j-cdc-early=1 '
+        smp = flags + ' '.join(boot.OBSERVER_SMP)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'loader.cpp'
+            exe = Path(tmp) / 'loader.exe'
+            src.write_text(source, encoding='ascii')
+            subprocess.run([shutil.which('g++') or shutil.which('clang++'), '-std=c++17', src, '-o', exe], check=True)
+            for args in [flags + 'cpus=1', smp, '-v\t' + smp + ' nx769j-fw=0x11 ']:
+                self.assertEqual(subprocess.run([exe, args]).returncode, 0)
+            for args in [flags, flags + 'cpus=7', flags + 'cpus=1 smp=1', smp.replace('0xfd', '0xff'),
+                         smp + ' cpus=1', smp + ' smp=1', smp + ' cpumask', smp + ' nx769j-cdc-wd=0']:
+                self.assertEqual(subprocess.run([exe, args]).returncode, 1)
+
     def test_early_console_requires_standalone_fixups_and_a_paired_loader(self):
         loader = b'NX769J-24A446\0NX769J DARWINBOOT 24A446 ExitBootServices OK'
         args = ['cpus=1', 'nx769j-cdc=1', 'nx769j-cdc-wd=1', 'nx769j-cdc-early=1']
@@ -141,6 +174,25 @@ class DiagnosticTests(unittest.TestCase):
         struct.pack_into('<II16s4Q3I', image, 344, 0x19, 72, b'__DATA', 512, 0x10100, 512, 0x10100, 3, 3, 0)
         image[512:520] = b'NX27LOG1'
         boot.check_early_console(image, loader, args)
+        smp = args[1:] + list(boot.OBSERVER_SMP)
+        paired = loader + b'\0' + b''.join(a.encode() + b'\0' for a in boot.OBSERVER_SMP)
+        nodes = [dict(name=f'cpu{i}', props=dict(device_type=b'cpu\0', reg=struct.pack('<I', i << 8),
+                                                state=b'waiting\0' if i else b'running\0')) for i in range(8)]
+        root = dict(children=[dict(name='cpus', children=nodes), dict(name='psci', props=dict(method=b'smc\0'))])
+        boot.check_early_console(image, paired, smp, root)
+        for bad in (smp[:-1], smp + ['cpus=1'], smp + ['smp=1'], smp + ['cpumask=0xfd'],
+                    smp + ['cpumask'], [a.replace('0xfd', '0xff') for a in smp]):
+            with self.subTest(args=bad), self.assertRaises(ValueError):
+                boot.check_early_console(image, paired, bad, root)
+        with self.assertRaises(ValueError):
+            boot.check_early_console(image, loader, smp, root)
+        nodes[1], nodes[2] = nodes[2], nodes[1]
+        with self.assertRaises(ValueError):
+            boot.check_early_console(image, paired, smp, root)
+        nodes[1], nodes[2] = nodes[2], nodes[1]
+        nodes[7]['props']['reg'] = nodes[1]['props']['reg']
+        with self.assertRaises(ValueError):
+            boot.check_early_console(image, paired, smp, root)
         boot.check_early_console(b'', b'', [])
         with self.assertRaisesRegex(ValueError, 'DarwinBoot'):
             boot.check_early_console(image, b'', args)

@@ -97,3 +97,19 @@ Run the governor fixture from the repository root on macOS with
 It runs the production governor against simulated EPSS and XNU calls, including
 late startup, temporary CPU loss and invalid thermal samples. The target still
 uses ARM memory barriers. See [the matched boots](../../docs/SM8650-BRINGUP.md).
+
+## D94AP observer topology
+
+Use `cpumask=0xfd smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 armcpu-diagnostics=1`
+only with the matching DarwinBoot and the ordered eight-node NX769J ADT.
+The packer checks the CPU names, states, MPIDRs and PSCI SMC method. XNU
+12377 consumes one mask bit per child. Logical CPUs 0 through 6 should map
+to 0x000, 0x200, 0x300, 0x400, 0x500, 0x600 and 0x700. Physical 0x100
+runs the observer. Do not use `cpus=7` or `cpus=8` in its place.
+
+The RAM panel worker reports ArmCpu counters independently of UI handoff.
+Check `avail=7`, `ready=0x7f` and all six target and observed affinities with
+step 7, PSCI result 0 and failure 0. `timer` and `ipi` are bitmasks of logical
+CPUs whose counters changed since the preceding sample. Check more than one
+interval. `cdc_busy` counts dropped console writes, not USB disconnects.
+This is not an EPSS, per-process affinity or thermal policy test.

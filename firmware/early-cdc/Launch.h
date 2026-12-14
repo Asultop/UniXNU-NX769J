@@ -2,6 +2,37 @@
 /* Included by the private DarwinBoot staging copy. */
 #include "Handoff.h"
 
+// Count complete keys, including bare or conflicting assignments. The mask
+// indexes ADT children in order. The image builder verifies all eight MPIDRs.
+STATIC
+BOOLEAN
+NxObserverCpuArgs (CONST CHAR8 *Line)
+{
+  STATIC CONST CHAR8 *CONST Args[] = {
+    "nx769j-cdc=1", "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "cpus=1",
+    "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1"
+  };
+  UINTN Seen = 0;
+  while (*Line != 0) {
+    CONST CHAR8 *Start;
+    UINTN Key, I;
+    while ((*Line == ' ') || (*Line == '\t')) { Line++; }
+    Start = Line;
+    while ((*Line != 0) && (*Line != ' ') && (*Line != '\t') && (*Line != '=')) { Line++; }
+    Key = (UINTN)(Line - Start);
+    while ((*Line != 0) && (*Line != ' ') && (*Line != '\t')) { Line++; }
+    if (Key == 0) { continue; }
+    for (I = 0; I < ARRAY_SIZE (Args); I++) {
+      if ((AsciiStrnCmp (Start, Args[I], Key) != 0) || (Args[I][Key] != '=')) { continue; }
+      if (((Seen & (1U << I)) != 0) || (AsciiStrLen (Args[I]) != (UINTN)(Line - Start)) ||
+          (CompareMem (Start, Args[I], (UINTN)(Line - Start)) != 0)) { return FALSE; }
+      Seen |= 1U << I;
+    }
+  }
+  // The first three switches are mandatory. Select exactly one topology.
+  return (Seen == 0x0f) || (Seen == 0x1f7);
+}
+
 STATIC CONST UINT8 NxObserverCode[] = {
 #include "Observer.inc"
 };

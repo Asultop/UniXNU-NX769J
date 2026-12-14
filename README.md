@@ -25,17 +25,19 @@ firmware and partition policy. Shared code lives in
 
 ## iOS 27.0.1 kernel diagnostics
 
-The [D94AP profile](os-profiles/ios-27.0.1-24A446/profile.toml) runs XNU on
+The [D94AP profile](os-profiles/ios-27.0.1-24A446/profile.toml) boots XNU on
 CPU0 and starts the [USB console and watchdog](docs/EARLY-CDC.md) on CPU1
 before kernel entry. The strict fileset resolved all imports without stubs.
 On NX769J it passed corecrypto POST, loaded the AppleImage4 and AMFI policies,
 loaded both external trust caches and started APFS. The [read-only UFS test](docs/IOS-ROOT-STORAGE.md#24a446-read-only-root-media)
 verified the signed OS and SystemOS policies, selected `disk3s1` and mounted
-`Rave24A446.D94OS`. It stopped at root authentication in `bsd_init.c:1107`.
+`Rave24A446.D94OS`. The initial UFS test stopped at root authentication in `bsd_init.c:1107`.
 CPU1 still answered over USB and returned the phone to 9008 after FEED stopped.
 The dedicated `unixnu` partition now holds 24A446. The complete previous
 32 GiB partition and matching boot image are backed up. Adreno and persistent
-Data are disabled. No 24A446 user interface was observed.
+Data are disabled. The later RAM Data image reached the gesture UI, but
+backboardd aborted. This is not a verified unlock. The supervised SMP image
+reserves CPU1 for recovery. See the [capture record](docs/EARLY-CDC.md#d94ap-ram-run-11).
 
 The standalone build below omits the IPSW drivers and panics at
 `trust_cache_init` with `image4 interface not available`. Use the strict

@@ -63,6 +63,14 @@ extern void nx769j_panel_panic(void);
 /* DarwinBoot finds the unique aligned magic in writable kernel data. */
 struct nx_early_console nx769j_cdc_mailbox __attribute__((aligned(64))) = { .magic = NX_EARLY_MAGIC };
 static unsigned early_writer;
+static unsigned early_busy;
+#ifdef NX769J_BOOT_PANEL
+unsigned nx769j_cdc_busy_count(void);
+unsigned nx769j_cdc_busy_count(void)
+{
+    return __atomic_load_n(&early_busy, __ATOMIC_RELAXED);
+}
+#endif
 
 static inline int observer_active(void)
 {
@@ -99,10 +107,10 @@ void nx769j_early_stage(unsigned stage)
 
 /* The observer reads uncached. Publish whole chunks before advancing head.
  * A nested console call must never wait on an interrupted producer. */
-static void early_console(const char *src, unsigned size)
+static int early_console(const char *src, unsigned size)
 {
     struct nx_early_console *m = &nx769j_cdc_mailbox;
-    if (__atomic_exchange_n(&early_writer, 1, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&early_writer, 1, __ATOMIC_ACQUIRE)) return 0;
     while (size) {
         unsigned offset = m->head & (NX_EARLY_BYTES - 1);
         unsigned n = NX_EARLY_BYTES - offset;
@@ -117,7 +125,15 @@ static void early_console(const char *src, unsigned size)
         size -= n;
     }
     __atomic_store_n(&early_writer, 0, __ATOMIC_RELEASE);
+    return 1;
 }
+#ifdef NX769J_BOOT_PANEL
+int nx769j_cdc_preview_row(const char *src, unsigned size);
+int nx769j_cdc_preview_row(const char *src, unsigned size)
+{
+    return observer_active() && early_console(src, size);
+}
+#endif
 #endif
 
 /* Producers can run before interrupts or USB, or while holding XNU console
@@ -134,7 +150,7 @@ void nx769j_cdc_console(const char *src, unsigned size)
     if (__atomic_load_n(&console_disabled, __ATOMIC_RELAXED)) return;
 #ifdef NX769J_CDC_EARLY
     if (observer_active()) {
-        early_console(src, size);
+        if (!early_console(src, size)) __atomic_add_fetch(&early_busy, 1u, __ATOMIC_RELAXED);
         return;
     }
 #endif

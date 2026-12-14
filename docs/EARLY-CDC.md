@@ -34,7 +34,10 @@ and the extracted DarwinBoot EFI contains the observer binary. Follow the
 Use a separate output path for each candidate and run the entry and both
 menu checks in QEMU before handset testing.
 
-The normal menu supplies `cpus=1 nx769j-cdc=1 nx769j-cdc-wd=1 nx769j-cdc-early=1`.
+The normal menu supplies `nx769j-cdc=1 nx769j-cdc-wd=1 nx769j-cdc-early=1`.
+Use the five [supervised SMP switches](../package/cpu/README.md#d94ap-observer-topology)
+together. For a one-core fallback replace all five with `cpus=1`, then rebuild
+and verify the payload. Never mix `cpumask` with `cpus`.
 DarwinBoot allocates 48 low pages for code, stack and DMA, locates the unique
 64-byte-aligned `NX27LOG1` mailbox in a writable kernel segment, then starts
 MPIDR `0x100` with PSCI. The phone route uses a 2 GiB XNU window in high RAM
@@ -42,8 +45,8 @@ and the `0xe3940000` framebuffer. The Android action does not start CPU1.
 The eight CPU nodes remain in the ADT. XNU must leave CPU1 and DWC3 to the
 observer until an explicit ownership transfer exists.
 
-CPU0 publishes ordered milestones, early exception registers and a 64 KiB
-console ring. The observer can run through a CPU0 panic. A CPU1 fault, an
+CPU0 publishes ordered milestones and early exception registers. XNU writers
+share a 64 KiB console ring. A busy writer never blocks another CPU or panic. The observer can run through a CPU0 panic. A CPU1 fault, an
 unbounded MMIO stall or a SoC hang can still prevent the software watchdog
 from running. The observer does not implement the 20F66 screenshot or key
 injection commands. Record panel observations separately.
@@ -286,6 +289,12 @@ No lock screen or desktop was observed. SpringBoard and backboardd did not
 log an exit. The 772,577-byte capture had 115 ACKs and no reported drops.
 After the last ACK the phone returned to COM10 on USB 1-2.2 in 15.479 s.
 
+With RAM diagnostics, `NX769J EDGE` summarizes up to 16 real contacts that
+start in the bottom 160 pixels. `up` is maximum upward displacement in pixels,
+`moves` counts updates, `ms` is elapsed time and `copy` is the last GOP copy
+number. Reject a sequence with `missed` or `reset` nonzero. Compare against
+the panel and later previews. These rows do not prove SpringBoard unlocked.
+
 ### D94AP panel log and native swipe
 
 On `ram10` the operator saw no scrolling XNU text on the panel before or
@@ -301,14 +310,15 @@ text-console patch changes it to zero, so recheck the graphics handoff
 before reusing any part of that patch.
 
 On ram11 the RAM build keeps graphics mode. With `nx769j-fb=1` and the
-supervised single-CPU arguments, a worker reads the published mailbox tail
+supervised boot arguments, a worker reads the published mailbox tail
 at most four times a second. It uses XNU's ISO font and the existing video
 mapping. The strip at (46,96) shows a header and ten 64-column lines. Long
 lines are clipped. The worker skips preview packets and old bytes after a
-long scheduling gap. The raw CDC capture is the complete record.
+long scheduling gap. Check `cdc_busy` for lost console chunks as well as observer ring gaps.
 
-Before each full GOP copy the board pauses panel writes. The callback
-recognizes the measured ram10 logo by CRC-32 `de86e34d` over the raw
+Before each full GOP copy the board blocks new panel writes and drains
+the current scanline under a spin lock. The callback
+recognizes the measured logos by CRC-32 `de86e34d` or `5d7c2c28` over the raw
 144x320 RGB565 sample, not by a time delay. A blank, different picture,
 failed copy or unavailable sample permanently stops the overlay. Keep
 `fb-diff` off, so the next frame always replaces the entire strip. The

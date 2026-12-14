@@ -64,6 +64,15 @@ int main()
     for (unsigned i = 0; i < 11; i++) maximum.append({i, 65535, 65535}, true);
     assert(maximum.count() == 10 && maximum.bytes[56] == 9 && contact_word(maximum.bytes + 59) == 32767);
 
+    EdgeContact edge{};
+    edge.observe({1, 160, 2300 * 16}, true, 1);
+    assert(!edge.active);
+    edge.observe({1, 160, 2479 * 16}, true, 2);
+    edge.observe({1, 160, 1700 * 16}, false, 3);
+    edge.observe({1, 160, 1900 * 16}, false, 4);
+    assert(edge.active && edge.moves == 2 && edge.startY - edge.lowestY == 779 && edge.began == 2);
+    edge.observe({1, 160, 2480 * 16}, true, 5);
+    assert(!edge.active && !edge.moves);
     ContactTracker tracker;
     ContactFrame frame;
     std::vector<Edge> events;

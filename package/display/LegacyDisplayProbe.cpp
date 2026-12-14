@@ -166,6 +166,7 @@ void native_legacy_swap_validation_observed(bool ok, unsigned reason, const void
             native_legacy_surface_planes(object), native_legacy_surface_stride(object));
     }
 }
+uint32_t nx769j_gop_copy_number(void) { return count(copies); }
 void nx769j_preview_status(void) {
     printf("NX769J GOP totals swaps=%u refused=%u copies=%u retired=%u blanks=%u errors=%u\n",
         count(accepted), count(rejected), count(copies), count(retired), count(blanks), count(errors));

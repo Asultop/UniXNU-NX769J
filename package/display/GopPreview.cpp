@@ -7,7 +7,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void nx769j_preview_status(void);
-extern "C" void nx769j_cdc_console(const char *, unsigned);
+extern "C" int nx769j_cdc_preview_row(const char *, unsigned);
 
 namespace {
 constexpr unsigned width = 144, height = 320, limit = 5;
@@ -46,7 +46,12 @@ void send(const Preview &frame, uint32_t sequence) {
             line[n++] = hex[pixels[i] & 15];
         }
         line[n++] = '\n';
-        nx769j_cdc_console(line, (unsigned)n);
+        // Only this worker may retry a busy mailbox. Console and panic
+        // writers never wait. Do not duplicate a successfully published row.
+        for (unsigned attempt = 0; !nx769j_cdc_preview_row(line, (unsigned)n); ++attempt) {
+            if (attempt == 7) return;
+            IOSleep(1);
+        }
         // Leave room for kernel messages, watchdog ACKs and recovery traffic.
         IOSleep(8);
     }
@@ -99,7 +104,7 @@ extern "C" void nx769j_preview_start(void) {
 
 // The copy callback runs after the component's store barrier. Do not sleep,
 // enqueue raw pointers or ever wait for a consumer on the display work loop.
-// Return true only for the measured ram10 boot logo (RGB565 CRC, no overlay).
+// Accept the two measured boot logos only before the first UI capture.
 // Busy, unsupported or different frames end the panel log conservatively.
 extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy) {
     if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != 1116 || h != 2480 ||
@@ -108,8 +113,11 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
     uint32_t index = __atomic_load_n(&produced, __ATOMIC_RELAXED);
     uint64_t now = mach_absolute_time(), elapsed = 0;
     absolutetime_to_nanoseconds(now - last, &elapsed);
+    // Reserve later frames for a possible UI restart. Do not repaint a
+    // previously unknown frame, even when the preview budget is exhausted.
+    constexpr uint64_t spacing[limit] = {0, 0, 10, 30, 60};
     if (index < limit && index - __atomic_load_n(&consumed, __ATOMIC_ACQUIRE) < 2 &&
-        (index < 2 || elapsed >= 10000000000ULL)) {
+        elapsed >= spacing[index] * 1000000000ULL) {
         Preview &frame = queue[index & 1];
         frame.copy = copy;
         for (unsigned y = 0; y < height; y++) {
@@ -122,8 +130,11 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
         // The other slot is stable until we publish this one. Comparing
         // pixels excludes the increasing swap number and the row CRCs.
         bool repeated = index && !memcmp(frame.rows, queue[(index - 1) & 1].rows, sizeof(frame.rows));
-        if (index < 2) logo = ~crc(~0u, frame.rows, sizeof(frame.rows)) == 0xde86e34du;
-        if (!repeated) {
+        if (index < 2) {
+            const uint32_t signature = ~crc(~0u, frame.rows, sizeof(frame.rows));
+            logo = signature == 0xde86e34du || signature == 0x5d7c2c28u;
+        }
+        if (!repeated && (!index || !logo)) {
             last = now;
             if (index + 1 == limit) __atomic_store_n(&enabled, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&produced, index + 1, __ATOMIC_RELEASE);

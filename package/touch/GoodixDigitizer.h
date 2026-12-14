@@ -5,6 +5,24 @@
 #include "GoodixContacts.h"
 
 namespace nx769j_touch {
+// Only retain a summary of bottom-edge contacts on the diagnostic image.
+// A rejected frame or controller reset invalidates a complete HID sequence.
+struct EdgeContact {
+    uint64_t began;
+    unsigned startX, startY, lowestY, moves, missed;
+    bool active;
+
+    void observe(const Contact &point, bool first, uint64_t now) {
+        unsigned x = point.x / 16, y = point.y / 16;
+        if (first) {
+            *this = {now, x, y, y, 0, 0, y >= 2320 && y < 2480 && x < 1116};
+        } else if (active) {
+            if (y < lowestY) lowestY = y;
+            moves++;
+        }
+    }
+};
+
 struct DigitizerReport {
     uint8_t bytes[1 + kMaxContacts * 6 + 1] = {3};
 

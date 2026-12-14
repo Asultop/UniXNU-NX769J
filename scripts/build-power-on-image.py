@@ -234,16 +234,37 @@ def check_large_firmware(entry, driver):
     require(FAT_TAG in entry and FAT_TAG in driver, 'Rebuild both the normal entry and firmware for 128 MiB')
 
 
-def check_early_console(kernel, loader, arguments):
+OBSERVER_SMP = ('cpumask=0xfd', 'smp=1', 'armcpu-spi-ipi=1', 'armcpu-self-ipi=1', 'armcpu-diagnostics=1')
+
+
+def check_observer_cpus(root):
+    """XNU consumes one cpumask bit per ADT child, including disabled nodes."""
+    cpus = [n for n in root['children'] if n['name'] == 'cpus']
+    psci = [n for n in root['children'] if n['name'] == 'psci']
+    require(len(cpus) == len(psci) == 1 and len(cpus[0]['children']) == 8 and
+            psci[0]['props'].get('method') == b'smc\0', 'Expected eight ordered CPUs and PSCI SMC')
+    for i, node in enumerate(cpus[0]['children']):
+        props = node['props']
+        require(node['name'] == f'cpu{i}' and props.get('device_type') == b'cpu\0' and
+                props.get('reg') == struct.pack('<I', i << 8) and
+                props.get('state') == (b'waiting\0' if i else b'running\0'),
+                f'Unexpected CPU at ADT index {i}. Reserve MPIDR 0x100 for CDC')
+
+
+def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
     if 'nx769j-cdc-early=1' not in arguments:
         return
-    for arg in ('cpus=1', 'nx769j-cdc=1', 'nx769j-cdc-wd=1', 'nx769j-cdc-early=1'):
+    keys = {a.partition('=')[0] for a in (*OBSERVER_SMP, 'cpus')}
+    topology = sorted(a for a in arguments if a.partition('=')[0] in keys)
+    if topology != ['cpus=1']:
+        require(topology == sorted(OBSERVER_SMP) and root is not None, 'Early console owns CPU1')
+        require(all(a.encode() + b'\0' in loader for a in OBSERVER_SMP), 'Rebuild DarwinBoot for observer SMP')
+        check_observer_cpus(root)
+    for arg in ('nx769j-cdc=1', 'nx769j-cdc-wd=1', 'nx769j-cdc-early=1'):
         key = arg.partition('=')[0]
         require([a for a in arguments if a.partition('=')[0] == key] == [arg],
                 'Early console needs exactly one ' + arg)
-    require(not any(a.partition('=')[0] in ('smp', 'cpumask') for a in arguments),
-            'Early console owns CPU1')
     require(b'NX769J DARWINBOOT 24A446 ExitBootServices OK' in loader and b'NX769J-24A446' in loader,
             'Rebuild DarwinBoot with the 24A446 observer')
     kind, count, cmd_bytes = struct.unpack_from('<III', kernel, 12)
@@ -365,8 +386,8 @@ def large_fat(args, dest, loader):
         kernel = volume.readbytes(prefix)
         record = json.loads(args.kernel_report.read_bytes())
         check_kernel(kernel, record, profile)
-        check_early_console(kernel, loader, spec['kernel_args'])
         root = check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']), has_data)
+        check_early_console(kernel, loader, spec['kernel_args'], root)
         require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
         if has_data:
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])

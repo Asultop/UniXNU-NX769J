@@ -15,6 +15,7 @@
 #include "GoodixContacts.h"
 #ifdef NX769J_HID_27
 #include "GoodixDigitizer.h"
+#include <mach/mach_time.h>
 #endif
 
 #include <stdarg.h>
@@ -26,6 +27,7 @@ extern "C" {
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
 #ifdef NX769J_HID_27
+uint32_t nx769j_gop_copy_number(void);
 int nx769j_hid_touch(const uint8_t *report, unsigned size);
 #else
 void sweet_hid_touch(int finger, int down, int x, int y);
@@ -131,8 +133,11 @@ uint32_t read_touch_addr()
 }
 
 #ifdef NX769J_HID_27
-void publish(ContactTracker &contacts, const ContactFrame &frame)
+void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = false)
 {
+	static EdgeContact edges[kMaxContacts];
+	static unsigned logged;
+	const uint64_t now = mach_absolute_time();
 	DigitizerReport report;
 	contacts.update(frame, [&](const Contact &contact, bool down, bool first) {
 		report.append(contact, down);
@@ -141,9 +146,27 @@ void publish(ContactTracker &contacts, const ContactFrame &frame)
 			gContacts = gContacts + 1;
 			gLastX = contact.x / 16;
 			gLastY = contact.y / 16;
+			edges[contact.id].observe(contact, first, now);
 		}
 	});
-	if (report.count()) nx769j_hid_touch(report.bytes, sizeof(report.bytes));
+	if (!report.count()) return;
+	bool accepted = nx769j_hid_touch(report.bytes, sizeof(report.bytes));
+	for (unsigned i = 0; i < report.count(); ++i) {
+		const auto *finger = report.bytes + 1 + 6 * i;
+		EdgeContact &edge = edges[finger[1]];
+		if (!edge.active) continue;
+		if (!accepted) edge.missed++;
+		if (finger[0] & 1) continue;
+		edge.active = false;
+		if (logged >= 16) continue;
+		logged++;
+		uint64_t elapsed = 0;
+		absolutetime_to_nanoseconds(now - edge.began, &elapsed);
+		printf("NX769J EDGE id=%u start=%u,%u end=%u,%u up=%u moves=%u ms=%u missed=%u reset=%u copy=%u\n",
+		    unsigned(finger[1]), edge.startX, edge.startY, unsigned(contact_word(finger + 2)) * 1116 / 32768,
+		    unsigned(contact_word(finger + 4)) * 2480 / 32768, edge.startY - edge.lowestY, edge.moves,
+		    unsigned(elapsed / 1000000), edge.missed, unsigned(reset), nx769j_gop_copy_number());
+	}
 }
 #else
 int canvas_x(int raw) { return raw / kUnitsPerPixel + kOffX; }
@@ -164,7 +187,7 @@ void deliver(const Contact &contact, bool down, bool first)
 	sweet_hid_touch(int(contact.id), down, x, y);
 }
 
-void publish(ContactTracker &contacts, const ContactFrame &frame)
+void publish(ContactTracker &contacts, const ContactFrame &frame, bool = false)
 {
 	contacts.update(frame, deliver);
 }
@@ -200,7 +223,7 @@ void handle_event(ContactTracker &contacts)
 		}
 	}
 	if ((buf[0] & 0x40) && buf[2] == 3) {                          // request: reset
-		publish(contacts, ContactFrame{});
+		publish(contacts, ContactFrame{}, true);
 		gResets = gResets + 1;
 		chip_reset_pulse();
 	}

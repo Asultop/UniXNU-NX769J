@@ -15,8 +15,11 @@ python scripts/nx769j_gop_preview.py out/ios27/ram08/boot.cdc --out out/ios27/ra
 
 The display callback samples aligned pixels after a full CPU copy, before
 any boot text is repainted. A worker sends up to five 144x320 RGB565
-previews. The first two different pictures need no delay. Later samples
-are at least ten seconds apart. A repeat of the last accepted pixel array
+previews. Both measured logo variants share one slot. The first two
+different pictures need no delay. The last three slots require 10, 30 and
+60 seconds respectively since the previous accepted sample. The worker
+can retry a busy mailbox for up to seven sleeps of 1 ms per row. A repeat
+of the last accepted pixel array
 does not consume a slot. GOP totals continue after the last preview. `NX769J FB` carries the
 sequence, copy number, zero-based row, CRC-32 and hex pixels. The checksum
 covers three little-endian 32-bit indices followed by 144 little-endian
