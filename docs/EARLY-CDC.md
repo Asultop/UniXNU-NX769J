@@ -1407,3 +1407,44 @@ read 3288 mV. All three requests reached the lowest rows by 165.664 s.
 The host received 45 watchdog ACKs and saw no panic. Sustained low voltage
 ended capture with exit 1. COM10 returned on USB `1-2.2` 0.467 seconds
 after CDC-EDL GO. This run measured a commanded return only.
+
+## D94AP RAM run 39
+
+On December 15, 2026 (Shanghai), `d20b462` produced the 24A446 fileset
+`0da561244acf871d49c81ce5ccf72db1c9859119b7a4cb295abc52586d579e09`.
+Strict prelink, 104 host tests, 265 branch targets, 11 QEMU image cases,
+both menu paths and 946 argument bytes passed. The last five RAM38 readings
+were 3537 mV. The host backed up all 96 MiB, wrote only `boot_a` and verified
+`207f7ebf8aa08e5bf5a17b6ed09de034d16de08af1959246a5fec643f8d8f773`.
+
+OS and SystemOS verified. RAM Data mounted. All 56 private loads passed.
+All eight BCM descriptions and sixteen reads passed. The four PAS operation
+queries returned `checked=66 available=66 failed=0` in hex. AOP consumed
+both messages in four polls. Supply blocked the rail increase. PAS received
+no firmware. The twelfth link sample still had mask `0xe` and no Ready.
+The GPU released its private GMU pages after 51 blocked CX checks.
+
+All 29 [USBIN](official-scpq-faults.md) samples had `rt=17` (hex `11`),
+no input fault, 500 mA limits, `missing=0` and phase DISABLED. The separate
+BCL current byte remained zero throughout. Seven CPUs reached both `0x7f`
+masks. The TSENS reports peaked at 50.5 C. The [BCL](official-bcl.md)
+windows covered 2764 ticks with no invalid pair and 185 minimum-band ticks.
+The lowest window reading was 3388 mV. The intermediate ceilings were
+960000/1017600/960000 kHz. DVFS report 27 showed the minimum rows
+499200/480000/499200 before the intermediate ceilings returned. The last
+vote counts were 219/137/269 without failure. No voltage trip occurred.
+
+Both HID paths registered. The key worker recorded no events or faults in
+3500 polls. Touch returned three frames in 30000 polls with no contact or
+error. GOP opened at 111265230 device us, accepted a surface at 148713223,
+copied at 148735443 and retired at 148748466. Three swaps completed without
+error. `hw-ram39/panel/gop-1-copy-1.png` shows an Apple logo. Its RGB565
+hash matches RAM38. No desktop or physical interaction was confirmed.
+
+Use one unprefixed copy of each BCL window for totals. Some timestamps
+were interleaved with other logs. The host SID7 parser also skipped
+`[  158.1002880]` because its microsecond field exceeded six digits.
+`hw-ram39/boot.cdc` contains 414833 bytes with SHA-256
+`cb814699466466002bc708f8e9df34472170935639273113b54d0f41222a3058`.
+The host received 48 watchdog ACKs, observed no panic and exited 0. COM10
+returned on USB `1-2.2` 0.463 seconds after the commanded CDC-EDL GO.
