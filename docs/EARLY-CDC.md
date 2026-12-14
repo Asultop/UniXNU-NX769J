@@ -597,3 +597,39 @@ Adreno remained disabled. Physical display and input still require a check.
 | `hw-ram14/boot.cdc` | `5176222226b908e17c090c504170ea7f308b95c1bcba536a47ae4f5e93ea628a` |
 | `hw-ram14-expiry/boot.cdc` | `6abbc1ac1d146a7043d1463502906bf6b98c70a512317357fce3cafa5cb05a11` |
 | `hw-ram14-unfed/boot.cdc` | `f1260d73c5a8c5b7b27c8edb41f755ed95edd9f1819304812bc14717cc5b87d3` |
+
+## D94AP RAM run 15
+
+On December 14, 2026, `20e9b46` tracked the moving indicator and logged
+GOP clears separately. The strict kernel SHA-256 was
+`8e7621aa65b24d77f14dae9ca16ddf0da0b8d5731368f84b58470a9ca96de0df`.
+Eleven QEMU entry checks and both menu fixtures passed. The `boot_a` backup
+matched run 14. The only write was `boot_a`. Its 96 MiB readback matched
+`59890fdb3a7c8433f6b1957bede509044c2f91fca2bbf09df56d84cb8795280f`.
+The single COM20 capture contained 515677 bytes and 96 watchdog ACKs.
+`hw-ram15/boot.cdc` SHA-256 was
+`703b88b8b2dd6af0586b7b2cfa93934afc6fab7bac3dafe4490c6220a07a8e10`.
+COM10 reappeared as `05c6:9008` on USB 1-2.2 0.330 s after CDC-EDL GO.
+
+| Copy | Device seconds | Observation |
+| ---: | ---: | --- |
+| 1 | 124.666276 | Bright logo in the first CRC-checked PNG |
+| 8 | 264.291650 | Dim logo at handoff, not a prompt |
+| 12 to 13 | 264.604130 to 264.639162 | First bright bar match, 35032 us between observations |
+| 75 | 266.301407 | Bar and info button, very faint text |
+| 393 | 276.332948 | Japanese swipe prompt and bar |
+| 1395 | 306.354854 | Portuguese swipe prompt and bar, last PNG |
+| After 1968 | 322.727269 and 322.757097 | Two GOP clears, not surface copies |
+
+The first match preceded the first clear by 58.088107 s. This is a gap
+between device events, not the duration of a prompt. The last PNG preceded
+the clear by 16.372415 s. No further bar edge appeared. The last totals
+showed 1970 retired swaps, 1968 CPU copies, two clears, no refusals and no
+errors. No later copy, panic or SpringBoard or backboardd exit was captured.
+The log does not identify the reason for the clear or the panel power state.
+
+OS, SystemOS and RAM OwnerData mounted. All 21 unprefixed SMP reports had
+seven available CPUs and `ready=0x7f`. Nineteen had both activity masks at
+`0x7f`. Both HID drivers registered. There were 7125 key polls without an
+event and 67500 Goodix polls with two frames and no contacts, faults or
+resets. No physical gesture, unlock or Adreno rendering was verified.

@@ -40,6 +40,9 @@ show the swipe prompt. SpringBoard later aborted. Unlock remains unverified.
 Seven logical CPUs run XNU. Physical CPU1 handles USB and watchdog recovery.
 The secondary CPU startup assertion from run 13 did not recur in the
 [three run 14 boots](docs/EARLY-CDC.md#d94ap-ram-run-14).
+[Run 15](docs/EARLY-CDC.md#d94ap-ram-run-15) recorded the moving gesture bar
+and two GOP clears on the device clock. The last image preceded the first
+clear by 16.37 seconds. Do not time the prompt from screenshots alone.
 
 The standalone build below omits the IPSW drivers and panics at
 `trust_cache_init` with `image4 interface not available`. Use the strict
