@@ -351,6 +351,21 @@ class DiagnosticTests(unittest.TestCase):
         boot.check_adt(data, profile, payload, False)
         packed = tree(dict(memory, PackedRAMDisk=bytes(16)))
         boot.check_adt(packed, profile, payload, False, True)
+        ram = dict(memory, PackedRAMDisk=bytes(16))
+        updated = boot.startup_adt(packed, profile, payload)
+        addr = boot.adt_node(updated, 0)[1]['children'][1]['props']['mac-address-wifi0']
+        self.assertEqual((len(addr), addr[0] & 3), (6, 2))
+        self.assertEqual(boot.startup_adt(updated, profile, payload), updated)
+        self.assertEqual(boot.startup_adt(packed, profile, payload), updated)
+        self.assertEqual(updated, node(root, defaults, node({**chosen, 'mac-address-wifi0': addr}, node(ram))))
+        different = dict(chosen, **{'unique-chip-id': struct.pack('<Q', 2)})
+        self.assertNotIn(addr, boot.startup_adt(node(root, defaults, node(different, node(ram))), profile, payload))
+        for bad in (bytes(6), b'abc', b'\xff' * 6):
+            with self.assertRaisesRegex(ValueError, 'Wi-Fi identity'):
+                boot.startup_adt(node(root, defaults, node({**chosen, 'mac-address-wifi0': bad}, node(ram))),
+                                 profile, payload)
+        with self.assertRaisesRegex(ValueError, 'sidecar'):
+            boot.startup_adt(data, profile, payload)
         for blob, expected in ((data, True), (packed, False)):
             with self.assertRaises(ValueError):
                 boot.check_adt(blob, profile, payload, False, expected)

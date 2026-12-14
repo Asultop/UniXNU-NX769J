@@ -934,3 +934,17 @@ The first GOP preview showed the logo. The last totals were four swaps,
 four copies, four retires and zero errors. Five application lookups and all
 ten wallpaper layer checks passed. The 174 s host budget included time
 reserved for EDL. It ended before any desktop preview or interaction test.
+
+## D94AP RAM desktop checks
+
+With `owner-staged-apps=1` and no GPU add-on, the power-on packer keeps a
+valid `chosen/mac-address-wifi0` or appends a stable local unicast identity
+to the RAM image. This avoids depending on an unavailable Wi-Fi interface
+for an identity lookup. It does not enable Wi-Fi.
+
+Check `NX769J Cryptex` for stage 5 and both `NX769J WebKit` paths for
+status 0. `NX769J LS` reports the number of real container roots, cache
+folders, matching files and exclusive renames in RAM. `ready=1` means the
+runtime views and application checks passed. Zero hits are possible on a
+new seed. None of these counters proves LaunchServices registered an app.
+Check a post-unlock preview and open a staged app separately.

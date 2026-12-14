@@ -184,6 +184,46 @@ def check_adt(blob, profile, spec, has_addon, has_data=False):
     return root
 
 
+def startup_adt(blob, profile, spec):
+    """Provide a local startup identity for MobileGestalt, not a Wi-Fi driver.
+
+    As in giulia and houji, add a single six-byte property to the development
+    RAM image only. Never replace a supplied address. Preserve the original
+    flags, padding and order of every property, including the random seed.
+    """
+    tree = check_adt(blob, profile, spec, False, True)
+    chosen = next(n for n in tree['children'] if n['name'] == 'chosen')
+    key = 'mac-address-wifi0'
+    if key in chosen['props']:
+        addr = chosen['props'][key]
+        require(len(addr) == 6 and any(addr) and not addr[0] & 1, 'Bad existing Wi-Fi identity')
+        return blob
+    seed = chosen['props']['unique-chip-id']
+    addr = bytearray(hashlib.sha256(b'nx769j-d94ap-development-wifi-v1\0' + seed).digest()[:6])
+    addr[0] = (addr[0] & 0xfc) | 2
+
+    def end_of_properties(at, node):
+        count, = struct.unpack_from('<I', blob, at)
+        require(count == len(node['props']), 'Duplicate ADT property')
+        at += 8
+        for _ in range(count):
+            size, = struct.unpack_from('<I', blob, at + 32)
+            at += 36 + (((size & 0x7fffffff) + 3) & ~3)
+        return at
+
+    start = end_of_properties(0, tree)
+    for child in tree['children']:
+        if child is chosen:
+            break
+        start, _ = adt_node(blob, start)
+    at = end_of_properties(start, chosen)
+    prop = struct.pack('<32sI6s2x', key.encode(), 6, addr)
+    changed = (blob[:start] + struct.pack('<I', len(chosen['props']) + 1) + blob[start+4:at] + prop + blob[at:])
+    chosen['props'][key] = bytes(addr)
+    require(check_adt(changed, profile, spec, False, True) == tree, 'Unexpected startup ADT changes')
+    return changed
+
+
 def check_gop_display(root, record, arguments):
     """A RAM boot must pair the D94AP framebuffer provider with one real DT nub."""
     for arg in ('offline-mobile-graphics-load=1', 'offline-legacy-register=1', 'offline-legacy-phase=4',
@@ -406,7 +446,7 @@ def check_ram_data(blob, kernel, arguments):
 
 
 def large_fat(args, dest, loader):
-    """Keep the UniXNU payload intact except for the NX769J dual-boot menu."""
+    """Install the dual-boot menu and the RAM-only startup identity on a copy."""
     board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
     spec = board['payload']
     profile = tomllib.loads((ROOT / 'os-profiles' / PROFILE / 'profile.toml').read_text(encoding='utf-8'))
@@ -442,7 +482,18 @@ def large_fat(args, dest, loader):
         kernel = volume.readbytes(prefix)
         record = json.loads(args.kernel_report.read_bytes())
         check_kernel(kernel, record, profile)
-        root = check_adt(volume.readbytes(prefix + '.adt'), profile, spec, bool(report['gpu_addon_sha256']), has_data)
+        adt_path = prefix + '.adt'
+        blob = volume.readbytes(adt_path)
+        require(hashlib.sha256(blob).hexdigest() == pins[adt_path], 'Unexpected source ADT digest')
+        if has_data and not report['gpu_addon_sha256'] and 'owner-staged-apps=1' in spec['kernel_args']:
+            updated = startup_adt(blob, profile, spec)
+            if updated != blob:
+                volume.remove(adt_path)
+                volume.writebytes(adt_path, updated)
+                pins[adt_path] = hashlib.sha256(updated).hexdigest()
+                print('RAM startup ADT sha256', pins[adt_path])
+                blob = updated
+        root = check_adt(blob, profile, spec, bool(report['gpu_addon_sha256']), has_data)
         check_early_console(kernel, loader, spec['kernel_args'], root)
         if 'nx769j-adsp-ro=1' in spec['kernel_args']:
             require(has_data, 'ADSP survey needs a RAM Data seed')

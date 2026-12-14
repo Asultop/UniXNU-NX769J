@@ -66,6 +66,8 @@ class KernelProgress:
         rb'sample=[1-5]|incomplete|source|totals|pm|client|'
         rb'swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
         rb'ADSP (?:survey|smem|sizes|cmd-db|modem)|GPU (?:ARC|gates|clocks|GR0)|'
+        rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
+        rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
         rb'OPP (?:read-only|mapped|governor)|DVFS stop d=[0-3]|LUT d=[0-3]|THERM n=1|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'

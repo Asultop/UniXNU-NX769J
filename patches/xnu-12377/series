@@ -12,4 +12,5 @@ nx769j-lockdown-state.patch
 nx769j-spawn-attributes.patch
 nx769j-surface-memory.patch
 nx769j-desktop.patch
+nx769j-ios27-runtime.patch
 nx769j-power-trace.patch
