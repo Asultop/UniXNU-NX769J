@@ -499,3 +499,58 @@ At 187.008 s `Initiating vnode jetsam` reported 1024 desired vnodes,
 before applying the smaller build limit. For 2 GiB, the unclipped sizing
 rule is 32768 + 1024. Require 33792 in the packed tree and check the next
 capture past the previous failure point. This is not a partition resize.
+
+## D94AP RAM run 13
+
+On December 14, 2026, `8a4d412` passed the 11 QEMU entry cases and both menu
+checks. The only write was `boot_a`. The saved 96 MiB image matched run 12.
+The full readback matched `1a6eef1fad29835bbab5270c7acc06323942df721626d7002da1d710684d9232`.
+The strict kernel SHA-256 was `33713ff976f7078f9f9ea1443e37a1a3e3ce940f9bb6f4953dc5175741b81462`.
+
+All three attachments used COM20 for CDC and returned to COM10, `05c6:9008`,
+on USB 1-2.2. For the two reset trials we verified the installed image again
+and left the flash unchanged. Times below use the host clock.
+
+| Trial | CDC bytes | ACKs | Return to EDL | Boot result |
+| --- | ---: | ---: | --- | --- |
+| Normal | 816852 | 177 | 0.524 s after GO | SpringBoard exited, no kernel panic observed |
+| Stop FEED | 28095 | 4 | 15.337 s after the last ACK | Logical CPU 1 panicked before FEED stopped |
+| Never feed | 112016 | 0 | 45.176 s after open | Reached SpringBoard and backboardd startup |
+
+The stop-FEED trial failed boot validation. XNU hit `cpu_common.c:946` with
+`cpu_signal=0x8` (`SIGPast`) while expecting `SIGPdisabled`. The observer
+still acknowledged feeds 2 through 4 after panic detection. Logical CPU 1
+uses MPIDR `0x200`. The observer runs on physical CPU1 at `0x100`.
+
+### Timed samples
+
+Each row is a complete CRC-checked 558x1240 RGB565 sample from the normal
+trial. The device clock records the start of the post-copy callback.
+
+| Copy | Device seconds | Visible content in GOP |
+| ---: | ---: | --- |
+| 1 | 128.544238 | Bright logo |
+| 8 | 224.236134 | Dim logo, even though the console released the panel |
+| 67 | 226.250085 | Chinese swipe prompt and gesture bar |
+| 392 | 236.278393 | Japanese swipe prompt and gesture bar |
+| 1293 | 266.299008 | Spinner |
+
+The first two different images around the prompt are 2.013951 seconds apart.
+The onset lies somewhere in that interval. A frame alone gives no duration.
+SpringBoard PID 30 exited with SIGABRT at 260.271604 seconds. The last image
+leaves the subsequent screen state unknown. No unlock was observed. Before
+the handoff, panel readback 6 reported 427 body pixels. Physical visibility
+requires a separate check.
+
+Seven logical CPUs repeatedly reported `ready=0x7f timer=0x7f ipi=0x7f`.
+OS, SystemOS and RAM OwnerData mounted. The previous vnode jetsam message
+was absent. GOP retired 4726 swaps with 4723 CPU copies, three blanks and
+zero refusals or errors. Both HID drivers registered. There were 13250 key
+polls without an edge and 125000 Goodix polls with two frames, no contacts,
+errors or resets. This run provides no physical swipe or Adreno result.
+
+| Local capture | SHA-256 |
+| --- | --- |
+| `hw-ram13/boot.cdc` | `cf4a5b4b3941dd913ccaa1b28efac1191ba532414979e746ab878a50bf93db7f` |
+| `hw-ram13-expiry/boot.cdc` | `06f445e4ace3c951c300c5f1cee493c25d103b4c52796aefa58d5617b35ca3b7` |
+| `hw-ram13-unfed/boot.cdc` | `a77274d312b8cdb531d59de97fab5144e7241afe10a2583bf2d723632446d879` |

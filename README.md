@@ -35,9 +35,10 @@ verified the signed OS and SystemOS policies, selected `disk3s1` and mounted
 CPU1 still answered over USB and returned the phone to 9008 after FEED stopped.
 The dedicated `unixnu` partition now holds 24A446. The complete previous
 32 GiB partition and matching boot image are backed up. Adreno and persistent
-Data are disabled. The later RAM Data image reached the gesture UI, but
-backboardd aborted. This is not a verified unlock. The supervised SMP image
-reserves CPU1 for recovery. See the [capture record](docs/EARLY-CDC.md#d94ap-ram-run-11).
+Data are disabled. With volatile Data, the [timed GOP samples](docs/EARLY-CDC.md#d94ap-ram-run-13)
+show the swipe prompt. SpringBoard later aborted. Unlock remains unverified.
+Seven logical CPUs run XNU. Physical CPU1 handles USB and watchdog recovery.
+A separate reset exposed an intermittent secondary CPU startup assertion.
 
 The standalone build below omits the IPSW drivers and panics at
 `trust_cache_init` with `image4 interface not available`. Use the strict
