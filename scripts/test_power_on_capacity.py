@@ -198,8 +198,11 @@ class DiagnosticTests(unittest.TestCase):
         args = payload['kernel_args']
         chosen = {'name': 'chosen', 'props': {'display-scale': struct.pack('<I', 3), 'display-rotation': bytes(4)}}
         display = {'name': 'disp0', 'props': {'device_type': b'display-subsystem\0', 'compatible': b'nx769j,display\0'}}
+        buttons = {'name': 'buttons', 'props': {'device_type': b'buttons\0', 'compatible': b'buttons\0',
+                   'button-names': b'hold\0voldown\0volup\0', 'home-button-type': struct.pack('<I', 2)}}
+
         def tree(*displays):
-            return {'children': [chosen, {'name': 'arm-io', 'children': displays}]}
+            return {'children': [chosen, {'name': 'arm-io', 'children': displays}, buttons]}
         branches = [{'symbol': key, 'target': target, 'owner': 'com.apple.iokit.' +
                      ('IOSurface' if key.startswith('_native_legacy_surface_') else 'IOMobileGraphicsFamily')}
                     for key, target in fixture['bindings'].items() if not key.endswith(('10gMetaClassE', 'Legacy'))]
@@ -209,6 +212,16 @@ class DiagnosticTests(unittest.TestCase):
         record = {'collection_slide': '0x0', 'native_original_branches': branches,
                   'inputs': {'kernelcache_sha256': profile['kernel']['prelink']['kernelcache_sha256']}}
         boot.check_gop_display(tree(display), record, args)
+        bad_buttons = [[], [buttons, buttons]]
+        for key, value in (('compatible', b'other\0'), ('device_type', b'other\0'),
+                           ('button-names', b'hold\0voldown\0volup\0menu\0'), ('button-names', b'hold\0'),
+                           ('home-button-type', bytes(4)), ('home-button-type', struct.pack('>I', 2))):
+            bad_buttons.append([dict(buttons, props={**buttons['props'], key: value})])
+        for replacement in bad_buttons:
+            invalid = tree(display)
+            invalid['children'][-1:] = replacement
+            with self.assertRaisesRegex(ValueError, 'buttons'):
+                boot.check_gop_display(invalid, record, args)
         for dt in (tree(), tree(display, display), tree(display, dict(display, name='gop-display'))):
             with self.assertRaisesRegex(ValueError, 'provider'):
                 boot.check_gop_display(dt, record, args)

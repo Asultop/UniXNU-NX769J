@@ -190,6 +190,12 @@ def check_gop_display(root, record, arguments):
     forbidden = ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home',
                  'offline-keystore', 'sheng-aks-sls')
     require(not any(a.partition('=')[0] in forbidden for a in arguments), 'Unsupported display, input or RAM state override')
+    buttons = [node['props'] for node in root['children'] if node['name'] == 'buttons']
+    require(len(buttons) == 1 and buttons[0].get('compatible') == b'buttons\0' and
+            buttons[0].get('device_type') == b'buttons\0' and
+            buttons[0].get('button-names') == b'hold\0voldown\0volup\0' and
+            buttons[0].get('home-button-type') == struct.pack('<I', 2),
+            'Expected one D94AP buttons node with three side keys and gesture navigation')
     preview = [a for a in arguments if a.partition('=')[0] == 'nx769j-fb']
     require(not preview or preview == ['nx769j-fb=1'] and 'nx769j-cdc-early=1' in arguments and
             'nx769j-cdc-wd=1' in arguments, 'GOP preview requires one explicit flag and a supervised CDC boot')

@@ -70,6 +70,17 @@ display-rotation = 0
 [os_overrides."ios-27.0.1-24A446".adt.product.string]
 artwork-display-gamut = "sRGB"
 
+# Match the physical side keys. D94AP uses bottom-edge navigation.
+[os_overrides."ios-27.0.1-24A446".adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[os_overrides."ios-27.0.1-24A446".adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[os_overrides."ios-27.0.1-24A446".adt.buttons.u32]
+home-button-type = 2
+
 [os_overrides."ios-27.0.1-24A446".adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 1
