@@ -471,3 +471,26 @@ At 444.16 seconds backboardd exited with SIGABRT. Its unslid QuartzCore PC
 in `ogl-context.cpp` at line 1309. SpringBoard exited at 459.41 seconds.
 A new backboardd appeared. The last totals included 2292 CPU copies, zero
 refusals and zero transfer errors. The surface failure remains unexplained.
+
+## D94AP RAM run 12
+
+The December 14 image at `72b2ab1` passed the eleven entry tests and both
+QEMU menus. Only `boot_a` was written. The full readback was
+`5bd007556e94bbef93053cc823949e108c4aad2ba7de21ba937f542968276ba0`.
+The CDC capture was 10,026,856 bytes with SHA-256
+`3141abd5ea96df84387ea58987f33292fbe58085b0b1fd85f6301304fcba1de0`.
+179 FEED acknowledgements and a 0.493 s CDC-EDL return to COM10 on USB
+1-2.2 were observed. The observer reported no ring gap, but the last
+`cdc_busy` counter was 12899. No panic was captured.
+
+All six secondary targets reached step 7. Seven logical CPUs reported
+`ready=0x7f timer=0x7f ipi=0x7f` repeatedly. Both HID drivers registered,
+with no key edges or touch downs. GOP reported 1052 CPU copies, four blanks
+and zero errors. Copy 7 ended the panel log but still showed the logo. Copy
+332 showed a gesture bar. Neither preview has a device capture time.
+
+At 187.008 s `Initiating vnode jetsam` reported 1024 desired vnodes,
+1942 allocated and none free. XNU reads `kern.maxvnodes` from ADT defaults
+before applying the smaller build limit. For 2 GiB, the unclipped sizing
+rule is 32768 + 1024. Require 33792 in the packed tree and check the next
+capture past the previous failure point. This is not a partition resize.

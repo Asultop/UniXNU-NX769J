@@ -84,6 +84,8 @@ home-button-type = 2
 [os_overrides."ios-27.0.1-24A446".adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 1
+# XNU sizing for the owned 2 GiB without the xsmall vnode cap.
+"kern.maxvnodes" = 33792
 
 # Keep the old static prelink and its board-owned archives together.
 [os_overrides."ios-16.5-20F66".components]

@@ -161,12 +161,16 @@ def check_adt(blob, profile, spec, has_addon, has_data=False):
     require(end == len(blob) and props.get('model') == identity['product'].encode() + b'\0' and
             props.get('compatible', b'').startswith(identity['device_class'].upper().encode() + b'\0'),
             'Unexpected D94AP ADT identity or length')
+    owned = int(spec['adt']['owned_memory_size'], 0)
+    vnode_target = owned // 65536 + 1024
+    require(child(root, 'defaults')['props'].get('kern.maxvnodes') == struct.pack('<I', vnode_target),
+            'D94AP ADT must size vnodes for its owned memory window')
     chosen = child(root, 'chosen')
     props = chosen['props']
     seed = props.get('unique-chip-id', b'')
     require(props.get('chip-id') == struct.pack('<I', identity['chip_id']) and
             props.get('board-id') == struct.pack('<I', identity['board_id']) and
-            props.get('darwinboot-memory-size') == struct.pack('<Q', int(spec['adt']['owned_memory_size'], 0)) and
+            props.get('darwinboot-memory-size') == struct.pack('<Q', owned) and
             len(props.get('random-seed', b'')) == 256 and len(seed) == 8 and any(seed),
             'Unexpected D94AP ADT chosen properties')
     memory = child(chosen, 'memory-map')

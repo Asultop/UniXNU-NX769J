@@ -299,19 +299,27 @@ class DiagnosticTests(unittest.TestCase):
                   'random-seed': bytes(256), 'unique-chip-id': struct.pack('<Q', 1),
                   'darwinboot-memory-size': struct.pack('<Q', 2 << 30)}
         memory = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
-        data = node(root, node(chosen, node(memory)))
+        defaults = node({'name': b'defaults\0', 'kern.maxvnodes': struct.pack('<I', 33792)})
+
+        def tree(mem):
+            return node(root, defaults, node(chosen, node(mem)))
+
+        data = tree(memory)
         boot.check_adt(data, profile, payload, False)
-        packed = node(root, node(chosen, node(dict(memory, PackedRAMDisk=bytes(16)))))
+        packed = tree(dict(memory, PackedRAMDisk=bytes(16)))
         boot.check_adt(packed, profile, payload, False, True)
         for blob, expected in ((data, True), (packed, False)):
             with self.assertRaises(ValueError):
                 boot.check_adt(blob, profile, payload, False, expected)
-        addon = node(root, node(chosen, node(dict(memory, GpuAddon=bytes(16)))))
+        addon = tree(dict(memory, GpuAddon=bytes(16)))
         boot.check_adt(addon, profile, payload, True)
-        for bad in [data[:-1], data + b'\0', addon, node(root, node(chosen, node(dict(memory, RAMDisk=bytes(16))))),
-                    node(root, node({**chosen, 'board-id': bytes(4)}, node(memory))),
-                    node(dict(root, compatible=b'other\0D94AP\0'), node(chosen, node(memory))),
-                    node(root, node(chosen, node(memory)), node(chosen, node(memory)))]:
+        wrong = node({'name': b'defaults\0', 'kern.maxvnodes': struct.pack('<I', 1024)})
+        for bad in [data[:-1], data + b'\0', addon, tree(dict(memory, RAMDisk=bytes(16))),
+                    node(root, defaults, node({**chosen, 'board-id': bytes(4)}, node(memory))),
+                    node(dict(root, compatible=b'other\0D94AP\0'), defaults, node(chosen, node(memory))),
+                    node(root, defaults, node(chosen, node(memory)), node(chosen, node(memory))),
+                    node(root, defaults, defaults, node(chosen, node(memory))),
+                    node(root, node(chosen, node(memory))), node(root, wrong, node(chosen, node(memory)))]:
             with self.assertRaises(ValueError):
                 boot.check_adt(bad, profile, payload, False)
 
