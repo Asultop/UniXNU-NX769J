@@ -681,3 +681,55 @@ OS, SystemOS and RAM OwnerData mounted. The capture contained 24 unprefixed
 SMP reports, 21 with all three masks at `0x7f`. The final counters showed
 3057 retired swaps, 3053 CPU copies, four clears, no refusals and no transfer
 errors. No kernel panic appeared. Native Adreno was off.
+
+## D94AP RAM run 17
+
+On December 14, 2026, `ab45ed8` passed 77 host tests, 11 QEMU entry cases
+and both menus. The strict kernel SHA-256 was
+`efd7a3c8118b49e828c8558b5daa89cea5aa508a017ec561804042efd406f8c3`.
+Only `boot_a` was written. Its backup matched run 16 and its full 96 MiB
+readback matched `dd573f840b9b3b1e109aed444fb5117f5bc8d56eb3326c6c13ca87672585228d`.
+COM20 returned 735815 bytes and 112 ACKs in `hw-ram17/boot.cdc`, SHA-256
+`d584d61866dab8b196b492989a8b4b9a50e46d3f17bed405c7473bdf53331dc2`.
+After GO, COM10 enumerated as `05c6:9008` on USB 1-2.2 in 0.527 s.
+
+Four V3 frames passed the 1116x2480 CRC checks. Copies 1 and 8 show a bright
+and a fading logo. Copies 60 and 376 show the Chinese and Japanese swipe
+prompts, respectively. Those samples are 10.030733 s apart. They are **not**
+one continuous prompt. The [pixel runs](CDC-SCREENSHOT.md) use device time:
+
+| Pattern | Copies | Observed span (s) | Outer window (s) |
+| --- | --- | ---: | ---: |
+| Gesture bar | 17-956 | 29.515239 | 31.030567 |
+| Text band, including copy 60 | 29-111 | 2.343862 | 2.390026 |
+| Text band | 185-278 | 2.335290 | 2.399026 |
+| Text band, including copy 376 | 345-426 | 2.398090 | 2.435924 |
+| Text band | 491-588 | 2.374042 | 2.429929 |
+| Text band | 657-745 | 2.369388 | 2.432067 |
+| Text band | 812-902 | 2.361756 | 2.408945 |
+
+The last bar match was at 242.347913 s and the first clear at 243.806044 s.
+Capture work took 101011 to 224611 us before USB delivery. Do not count it
+as a measured panel frame time. GOP retired 958 swaps with 956 CPU copies,
+two clears, zero refusals and zero errors. Adreno was disabled.
+
+All 24 unprefixed SMP samples reported seven available CPUs and ready mask
+0x7f. Both activity masks reached 0x7f in 21 samples. All 23 complete OPP
+sets reported one request slot per domain. The values are hardware indices,
+not indices in the filtered LUT. The state is not a clock measurement.
+
+| Domain | Non-boost rows | Request | Observed state (kHz) | Max sample (C) |
+| --- | ---: | ---: | --- | ---: |
+| 0 | 18 | 12 | 1689600 | 83.8 |
+| 1 | 29 | 28 | 499200, 2841600, 2956800 | 95.0 |
+| 2 | 31 | 36 | 480000, 2937600, 3052800 | 91.1 |
+| 3 | 32 | 31 | 2764800, 3072000, 3148800 | 96.1 |
+
+Domain 3 reached 90.3 C at sample 6 and 95.0 and 96.1 C at 22 and 23.
+The GPU sensor group reached 63.6 C. The roughly 15 s cadence cannot
+exclude hotter intervals. No performance requests were written. The log
+contains `memorystatus` idle exits and a high-water kill near the end, not
+evidence of thermal shutdown. Neither UI service exited in the capture.
+OS, SystemOS and RAM OwnerData mounted. Both HID drivers registered. There
+were 8375 key polls without an edge and 77500 Goodix polls with three
+frames, no contacts, errors or resets. No panic or unlock was observed.

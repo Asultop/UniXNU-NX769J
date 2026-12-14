@@ -46,6 +46,10 @@ clear by 16.37 seconds. Do not time the prompt from screenshots alone.
 [Run 16](docs/EARLY-CDC.md#d94ap-ram-run-16) captured native 1116x2480 images,
 two physical upward strokes and power-key callbacks. The QuartzCore abort
 from run 11 recurred in backboardd. Both UI services restarted.
+[Run 17](docs/EARLY-CDC.md#d94ap-ram-run-17) separated six short text-band
+intervals from one long gesture-bar interval. All four EPSS windows reported
+state and load. The highest sampled CPU temperature was 96.1 C. These were
+read-only measurements, not a verified cooling policy.
 
 The standalone build below omits the IPSW drivers and panics at
 `trust_cache_init` with `image4 interface not available`. Use the strict
