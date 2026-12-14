@@ -3,6 +3,10 @@
 #include <IOKit/IOLib.h>
 #include <mach/vm_prot.h>
 #include "CxPrepare.h"
+#ifdef NX769J_STAGE_GMU
+#include "GmuStage.h"
+#include "Nx769jGmuImage.h"
+#endif
 #include <pexpert/pexpert.h>
 #include "GpuReadPolicy.h"
 #include "../../battery/adsp/CmdDb.h"
@@ -80,6 +84,21 @@ extern "C" void nx769j_gpu_survey(unsigned prepare_cx) {
     printf("NX769J GPU ARC match=%u reads=%u cx=%u mx=%u gfx=%u\n",
            unsigned(rails), words.reads, cx.count, mx.count, gpu.count);
     if (!rails) return;
+#ifdef NX769J_STAGE_GMU
+    // One inactive CPU image. No IOVA is installed, no clock or stream is
+    // requested and the memory is released before any register access.
+    unsigned opt = 0;
+    if (!prepare_cx && PE_parse_boot_argn("nx769j-gmu-plan", &opt, sizeof(opt)) && opt == 1) {
+        namespace gmu = nx_gpu::gmu;
+        auto *storage = static_cast<uint8_t *>(IOMallocData(gmu::StageBytes));
+        gmu::Stage staged = {};
+        const auto status = gmu::stage({nx769jGmuImage, sizeof(nx769jGmuImage)}, storage, gmu::StageBytes, staged);
+        if (storage) IOFreeData(storage, gmu::StageBytes);
+        printf("NX769J GPU GMU plan=%u ext=%u tcm=%u queues=%u first=%x last=%x mapped=0\n",
+               unsigned(status), staged.layout.externalBytes, staged.layout.tcmBytes,
+               status == gmu::Status::Ok ? gmu::QueueCount : 0, staged.firstRing, staged.lastRing);
+    }
+#endif
     Windows windows = {};
     if (prepare_cx && (!supervised() || !nx769j_opp_cx_ready())) {
         printf("NX769J GPU CX refused: supervisor or thermal state\n");

@@ -318,6 +318,24 @@ def check_gpu_handoff(blob):
     expect('clock-controller@100000', 0x100000, 0x1f4200)
     expect('clock-controller@3d90000', 0x3d90000, 0x9800)
     expect('kgsl-smmu@3da0000', 0x3da0000, 0x40000)
+    # The unit address is not the beginning of the stock GMU register window.
+    expect('qcom,gmu@3d69000', 0x3d68000, 0x37000, 0xb280000, 0x10000, 0x3d40000, 0x10000)
+    smmu = nodes['/soc/kgsl-smmu@3da0000']
+    gmu = nodes['/soc/qcom,gmu@3d69000']
+    handle = smmu.get('phandle', b'')
+    require(len(handle) == 4 and handle not in (bytes(4), b'\xff' * 4) and
+            smmu.get('#iommu-cells') == struct.pack('>I', 2) and
+            smmu.get('qcom,actlr') == struct.pack('>III', 0, 0x3ff, 0x32b) and
+            smmu.get('qcom,use-3-lvl-tables') == smmu.get('dma-coherent') == b'' and
+            gmu.get('compatible') == b'qcom,gen7-gmu\0' and
+            gmu.get('qcom,gmu-freq-table') == struct.pack('>4I', 260000000, 64, 625000000, 128),
+            'Unexpected NX769J GMU or SMMU binding')
+    for path, sid in [('qcom,gmu@3d69000', 5), ('qcom,kgsl-iommu@3da0000/gfx3d_user', 0),
+                      ('qcom,kgsl-iommu@3da0000/gfx3d_lpac', 1), ('qcom,kgsl-iommu@3da0000/gfx3d_secure', 2)]:
+        consumer = nodes.get('/soc/' + path, {})
+        require(consumer.get('iommus') == handle + struct.pack('>II', sid, 0) and
+                all(n.get('status', b'okay\0') in (b'okay\0', b'ok\0') for n in (smmu, consumer)),
+                'Unexpected NX769J GPU stream ' + path)
     require(nodes.get('/soc/qcom,kgsl-3d0@3d00000', {}).get('qcom,chipid') == struct.pack('>I', 0x43051401),
             'Unexpected NX769J KGSL chip ID')
 
@@ -330,6 +348,11 @@ def check_early_console(kernel, loader, arguments, root=None):
     gpu = [a for a in arguments if a.partition('=')[0] in ('nx769j-gpu-ro', 'nx769j-gpu-cx')]
     modem = [a for a in arguments if a.partition('=')[0] == 'nx769j-modem-ro']
     bcl = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcl']
+    plan = [a for a in arguments if a.partition('=')[0] == 'nx769j-gmu-plan']
+    if plan:
+        require(plan == ['nx769j-gmu-plan=1'] and bcl == ['nx769j-bcl=1'] and gpu == ['nx769j-gpu-ro=1'] and
+                b'NX769J GPU GMU plan=' in kernel and b'nx769j-gmu-plan\0' in kernel,
+                'GMU staging requires the pinned RAM kernel, BCL and read-only GPU mode')
     if bcl:
         require(bcl == ['nx769j-bcl=1'] and control == ['nx769j-epss=1'] and gpu == ['nx769j-gpu-ro=1'] and
                 [a for a in arguments if a.partition('=')[0] == 'nx769j-keys'] == ['nx769j-keys=1'] and

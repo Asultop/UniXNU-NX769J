@@ -47,6 +47,28 @@ class CapacityTests(unittest.TestCase):
                 with patch.dict(nodes[node], {field: bad}), self.assertRaisesRegex(ValueError, 'BCL'):
                     boot.check_bcl_handoff(b'')
 
+    def test_gmu_route_tracks_the_provider_and_rejects_a_shared_stream(self):
+        def cells(*values):
+            return struct.pack('>' + 'I' * len(values), *values)
+        smmu = {'reg': cells(0x3da0000, 0x40000), 'phandle': cells(678), '#iommu-cells': cells(2),
+                'qcom,actlr': cells(0, 0x3ff, 0x32b), 'qcom,use-3-lvl-tables': b'', 'dma-coherent': b''}
+        gmu = {'reg': cells(0x3d68000, 0x37000, 0xb280000, 0x10000, 0x3d40000, 0x10000),
+               'iommus': cells(678, 5, 0), 'compatible': b'qcom,gen7-gmu\0',
+               'qcom,gmu-freq-table': cells(260000000, 64, 625000000, 128)}
+        nodes = {'/soc/clock-controller@100000': {'reg': cells(0x100000, 0x1f4200)},
+                 '/soc/clock-controller@3d90000': {'reg': cells(0x3d90000, 0x9800)},
+                 '/soc/kgsl-smmu@3da0000': smmu, '/soc/qcom,gmu@3d69000': gmu,
+                 '/soc/qcom,kgsl-3d0@3d00000': {'qcom,chipid': cells(0x43051401)}}
+        for i, name in enumerate(('user', 'lpac', 'secure')):
+            nodes['/soc/qcom,kgsl-iommu@3da0000/gfx3d_' + name] = {'iommus': cells(678, i, 0)}
+        with patch.object(boot.fdt, 'walk', return_value=nodes):
+            boot.check_gpu_handoff(b'')
+            for node, key, bad in ((gmu, 'iommus', cells(678, 1, 0)), (gmu, 'iommus', cells(678, 5, 1)),
+                                   (smmu, 'phandle', cells(679)), (smmu, 'status', b'disabled\0'),
+                                   (smmu, 'qcom,actlr', cells(0, 0x3ff, 0x301)), (gmu, 'reg', b'')):
+                with patch.dict(node, {key: bad}), self.assertRaises(ValueError):
+                    boot.check_gpu_handoff(b'')
+
     def test_page_rounding_and_footer(self):
         limit = 100593664
         self.assertEqual(boot.check_capacity(24447844, limit), 76140544)
@@ -213,6 +235,12 @@ class DiagnosticTests(unittest.TestCase):
         markers = (b'NX769J BCL low sid=7', b'NX769J BAT boot rc=')
         monitored += b'\0'.join(markers) + b'\0'
         boot.check_early_console(monitored, paired, bcl, root)
+        planned = monitored + b'NX769J GPU GMU plan=\0nx769j-gmu-plan\0'
+        plan = ['nx769j-gmu-plan=1']
+        boot.check_early_console(planned, paired, bcl + plan, root)
+        for img, invalid in ((monitored, bcl + plan), (planned, gpu + plan), (planned, bcl + plan * 2)):
+            with self.assertRaisesRegex(ValueError, 'GMU'):
+                boot.check_early_console(img, paired, invalid, root)
         for marker in markers:
             with self.subTest(missing=marker), self.assertRaisesRegex(ValueError, 'BCL'):
                 boot.check_early_console(monitored.replace(marker, b''), paired, bcl, root)

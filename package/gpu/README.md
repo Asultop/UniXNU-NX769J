@@ -18,7 +18,33 @@ Even stage 4 is not a rendering result. GOP still uses the CPU.
 Check one complete SQE, GMU, AQE and ZAP set with
 `python scripts/nx769j_gpu_firmware.py DIRECTORY`. See the
 [stock comparison](../../docs/official-vendor-drivers.md) for release IDs.
-The survey does not load these files.
+Only the separate memory preparation step consumes the shared GMU file.
+
+## 24A446 GMU memory preparation
+
+Set `NX769J_GMU_IMAGE` to the absolute path of `gmu_gen70900.bin` on the
+build host. The RAM profile uses `nx769j-gmu-plan=1` with `nx769j-gpu-ro=1`
+and `nx769j-bcl=1`. Omit the plan flag and unset the variable to build the
+clock survey alone. Keep the file and generated header out of Git. The
+builder accepts only a regular 78588-byte image matching both manifests.
+No SQE, AQE or ZAP binary is included by this path.
+
+The ABL check uses the GMU `reg` window at `0x03d68000` and resolves the
+SMMU phandle at packaging. The GPU user, LPAC, secure and GMU streams must
+be 0, 1, 2 and 5 with zero masks. See the [stock binding](../../docs/official-gmu-smmu.md).
+
+After an ARC match, the kernel rechecks the file and builds a disposable
+CPU image of a fresh GMU address space. The 104 firmware pages precede
+18 HFI, 16 log and one VRB page. Queue storage starts after the last
+kernel reservation. All 17 rings must fit. External data goes to its
+backing extent and TCM bytes remain in the file. A successful CDC record
+reads `GPU GMU plan=0 ext=77808 tcm=540 queues=17 first=60002350 last=60012350 mapped=0`.
+The values describe an inactive image. No live IOVA, ASID, context bank,
+DMA mapping, GMU reset, firmware execution or rendering follows. The
+worker frees its storage before inspecting GPU clocks.
+
+Run `python -B scripts/test_nx769j_gmu_layout.py` with the local image in
+`.cache/gpu-firmware/` for the full geometry and queue fixtures.
 
 ## 24A446 supervised CX preparation
 

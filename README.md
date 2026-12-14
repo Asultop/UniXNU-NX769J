@@ -105,6 +105,15 @@ side keys and the CPU display. The matching 24A446 OS and SystemOS windows
 must already exist on the dedicated `unixnu` partition. Keep them read-only.
 This test does not provision a daily-use phone.
 
+For the supervised RAM build, put the matching `gmu_gen70900.bin` in
+`$D/.cache/gpu-firmware/` on the build Mac. Export the absolute file path
+before building the kernel. The [GMU preparation step](package/gpu/README.md#24a446-gmu-memory-preparation)
+uses the shared stock image in private memory. The GPU stays read-only.
+
+```sh
+export NX769J_GMU_IMAGE="$(cd "$D" && pwd)/.cache/gpu-firmware/gmu_gen70900.bin"
+```
+
 Use the original clean 1 GiB packed seed. On the build Mac, supply the
 `Wallpapers` directory of `iOS_17~iphone.wallpaperCollection` from the
 matching iPhone image. Omit `--wallpapers` to leave stock assets in place.

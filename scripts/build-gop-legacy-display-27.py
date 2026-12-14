@@ -365,7 +365,23 @@ compile_cpp(opp, OUT / 'ObserverEpss.o')
 adsp = ROOT / 'kits/nx769j/battery/adsp'
 compile_cpp(adsp / 'Survey.cpp', OUT / 'AdspSurvey.o')
 gpu = ROOT / 'kits/nx769j/gpu/observer'
-compile_cpp(gpu / 'Survey.cpp', OUT / 'GpuSurvey.o')
+# The GMU staging path has no dependency on the A740 or Metal drivers.
+# Put the bytes in __TEXT. D94AP has no spare page in __DATA_CONST.
+from nx769j_gpu_firmware import read_shared_gmu
+
+gmu_image = os.environ.get('NX769J_GMU_IMAGE')
+gmu_flags = []
+gmu_digest = None
+if gmu_image:
+    data = read_shared_gmu(gmu_image, os.environ['UNIXNU_DEVICE'])
+    gmu_digest = hashlib.sha256(data).hexdigest()
+    header = OUT / 'Nx769jGmuImage.h'
+    header.write_text('static const uint8_t nx769jGmuImage[] __attribute__((section("__TEXT,__const"))) = {\n' +
+                      ''.join(','.join(str(v) for v in data[i:i + 32]) + ',\n' for i in range(0, len(data), 32)) +
+                      '};\n', encoding='ascii')
+    gmu_flags = ['-DNX769J_STAGE_GMU=1', '-I', str(OUT)]
+    print(f'NX769J GMU CPU staging: {len(data)} bytes sha256={gmu_digest}')
+compile_cpp(gpu / 'Survey.cpp', OUT / 'GpuSurvey.o', extra=gmu_flags)
 
 touch = ROOT / 'kits/nx769j/touch'
 touch_sources = [touch / 'GoodixBus.cpp', touch / 'GoodixTouch.cpp']
@@ -431,7 +447,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStore
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
      OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'GpuSurvey.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
-sources = [gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')),
+sources = [gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')), Path(__file__).with_name('nx769j_gpu_firmware.py'),
            adsp / 'Survey.cpp', *sorted(adsp.glob('*.h')), original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
            opp, opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
@@ -445,7 +461,8 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
+    gmu_image_sha256=gmu_digest, source_sha256={source_name(p): sha(p) for p in sources},
+    generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     hid_revision=hid_revision, hid_virtual_entries=len(hid_slots), hid_bindings={n: hex(v) for n, v in hid_bindings.items()},

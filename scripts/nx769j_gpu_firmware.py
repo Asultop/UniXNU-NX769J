@@ -94,6 +94,21 @@ def check_firmware(open_member, profile='auto'):
     return result
 
 
+def read_shared_gmu(path, device=ROOT):
+    """The CPU staging path consumes only the image shared by both firmware sets."""
+    path = Path(path)
+    name = 'gmu_gen70900.bin'
+    if path.name != name or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f'expected a regular {name} file')
+    pins = [load_manifest(Path(device) / p.relative_to(ROOT))['files'][name] for p in MANIFESTS.values()]
+    with path.open('rb') as stream:
+        data = stream.read(78588 + 1)
+    digest = hashlib.sha256(data).hexdigest()
+    if len(data) != 78588 or any((p['bytes'], p['sha256']) != (len(data), digest) for p in pins):
+        raise ValueError('GMU size or digest differs from the two NX769J releases')
+    return data
+
+
 def check_directory(directory, profile='auto'):
     directory = Path(directory)
 
