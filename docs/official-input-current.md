@@ -112,3 +112,10 @@ rows and echoes through `ObserverText` and checks the retained text,
 progress markers and BCL state. A host replay of the reporting path with
 mock reads also checked 2128 pairs across 266 streams. These checks leave
 RAM36 hardware behavior unverified.
+
+## RAM36 device result
+
+[Run 36](EARLY-CDC.md#d94ap-ram-run-36) returned eight matched rows from
+36.350567 to 72.363305 seconds. All eight had `icl_max_ma=500` and
+`icl_final_ma=500`, `icl=1`, `cmd_en=1` and `state=DISABLED`. The
+measurement does not resolve the cause of the charge stop.

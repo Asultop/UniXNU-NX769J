@@ -140,3 +140,10 @@ show mask `0xe` for 429, 478 and 479. A remote ready transition still
 requires the ADSP boot path. The owner never starts the DSP or sends a
 stop request. Run `python -m unittest scripts.test_nx769j_transport` to
 replay the TCSR contention, release and readback cases on the host.
+
+## RAM36 device result
+
+[Run 36](EARLY-CDC.md#d94ap-ram-run-36) returned `master rc=0 lock=0,1,0
+bell=1 expected=0x1a3070` at 38.589341 s. The item mask went from `0xc`
+in the first two samples to `0xe` in the next ten. TX remained empty.
+There was no peer response or DSP launch in this run.

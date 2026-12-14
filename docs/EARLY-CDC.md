@@ -1297,3 +1297,34 @@ The 171353-byte `hw-ram35/boot.cdc` has SHA-256
 The capture contained 22 watchdog ACKs and no panic. COM20 GO preceded
 fresh COM10 `05c6:9008` on USB 1-2.2 by 0.486 s. This was a commanded
 return. See `out/ios27/ram35/hw.log` and `hw-ram35/verified.json`.
+
+## D94AP RAM run 36
+
+On December 15, 2026 (Shanghai), `b56dcf5` produced MH_FILESET
+`c01abd355c6acfaa31fbbbb6ad55c8a7a26874f6ca859be4f3d4504731de473c`
+with no missing or stubbed bindings. The host passed 99 tests, 265 branch
+checks, 11 QEMU image cases, both menu entries and 910 argument bytes.
+RAM35 preflight ended at 3537 mV for all three samples. The host saved
+all 96 MiB of RAM35 and wrote only `boot_a`. The full readback matched
+`4d749677384e493048d80f077c325a5f0de8a53de566ca2d42a657d6a0b5f314`.
+
+OS and SystemOS verified. RAM Data started. Both private metadata buffers
+passed preparation. The AOP acknowledged the channel in two polls. The
+[AP owner](official-smp2p.md#d94ap-pre-start-publication) acquired and
+released [mutex 3](official-smem-mutex.md) and rang the SMP2P doorbell.
+Samples 3 to 12 showed mask `0xe`. Item 443, RX and ready remained absent.
+All eight DISABLED samples showed [both limits](official-input-current.md)
+at 500 mA. SID7 returned six readings each at 3537 and 3587 mV. All 46
+CX checks lacked supply clearance. No GPU mapping or command ran.
+
+Seven XNU CPUs reached both `0x7f` masks. EPSS ended at 83/13/168 votes
+without failures. Peak TSENS was 43.6 C. Goodix had two frames in 12500
+polls, no contacts and no errors. The keys had no faults or events in
+1500 polls. SpringBoard (30) and backboardd (61) started. GOP still had
+zero opens or swaps at 96.863 s. There was no panel capture.
+
+The 170772-byte `hw-ram36/boot.cdc` has SHA-256
+`8d9bfb73a4a7f7cfe66132a6d2915804cd9fb3cae47ebb59072128f4b512b44f`.
+CDC received 22 watchdog ACKs without a panic. COM20 GO preceded fresh
+COM10 `05c6:9008` on USB 1-2.2 by 0.487 s. See `out/ios27/ram36/hw.log`
+and `hw-ram36/verified.json`.
