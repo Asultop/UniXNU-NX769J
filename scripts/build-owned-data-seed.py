@@ -28,7 +28,7 @@ def attach(image, mount, *, raw=False, readonly=True):
             raise ValueError(f'Unexpected APFS mount settings at {mount}')
         yield info
     finally:
-        subprocess.run(['hdiutil', 'detach', entities[0]['dev-entry']], check=True)
+        subprocess.run(['hdiutil', 'detach', '-quiet', entities[0]['dev-entry']], check=True)
 
 
 def restore(source, target, owner):

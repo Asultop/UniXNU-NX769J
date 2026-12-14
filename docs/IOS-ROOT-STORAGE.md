@@ -165,6 +165,26 @@ bounds, APFS geometry, UUID, payload digest and `PackedRAMDisk` mapping.
 Run `python -m unittest test_nx769j_ufs test_power_on_capacity` in `scripts`
 with `RAM_BLOCK_SOURCE` and `SHENG_UFS_SOURCE` pointing to the pinned drivers.
 
+For the SpringBoard comparison, start with the **original** ram01 packed
+volume, not a phone backup. On the build Mac, with `D` set to the device
+repository and the working directory at the UniXNU root:
+
+```sh
+sudo python3 "$D/scripts/build-nx769j-storage-desktop.py" --unixnu "$PWD" \
+  --source /path/to/ram01/data.dbr --output /path/to/ram18/data.dbr
+```
+
+The tool checks the original seed digest. It mounts a private scratch copy,
+adds the 24A446 migration version, first-run UI and no-auto-dim preferences,
+then verifies the four binary plists and 501:501 ownership on a read-only
+remount. It uses the profile from UniXNU `scripts/seed-data-skip-setup.py`
+and houji `7f433e5` (`package/BootWatchdogPolicy.c`, r66). It does not
+change launch jobs, management settings or watchdogs. No kernel writer or
+synthetic Home event is required. Use the new DBRDISK1 file at both packaging
+steps above. Keep the same kernel and volume UUID. Boot with a supervised
+[CDC capture](EARLY-CDC.md) and check a real bottom-edge swipe, UI service
+exits and later frames. A successful mount alone is not a desktop.
+
 `ram01` used a 1 GiB volume with 229 source entries, UUID
 `8B08A137-2902-40D5-8DC1-44B8F570ABB8`. The 1,155,184-byte seed hash was
 `0e9d8ef06ca5051bdaf4082608ba2119bc012d0fdefa577dad6ee55bd20f6f56`.
