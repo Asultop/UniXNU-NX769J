@@ -948,3 +948,37 @@ folders, matching files and exclusive renames in RAM. `ready=1` means the
 runtime views and application checks passed. Zero hits are possible on a
 new seed. None of these counters proves LaunchServices registered an app.
 Check a post-unlock preview and open a staged app separately.
+
+## D94AP RAM run 25
+
+On December 14, 2026, `47b9032` produced the 24A446 fileset
+`23ea9fa07bcfd642a74e964970bf02d61e381c4b18451d48957649818458449e`.
+The QEMU menu test recovered the original Android entry and all 775 bytes
+of XNU arguments. The handset backup matched run 24. All 96 MiB of `boot_a`
+read back as `c8ec10b4a39963fcca04cb3c10b165a18ad289cb84155e8c71869f4c13eec0a7`.
+No other partition was programmed. The COM20 capture had 531184 bytes,
+SHA-256 `f2a6ccee9c68d4ced6520a17987c30afb025e18b51db84d6c61b961263a9796f`,
+84 watchdog ACKs and no detected panic. The host sent GO at the capture
+limit. COM10 returned on USB 1-2.2 after 0.511 s. This did not test expiry.
+
+The seven cores reported full timer and IPI masks. The 51 thermal samples
+peaked at 62.1 C. Both root policies verified and RAM Data mounted. The
+ADSP modem reader reached step 6 with family 2 in 18 reads and 46 callbacks.
+This identifies HyperOS4 metadata, not every firmware piece. SMEM still
+had no RX FIFO or SMP2P pair. The Goodix 9916R and both HID providers
+started. No contact was recorded.
+
+ARC matched 10 CX, 10 MX and 15 GFX levels. The inherited clock probe
+stopped at stage 2 (`valid=0x1f`), with GCC `80000003 80000003 80000001`,
+CX `0022f801` and HW control `2800010a`. The zeros for AHB, SMMU and GMU
+were unread fields. The 20F66 power run on this handset recorded the same
+GCC values and cold CX, followed by CX `f822f800`, AHB 0, SMMU vote 1
+and GR0 IDs `4c017e18 40000016 5511` (see [GPU results](GPU-NATIVE-METAL.md)).
+
+The Cryptex WebKit lookup changed from ENOENT to success. Both public
+paths resolved and LS reported one container root, zero caches and no
+errors. The log named 34 distinct application paths including extensions.
+It did not prove icon placement. The two previews at 135855603 and
+287363331 device microseconds showed a bright then dim logo. The last
+sample reported 17 swaps, 15 copies, 16 retires, one blank and no errors.
+No wallpaper open or desktop preview was captured before the host deadline.

@@ -73,6 +73,14 @@ findings = ["The offline v4 vendor_boot and DTBO comparison resolves 82 fragment
 completion = ["Require the 24A446 handoff marker and a fresh same-path 9008 after a stopped heartbeat. Check Android handoff independently.", "Confirm ABL decompression, physical menu input, Android boot completion and 24A446 CDC entry on the handset before qualifying this layout.", "Firmware image builds, enters UniXNU, publishes the framebuffer and preserves the documented memory reservations.", "Capsule update support is intentionally absent; NoCapsuleRuntimeDxe is present in the built firmware and the runtime-services table remains valid."]
 limits = ["The larger RAM volume does not enlarge the 3 MiB FD. FVMAIN_COMPACT had 2213712 bytes free in this build. The legacy flash helper only checks local size, header and footer. It does not verify the live GPT or readback.", "Library/MemoryMapLib.c is rebuilt from this board's firmware device tree rather than carried over. Every one of the 36 fixed-address reservations has a descriptor named after its node, and the check over the table reports no overlaps and no uncovered reservation. UEFI's own regions -- FD Reserved, UEFI Stack, SEC Heap, Sched Heap, FV Region, UEFI RESV, Kernel, DXE Heap -- are kept where nx729jPkg puts them, which fits this board's free band 0xa1f80000..0xd7e00000 exactly. Display Reserved moved to the measured splash at 0xE3940000, and DXE Heap now starts at 0xB8000000 because the region nx729j gave to its splash is ordinary RAM here and the device tree reserves nothing in it.", "The vendor UEFI DXE drivers are laid out and the firmware builds. scripts/extract-uefi-drivers.py recovers all 52 that the platform includes name, from uefi.img, where they sit in gzip-compressed nested firmware volumes under an outer volume holding only SEC and a platform configuration. Twelve carry a UI name different from the INF name the DSC uses -- I2CDxe's module is called plain I2C -- and the script maps them rather than guessing by prefix. The expected set is read from APRIORI.inc, DXE.inc and RAW.inc rather than kept in step with them: APRIORI.inc names one module that DXE.inc has commented out. They cannot be redistributed, so every build machine runs the extraction.", "The Silicium-ACPI SoC tables are Kailua's, which is SM8550. Silicium-ACPI has no Lanai set, and APIC, GTDT and PPTT describe Kailua's cores where this board has two A520, five A720 and one X4. XNU reads the Apple device tree rather than ACPI, so this does not affect the XNU boot, but the tables are wrong for an ACPI operating system.", "SOC_TYPE is set to 2 from the board name and the 8-CPU topology. The device does not record the prime core maximum frequency, so 2 against 4 (3.30 against 3.40 GHz) is not measured."]
 next_action = ["Build a Lanai ACPI table set, or drop the tables from the DSC if XNU is the only target. Silicium-ACPI has none and the Kailua tables describe a different CPU topology.", "Read the prime core's maximum frequency from the device and settle SOC_TYPE 2 against 4, which is 3.30 against 3.40 GHz.", "Then reach the UniXNU menu with a published 1116x2480x32 framebuffer, which is the first host-side observation that the firmware runs."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "The boot_a backup matched run 24. Full readback matched c8ec10b4a39963fcca04cb3c10b165a18ad289cb84155e8c71869f4c13eec0a7. The observer reached XNU."
+
 [[area.evidence]]
 kind = "device"
 reference = "docs/UEFI-FIRMWARE.md"
@@ -270,6 +278,13 @@ next_action = ["Keep CPU1 reserved. Qualify physical-core EPSS mapping before en
 [[area.evidence]]
 kind = "device"
 reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "Seven CPUs reported full timer and IPI masks. Domains 1, 2 and 3 reported 656, 295 and 947 votes with no failure."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
 revision = "3ca304f7ad634b000665608a84cf579eee65d7db"
 command = "Run 24. Compare the full boot_a readback and inspect the supervised CDC capture and GOP preview."
 result = "All seven CPUs online with timer and IPI masks 0x7f. EPSS d0 request 12 stayed fixed. Domains 1 to 3 reported 300, 111 and 413 votes with zero failures."
@@ -413,6 +428,13 @@ findings = ["In the CPU-only D94AP path, verify the OS union and RAM mount befor
 completion = ["Require stage 5, both WebKit paths and the application union, then verify icons and launches on the handset. An empty cache is not a registration result.", "Require both authenticated LUN 0 windows and an exact single-release modem metadata match with no cross-partition requests or writes.", "Verify the expected icons and wallpaper on the screen after a swipe. Preserve the original seed and all persistent volumes.", "Keep UI registration, thermal and watchdog jobs enabled. Compare the home screen and fatal daemon PIDs with run 18.", "Require the original volume UUID, four checked preference files under mobile, RAM-only mount and visible SpringBoard home screen after a physical swipe.", "Keep the service scoped to volatile test Data. No hardware key protection or persistent storage is established.", "Confirm Data writes on the volatile disk without a UFS store or a change to the dedicated root windows. Keep the 20F66 path separate.", "Require read-only OS and SystemOS from the distinct verified windows, valid owner manifests and a live launchd PID 1. Test writable Data separately.", "Require an authenticated one-to-one mapping from each BSD device through IOMedia to its verified read-only window. Check root mount and authorization separately.", "Host: register, clock, link and SMMU facts match the board inventory.", "Reads match SCSI capacity, the GPT and known blocks. The OS and SystemOS windows stay within unixnu. Confirm the correct UUID, BSD selection and mount independently.", "Root: the matching owner policies and .vroot tables validate, the configured volume mounts and launchd starts. Persistence: writes survive reboot within the allocated Data region.", "Observe writable OwnerData at /private/var and successful system keybag initialization over CDC."]
 limits = ["The D94AP profile pins a target OS UUID. The 20F66 partition is backed up. Verify the entire image and its matching manifest before using a different kernel.", "ShengUfs contains sheng Data and log policy that is board specific and is not reused here.", "The GPT extents are measured on one unit. Re-read them before writing, since a different SKU or a repartitioned device has different bounds."]
 next_action = ["Check the early process exits after mounting volatile Data. Keep both UFS windows read-only."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "Both signed OS windows verified. RAM Data mounted. The modem_a reader matched HyperOS4 metadata in 18 sector reads. Cryptex stage 5 and both WebKit paths succeeded. LS found no prior cache."
 
 [[area.evidence]]
 kind = "device"
@@ -579,6 +601,13 @@ next_action = ["Show a rolling boot log through the logo phase on 24A446. Preser
 [[area.evidence]]
 kind = "device"
 reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "Two 1116 by 2480 previews showed the logo. The last totals were 17 swaps, 15 copies, 16 retires, one blank and no errors. No desktop preview before the host deadline."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
 revision = "3ca304f7ad634b000665608a84cf579eee65d7db"
 command = "Run 24. Compare the full boot_a readback and inspect the supervised CDC capture and GOP preview."
 result = "Four CPU GOP swaps, copies and retires with zero errors. The preview showed the logo. Wallpaper layer mask 0x3ff. Desktop presentation was not captured."
@@ -726,6 +755,13 @@ next_action = ["Check the packed /buttons node and verify a real bottom-edge swi
 [[area.evidence]]
 kind = "device"
 reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "Goodix 9916R reported a valid IC descriptor and both HID services registered. No physical contacts were recorded."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
 revision = "3ca304f7ad634b000665608a84cf579eee65d7db"
 command = "Run 24. Compare the full boot_a readback and inspect the supervised CDC capture and GOP preview."
 result = "Goodix found ldob14 at 0x41600 in 356 reads and identified 9916R. Keyboard and digitizer registered. Physical events remain untested."
@@ -856,6 +892,13 @@ findings = ["The stock handoff comparison checks Adreno750v2 ID 0x43051401, both
 completion = ["Require the correct ARC tables, a complete GR0 snapshot, verified A750 submissions and visible rendered output before claiming GPU operation.", "The four-client trial must pass the archive readback and both system clients must complete work on identified display surfaces before claiming composition.", "Both transfer passes retire and release the BO before service publication. User-space submission and display composition require separate evidence.", "The standalone Vulkan probe records its service open, device name, fence results and pixel readback on the target build.", "GPU submissions complete, mapping/fence handling is correct, a known image renders, and the selected Metal client presents it.", "Require a complete Vulkan verdict with no failed or partial attempts. Verify Metal and panel presentation separately.", "For WC comparisons, record the effective kernel policy, issued and completed fences, client and VM teardown, plus BR/BV and IB availability if a stall occurs. Do not infer a failing instruction from RPTR alone.", "Require NativeBridgeMetalDevice on Turnip Adreno 750, exactly 16384 bytes, zero fill, copy or guard errors, a clean child exit and balanced client and VM counts. Verify shader and compositor paths independently.", "Require 4096 correct floats, intact guards, 2016 green and 2080 black private pixels, 2016 green and 2738484 black shared pixels, zero wrong positions or padding changes and a clean exit.", "One reader imports the same BGRA surface once. Require distinct PIDs, unchanged seed, blue, red and green in order, no shader, blit, CPU or padding errors, and both wait statuses zero.", "Require the three-frame control, two distinct new readers with one import each, 32 ordered frames per transport, 131072 matching pixels per reader, stable writer and reader seeds and clean exits. Mach lookup must succeed after clearing the slot and before dropping the local send right.", "Require both fixed functions, 4 vertex and 58 fragment constants per draw, all 4096 pixels per case within three channel levels of red, black and ASTC red, completed commands and a clean exit."]
 limits = ["The mode 11 image completed CP_INIT and the GPU scratch write. The A750 firmware inputs are not committed. Offscreen results do not establish system compositor use.", "GPU power votes, DCVS and display scanout integration remain experimental until a device run records them.", "The ID lookup trial covers serialized reuse. It does not identify the internal shadow strategy, validate a GPU generation table or exercise compositor scanout."]
 next_action = ["Capture display swaps and a later CDC frame. Distinguish compositor device discovery, queue submissions and scanout. Investigate the six unanswered capability queries separately.", "Confirm frame delivery on the panel and review GPU clock votes and memory pressure with the same workload. Keep launchd job discovery separate from test-client execution."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "ARC tables matched. The inherited observer stopped at CX stage 2, valid mask 0x1f. GDSCR was 0x0022f801 and HW_CTRL was 0x2800010a. No SMMU or GPU commands ran."
 
 [[area.evidence]]
 kind = "device"
@@ -1045,6 +1088,13 @@ findings = ["The power-on packer verifies the original ADT digest before editing
 completion = ["Require SMP2P transitions, GLINK RX traffic and fresh PMIC replies before exposing any state of charge or USB status.", "Correlate requests with reduced power and stable runtime using independent battery readings and PMIC history.", "Reject invalid headers, unavailable banks, interrupted reads and a moving pointer. Do not infer battery capacity from the PMIC event log.", "Require a supervised seven-core image and report gaps explicitly. Do not infer successful throttling from read-only telemetry.", "Qualify the RAM state provider separately from reset persistence, clocks, power rails and sleep. The latter need a hardware backend and independent measurements.", "Observe the bound platform power provider, its published nub and an independent boot milestone after the previous AMFI panic.", "Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
 limits = ["Regulator ownership, battery units and sleep transitions are unimplemented. No power data is sourced for this board."]
 next_action = ["Verify the installed firmware reset provider and its post-handoff mapping before using the stock platform-specific EDL interface.", "Qualify a board-owned backend for the 20F66 always-on state interface and verify its ownership and reset lifetime before publishing the nub.", "Record the PMIC regulator inventory and the firmware ownership boundary from the vendor device tree.", "Boot with nx769j-batt=1 nx769j-spmi=3 and run scripts/nx769j-batt-decode.py over the captured console: the first consistent pair whose voltage is plausible under exactly one decoder names the gauge, and that address is the one input the battery publisher still needs."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "51 TSENS samples peaked at 62.1 C. ADSP SMEM still lacked the SMP2P pair and RX FIFO. No battery reading."
 
 [[area.evidence]]
 kind = "device"
@@ -1581,6 +1631,13 @@ findings = ["The CDC decoder reports the D94AP Cryptex, WebKit and LS store chec
 completion = ["Require a USB gap, the same path, 24A446 identity and a fresh handoff. Never mark the original boot successful after another CDC appears.", "Never credit 9008 after another CDC attachment as direct watchdog recovery for the original boot. Reject uncertain writes.", "Reject an incomplete group, a ceiling crossing or 35 seconds without a new sequence. Stop feeding and report a nonzero result independently of the EDL result.", "Reject changed geometry, missing announced frames, mixed protocols and inconsistent clocks. Never infer a dwell time from USB delivery or a single screenshot.", "Separate explicit clears from black surface copies, missing screenshots and UI service exits.", "Report a timing interval only for adjacent valid observations. Reject inconsistent copy numbers and device times.", "Require a fresh 9008 after GO. A helper crash alone must not trigger a UI loop verdict.", "Require a fresh 9008 enumeration on the same path after image traffic. Do not infer a CDC-EDL command from a timeout.", "Do not count a timer, mapping, service registration or key monitor as visible user input or presentation.", "Require the boot lease, fresh post-fault ACK and a new 9008 on the original path. A user-space retry is not a kernel panic or evidence of successful display output.", "Keep exit records distinct from exec shadow teardown, boot task announcements and CPU1 replies. Report a user process exit separately from a kernel panic.", "Record the raw fault and distinguish CDC-EDL from expiry by observing the last ACK, GO time if issued and a fresh matching USB path. A panic remains a failed boot.", "Require an ACK to a token sent after the fault, the saved panic tail and a timed return on the same USB path. An unexpected disconnect alone cannot confirm the watchdog interval.", "Replay raw captures with split CPU1 records. Report the requested UUID and complete panic when present. Require a fresh same-path 9008 after the selected ACK count and after a post-panic request on separate boots.", "Retain raw CDC bytes. Require the expected banner, timing and a fresh 05c6:9008 on the same USB path for a lease test. Count a captured panic as a boot failure even when recovery succeeds.", "On each build verify the serial and marker together, then verify EDL by enumeration at the same USB location.", "Do not infer CPU entry from CPU_ON alone. Record the per-core stage and any queried firmware state separately.", "Verify normal FEED and ACK, no first feed, stopped feeds, manual CDC-EDL, panic and a failed poll owner separately. Require a fresh 9008 identity at the original USB location for each reset.", "Match two independently requested PNGs to two visibly different panel states on the same identified build.", "A host request after a captured panic removes the NX769J console and produces a fresh 05c6:9008 attachment at the recorded CDC USB location.", "Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result.", "Only a complete reader run can pass gpu Metal xproc. A missing reader stays partial and stale colors, changed IDs or a failed retry cannot pass.", "Only two complete 32-frame streams with a clean parent exit pass gpu Metal streams. An older control stays partial. Boot boundaries and later retries cannot repair missing or bad records.", "Require a complete stream control, the 20F66 library and function pair, three ordered specializations and submissions, 4096 matching pixels per draw and a clean exit in one attempt. Do not repair a failed or partial run with a retry.", "Require the raw log digest, one token, consecutive offsets and CRCs over exactly 8303040 RGB bytes. A SHOT request or PNG header is not evidence of a transfer."]
 limits = ["The 20F66 timer starts in XNU after interrupts are enabled. The 24A446 timer runs on CPU1 before XNU entry. A failure before CPU1 starts, a stuck observer or a SoC hang can still require physical recovery.", "Pre-handoff hangs, a stopped scheduler outside the panic path and firmware that never returns may still require physical EDL entry."]
 next_action = ["Follow docs/EARLY-CDC.md to compare early and post-logo kernel lines with panel output. Check that a stall leaves a readable last stage and does not block watchdog recovery.", "Repeat the long CDC capture with read-only storage. Record the published media UUID, BSD root and first mount or panic before requesting EDL.", "Verify the panic takeover and a failed poll owner independently of the three successful reset trials."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "47b90321751807e021c5e011ba2af368e9c72c7d"
+command = "Run 25. Check verified.json and replay boot.cdc with scripts/nx769j-milestone.py and scripts/nx769j_gop_preview.py."
+result = "531184 bytes, 84 watchdog ACKs, no detected panic. Requested CDC-EDL returned COM10 on USB 1-2.2 in 0.511 s."
 
 [[area.evidence]]
 kind = "device"
