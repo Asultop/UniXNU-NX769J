@@ -104,3 +104,11 @@ In `vendor_boot.img`'s `qti_battery_charger.ko`, `usb_property_id` at
 `27a8-2854/28b0-295c`, `pmic_glink_write` at `3f0` in both). The [local
 ADC path](official-battery-sources.md#local-adc) needs a conversion request.
 No calibrated passive input-current reading was established.
+
+## Run 32
+
+[Eight paired readings](EARLY-CDC.md#d94ap-ram-run-32) showed `mode=00`,
+`sel=1`, `ibat2=8000` and `present2=0`. These select the unit range factor
+and exclude the second contribution in the traced path. The first codes were
+`c07d c07f c07b c07a c079 c07d c079 c079`. Power-on OCV was 3630/3511 mV.
+These observations still leave polarity, freshness and calibration unresolved.

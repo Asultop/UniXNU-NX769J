@@ -1175,3 +1175,38 @@ The 162903-byte `hw-ram31/boot.cdc` had SHA-256
 The host saw 26 ACKs and no panic. GO on COM20 preceded a fresh COM10
 `05c6:9008` on USB 1-2.2 by 0.496 s. This measured a commanded return.
 See `out/ios27/ram31/hw.log` and `hw-ram31/verified.json`.
+
+## D94AP RAM run 32
+
+On December 15, 2026 (Shanghai), `44e6d27` produced strict MH_FILESET
+`07250cf33e4a3ccc6d10d0e79bdcdf2faa019d5a0e3e0e2955a279dca5d66dad`.
+No bindings were missing or stubbed. QEMU checked both menu paths, 839
+argument bytes and 11 image cases. The installed run 31 gave three final
+3537 mV readings. The host backed up `boot_a` and wrote only that partition.
+The complete 96 MiB readback matched
+`96d0c759dee76956c699cf82e5dda89da3f28ca756a9dedbf6156abe1b730e0a`.
+
+Both read-only volumes verified and 1 GiB RAM Data started. The reader
+identified family 2 in 18 FAT sector reads and 46 callbacks. The plan had
+55 loads, 24231064 file bytes, 43396913 BSS bytes and 56464 config bytes.
+SMEM showed only the descriptor and TX FIFO. Seven CPUs reached `0x7f`
+for both timer and IPI. EPSS had 93/15/174 votes without a reported failure.
+TSENS peaked at 45.1 C. SID7 reported 3487 or 3537 mV in 13 samples.
+[USB remained valid](official-charger-watchdog.md) across eight DISABLED
+samples. The [secondary current slot](official-qbg-validity.md) was absent.
+
+All 17 queues, the three TCM ranges, 139 backing pages and six page tables
+passed the in-memory checks. The 64-byte cache clean succeeded. The worker
+held the private allocation from 35.415 to 89.492 device seconds, released
+it with `mapped=0` and skipped CX after 12 reports. No TCM write or GPU
+submission occurred. The first deferral reported SMP. Later reports show
+both masks ready but the supply never reached the existing threshold.
+
+The side keys reported zero faults or events in 1500 polls. Goodix saw two
+frames and no contacts or errors in 12500 polls. SpringBoard (30) and
+backboardd (61) started. GOP had zero opens or swaps at 96.766 seconds.
+No panel frame was captured. The 155688-byte `hw-ram32/boot.cdc` has hash
+`2521bddb8a70704cc00084689334a41e4e65caa34df145e0f57a6112b5f81e3b`.
+The host counted 22 ACKs and no panic. COM20 GO preceded a fresh COM10
+`05c6:9008` on USB 1-2.2 by 0.506 s. This was a commanded return. See
+`out/ios27/ram32/hw.log` and `hw-ram32/verified.json`.

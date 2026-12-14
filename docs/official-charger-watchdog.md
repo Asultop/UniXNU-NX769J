@@ -50,3 +50,11 @@ separate Type-C plug flag. `sts4` reports the raw status byte at `0a` and
 or changing optional observation is `-1`. A stable configuration describes
 policy. It supplies no expiry timestamp. No timer refresh, charger control,
 interrupt acknowledgement or battery estimate follows from these observations.
+
+## Run 32
+
+[All eight samples](EARLY-CDC.md#d94ap-ram-run-32) reported `plug=1`,
+`usb=1`, `dc=0`, `path=usb`, `state=DISABLED`, `check=0`, `sts4=5` and
+`wcfg=8065`. The word `0x1f81` has bits 0 and 7 set in the first byte
+and timer code 31 in the second. This agrees with the startup configuration.
+The capture gives no direct evidence of expiry or of a later refresh.
