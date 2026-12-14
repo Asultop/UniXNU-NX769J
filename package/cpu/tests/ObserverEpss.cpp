@@ -42,6 +42,11 @@ static uintptr_t ml_io_map_with_prot(uint64_t base, unsigned size, int prot) {
     return failTm ? 0 : reinterpret_cast<uintptr_t>(sensors);
 }
 struct processor { unsigned ticks[4]; } cpus[7];
+static uint64_t idleMach[7];
+static uint64_t nx769j_cpu_idle_mach(unsigned cpu) {
+    assert(cpu < 7);
+    return idleMach[cpu];
+}
 static processor *cpu_to_processor(int cpu) {
     assert(cpu >= 0 && cpu < 7);
     ++reads;
@@ -56,6 +61,21 @@ static void processor_cpu_load_info(processor *cpu, unsigned ticks[4]) {
 #include "../ObserverEpss.cpp"
 
 static void checkGovernor() {
+    IdleLoad sample = {};
+    assert(sample.update(0) == -1);
+    clockNs += 50000000;
+    idleMach[0] = 36500000;
+    assert(sample.update(0) == 27);
+    idleMach[0] = UINT64_MAX;
+    assert(sample.update(0) == -1);
+    idleMach[0] = 0;
+    assert(sample.update(0) == -1);
+    clockNs += 50000000;
+    idleMach[0] += 50000001;
+    assert(sample.update(0) == 0);
+    clockNs += 50000000;
+    idleMach[0] = 5;
+    assert(sample.update(0) == -1);
     option = 0;
     control = true;
     for (auto &word : sensors) word = (1u << 21) | 425;
@@ -75,7 +95,7 @@ static void checkGovernor() {
     assert(maps == 3 && performance);
     auto tick = [](unsigned active) {
         clockNs += 50000000;
-        for (unsigned c = 0; c < 7; ++c) cpus[c].ticks[(active & (1u << c)) ? 0 : 2] += 5;
+        for (unsigned c = 0; c < 7; ++c) if (!(active & (1u << c))) idleMach[c] += 50000000;
         nx769j_opp_tick(1);
     };
     tick(0);

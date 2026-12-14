@@ -1,6 +1,7 @@
 nx769j-platform-sleep.patch
 nx769j-arm64e-pmap.patch
 nx769j-smp-ipi.patch
+nx769j-idle-time.patch
 nx769j-stack-alignment.patch
 nx769j-dyld-pager.patch
 nx769j-fileset-interfaces.patch

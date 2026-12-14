@@ -1,0 +1,29 @@
+Adapt the houji iOS 27 sheng_cpu_idle_mach hook to D94AP logical CPUs.
+The 50 ms EPSS loop needs idle time before hz_tick_interval division.
+
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -853,3 +853,22 @@
++/* D94AP has seven scheduled CPUs. CPU1 in physical order runs the USB observer. */
++uint64_t nx769j_cpu_idle_mach(unsigned int cpu);
++uint64_t
++nx769j_cpu_idle_mach(unsigned int cpu)
++{
++	if (cpu >= 7) {
++		return UINT64_MAX;
++	}
++	processor_t p = cpu_to_processor((int)cpu);
++	if (p == PROCESSOR_NULL || p->state == PROCESSOR_OFF_LINE ||
++	    p->state == PROCESSOR_PENDING_OFFLINE) {
++		return UINT64_MAX;
++	}
++	struct recount_usage usage = { 0 };
++	uint64_t idle = 0;
++	recount_processor_usage(&p->pr_recount, &usage, &idle);
++	return idle;
++}
++
+ void
+ processor_cpu_load_info(processor_t processor,
+     natural_t ticks[static CPU_STATE_MAX])

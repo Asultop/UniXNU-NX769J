@@ -10,6 +10,7 @@
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 struct processor;
 extern "C" struct processor *cpu_to_processor(int);
+extern "C" uint64_t nx769j_cpu_idle_mach(unsigned int);
 extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 #endif
 
@@ -133,7 +134,28 @@ void domain(unsigned seq, unsigned id, int busy) {
     }
 }
 
-Load fastLoads[kCpus];
+// Keep processor_cpu_load_info for the long CDC interval. The 50 ms loop
+// uses recount directly so it can see activity below one scheduler tick.
+struct IdleLoad {
+    uint64_t stamp, idle;
+
+    int update(unsigned index) {
+        const uint64_t value = nx769j_cpu_idle_mach(index);
+        const uint64_t now = mach_absolute_time();
+        if (value == UINT64_MAX) {
+            stamp = 0;
+            return -1;
+        }
+        const uint64_t elapsed = now - stamp, delta = value - idle;
+        const bool valid = stamp && now > stamp && value >= idle && elapsed <= UINT64_MAX / 100;
+        stamp = now;
+        idle = value;
+        if (!valid) return -1;
+        // The clock and idle reads can straddle a context switch.
+        return delta >= elapsed ? 0 : int((elapsed - delta) * 100 / elapsed);
+    }
+};
+IdleLoad fastLoads[kCpus];
 uint64_t touchStart, lastTouch, lastFrame, lastSample, lastThermal;
 unsigned lastCopy, frameHistory;
 int temperature[ts::Groups];
@@ -220,6 +242,7 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     const bool touch = nsSince(now, __atomic_load_n(&touchStart, __ATOMIC_ACQUIRE)) < 240000000;
     int busy[kDomains] = {-1, -1, -1, -1};
     for (unsigned i = 1; i < kCpus; ++i) {
+        if (late) fastLoads[i] = {};
         int b = fastLoads[i].update(i);
         int &peak = busy[kLogicalDomain[i]];
         if (b > peak) peak = b;

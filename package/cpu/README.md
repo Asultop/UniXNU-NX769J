@@ -156,7 +156,10 @@ before writing. Use only the raw row number at +0x320. Recheck that row
 and the old request and read back every write. Stop on an external change,
 readback failure or topology loss. No request goes to L3, d0 or the GPU.
 
-A 50 ms load loop uses the busiest logical CPU in each domain. Allow four
+A 50 ms load loop uses the busiest logical CPU in each domain. It measures
+idle time in Mach units directly from XNU recount, following the houji iOS 27
+helper. A missing CPU, a regressing counter or a delayed window resets the
+baseline. The five-second CDC report keeps its separate tick counters. Allow four
 low samples before a downshift. Recent activity can raise the floor for a
 240 ms contact burst or a stream of GOP copies. A long drag cannot renew
 the initial touch window. Cap at 75 percent of the normal maximum and
