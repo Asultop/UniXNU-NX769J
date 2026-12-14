@@ -270,6 +270,13 @@ next_action = ["Keep CPU1 reserved. Qualify physical-core EPSS mapping before en
 [[area.evidence]]
 kind = "device"
 reference = "docs/EARLY-CDC.md"
+revision = "6ea179e5f53fb930bc3ad4cd81f94b33d589c375"
+command = "Compare the run 14 image checks, three independent captures and USB return times. Replay the GOP previews from the normal run."
+result = "Three ram14 boots had no captured startup assertion. The normal run had 18 unprefixed reports with seven available CPUs and 0x7f ready, timer and IPI masks."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
 revision = "8a4d412a5e5a701ef7625d32fff6a873f9a2166f"
 command = "Compare the ram13 readback, per-attachment CDC captures, decoded previews and return times in the run 13 record."
 result = "ram13 had seven logical CPUs with repeated 0x7f timer and IPI masks. A separate reset panicked with SIGPast pending before logical CPU 1 enabled interrupts."
@@ -519,6 +526,13 @@ findings = ["The D94AP pixel probe matched both ram13 swipe prompts and rejected
 completion = ["Bound observed bright bar changes with adjacent GOP copies. Treat the visible UI, panel output and unlock as separate checks.", "Require visible text on the handset both before and during the logo and no text overlay on the first UI frame. Require monotonic device timestamps and complete preview groups. Mapping readback alone is not direct confirmation.", "Require a recognizable, undistorted later frame and panel observation before crediting the UI or physical panel. A logo is not a lock screen.", "Require actual display updates and independent visual evidence. Opens, setup and software vsync do not prove a visible frame.", "A known frame appears with correct geometry and colors, then userland presentation and backlight controls work.", "On the default canvas, both unused margins stay black after handoff. Console output continues on CDC and debugger output can still reach the panel."]
 limits = ["The Home Screen report is not tied to an identified build; pixel accuracy and repeatability remain unverified.", "Panel timing, backlight and DSI bring-up are unimplemented. GopFramebuffer presents through the firmware and does not drive the panel.", "SweetSurface and related houji-derived display files have no license header; the upstream per-file license audit is unresolved."]
 next_action = ["Show a rolling boot log through the logo phase on 24A446. Preserve GOP geometry and stop writing when the UI takes over. Check the physical panel against CDC.", "Check the effect of the missing launchd notification service on liveactivitiesd, chronod and subsequent swaps.", "Compare the batched memory attribute transition against sheng and houji and check another complete preview.", "Compare a post-copy GOP preview with the panel. Track physical side-key events and any resulting display changes.", "Match a diagnostic PNG to the visible panel and record the image revision separately from the Home Screen report.", "Capture the GOP geometry from the firmware and record a known frame with correct geometry and colors."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "6ea179e5f53fb930bc3ad4cd81f94b33d589c375"
+command = "Compare the run 14 image checks, three independent captures and USB return times. Replay the GOP previews from the normal run."
+result = "ram14 captured a swipe prompt at 224.860266 s. The bar moved from rows 1203-1210 to 1220-1227. The fixed stencil missed the lower position. Two blank operations followed the last PNG."
 
 [[area.evidence]]
 kind = "device"
@@ -999,6 +1013,13 @@ next_action = ["Recheck all D94AP mappings, POST seals, mailbox count and both i
 [[area.evidence]]
 kind = "device"
 reference = "docs/EARLY-CDC.md"
+revision = "6ea179e5f53fb930bc3ad4cd81f94b33d589c375"
+command = "Compare the run 14 image checks, three independent captures and USB return times. Replay the GOP previews from the normal run."
+result = "The 96 MiB boot_a readback matched the ram14 candidate. Both reset trials verified the same image again. The DEVELOPMENT kernel retained assert_ml_cpu_signal_is_enabled and omitted sheng_sigp_recover."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
 revision = "8a4d412a5e5a701ef7625d32fff6a873f9a2166f"
 command = "Compare the ram13 readback, per-attachment CDC captures, decoded previews and return times in the run 13 record."
 result = "ram13 passed 11 QEMU entry cases and both menus. The 96 MiB boot_a readback matched the candidate and the backup matched ram12."
@@ -1371,6 +1392,13 @@ findings = ["The host deduplicates the two XNU log forms and checks edge orderin
 completion = ["Report a timing interval only for adjacent valid observations. Reject inconsistent copy numbers and device times.", "Require a fresh 9008 after GO. A helper crash alone must not trigger a UI loop verdict.", "Require a fresh 9008 enumeration on the same path after image traffic. Do not infer a CDC-EDL command from a timeout.", "Do not count a timer, mapping, service registration or key monitor as visible user input or presentation.", "Require the boot lease, fresh post-fault ACK and a new 9008 on the original path. A user-space retry is not a kernel panic or evidence of successful display output.", "Keep exit records distinct from exec shadow teardown, boot task announcements and CPU1 replies. Report a user process exit separately from a kernel panic.", "Record the raw fault and distinguish CDC-EDL from expiry by observing the last ACK, GO time if issued and a fresh matching USB path. A panic remains a failed boot.", "Require an ACK to a token sent after the fault, the saved panic tail and a timed return on the same USB path. An unexpected disconnect alone cannot confirm the watchdog interval.", "Replay raw captures with split CPU1 records. Report the requested UUID and complete panic when present. Require a fresh same-path 9008 after the selected ACK count and after a post-panic request on separate boots.", "Retain raw CDC bytes. Require the expected banner, timing and a fresh 05c6:9008 on the same USB path for a lease test. Count a captured panic as a boot failure even when recovery succeeds.", "On each build verify the serial and marker together, then verify EDL by enumeration at the same USB location.", "Do not infer CPU entry from CPU_ON alone. Record the per-core stage and any queried firmware state separately.", "Verify normal FEED and ACK, no first feed, stopped feeds, manual CDC-EDL, panic and a failed poll owner separately. Require a fresh 9008 identity at the original USB location for each reset.", "Match two independently requested PNGs to two visibly different panel states on the same identified build.", "A host request after a captured panic removes the NX769J console and produces a fresh 05c6:9008 attachment at the recorded CDC USB location.", "Capture the early 20F66 marker on Windows from a single physical boot, then capture the panic text from the same attachment.", "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result.", "Only a complete reader run can pass gpu Metal xproc. A missing reader stays partial and stale colors, changed IDs or a failed retry cannot pass.", "Only two complete 32-frame streams with a clean parent exit pass gpu Metal streams. An older control stays partial. Boot boundaries and later retries cannot repair missing or bad records.", "Require a complete stream control, the 20F66 library and function pair, three ordered specializations and submissions, 4096 matching pixels per draw and a clean exit in one attempt. Do not repair a failed or partial run with a retry.", "Require the raw log digest, one token, consecutive offsets and CRCs over exactly 8303040 RGB bytes. A SHOT request or PNG header is not evidence of a transfer."]
 limits = ["The 20F66 timer starts in XNU after interrupts are enabled. The 24A446 timer runs on CPU1 before XNU entry. A failure before CPU1 starts, a stuck observer or a SoC hang can still require physical recovery.", "Pre-handoff hangs, a stopped scheduler outside the panic path and firmware that never returns may still require physical EDL entry."]
 next_action = ["Follow docs/EARLY-CDC.md to compare early and post-logo kernel lines with panel output. Check that a stall leaves a readable last stage and does not block watchdog recovery.", "Repeat the long CDC capture with read-only storage. Record the published media UUID, BSD root and first mount or panic before requesting EDL.", "Verify the panic takeover and a failed poll owner independently of the three successful reset trials."]
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "6ea179e5f53fb930bc3ad4cd81f94b33d589c375"
+command = "Compare the run 14 image checks, three independent captures and USB return times. Replay the GOP previews from the normal run."
+result = "ram14 returned to 9008 on the same USB path in 0.492 s after GO, 15.511 s after the last feed ACK and 45.029 s without FEED. No kernel panic was captured."
 
 [[area.evidence]]
 kind = "device"

@@ -554,3 +554,46 @@ errors or resets. This run provides no physical swipe or Adreno result.
 | `hw-ram13/boot.cdc` | `cf4a5b4b3941dd913ccaa1b28efac1191ba532414979e746ab878a50bf93db7f` |
 | `hw-ram13-expiry/boot.cdc` | `06f445e4ace3c951c300c5f1cee493c25d103b4c52796aefa58d5617b35ca3b7` |
 | `hw-ram13-unfed/boot.cdc` | `a77274d312b8cdb531d59de97fab5144e7241afe10a2583bf2d723632446d879` |
+
+## D94AP RAM run 14
+
+On December 14, 2026, `6ea179e` kept the XNU startup assertions and removed
+peer signal recovery. The strict kernel SHA-256 was
+`5b56cf75c8da1f5a19a6c31b66033b199e9394724d8f49b3f60ab9b29c25d86c`.
+The 11 entry checks and both QEMU menu checks passed. The only write was
+`boot_a`. The backup matched run 13. The 96 MiB readback matched
+`8aea6c706cc0399a885260ff32e540edbf2da58b963cb8316b6e933e6c566119`.
+Both reset-only runs first verified the installed image again. All three
+captures returned COM20 to COM10 on USB 1-2.2 without a recorded panic.
+
+| Trial | CDC bytes | ACKs | Host elapsed to fresh 9008 |
+| --- | ---: | ---: | --- |
+| Normal | 500366 | 96 | 0.492 s after GO |
+| Stop FEED | 63792 | 4 | 15.511 s after the last ACK |
+| Never feed | 112048 | 0 | 45.029 s after open |
+
+The normal run recorded 18 full `ready=0x7f timer=0x7f ipi=0x7f` samples,
+counting only unprefixed lines. OS, SystemOS and volatile OwnerData mounted.
+Both HID drivers registered. No key edge or touch contact appeared in 7125
+key and 67500 Goodix polls. No SpringBoard exit was captured. This is not
+proof that the issue in run 13 is fixed.
+
+The four verified GOP samples showed the logo at 127.369473 s, black at
+222.858664 s, the Chinese swipe prompt at 224.860266 s and a lower gesture
+bar at 234.940202 s. The first match of the fixed bar stencil was between
+copies 28 and 29, 223.903178 to 223.927054 s. This 23876 us gap bounds a
+pixel change, not the onset or duration of the prompt. The bar moved from
+rows 1203-1210 to 1220-1227. The fixed stencil missed the second position
+and used all 16 reports by copy 530. Do not interpret those edges as unlocks.
+
+At 257.772526 s the GOP counters showed 949 retired swaps, 947 CPU copies,
+two blanks and no errors or refusals. The same counters appeared at
+328.189487 s. No fifth copy was available at the next sampling deadline.
+The last PNG cannot tell whether the display was still showing the bar.
+Adreno remained disabled. Physical display and input still require a check.
+
+| Local capture | SHA-256 |
+| --- | --- |
+| `hw-ram14/boot.cdc` | `5176222226b908e17c090c504170ea7f308b95c1bcba536a47ae4f5e93ea628a` |
+| `hw-ram14-expiry/boot.cdc` | `6abbc1ac1d146a7043d1463502906bf6b98c70a512317357fce3cafa5cb05a11` |
+| `hw-ram14-unfed/boot.cdc` | `f1260d73c5a8c5b7b27c8edb41f755ed95edd9f1819304812bc14717cc5b87d3` |

@@ -38,7 +38,8 @@ The dedicated `unixnu` partition now holds 24A446. The complete previous
 Data are disabled. With volatile Data, the [timed GOP samples](docs/EARLY-CDC.md#d94ap-ram-run-13)
 show the swipe prompt. SpringBoard later aborted. Unlock remains unverified.
 Seven logical CPUs run XNU. Physical CPU1 handles USB and watchdog recovery.
-A separate reset exposed an intermittent secondary CPU startup assertion.
+The secondary CPU startup assertion from run 13 did not recur in the
+[three run 14 boots](docs/EARLY-CDC.md#d94ap-ram-run-14).
 
 The standalone build below omits the IPSW drivers and panics at
 `trust_cache_init` with `image4 interface not available`. Use the strict
