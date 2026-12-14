@@ -34,6 +34,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "SideKeyDebounce.h"
+#ifdef NX769J_KEY_MONITOR
+#include "PonHistory.h"
+#endif
 
 #ifndef NX769J_KEY_MONITOR
 extern "C" int sweet_hid_buttons_ready(void);
@@ -325,6 +328,32 @@ bootArg(const char *name)
 	return value;
 }
 
+#ifdef NX769J_KEY_MONITOR
+// One bounded observer read before starting HID. Never acknowledge, clear or
+// write the PMIC log. An unavailable history must not disable the keys.
+void
+reportPonHistory()
+{
+	if (bootArg("nx769j-pon-log") != 1) return;
+	const int apid[] = { findApid(0x74), findApid(0x75) };
+	nx769j_pon::History h = {};
+	const auto status = nx769j_pon::snapshot([&](unsigned bank, unsigned reg, uint8_t *out) {
+		return read8(apid[bank], reg, out) == READ_OK;
+	}, h);
+	if (status != nx769j_pon::Ok) {
+		IOLog("NX769J PON unavailable status=%u\n", (unsigned)status);
+		return;
+	}
+	IOLog("NX769J PON history banks=%u end=%u entries=%u\n", h.banks, h.end, h.count);
+	for (unsigned i = 0; i < h.count; ++i) {
+		const uint32_t word = h.entries[i];
+		if (!word) continue;
+		IOLog("NX769J PON i=%u state=%u event=%02x data=%04x\n",
+		    i, word >> 24, (word >> 16) & 0xff, word & 0xffff);
+	}
+}
+#endif
+
 }  /* namespace */
 
 extern "C" void
@@ -368,6 +397,9 @@ nx769j_keys_start(void)
 	} else {
 		fGpioApid = -1;
 	}
+#ifdef NX769J_KEY_MONITOR
+	reportPonHistory();
+#endif
 	fRunning = true;
 	if (kernel_thread_start(&loop, nullptr, &thread) != KERN_SUCCESS) {
 		fRunning = false;

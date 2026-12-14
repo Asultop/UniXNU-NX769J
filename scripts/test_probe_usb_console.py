@@ -669,6 +669,19 @@ class MarkerCaptureTest(unittest.TestCase):
                 self.assertEqual(verify('1-2.2', 10, 64, absent_at=1, link_loss=loss,
                                         requested=go, timing_known=known), expected)
 
+    def test_reboot_capture_is_separate_unfed_and_cannot_turn_failure_into_success(self):
+        verify = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['watchdog_return']
+        cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
+                              location='1-2.2:1.0')
+        edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
+        capture = Mock(return_value=0)
+        ports = Mock(side_effect=[[cdc], [], [cdc], [cdc], [edl]])
+        with patch.dict(verify.__globals__, usb_ports=ports, report=Mock(), capture=capture), \
+                patch('time.monotonic', return_value=1), patch('time.sleep'):
+            self.assertFalse(verify('1-2.2', 0, 60, link_loss=0.2, absent_at=0, reboot_output=Path('next.cdc')))
+            capture.assert_called_once_with((0x1209, 0x316d), 'COM20', Path('next.cdc'), 12,
+                                            build='24A446', early=True, location='1-2.2')
+
     def test_reboot_via_new_cdc_extends_only_passive_observation(self):
         verify = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['watchdog_return']
         cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',

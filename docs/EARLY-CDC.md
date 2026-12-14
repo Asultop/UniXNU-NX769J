@@ -96,8 +96,9 @@ It distinguishes an explicit GO from lease expiry. GO can return in under a
 second. Without GO, the nominal lease is 15 seconds after FEED, or 45 seconds
 at boot without a FEED. An uncertain GO or FEED write leaves the cause unknown.
 A failed PREPARE cannot send GO. Keep the failed capture even if EDL returns.
-The current probe observes USB for up to 60 seconds after capture without
-reopening either serial function. If the path goes empty and the same
+By default the probe observes USB for up to 60 seconds after capture
+without reopening either serial function. See [reset history](#reset-history)
+for an optional second capture. If the path goes empty and the same
 24A446 console returns, it observes for up to 55 seconds from that new
 attachment, once. It never feeds that attachment. A subsequent 9008 still
 fails the original boot's direct-return check.
@@ -858,3 +859,29 @@ with exit 1. The operator reported no manual reset. The cause is open.
 | 22 | `61f68b183fb0e36e31ae2513a2edd2ec081175dc1693181fdcb27e4abfd8eb46` |
 | 22 late | `3e8891fd98187da2661657a9772dc1aad872e529f4e1b4c2caac71e15d7c3375` |
 | 22 repeat | `246fe1be5428ac7b22e9bcfcdb0c8f8865c82f852930d3e7a93a8770d4287c29` |
+
+## Reset history
+
+Use separate new files for the supervised boot and any fresh CDC that
+appears before EDL. The first file retains the complete supervised stream.
+
+```sh
+python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
+  --build 24A446 --early --watchdog --watchdog-until-fault \
+  --edl-on-fault --edl-on-ui-loop --edl-at-end --thermal-stop-c 90 \
+  --seconds 317 --out boot.cdc --reboot-out reboot.cdc
+```
+
+Without `--reboot-out` the port stays closed after a disconnect. With it,
+the host waits for an empty path followed by a fresh 24A446 CDC and reads
+up to 12 seconds once. It sends no FEED or GO to that attachment. It still
+reports failure for the first boot. Check for a new DarwinBoot handoff and
+compare the [PMK8550 FIFO](PMIC-ARBITER.md#d94ap-reset-history) with the
+previous capture. XNU prints `NX769J reboot` at the BSD reboot request and
+`NX769J halt` at a normal platform shutdown request. A missing line cannot
+rule out a request that never reached the host.
+
+The D94AP command line uses `validation_disables=0x10040`. The two bits in
+XNU 12377 `osfmk/kern/debug.h` select preemption and IRQ timing. This is
+the timing subset of the sheng DEVELOPMENT profile. The board keeps the
+madvise debug path, machine assertions, thermal limits and watchdogs.

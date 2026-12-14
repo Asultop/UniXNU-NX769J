@@ -6,6 +6,30 @@ BOOT_LEASE = EARLY_MARKER + b' cpu=1 WD armed boot=45 feed=15\r\n'
 UUID = rb'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 
 
+def pon_label(event, data):
+    """Decode individual PMK8550 records. Several boots can share one FIFO."""
+    if event == 1:
+        return {0x84: 'PS_HOLD', 0x85: 'HARD_RESET', 0x86: 'RESIN_N', 0x87: 'KPDPWR_N',
+                0x640: 'SMPL', 0x71C2: 'USB_CHARGER'}.get(data, 'PON_TRIGGER')
+    if event == 6:
+        return {0x80: 'KPDPWR_N_S2', 0x81: 'RESIN_N_S2', 0x82: 'KPDPWR_N_AND_RESIN_N_S2',
+                0x83: 'PMIC_WATCHDOG_S2', 0x84: 'PS_HOLD', 0x85: 'SW_RESET',
+                0x86: 'RESIN_N_DEBOUNCE', 0x87: 'KPDPWR_N_DEBOUNCE',
+                0x21E3: 'SID2_BCL_ALARM', 0x31F5: 'SID3_BCL_ALARM'}.get(data, 'RESET_TRIGGER')
+    if event == 7:
+        return {1: 'WARM_RESET', 4: 'SHUTDOWN', 7: 'HARD_RESET'}.get(data & 255, 'RESET_TYPE')
+    if event == 9 or 0x10 <= event <= 0x1c:
+        flags = {5: 'OVLO', 6: 'UVLO', 7: 'AVDD_RB', 10: 'PMIC_RB', 11: 'FAULT_N',
+                 12: 'FAULT_WATCHDOG', 13: 'PBS_NACK', 14: 'RESTART_PON', 15: 'OVERTEMP_STAGE3'}
+        sid = 0 if event == 9 else event - 0x0f
+        return f'SID{sid} FAULT ' + ' '.join(label for bit, label in flags.items() if data & (1 << bit))
+    if event == 0x0c:
+        flags = {4: 'FAULT_N', 5: 'FAULT_WATCHDOG', 6: 'PBS_NACK', 7: 'KPDPWR_OR_RESIN',
+                 14: 'XVDD', 15: 'DVDD'}
+        return 'FUNDAMENTAL_RESET ' + ' '.join(label for bit, label in flags.items() if data & (1 << bit))
+    return {8: 'WARM_RESET_COUNT', 0x0d: 'PON_START', 0x0e: 'PON_SUCCESS', 0x0f: 'WAIT_PS_HOLD'}.get(event, '')
+
+
 class KernelProgress:
     """Report each complete XNU milestone once, despite duplicate console output."""
     # Launch.h sends this block immediately after the observer banner. Keep
@@ -50,6 +74,10 @@ class KernelProgress:
         rb'[ =][ -~]{1,160}\r?$')
     # Thermal sampling can precede EPSS. Keep the first row per domain,
     # not just rows with sequence 1. A mount and a real asset open differ.
+    power = re.compile(
+        rb'NX769J (?:PON (?:history banks=[12] end=\d{1,3} entries=(?:29|58)|unavailable status=[123]|'
+        rb'i=\d{1,2} state=\d{1,3} event=([a-f0-9]{2}) data=([a-f0-9]{4}))|'
+        rb'reboot pid=\d{1,8} name=[\w.+-]{1,31} flags=0x[a-f0-9]{1,8}|halt type=\d{1,10})\r?$')
     opp = re.compile(rb'NX769J OPP n=[1-9]\d{0,9} d=([0-3]) [ -~]{1,120}\r?$')
     desktop = re.compile(
         rb'NX769J (?:apps (?:union=\d+ status=-?\d+|root_id=\d+ bundle_id=\d+|'
@@ -221,6 +249,10 @@ class KernelProgress:
                     # A later, cooler sample in the same USB read cannot hide a trip.
                     if self.temperature_peak is None or max(values) > self.temperature_peak[0]:
                         self.temperature_peak = (max(values), sequence)
+            if match := self.power.search(line):
+                detail = match[0].rstrip().decode('ascii')
+                label = pon_label(int(match[1], 16), int(match[2], 16)) if match[1] else ''
+                self._record(('power', detail), (detail + ' ' + label).rstrip())
             if match := self.opp.search(line):
                 self._record(('opp', match[1]), match[0].rstrip().decode('ascii'))
             if match := self.desktop.search(line):

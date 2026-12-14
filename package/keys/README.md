@@ -144,3 +144,9 @@ usages[] table is indexed by the key code the sampler passes:
 scripts/nx769j-hid-events.py reads that table from the injector and the kKey*
 constants from the sampler and prints the agreement, so a swapped code or a wrong
 page is a failing check instead of a key that silently does the wrong thing.
+
+## Boot history
+
+On 24A446, `nx769j-pon-log=1` requests a single [PMK8550 reset history](../../docs/PMIC-ARBITER.md#d94ap-reset-history)
+before the polling thread starts. This requires the normal key observer.
+A failed or inconsistent snapshot leaves the physical keys enabled.

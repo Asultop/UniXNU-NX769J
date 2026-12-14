@@ -42,7 +42,7 @@ def observation_times(*, last_ack=None, link_loss=None, go=None, fresh_edl=None)
 
 
 def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
-                    link_loss=None, timing_known=True, absent_at=None):
+                    link_loss=None, timing_known=True, absent_at=None, reboot_output=None):
     # Same-path recovery and lease timing are separate evidence. Serial-open
     # admission establishes an EDL-absent baseline on this physical USB path.
     # First observation is an upper bound on arrival, never the reset instant.
@@ -60,7 +60,7 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
             time.sleep(0.1)
             continue
         # A reset can start a new 24A446 boot instead of entering EDL.
-        # Wait once for that boot's 45 s lease without opening or feeding it.
+        # Wait once for the new boot lease. Optional passive capture sends no FEED.
         # A stale COM name (no observed gap) is not a new attachment.
         if not plugs:
             vacant = True
@@ -70,6 +70,16 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
                 deadline = max(deadline, new_cdc + 55)
                 report(f'New 24A446 CDC on USB {cable} at monotonic={new_cdc:.6f}; '
                        f'not EDL. Observing without FEED until monotonic={deadline:.6f}.')
+                if reboot_output is not None:
+                    # The first handle is closed. Recheck identity and location in
+                    # capture. The short read has no watchdog, GO or return waiter.
+                    try:
+                        result = capture(CDC, plugs[0].device, reboot_output, 12,
+                                         build='24A446', early=True, location=cable)
+                        report(f'Separate unfed reboot capture exit {result}.')
+                    except (ValueError, OSError) as error:
+                        report(f'Reboot capture unavailable: {error}')
+                    continue
         if len(plugs) == 1 and (plugs[0].vid, plugs[0].pid) == EDL:
             now = time.monotonic()
             report('EDL observation ' + observation_times(last_ack=last_ack, link_loss=link_loss,
@@ -116,7 +126,13 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
 
 def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None,
             *, early=False, verify_return=False, location=None, verify_unfed=False, watchdog_acks=None,
-            until_fault=False, edl_on_fault=False, edl_on_ui_loop=False, edl_at_end=False, thermal_stop_c=None):
+            until_fault=False, edl_on_fault=False, edl_on_ui_loop=False, edl_at_end=False, thermal_stop_c=None,
+            reboot_output=None):
+    if reboot_output is not None:
+        if not until_fault or not location:
+            raise ValueError('--reboot-out requires --watchdog-until-fault and --location')
+        if reboot_output.resolve() == output.resolve() or reboot_output.exists():
+            raise ValueError('--reboot-out requires a separate new file')
     if thermal_stop_c is not None and (not edl_at_end or not 1 <= thermal_stop_c <= 90):
         raise ValueError('--thermal-stop-c requires --edl-at-end and a test limit of 1 to 90 C')
     if edl_at_end and (not until_fault or not location):
@@ -338,7 +354,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
         report('Boot failed: ' + failure)
     # Observe recovery once, even when capture or the last exchange failed.
     # Windows can enumerate 9008 after the capture deadline. This read-only
-    # window never extends feeding, reopens CDC, or retries a failed write.
+    # window never extends feeding or retries a failed write.
     return_verified = False
     if verify_unfed or verify_return:
         observation_deadline = time.monotonic() + EDL_OBSERVATION_WINDOW
@@ -347,7 +363,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
         return_verified = watchdog_return(
             cable, opened_at if verify_unfed else wd.last_ack, observation_deadline,
             unfed=verify_unfed, requested=go_at, link_loss=link_loss_at,
-            timing_known=timing_known, absent_at=edl_absent_at)
+            timing_known=timing_known, absent_at=edl_absent_at, reboot_output=reboot_output)
     if verify_unfed and (not found_handoff or not return_verified):
         report('Unfed boot lease was not verified.')
         return 1
@@ -368,6 +384,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--usb-id', metavar='VID:PID', help='capture from this USB serial function in hexadecimal')
+    parser.add_argument('--reboot-out', type=Path,
+                        help='save up to 12 s from a fresh same-path 24A446 CDC without FEED or GO')
     parser.add_argument('--port', help='also match this port name on composite devices')
     parser.add_argument('--out', type=Path, help='new raw log file')
     parser.add_argument('--seconds', type=int,
@@ -407,7 +425,7 @@ def main():
         if (args.out or args.port or args.require_xnu_marker or args.watchdog or args.build
                 or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return
                 or args.watchdog_acks is not None or args.watchdog_until_fault or args.edl_on_fault
-                or args.edl_on_ui_loop or args.edl_at_end or args.thermal_stop_c is not None):
+                or args.edl_on_ui_loop or args.edl_at_end or args.thermal_stop_c is not None or args.reboot_out):
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
@@ -428,7 +446,7 @@ def main():
                        verify_unfed=args.verify_unfed_return, watchdog_acks=args.watchdog_acks,
                        until_fault=args.watchdog_until_fault, edl_on_fault=args.edl_on_fault,
                        edl_on_ui_loop=args.edl_on_ui_loop, edl_at_end=args.edl_at_end,
-                       thermal_stop_c=args.thermal_stop_c)
+                       thermal_stop_c=args.thermal_stop_c, reboot_output=args.reboot_out)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 

@@ -436,3 +436,32 @@ shape: read the fuel gauge for capacity, voltage and current, read the PMK8550
 ADC for battery temperature, publish an `IOPMPowerSource` and let
 `AppleSmartBatteryManager` pick it up. Do not guess the register layout: read
 `0x00` and `0x04` first and record what the handset answers.
+
+## D94AP reset history
+
+The NX769J Android ABL FDT used for the power-on test has SHA-256
+`48eb7ad00072dc28988f4146a444371ae1519798ed2bead5620309feb496145a`.
+Its `/soc/pmic-pon-log` node names `pon_log0` and `pon_log1`. Phandles
+`0x611` and `0x612` resolve to `sdam@7400` and `sdam@7500` under
+`/soc/qcom,spmi@c42d000/qcom,pmk8550@0`. The arbiter finds PPIDs `0x74`
+and `0x75` at runtime. The separate reboot reason cell stays untouched.
+
+The [Qualcomm PON driver](https://github.com/LineageOS/android_kernel_qcom_sm8650/blob/lineage-22.2/drivers/soc/qcom/pmic-pon-log.c)
+used for the format has SHA-256
+`0a20ffb271d736d610db5f9d14c80f2fd201e5c241e0cae64a86ca4811835bb3`.
+Bank zero supplies count minus one at `0x45`, the next byte at `0x46` and
+its bank at `0x47`. Each bank contributes bytes `0x4b` through `0xbf`.
+Count backwards from the next byte to find the oldest complete entry.
+The reader walks forwards through state, event, high data and low data.
+It skips unused zero entries and checks the header again before publishing.
+
+On the 24A446 key monitor, `nx769j-pon-log=1` makes one bounded snapshot.
+An unavailable status of 1 means a read failed, 2 means invalid geometry
+and 3 means the header changed. All three leave key polling enabled.
+The reader never writes a PMIC register. Run `scripts/test_nx769j_pon.py`
+through unittest for the one-bank and two-bank split cases.
+
+Use the separate attachment option in [early CDC](EARLY-CDC.md#reset-history).
+A snapshot can cover many earlier boots, including requests from Firehose
+and the EDL watchdog. Compare entries across a known transition before
+interpreting an event. A power fault gives no battery percentage or current.
