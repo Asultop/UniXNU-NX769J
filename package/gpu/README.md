@@ -44,14 +44,22 @@ the three payloads and preserves the seven-word DTCM gap. Expect
 reads `GPU GMU plan=0 ext=77808 tcm=540 queues=17 first=60002350 last=60012350 mapped=0`.
 The values describe an inactive image. No live IOVA, ASID, context bank,
 DMA mapping, GMU reset, firmware execution or rendering follows. The
-worker frees its storage before inspecting GPU clocks.
+SMP worker keeps the audited allocation throughout a deferred CX request
+and the stream survey. It releases the private image after the survey,
+on lost topology or after twelve reports without the full prerequisites.
 
 `GmuTables.h` builds a private three-level tree from the physical
 addresses of all 139 backing pages and six table pages. The software walk
 checks every descriptor with 39 input and 36 output bits. Require
 `GPU GMU tables=0 pages=139 pt=6 ias=39 oas=36 mapped=0`. The device
 never receives a table address. HFI, log and VRB descriptors use Normal NC.
-Resolve cache visibility before making any of these pages accessible to DMA.
+After audit, [GmuCache.h](observer/GmuCache.h) checks the two disjoint,
+page-aligned spans. The worker checks `CTR_EL0` for 64-byte lines and
+cleans backing then tables to the point of coherency with a `dsb sy`
+before, between and after the two loops. Expect `GPU GMU clean=1 line=64
+held=1 mapped=0` and a later `GPU GMU released private=1 mapped=0`.
+This covers initial CPU writes only. Live DMA still needs explicit ownership,
+consistent memory attributes and queue synchronization in both directions.
 
 Run `python -B scripts/test_nx769j_gmu_layout.py` with the local image in
 `.cache/gpu-firmware/` for the full geometry and queue fixtures.

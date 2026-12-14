@@ -210,16 +210,20 @@ reportPower()
 		if (fQbgApid < 0) return;
 		result = bg::sample([](unsigned reg, uint16_t &out) {
 			return bg::allowed(reg) && readObserver(fQbgApid, reg, &out) == READ_OK;
+		}, [](uint8_t &mode) {
+			return read8(fQbgApid, bg::Mode, &mode) == READ_OK;
 		}, value);
 	};
 	if (fScpqEnabled) {
 		sc::Snapshot power;
 		const auto status = sc::sample(readScpq, gauge, power);
 		if (status == sc::Ok) {
-			IOLog("NX769J SCPQ n=%u usb=%u dc=%u path=%s state=%s check=%u sel=%d raw=%02x,%02x,%02x,%04x\n",
+			IOLog("NX769J SCPQ n=%u usb=%u dc=%u path=%s state=%s check=%u sel=%d raw=%02x,%02x,%02x,%04x"
+			    " plug=%d sts4=%d wcfg=%d\n",
 			    n, unsigned(power.usbValid()), unsigned(power.dcValid()), power.source(), power.phase(),
 			    unsigned(power.recheck()), power.selector, unsigned(power.usb), unsigned(power.dc),
-			    unsigned(power.path), unsigned(power.state));
+			    unsigned(power.path), unsigned(power.state), power.plugged(),
+			    power.reason, power.watchdog);
 		} else {
 			IOLog("NX769J SCPQ n=%u unavailable status=%u\n", n, unsigned(status));
 			if (status != sc::Changed) fScpqEnabled = false;
@@ -233,9 +237,10 @@ reportPower()
 		fQbgApid = -1;
 		return;
 	}
-	IOLog("NX769J QBG n=%u apid=%d ocv=%04x,%04x pon_mv=%d,%d ibat_raw=%04x\n",
+	IOLog("NX769J QBG n=%u apid=%d ocv=%04x,%04x pon_mv=%d,%d ibat_raw=%04x ibat2=%04x present2=%u mode=%02x\n",
 	    n, fQbgApid, unsigned(value.ocv[0]), unsigned(value.ocv[1]),
-	    bg::millivolts(value.ocv[0]), bg::millivolts(value.ocv[1]), unsigned(value.ibat));
+	    bg::millivolts(value.ocv[0]), bg::millivolts(value.ocv[1]), unsigned(value.ibat),
+	    unsigned(value.ibat2), unsigned(value.secondPresent()), unsigned(value.mode));
 }
 #endif
 
@@ -499,8 +504,11 @@ nx769j_keys_start(void)
 			fQbgApid = findApid(nx769j_qbg::Ppid);
 			if (fQbgApid < 0) IOLog("NX769J QBG unavailable no route\n");
 			if (bootArg("nx769j-scpq-ro") == 1) {
-				for (unsigned i = 0; i < nx769j_scpq::Count; ++i)
-					fScpqApid[i] = findApid(nx769j_scpq::Registers[i].ppid);
+				for (unsigned i = 0; i < nx769j_scpq::Count; ++i) {
+					unsigned j = 0;
+					while (j < i && nx769j_scpq::Registers[j].ppid != nx769j_scpq::Registers[i].ppid) ++j;
+					fScpqApid[i] = j < i ? fScpqApid[j] : findApid(nx769j_scpq::Registers[i].ppid);
+				}
 				IOLog("NX769J SCPQ routes id=%d state=%d path=%d dc=%d usb=%d sel=%d\n",
 				    fScpqApid[0], fScpqApid[1], fScpqApid[2], fScpqApid[3], fScpqApid[4], fScpqApid[5]);
 				fScpqEnabled = true;

@@ -255,7 +255,8 @@ class DiagnosticTests(unittest.TestCase):
         boot.check_early_console(guarded, paired, cx, root)
         inventory = cx + plan + ['nx769j-keys=1', 'nx769j-bcl=1']
         stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred',
-                  b'NX769J GPU GMU tcm=', b'NX769J GPU GMU tables=')
+                  b'NX769J GPU GMU tcm=', b'NX769J GPU GMU tables=',
+                  b'NX769J GPU GMU clean=', b'NX769J GPU GMU released')
         kernel = planned + b'NX769J GPU CX status=\0nx769j-gpu-cx\0' + b'\0'.join(stages)
         boot.check_early_console(kernel, paired, inventory, root)
         qbg = ['nx769j-qbg-ro=1']
@@ -263,6 +264,9 @@ class DiagnosticTests(unittest.TestCase):
         boot.check_early_console(gauge, paired, inventory + qbg, root)
         scpq = ['nx769j-scpq-ro=1']
         charger = gauge + b'nx769j-scpq-ro\0NX769J SCPQ routes\0NX769J SCPQ n=\0path=%s state=%s check='
+        with self.assertRaisesRegex(ValueError, 'SCPQ'):
+            boot.check_early_console(charger, paired, inventory + qbg + scpq, root)
+        charger += b'\0sts4=%d wcfg=\0ibat2=%04x present2='
         boot.check_early_console(charger, paired, inventory + qbg + scpq, root)
         for img, invalid in ((gauge, inventory + qbg + scpq), (charger, inventory + scpq),
                              (charger, inventory + qbg + scpq * 2), (charger, inventory + qbg + ['nx769j-scpq-ro=0'])):

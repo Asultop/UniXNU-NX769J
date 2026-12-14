@@ -354,7 +354,8 @@ def check_early_console(kernel, loader, arguments, root=None):
     if scpq:
         require(scpq == ['nx769j-scpq-ro=1'] and qbg == ['nx769j-qbg-ro=1'] and
                 all(marker in kernel for marker in (b'nx769j-scpq-ro\0', b'NX769J SCPQ routes',
-                                                     b'NX769J SCPQ n=', b'path=%s state=%s check=')),
+                                                     b'NX769J SCPQ n=', b'path=%s state=%s check=',
+                                                     b'sts4=%d wcfg=', b'ibat2=%04x present2=')),
                 'SCPQ needs the read-only charger observer and the paired QBG reader')
     if qbg:
         require(qbg == ['nx769j-qbg-ro=1'] and bcl == ['nx769j-bcl=1'] and
@@ -371,7 +372,8 @@ def check_early_console(kernel, loader, arguments, root=None):
                 'GMU staging requires the pinned RAM kernel, BCL and a single GPU mode')
         if cx_inventory:
             require(all(marker in kernel for marker in (b'NX769J GPU GMU tcm=', b'NX769J GPU SMMU scan=',
-                                                        b'NX769J GPU CX deferred',
+                                                        b'NX769J GPU CX deferred', b'NX769J GPU GMU clean=',
+                                                        b'NX769J GPU GMU released',
                                                         b'NX769J GPU GMU tables=')),
                     'GMU inventory requires the monitored CX worker and private translation tables')
     if bcl:

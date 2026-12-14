@@ -24,6 +24,8 @@ class GpuObserverTests(unittest.TestCase):
         probe = ObserverText()
         data = (b'NX769J GPU ARC match=1 reads=1091 cx=10 mx=10 gfx=15\n'
                 b'NX769J GPU GMU tcm=0 words=119,10,6 dst=1b400,1d3e6,1d3f7 written=0\n'
+                b'NX769J GPU GMU clean=1 line=64 held=1 mapped=0\n'
+                b'NX769J GPU GMU released private=1 mapped=0\n'
                 b'NX769J GPU gates stage=1 valid=0x7 window=0 off=0x4 observed=0x0 error=0\n'
                 b'NX769J GPU clocks cfg=0 memnoc=0 dvm=0 cx=0 hw=0 ahb=0 smmu=0 gmu=0\n'
                 b'NX769J GPU CX deferred supply or thermal state\n'

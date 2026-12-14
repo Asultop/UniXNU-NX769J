@@ -5,6 +5,7 @@
 
 extern void nx769j_adsp_survey(void);
 extern unsigned nx769j_gpu_preflight(void);
+extern void nx769j_gpu_release_private(void);
 extern unsigned nx769j_opp_cx_ready(void);
 extern void nx769j_gpu_survey(unsigned prepare_cx);
 extern void nx769j_opp_tick(unsigned ready);
@@ -67,6 +68,12 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
         if (PE_parse_boot_argn("nx769j-adsp-ro", &opt, sizeof(opt)) && opt == 1)
             nx769j_adsp_survey();
     }
+    // The staged image belongs to this worker. Retire it if topology or
+    // timer progress cannot authorize a request, including early returns.
+    if (gpu_checked && !gpu_sampled && !complete) {
+        gpu_sampled = 1;
+        nx769j_gpu_release_private();
+    }
     if (complete && !gpu_sampled) {
         unsigned ro = 0, cx = 0;
         int observe = PE_parse_boot_argn("nx769j-gpu-ro", &ro, sizeof(ro));
@@ -77,13 +84,17 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
             if (!nx769j_gpu_preflight()) { gpu_sampled = 1; return; }
         }
         if (request) {
-            if (!control || seen_timers != 0x7f || seen_ipis != 0x7f) return;
-            // The first report precedes valid BCL readings. Defer only
-            // before any request. Never retry a partial CX transaction.
-            if (!nx769j_opp_cx_ready()) {
-                if (!gpu_wait++) printf("NX769J GPU CX deferred supply or thermal state\n");
+            // Bound the wait for all prerequisites, including timer and IPI
+            // progress. Never retry a partial CX transaction.
+            const unsigned active = control && seen_timers == 0x7f && seen_ipis == 0x7f;
+            if (!active || !nx769j_opp_cx_ready()) {
+                if (!gpu_wait++) {
+                    if (active) printf("NX769J GPU CX deferred supply or thermal state\n");
+                    else printf("NX769J GPU CX deferred SMP progress\n");
+                }
                 if (gpu_wait == 12) {
                     gpu_sampled = 1;
+                    nx769j_gpu_release_private();
                     printf("NX769J GPU CX skipped after 12 reports\n");
                 }
                 return;
@@ -91,5 +102,6 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
         }
         gpu_sampled = 1;
         nx769j_gpu_survey(request ? 1 : 0);
+        nx769j_gpu_release_private();
     }
 }

@@ -133,8 +133,10 @@ conditions. Neither input changes CPU votes or the CX admission threshold.
 Select `nx769j-scpq-ro=1` alongside `nx769j-qbg-ro=1` on the supervised
 RAM image. The [status reader](../package/keys/Scpq.h) resolves all six
 APIDs at boot and checks `0725:04-05` for `02 a8` before each pass. It
-reads `0726:06-07` in one command. It samples the other fields with
-single-byte reads. Each pass brackets one side of the QBG transaction.
+reads `0726:06-07` in one command. It reads `0726:94-95` in one further command and samples the other
+fields with single-byte reads. See [watchdog handoff](official-charger-watchdog.md)
+for the timer fields and [QBG validity](official-qbg-validity.md) for the
+second current sample and range check. Each pass brackets one side of the QBG transaction.
 
 Pair `SCPQ n=` with `QBG n=` within one boot. `raw=` lists USB, DC, path
 and the little-endian status word. `check` is bit 4 of offset 07. A

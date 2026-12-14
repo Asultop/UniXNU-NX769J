@@ -6,6 +6,7 @@
 #include "GmuOwnership.h"
 #ifdef NX769J_STAGE_GMU
 #include "GmuTcm.h"
+#include "GmuCache.h"
 #include <machine/machine_routines.h>
 #include "Nx769jGmuImage.h"
 #endif
@@ -16,9 +17,25 @@
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 extern "C" void nx769j_gpu_survey(unsigned prepare_cx);
 extern "C" unsigned nx769j_gpu_preflight(void);
+extern "C" void nx769j_gpu_release_private(void);
 extern "C" unsigned nx769j_opp_cx_ready(void);
 
 namespace {
+#ifdef NX769J_STAGE_GMU
+namespace gmu = nx_gpu::gmu;
+struct Scratch {
+    uint8_t backing[gmu::StageBytes];
+    uint64_t words[gmu::TableBytes / sizeof(uint64_t)];
+    uint64_t pages[gmu::BackingPages], tables[gmu::TablePages];
+    gmu::Stage staged;
+    gmu::TcmStage tcm;
+};
+static_assert(__builtin_offsetof(Scratch, words) == gmu::StageBytes, "page aligned tables");
+// A single SMP worker owns this private image until it finishes the survey.
+// The hardware never receives a TTBR or IOVA on this path.
+Scratch *pending;
+#endif
+
 struct Windows {
     volatile uint32_t *word[GGP_WINDOWS];
     bool request;
@@ -130,15 +147,7 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
 #ifdef NX769J_STAGE_GMU
     // The SMMU uses 4K frames even with a larger host page size. Translate
     // each separately and keep all addresses private to this wired buffer.
-    namespace gmu = nx_gpu::gmu;
-    struct Scratch {
-        uint8_t backing[gmu::StageBytes];
-        uint64_t words[gmu::TableBytes / sizeof(uint64_t)];
-        uint64_t pages[gmu::BackingPages], tables[gmu::TablePages];
-        gmu::Stage staged;
-        gmu::TcmStage tcm;
-    };
-    static_assert(__builtin_offsetof(Scratch, words) == gmu::StageBytes, "page aligned tables");
+    if (pending) return 0;
     auto *tmp = static_cast<Scratch *>(IOMallocAligned(sizeof(Scratch), gmu::PageBytes));
     if (!tmp) {
         printf("NX769J GPU GMU tables=allocation failed mapped=0\n");
@@ -176,11 +185,38 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
                unsigned(status), unsigned(gmu::BackingPages), unsigned(gmu::TablePages),
                gmu::TableInputBits, frames.outputBits);
     }
-    // No TTBR publication. Never release this way once a device can DMA.
+    if (status == gmu::Status::Ok) {
+        uint64_t ctr;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        const unsigned line = 4u << ((ctr >> 16) & 15);
+        // Same line geometry as the board CDC path. Only clean this CPU's
+        // initial writes. A bidirectional queue needs a separate DMA policy.
+        const bool clean = line == 64 && gmu::cleanImage(tmp->backing, sizeof(tmp->backing),
+            tmp->words, sizeof(tmp->words), line,
+            [](uintptr_t address) { __asm__ volatile("dc cvac, %0" :: "r"(address) : "memory"); },
+            []() { __asm__ volatile("dsb sy" ::: "memory"); });
+        printf("NX769J GPU GMU clean=%u line=%u held=%u mapped=0\n", unsigned(clean), line, unsigned(clean));
+        if (clean) {
+            pending = tmp;
+            return 1;
+        }
+    }
     IOFreeAligned(tmp, sizeof(Scratch));
-    return status == gmu::Status::Ok;
+    return 0;
 #else
     return 0;
+#endif
+}
+
+// This release is valid only while the image is private. DMA attachment
+// requires a separate owner and proof of quiescence before freeing pages.
+extern "C" void nx769j_gpu_release_private(void) {
+#ifdef NX769J_STAGE_GMU
+    if (!pending) return;
+    Scratch *tmp = pending;
+    pending = nullptr;
+    IOFreeAligned(tmp, sizeof(Scratch));
+    printf("NX769J GPU GMU released private=1 mapped=0\n");
 #endif
 }
 
