@@ -10,7 +10,7 @@ extern "C" void nx769j_preview_status(void);
 extern "C" int nx769j_cdc_preview_row(const char *, unsigned);
 
 namespace {
-constexpr unsigned width = 558, height = 1240, limit = 5;
+constexpr unsigned width = 1116, height = 2480, limit = 5;
 struct Preview {
     uint64_t us;
     uint32_t copy;
@@ -33,7 +33,7 @@ bool handedOff;
 // A match needs a bright interior and dark margins on all four sides.
 bool brightBar(const volatile uint32_t *pixels) {
     auto level = [pixels](unsigned x, unsigned y) {
-        uint32_t p = pixels[(2 * y + 1) * 1116 + 2 * x + 1];
+        uint32_t p = pixels[(2 * y + 1) * width + 2 * x + 1];
         return ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255);
     };
     constexpr unsigned light = 3 * 128, dark = 3 * 48;
@@ -50,22 +50,65 @@ bool brightBar(const volatile uint32_t *pixels) {
     return false;
 }
 
-// Sample every accepted copy even when the worker is busy or has freed
-// the preview queue. Each edge brackets a pixel change, not a user action.
-void observeBar(const volatile uint32_t *pixels, uint32_t copy, uint64_t us) {
-    static uint32_t previousCopy, events;
-    static uint64_t previousUs;
-    static bool previousBar;
-    if (events >= 16) return;
-    const bool bar = brightBar(pixels);
-    if (!previousCopy || previousBar != bar) {
-        printf("NX769J GOP bar=%u copy=%u us=%llu prev=%u prev_us=%llu\n",
-               (unsigned)bar, copy, (unsigned long long)us, previousCopy, (unsigned long long)previousUs);
-        ++events;
+// The text above the indicator fades independently (ram15 copy 75).
+// Exclude the info button and the moving bar. Reject broad bright fills.
+bool brightBand(const volatile uint32_t *pixels) {
+    unsigned lit = 0;
+    for (unsigned y = 2241; y < 2376; y += 6) {
+        for (unsigned x = 241; x < 870; x += 6) {
+            uint32_t p = pixels[y * width + x];
+            if (((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255) >= 3 * 64 && ++lit > 800) return false;
+        }
     }
-    previousCopy = copy;
-    previousUs = us;
-    previousBar = bar;
+    return lit >= 32;
+}
+
+uint64_t deviceUs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+}
+
+// The display work loop serializes CPU copies and clears. Keep each closed
+// interval self-contained even if an edge log is lost. Never join across a gap.
+struct Pattern {
+    uint32_t previous, first, events;
+    uint64_t previousUs, beforeUs, startUs;
+
+    void close(const char *name, uint64_t us, const char *reason) {
+        if (!first) return;
+        printf("NX769J GOP span=%s first=%u last=%u before_us=%llu start_us=%llu last_us=%llu end_us=%llu by=%s\n",
+               name, first, previous, (unsigned long long)beforeUs, (unsigned long long)startUs,
+               (unsigned long long)previousUs, (unsigned long long)us, reason);
+        first = 0;
+    }
+
+    void observe(const char *name, bool present, uint32_t copy, uint64_t us) {
+        if (previous && copy != previous + 1) previous = first = 0;
+        if (!previous || present != (first != 0)) {
+            if (present) {
+                first = copy;
+                beforeUs = previous ? previousUs : 0;
+                startUs = us;
+            } else close(name, us, "copy");
+            printf("NX769J GOP %s=%u copy=%u us=%llu prev=%u prev_us=%llu\n", name,
+                   (unsigned)present, copy, (unsigned long long)us, previous,
+                   (unsigned long long)(previous ? previousUs : 0));
+            ++events;
+        }
+        previous = copy;
+        previousUs = us;
+    }
+
+    void clear(const char *name, uint32_t copy, uint64_t us) {
+        if (copy == previous) close(name, us, "clear");
+        previous = first = 0;
+    }
+};
+Pattern bar, band;
+
+uint16_t rgb565(uint32_t p) {
+    return ((p >> 8) & 0xf800) | ((p >> 5) & 0x07e0) | ((p >> 3) & 31);
 }
 
 uint32_t crc(uint32_t sum, const void *data, unsigned length) {
@@ -116,12 +159,13 @@ bool send(const Preview &frame, uint32_t sequence) {
     for (unsigned y = 0; y < height;) {
         unsigned end = y + 1;
         while (end < height && !memcmp(frame.rows[y], frame.rows[end], sizeof(frame.rows[y]))) end++;
-        const uint32_t header[] = {sequence, frame.copy, (uint32_t)frame.us, (uint32_t)(frame.us >> 32), y, end - y};
+        const uint32_t header[] = {sequence, frame.copy, (uint32_t)frame.us, (uint32_t)(frame.us >> 32),
+                                   y, end - y, width, height};
         unsigned words = encode(frame.rows[y], queue->runs);
         const auto pixels = reinterpret_cast<const uint8_t *>(words == width ? frame.rows[y] : queue->runs);
         unsigned size = words * 2;
         uint32_t sum = ~crc(crc(~0u, header, sizeof(header)), pixels, size);
-        int n = snprintf(line, 96, "\nNX769J FB V2 %u %u %llu %u %u %08x ", sequence, frame.copy,
+        int n = snprintf(line, 96, "\nNX769J FB V3 %u %u %llu %u %u %08x ", sequence, frame.copy,
                          (unsigned long long)frame.us, y, end - y, sum);
         if (n < 1 || n >= 96) return false;
         for (unsigned i = 0; i < size; i++) {
@@ -176,36 +220,39 @@ extern "C" void nx769j_preview_start(void) {
     if (!requested("nx769j-fb") || !requested("nx769j-cdc-early") || !requested("nx769j-cdc-wd")) return;
     thread_t thread = THREAD_NULL;
     queue = static_cast<Queue *>(IOMallocZeroData(sizeof(Queue)));
-    if (!queue) return;
-    if (kernel_thread_start(worker, nullptr, &thread) != KERN_SUCCESS) {
-        IOFreeData(queue, sizeof(Queue));
+    if (queue && kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+        printf("NX769J GOP preview=3 %ux%u RGB565 max=%u\n", width, height, limit);
+    } else {
+        // Preserve the overlay handoff and timing even under memory pressure.
+        if (queue) IOFreeData(queue, sizeof(Queue));
         queue = nullptr;
-        return;
+        produced = limit;
+        printf("NX769J GOP preview=0 timing only\n");
     }
-    thread_deallocate(thread);
     __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
-    printf("NX769J GOP preview=2 %ux%u RGB565 max=%u\n", width, height, limit);
 }
 
 // kind 1 is a store-barrier-complete GOP clear, not a CPU surface copy.
 // Record it even if the compositor never asks for another frame.
 extern "C" void nx769j_preview_blank(uint32_t blanks, uint32_t copy) {
-    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || blanks > 16) return;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    printf("NX769J GOP blank=%u after_copy=%u us=%llu\n", blanks, copy, (unsigned long long)(ns / 1000));
+    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return;
+    const uint64_t us = deviceUs();
+    if (blanks <= 16)
+        printf("NX769J GOP blank=%u after_copy=%u us=%llu\n", blanks, copy, (unsigned long long)us);
+    bar.clear("bar", copy, us);
+    band.clear("band", copy, us);
 }
 
 // The copy callback runs after the component's store barrier. Do not sleep,
 // enqueue raw pointers or ever wait for a consumer on the display work loop.
 // An unknown frame stops drawing permanently. It does not establish UI state.
 extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy) {
-    if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != 1116 || h != 2480 ||
+    if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != width || h != height ||
         !copy || __atomic_exchange_n(&sampling, 1, __ATOMIC_ACQUIRE)) return false;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    const uint64_t us = ns / 1000;
-    observeBar(pixels, copy, us);
+    const uint64_t us = deviceUs();
+    if (bar.events < 16 || bar.first) bar.observe("bar", brightBar(pixels), copy, us);
+    if (band.events < 48 || band.first) band.observe("band", brightBand(pixels), copy, us);
     uint32_t index = __atomic_load_n(&produced, __ATOMIC_RELAXED);
     // Decide ownership on every boot copy even when USB has a backlog.
     bool logo = !handedOff && bootLogo(pixels);
@@ -225,19 +272,29 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
         Preview &frame = queue->frames[index & 1];
         frame.us = us;
         frame.copy = copy;
+        // Read adjacent BGRA pixels in pairs on the aligned 4464-byte GOP
+        // stride. Keep the scalar path for a 4-byte-aligned view.
         for (unsigned y = 0; y < height; y++) {
-            auto row = pixels + (2 * y + 1) * w;
-            for (unsigned x = 0; x < width; x++) {
-                uint32_t bgr = row[2 * x + 1];
-                frame.rows[y][x] = ((bgr >> 8) & 0xf800) | ((bgr >> 5) & 0x07e0) | ((bgr >> 3) & 31);
+            const auto row = pixels + y * width;
+            if (!(reinterpret_cast<uintptr_t>(row) & 7)) {
+                using Pair = uint64_t __attribute__((may_alias));
+                auto pairs = reinterpret_cast<const volatile Pair *>(row);
+                for (unsigned x = 0; x < width; x += 2) {
+                    uint64_t p = pairs[x / 2];
+                    frame.rows[y][x] = rgb565((uint32_t)p);
+                    frame.rows[y][x + 1] = rgb565((uint32_t)(p >> 32));
+                }
+            } else {
+                for (unsigned x = 0; x < width; x++) frame.rows[y][x] = rgb565(row[x]);
             }
         }
         // Throttle repeated static UI reads. Always keep the first other
         // sample even if the new grid missed the pixel that ended logging.
         if (index >= 2 && !memcmp(frame.rows, queue->frames[(index - 1) & 1].rows, sizeof(frame.rows))) {
-            nextAttempt = us + 500000;
+            nextAttempt = deviceUs() + 500000;
         } else {
-            printf("NX769J GOP sample=%u copy=%u us=%llu\n", index + 1, copy, (unsigned long long)us);
+            printf("NX769J GOP sample=%u copy=%u us=%llu capture_us=%llu\n", index + 1, copy,
+                   (unsigned long long)us, (unsigned long long)(deviceUs() - us));
             last = us;
             __atomic_store_n(&produced, index + 1, __ATOMIC_RELEASE);
         }

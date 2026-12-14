@@ -11,7 +11,7 @@ import unittest
 import zlib
 
 from nx769j_cdc_boot import BOOT_LEASE
-from nx769j_gop_preview import HEIGHT, WIDTH, V2_HEIGHT, V2_WIDTH, captures, previews, rgb888
+from nx769j_gop_preview import HEIGHT, WIDTH, V2_HEIGHT, V2_WIDTH, V3_HEIGHT, V3_WIDTH, captures, previews, rgb888
 
 
 def line(seq=1, copy=4, y=0, color=0xf800):
@@ -28,6 +28,22 @@ def timed(seq=1, copy=9, us=5_000_000_002, y=0, repeat=V2_HEIGHT, encoded=None):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_native_rows_bind_resolution_and_reject_mixed_versions(self):
+        def packet(encoded, y, repeat):
+            header = struct.pack('<IIQIIII', 1, 10, 517, y, repeat, V3_WIDTH, V3_HEIGHT)
+            crc = zlib.crc32(header + encoded)
+            return f'NX769J FB V3 1 10 517 {y} {repeat} {crc:08x} {encoded.hex()}\n'.encode()
+        literal = bytes(range(8)) * (V3_WIDTH // 4)
+        first = packet(literal, 0, 1)
+        tail = packet(struct.pack('<HH', V3_WIDTH, 0xf800), 1, V3_HEIGHT - 1)
+        ack = b'\r\nNX769J WD ACK a0b1c2d3\r\n'
+        frame, = captures(BOOT_LEASE + first[:2758] + ack + first[2758:] + tail)
+        self.assertEqual(frame.pixels, literal + b'\0\xf8' * V3_WIDTH * (V3_HEIGHT - 1))
+        for bad in (timed() + tail, timed().replace(b'V2', b'V3'), first.replace(b'V3', b'V2'),
+                    packet(literal, 1, V3_HEIGHT), packet(struct.pack('<HH', V2_WIDTH, 0), 0, V3_HEIGHT)):
+            with self.assertRaises(ValueError):
+                list(captures(BOOT_LEASE + bad))
+
     def test_timed_rows_grouped_runs_literals_and_ack(self):
         literal = struct.pack('<H', 0x07e0) * V2_WIDTH
         first = timed(repeat=1, encoded=literal)
@@ -78,6 +94,20 @@ class ObserverMilestoneTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), '')
         return {name: state for name, state, detail in rows}
 
+    def test_announced_but_missing_frames_and_conflicting_clocks(self):
+        marker = b'NX769J GOP sample=1 copy=9 us=5000000002 capture_us=100\n'
+        self.assertEqual(self.rows(marker + timed())['cdc frames'], 'PASS')
+        self.assertEqual(self.rows(marker + timed(us=7))['cdc frames'], 'FAIL')
+        self.assertEqual(self.rows(marker + timed(seq=2))['cdc frames'], 'PARTIAL')
+
+    def test_clear_restarts_pixel_baseline_without_fabricating_an_edge(self):
+        on = b'NX769J GOP bar=1 copy=12 us=2700 prev=0 prev_us=0\n'
+        blank = b'NX769J GOP blank=1 after_copy=12 us=2800\n'
+        off = b'NX769J GOP bar=0 copy=13 us=4100 prev=0 prev_us=0\n'
+        rows = self.verdicts(BOOT_LEASE + on + blank + off)
+        detail, = [d for name, state, d in rows if name == 'GOP bar' and state == 'INFO']
+        self.assertNotIn('edge in', detail)
+
     def test_timed_transport_does_not_prove_unlock(self):
         rows = self.rows(timed())
         self.assertEqual(rows['cdc frames'], 'PASS')
@@ -120,6 +150,21 @@ class ObserverMilestoneTests(unittest.TestCase):
         self.assertEqual(self.rows(b)['GOP blank'], 'PARTIAL')
         self.assertEqual(self.rows(a + b.replace(b'947', b'946'))['GOP blank'], 'FAIL')
         self.assertEqual(self.rows(a + b.replace(b'253017012', b'252000000'))['GOP blank'], 'FAIL')
+
+    def test_durations_bind_closed_pixel_runs_not_the_last_usb_frame(self):
+        a = (b'NX769J GOP span=bar first=13 last=1968 before_us=264604130 start_us=264639162 '
+             b'last_us=322709269 end_us=322727269 by=clear\n')
+        b = b'NX769J GOP span=band first=80 last=80 before_us=0 start_us=267000000 last_us=267000000 end_us=267001000 by=copy\n'
+        c = b'NX769J GOP sample=5 copy=1395 us=306354854 capture_us=13286\n'
+        lines = self.verdicts(BOOT_LEASE + c + b + b'[   987.04]: ' + a + a + c)
+        info = {name: text for name, state, text in lines if state == 'INFO'}
+        self.assertEqual(info['GOP bar spans'].count('observed 58070107 us, outer 58123139 us'), 1)
+        self.assertIn('observed 0 us, outer unknown (no baseline)', info['GOP band spans'])
+        self.assertEqual(info['GOP sampling'].count('#5 13286 us'), 1)
+        self.assertNotIn('GOP bar spans', self.rows(c + b))
+        for broken in (a.replace(b'1968', b'12'), a.replace(b'322727269', b'322700001'),
+                       a + a.replace(b'1968', b'1969'), a.replace(b'264604130', b'265604130')):
+            self.assertEqual(self.rows(broken)['GOP bar spans'], 'FAIL')
 
     def test_observer_uses_embedded_frames_not_the_legacy_sidecar(self):
         frame = b''.join(line(y=y) for y in range(HEIGHT))
@@ -199,21 +244,21 @@ int kernel_thread_start(void (*)(void *, int), void *, int *) { return KERN_SUCC
 void thread_deallocate(thread_t) {}
 extern "C" void nx769j_preview_status() {}
 extern "C" int nx769j_cdc_preview_row(const char *p, unsigned n) {
-    assert(n <= 96 + 558 * 4);
+    assert(n <= 96 + 1116 * 4);
     return fwrite(p, 1, n, stdout) == n;
 }
 '''
         harness = r'''
 int main() {
     nx769j_preview_start();
-    static uint32_t image[1116 * 2480];
-    for (unsigned x = 0; x < 1116; x++) image[1116+x] = (x & 2) ? 0xff0000 : 0x00ff00;
+    alignas(8) static uint32_t image[1116 * 2480];
+    for (unsigned x = 0; x < 1116; x++) image[x] = (x & 1) ? 0xff0000 : 0x00ff00;
     image[1116*2480-1] = 0x0000ff;
     assert(!nx769j_preview_copy(image,1116,2480,9));
     ticks += 12345000;
     assert(!nx769j_preview_copy(image,1116,2480,10));
     ticks += 3000000000ULL;
-    image[1117] = 0;
+    image[0] = 0;
     assert(!nx769j_preview_copy(image,1116,2480,11));
     assert(produced == 2 && handedOff);
     assert(send(queue->frames[0],1));
@@ -248,6 +293,19 @@ int main() {
     for (unsigned y = 1220; y <= 1227; y++)
         for (unsigned x = 0; x < 558; x++) image[(2*y+1)*1116+2*x+1] = 0xffffff;
     assert(!brightBar(image));
+    assert(!brightBand(image));
+    for (unsigned y = 2250; y < 2290; y++)
+        for (unsigned x = 460; x < 660; x++) image[y*1116+x] = 0xffffff;
+    assert(brightBand(image));
+    ticks += 1000000;
+    assert(!nx769j_preview_copy(image,1116,2480,16));
+    ticks += 3000000;
+    assert(!nx769j_preview_copy(image,1116,2480,17));
+    ticks += 2000000;
+    nx769j_preview_blank(2,17);
+    nx769j_preview_blank(3,17);
+    memset(image, 0xff, sizeof(image));
+    assert(!brightBand(image));
 }
 '''
         with tempfile.TemporaryDirectory() as work:
@@ -257,14 +315,19 @@ int main() {
                                              if not line.startswith('#include')) + harness, encoding='ascii')
             subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(unit), '-o', str(program)], check=True)
             raw = subprocess.check_output([str(program)], timeout=10)
-        self.assertEqual(raw.count(b'NX769J GOP blank='), 1)
+        self.assertEqual(raw.count(b'NX769J GOP blank='), 3)
+        self.assertEqual(raw.count(b'NX769J GOP span=band'), 1)
+        self.assertIn(b'span=band first=16 last=17 before_us=0 start_us=5003041347 last_us=5003044347 end_us=5003046347 by=clear', raw)
+        self.assertIn(b'span=bar first=13 last=14 before_us=5003012347 start_us=5003020347 last_us=5003029347 end_us=5003040347 by=copy', raw)
+        self.assertEqual(raw.count(b'capture_us='), 3)
         self.assertIn(b'blank=1 after_copy=15 us=5003040347', raw)
-        self.assertEqual(raw.count(b'NX769J GOP bar='), 3)
+        self.assertEqual(raw.count(b'NX769J GOP bar='), 4)
         self.assertIn(b'bar=1 copy=13 us=5003020347 prev=12 prev_us=5003012347', raw)
         self.assertIn(b'bar=0 copy=15 us=5003040347 prev=14 prev_us=5003029347', raw)
         frames = list(captures(BOOT_LEASE + raw))
         self.assertEqual([(f.copy, f.us) for f in frames], [(9, 5000000002), (10, 5000012347), (12, 5003012347)])
-        expected = b'\xe0\x07\x00\xf8' * 279 + bytes(558 * 1239 * 2 - 2) + b'\x1f\x00'
+        expected = b'\xe0\x07\x00\xf8' * 558 + bytes(1116 * 2479 * 2 - 2) + b'\x1f\x00'
+        self.assertEqual((frames[0].width, frames[0].height), (V3_WIDTH, V3_HEIGHT))
         self.assertEqual(frames[0].pixels, expected)
         self.assertEqual(frames[1].pixels, expected)
         self.assertEqual(frames[2].pixels, b'\0\0' + expected[2:])

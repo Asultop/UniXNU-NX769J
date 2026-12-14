@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract timed 558x1240 and legacy 144x320 GOP previews from one supervised D94AP boot.cdc."""
+"""Extract native 1116x2480 and older GOP previews from one supervised D94AP boot.cdc."""
 import argparse
 from dataclasses import dataclass
 import hashlib
@@ -13,8 +13,10 @@ from nx769j_cdc_boot import BOOT_LEASE, ObserverText
 WIDTH, HEIGHT = 144, 320
 ROW = re.compile(rb'NX769J FB ([1-5]) ([1-9]\d{0,9}) (0|[1-9]\d{0,2}) ([0-9a-f]{8}) ([0-9a-f]{576})\r?')
 V2_WIDTH, V2_HEIGHT = 558, 1240
-ROW_V2 = re.compile(rb'NX769J FB V2 ([1-5]) ([1-9]\d{0,9}) (0|[1-9]\d{0,19}) '
-                    rb'(0|[1-9]\d{0,3}) ([1-9]\d{0,3}) ([0-9a-f]{8}) ([0-9a-f]{8,2232})\r?')
+V3_WIDTH, V3_HEIGHT = 1116, 2480
+GEOMETRY = {1: (WIDTH, HEIGHT), 2: (V2_WIDTH, V2_HEIGHT), 3: (V3_WIDTH, V3_HEIGHT)}
+TIMED_ROW = re.compile(rb'NX769J FB V[23] ([1-5]) ([1-9]\d{0,9}) (0|[1-9]\d{0,19}) '
+                       rb'(0|[1-9]\d{0,3}) ([1-9]\d{0,3}) ([0-9a-f]{8}) ([0-9a-f]{8,4464})\r?')
 
 
 @dataclass(frozen=True)
@@ -27,17 +29,17 @@ class Frame:
     pixels: bytes
 
 
-def _unpack_row(encoded):
-    if len(encoded) == 2 * V2_WIDTH:
+def _unpack_row(encoded, width):
+    if len(encoded) == 2 * width:
         return encoded
     if len(encoded) % 4:
         raise ValueError('Truncated preview run')
     row = bytearray()
     for count, pixel in struct.iter_unpack('<H2s', encoded):
-        if not count or len(row) + count * 2 > V2_WIDTH * 2:
+        if not count or len(row) + count * 2 > width * 2:
             raise ValueError('Invalid preview run')
         row.extend(pixel * count)
-    if len(row) != 2 * V2_WIDTH:
+    if len(row) != 2 * width:
         raise ValueError('Short preview row')
     return bytes(row)
 
@@ -53,21 +55,24 @@ def captures(raw, *, on_incomplete=print):
     for line in text.split(b'\n'):
         if not line.startswith(b'NX769J FB '):
             continue
-        v2 = line.startswith(b'NX769J FB V2 ')
-        if version is not None and version != v2:
+        current = 3 if line.startswith(b'NX769J FB V3 ') else 2 if line.startswith(b'NX769J FB V2 ') else 1
+        if version is not None and version != current:
             raise ValueError('Mixed GOP preview protocols')
-        version = v2
-        match = (ROW_V2 if v2 else ROW).fullmatch(line)
+        version = current
+        width, height = GEOMETRY[version]
+        match = (TIMED_ROW if version >= 2 else ROW).fullmatch(line)
         if not match:
             raise ValueError('Malformed preview row')
         sequence, copy = map(int, match.group(1, 2))
         if copy > 0xffffffff:
             raise ValueError('Preview copy out of range')
-        if v2:
+        if version >= 2:
             us, y, repeat = map(int, match.group(3, 4, 5))
-            if us > 0xffffffffffffffff or y + repeat > V2_HEIGHT:
-                raise ValueError('Preview timestamp or row range out of bounds')
+            if us > 0xffffffffffffffff or y + repeat > height or len(match[7]) > 4 * width:
+                raise ValueError('Preview timestamp, row range or payload out of bounds')
             header = struct.pack('<IIQII', sequence, copy, us, y, repeat)
+            if version == 3:
+                header += struct.pack('<II', width, height)
         else:
             us, y, repeat = None, int(match[3]), 1
             if y >= HEIGHT:
@@ -77,7 +82,7 @@ def captures(raw, *, on_incomplete=print):
         encoded = bytes.fromhex(hexdata.decode('ascii'))
         if zlib.crc32(header + encoded) != int(checksum, 16):
             raise ValueError(f'Bad CRC for preview {sequence}, row {y}')
-        pixels = _unpack_row(encoded) if v2 else encoded
+        pixels = _unpack_row(encoded, width) if version >= 2 else encoded
         original, stamp, rows = frames.setdefault(sequence, (copy, us, {}))
         if (copy, us) != (original, stamp):
             raise ValueError(f'Conflicting preview {sequence} metadata')
@@ -85,10 +90,9 @@ def captures(raw, *, on_incomplete=print):
             record = (y, repeat, pixels)
             if rows.setdefault(row, record) != record:
                 raise ValueError(f'Conflicting preview {sequence}, row {row}')
-    width, height = (V2_WIDTH, V2_HEIGHT) if version else (WIDTH, HEIGHT)
     previous_copy = previous_us = -1
     for sequence, (copy, us, rows) in sorted(frames.items()):
-        if version:
+        if us is not None:
             if copy <= previous_copy or us < previous_us:
                 raise ValueError('Non-monotonic GOP captures')
             previous_copy, previous_us = copy, us

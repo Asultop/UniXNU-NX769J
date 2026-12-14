@@ -14,13 +14,17 @@ python scripts/nx769j_gop_preview.py out/ios27/ram08/boot.cdc --out out/ios27/ra
 ```
 
 The callback timestamps CPU copies on the device with `mach_absolute_time`
-converted to microseconds. It samples odd rows and columns of the 1116x2480
-GOP after the store barrier and **before** the log redraw. The image is
-558x1240 RGB565, not a photograph of the panel. The log strip therefore
+converted to microseconds. V3 reads every pixel of the 1116x2480 GOP after
+the store barrier and **before** the log redraw. It preserves the native
+pixel grid, not the full color depth. The image is RGB565, not a photograph
+of the panel. The log strip therefore
 will not appear in these PNGs. Use the [panel checks](EARLY-CDC.md#d94ap-panel-log-and-native-swipe)
 and confirm the physical screen separately.
 
-The two-slot queue accepts up to five samples. Keep the initial logo and
+The two-slot queue holds about 10.6 MiB and accepts up to five samples.
+`capture_us` measures the time from the callback timestamp through sampling,
+not USB delivery. If queue allocation or worker startup fails, the console
+reports `preview=0 timing only`. The lightweight probes remain active. Keep the initial logo and
 the first different frame, then wait at least 2, 10 and 30 seconds from
 the preceding accepted sample. Repeated later images are retried at most
 twice a second. Image capture stops after the fifth sample. This is **not** a
@@ -31,9 +35,14 @@ and the first clear new image to bound a visual transition, not the CDC
 receive time, swap number, overlay handoff or duration of the host run.
 
 The D94AP observer also checks a narrow bright bar with dark margins near
-the bottom of every CPU copy. The search covers top rows 1190 through
-1228 in the preview grid, including the lower resting position in run 14. It records the initial state and up to 15 changes,
-including changes after the fifth preview. Each record identifies the current
+the bottom of each CPU copy. The search uses the original half-scale grid
+(top rows 1190 to 1228), including the lower resting position in run 14.
+The separate `band` probe measures the region above it. It samples every
+sixth native pixel at x=241..869 and y=2241..2375. It matches 32 to 800
+samples with mean RGB of at least 64. This excludes the info button and
+rejects a white screen. It is not an OCR or language detector. The probes
+budget 16 bar and 48 band reports, plus the end of any open run. Both keep
+working after the fifth preview. Each record identifies the current
 copy and the preceding observation on the same device clock.
 
 ```text
@@ -54,23 +63,33 @@ the last captured surface and later totals. A clear is not a new PNG, proof
 of panel power state or evidence of a process exit. A black image delivered
 by the compositor as a regular copy is not a clear event either.
 
+A `GOP span` record describes a closed run of matching copies. `first` and
+`last` are inclusive. `observed` is `last_us - start_us`. `outer` is
+`end_us - before_us`, from the preceding nonmatch to the following nonmatch
+or clear. If the preceding sample is unknown, the upper bound is unknown.
+A clear resets both baselines. A skipped copy discards the open interval.
+Never add the intervals or treat them as the duration of a screen, a text
+string or a completed gesture. In particular the bar can stay lit while the
+text band fades. No final record means no closed interval was established.
+
 The worker emits the following versioned line. No extra poller, host port
 or feed channel is needed. A full queue never makes the copy path wait.
 
 ```text
-NX769J FB V2 sequence copy device_us row repeats crc32 hex_payload
+NX769J FB V3 sequence copy device_us row repeats crc32 hex_payload
 ```
 
 Each packet covers identical consecutive rows starting at zero-based `row`.
-A 1116-byte payload is 558 little-endian RGB565 pixels. A shorter payload
-contains LE16 run length and LE16 pixel pairs totaling 558 pixels. CRC-32
+A 2232-byte payload is 1116 little-endian RGB565 pixels. A shorter payload
+contains LE16 run length and LE16 pixel pairs totaling 1116 pixels. CRC-32
 covers little-endian `u32 sequence, u32 copy, u64 device_us, u32 row,
-u32 repeats` followed by the encoded bytes. The worker sleeps in proportion
+u32 repeats, u32 width, u32 height` followed by the encoded bytes. The worker sleeps in proportion
 to packet size. It retries a busy console at most seven times per packet.
 Do not count a partial frame. Reject bad CRCs, mixed boots or versions,
 conflicting timestamps, row overlaps and non-monotonic copy order. An
-identical retransmission is harmless. The decoder still accepts untimed
-144x320 `NX769J FB` captures from earlier images and never synthesizes times.
+identical retransmission is harmless. The decoder also accepts V2 (558x1240,
+CRC without width and height) and untimed 144x320 `NX769J FB` captures from
+earlier images. It rejects mixed versions and never synthesizes times.
 
 The milestone report separates transport, GOP retirement, HID registration,
 physical input and user-visible results. `cdc frames PASS` checks row integrity,

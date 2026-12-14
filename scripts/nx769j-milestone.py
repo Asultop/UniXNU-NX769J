@@ -137,14 +137,22 @@ def gauge_auto_verdict(text):
     return verdict
 
 
-def observer_frames(raw):
+def observer_frames(raw, text):
     partial = []
     try:
-        copies = [f'{frame.copy} {frame.width}x{frame.height}' +
-                  (f' at {frame.us} us' if frame.us is not None else ' (untimed)')
-                  for frame in captures(raw, on_incomplete=partial.append)]
+        frames = list(captures(raw, on_incomplete=partial.append))
     except ValueError as exc:
         return 'FAIL', str(exc)
+    copies = [f'{frame.copy} {frame.width}x{frame.height}' +
+              (f' at {frame.us} us' if frame.us is not None else ' (untimed)') for frame in frames]
+    # An entire image can be lost before the first row reaches the observer.
+    metadata = {f.sequence: (f.copy, f.us) for f in frames}
+    announced = re.findall(r'NX769J GOP sample=([1-5]) copy=(\d{1,10}) us=(\d{1,20})\b', text)
+    for seq, copy, us in dict.fromkeys(announced):
+        if int(seq) not in metadata:
+            partial.append(f'no complete image for sample {seq}')
+        elif metadata[int(seq)] != (int(copy), int(us)):
+            return 'FAIL', f'copy or clock mismatch for sample {seq}'
     if not copies:
         return 'PARTIAL', '; '.join(partial) or 'no complete GOP preview captured'
     detail = 'CRC-checked GOP copies: ' + ', '.join(copies) + '; inspect pixels separately'
@@ -184,6 +192,10 @@ def observer_bar(text):
     edges = []
     for record in events:
         bar, copy, us, prev, prev_us = map(int, record)
+        if not prev and not prev_us and last_copy < copy <= 0xffffffff and last_us < us < 1 << 64:
+            # A cleared display or skipped copy starts a fresh baseline.
+            last_copy, last_us, last_bar = copy, us, bar
+            continue
         if not (last_copy < copy <= 0xffffffff and last_copy <= prev < copy and
                 last_us <= prev_us < us < 1 << 64 and bool(prev) == bool(prev_us) and
                 (prev != last_copy or prev_us == last_us)):
@@ -216,11 +228,45 @@ def observer_blanks(text):
         yield 'GOP blank', 'INFO' if last_number == len(events) else 'PARTIAL', '; '.join(events)
 
 
+def observer_spans(text):
+    """Report only contiguous observations closed by the next copy or a GOP clear."""
+    prefix = r'^(?:\[ *\d+\.\d+\]: )?NX769J GOP '
+    pattern = (prefix + r'span=(bar|band) first=(\d{1,10}) last=(\d{1,10}) before_us=(\d{1,20}) '
+               r'start_us=(\d{1,20}) last_us=(\d{1,20}) end_us=(\d{1,20}) by=(copy|clear)\r?$')
+    records = dict.fromkeys(re.findall(pattern, text, re.M))
+    for name in ('bar', 'band'):
+        last_copy = last_end = 0
+        runs = []
+        for row in records:
+            if row[0] != name:
+                continue
+            first, final, before, start, last, end = map(int, row[1:-1])
+            if not (last_copy < first <= final <= 0xffffffff and last_end <= start and
+                    (not before or last_end <= before) and before < start <= last <= end < 1 << 64 and
+                    (first == final) == (start == last)):
+                yield f'GOP {name} spans', 'FAIL', 'inconsistent pixel run order or timestamps'
+                break
+            # The first and last positive copies bound the observed span. The
+            # old negative sample and the next event bound the outer window.
+            outer = f'{end - before} us' if before else 'unknown (no baseline)'
+            runs.append(f'copies {first}..{final}: observed {last - start} us, outer {outer}, by {row[-1]}')
+            last_copy, last_end = final, end
+        else:
+            if runs:
+                yield f'GOP {name} spans', 'INFO', '; '.join(runs) + '; pixel samples only'
+    samples = dict.fromkeys(re.findall(prefix + r'sample=([1-5]) copy=(\d{1,10}) us=(\d{1,20}) '
+                                      r'capture_us=(\d{1,20})\r?$', text, re.M))
+    if samples:
+        details = ', '.join(f'#{n} {elapsed} us' for n, _, _, elapsed in samples)
+        yield 'GOP sampling', 'INFO', f'post-copy work before enqueue: {details}; excludes USB'
+
+
 def observer_hardware(text):
     """Report the D94AP hardware stages independently. Never infer user-visible actions."""
     yield from observer_timing(text)
     yield from observer_bar(text)
     yield from observer_blanks(text)
+    yield from observer_spans(text)
     totals = re.findall(r'NX769J GOP totals swaps=(\d+) refused=(\d+) copies=(\d+) retired=(\d+) '
                         r'blanks=(\d+) errors=(\d+)\b', text)
     # ram07 predates periodic totals. Do not infer any unreported counts.
@@ -332,7 +378,7 @@ def verdicts(text, *, frame=None):
         for name, pids in sorted(observer.progress.helper_pids.items()):
             count = str(len(pids)) + ('+' if len(pids) == 64 else '')
             out.append((name.decode(), 'INFO', f'{count} distinct PIDs with corpse records'))
-        out.append(('cdc frames', *observer_frames(raw)))
+        out.append(('cdc frames', *observer_frames(raw, text)))
         out.extend(observer_hardware(text))
         return out
     requests = len(SHOT_REQUEST.findall(text))
