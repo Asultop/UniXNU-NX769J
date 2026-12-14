@@ -13,7 +13,7 @@ WIDTH, HEIGHT = 144, 320
 ROW = re.compile(rb'NX769J FB ([1-5]) ([1-9]\d{0,9}) (0|[1-9]\d{0,2}) ([0-9a-f]{8}) ([0-9a-f]{576})\r?')
 
 
-def previews(raw):
+def previews(raw, *, on_incomplete=print):
     """Never stitch boots, different swaps or unverified rows into a frame."""
     if raw.count(BOOT_LEASE) != 1:
         raise ValueError('Expected one 24A446 boot with an armed watchdog')
@@ -38,7 +38,7 @@ def previews(raw):
             raise ValueError(f'Conflicting preview {sequence}, row {y}')
     for sequence, (copy, rows) in sorted(frames.items()):
         if len(rows) != HEIGHT:
-            print(f'Incomplete preview {sequence}: {len(rows)}/{HEIGHT} rows. Skipping.')
+            on_incomplete(f'Incomplete preview {sequence}: {len(rows)}/{HEIGHT} rows. Skipping.')
             continue
         yield sequence, copy, b''.join(rows[y] for y in range(HEIGHT))
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from nx769j_cdc_boot import EARLY_MARKER, ObserverText
 from nx769j_cdc_panic import PanicDetector
+from nx769j_gop_preview import previews
 
 HERE = Path(__file__).resolve().parent
 RING_POINTERS = re.compile(r"rptr/wptr ([0-9a-f]+)/([0-9a-f]+) shadow ([0-9a-f]+)")
@@ -84,18 +85,18 @@ def compositor_verdict(text):
     return 'PARTIAL', reason + '; no system client submissions observed'
 
 
-def side_key_pairs(text):
-    """Join real sampler edges to the matching Consumer HID queue records."""
+def side_key_pairs(text, *, direct=False):
+    """On D94AP callback=yes is handleReport success. SweetHID also needs its queue record."""
     queued = {(int(usage, 16), direction, int(stamp))
               for usage, direction, stamp in SIDE_KEY_QUEUE.findall(text)}
     edges = sorted({(int(stamp), name, direction, bool(recovery), callback == 'yes')
                     for recovery, name, direction, stamp, callback in SIDE_KEY_EDGE.findall(text)})
     paired, held = set(), {}
     for stamp, name, direction, recovery, callback in edges:
-        reached = callback and (SIDE_KEY_USAGES[name], direction, stamp) in queued
+        reached = callback and not recovery and (direct or (SIDE_KEY_USAGES[name], direction, stamp) in queued)
         if direction == 'down':
             held[name] = reached
-        elif held.pop(name, False) and reached and not recovery:
+        elif held.pop(name, False) and reached:
             paired.add(name)
     return paired - held.keys()
 
@@ -136,18 +137,103 @@ def gauge_auto_verdict(text):
     return verdict
 
 
+def observer_frames(raw):
+    partial = []
+    try:
+        copies = [str(copy) for _, copy, _ in previews(raw, on_incomplete=partial.append)]
+    except ValueError as exc:
+        return 'FAIL', str(exc)
+    if not copies:
+        return 'PARTIAL', '; '.join(partial) or 'no complete GOP preview captured'
+    detail = 'CRC-checked 144x320 GOP copies: ' + ', '.join(copies) + '; inspect pixels separately'
+    return ('PARTIAL' if partial else 'PASS'), '; '.join([detail, *partial])
+
+
+def observer_hardware(text):
+    """Report the D94AP hardware stages independently. Never infer user-visible actions."""
+    totals = re.findall(r'NX769J GOP totals swaps=(\d+) refused=(\d+) copies=(\d+) retired=(\d+) '
+                        r'blanks=(\d+) errors=(\d+)\b', text)
+    # ram07 predates periodic totals. Do not infer any unreported counts.
+    events = re.findall(r'NX769J GOP retired=(\d+) copies=(\d+) blanks=(\d+) errors=(\d+)\b', text)
+    if totals or events:
+        prefix, refused = '', 0
+        if totals:
+            swaps, refused, copies, retired, blanks, errors = map(int, totals[-1])
+            prefix = f'{swaps} swaps, {refused} refused, '
+        else:
+            retired, copies, blanks, errors = map(int, events[-1])
+        state = 'PASS' if copies and retired and not refused else 'PARTIAL'
+        if errors or 'NX769J GOP transfer failure=' in text:
+            state = 'FAIL'
+        yield 'GOP transfers', state, prefix + f'{copies} CPU copies, {retired} retired, {blanks} blanks, {errors} errors'
+    elif 'NX769J GOP ' in text:
+        yield 'GOP transfers', 'PARTIAL', 'no retirement captured'
+
+    registered = {}
+    for device, prefix in (('keys', ''), ('touch', 'touch ')):
+        states = list(re.finditer(r'NX769J HID ' + prefix + r'interface=([01]) driver=([01]) '
+                                  r'registered=([01]) active=([01])\b', text))
+        if not states:
+            continue
+        last = states[-1]
+        ready = last.groups() == ('1', '1', '1', '1')
+        if ready:
+            # Kernel and serial echo can duplicate the final state. Use the first
+            # ready line after the last inactive or unregistered observation.
+            start = next((m.end() for m in reversed(states) if m.groups() != last.groups()), 0)
+            registered[device] = text[text.index(last[0], start):]
+        yield 'HID ' + device, 'PASS' if ready else 'PARTIAL', last[0]
+
+    polls = re.findall(r'NX769J KEYS polls (\d+) events (\d+) faults (\d+)\b', text)
+    if polls or 'keys' in registered or 'NX769J KEYS parked after' in text:
+        paired = side_key_pairs(registered.get('keys', ''), direct=True)
+        if 'NX769J KEYS parked after' in text:
+            yield 'side keys', 'FAIL', 'sampler parked after bus faults'
+        else:
+            sample = '%s polls, %s events, %s faults; ' % polls[-1] if polls else ''
+            detail = sample + 'post-registration callback pairs: ' + (', '.join(sorted(paired)) or 'none')
+            yield 'side keys', 'PASS' if paired == SIDE_KEY_USAGES.keys() else 'PARTIAL', detail
+
+    if 'NX769J TOUCH ' in text or 'touch' in registered:
+        running = all(item in text for item in ('NX769J TOUCH chip BERLIN patch 9916R',
+                      'drv 18 sen 40, touch data 0x10308', 'NX769J TOUCH running:'))
+        samples = re.findall(r'NX769J TOUCH polls (\d+) frames (\d+) contacts (\d+) downs (\d+) '
+                             r'bad (\d+)/(\d+) resets (\d+)\b', text)
+        detail = 'GT9916R polling not established'
+        if samples:
+            detail = '%s polls, %s frames, %s contacts, %s downs, bad %s/%s, %s resets' % samples[-1]
+        polling = running and samples and int(samples[-1][0]) > 0
+        yield 'Goodix polling', 'PASS' if polling else 'PARTIAL', detail
+        reports = re.findall(r'NX769J HID report=3 contacts=(?:[1-9]|10) status=0x([0-9a-f]+) '
+                             r'accepted=(\d+) refused=(\d+)\b', registered.get('touch', ''))
+        accepted = reports and int(reports[-1][0], 16) == 0 and int(reports[-1][1]) > 0
+        ok = polling and int(samples[-1][3]) and accepted and int(reports[-1][2]) == 0
+        detail = ('accepted %s, refused %s; check lift and UI separately' % reports[-1][1:] if reports
+                  else 'no post-registration report 3 observed')
+        yield 'touch reports', 'PASS' if ok else 'PARTIAL', detail
+
+    # Neither probe is part of the CPU-only RAM build. Absence is not a failed sweep.
+    for name, marker in (('power gauge', 'NX769J BATT '), ('GPU', 'NX769J GPU ')):
+        detail = 'records present; inspect separately' if marker in text else 'not observed in this capture'
+        yield name, 'INFO', detail
+
+
 def verdicts(text, *, frame=None):
-    report = report_module()
     out = []
 
     # The first milestone is the one every later row assumes: a kernel that hands the
     # boot to userland and stays up. A panic anywhere outranks a UI that appeared before
     # it, so the panic is read first.
     observer = None
-    if EARLY_MARKER.decode('ascii') in text:
+    raw = text if isinstance(text, bytes) else text.encode('utf-8')
+    if EARLY_MARKER in raw:
+        if raw.count(EARLY_MARKER) != 1:
+            return [('first light', 'FAIL', 'multiple D94AP boots in one capture')]
+        raw = raw[raw.index(EARLY_MARKER):]
         observer = ObserverText()
-        console = observer.console(text.encode('utf-8')) + observer.pending
-        text = console.decode('utf-8', errors='replace')
+        text = (observer.console(raw) + observer.pending).decode('utf-8', errors='replace')
+    elif isinstance(text, bytes):
+        text = text.decode('utf-8', errors='replace')
     detector = PanicDetector()
     observed = text + '\n' + frame[2] if frame and frame[0] == 'PASS' else text
     detector.observe(observed.encode('utf-8'))
@@ -173,6 +259,9 @@ def verdicts(text, *, frame=None):
         out.append(('XNU checkpoints', 'INFO', ' -> '.join(observer.progress.events.values())))
     if observer:
         out.extend(('DarwinBoot', 'INFO', detail) for detail in observer.progress.handoff)
+        out.append(('cdc frames', *observer_frames(raw)))
+        out.extend(observer_hardware(text))
+        return out
     requests = len(SHOT_REQUEST.findall(text))
     refused = len(SHOT_REFUSED.findall(text))
     if frame is not None:
@@ -184,6 +273,7 @@ def verdicts(text, *, frame=None):
     else:
         out.append(("cdc frames", "FAIL", "no raw screenshot reply was supplied"))
 
+    report = report_module()
     keys = "\n".join(report.keys_section(observed))
     base = report.keys_baseline_module().verdicts(observed)
     wrong = [(name, why) for name, state, why in base if state == "INCONSISTENT"]
@@ -505,9 +595,10 @@ def main():
         cli.error('--sidecar requires the original capture file')
     # Universal newline conversion would lose CPU1 frame boundaries.
     raw = args.capture.read_bytes() if args.capture else sys.stdin.buffer.read()
-    text = raw.decode('utf-8', errors='replace')
+    if args.sidecar and EARLY_MARKER in raw:
+        cli.error('D94AP uses embedded previews, not a 20F66 sidecar')
     frame = frame_verdict(args.capture, args.sidecar) if args.sidecar else None
-    print(render(verdicts(text, frame=frame)))
+    print(render(verdicts(raw, frame=frame)))
     return 1 if frame is not None and frame[0] == 'FAIL' else 0
 
 

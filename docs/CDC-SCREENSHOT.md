@@ -9,7 +9,8 @@ the 20F66 screenshot command. Use the normal [watchdog capture](EARLY-CDC.md)
 and extract PNGs offline with Python and Pillow:
 
 ```sh
-python scripts/nx769j_gop_preview.py out/ios27/ram07/boot.cdc --out out/ios27/ram07/previews
+python scripts/nx769j-milestone.py out/ios27/ram08/boot.cdc
+python scripts/nx769j_gop_preview.py out/ios27/ram08/boot.cdc --out out/ios27/ram08/previews
 ```
 
 The display callback samples aligned pixels only after a CPU copy. A worker
@@ -21,7 +22,12 @@ covers three little-endian 32-bit indices followed by 144 little-endian
 mixed boots and corrupt rows and skips incomplete frames. It does not
 invent missing pixels or overwrite files.
 
-ram07 returned two complete previews. They show a white Apple logo with
+The milestone report separates transport, GOP retirement, HID registration,
+physical input and user-visible results. `cdc frames PASS` checks row integrity,
+not the picture or the panel. `PARTIAL` includes incomplete images and a run
+without a new copy. A missing gauge or GPU trace is not a failed hardware test.
+
+ram07 and ram08 each returned two complete previews. They show a white Apple logo with
 horizontal gaps on black. No later UI or physical panel result was verified.
 
 ## 20F66 full-frame capture
