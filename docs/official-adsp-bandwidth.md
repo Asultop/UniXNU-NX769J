@@ -23,7 +23,7 @@ BCM response encoding and access still need validation on NX769J.
 
 1. Check the live CMD-DB at `0x81c60000` against the slave 5 entries below,
    including the eight auxiliary bytes per entry. [CmdDb.h](../package/battery/adsp/CmdDb.h)
-   currently decodes auxiliary data only for ARC. A match identifies the
+   checks these fields in the RAM38 reader. A match identifies the
    resources but gives no current value.
 2. Capture the first set before any local bandwidth change. Exclude other
    DRV2 writers and IRQ consumers, including Goodix. Record each address,
@@ -179,3 +179,27 @@ against fresh UEFI extracts and `ram37-rails` copies. The two modules share
 Both AOPs have 31 slave 5 records at `0x1ec98` with auxiliary base `0x1eba0`.
 The combined range `[0x1eba0,0x1ef80)` has SHA-256
 `04ee0653e7491c2c2be4f0ef5b6e713f7039b5079612cf9420e09b1903096000`.
+
+## D94AP paired reader
+
+The image gate requires `nx769j-bcm-ro=1` with `nx769j-adsp-proxy=1`.
+[AdspBandwidth](../package/battery/adsp/AdspBandwidth.h) matches the
+stock name, address, unit, width, VCD and reserved byte on each route.
+The [DRV2 adapter](../package/battery/adsp/AdspRails.h) then issues two
+passes of eight read requests in one exclusive reservation. It leaves
+`CMD_DATA` untouched. A timeout preserves the pending slot and ownership.
+A changed pair stops the proxy exercise. No response can grant power.
+
+The summary reports matched resource count, completed read count, changed
+mask, reservation state, last command and response. Each numbered row
+reports a resource, path mask (1 LPASS, 2 crypto, 3 shared) and two raw
+words. Only `paired=1` makes the second word meaningful. Compare all eight
+rows with the summary. A stable zero has no calibrated bandwidth meaning.
+
+`test_nx769j_adsp` verifies the two AOP table digests, the eight vendor
+trees and rejection of swapped endpoints and a different intermediate
+voter. The C++ test varies every returned pair and stalls each transaction
+in turn. REA PE records `ev_7c0a2a1c353b` and `ev_9514aff84570` identify
+the Official and HyperOS4 ICBDxe extracts. The two `.text` ranges have
+SHA-256 `c4a3e73ae9a0206ed061dd57ba491d5b2bbe2018e9db86889d0b6a8f53e0c11a`.
+The route assignments come from the device trees and QNoC relocations.

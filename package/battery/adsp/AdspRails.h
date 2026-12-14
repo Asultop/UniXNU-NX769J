@@ -2,6 +2,7 @@
 // NX769J active-only DRV2 proxy votes. See docs/official-adsp-rails.md.
 #pragma once
 #include "ProxyPower.h"
+#include "AdspBandwidth.h"
 
 namespace nx769j_power {
 // HLOS active requests, including other AP consumers of xo_pad.
@@ -42,6 +43,34 @@ public:
         rc = release(Result::Ok);
         if (rc == Result::Ok) out = sample;
         return rc;
+    }
+
+    // Read the two paths twice within one reservation. Keep raw pairs for
+    // diagnosis, including a short prefix on failure. A sample cannot grant
+    // bandwidth or establish that a branch is safe to release.
+    Result bandwidth(CmdDb &db, AdspBandwidth &out) {
+        out = {};
+        if (running || reserved) return Result::Busy;
+        Guard guard(running);
+        if (!out.identify(db)) return Result::Invalid;
+        AdspVotes unused{};
+        if (!bus.acquire(unused)) return Result::Busy;
+        reserved = true;
+        if (read(0) != DrvId) return release(Result::Invalid);
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < AdspBandwidth::Count; ++i) {
+                const Result rc = issue({Op::Read, AdspBandwidth::entries[i].address, 0});
+                if (rc != Result::Ok) return abortAttempt(rc);
+                auto &pair = out.raw[i];
+                if (!pass) pair.first = response;
+                else {
+                    pair.second = response;
+                    if (pair.first != pair.second) out.changed |= 1u << i;
+                }
+                ++out.completed;
+            }
+        }
+        return release(out.changed ? Result::Unknown : Result::Ok);
     }
 
     Result activate(const Resource &cx, const Resource &mx, const Resource &xo) {

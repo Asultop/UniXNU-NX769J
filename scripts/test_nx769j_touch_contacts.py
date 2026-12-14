@@ -124,6 +124,15 @@ int main()
 
 class GoodixContactsTest(unittest.TestCase):
     @unittest.skipUnless(CXX, 'C++ compiler required')
+    def test_shared_rail_transaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / 'vote.exe'
+            source = ROOT / 'package/touch/tests/GoodixVote.cpp'
+            subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source),
+                            '-o', str(program)], check=True, timeout=30)
+            subprocess.run([str(program)], check=True, timeout=5)
+
+    @unittest.skipUnless(CXX, 'C++ compiler required')
     def test_contact_lifetime(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = Path(tmp) / 'contacts.cpp'

@@ -11,7 +11,7 @@
 #include "GoodixBus.h"
 #include "../battery/adsp/CmdDb.h"
 #ifdef NX769J_HID_27
-#include "../battery/adsp/Drv2.h"
+#include "GoodixVote.h"
 #endif
 #include <mach/vm_prot.h>
 
@@ -28,10 +28,13 @@ namespace nx769j_touch {
 namespace {
 constexpr uint64_t kTlmm = 0xf100000, kTlmmSize = 0xb0000;
 constexpr uint64_t kRscDrv2 = 0x17a20000, kRscSize = 0x10000;   // apps_rsc drv-2 (HLOS)
+constexpr unsigned kVrmSlave = 4;
+#ifndef NX769J_HID_27
 constexpr uint32_t kTcsOffset = 0xd00;                          // qcom,tcs-offset
 constexpr unsigned kActiveTcs = 3;                              // tcs-config: ACTIVE 3 first, so TCS 0..2
+constexpr unsigned kLdoMillivolts = 3200, kLdoModeHpm = 7;
+#endif
 constexpr unsigned kMiso = 48, kMosi = 49, kClk = 50, kCs = 51, kIoSupply = 28, kReset = 161, kIrq = 162;
-constexpr unsigned kLdoMillivolts = 3200, kLdoModeHpm = 7, kVrmSlave = 4;   // cmd-db.c: ARC 3, VRM 4, BCM 5
 
 volatile uint32_t *gTlmm;
 
@@ -78,6 +81,34 @@ uint32_t cmd_db_ldob14()
 	return resource.address;
 }
 
+#ifdef NX769J_HID_27
+struct VoteBus {
+	volatile uint32_t *drv;
+	uint32_t read(unsigned off) const
+	{
+		const uint32_t value = rd(drv, off);
+		__asm__ volatile("dmb oshld" ::: "memory");
+		return value;
+	}
+	void write(unsigned off, uint32_t value) const { wr(drv, off, value); }
+	void delay(unsigned us) const { IODelay(us); }
+};
+
+bool rpmh_vote_ldo(uint32_t res)
+{
+	VoteBus bus{map(kRscDrv2, kRscSize)};
+	if (!bus.drv) return false;
+	GoodixVote<VoteBus> vote(bus, nx769j_power::appsDrv2);
+	const bool ok = vote.run(res);
+	if (vote.slot < 3) {
+		line("rpmh: L14B tcs %u %u us cmd %x %x %x -> %s", vote.slot, vote.waited,
+		    vote.status[0], vote.status[1], vote.status[2], ok ? "ok" : "FAIL");
+	} else {
+		line("rsc: DRV2 unavailable, no vote");
+	}
+	return ok;
+}
+#else
 // apps RSC DRV2 register layout (rpmh-rsc.c): v3 moved the per-TCS registers.
 struct RscRegs {
 	uint32_t tcs_stride, cmd_stride, irq_en, irq_stat, irq_clr, control, status, cmd_enable, msgid, addr, data, cmd_status;
@@ -141,6 +172,7 @@ bool rpmh_vote_ldo(uint32_t res)
 	line("rpmh: L14B tcs %u %u us cmd %x %x %x -> %s", t, waited, s0, s1, s2, ok ? "ok" : "FAIL");
 	return ok;
 }
+#endif
 } // namespace
 
 uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
@@ -187,16 +219,7 @@ void chip_reset_pulse()
 bool avdd_on()
 {
 	uint32_t res = cmd_db_ldob14();
-#ifdef NX769J_HID_27
-	using namespace nx769j_power;
-	if (!res || !appsDrv2.acquire(Drv2::Touch)) return false;
-	const bool ok = rpmh_vote_ldo(res);
-	// An unconfirmed LDO command must never be recycled by the DSP worker.
-	if (ok) appsDrv2.release(Drv2::Touch);
-	return ok;
-#else
 	return res && rpmh_vote_ldo(res);
-#endif
 }
 
 void spi_read(uint32_t addr, uint8_t *buf, size_t len)

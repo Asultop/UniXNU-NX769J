@@ -301,7 +301,7 @@ kernel_args = [
   # Inspect SMMU ownership only after a guarded CX request and a private GMU table walk.
   "nx769j-fb=1", "nx769j-epss=1", "nx769j-pon-log=1", "nx769j-adsp-ro=1", "nx769j-gpu-cx=1",
   "nx769j-modem-ro=1", "nx769j-split-ro=1", "nx769j-adsp-stage=1", "nx769j-aop-link=1",
-  "nx769j-smp2p=1", "nx769j-adsp-proxy=1",
+  "nx769j-smp2p=1", "nx769j-adsp-proxy=1", "nx769j-bcm-ro=1",
   "nx769j-bcl=1", "nx769j-qbg-ro=1", "nx769j-scpq-ro=1", "nx769j-gmu-plan=1",
   # XNU 12377 DEVELOPMENT. Skip only preemption and IRQ timing on this profile.
   # Retain watchdogs, assertions, page checks and thermal sampling.

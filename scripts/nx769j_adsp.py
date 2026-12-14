@@ -61,6 +61,33 @@ def check_handoff(blob):
             'Unexpected PMIC GLINK endpoint')
 
 
+def check_bandwidth(nodes, dsp):
+    """Resolve the Pineapple LPASS and crypto paths to the Apps BCM voter."""
+    voter = nodes.get('/soc/rsc@17a00000/drv@2/bcm_voter', {})
+    hlos = voter.get('phandle', b'')
+    require(voter.get('compatible') == b'qcom,bcm-voter\0' and len(hlos) == 4 and
+            hlos not in (bytes(4), b'\xff' * 4) and
+            not {'qcom,no-amc', 'qcom,crm-name', 'qcom,tcs-wait'}.intersection(voter),
+            'Unexpected Apps BCM voter')
+    endpoints = {}
+    for name in ('lpass_lpicx_noc', 'lpass_lpiaon_noc', 'lpass_ag_noc', 'aggre2_noc',
+                 'system_noc', 'gem_noc', 'mc_virt'):
+        providers = [n for n in nodes.values() if n.get('compatible') == f'qcom,pineapple-{name}\0'.encode()]
+        require(len(providers) == 1, f'Expected one {name} provider')
+        node = providers[0]
+        require(node.get('#interconnect-cells') == struct.pack('>I', 1) and
+                node.get('qcom,bcm-voter-names', b'').startswith(b'hlos\0') and
+                node.get('qcom,bcm-voters', b'')[:4] == hlos, f'Unexpected HLOS voter for {name}')
+        if name in ('lpass_lpicx_noc', 'aggre2_noc', 'mc_virt'):
+            handle = node.get('phandle', b'')
+            require(len(handle) == 4 and handle not in (bytes(4), b'\xff' * 4, hlos) and
+                    handle not in endpoints.values(), f'Unexpected {name} phandle')
+            endpoints[name] = handle
+    ebi = endpoints['mc_virt'] + struct.pack('>I', 0x200)
+    require(dsp.get('interconnects') == endpoints['lpass_lpicx_noc'] + struct.pack('>I', 0x2b) + ebi +
+            endpoints['aggre2_noc'] + struct.pack('>I', 0x29) + ebi, 'Unexpected ADSP DDR paths')
+
+
 def check_power(nodes, dsp, ipcc):
     """Follow the actual ABL phandles. Their numbers can vary across DTBs."""
     def linked(node, prop, target, args=b''):
@@ -100,6 +127,7 @@ def check_power(nodes, dsp, ipcc):
             rsc.get('reg') == struct.pack('>6I', 0x17a00000, 65536, 0x17a10000, 65536, 0x17a20000, 65536) and
             nodes.get(drv, {}).get('qcom,drv-id') == struct.pack('>I', 2) and
             nodes.get(drv, {}).get('qcom,tcs-offset') == struct.pack('>I', 0xd00), 'Unexpected apps RSC DRV2')
+    check_bandwidth(nodes, dsp)
     clock = nodes.get(drv + '/clock-controller', {})
     require(clock.get('compatible') == b'qcom,pineapple-rpmh-clk\0' and dsp.get('clock-names') == b'xo\0' and
             linked(dsp, 'clocks', clock, bytes(4)), 'Unexpected ADSP XO clock')

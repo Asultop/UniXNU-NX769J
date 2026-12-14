@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
-from nx769j_adsp import check_service, check_split
+import fdt
+from nx769j_adsp import check_bandwidth, check_service, check_split
 from nx769j_cdc_boot import ObserverText
 
 
@@ -70,6 +71,28 @@ class AdspTests(unittest.TestCase):
                 offset = (0xc0 + peer + 7) & ~7
                 self.assertEqual((offset, size - offset), (0x128, 728))
 
+    @unittest.skipUnless(os.getenv('NX769J_FIRMWARE'), 'NX769J firmware directory required')
+    def test_bcm_firmware_and_paths(self):
+        for directory, offsets in [('Official/9008', (0x8b5cac, 0x944ad2, 0x9d45ef, 0xa624a5)),
+                                   ('HyperOS4/Firmware/Firmware', (0x8d1cac, 0x960abc, 0x9f05c3, 0xa7e46d))]:
+            base = Path(os.environ['NX769J_FIRMWARE']) / directory
+            # 31 records and their complete 8-byte auxiliary data in the two AOP images.
+            self.assertEqual(hashlib.sha256((base / 'aop.img').read_bytes()[0x1eba0:0x1ef80]).hexdigest(),
+                             '04ee0653e7491c2c2be4f0ef5b6e713f7039b5079612cf9420e09b1903096000')
+            vendor = (base / 'vendor_boot.img').read_bytes()
+            for off in offsets:
+                with self.subTest(directory=directory, offset=off):
+                    size = struct.unpack_from('>I', vendor, off + 4)[0]
+                    nodes = dict(fdt.walk(vendor[off:off+size]))
+                    dsp = nodes['/soc/remoteproc-adsp@03000000']
+                    check_bandwidth(nodes, dsp)
+                    links = dsp['interconnects']
+                    with self.assertRaisesRegex(ValueError, 'DDR paths'):
+                        check_bandwidth(nodes, dict(dsp, interconnects=links[16:] + links[:16]))
+                    nodes['/soc/interconnect@1680000']['qcom,bcm-voters'] = bytes(4)
+                    with self.assertRaisesRegex(ValueError, 'HLOS voter'):
+                        check_bandwidth(nodes, dsp)
+
     def test_fragmented_cdc(self):
         probe = ObserverText()
         raw = (b'NX769J ADSP smem rc=0 reads=81 last=0x19f010 items=0xc valid=0xc slave=0 state=0x0\n'
@@ -86,6 +109,9 @@ class AdspTests(unittest.TestCase):
                b'NX769J ADSP master rc=0 lock=0,1,0 bell=1 expected=0x1a3070\n'
                b'NX769J ADSP grant valid=1 ram=8c0004000,80000000 mdt64=1,1\n'
                b'NX769J ADSP votes rc=0 cx=0 mx=0 xo=3 held=0\n'
+               b'NX769J ADSP bcm rc=0 match=8 complete=16 changed=0 held=0 last=50068 status=10101 resp=0 reads=2968\n'
+               b'NX769J ADSP bcm id=0 name=LP0 address=50050 path=1 raw=0,0 paired=1\n'
+               b'NX769J ADSP bcm id=7 name=ACV address=50068 path=3 raw=1,2 paired=1\n'
                b'NX769J ADSP support api=0,1 dtb=0,1 dsp=0,1 submitted=0\n'
                b'NX769J ADSP load on=1 rc=0 phase=2 polls=2 kicks=1 pending=0\n'
                b'NX769J ADSP rails deferred supply=0\n'

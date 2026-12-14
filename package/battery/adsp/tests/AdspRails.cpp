@@ -33,6 +33,7 @@ struct Bus {
     bool granted = true, leased = false, lost = false, readOnly = false;
     unsigned acquires = 0, releases = 0, reads = 0, writes = 0, delays = 0, acks = 0, responses = 0;
     unsigned stall = 0, finishAfter = 0, loseAt = 0, loseRead = 0, loseDelay = 0;
+    unsigned flipAt = 0;
     unsigned dropAt = 0, addIrqAt = 0, badAt = 0;
     uint32_t badStatus = 0;
     Rails *reenter = nullptr;
@@ -78,7 +79,10 @@ struct Bus {
         auto &r = *this;
         assert(!history.empty() && r[Ctl] == trigger && r[En] == 1);
         const Transfer &t = history.back();
-        if (t.msg == readMsg) r[Resp] = value(t.addr);
+        if ((t.addr >> 16) == 5) {
+            assert(t.msg == readMsg && readOnly);
+            r[Resp] = (0x60000000u | t.addr) ^ unsigned(flipAt == history.size());
+        } else if (t.msg == readMsg) r[Resp] = value(t.addr);
         else value(t.addr) = t.value;
         r[Idle] = 1;
         r[Status] = history.size() == badAt ? badStatus : (history.size() % 2 ? 0x10100 : 0x10101);
@@ -213,6 +217,76 @@ void snapshotAndRefresh() {
     b.check(9, writeMsg, xo, 2);
     assert(b.history.size() == 10 && same(b.live, {4, 4, 2}));
     b.restored(0xc3);
+}
+
+void bandwidth() {
+    // Independent values in AOP record order. LP0 and CE0 occur after the
+    // shared branches in CMD-DB, and come first in the transmitted survey.
+    constexpr unsigned sequence[] = {0x50050, 0x50034, 0x5001c, 0x50010, 0x50008, 0x50004, 0x50000, 0x50068};
+    constexpr uint32_t names[] = {0x30434d, 0x304853, 0x314853, 0x304e53, 0x334e53, 0x304543, 0x30504c, 0x564341};
+    constexpr unsigned addr[] = {0, 4, 8, 16, 28, 52, 80, 104};
+    constexpr unsigned unit[] = {4200000, 4200000, 4200000, 530000, 530000, 7935, 2400000, 1};
+    constexpr unsigned geom[] = {16, 0x10040, 0x10040, 0x30010, 0x30008, 0x60008, 0xa0040, 0xc0000};
+    static uint32_t words[CmdDbSize / 4]{};
+    words[1] = 0x0c0330db;
+    words[2] = 5;
+    words[3] = (8u << 16) | 192;
+    auto row = words + 144 / 4;
+    auto data = row + 48;
+    for (unsigned i = 0; i < 8; ++i) {
+        row[6*i] = names[i];
+        row[6*i+4] = 0x50000 + addr[i];
+        row[6*i+5] = (i << 19) | 8;
+        data[2*i] = unit[i];
+        data[2*i+1] = geom[i];
+    }
+    AdspBandwidth sample{};
+    for (unsigned flip = 8; flip <= 16; ++flip) {
+        Bus b;
+        Rails rails(b);
+        b.readOnly = true;
+        b.flipAt = flip == 8 ? 0 : flip;
+        CmdDb db{words, 0};
+        assert(rails.bandwidth(db, sample) == (flip == 8 ? Result::Ok : Result::Unknown));
+        assert(sample.matched == 8 && sample.completed == 16 && sample.changed == (flip == 8 ? 0 : 1u << (flip-9)));
+        assert(!rails.held() && b.acquires == 1 && b.releases == 1 && b.responses == 16 && b.history.size() == 16);
+        for (unsigned j = 0; j < 16; ++j) {
+            const unsigned a = sequence[j % 8];
+            assert(b.history[j].msg == readMsg && b.history[j].addr == a);
+            const auto pair = sample.raw[j % 8];
+            assert((j < 8 ? pair.first : pair.second) == ((0x60000000u | a) ^ unsigned(j+1 == b.flipAt)));
+        }
+        b.restored();
+    }
+    for (unsigned i = 1; i <= 16; ++i) {
+        Bus b;
+        Rails rails(b);
+        b.readOnly = true;
+        b.stall = i;
+        CmdDb db{words, 0};
+        assert(rails.bandwidth(db, sample) == Result::TimedOut && rails.held() && sample.completed == i-1);
+        assert(b.history.size() == i && b.acks == i-1 && !b.releases);
+        b.complete();
+        assert(rails.rollback() == Result::Ok && b.acks == i && b.releases == 1);
+        b.restored();
+    }
+    Bus b;
+    Rails rails(b);
+    for (auto at : {row, row+4, row+5, data, data+1, data+15, row+47}) {
+        *at ^= 1;
+        CmdDb db{words, 0};
+        assert(rails.bandwidth(db, sample) == Result::Invalid && !b.acquires && !sample.completed);
+        *at ^= 1;
+    }
+    data[1] |= 1u << 24;
+    CmdDb db{words, 0};
+    assert(rails.bandwidth(db, sample) == Result::Invalid && !b.acquires);
+    data[1] &= 0xffffff;
+    row[6] = row[0];
+    assert(rails.bandwidth(db, sample) == Result::Invalid && !b.acquires);
+    row[6] = names[1];
+    db.reads = 8192;
+    assert(rails.bandwidth(db, sample) == Result::Invalid && !b.acquires);
 }
 
 void guards() {
@@ -413,6 +487,7 @@ void ownershipLoss() {
 int main() {
     allPriors();
     snapshotAndRefresh();
+    bandwidth();
     guards();
     delayedCommands();
     cleanupFailures();

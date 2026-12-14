@@ -310,6 +310,13 @@ class DiagnosticTests(unittest.TestCase):
         ready = (smem + monitored + b'nx769j-adsp-proxy\0NX769J ADSP grant valid=\0NX769J ADSP votes rc=\0'
                  b'NX769J ADSP support api=\0NX769J ADSP load on=\0NX769J ADSP rails ')
         boot.check_early_console(ready, paired, power_chain + proxy, root)
+        bcm = ['nx769j-bcm-ro=1']
+        routed = ready + b'nx769j-bcm-ro\0NX769J ADSP bcm rc=\0NX769J ADSP bcm id=\0'
+        boot.check_early_console(routed, paired, power_chain + proxy + bcm, root)
+        for img, switches in ((ready, proxy + bcm), (routed, bcm), (routed, proxy + bcm * 2),
+                              (routed, proxy + ['nx769j-bcm-ro=0'])):
+            with self.assertRaisesRegex(ValueError, 'BCM'):
+                boot.check_early_console(img, paired, power_chain + switches, root)
         for img, switches in ((smem + monitored, power_chain), (ready, power_chain + proxy),
                           (ready, power_chain[:-1]), (ready, power_chain + ['outside-unused-pil=1']),
                           (ready, [a for a in power_chain if a not in master])):

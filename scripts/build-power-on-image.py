@@ -389,6 +389,11 @@ def check_early_console(kernel, loader, arguments, root=None):
     aop = [a for a in arguments if a.partition('=')[0] == 'nx769j-aop-link']
     smp2p = [a for a in arguments if a.partition('=')[0] == 'nx769j-smp2p']
     proxy = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-proxy']
+    bcm = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcm-ro']
+    if bcm:
+        require(bcm == ['nx769j-bcm-ro=1'] and proxy == ['nx769j-adsp-proxy=1'] and
+                all(marker in kernel for marker in (b'nx769j-bcm-ro\0', b'NX769J ADSP bcm rc=', b'NX769J ADSP bcm id=')),
+                'BCM readback requires the supervised ADSP proxy and both result markers')
     if proxy:
         require(proxy == ['nx769j-adsp-proxy=1'] and smp2p == ['nx769j-smp2p=1'] and
                 bcl == ['nx769j-bcl=1'] and not any(a.partition('=')[0] == 'outside-unused-pil' for a in arguments) and

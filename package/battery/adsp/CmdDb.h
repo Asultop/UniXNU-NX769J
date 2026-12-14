@@ -13,6 +13,12 @@ struct Resource {
     uint16_t levels[16];
 };
 
+struct BcmAux {
+    uint32_t unit;
+    uint16_t width;
+    uint8_t vcd;
+};
+
 struct CmdDb {
     const volatile uint32_t *base;
     unsigned reads;
@@ -23,7 +29,9 @@ struct CmdDb {
         v = base[off / 4];
         return true;
     }
-    bool find(const char (&name)[9], unsigned slave, Resource &out) {
+    bool find(const char (&name)[9], unsigned slave, Resource &out, BcmAux *bcm = nullptr) {
+        if (bcm && slave != 5) return false;
+        BcmAux metadata{};
         uint32_t key[2] = {}, magic;
         for (unsigned i = 0; i < 8; ++i)
             key[i / 4] |= uint32_t(uint8_t(name[i])) << (8 * (i % 4));
@@ -42,6 +50,15 @@ struct CmdDb {
                 if (lo != key[0] || hi != key[1]) continue;
                 if (result.address || (a & 0xffff) != slave || !word(off + 16, result.address) ||
                     !result.address || ((result.address >> 16) & 7) != slave) return false;
+                if (bcm) {
+                    uint32_t descriptor, geometry;
+                    if (!word(off + 20, descriptor) || (descriptor & 0xffff) != 8) return false;
+                    const unsigned at = data + (descriptor >> 16);
+                    if (at > CmdDbSize - 8 || !word(at, metadata.unit) ||
+                        !word(at + 4, geometry) || (geometry >> 24)) return false;
+                    metadata.width = uint16_t(geometry);
+                    metadata.vcd = uint8_t(geometry >> 16);
+                }
                 // Only ARC resources use a list of little-endian voltage levels.
                 if (slave != 3) continue;
                 uint32_t aux;
@@ -60,6 +77,7 @@ struct CmdDb {
             }
         }
         if (!result.address) return false;
+        if (bcm) *bcm = metadata;
         out = result;
         return true;
     }

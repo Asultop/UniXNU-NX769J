@@ -164,13 +164,13 @@ keeps an uncertain transfer intact and drops votes to zero at handover.
 Sheng `AdspProbe.cpp` sends CX and MX and can report success after missing
 the IRQ. Neither policy establishes the previous AP requests on NX769J.
 
-[GoodixBus.cpp](../package/touch/GoodixBus.cpp) scans all active slots for
-L14B. It leaves mode, trigger and the IRQ enable bit behind and can clear
-an unconfirmed transfer on timeout. Give Goodix and ADSP one shared DRV2
-owner, or enforce non-overlap through final recovery. Require a fresh IRQ,
-idle and completed commands before cleanup. Restore the saved IRQ bit and
-slot fields. An idle disabled sibling with a retained trigger can coexist
-with TCS1. A retained trigger on TCS1 blocks this adapter.
+The D94AP [Goodix bus](../package/touch/GoodixBus.cpp) now uses the
+[shared DRV2 voter](../package/touch/GoodixVote.h). It retains L14B at
+3.2 V in HPM. The voter selects an idle active slot with no retained trigger,
+saves its commands and waits for a fresh interrupt, idle state and all three
+completions. It restores the command words, wait, control and original IRQ
+bit before releasing ownership. A failed transfer keeps the reservation.
+Other profiles retain the previous bus implementation.
 
 Run the [host test](../package/battery/adsp/tests/AdspRails.cpp) from the
 checkout with the scratch directory present.

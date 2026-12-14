@@ -19,6 +19,7 @@ namespace {
 using namespace nx769j_power;
 BootGrant grant{};
 volatile uint32_t *base;
+const volatile uint32_t *commandDb;
 Resource cx{}, mx{}, xo{};
 unsigned pairVerified;
 struct AopBus {
@@ -113,6 +114,22 @@ static void proxyPass() {
            unsigned(read), prior.cx, prior.mx, prior.xo, unsigned(rails.held()), rsc.triggers,
            rsc.command, rsc.status, rsc.response);
     if (read != AdspRailResult::Ok || !Smp2pBoot<AopBus>::published(bus, base)) return;
+    uint32_t opt = 0;
+    if (PE_parse_boot_argn("nx769j-bcm-ro", &opt, sizeof(opt)) && opt == 1) {
+        CmdDb db{commandDb, 0};
+        AdspBandwidth sample{};
+        const auto rc = rails.bandwidth(db, sample);
+        printf("NX769J ADSP bcm rc=%u match=%u complete=%u changed=%x held=%u last=%x status=%x resp=%x reads=%u\n",
+               unsigned(rc), sample.matched, sample.completed, sample.changed, unsigned(rails.held()),
+               rsc.command, rsc.status, rsc.response, db.reads);
+        for (unsigned i = 0; i < AdspBandwidth::Count && i < sample.completed; ++i) {
+            const auto &e = AdspBandwidth::entries[i];
+            printf("NX769J ADSP bcm id=%u name=%s address=%x path=%u raw=%x,%x paired=%u\n", i,
+                   e.name, e.address, unsigned(e.paths), sample.raw[i].first, sample.raw[i].second,
+                   unsigned(i + AdspBandwidth::Count < sample.completed));
+        }
+        if (rc != AdspRailResult::Ok || rails.held() || !Smp2pBoot<AopBus>::published(bus, base)) return;
+    }
     probePas();
     if (!Smp2pBoot<AopBus>::published(bus, base)) return;
     AdspLoadState load{};
@@ -252,6 +269,7 @@ extern "C" void nx769j_adsp_survey(void) {
         printf("NX769J BAT boot rc=0 reads=%u mv=%d,%d,%d soc=%d,%d,%d\n", global.reads,
                battery.mv[0], battery.mv[1], battery.mv[2], battery.soc[0], battery.soc[1], battery.soc[2]);
     auto db = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(CmdDbBase, CmdDbSize, VM_PROT_READ));
+    commandDb = db;
     CmdDb words = {db, 0};
     const bool ok = words.find("lcx.lvl\0", 3, cx) && words.find("lmx.lvl\0", 3, mx) &&
                     words.find("xo.lvl\0\0", 3, xo);
