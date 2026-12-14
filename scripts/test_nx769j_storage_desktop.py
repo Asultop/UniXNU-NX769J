@@ -1,14 +1,67 @@
 """Host checks for the volatile iOS 27 SpringBoard fixture."""
 from pathlib import Path
 import runpy
+import struct
 import tempfile
+import zlib
 import unittest
 from unittest.mock import Mock, patch
 
 seed = runpy.run_path(str(Path(__file__).with_name('build-nx769j-storage-desktop.py')))
 
 
+def pixel(alpha=True):
+    def chunk(tag, body):
+        return struct.pack('>I', len(body)) + tag + body + struct.pack('>I', zlib.crc32(tag + body))
+    header = struct.pack('>IIBBBBB', 1, 1, 8, 6 if alpha else 2, 0, 0, 0)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+            chunk(b'IDAT', zlib.compress(bytes(5 if alpha else 4))) + chunk(b'IEND', b''))
+
+
 class DesktopSeedTest(unittest.TestCase):
+    def test_reject_truncation_bad_crc_and_missing_alpha(self):
+        png = pixel()
+        for bad in (png[:33], png[:-1], png[:44] + bytes([png[44] ^ 1]) + png[45:], pixel(False)):
+            with self.subTest(size=len(bad)), self.assertRaises(ValueError):
+                seed['check_png'](bad, floating=True)
+        seed['check_png'](pixel(False), floating=False)
+
+    def test_caml_requires_an_exact_sibling_for_every_image(self):
+        layer = Path('x.ca')
+        for src in ('../Blue.png', 'Absent.png', 'assets/Blue.HEIC'):
+            files = {layer / 'Blue.png': pixel(),
+                     layer / 'main.caml': f'<caml><contents src="{src}"/></caml>'.encode()}
+            with self.subTest(src=src), self.assertRaises(ValueError):
+                seed['check_layers'](files)
+
+    def test_reject_incomplete_wallpaper_before_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'main.caml').write_bytes(b'not a complete phone collection')
+            with self.assertRaisesRegex(ValueError, 'D94AP 7565'):
+                seed['wallpaper_overlay'](root, root)
+
+    def test_phone_caml_references_and_deduplication(self):
+        layers = [Path(f'{width}.wallpaper/7565.iOS_17_Floating-{width}.ca') for width in (393, 440)]
+        files = {}
+        for layer in layers:
+            caml = []
+            for i in range(13):
+                files[layer / 'assets' / f'Blue {i}.HEIC'] = bytes([i])
+                caml.append(f'<value relativePath="/assets/Blue%20{i}.HEIC" src="assets/Blue%20{i}.HEIC"/>')
+            files[layer / 'main.caml'] = ('<caml>' + ''.join(caml) + '</caml>').encode()
+
+        def convert(args, **kwargs):
+            Path(args[-1]).write_bytes(pixel())
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(seed['wallpaper_overlay'].__globals__,
+                wallpaper_files=lambda root: files), patch('subprocess.run', side_effect=convert) as sips:
+            result = seed['wallpaper_overlay'](None, Path(tmp))
+            self.assertEqual(sips.call_count, 13)
+            for layer in layers:
+                self.assertIn(b'relativePath="/Blue-0.png" src="Blue-0.png"', result[layer / 'main.caml'])
+                self.assertIn(layer / 'Blue-12.png', result)
+
     def test_reject_unknown_input_and_existing_output_before_attach(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

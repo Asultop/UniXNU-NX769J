@@ -16,7 +16,8 @@ from nx769j_cdc_watchdog import HostWatchdog
 from nx769j_console_port import BUILDS, CDC, EdlHandshake, console_build, is_console
 
 EDL = (0x05C6, 0x9008)
-RETURN_BUDGET = 25  # 15 s after the last FEED plus USB enumeration.
+RETURN_BUDGET = 25  # Capture reserve for the lease, independent of EDL observation.
+EDL_OBSERVATION_WINDOW = 60  # Allow Windows to enumerate after a lost CDC attachment.
 XNU_MARKERS = {build: f'NX769J XNU {build} kernel_bootstrap_thread irqs on'.encode('ascii') for build in BUILDS}
 XNU_MARKER = XNU_MARKERS['20F66']
 
@@ -33,27 +34,82 @@ def usb_path(port):
     return (port.location or '').split(':', 1)[0]
 
 
-def watchdog_return(cable, started, deadline, *, unfed=False, requested=None):
-    # CPU1 arms the first lease before enumeration. The host can only time
-    # from CDC open, so a late attachment cannot verify that full interval.
+def observation_times(*, last_ack=None, link_loss=None, go=None, fresh_edl=None):
+    def stamp(value):
+        return 'unknown' if value is None else f'{value:.6f}'
+    return ' '.join(f'{name}_monotonic={stamp(value)}' for name, value in
+                    (('last_ack', last_ack), ('link_loss', link_loss), ('go', go), ('fresh_edl', fresh_edl)))
+
+
+def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
+                    link_loss=None, timing_known=True, absent_at=None):
+    # Same-path recovery and lease timing are separate evidence. Serial-open
+    # admission establishes an EDL-absent baseline on this physical USB path.
+    # First observation is an upper bound on arrival, never the reset instant.
     lease, event, minimum = (45, 'CDC open without FEED', 40) if unfed else (15, 'last ACK', 14)
+    last_ack = None if unfed else started
+    report('EDL observation started ' + observation_times(last_ack=last_ack, link_loss=link_loss,
+                                                         go=requested) + f' deadline_monotonic={deadline:.6f}')
+    vacant = False
+    new_cdc = None
     while time.monotonic() < deadline:
-        plugs = [p for p in usb_ports() if usb_path(p) == cable]
+        try:
+            plugs = [p for p in usb_ports() if usb_path(p) == cable]
+        except OSError as error:
+            report(f'USB enumeration unavailable: {error}')
+            time.sleep(0.1)
+            continue
+        # A reset can start a new 24A446 boot instead of entering EDL.
+        # Wait once for that boot's 45 s lease without opening or feeding it.
+        # A stale COM name (no observed gap) is not a new attachment.
+        if not plugs:
+            vacant = True
+        elif vacant and new_cdc is None and len(plugs) == 1 and (plugs[0].vid, plugs[0].pid) == CDC:
+            if console_build(plugs[0]) == '24A446':
+                new_cdc = time.monotonic()
+                deadline = max(deadline, new_cdc + 55)
+                report(f'New 24A446 CDC on USB {cable} at monotonic={new_cdc:.6f}; '
+                       f'not EDL. Observing without FEED until monotonic={deadline:.6f}.')
         if len(plugs) == 1 and (plugs[0].vid, plugs[0].pid) == EDL:
-            if started is None:
-                report(f'{plugs[0].device} 05c6:9008 on USB {cable} after CDC loss. Lease timing unknown.')
-                return False
             now = time.monotonic()
+            report('EDL observation ' + observation_times(last_ack=last_ack, link_loss=link_loss,
+                                                         go=requested, fresh_edl=now))
+            if absent_at is None or now < absent_at:
+                report(f'{plugs[0].device} 05c6:9008 on USB {cable}; freshness is unverified.')
+                return False
+            report(f'Physical same-path recovery observed: {plugs[0].device} 05c6:9008 on USB {cable} '
+                   f'after CDC loss; EDL absent at monotonic={absent_at:.6f}.')
+            if new_cdc is not None:
+                report(f'EDL appeared {now - new_cdc:.3f}s after another CDC attachment. '
+                       'Not a direct return from the captured boot.')
+                return False
+            if not timing_known or started is None:
+                report('Lease timing unknown. Physical recovery does not verify watchdog causality.')
+                return False
+            # GO deliberately returns *before* the feeding lease expires.
+            # Only apply the lease window when no GO could have been sent.
+            if requested is not None:
+                after_go = now - requested
+                report(f'{plugs[0].device} 05c6:9008 on USB {cable}, {after_go:.3f}s after CDC-EDL GO.')
+                if (started <= requested <= now and after_go <= RETURN_BUDGET and
+                        (link_loss is None or requested <= link_loss <= now)):
+                    report('CDC-EDL requested return observed; watchdog causality is unproven.')
+                    return True
+                report('CDC-EDL causal timing is unverified.')
+                return False
             elapsed = now - started
-            if requested is not None and elapsed < minimum:
-                report(f'{plugs[0].device} 05c6:9008 on USB {cable}, {now - requested:.3f}s after CDC-EDL GO.')
-                return True
+            if link_loss is not None and not minimum <= link_loss - started <= elapsed:
+                report('CDC link-loss timing is outside the watchdog lease window; causal timing is unknown.')
+                return False
             report(f'{plugs[0].device} 05c6:9008 on USB {cable}, {elapsed:.3f}s after {event}.')
             if minimum <= elapsed <= lease + 10:
+                report('Lease-timed same-path EDL return verified. USB enumeration cannot independently identify reset cause.')
                 return True
-            report(f'Outside the expected {lease} s lease and USB enumeration interval.')
+            report(f'Outside the expected {lease} s lease and USB enumeration interval. '
+                   'Physical recovery alone cannot verify watchdog return.')
             return False
         time.sleep(0.1)
+    report('EDL observation timed out ' + observation_times(last_ack=last_ack, link_loss=link_loss, go=requested))
     report(f'No fresh 05c6:9008 at USB {cable} before timeout.')
     return False
 
@@ -96,6 +152,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     deadline = time.monotonic() + seconds
     report('Waiting for USB serial function %04x:%04x' % identity)
     open_error = None
+    edl_absent_at = None
     # Reserve the return interval even if Windows enumerates CDC late.
     feed_until = deadline - RETURN_BUDGET if until_fault else deadline
     while time.monotonic() < feed_until:
@@ -112,6 +169,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                 cable = usb_path(matches[0])
                 if not cable or any(usb_path(p) == cable and (p.vid, p.pid) == EDL for p in ports):
                     raise ValueError('Expected one identifiable CDC path without an existing EDL function')
+                edl_absent_at = time.monotonic()
             port = matches[0].device
             # serialwin32 applies the initial DTR state before purging RX.
             # Keep the board's bulk IN queue gated until open() has finished.
@@ -148,6 +206,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     temperature_deadline = opened_at + 35
     last_rx = None
     link_failed = False
+    link_loss_at = go_at = None
+    go_uncertain = False
     keep = max(map(len, markers)) - 1
     found_marker = False
     found_handoff = False
@@ -164,9 +224,15 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     wd.tick()
                 data = reader.read(min(max(reader.in_waiting, 1), 16384))
             except OSError as error:
+                link_loss_at = time.monotonic()
+                report(f'CDC observation ended: {error}. ' + observation_times(
+                    last_ack=wd.last_ack if wd else None, link_loss=link_loss_at, go=go_at))
                 if stopped:
                     report(f'{port} stopped responding. Checking for 9008.')
                     break
+                if wd and (wd.write_uncertain or wd.pending):
+                    report(f'Unconfirmed FEED attempt_monotonic={wd.last_feed_attempt:.6f} '
+                           f'write_uncertain={int(wd.write_uncertain)}. Not retrying.')
                 report(f'{port} read/write failed: {error}')
                 link_failed = bool(wd)
                 break
@@ -228,15 +294,24 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                       ((ui_failure or normal_return) and now - wd.last_ack >= 2.0)):
                     try:
                         if request.poll(data):
-                            report('CDC-EDL GO sent. Waiting for fresh 9008.')
+                            go_at = request.sent
+                            report('CDC-EDL GO sent. Waiting for fresh 9008. ' + observation_times(
+                                last_ack=wd.last_ack, go=go_at))
                     except OSError as error:
-                        report(f'CDC-EDL failed: {error}. Waiting for the watchdog.')
+                        go_at = request.go_attempt
+                        report(f'CDC-EDL failed: {error}. Waiting for the watchdog. ' +
+                               observation_times(last_ack=wd.last_ack, link_loss=link_loss_at, go=go_at))
+                        # A short/failed GO can have reached the device. Do not
+                        # retry writes or claim a watchdog-only reset afterward.
+                        go_uncertain = go_at is not None
                         request = None
             if wd:
                 try:
                     wd.observe(data)
                 except TimeoutError as error:
-                    report(str(error))
+                    link_loss_at = time.monotonic()
+                    report(str(error) + ' ' + observation_times(last_ack=wd.last_ack,
+                                                               link_loss=link_loss_at, go=go_at))
                     link_failed = True
                     break
                 if verify_return and not stopped and wd.count and not wd.pending:
@@ -261,16 +336,22 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     failure = panic.reason() or (observer and observer.failure) or ui_failure
     if failure:
         report('Boot failed: ' + failure)
-    if verify_unfed and (not found_handoff or not watchdog_return(cable, opened_at, deadline, unfed=True)):
+    # Observe recovery once, even when capture or the last exchange failed.
+    # Windows can enumerate 9008 after the capture deadline. This read-only
+    # window never extends feeding, reopens CDC, or retries a failed write.
+    return_verified = False
+    if verify_unfed or verify_return:
+        observation_deadline = time.monotonic() + EDL_OBSERVATION_WINDOW
+        timing_known = (not link_failed and not go_uncertain and
+                        (not wd or (not wd.pending and not wd.write_uncertain)))
+        return_verified = watchdog_return(
+            cable, opened_at if verify_unfed else wd.last_ack, observation_deadline,
+            unfed=verify_unfed, requested=go_at, link_loss=link_loss_at,
+            timing_known=timing_known, absent_at=edl_absent_at)
+    if verify_unfed and (not found_handoff or not return_verified):
         report('Unfed boot lease was not verified.')
         return 1
-    if until_fault and link_failed:
-        # A lost ACK leaves the last accepted FEED unknown. Check the path
-        # while leaving the watchdog timing and boot checks failed.
-        limit = time.monotonic() + RETURN_BUDGET if wd.count else opened_at + 55
-        watchdog_return(cable, None, min(deadline, limit))
-    if verify_return and (not stopped or not watchdog_return(cable, wd.last_ack, deadline,
-                                                           requested=request.sent if request else None)):
+    if verify_return and (not stopped or not return_verified):
         report('Watchdog return was not verified.')
         return 1
     if failure or link_failed or thermal_failure:

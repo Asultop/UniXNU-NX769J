@@ -7,6 +7,7 @@
 #define NX769J_OPP_HOST_TEST 1
 constexpr int VM_PROT_READ = 1;
 static unsigned maps, reads, option = 1;
+static bool failTm;
 static uint32_t domains[4096], sensors[3072];
 static bool PE_parse_boot_argn(const char *name, unsigned *out, unsigned size) {
     assert(!std::strcmp(name, "nx769j-opp-ro") && size == sizeof(*out));
@@ -18,7 +19,7 @@ static uintptr_t ml_io_map_with_prot(uint64_t base, unsigned size, int prot) {
     ++maps;
     if (base == 0x17d91000 && size == sizeof(domains)) return reinterpret_cast<uintptr_t>(domains);
     assert(base == 0x0c228000 && size == sizeof(sensors));
-    return reinterpret_cast<uintptr_t>(sensors);
+    return failTm ? 0 : reinterpret_cast<uintptr_t>(sensors);
 }
 struct processor { unsigned ticks[4]; } cpus[7];
 static processor *cpu_to_processor(int cpu) {
@@ -34,8 +35,9 @@ static void processor_cpu_load_info(processor *cpu, unsigned ticks[4]) {
 }
 #include "../ObserverEpss.cpp"
 
-int main(int argc, char **) {
-    if (argc > 1) option = 0;
+int main(int argc, char **argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "off")) option = 0;
+    failTm = argc > 1 && !std::strcmp(argv[1], "no-tm");
     for (unsigned d = 0; d < 4; ++d) {
         auto regs = domains + d * 1024;
         regs[0] = 1;
@@ -55,10 +57,13 @@ int main(int argc, char **) {
     uint32_t original[4096];
     std::memcpy(original, domains, sizeof(domains));
     nx769j_opp_report(0, 1);
-    nx769j_opp_report(1, 0);
     assert(!reads && !maps);
+    nx769j_opp_report(1, 0);
+    assert(!reads && maps == option && !epss);
+    assert(bool(tm) == (option && !failTm));
     nx769j_opp_report(1, 1);
     if (!option) return reads || maps;
+    if (failTm) return reads || maps != 1;
     assert(maps == 2 && reads == 7);
     for (auto &t : tables) assert(t.scanned && t.rows == 2 && t.lowest == 614400 &&
                                   t.highest == 1536000 && t.boost == 1843200);

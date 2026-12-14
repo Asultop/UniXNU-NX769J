@@ -128,11 +128,17 @@ its watchdog return, then verify recurring timer and IPI deltas under load.
 
 `nx769j-opp-ro=1` selects `ObserverEpss.cpp` in the supervised RAM image.
 Omit the switch to disable it. It does not link the eight-core governor.
-The first sample requires seven available CPUs, six running secondaries,
-verified MPIDRs and full timer and IPI activity masks. Subsequent samples
-need the same topology, but do not require an interrupt on every CPU.
-Loss of topology resets load baselines. The panel worker samples with the
-SMP reports, not on the USB observer or the display copy work loop.
+The first temperature sample requires seven available CPUs, six running
+secondaries and verified MPIDRs. The timer and IPI masks can stay partial
+when a core idles. Only the initial EPSS mapping waits for both masks to
+reach `0x7f` in one interval. OPP may start after THERM. Compare matching
+sequence numbers. Loss of topology resets load baselines and suspends both
+reports. A missing TM mapping reports `-401` for all groups.
+
+The panel worker takes SMP and temperature samples at about 1 and 4 seconds
+from worker start, then every 20 ticks (about 5 seconds). CDC and display
+copy callbacks do no sensor work. The host still fails the capture on an
+incomplete group, the configured ceiling or a 35-second gap.
 
 The NX769J stock tree at vendor_boot index 2 and Android handoff FDT
 agree on four EPSS windows starting at `0x17d91000` with 4096-byte stride.

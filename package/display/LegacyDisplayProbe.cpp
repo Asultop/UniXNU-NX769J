@@ -13,6 +13,7 @@
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
+#include <mach/mach_time.h>
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -28,7 +29,7 @@ uint64_t native_legacy_surface_stride(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
 void nx769j_panel_prepare(void);
 void nx769j_panel_complete(int, unsigned);
-bool nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t);
+bool nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t);
 }
 
 namespace {
@@ -43,6 +44,33 @@ IOService *owner;
 const volatile uint32_t *pixels;
 bool attempted;
 uint32_t copies, retired, errors, accepted, rejected, clients, ticks, blanks;
+
+// One display work loop owns these counters. Gaps include idle periods.
+struct Timing {
+    uint64_t total, peak;
+    uint32_t n, over16, over33, over100;
+    void add(uint64_t us) {
+        total += us;
+        if (us > peak) peak = us;
+        ++n;
+        over16 += us > 16667;
+        over33 += us > 33333;
+        over100 += us > 100000;
+    }
+    void report(const char *name) const {
+        if (n) printf("NX769J GOP time=%s n=%u avg_us=%llu max_us=%llu over16=%u over33=%u over100=%u\n",
+                      name, n, total / n, peak, over16, over33, over100);
+    }
+};
+Timing copyTime, gapTime, probeTime;
+uint64_t lastCopy;
+uint32_t sourceCopies;
+
+uint64_t elapsedUs(uint64_t delta) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(delta, &ns);
+    return ns / 1000;
+}
 
 bool sample(uint32_t &counter, unsigned interval) {
     uint32_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
@@ -183,11 +211,35 @@ bool native_legacy_prepare_scanout(void) {
     nx769j_panel_prepare();
     return true;
 }
-void native_legacy_copy_timing_observed(uint64_t, uint64_t bytes) {
-    if (sample(copies, 300)) printf("NX769J GOP cpu-copy=%u bytes=%llu\n", count(copies), bytes);
-    // Full copy has finished. Sample before any diagnostic text can land.
-    bool logo = owner && pixels && bytes && nx769j_preview_copy(pixels, kWidth, kHeight, count(copies));
-    nx769j_panel_complete(logo, count(copies));
+// The checked BGRA path borrows the component's read-only map until return.
+// Converted half floats and unknown layouts still use the finished GOP image.
+void nx769j_bgra_copy_observed(uint64_t delta, uint64_t bytes, const uint32_t *src, uint64_t length,
+                               uint64_t stride, uint64_t w, uint64_t h, uint32_t format, uint32_t planes) {
+    const uint64_t now = mach_absolute_time();
+    const bool report = sample(copies, 120);
+    const uint32_t copy = count(copies);
+    bool cached = src && !(reinterpret_cast<uintptr_t>(src) & 3) && format == 0x42475241 && !planes &&
+                  w == kWidth && h == kHeight && stride >= kStride && !(stride & 3) &&
+                  stride <= UINT32_MAX / kHeight && stride * (kHeight - 1) + kStride <= length;
+    if (cached) ++sourceCopies;
+    bool logo = owner && pixels && bytes && nx769j_preview_copy(cached ? src : pixels, kWidth, kHeight,
+                                                               copy, cached ? uint32_t(stride / 4) : kWidth);
+    nx769j_panel_complete(logo, copy);
+    probeTime.add(elapsedUs(mach_absolute_time() - now));
+    if (lastCopy) gapTime.add(elapsedUs(now - lastCopy));
+    lastCopy = now;
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (hz && delta <= UINT64_MAX / 1000000) copyTime.add(delta * 1000000 / hz);
+    if (report) {
+        printf("NX769J GOP cpu-copy=%u bytes=%llu cached=%u\n", copy, bytes, sourceCopies);
+        copyTime.report("copy");
+        gapTime.report("gap");
+        probeTime.report("probe");
+    }
+}
+void native_legacy_copy_timing_observed(uint64_t delta, uint64_t bytes) {
+    nx769j_bgra_copy_observed(delta, bytes, nullptr, 0, 0, 0, 0, 0, 0);
 }
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
     if (status) nx769j_panel_complete(false, count(copies));

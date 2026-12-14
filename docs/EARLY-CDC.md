@@ -91,7 +91,18 @@ and COM10 (`05c6:9008`) appeared on USB 1-2.2 after 0.479 s. `ufs03`
 used expiry alone and returned in 15.460 s after the last ACK. Both runs
 had the same CPU1 observer. Neither proves recovery if CPU1 itself stops.
 
-The default 145 seconds include enumeration and 25 seconds for recovery.
+The host records monotonic FEED, ACK, link loss, GO and enumeration times.
+It distinguishes an explicit GO from lease expiry. GO can return in under a
+second. Without GO, the nominal lease is 15 seconds after FEED, or 45 seconds
+at boot without a FEED. An uncertain GO or FEED write leaves the cause unknown.
+A failed PREPARE cannot send GO. Keep the failed capture even if EDL returns.
+The current probe observes USB for up to 60 seconds after capture without
+reopening either serial function. If the path goes empty and the same
+24A446 console returns, it observes for up to 55 seconds from that new
+attachment, once. It never feeds that attachment. A subsequent 9008 still
+fails the original boot's direct-return check.
+
+The default 145 seconds include enumeration and a 25-second recovery reserve.
 Even without a fault, the probe stops feeding when it reaches the recovery
 budget. This ends the test boot. Allow more time with `--seconds` for a
 longer run. Do not combine this mode with `--watchdog-acks`. Exit status 1
@@ -118,7 +129,7 @@ flag preserves the watchdog-only expiry test.
 ```sh
 python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
   --build 24A446 --early --watchdog --watchdog-until-fault --edl-on-fault \
-  --edl-on-ui-loop --edl-at-end --seconds 490 --out boot-ui.cdc
+  --edl-on-ui-loop --edl-at-end --thermal-stop-c 90 --seconds 317 --out boot-ui.cdc
 ```
 
 ### Distinguish process failures from a kernel panic
@@ -238,7 +249,7 @@ measures the independent recovery path.
 ## 24A446 RAM boot display and side keys
 
 The RAM defconfig enables one CPU-presented GOP service and the side-key
-sampler. `nx769j-hid=1` forwards physical transitions to IOHIDFamily. Keep `cpus=1` while CPU1 owns the observer. The console decoder
+sampler. `nx769j-hid=1` forwards physical transitions to IOHIDFamily. Use the [supervised SMP arguments](../package/cpu/README.md#d94ap-observer-topology) with CPU1 reserved. The console decoder
 reports one example of each GOP stage and key state. Check the complete
 capture for counter progression and failures; duplicate console lines are
 not additional events. A loader geometry line alone is not a display test.
@@ -781,3 +792,69 @@ Goodix report counted 2229 contacts and 21 downs. HID reported 2176 accepted
 and zero refused. The last GOP report counted 920 copies, one clear, 921
 retirements and zero errors. Native sampling took 27632 to 214724 us on the
 copy path. This is the CPU renderer. Adreno acceleration remains unverified.
+
+## D94AP RAM runs 20 to 22
+
+On December 14, 2026 all three images used the same packed 1 GiB volatile
+OwnerData seed, SHA-256 `ac37c25070fda5c3ae24776a28de61cefe6c93beee10c994b12d0dc02348dbf2`.
+A read-only check on the Mac found 100 wallpaper files, 34 distinct files,
+10 CAML layers and 65 PNG paths for 13 unique PNGs. There was no prebuilt
+LaunchServices cache, IconState plist or PosterBoard store in the seed.
+Do not remove a user database to reproduce this test.
+
+| Run | Complete 96 MiB boot_a readback SHA-256 | CDC bytes | ACKs |
+| --- | --- | ---: | ---: |
+| 20 | `a7016e6ca1266ce03890a4dbc850bf2992fb7a3a7a1cc9b09f1be7b6af61a5cb` | 685127 | 75 |
+| 21 | `46765bbe7f8ef7ddd90ddd605676b46e7ef22873cdbb950498e5907c28183c96` | 104025 | 12 |
+| 22 | `4bc08f140da00e290b955cb97bb586350990dc5542a26630edf780047adb12c8` | 335570 | 48 |
+
+Run 20 exposed the sealed app union. Weather, Photos and MobileSafari plist
+lookups passed. The trace includes application extensions. It does not show
+which icons SpringBoard placed. Four previews still showed no wallpaper.
+At copy 600 the mean CPU copy took 6194 us and the maximum took 9410 us.
+The link failed before GO. No new 9008 appeared in the old 25-second window.
+
+Runs 21 and 22 passed strict prelink, 11 QEMU entry cases and both menu
+paths. Each backup matched the previous readback. Only `boot_a` was written.
+The GPT and root manifest checks passed. OS, SystemOS and OwnerData mounted.
+Both runs reported `apps root_id=0 bundle_id=0` for the union root and
+Weather directory and `wallpaper layers=0x3ff expected=0x3ff` for the ten
+animation mounts. Require `wallpaper open=caml` and `open=png` separately,
+then check actual pixels. A successful path lookup is not an asset open.
+
+Run 21 stopped after 35 seconds without a temperature sample. The seven
+CPUs were ready but the timer and IPI masks never both reached `0x7f` in
+one interval. No GOP copy completed. GO returned COM10 on USB 1-2.2 after
+0.485 seconds. This was an explicit request, not a watchdog expiry.
+
+Run 22 started THERM at `timer=0xd ipi=0x7f`. All 29 samples were complete.
+The median interval was 5.182 seconds, maximum 5.309 seconds. EPSS started
+at sample 8 and reported all four domains in 22 sets. Peak TSENS was 79.9 C.
+Both HID drivers registered. Three CPU copies retired without error. One
+CRC-checked frame showed the logo. No touch was recorded. CDC disconnected
+2.223 seconds after ACK 48 without GO or a recorded panic. Device timestamps
+ended at 179.961194 seconds. This does not establish the cause of reset.
+
+Windows recorded a new COM20 at 18:13:10 local time. A separate, late
+read-only capture contained a new handoff, XNU timestamps starting at
+34.049799 seconds and no ACK. At 18:13:55 COM20 disappeared and COM10
+returned on the original path. The observed attachment lasted about 45
+seconds. The late capture alone did not cover a whole boot lease. Neither
+capture qualifies as a direct watchdog return from the first boot.
+
+The repeat checked GPT, the manifest and the complete run 22 image again,
+then reset without writing. There were 202222 bytes, 26 ACKs, 15 complete
+THERM samples (peak 82.6 C) and 14 four-domain OPP sets. Neither a GOP copy
+nor a panic appeared before link loss, 1.410 seconds after the last ACK.
+The host observed the empty path and a fresh 24A446 CDC 45.718 seconds later.
+It left this attachment unopened. COM10 (05c6:9008, USB 1-2.2) returned
+45.016 seconds after the second CDC appeared. The test correctly failed
+with exit 1. The operator reported no manual reset. The cause is open.
+
+| Capture | SHA-256 |
+| --- | --- |
+| 20 | `f23a9a25c16576f3c1ce47daa19d41b3783ff5d7b208e1097a3eab25f662d4b9` |
+| 21 | `86a6c9f098f2748d8b2bac5adb0bfd524970e65d063e2608fe30dc48306c0005` |
+| 22 | `61f68b183fb0e36e31ae2513a2edd2ec081175dc1693181fdcb27e4abfd8eb46` |
+| 22 late | `3e8891fd98187da2661657a9772dc1aad872e529f4e1b4c2caac71e15d7c3375` |
+| 22 repeat | `246fe1be5428ac7b22e9bcfcdb0c8f8865c82f852930d3e7a93a8770d4287c29` |

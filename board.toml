@@ -299,6 +299,8 @@ kernel_args = [
   "nx769j-ufs-ro=1", "nx769j-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
   # Diagnostic RAM image only: native GOP previews and read-only CPU telemetry.
   "nx769j-fb=1", "nx769j-opp-ro=1",
+  # The D94AP RAM profile uses sealed apps and an optional phone wallpaper layer.
+  "owner-staged-apps=1", "owner-dataprotect=1", "nx769j-wallpaper=1",
   # Provide keybag notifications for the blank RAM volume. No wrapping identity.
   "offline-key-events=1", "sheng-aks=1",
   # The RAM defconfig links the D94AP GOP provider. The shared client probe

@@ -254,7 +254,14 @@ int main() {
     alignas(8) static uint32_t image[1116 * 2480];
     for (unsigned x = 0; x < 1116; x++) image[x] = (x & 1) ? 0xff0000 : 0x00ff00;
     image[1116*2480-1] = 0x0000ff;
-    assert(!nx769j_preview_copy(image,1116,2480,9));
+    // Real D94AP BGRA uses 4608 bytes per row. Make padding visibly wrong.
+    alignas(8) static uint32_t padded[1152 * 2480];
+    memset(padded, 0xff, sizeof(padded));
+    for (unsigned y = 0; y < 2480; ++y)
+        memcpy(padded + 1152*y, image + 1116*y, 4464);
+    assert(!nx769j_preview_copy(padded,1116,2480,9,1115));
+    assert(!produced);
+    assert(!nx769j_preview_copy(padded,1116,2480,9,1152));
     ticks += 12345000;
     assert(!nx769j_preview_copy(image,1116,2480,10));
     ticks += 3000000000ULL;

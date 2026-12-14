@@ -11,6 +11,8 @@ class HostWatchdog:
         self.link = link
         self.report = report
         self.pending = self.last_ack = None
+        self.last_feed_attempt = self.last_feed = self.last_ack_feed = None
+        self.write_uncertain = False
         self.next_feed = 0
         self.tail = b''
         self.count = 0
@@ -26,8 +28,14 @@ class HostWatchdog:
             return
         token = secrets.token_hex(4).encode('ascii')
         line = b'NX769J WD FEED ' + token + b'\n'
+        # A failing write may still have reached the board. Never retry it or
+        # attribute a later reset to the previous acknowledged lease.
+        self.last_feed_attempt = now
+        self.write_uncertain = True
         if self.link.write(line) != len(line):
             raise OSError('Incomplete NX769J watchdog feed')
+        self.last_feed = now
+        self.write_uncertain = False
         self.pending = b'\r\nNX769J WD ACK ' + token + b'\r\n'
         self.next_feed = now + self.INTERVAL
         self.expires = now + self.ACK_TIMEOUT
@@ -42,7 +50,10 @@ class HostWatchdog:
             self.tail = block[-(len(self.pending) - 1):]
             return
         self.last_ack = time.monotonic()
+        self.last_ack_feed = self.last_feed
         self.count += 1
-        self.report(f'NX769J WD ACK {self.pending[-10:-2].decode()} #{self.count}')
+        self.report(f'NX769J WD ACK {self.pending[-10:-2].decode()} #{self.count} '
+                    f'last_ack_monotonic={self.last_ack:.6f} '
+                    f'feed_monotonic={self.last_ack_feed:.6f}')
         self.pending = None
         self.tail = b''

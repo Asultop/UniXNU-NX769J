@@ -191,7 +191,50 @@ for i in range(168, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+# The board probe and the owned support code, compiled with the kernel's own C++ flags.
+r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+source = ROOT / 'kits/nx769j/display/LegacyDisplayProbe.cpp'
+
+def compile_cpp(src, dst, extra=()):
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ', '-MQ', '--serialize-diagnostics'):
+            i += 1
+        elif value in ('-MD', '-MMD', '-MP'):
+            pass
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    run(cmd, cwd=r['directory'])
+    check_object(dst.read_bytes(), src.stem)
+
+
+# Stage only the audited CPU-copy callback. Keep the shared driver immutable.
+gop = ROOT / 'drivers/GopFramebuffer'
+original = gop / 'NativeLegacyDisplay.cpp'
+require(sha(original) == '59b4473102808d2ccf8e946d35e813e251f94c0de42fba6de97859c4b9641643',
+        'Review the D94AP source map lifetime before changing the GOP revision')
+declaration = 'extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);'
+callback = 'native_legacy_copy_timing_observed(copyEnd-copyStart,stored);'
+text = original.read_text()
+require(text.count(declaration) == text.count(callback) == 1, 'Expected one complete BGRA copy')
+staged = OUT / original.name
+staged.write_text(text.replace(declaration, declaration + '\nextern "C" void nx769j_bgra_copy_observed('
+                               'uint64_t,uint64_t,const uint32_t *,uint64_t,uint64_t,uint64_t,uint64_t,uint32_t,uint32_t);')
+                  .replace(callback, 'nx769j_bgra_copy_observed(copyEnd-copyStart,stored,'
+                           'reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),source->getLength(),'
+                           'sourceStride,width,height,format,planes);'))
+compile_cpp(staged, OUT / 'NativeLegacyDisplay.o', extra=('-I', str(gop)))
 
 
 
@@ -299,34 +342,6 @@ llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
-# The board probe and the owned support code, compiled with the kernel's own C++ flags.
-r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
-source = ROOT / 'kits/nx769j/display/LegacyDisplayProbe.cpp'
-
-def compile_cpp(src, dst, extra=()):
-    cmd, args, i = [], r['arguments'], 0
-    while i < len(args):
-        value = args[i]
-        if value == r['file']:
-            cmd.append(str(src))
-        elif value == '-o':
-            cmd += ['-o', str(dst)]
-            i += 1
-        elif value in ('-MF', '-MT', '-MJ', '-MQ', '--serialize-diagnostics'):
-            i += 1
-        elif value in ('-MD', '-MMD', '-MP'):
-            pass
-        elif value == '-Xclang' and args[i + 1].startswith('-W'):
-            i += 1
-        elif not value.startswith('-W'):
-            cmd.append(value)
-        i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
-    check_object(dst.read_bytes(), src.stem)
-
-
 # AppleKeyStoreState is built by the preceding catalog recipe. Do not link
 # the standalone archive as well: the component must initialize exactly once.
 require(os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1' and os.environ.get('XNU_OWNER_DATA_MOUNT') == '1',
@@ -412,8 +427,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStore
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
      OUT / 'ObserverEpss.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
-gop = ROOT / 'drivers/GopFramebuffer'
-sources = [gop / 'NativeLegacyDisplay.cpp', *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
+sources = [original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
            opp, opp.with_name('Tsens.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 

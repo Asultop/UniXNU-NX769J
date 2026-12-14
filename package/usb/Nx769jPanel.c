@@ -123,7 +123,9 @@ static void panel_worker(void *unused, wait_result_t result)
     unsigned last_ticket = ~0u, last_serial = 0;
     unsigned tick = 0;
     for (;;) {
-        if (report_smp && (tick == 4 || tick == 16 || (tick && tick % 60 == 0)))
+        // First two samples at about 1 and 4 seconds, then every 5 seconds.
+        // One dropped row must not hide an entire 35 s host window.
+        if (report_smp && (tick == 4 || tick % 20 == 16))
             nx_observer_smp_report(nx769j_cdc_busy_count());
         tick++;
         if (__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {

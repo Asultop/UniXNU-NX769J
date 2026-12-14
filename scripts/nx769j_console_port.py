@@ -47,7 +47,7 @@ class EdlHandshake:
         self.link = link
         self.buffer = b''
         self.next_query = None
-        self.sent = None
+        self.go_attempt = self.sent = None
 
     def _write(self, message):
         if self.link.write(message) != len(message):
@@ -61,6 +61,7 @@ class EdlHandshake:
             self.buffer = (self.buffer + data)[-32768:]
             offer = self.ready.search(self.buffer)
             if offer:
+                self.go_attempt = now
                 self._write(b'NX769J EDL GO ' + offer[1] + b'\n')
                 self.sent = now
                 return True

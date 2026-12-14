@@ -36,7 +36,10 @@ CPU1 still answered over USB and returned the phone to 9008 after FEED stopped.
 The dedicated `unixnu` partition now holds 24A446. The complete previous
 32 GiB partition and matching boot image are backed up. Adreno and persistent
 Data are disabled. With volatile Data, the [timed GOP samples](docs/EARLY-CDC.md#d94ap-ram-run-13)
-show the swipe prompt. SpringBoard later aborted. Unlock remains unverified.
+show the swipe prompt. SpringBoard later aborted on that run. The operator
+reached the Home Screen on [run 19](docs/EARLY-CDC.md#d94ap-ram-runs-18-and-19),
+with only Settings and Phone visible. [Later trials](docs/EARLY-CDC.md#d94ap-ram-runs-20-to-22)
+check the application union and wallpaper layers separately from rendered pixels.
 Seven logical CPUs run XNU. Physical CPU1 handles USB and watchdog recovery.
 The secondary CPU startup assertion from run 13 did not recur in the
 [three run 14 boots](docs/EARLY-CDC.md#d94ap-ram-run-14).
@@ -93,6 +96,36 @@ A failed run can leave an older `kernel.macho` in the same directory.
 ./unixnu tree -D "$D"
 ./unixnu build kernel -D "$D" --kernelcache "$D94AP_KERNELCACHE"
 ```
+
+### Supervised D94AP RAM desktop
+
+Use `nx769j_ios27_ram_defconfig` instead of `nx769j_ios27_defconfig` for
+the strict fileset with volatile OwnerData, seven XNU CPUs, CDC, Goodix,
+side keys and the CPU display. The matching 24A446 OS and SystemOS windows
+must already exist on the dedicated `unixnu` partition. Keep them read-only.
+This test does not provision a daily-use phone.
+
+Use the original clean 1 GiB packed seed. On the build Mac, supply the
+`Wallpapers` directory of `iOS_17~iphone.wallpaperCollection` from the
+matching iPhone image. Omit `--wallpapers` to leave stock assets in place.
+Use new output paths and retain the resulting hashes.
+
+```sh
+./unixnu defconfig nx769j_ios27_ram_defconfig -D "$D"
+./unixnu status --json -D "$D"
+./unixnu tree -D "$D"
+./unixnu build kernel -D "$D" --kernelcache "$D94AP_KERNELCACHE"
+sudo python3 "$D/scripts/build-nx769j-storage-desktop.py" --unixnu "$PWD" \
+  --source "$CLEAN_DBR" --output "$DESKTOP_DBR" --lite --wallpapers "$WALLPAPERS"
+```
+
+Use the same DBR file for `unixnu payload --data-ramdisk` and the
+[power-on packer](docs/UEFI-FIRMWARE.md#normal-boot-volume) `--data-seed`.
+The kernel exposes the sealed staged applications before mounting Data.
+The optional wallpaper overlay replaces individual animation directories,
+not the collection metadata. No app or wallpaper binaries are tracked here.
+Check the [supervised capture](docs/EARLY-CDC.md#capture-through-a-kernel-fault)
+and [native samples](docs/CDC-SCREENSHOT.md#24a446-supervised-previews).
 
 ## iOS 16.5 fallback status
 

@@ -41,13 +41,21 @@ class KernelProgress:
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-5]|incomplete|source|totals|pm|client|'
         rb'swap valid=[01]|vsync event=[0-4]|cpu-copy|retired|transfer failure)|'
-        rb'OPP (?:read-only|mapped|n=1 d=[0-3])|LUT d=[0-3]|THERM n=1|'
+        rb'OPP (?:read-only|mapped)|LUT d=[0-3]|THERM n=1|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'
         rb'report=3 contacts=\d{1,2} status=0x[0-9a-f]{1,8}|report=2 mask=0x[02468ace])|'
         rb'TOUCH (?:rpmh:|cmddb:|rsc:|bus|handshake|chip|ic info|running:|unexpected|unverified|worker|polls)|'
         rb'KEYS (?:start|baseline|polls|fault|parked|recovered|no|PON|(?:recovery )?(?:power|volume up|volume down) (?:down|up)))'
         rb'[ =][ -~]{1,160}\r?$')
+    # Thermal sampling can precede EPSS. Keep the first row per domain,
+    # not just rows with sequence 1. A mount and a real asset open differ.
+    opp = re.compile(rb'NX769J OPP n=[1-9]\d{0,9} d=([0-3]) [ -~]{1,120}\r?$')
+    desktop = re.compile(
+        rb'NX769J (?:apps (?:union=\d+ status=-?\d+|root_id=\d+ bundle_id=\d+|'
+        rb'prefs=\d+ phone=\d+ weather_id=\d+ photos_id=\d+ safari_id=\d+)|'
+        rb'OwnerData class D \(unencrypted RAM\)|wallpaper (?:layers=0x[0-9a-f]+ expected=0x3ff|'
+        rb'open=(?:caml|png)|\d{3}w-\d{3}h (?:Background|Floating) stage=\d+ status=-?\d+))\r?$')
     # These events explain stalled presentation, not a terminal UI fault.
     # Never trigger EDL from a helper crash or from service diagnostics.
     ui_helper = re.compile(rb'(liveactivitiesd|chronod)\[([1-9]\d{0,5})\] Corpse (?:allowed|failure)\b')
@@ -213,6 +221,11 @@ class KernelProgress:
                     # A later, cooler sample in the same USB read cannot hide a trip.
                     if self.temperature_peak is None or max(values) > self.temperature_peak[0]:
                         self.temperature_peak = (max(values), sequence)
+            if match := self.opp.search(line):
+                self._record(('opp', match[1]), match[0].rstrip().decode('ascii'))
+            if match := self.desktop.search(line):
+                detail = match[0].rstrip()
+                self._record(('desktop', detail), detail.decode('ascii'))
             if match := self.hardware.search(line):
                 self._record(('hardware', match[1]), match[0].rstrip().decode('ascii'))
             for pattern, label in self.milestones:

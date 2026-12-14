@@ -121,6 +121,25 @@ class BootProgressTest(unittest.TestCase):
         self.assertIn('retired=1', stream.progress.last)
         self.assertFalse(stream.failure or stream.progress.ui_loop)
 
+    def test_ram_desktop_distinguishes_mount_probes_from_asset_opens(self):
+        messages = []
+        stream = ObserverText(messages.append)
+        lines = [b'NX769J apps union=5 status=0', b'NX769J OwnerData class D (unencrypted RAM)',
+                 b'NX769J apps root_id=0 bundle_id=0',
+                 b'NX769J apps prefs=0 phone=0 weather_id=0 photos_id=0 safari_id=0',
+                 b'NX769J wallpaper 440w-956h Floating stage=2 status=22',
+                 b'NX769J wallpaper layers=0x3fd expected=0x3ff']
+        data = b''.join(b'[ 36.701]: ' + line + b'\r\n' + line + b'\n' for line in lines)
+        data = data.replace(b'bundle_id', b'bund\r\nNX769J WD ACK 01234567\r\nle_id')
+        for i in range(0, len(data), 7):
+            stream.console(data[i:i+7])
+        stream.console(b'NX769J wallpaper open=png.tmp\n')
+        self.assertEqual(messages, ['XNU: ' + row.decode() for row in lines])
+        stream.console(b'NX769J wallpaper open=caml\nNX769J wallpaper open=png\n' * 2)
+        self.assertEqual(messages[len(lines):], ['XNU: NX769J wallpaper open=caml',
+                                                 'XNU: NX769J wallpaper open=png'])
+        self.assertFalse(stream.failure or stream.progress.ui_loop)
+
     def test_fileset_progress_separates_module_wait_and_root_selection(self):
         uuid = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
         media = (b'Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string>'
@@ -407,7 +426,7 @@ class MarkerCaptureTest(unittest.TestCase):
                                       ('early exception ESR=0x1', b'', 'early exception ESR=0x1')]:
             messages = []
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp, \
-                    patch.dict(g, usb_ports=lambda: [port], report=messages.append), \
+                    patch.dict(g, usb_ports=lambda: [port], report=messages.append, EDL_OBSERVATION_WINDOW=0), \
                     patch.object(g['serial'], 'Serial') as opened:
                 data = g['EARLY_MARKER'] + b'\r\nNX769J EARLY ' + stage.encode() + b'\r\n' + text
                 opened.return_value.write.side_effect = len
@@ -574,7 +593,7 @@ class MarkerCaptureTest(unittest.TestCase):
         cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
                               location='1-2.2:1.0')
         edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
-        for mode in ('ready', 'silent', 'short', 'missing-header', 'busy-ui'):
+        for mode in ('ready', 'silent', 'short', 'short-go', 'missing-header', 'busy-ui'):
             ui = mode == 'busy-ui'
             sent, received, messages, now = [], [], [], [0.0]
             prepare = b'NX769J EDL PREPARE\n'
@@ -582,6 +601,8 @@ class MarkerCaptureTest(unittest.TestCase):
 
             def write(data):
                 sent.append(data)
+                if data == go and mode == 'short-go':
+                    return len(data) - 1
                 if data == prepare:
                     self.assertGreaterEqual(now[0], 7.0)
                     if mode == 'short':
@@ -604,7 +625,7 @@ class MarkerCaptureTest(unittest.TestCase):
                 else:
                     now[0] += 0.2
                     data = b'busy\n' if ui else b''
-                    if (ui or mode == 'ready') and prepare in sent:
+                    if (ui or mode in ('ready', 'short-go')) and prepare in sent:
                         data = b'56789abcdef\r\n' if received[-1].endswith(b'01234') else b'\r\nNX769J EDL READY 01234'
                 received.append(data)
                 return data
@@ -630,10 +651,52 @@ class MarkerCaptureTest(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), b''.join(received))
                 self.assertEqual(sum(w.startswith(b'NX769J WD FEED ') for w in sent), 2)
                 self.assertEqual(prepare in sent, mode != 'missing-header')
-                self.assertEqual([w for w in sent if b' GO ' in w], [go] if ui or mode == 'ready' else [])
+                self.assertEqual([w for w in sent if b' GO ' in w], [go] if ui or mode in ('ready', 'short-go') else [])
                 self.assertTrue(any('05c6:9008 on USB 1-2.2' in line for line in messages))
                 self.assertEqual(any('after CDC-EDL GO' in msg for msg in messages), ui or mode == 'ready')
-                self.assertNotIn('Watchdog return was not verified.', messages)
+                self.assertEqual('Watchdog return was not verified.' in messages, mode == 'short-go')
+                self.assertEqual(any('Lease-timed' in msg for msg in messages), mode in ('silent', 'short', 'missing-header'))
+
+    def test_recovery_requires_ordered_events_and_unambiguous_writes(self):
+        verify = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['watchdog_return']
+        edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
+        for go, loss, arrival, known, expected in [
+                (11, 11.1, 11.5, True, True), (11, 10.9, 11.5, True, False),
+                (11, 11.1, 11.5, False, False), (None, 12, 25, True, False),
+                (None, 25, 25.4, True, True), (None, 25, 25.4, False, False)]:
+            with self.subTest(go=go, loss=loss, known=known), patch('time.monotonic', return_value=arrival), \
+                    patch.dict(verify.__globals__, usb_ports=lambda: [edl], report=Mock()):
+                self.assertEqual(verify('1-2.2', 10, 64, absent_at=1, link_loss=loss,
+                                        requested=go, timing_known=known), expected)
+
+    def test_reboot_via_new_cdc_extends_only_passive_observation(self):
+        verify = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['watchdog_return']
+        cdc = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446',
+                              location='1-2.2:1.0')
+        edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
+        for mode in ('reboot', 'stale', 'other-path', 'two-boots', 'quick'):
+            messages, now = [], [0.0]
+
+            def ports():
+                if mode == 'stale':
+                    return [cdc]
+                if mode == 'quick':
+                    return [] if now[0] < 1 else [cdc] if now[0] < 2 else [edl]
+                if now[0] < 45 or (mode == 'two-boots' and 70 <= now[0] < 80):
+                    return []
+                return [edl] if mode == 'reboot' and now[0] >= 90 else [cdc]
+
+            cdc.location = '1-2.1' if mode == 'other-path' else '1-2.2:1.0'
+            with self.subTest(mode=mode), patch.dict(verify.__globals__, usb_ports=ports, report=messages.append), \
+                    patch('time.monotonic', side_effect=lambda: now[0]), \
+                    patch('time.sleep', side_effect=lambda dt: now.__setitem__(0, now[0] + dt)), \
+                    patch.object(verify.__globals__['serial'], 'Serial') as serial:
+                self.assertFalse(verify('1-2.2', 0, 60, requested=0.1, link_loss=0.2, absent_at=0))
+                serial.assert_not_called()
+                self.assertEqual(sum('New 24A446 CDC' in m for m in messages),
+                                 int(mode in ('reboot', 'two-boots', 'quick')))
+                self.assertEqual(any('Not a direct return' in m for m in messages), mode in ('reboot', 'quick'))
+                self.assertAlmostEqual(now[0], {'quick': 2, 'reboot': 90, 'two-boots': 100}.get(mode, 60), delta=.3)
 
     def test_thermal_rows_survive_fragmentation_and_a_cooler_sample(self):
         stream = ObserverText()
@@ -711,7 +774,7 @@ class MarkerCaptureTest(unittest.TestCase):
                               location='1-2.2:1.0')
         edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
         messages = []
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(g, report=messages.append,
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(g, report=messages.append, EDL_OBSERVATION_WINDOW=0.1,
                 usb_ports=Mock(side_effect=[[cdc], [edl]])), patch.object(g['serial'], 'Serial') as opened:
             opened.return_value.in_waiting = 128
             opened.return_value.write.side_effect = len

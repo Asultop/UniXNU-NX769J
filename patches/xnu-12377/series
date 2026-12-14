@@ -10,3 +10,4 @@ nx769j-boot-exit.patch
 nx769j-lockdown-state.patch
 nx769j-spawn-attributes.patch
 nx769j-surface-memory.patch
+nx769j-desktop.patch

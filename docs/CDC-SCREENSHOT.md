@@ -14,12 +14,20 @@ python scripts/nx769j_gop_preview.py out/ios27/ram08/boot.cdc --out out/ios27/ra
 ```
 
 The callback timestamps CPU copies on the device with `mach_absolute_time`
-converted to microseconds. V3 reads every pixel of the 1116x2480 GOP after
-the store barrier and **before** the log redraw. It preserves the native
-pixel grid, not the full color depth. The image is RGB565, not a photograph
-of the panel. The log strip therefore
-will not appear in these PNGs. Use the [panel checks](EARLY-CDC.md#d94ap-panel-log-and-native-swipe)
+converted to microseconds. After the store barrier and before the log
+redraw, V3 samples 1116x2480 pixels. For a checked, single-plane BGRA
+copy it borrows the source mapping until the callback returns. Use its
+actual row pitch (4608 bytes on run 20), not the 4464-byte GOP stride.
+Conversions and unsupported source layouts use the finished GOP mapping.
+`cached` counts source samples, not panel readbacks. RGB565 retains the
+pixel grid but not the full color depth. The log strip does not appear in
+these PNGs. Use the [panel checks](EARLY-CDC.md#d94ap-panel-log-and-native-swipe)
 and confirm the physical screen separately.
+
+`GOP time=copy` measures the CPU transfer. `time=gap` includes time without
+a submitted frame, even during boot. `time=probe` measures the callback.
+Compare the counts and units, not USB arrival times. None measures GPU
+execution or panel refresh rate.
 
 The two-slot queue holds about 10.6 MiB and accepts up to five samples.
 `capture_us` measures the time from the callback timestamp through sampling,

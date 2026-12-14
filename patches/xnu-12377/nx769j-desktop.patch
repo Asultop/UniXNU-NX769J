@@ -1,0 +1,388 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8955,6 +8955,96 @@
+ 	vnode_put(vp);
+ }
+
++/* The 24A446 restore ships 52 deletable apps below /private/var. As in
++ * UniXNU-sheng, keep that sealed tree visible through a read-only union
++ * before the RAM disk covers it. Do not copy it or reset user caches. */
++static bool
++nx769j_desktop_arg(const char *arg, uint32_t wanted)
++{
++	uint32_t value = 0;
++	return PE_parse_boot_argn(arg, &value, sizeof(value)) && value == wanted;
++}
++
++static int
++nx769j_app_check(const char *path, bool check_id, bool directory)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP, by_id = NULLVP;
++	int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	if (!(directory ? vnode_isdir(vp) : vnode_isreg(vp)) || !vfs_isrdonly(vnode_mount(vp))) {
++		error = EINVAL;
++	} else if (check_id) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_fileid);
++		error = vnode_getattr(vp, &va, ctx);
++		if (!error) {
++			error = VATTR_IS_SUPPORTED(&va, va_fileid) ? VFS_VGET(vnode_mount(vp), va.va_fileid, &by_id, ctx) : ENOTSUP;
++			if (!error) {
++				error = by_id == vp ? 0 : ESTALE;
++				if (by_id) {
++					vnode_put(by_id);
++				}
++			}
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++
++static void
++nx769j_apps_mount(proc_t p, user_addr_t scratch)
++{
++	static const char source[] = "/private/var/staged_system_apps", point[] = "/Applications";
++	int stage = 0, status = -1;
++	native_gpu_addon_mount(p, scratch, 0x800, source, sizeof(source), point, sizeof(point),
++	    "/Applications/Preferences.app/Info.plist", "/Applications/Weather.app/Info.plist", &stage, &status);
++	printf("NX769J apps union=%d status=%d\n", stage, status);
++}
++
++/* Keep collection, variant metadata and directory IDs on sealed APFS. Like
++ * sheng's 24A446 mounts, only shadow the two animation folders per size.
++ * Each path fits the helper's 0xe0-byte gap before its source argument. */
++static void
++nx769j_wallpaper_mount(proc_t p, user_addr_t scratch)
++{
++	static const char *const sizes[] = { "440w-956h", "430w-932h", "414w-896h", "402w-874h", "393w-852h" };
++	static const char *const layers[] = { "Background", "Floating" };
++	static const char root[] = "/Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection/Wallpapers";
++	static const char seed[] = "/private/var/nx769j-wallpaper";
++	unsigned mask = 0;
++	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
++		for (unsigned j = 0; j < 2; ++j) {
++			char point[0xe0], source[0xe0], main[256], png[256];
++			int n = snprintf(point, sizeof(point), "%s/7565.iOS_17-%s@3x~iphone.wallpaper/7565.iOS_17_%s-%s@3x~iphone.ca",
++			    root, sizes[i], layers[j], sizes[i]);
++			if (n <= (int)sizeof(root) || (size_t)n >= sizeof(point)) {
++				continue;
++			}
++			snprintf(source, sizeof(source), "%s%s", seed, point + sizeof(root) - 1);
++			snprintf(main, sizeof(main), "%s/main.caml", point);
++			snprintf(png, sizeof(png), "%s/%s-Light.png", point, j ? "Blue" : "Background");
++			int stage = 0, status = -1;
++			native_gpu_addon_mount(p, scratch, 0x800, source, strlen(source) + 1, point, strlen(point) + 1,
++			    main, png, &stage, &status);
++			if (stage == 5 && !status) {
++				mask |= 1u << (i * 2 + j);
++			} else {
++				printf("NX769J wallpaper %s %s stage=%d status=%d\n", sizes[i], layers[j], stage, status);
++				if (stage == 1 && status == ENOENT && !i && !j) {
++					return; /* Optional seed absent. */
++				}
++			}
++		}
++	}
++	printf("NX769J wallpaper layers=0x%x expected=0x3ff\n", mask);
++}
++
++extern void nx769j_ram_class_d_enable(mount_t);
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8963,6 +9053,7 @@
+ 	int error = EINVAL;
+ 	vnode_t data_root = NULLVP;
+ 	char device_path[64] = "/dev/md0";
++	bool desktop = false;
+ #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+ 	/* The typed provider supplies logical seed identity for both dense and
+ 	 * sparse media. A sparse disk has no contiguous logical-byte address. */
+@@ -8970,6 +9061,10 @@
+ 	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
+ 	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
+ 	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
++	desktop = size == (1ULL << 30) && !strcmp(XNU_OWNER_DATA_VOLUME_UUID, "8B08A137-2902-40D5-8DC1-44B8F570ABB8") &&
++	    nx769j_desktop_arg("nx769j-ufs-ro", 1) && nx769j_desktop_arg("nx769j-root", 1) &&
++	    nx769j_desktop_arg("data-persist", 0) &&
++	    nx769j_desktop_arg("sheng-data-persist", 0);
+ #else
+ 	device = mdevlookup(0);
+ 	if (device == NODEV || mdevgetrange(0, &base, &size) || base < VM_MIN_KERNEL_ADDRESS ||
+@@ -8998,6 +9093,9 @@
+ 	    (error = copyout("/private/var", request.path, 13)) ||
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
+ 	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
++	if (desktop && nx769j_desktop_arg("owner-staged-apps", 1)) {
++		nx769j_apps_mount(p, scratch);
++	}
+ 	native_owner_data_stage = 2;
+ 	error = mount(p, &request, &result);
+ 	if (error) goto done;
+@@ -9013,6 +9111,25 @@
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error && desktop) {
++		if (nx769j_desktop_arg("owner-dataprotect", 1) && !(vfs_flags(data_mount) & MNT_CPROTECT)) {
++			nx769j_ram_class_d_enable(data_mount);
++		}
++		if (nx769j_desktop_arg("owner-staged-apps", 1)) {
++			printf("NX769J apps root_id=%d bundle_id=%d\n",
++			    nx769j_app_check("/Applications", true, true),
++			    nx769j_app_check("/Applications/Weather.app", true, true));
++			printf("NX769J apps prefs=%d phone=%d weather_id=%d photos_id=%d safari_id=%d\n",
++			    nx769j_app_check("/Applications/Preferences.app/Info.plist", false, false),
++			    nx769j_app_check("/Applications/MobilePhone.app/Info.plist", false, false),
++			    nx769j_app_check("/Applications/Weather.app/Info.plist", true, false),
++			    nx769j_app_check("/Applications/Photos.app/Info.plist", true, false),
++			    nx769j_app_check("/Applications/MobileSafari.app/Info.plist", true, false));
++		}
++		if (nx769j_desktop_arg("nx769j-wallpaper", 1)) {
++			nx769j_wallpaper_mount(p, scratch);
++		}
++	}
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -232,6 +232,15 @@
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
+ 	if (native_bindfs_boot_mount) {
+ 		xmp->bindm_flags |= BINDM_FORCE_ROOT;
++		static const char wall[] = "/private/var/nx769j-wallpaper/";
++		if ((flags & MNT_UNION) && !strncmp(data, wall, sizeof(wall) - 1)) {
++			xmp->bindm_flags |= BINDM_NX_WALLPAPER;
++		}
++		/* Only the sealed application union needs LaunchServices file IDs. */
++		if (!strcmp(data, "/private/var/staged_system_apps") && (flags & MNT_UNION) &&
++		    vfs_isrdonly(vnode_mount(lowerrootvp))) {
++			mp->mnt_kern_flag |= MNTK_PATH_FROM_ID;
++		}
+ 	}
+
+ 	error = bindfs_vfs_getlowerattr(vnode_mount(lowerrootvp), &vfa, ctx);
+@@ -413,12 +422,12 @@
+ 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+-			/* don't support vget */
+-			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
++			if (!(mp->mnt_kern_flag & MNTK_PATH_FROM_ID)) {
++				capabilities.capabilities[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
++				capabilities.valid[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
++			}
+
+ 			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+-
+-			capabilities.valid[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
+
+ 			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
+
+@@ -539,6 +548,81 @@
+ 	return 0;
+ }
+
++/* Adapted from UniXNU-sheng's 24A446 bindfs_vget. Return a named upper
++ * vnode only when lookup resolves to the exact same sealed lower object. */
++static int
++bindfs_vget(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx)
++{
++	struct bind_mount *bm = MOUNTTOBINDMOUNT(mp);
++	vnode_t lower = NULLVP, upper = NULLVP;
++	*vpp = NULLVP;
++	if (!(mp->mnt_kern_flag & MNTK_PATH_FROM_ID) || !vfs_isrdonly(mp) || !bm ||
++	    !(bm->bindm_flags & BINDM_FORCE_ROOT) || !bm->bindm_rootvp || !bm->bindm_lowerrootvp) {
++		return ENOTSUP;
++	}
++	/* bindfs_getattr and readdir publish 2 for the upper root, not the
++	 * inode of the lower volume root. Never forward that ID to APFS. */
++	if (ino == BIND_ROOT_INO) {
++		return bindfs_root(mp, vpp, ctx);
++	}
++	vnode_t root = bm->bindm_lowerrootvp;
++	int error = vnode_getwithvid(root, bm->bindm_lowerrootvid);
++	if (error) {
++		return error;
++	}
++	error = VFS_VGET(vnode_mount(root), ino, &lower, ctx);
++	if (error) {
++		vnode_put(root);
++		return error;
++	}
++	if (!lower || lower == root) {
++		error = ENOENT;
++	} else if (vnode_mount(lower) != vnode_mount(root) || (!vnode_isreg(lower) && !vnode_isdir(lower))) {
++		error = ENOENT;
++	} else {
++		char *paths = kalloc_data(2 * MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
++		char *path = paths + MAXPATHLEN;
++		int len = MAXPATHLEN;
++		error = vn_getpath(root, paths, &len);
++		len = MAXPATHLEN;
++		if (!error) {
++			error = vn_getpath(lower, path, &len);
++		}
++		if (!error) {
++			size_t n = strlen(paths);
++			/* vn_getpath returns canonical names. Require a full component boundary. */
++			if (n <= 1 || strncmp(path, paths, n) || path[n] != '/' || !path[n + 1] || path[n + 1] == '/') {
++				error = ENOENT;
++			} else {
++				vnode_t start = NULLVP;
++				error = bindfs_root(mp, &start, ctx);
++				if (!error) {
++					error = vnode_lookupat(path + n + 1, VNODE_LOOKUP_NOFOLLOW_ANY | VNODE_LOOKUP_NOCROSSMOUNT,
++					    &upper, ctx, start);
++					vnode_put(start);
++				}
++			}
++		}
++		kfree_data(paths, 2 * MAXPATHLEN);
++		if (!error && !upper) {
++			error = ENOENT;
++		}
++		if (!error && (vnode_mount(upper) != mp || !VTOBIND(upper) || BINDVPTOLOWERVP(upper) != lower ||
++		    BINDVPTOLOWERVID(upper) != vnode_vid(lower))) {
++			vnode_put(upper);
++			error = ENOENT;
++		}
++		if (!error) {
++			*vpp = upper;
++		}
++	}
++	if (lower) {
++		vnode_put(lower);
++	}
++	vnode_put(root);
++	return error;
++}
++
+ extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+
+ const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
+@@ -552,6 +636,7 @@
+ 	.vfs_root               = bindfs_root,
+ 	.vfs_getattr            = bindfs_vfs_getattr,
+ 	.vfs_sync               = bindfs_sync,
++	.vfs_vget               = bindfs_vget,
+ 	.vfs_init               = bindfs_init,
+ 	.vfs_sysctl             = NULL,
+ 	.vfs_setattr            = NULL,
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -81,7 +81,6 @@
+
+ #include "bindfs.h"
+
+-#define BIND_ROOT_INO 2
+
+ vop_t * bindfs_vnodeop_p = NULL;
+
+@@ -160,6 +159,21 @@
+ 	if (error == 0) {
+ 		error = VNOP_OPEN(lvp, args->a_mode, args->a_context);
+ 		vnode_put(lvp);
++		/* A mount probe only looks up a path. Count real opens separately. */
++		if (!error && vnode_isreg(vp) &&
++		    (MOUNTTOBINDMOUNT(vnode_mount(vp))->bindm_flags & BINDM_NX_WALLPAPER)) {
++			static unsigned seen;
++			const char *name = vnode_getname(vp);
++			if (name) {
++				size_t n = strlen(name);
++				unsigned bit = !strcmp(name, "main.caml") ? 1 :
++				    n > 4 && !strcmp(name + n - 4, ".png") ? 2 : 0;
++				if (bit && !(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit)) {
++					printf("NX769J wallpaper open=%s\n", bit == 1 ? "caml" : "png");
++				}
++				vnode_putname(name);
++			}
++		}
+ 	}
+
+ 	return error;
+diff --git a/bsd/miscfs/bindfs/bindfs.h b/bsd/miscfs/bindfs/bindfs.h
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -84,6 +84,8 @@
+ /* Owner boot overlay (native_bindfs_boot_mount): report every file as owned by root:wheel. The backing directory is owner data made
+  * without root; launchd and the loader expect system-directory content to be root owned. Mode bits are left as they are. */
+ #define BINDM_FORCE_ROOT 0x80000000ULL
++#define BINDM_NX_WALLPAPER 0x40000000ULL
++#define BIND_ROOT_INO 2
+ #define BINDM_CASEINSENSITIVE 0x0000000000000002
+
+ typedef int (*vop_t)(void *);
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3899,6 +3899,33 @@
+ 	return _err;
+ }
+
++/* PosterBoard checks NSFileProtectionNone on its unencrypted store. Only
++ * report that actual class on the verified volatile OwnerData mount. Leave
++ * every stronger class and every other filesystem to its native handler. */
++static uint64_t nx769j_ram_mount_id;
++void nx769j_ram_class_d_enable(mount_t);
++void
++nx769j_ram_class_d_enable(mount_t mp)
++{
++	/* XNU assigns a unique lifetime ID. Do not retain a borrowed mount
++	 * pointer or match a later mount at a recycled address or fsid. */
++	uint64_t id = vfs_mount_id(mp);
++	if (!id) {
++		return;
++	}
++	__atomic_store_n(&nx769j_ram_mount_id, id, __ATOMIC_RELEASE);
++	printf("NX769J OwnerData class D (unencrypted RAM)\n");
++}
++
++static bool
++nx769j_ram_class_d(vnode_t vp)
++{
++	uint64_t id = __atomic_load_n(&nx769j_ram_mount_id, __ATOMIC_ACQUIRE);
++	mount_t mp = vnode_mount(vp);
++	return id && mp && vfs_mount_id(mp) == id && !(vfs_flags(mp) & (MNT_CPROTECT | MNT_RDONLY)) &&
++	       (vnode_isdir(vp) || vnode_isreg(vp));
++}
++
+ #if 0
+ /*
+ *#
+@@ -3925,6 +3952,10 @@
+
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
++	if (!_err && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    (!VATTR_IS_SUPPORTED(vap, va_dataprotect_class) || !vap->va_dataprotect_class) && nx769j_ram_class_d(vp)) {
++		VATTR_RETURN(vap, va_dataprotect_class, 4);
++	}
+
+ 	return _err;
+ }
+@@ -3953,6 +3984,13 @@
+ 	a.a_vap = vap;
+ 	a.a_context = ctx;
+
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && vap->va_dataprotect_class == 4 && nx769j_ram_class_d(vp)) {
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++		if (!vap->va_active) {
++			return 0;
++		}
++	}
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
+

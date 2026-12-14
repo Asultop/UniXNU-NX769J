@@ -418,6 +418,9 @@ def large_fat(args, dest, loader):
                 '[ui]\ntheme = "oc-like"\n[kits]\nautoload = false\n[[entry]]\n' +
                 ''.join(f'{key} = {json.dumps(first[key])}\n' for key in expected) +
                 '[[entry]]\nid = "android"\ntitle = "Android"\ntype = "action"\naction = "boot-android"\n')
+        # pyfatfs truncates multi-cluster files by freeing the tail without
+        # terminating the first cluster. Recreate the menu on this copy.
+        volume.remove(menu)
         volume.writebytes(menu, dual.encode())
     with PyFatFS(str(dest), read_only=True) as volume:
         require(volume.readbytes(menu) == dual.encode(), 'FAT menu readback failed')

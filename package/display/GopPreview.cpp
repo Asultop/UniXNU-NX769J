@@ -31,9 +31,9 @@ bool handedOff;
 // The bar moves: its top row was 1202 in ram13 but 1203 and 1220 on
 // different ram14 copies. Scan a bounded strip on the odd GOP pixel grid.
 // A match needs a bright interior and dark margins on all four sides.
-bool brightBar(const volatile uint32_t *pixels) {
-    auto level = [pixels](unsigned x, unsigned y) {
-        uint32_t p = pixels[(2 * y + 1) * width + 2 * x + 1];
+bool brightBar(const volatile uint32_t *pixels, unsigned pitch = width) {
+    auto level = [pixels, pitch](unsigned x, unsigned y) {
+        uint32_t p = pixels[(2 * y + 1) * pitch + 2 * x + 1];
         return ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255);
     };
     constexpr unsigned light = 3 * 128, dark = 3 * 48;
@@ -52,11 +52,11 @@ bool brightBar(const volatile uint32_t *pixels) {
 
 // The text above the indicator fades independently (ram15 copy 75).
 // Exclude the info button and the moving bar. Reject broad bright fills.
-bool brightBand(const volatile uint32_t *pixels) {
+bool brightBand(const volatile uint32_t *pixels, unsigned pitch = width) {
     unsigned lit = 0;
     for (unsigned y = 2241; y < 2376; y += 6) {
         for (unsigned x = 241; x < 870; x += 6) {
-            uint32_t p = pixels[y * width + x];
+            uint32_t p = pixels[y * pitch + x];
             if (((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255) >= 3 * 64 && ++lit > 800) return false;
         }
     }
@@ -123,10 +123,10 @@ uint32_t crc(uint32_t sum, const void *data, unsigned length) {
 // The original 144x320 sample grid is independent of the USB resolution.
 // ram11 and ram12 have different grey edge intensities, but the same black,
 // dim and bright stencil. Reject colour and any change to that stencil.
-bool bootLogo(const volatile uint32_t *pixels) {
+bool bootLogo(const volatile uint32_t *pixels, unsigned pitch) {
     uint32_t sum = ~0u;
     for (unsigned y = 0; y < 320; y++) {
-        auto row = pixels + ((2 * y + 1) * 2480 / 640) * 1116;
+        auto row = pixels + ((2 * y + 1) * 2480 / 640) * pitch;
         uint8_t mask[144];
         for (unsigned x = 0; x < 144; x++) {
             uint32_t p = row[(2 * x + 1) * 1116 / 288];
@@ -181,7 +181,7 @@ bool send(const Preview &frame, uint32_t sequence) {
         }
         // Leave room for kernel messages, watchdog ACKs and recovery traffic.
         y = end;
-        IOSleep(1 + (unsigned)n / 80);
+        IOSleep(1 + (unsigned)n / 384);
     }
     return true;
 }
@@ -247,15 +247,17 @@ extern "C" void nx769j_preview_blank(uint32_t blanks, uint32_t copy) {
 // The copy callback runs after the component's store barrier. Do not sleep,
 // enqueue raw pointers or ever wait for a consumer on the display work loop.
 // An unknown frame stops drawing permanently. It does not establish UI state.
-extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy) {
+extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy,
+                                    uint32_t pitch = width) {
     if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != width || h != height ||
+        pitch < width || pitch > UINT32_MAX / height ||
         !copy || __atomic_exchange_n(&sampling, 1, __ATOMIC_ACQUIRE)) return false;
     const uint64_t us = deviceUs();
-    if (bar.events < 16 || bar.first) bar.observe("bar", brightBar(pixels), copy, us);
-    if (band.events < 48 || band.first) band.observe("band", brightBand(pixels), copy, us);
+    if (bar.events < 16 || bar.first) bar.observe("bar", brightBar(pixels, pitch), copy, us);
+    if (band.events < 48 || band.first) band.observe("band", brightBand(pixels, pitch), copy, us);
     uint32_t index = __atomic_load_n(&produced, __ATOMIC_RELAXED);
     // Decide ownership on every boot copy even when USB has a backlog.
-    bool logo = !handedOff && bootLogo(pixels);
+    bool logo = !handedOff && bootLogo(pixels, pitch);
     if (logo) {
         if (!lastLogo) printf("NX769J GOP phase=logo copy=%u us=%llu\n", copy, (unsigned long long)us);
         lastLogo = us;
@@ -272,10 +274,9 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
         Preview &frame = queue->frames[index & 1];
         frame.us = us;
         frame.copy = copy;
-        // Read adjacent BGRA pixels in pairs on the aligned 4464-byte GOP
-        // stride. Keep the scalar path for a 4-byte-aligned view.
+        // Both the padded BGRA source and the packed GOP contain 1116 visible pixels.
         for (unsigned y = 0; y < height; y++) {
-            const auto row = pixels + y * width;
+            const auto row = pixels + y * pitch;
             if (!(reinterpret_cast<uintptr_t>(row) & 7)) {
                 using Pair = uint64_t __attribute__((may_alias));
                 auto pairs = reinterpret_cast<const volatile Pair *>(row);

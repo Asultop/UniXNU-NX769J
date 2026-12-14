@@ -117,30 +117,35 @@ void domain(unsigned seq, unsigned id, int busy) {
 
 extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {
     static unsigned sequence;
-    static bool initialized;
+    static bool initialized, enabled, epssStarted;
     if (!ready) {
         for (auto &load : loads) load = {};
         return;
     }
     if (!initialized) {
-        if (!active) return;
         initialized = true;
         unsigned opt = 0;
-        if (!PE_parse_boot_argn("nx769j-opp-ro", &opt, sizeof(opt)) || opt != 1) return;
+        enabled = PE_parse_boot_argn("nx769j-opp-ro", &opt, sizeof(opt)) && opt == 1;
+        if (!enabled) return;
         printf("NX769J OPP read-only mapping\n");
-        epss = reinterpret_cast<Regs>(ml_io_map_with_prot(kEpss, kDomains * kWindow, VM_PROT_READ));
         tm = reinterpret_cast<Regs>(ml_io_map_with_prot(ts::Base, ts::Banks * ts::Stride, VM_PROT_READ));
-        printf("NX769J OPP mapped epss=%d tm=%d\n", epss != nullptr, tm != nullptr);
     }
-    if (!epss && !tm) return;
+    if (!enabled) return;
+    // An idle secondary can miss an entire timer or IPI interval. Only
+    // EPSS needs that activity check. Never suppress a TSENS report for it.
     ++sequence;
-    if (tm) {
-        unsigned retries = 0;
-        int temp[ts::Groups];
-        for (unsigned i = 0; i < ts::Groups; ++i)
-            temp[i] = ts::hottest(i, [](unsigned off) { return readReg(tm, off); }, retries);
-        printf("NX769J THERM n=%u deciC=%d,%d,%d,%d gpu=%d retry=%u\n",
-               sequence, temp[0], temp[1], temp[2], temp[3], temp[4], retries);
+    unsigned retries = 0;
+    int temp[ts::Groups];
+    for (unsigned i = 0; i < ts::Groups; ++i)
+        temp[i] = tm ? ts::hottest(i, [](unsigned off) { return readReg(tm, off); }, retries) : ts::Missing;
+    printf("NX769J THERM n=%u deciC=%d,%d,%d,%d gpu=%d retry=%u\n",
+           sequence, temp[0], temp[1], temp[2], temp[3], temp[4], retries);
+
+    if (!epssStarted) {
+        if (!active || !tm) return;
+        epssStarted = true;
+        epss = reinterpret_cast<Regs>(ml_io_map_with_prot(kEpss, kDomains * kWindow, VM_PROT_READ));
+        printf("NX769J OPP mapped epss=%d tm=%d\n", epss != nullptr, tm != nullptr);
     }
     if (epss) {
         int busy[kDomains] = {-1, -1, -1, -1};
