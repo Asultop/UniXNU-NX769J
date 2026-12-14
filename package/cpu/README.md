@@ -113,3 +113,13 @@ step 7, PSCI result 0 and failure 0. `timer` and `ipi` are bitmasks of logical
 CPUs whose counters changed since the preceding sample. Check more than one
 interval. `cdc_busy` counts dropped console writes, not USB disconnects.
 This is not an EPSS, per-process affinity or thermal policy test.
+
+On XNU 12377 the secondary sets `StartedState` before `PE_cpu_machine_init`.
+`processor_cpu_reinit` still requires `SIGPdisabled` until it unmasks IRQs.
+Keep the startup SPI enabled and let the receiving CPU clear the bit in its
+IPI handler. A sender clearing it early can queue `SIGPast` in this window,
+as seen in the [run 13 panic](../../docs/EARLY-CDC.md#d94ap-ram-run-13).
+The board patch keeps the secondary boot data cache writebacks. It leaves
+XNU's signal, idle and reinitialization checks intact. Repeat the ordinary,
+stop-FEED and unfed boots. Check each capture for a panic separately from
+its watchdog return, then verify recurring timer and IPI deltas under load.
