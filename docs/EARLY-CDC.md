@@ -633,3 +633,51 @@ seven available CPUs and `ready=0x7f`. Nineteen had both activity masks at
 `0x7f`. Both HID drivers registered. There were 7125 key polls without an
 event and 67500 Goodix polls with two frames and no contacts, faults or
 resets. No physical gesture, unlock or Adreno rendering was verified.
+
+## D94AP RAM run 16
+
+On December 14, 2026, `bc49da2` passed the two QEMU menus, 11 entry cases
+and 76 host tests. The strict kernel SHA-256 was
+`25c3bef6d83360b4591b81813e937510ee6c2532527dd941f6715dab2cb1ec88`.
+The backup matched run 15. Only `boot_a` was written. Its 96 MiB readback
+matched `7e86ad527edf43fb707f8281400b711c8581071c847df66b013929ab334f1740`.
+The COM20 capture `hw-ram16/boot.cdc` contained 629863 bytes and 112 ACKs.
+SHA-256 was `ef05a5907dc3efb7fa44e8c6722bc0b602c33c80bdd8489ec77e54b5eb79f725`.
+The host observed COM10 `05c6:9008` on USB 1-2.2 0.360 s after GO.
+
+All five V3 images passed the native 1116x2480 CRC checks. Capture work
+below includes pixel sampling but excludes queueing and USB delivery.
+
+| Copy | Device seconds | Capture ms | GOP image |
+| ---: | ---: | ---: | --- |
+| 1 | 127.295934 | 34.685 | Logo |
+| 8 | 200.971210 | 35.143 | Dimmer logo |
+| 24 | 203.425795 | 104.661 | Bar and info button |
+| 364 | 213.438526 | 224.850 | Bar and info button |
+| 702 | 266.983071 | 213.257 | Spinner |
+
+Both bar images missed the bright text band. During the first bar run
+(copies 18 to 505), the band matched copies 51 to 147, 218 to 321 and
+388 to 476. The first band was sampled for 2.356636 s within an outer
+window of 2.406475 s. The first bar was sampled for 16.828149 s within
+16.968261 s. A later clear closed both probes after copy 3053. The 11
+band runs measure pixel contrast, not text identity or user actions.
+
+Goodix reported 77500 polls, 283 frames, 266 contacts, five downs, no
+bad frames and no resets. Two bottom-edge strokes rose 701 and 1548 pixels
+in 373 and 448 ms. Both ended without missed samples or resets. The last
+sampled HID report 3 had 256 accepted and none refused. Two power down/up
+pairs reached the callback. No volume-key pair appeared in 8375 polls.
+
+At 229.976491 s backboardd PID 65 exited with status `0x6`, reason `2/0x6`.
+Subtracting the reported shared-cache slide `0x14e0000` from frame 3
+(`0x1859442ac`) gives the same QuartzCore `push_surface` assertion site as
+[run 11](#d94ap-ram-run-11). At 230.308724 s SpringBoard PID 29 exited
+with status `0x9`, reason `15/0x0`. The log later recorded backboardd PID
+433 and SpringBoard PID 438. The input samples do not establish the cause
+of either exit or prove that the screen unlocked.
+
+OS, SystemOS and RAM OwnerData mounted. The capture contained 24 unprefixed
+SMP reports, 21 with all three masks at `0x7f`. The final counters showed
+3057 retired swaps, 3053 CPU copies, four clears, no refusals and no transfer
+errors. No kernel panic appeared. Native Adreno was off.

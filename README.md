@@ -43,6 +43,9 @@ The secondary CPU startup assertion from run 13 did not recur in the
 [Run 15](docs/EARLY-CDC.md#d94ap-ram-run-15) recorded the moving gesture bar
 and two GOP clears on the device clock. The last image preceded the first
 clear by 16.37 seconds. Do not time the prompt from screenshots alone.
+[Run 16](docs/EARLY-CDC.md#d94ap-ram-run-16) captured native 1116x2480 images,
+two physical upward strokes and power-key callbacks. The QuartzCore abort
+from run 11 recurred in backboardd. Both UI services restarted.
 
 The standalone build below omits the IPSW drivers and panics at
 `trust_cache_init` with `image4 interface not available`. Use the strict
