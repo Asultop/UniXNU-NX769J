@@ -13,9 +13,11 @@ python scripts/nx769j-milestone.py out/ios27/ram08/boot.cdc
 python scripts/nx769j_gop_preview.py out/ios27/ram08/boot.cdc --out out/ios27/ram08/previews
 ```
 
-The display callback samples aligned pixels only after a CPU copy. A worker
-sends up to five 144x320 RGB565 previews, two initially and later ones at
-least ten seconds apart when new copies arrive. `NX769J FB` carries the
+The display callback samples aligned pixels after a full CPU copy, before
+any boot text is repainted. A worker sends up to five 144x320 RGB565
+previews. The first two different pictures need no delay. Later samples
+are at least ten seconds apart. A repeat of the last accepted pixel array
+does not consume a slot. GOP totals continue after the last preview. `NX769J FB` carries the
 sequence, copy number, zero-based row, CRC-32 and hex pixels. The checksum
 covers three little-endian 32-bit indices followed by 144 little-endian
 16-bit pixels. The decoder removes interleaved observer ACKs, rejects

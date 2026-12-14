@@ -53,19 +53,27 @@ void send(const Preview &frame, uint32_t sequence) {
 }
 
 void worker(void *, wait_result_t) {
-    unsigned idle = 0;
-    for (uint32_t i = 0; i < limit; i++) {
-        while (__atomic_load_n(&produced, __ATOMIC_ACQUIRE) == i) {
-            IOSleep(100);
-            if (++idle % 100 == 0) nx769j_preview_status();
+    uint32_t i = 0;
+    uint64_t start = mach_absolute_time();
+    for (;;) {
+        if (i < limit && __atomic_load_n(&produced, __ATOMIC_ACQUIRE) != i) {
+            send(queue[i & 1], i + 1);
+            __atomic_store_n(&consumed, ++i, __ATOMIC_RELEASE);
+            if (i == limit) {
+                // The last release publication was the producer's final access.
+                IOFreeData(queue, queueBytes);
+                queue = nullptr;
+            }
+        } else {
+            IOSleep(i == limit ? 1000 : 100);
         }
-        send(queue[i & 1], i + 1);
-        __atomic_store_n(&consumed, i + 1, __ATOMIC_RELEASE);
+        uint64_t elapsed = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+        if (elapsed >= 10000000000ULL) {
+            nx769j_preview_status();
+            start = mach_absolute_time();
+        }
     }
-    // The producer published the final copy and will never touch a slot again.
-    IOFreeData(queue, queueBytes);
-    queue = nullptr;
-    thread_terminate(current_thread());
 }
 
 bool requested(const char *arg) {
@@ -91,9 +99,12 @@ extern "C" void nx769j_preview_start(void) {
 
 // The copy callback runs after the component's store barrier. Do not sleep,
 // enqueue raw pointers or ever wait for a consumer on the display work loop.
-extern "C" void nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy) {
-    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != 1116 || h != 2480 ||
-        !copy || __atomic_exchange_n(&sampling, 1, __ATOMIC_ACQUIRE)) return;
+// Return true only for the measured ram10 boot logo (RGB565 CRC, no overlay).
+// Busy, unsupported or different frames end the panel log conservatively.
+extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy) {
+    if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != 1116 || h != 2480 ||
+        !copy || __atomic_exchange_n(&sampling, 1, __ATOMIC_ACQUIRE)) return false;
+    bool logo = false;
     uint32_t index = __atomic_load_n(&produced, __ATOMIC_RELAXED);
     uint64_t now = mach_absolute_time(), elapsed = 0;
     absolutetime_to_nanoseconds(now - last, &elapsed);
@@ -108,9 +119,16 @@ extern "C" void nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
                 frame.rows[y][x] = ((bgr >> 8) & 0xf800) | ((bgr >> 5) & 0x07e0) | ((bgr >> 3) & 31);
             }
         }
-        last = now;
-        __atomic_store_n(&produced, index + 1, __ATOMIC_RELEASE);
-        if (index + 1 == limit) __atomic_store_n(&enabled, 0, __ATOMIC_RELEASE);
+        // The other slot is stable until we publish this one. Comparing
+        // pixels excludes the increasing swap number and the row CRCs.
+        bool repeated = index && !memcmp(frame.rows, queue[(index - 1) & 1].rows, sizeof(frame.rows));
+        if (index < 2) logo = ~crc(~0u, frame.rows, sizeof(frame.rows)) == 0xde86e34du;
+        if (!repeated) {
+            last = now;
+            if (index + 1 == limit) __atomic_store_n(&enabled, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&produced, index + 1, __ATOMIC_RELEASE);
+        }
     }
     __atomic_store_n(&sampling, 0, __ATOMIC_RELEASE);
+    return logo;
 }

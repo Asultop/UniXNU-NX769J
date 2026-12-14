@@ -1,0 +1,153 @@
+/* SPDX-License-Identifier: MIT */
+/* 24A446 supervised RAM boot only. CPU0 runs XNU. CPU1 never waits for
+ * or draws console text. No new framebuffer mappings or USB readers. */
+#include <IOKit/IOLib.h>
+#include <console/video_console.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
+#include "Nx769jEarlyConsole.h"
+#include "Nx769jBootLog.h"
+
+extern struct vc_info vinfo;
+extern unsigned char iso_font[256 * 16];
+extern struct nx_early_console nx769j_cdc_mailbox;
+
+#define NX_PANEL_PA 0xe3940000ULL
+#define NX_PANEL_W 1116u
+#define NX_PANEL_H 2480u
+_Static_assert(NX_LOG_X + NX_LOG_WIDTH <= NX_PANEL_W && NX_LOG_Y + NX_LOG_HEIGHT < NX_PANEL_H / 3,
+    "Keep the boot log clear of the logo");
+
+/* The scanout producer increments the generation BEFORE overwriting a
+ * frame. Odd tickets block rendering. Only a verified logo reopens it. */
+static unsigned generation, released;
+static struct nx_boot_log logbook;
+static unsigned cursor;
+
+void nx769j_panel_prepare(void)
+{
+    __atomic_fetch_or(&generation, 1u, __ATOMIC_ACQ_REL);
+}
+
+void nx769j_panel_complete(int logo, unsigned copy)
+{
+    if (__atomic_load_n(&released, __ATOMIC_ACQUIRE)) return;
+    if (!logo) {
+        nx769j_panel_prepare();
+        __atomic_store_n(&released, 1, __ATOMIC_RELEASE);
+        printf("NX769J panel handoff copy=%u\n", copy);
+        return;
+    }
+    __atomic_add_fetch(&generation, 1u, __ATOMIC_RELEASE);
+    if (copy <= 3) printf("NX769J panel logo copy=%u\n", copy);
+}
+
+static int mapping_valid(void)
+{
+    return vinfo.v_physaddr == NX_PANEL_PA && vinfo.v_baseaddr && !(vinfo.v_baseaddr & 3) &&
+        vinfo.v_depth == 32 && !vinfo.v_rotate && vinfo.v_width == NX_PANEL_W &&
+        vinfo.v_height == NX_PANEL_H && vinfo.v_rowbytes == NX_PANEL_W * 4;
+}
+
+/* The published head bounds a best-effort, read-only tail. The producer
+ * never acquires a display lock. Skip old traffic after a scheduling gap. */
+static void consume(struct nx_boot_log *log, unsigned *position)
+{
+    struct nx_early_console *m = &nx769j_cdc_mailbox;
+    unsigned end = __atomic_load_n(&m->head, __ATOMIC_ACQUIRE);
+    if (end - *position > 8192) {
+        *position = end - 8192;
+        log->skip = 1;
+        log->length = 0;
+    }
+    while (*position != end) {
+        uint8_t c = __atomic_load_n(&m->text[*position & (NX_EARLY_BYTES - 1)], __ATOMIC_RELAXED);
+        nx_log_byte(log, c);
+        (*position)++;
+    }
+}
+
+static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
+{
+    const char *title = fault ? "NX769J   XNU PANIC   |   USB CDC" :
+        (ticket ? "NX769J   iOS 27   |   XNU + GOP   |   USB CDC" : "NX769J   iOS 27   |   XNU   |   USB CDC");
+    unsigned checked = 0;
+    for (unsigned y = 0; y < NX_LOG_HEIGHT; y++) {
+        unsigned row = y / 32;
+        const char *text = row ? log->lines[(log->next + row - 1) % NX_LOG_ROWS] : title;
+        unsigned ink = !row ? (fault ? 0xffff7050u : 0xff53e0f0u) :
+            (row == NX_LOG_ROWS ? 0xffffffffu : 0xffc5d4e0u);
+        /* One scanline at a time. On this single-XNU-CPU target neither a
+         * display task nor a mapping change can slip between check and store. */
+        if (!fault) disable_preemption();
+        int ok = __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == ticket && mapping_valid();
+        if (ok) {
+            volatile uint32_t *line = (volatile uint32_t *)vinfo.v_baseaddr + (NX_LOG_Y + y) * NX_PANEL_W + NX_LOG_X;
+            nx_log_scanline(line, iso_font, text, y % 32, ink);
+            if (!row && !(y & 1)) {
+                unsigned bits = iso_font['N' * 16 + y / 2];
+                for (unsigned bit = 0; bit < 8; bit++)
+                    if ((bits & (1u << bit)) && line[2 * bit] == ink) checked++;
+            }
+        }
+        if (!fault) enable_preemption();
+        if (!ok) return 0;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return checked != 0;
+}
+
+static void panel_worker(void *unused, wait_result_t result)
+{
+    unsigned last_ticket = ~0u, last_serial = 0;
+    while (!__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
+        unsigned ticket = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+        if (!(ticket & 1)) {
+            consume(&logbook, &cursor);
+            if ((ticket != last_ticket || last_serial != logbook.serial) && paint(&logbook, ticket, 0)) {
+                if (ticket != last_ticket) printf("NX769J panel readback=%u lines=%u\n", ticket / 2, logbook.serial);
+                last_ticket = ticket;
+                last_serial = logbook.serial;
+            }
+        }
+        IOSleep(250);
+    }
+    thread_terminate(current_thread());
+}
+
+static int flag(const char *arg)
+{
+    unsigned value = 0;
+    return PE_parse_boot_argn(arg, &value, sizeof(value)) && value == 1;
+}
+
+static unsigned enabled;
+void nx769j_panel_start(void)
+{
+    PE_Video v = {0};
+    if (!flag("nx769j-fb") || !flag("nx769j-cdc-wd") || !flag("nx769j-cdc-early") || !flag("cpus") ||
+        !flag("offline-legacy-cpu-present") || PE_current_console(&v) || v.v_display != 1 ||
+        v.v_baseAddr != NX_PANEL_PA || v.v_width != NX_PANEL_W || v.v_height != NX_PANEL_H ||
+        v.v_depth != 32 || v.v_rotate || v.v_offset || v.v_rowBytes != NX_PANEL_W * 4) return;
+    thread_t thread = THREAD_NULL;
+    __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
+    int rc = kernel_thread_start(panel_worker, NULL, &thread);
+    if (rc == KERN_SUCCESS) thread_deallocate(thread);
+    printf("NX769J panel start=%d mapped=%d\n", rc, mapping_valid());
+}
+
+/* The panic CPU is about to park. Avoid the scheduler, allocation, recursive
+ * printing and the potentially interrupted worker's scratch buffer. */
+void nx769j_panel_panic(void)
+{
+    static struct nx_boot_log fault;
+    unsigned ticket = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || (ticket & 1) ||
+        __atomic_load_n(&released, __ATOMIC_ACQUIRE) || !mapping_valid()) return;
+    unsigned pos = 0;
+    consume(&fault, &pos);
+    if (fault.length) nx_log_byte(&fault, '\n');
+    paint(&fault, ticket, 1);
+}

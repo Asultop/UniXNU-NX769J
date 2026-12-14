@@ -187,7 +187,7 @@ def check_gop_display(root, record, arguments):
                 'nx769j-touch=1', 'offline-key-events=1', 'sheng-aks=1'):
         require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
                 'CPU display requires exactly one ' + arg)
-    forbidden = ('dpu-scanout', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home',
+    forbidden = ('dpu-scanout', 'fb-diff', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home',
                  'offline-keystore', 'sheng-aks-sls')
     require(not any(a.partition('=')[0] in forbidden for a in arguments), 'Unsupported display, input or RAM state override')
     buttons = [node['props'] for node in root['children'] if node['name'] == 'buttons']

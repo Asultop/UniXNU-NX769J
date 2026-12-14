@@ -97,6 +97,8 @@ class BootProgressTest(unittest.TestCase):
     def test_gop_and_key_samples_are_separate_from_swap_and_hid_delivery(self):
         lines = [b'NX769J GOP mapping=1 1116x2480 row=4464 bytes=11070720 scale=3',
                  b'NX769J GOP registered=1', b'NX769J GOP disp0 match=1 attach=1 start=1',
+                 b'NX769J panel start=0 mapped=1', b'NX769J panel readback=0 lines=2',
+                 b'NX769J panel logo copy=1', b'NX769J panel readback=1 lines=170', b'NX769J panel handoff copy=3',
                  b'NX769J KEYS polls 125 events 0 faults 0 worst 44 ms down 0 pon 00 gpio 01',
                  b'NX769J KEYS volume up down ts 42 callback no',
                  b'NX769J HID family=0x0 size=0xd0 resource=1', b'NX769J HID meta=0x0 init=1 attach=1 start=1',

@@ -25,7 +25,9 @@ void nx769j_keys_start(void);
 void nx769j_preview_start(void);
 uint64_t native_legacy_surface_stride(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
-void nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t);
+void nx769j_panel_prepare(void);
+void nx769j_panel_complete(int, unsigned);
+bool nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t);
 }
 
 namespace {
@@ -174,12 +176,19 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uin
         w, h, format, planes, stride, allocation, length);
 }
 // CPU copy only. No firmware progress animation owns the buffer at this phase.
-bool native_legacy_prepare_scanout(void) { return owner != nullptr; }
+bool native_legacy_prepare_scanout(void) {
+    if (!owner) return false;
+    nx769j_panel_prepare();
+    return true;
+}
 void native_legacy_copy_timing_observed(uint64_t, uint64_t bytes) {
     if (sample(copies, 300)) printf("NX769J GOP cpu-copy=%u bytes=%llu\n", count(copies), bytes);
-    if (owner && pixels && bytes) nx769j_preview_copy(pixels, kWidth, kHeight, count(copies));
+    // Full copy has finished. Sample before any diagnostic text can land.
+    bool logo = owner && pixels && bytes && nx769j_preview_copy(pixels, kWidth, kHeight, count(copies));
+    nx769j_panel_complete(logo, count(copies));
 }
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
+    if (status) nx769j_panel_complete(false, count(copies));
     if (status && sample(errors, 100)) printf("NX769J GOP transfer failure=0x%x bytes=%llu\n", status, bytes);
 }
 void native_legacy_retirement_observed(IOService *display) {
@@ -187,7 +196,10 @@ void native_legacy_retirement_observed(IOService *display) {
         printf("NX769J GOP retired=%u copies=%u blanks=%u errors=%u\n", count(retired), count(copies), count(blanks), count(errors));
 }
 void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
-    if (kind == 1) __atomic_add_fetch(&blanks, 1, __ATOMIC_RELAXED);
+    if (kind == 1) {
+        nx769j_panel_complete(false, count(copies));
+        __atomic_add_fetch(&blanks, 1, __ATOMIC_RELAXED);
+    }
 }
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
 void native_legacy_swap_stage(unsigned) {}

@@ -56,6 +56,10 @@ __asm__(".pushsection __TEXT,__text,regular,pure_instructions\n"
 
 #ifdef NX769J_CDC_EARLY
 #include "Nx769jEarlyConsole.h"
+#ifdef NX769J_BOOT_PANEL
+extern void nx769j_panel_start(void);
+extern void nx769j_panel_panic(void);
+#endif
 /* DarwinBoot finds the unique aligned magic in writable kernel data. */
 struct nx_early_console nx769j_cdc_mailbox __attribute__((aligned(64))) = { .magic = NX_EARLY_MAGIC };
 static unsigned early_writer;
@@ -106,7 +110,7 @@ static void early_console(const char *src, unsigned size)
         __builtin_memcpy(m->text + offset, src, n);
         for (unsigned i = offset & ~63u; i < offset + n; i += 64) early_publish(m->text + i);
         barrier(NULL);
-        m->head += n;
+        __atomic_store_n(&m->head, m->head + n, __ATOMIC_RELEASE);
         early_publish(&m->head);
         barrier(NULL);
         src += n;
@@ -637,6 +641,9 @@ void nx769j_cdc_panic_wait(void)
 #ifdef NX769J_CDC_EARLY
     if (observer_active()) {
         nx769j_early_stage(30);
+#ifdef NX769J_BOOT_PANEL
+        nx769j_panel_panic();
+#endif
         for (;;) __asm__ volatile("wfe");
     }
 #endif
@@ -684,6 +691,9 @@ void nx769j_cdc_start(void)
         static const char marker[] = "NX769J XNU " NX769J_CDC_BUILD " kernel_bootstrap_thread irqs on\r\n";
         nx769j_early_stage(18);
         nx769j_cdc_console(marker, sizeof(marker) - 1);
+#ifdef NX769J_BOOT_PANEL
+        nx769j_panel_start();
+#endif
         return; /* The observer remains the only DMA, USB and EDL owner. */
     }
 #endif

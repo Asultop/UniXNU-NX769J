@@ -225,7 +225,7 @@ class DiagnosticTests(unittest.TestCase):
         for dt in (tree(), tree(display, display), tree(display, dict(display, name='gop-display'))):
             with self.assertRaisesRegex(ValueError, 'provider'):
                 boot.check_gop_display(dt, record, args)
-        for flag in ('nx769j-keyinject=2', 'fb-gpu=1', 'dpu-scanout=2', 'vsync=120', 'nx769j-hid=0',
+        for flag in ('nx769j-keyinject=2', 'fb-diff=1', 'fb-gpu=1', 'dpu-scanout=2', 'vsync=120', 'nx769j-hid=0',
                      'offline-hid-home=1', 'offline-hid-auto-home=30', 'nx769j-fb=1', 'nx769j-touch=0',
                      'offline-key-events=0', 'sheng-aks=0', 'offline-keystore=1', 'sheng-aks-sls=1'):
             with self.assertRaises(ValueError):

@@ -19,7 +19,11 @@ def build(record, sources, out):
     if build_id not in ('20F66', '24A446'):
         raise ValueError(f'Unsupported CDC target: {build_id}')
     objects = []
-    for name in ('Dwc3', 'QcomUsbQualify', 'QcomUsbDmaDomain', 'Nx769jEdl', 'Nx769jCdc'):
+    units = ['Dwc3', 'QcomUsbQualify', 'QcomUsbDmaDomain', 'Nx769jEdl', 'Nx769jCdc']
+    panel = build_id == '24A446' and os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') == '1'
+    if panel:
+        units.append('Nx769jPanel')
+    for name in units:
         obj = out / (name + '.o')
         args = iter(record['arguments'])
         command = []
@@ -35,6 +39,8 @@ def build(record, sources, out):
                 command.append(str(sources / (name + '.c')) if arg == record['file'] else arg)
         if build_id == '24A446':
             command.extend(['-DNX769J_CDC_EARLY=1', '-DNX769J_CDC_BUILD="24A446"'])
+        if panel:
+            command.append('-DNX769J_BOOT_PANEL=1')
         subprocess.run(command, cwd=record['directory'], check=True)
         data = obj.read_bytes()
         check_object(data, name)
