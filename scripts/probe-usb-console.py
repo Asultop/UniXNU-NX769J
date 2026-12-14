@@ -217,7 +217,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     stopped = verify_unfed
     request = None
     normal_return = False
-    ui_failure = thermal_failure = None
+    ui_failure = safety_stop = None
     temperature_sequence = 0
     temperature_deadline = opened_at + 35
     last_rx = None
@@ -236,7 +236,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
             report('Keeping DTR high without sending FEED. Checking the first 45 s lease.')
         while time.monotonic() < deadline:
             try:
-                if wd and not stopped and not thermal_failure and (not wd.count or time.monotonic() + 1 < feed_until):
+                if wd and not stopped and not safety_stop and (not wd.count or time.monotonic() + 1 < feed_until):
                     wd.tick()
                 data = reader.read(min(max(reader.in_waiting, 1), 16384))
             except OSError as error:
@@ -282,22 +282,26 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     tail = block[-keep:]
                     if found_marker:
                         report('Received ' + found_marker.decode('ascii'))
-            if thermal_stop_c is not None and not stopped and not thermal_failure:
+            if edl_at_end and not stopped and not safety_stop and observer.progress.supply_trip:
+                sid, levels = observer.progress.supply_trip
+                safety_stop = f'BCL SID{sid} level bits {levels:#x}'
+                report('Power stop requested: ' + safety_stop)
+            if thermal_stop_c is not None and not stopped and not safety_stop:
                 progress = observer.progress
                 if progress.temperature_sequence > temperature_sequence:
                     temperature_sequence = progress.temperature_sequence
                     temperature_deadline = time.monotonic() + 35
                     peak, sequence = progress.temperature_peak
                     if progress.temperature_incomplete:
-                        thermal_failure = 'incomplete temperature group'
+                        safety_stop = 'incomplete temperature group'
                     elif peak >= thermal_stop_c * 10:
-                        thermal_failure = f'TSENS sample {sequence} reached {peak / 10:.1f} C'
+                        safety_stop = f'TSENS sample {sequence} reached {peak / 10:.1f} C'
                     else:
                         report(f'TSENS sample {temperature_sequence}, session peak {peak / 10:.1f} C.')
                 elif time.monotonic() >= temperature_deadline:
-                    thermal_failure = 'no new TSENS sample for 35 s'
-                if thermal_failure:
-                    report('Thermal stop requested: ' + thermal_failure)
+                    safety_stop = 'no new TSENS sample for 35 s'
+                if safety_stop:
+                    report('Thermal stop requested: ' + safety_stop)
             if request and request.sent is None:
                 # Drain the panic tail before PREPARE. Keep both directions on
                 # this handle so reopening CDC cannot purge queued log bytes.
@@ -306,7 +310,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     report('CDC-EDL handshake expired. Waiting for the watchdog.')
                     request = None
                 # A running system can keep logging without a quiet gap.
-                elif (thermal_failure or request.next_query is not None or now - last_rx >= 0.6 or
+                elif (safety_stop or request.next_query is not None or now - last_rx >= 0.6 or
                       ((ui_failure or normal_return) and now - wd.last_ack >= 2.0)):
                     try:
                         if request.poll(data):
@@ -332,9 +336,9 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                     break
                 if verify_return and not stopped and wd.count and not wd.pending:
                     reached = stop_after is not None and wd.count >= stop_after
-                    if not thermal_failure and not reached and (not until_fault or time.monotonic() < feed_until):
+                    if not safety_stop and not reached and (not until_fault or time.monotonic() < feed_until):
                         continue
-                    if until_fault and not thermal_failure:
+                    if until_fault and not safety_stop:
                         report('Fresh post-fault watchdog ACK verified.' if reached else
                                'Capture budget reached. Reserving time for 9008.')
                     # Never treat an unconfirmed fault or a pending FEED as a normal end.
@@ -370,7 +374,7 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     if verify_return and (not stopped or not return_verified):
         report('Watchdog return was not verified.')
         return 1
-    if failure or link_failed or thermal_failure:
+    if failure or link_failed or safety_stop:
         return 1
     if wd and (not wd.count or wd.pending):
         report('Incomplete watchdog exchange.')
@@ -407,7 +411,7 @@ def main():
                         help='after a fresh post-fault ACK and quiet capture, request CDC-EDL on the open port. '
                              'Requires --watchdog-until-fault and --location. Retains timeout recovery.')
     parser.add_argument('--edl-at-end', action='store_true',
-                        help='on normal capture expiry after XNU IRQs, use CDC-EDL on the same port. '
+                        help='after XNU IRQs, use CDC-EDL on a BCL trip or normal expiry. '
                              'Requires --watchdog-until-fault and --location. Keep the lease as fallback.')
     parser.add_argument('--thermal-stop-c', type=int, metavar='C',
                         help='with --edl-at-end, stop on a TSENS group at C (1..90), invalid data or 35 s without samples')

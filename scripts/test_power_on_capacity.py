@@ -33,6 +33,20 @@ payload = tomllib.loads((HERE.parent / 'board.toml').read_text(encoding='utf-8')
 
 
 class CapacityTests(unittest.TestCase):
+    def test_bcl_requires_both_enabled_stock_peripherals(self):
+        bus = '/soc/qcom,spmi@c42d000'
+        nodes = {bus: {}}
+        for name, sid in (('qcom,pm8550@1', 1), ('qcom,pm8550b@7', 7)):
+            path = bus + '/' + name
+            nodes[path] = {'reg': struct.pack('>II', sid, 0)}
+            nodes[path + '/bcl@4700'] = {'compatible': b'qcom,bcl-v5\0', 'reg': struct.pack('>II', 0x4700, 0x100)}
+        with patch.object(boot.fdt, 'walk', return_value=nodes):
+            boot.check_bcl_handoff(b'')
+            for node, field, bad in ((path, 'reg', struct.pack('>II', 1, 0)), (bus, 'status', b'disabled\0'),
+                                     (path + '/bcl@4700', 'compatible', b'qcom,bcl-v4\0')):
+                with patch.dict(nodes[node], {field: bad}), self.assertRaisesRegex(ValueError, 'BCL'):
+                    boot.check_bcl_handoff(b'')
+
     def test_page_rounding_and_footer(self):
         limit = 100593664
         self.assertEqual(boot.check_capacity(24447844, limit), 76140544)
@@ -194,6 +208,15 @@ class DiagnosticTests(unittest.TestCase):
         gpu = survey + ['nx769j-gpu-ro=1']
         observed = power + b'NX769J GPU gates stage=\0NX769J GPU ARC match=\0'
         boot.check_early_console(observed, paired, gpu, root)
+        bcl = gpu + ['nx769j-keys=1', 'nx769j-bcl=1']
+        monitored = observed + b'NX769J BCL routes sid1=\0NX769J BCL trip sid=\0NX769J BCL sid=\0nx769j-bcl\0'
+        boot.check_early_console(monitored, paired, bcl, root)
+        with self.assertRaisesRegex(ValueError, 'BCL'):
+            boot.check_early_console(observed, paired, bcl, root)
+        for bad in (bcl + ['nx769j-bcl=1'], bcl + ['nx769j-keys=0'], bcl + ['nx769j-gpu-cx=1'],
+                    [a for a in bcl if a != 'nx769j-epss=1']):
+            with self.assertRaisesRegex(ValueError, 'BCL'):
+                boot.check_early_console(monitored, paired, bad, root)
         cx = survey + ['nx769j-root=1', 'nx769j-gpu-cx=1']
         guarded = observed + b'NX769J GPU CX status=\0nx769j-gpu-cx\0'
         boot.check_early_console(guarded, paired, cx, root)

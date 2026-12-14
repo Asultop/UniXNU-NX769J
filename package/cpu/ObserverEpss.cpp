@@ -2,6 +2,7 @@
 // D94AP only. One worker owns all reads, requests and baselines.
 // The CDC core shares d0 with CPU0. Its entire window stays read-only.
 #include "ObserverPolicy.h"
+#include "Bcl.h"
 #ifndef NX769J_OPP_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <mach/vm_prot.h>
@@ -14,6 +15,7 @@ extern "C" uint64_t nx769j_cpu_idle_mach(unsigned int);
 extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 #endif
 
+extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *out);
 extern "C" uint32_t nx769j_gop_copy_number(void);
 extern "C" unsigned nx769j_opp_cx_ready(void);
 extern "C" void nx769j_opp_touch(uint64_t now);
@@ -46,6 +48,24 @@ uint32_t readReg(Regs regs, unsigned offset) {
 using nx769j_epss::Table;
 using nx769j_epss::Policy;
 Policy policies[kDomains];
+nx769j_bcl::Guard supply;
+
+void monitorSupply(bool report) {
+    if (!supply.enabled) return;
+    const unsigned before[] = {supply.banks[0].tripped, supply.banks[1].tripped};
+    supply.poll(nx769j_bcl_read);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &b = supply.banks[i];
+        const unsigned sid = i ? 7 : 1;
+        const bool changed = before[i] != b.tripped;
+        if (changed || (report && b.tripped))
+            printf("NX769J BCL trip sid=%u levels=%u\n", sid, unsigned(b.tripped));
+        if (report || changed)
+            printf("NX769J BCL sid=%u state=%s rev=%u param=%02x en=%02x irq=%02x raw=%02x mv=%u errors=%u\n",
+                   sid, nx769j_bcl::name(b.state), unsigned(b.major), unsigned(b.param), unsigned(b.enable),
+                   unsigned(b.irq), unsigned(b.raw), b.mv, b.faults);
+    }
+}
 Table tables[kDomains];
 
 // Same source and core-count rules as the board's 20F66 CpuDvfs. Do not
@@ -157,7 +177,7 @@ struct IdleLoad {
     }
 };
 IdleLoad fastLoads[kCpus];
-uint64_t touchStart, lastTouch, lastFrame, lastSample, lastThermal;
+uint64_t touchStart, lastTouch, lastFrame, lastSample, lastThermal, lastSupplyReport;
 unsigned lastCopy, frameHistory;
 int temperature[ts::Groups];
 
@@ -188,6 +208,10 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
     if (!p.started) p.start(lut, req);
     if (req != p.last) return stop(id, "external-request");
     if (updateTemp) p.temperature(lut, temperature[id]);
+    // A supply cap is immediate, not subject to load hysteresis. Never
+    // overwrite the TSENS controller's state when applying a second limit.
+    const unsigned power = lut.atMost(supply.cap(lut.highest));
+    p.ceiling = power < p.thermal.row ? power : p.thermal.row;
     unsigned target = p.choose(lut, busy, touch, frames);
     unsigned raw = lut.index[target];
     if (req == raw) return;
@@ -208,7 +232,7 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
 // Same SMP worker, immediately after the EPSS tick. Never start a new
 // power domain on stale, incomplete or hot samples, or a failed governor.
 extern "C" unsigned nx769j_opp_cx_ready(void) {
-    if (!performance || nsSince(mach_absolute_time(), lastThermal) > 150000000) return 0;
+    if (!performance || !supply.ready() || nsSince(mach_absolute_time(), lastThermal) > 150000000) return 0;
     for (unsigned i = 1; i < kDomains; ++i)
         if (!policies[i].started || policies[i].failed) return 0;
     for (int t : temperature) if (t == ts::Missing || t < 0 || t >= 700) return 0;
@@ -232,6 +256,10 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     }
     const auto now = mach_absolute_time();
     const bool late = lastSample && nsSince(now, lastSample) > 300000000;
+    if (late) supply.good = 0;
+    const bool report = nsSince(now, lastSupplyReport) >= 5000000000ULL;
+    monitorSupply(report);
+    if (report) lastSupplyReport = now;
     lastSample = now;
     const bool sample = nsSince(now, lastThermal) >= 100000000;
     if (sample) {
@@ -273,6 +301,7 @@ extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {
         unsigned opt = 0;
         enabled = PE_parse_boot_argn("nx769j-opp-ro", &opt, sizeof(opt)) && opt == 1;
         control = !enabled && PE_parse_boot_argn("nx769j-epss", &opt, sizeof(opt)) && opt == 1;
+        supply.enabled = control && PE_parse_boot_argn("nx769j-bcl", &opt, sizeof(opt)) && opt == 1;
         enabled = enabled || control;
         if (!enabled) return;
         printf("NX769J OPP governor=%u\n", unsigned(control));

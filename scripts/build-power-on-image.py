@@ -296,6 +296,20 @@ def check_observer_cpus(root):
                 f'Unexpected CPU at ADT index {i}. Reserve MPIDR 0x100 for CDC')
 
 
+def check_bcl_handoff(blob):
+    nodes = dict(fdt.walk(blob))
+    bus = '/soc/qcom,spmi@c42d000'
+    for name, sid in (('qcom,pm8550@1', 1), ('qcom,pm8550b@7', 7)):
+        parent = bus + '/' + name
+        child = parent + '/bcl@4700'
+        require(all(path in nodes and nodes[path].get('status', b'okay\0') in (b'okay\0', b'ok\0')
+                    for path in (bus, parent, child)) and
+                nodes[parent].get('reg') == struct.pack('>II', sid, 0) and
+                nodes[child].get('compatible') == b'qcom,bcl-v5\0' and
+                nodes[child].get('reg') == struct.pack('>II', 0x4700, 0x100),
+                f'Unexpected NX769J BCL binding at SID{sid}')
+
+
 def check_gpu_handoff(blob):
     nodes = dict(fdt.walk(blob))
     def expect(name, *cells):
@@ -315,6 +329,13 @@ def check_early_console(kernel, loader, arguments, root=None):
     survey = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-ro']
     gpu = [a for a in arguments if a.partition('=')[0] in ('nx769j-gpu-ro', 'nx769j-gpu-cx')]
     modem = [a for a in arguments if a.partition('=')[0] == 'nx769j-modem-ro']
+    bcl = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcl']
+    if bcl:
+        require(bcl == ['nx769j-bcl=1'] and control == ['nx769j-epss=1'] and gpu == ['nx769j-gpu-ro=1'] and
+                [a for a in arguments if a.partition('=')[0] == 'nx769j-keys'] == ['nx769j-keys=1'] and
+                all(marker in kernel for marker in (b'NX769J BCL routes sid1=', b'NX769J BCL trip sid=',
+                                                     b'NX769J BCL sid=', b'nx769j-bcl\0')),
+                'BCL requires the supervised governor, SPMI keys, guarded kernel and read-only GPU')
     if modem:
         require(modem == ['nx769j-modem-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
                 [a for a in arguments if a.partition('=')[0] == 'nx769j-root'] == ['nx769j-root=1'] and
@@ -501,6 +522,8 @@ def large_fat(args, dest, loader):
                 blob = updated
         root = check_adt(blob, profile, spec, bool(report['gpu_addon_sha256']), has_data)
         check_early_console(kernel, loader, spec['kernel_args'], root)
+        if 'nx769j-bcl=1' in spec['kernel_args']:
+            check_bcl_handoff(args.abl_fdt.read_bytes())
         if 'nx769j-adsp-ro=1' in spec['kernel_args']:
             require(has_data, 'ADSP survey needs a RAM Data seed')
             nx769j_adsp.check_handoff(args.abl_fdt.read_bytes())

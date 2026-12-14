@@ -11,11 +11,25 @@ static uint64_t mach_absolute_time() { return clockNs; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static unsigned copies;
 extern "C" uint32_t nx769j_gop_copy_number(void) { return copies; }
-static bool control;
+static bool control, bcl;
+static unsigned badSid, polls[8];
+static uint8_t bclRegs[8][128];
+extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *value) {
+    assert(bcl && (sid == 1 || sid == 7));
+    assert(offset == 1 || offset == 14 || offset == 0x46 || offset == 8 || offset == 0x76);
+    ++polls[sid];
+    if (badSid == sid) return false;
+    *value = bclRegs[sid][offset];
+    return true;
+}
 static unsigned maps, reads, option = 1;
 static bool failTm;
 static uint32_t domains[4096], sensors[3072];
 static bool PE_parse_boot_argn(const char *name, unsigned *out, unsigned size) {
+    if (!std::strcmp(name, "nx769j-bcl")) {
+        *out = bcl;
+        return bcl;
+    }
     if (!std::strcmp(name, "nx769j-epss")) {
         *out = control;
         return control;
@@ -98,6 +112,52 @@ static void checkGovernor() {
         for (unsigned c = 0; c < 7; ++c) if (!(active & (1u << c))) idleMach[c] += 50000000;
         nx769j_opp_tick(1);
     };
+    if (bcl) {
+        using namespace nx769j_bcl;
+        auto &a = supply.banks[0];
+        auto &b = supply.banks[1];
+        for (unsigned i = 1; i <= 7; i += 6) {
+            bclRegs[i][1] = 4;
+            bclRegs[i][14] = i == 1 ? 0x30 : 1;
+            bclRegs[i][0x46] = 0x80;
+            bclRegs[i][0x76] = 80;
+        }
+        tick(0xff);
+        assert(a.state == NoAdc && !a.mv && polls[1] == 4 && b.state == Valid && b.mv == 3986);
+        assert(!nx769j_opp_cx_ready());
+        for (unsigned i = 1; i < 4; ++i) assert(tables[i].khz[policies[i].current] <= tables[i].highest / 2);
+        bclRegs[1][14] = 1;
+        a = {};
+        for (unsigned i = 0; i < 8; ++i) tick(0xff);
+        assert(nx769j_opp_cx_ready());
+        bclRegs[7][0x76] = 0x7f;
+        tick(0xff);
+        assert(!nx769j_opp_cx_ready() && b.state == NoSample && !b.mv);
+        bclRegs[7][0x76] = 80;
+        badSid = 1;
+        tick(0xff);
+        assert(a.state == Error && !a.mv && !a.tripped);
+        badSid = 0;
+        unsigned count = polls[1];
+        for (unsigned i = 0; i < 19; ++i) tick(0xff);
+        assert(polls[1] == count && b.state == Valid);
+        bclRegs[1][0x46] = 0;
+        bclRegs[1][8] = 7;
+        tick(0xff);
+        assert(a.state == Disabled && !a.tripped);
+        bclRegs[7][8] = 0xff;
+        tick(0xff);
+        assert(b.state == Error && !b.tripped);
+        bclRegs[7][8] = 0x82;
+        for (unsigned i = 0; i < 20; ++i) tick(0xff);
+        assert(b.state == Alarm && b.tripped == 2);
+        bclRegs[7][8] = 0;
+        tick(0xff);
+        assert(b.state == Valid && !nx769j_opp_cx_ready());
+        for (unsigned i = 1; i < 4; ++i) assert(!policies[i].current && !policies[i].failed);
+        assert(domains[0x320/4] == 18);
+        return;
+    }
     tick(0);
     assert(nx769j_opp_cx_ready());
     const int gpu = temperature[4];
@@ -139,7 +199,8 @@ static void checkGovernor() {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && !std::strcmp(argv[1], "control")) { checkGovernor(); return 0; }
+    bcl = argc > 1 && !std::strcmp(argv[1], "bcl");
+    if (bcl || (argc > 1 && !std::strcmp(argv[1], "control"))) { checkGovernor(); return 0; }
     if (argc > 1 && !std::strcmp(argv[1], "off")) option = 0;
     failTm = argc > 1 && !std::strcmp(argv[1], "no-tm");
     for (unsigned d = 0; d < 4; ++d) {

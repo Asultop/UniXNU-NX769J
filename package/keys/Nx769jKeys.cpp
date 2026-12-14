@@ -329,6 +329,11 @@ bootArg(const char *name)
 }
 
 #ifdef NX769J_KEY_MONITOR
+// The SMP worker can start before display/HID. Publish both routes only after
+// the shared observer mappings and lock are live. Neither route is required for keys.
+int fBclApid[2];
+bool fBclReady;
+
 // One bounded observer read before starting HID. Never acknowledge, clear or
 // write the PMIC log. An unavailable history must not disable the keys.
 void
@@ -355,6 +360,20 @@ reportPonHistory()
 #endif
 
 }  /* namespace */
+
+#ifdef NX769J_KEY_MONITOR
+extern "C" bool
+nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *value)
+{
+	if (!value || (sid != 1 && sid != 7) || !__atomic_load_n(&fBclReady, __ATOMIC_ACQUIRE)) return false;
+	switch (offset) {
+	case 0x01: case 0x0e: case 0x46: case 0x08: case 0x76:
+		return read8(fBclApid[sid == 7], offset, value) == READ_OK;
+	default:
+		return false;
+	}
+}
+#endif
 
 extern "C" void
 nx769j_keys_start(void)
@@ -398,6 +417,12 @@ nx769j_keys_start(void)
 		fGpioApid = -1;
 	}
 #ifdef NX769J_KEY_MONITOR
+	if (bootArg("nx769j-bcl") == 1) {
+		fBclApid[0] = findApid(0x147);
+		fBclApid[1] = findApid(0x747);
+		__atomic_store_n(&fBclReady, true, __ATOMIC_RELEASE);
+		IOLog("NX769J BCL routes sid1=%d sid7=%d\n", fBclApid[0], fBclApid[1]);
+	}
 	reportPonHistory();
 #endif
 	fRunning = true;

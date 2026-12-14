@@ -711,6 +711,18 @@ class MarkerCaptureTest(unittest.TestCase):
                 self.assertEqual(any('Not a direct return' in m for m in messages), mode in ('reboot', 'quick'))
                 self.assertAlmostEqual(now[0], {'quick': 2, 'reboot': 90, 'two-boots': 100}.get(mode, 60), delta=.3)
 
+    def test_only_current_bcl_trip_stops_a_supervised_run(self):
+        stream = ObserverText()
+        stream.console(b'NX769J PON i=33 state=6 event=10 data=0440\nNX769J BCL sid=1 state=no-adc rev=4\n')
+        for row in (b'NX769J BCL trip sid=1 levels=0', b'NX769J BCL trip sid=5 levels=2',
+                    b'NX769J BCL trip sid=7 levels=8', b'ignored NX769J BCL trip sid=1 levels=4'):
+            stream.console(row + b'\n')
+        self.assertIsNone(stream.progress.supply_trip)
+        for byte in (b'[   35.123456]: NX769J BCL trip sid=7 lev\r\nNX769J WD ACK 01234567\r\nels=2\n'
+                     b'NX769J BCL trip sid=1 levels=4\nNX769J BCL sid=7 state=valid rev=4\n'):
+            stream.console(bytes([byte]))
+        self.assertEqual(stream.progress.supply_trip, (7, 2))
+
     def test_thermal_rows_survive_fragmentation_and_a_cooler_sample(self):
         stream = ObserverText()
         raw = (b'[   31.222111]: NX769J THERM n=1 deciC=500,60\r\nNX769J WD ACK 01234567\r\n0,400,853 gpu=500 retry=0\n'
@@ -732,7 +744,7 @@ class MarkerCaptureTest(unittest.TestCase):
         edl = SimpleNamespace(vid=0x05c6, pid=0x9008, device='COM10', location='1-2.2')
         prepare = b'NX769J EDL PREPARE\n'
         go = b'NX769J EDL GO 0123456789abcdef\n'
-        for mode in ('busy', 'default', 'no-irq', 'no-lease', 'late-fault', 'no-ready', 'thermal'):
+        for mode in ('busy', 'default', 'no-irq', 'no-lease', 'late-fault', 'no-ready', 'thermal', 'bcl'):
             sent, received, messages, now = [], [], [], [0.0]
 
             def read(_size):
@@ -742,6 +754,8 @@ class MarkerCaptureTest(unittest.TestCase):
                     if not received:
                         data = (b'' if mode == 'no-lease' else BOOT_LEASE) + (
                             b'' if mode == 'no-irq' else g['XNU_MARKERS']['24A446'] + b'\n') + data
+                    elif mode == 'bcl':
+                        data += b'NX769J BCL trip sid=1 levels=5\n'
                     elif mode == 'thermal':
                         data += b'NX769J THERM n=1 deciC=500,600,400,810 gpu=850 retry=0\n'
                     elif mode == 'late-fault':
@@ -751,7 +765,7 @@ class MarkerCaptureTest(unittest.TestCase):
                 else:
                     now[0] += .2
                     data = b'busy\n'
-                    if prepare in sent and mode in ('busy', 'thermal'):
+                    if prepare in sent and mode in ('busy', 'thermal', 'bcl'):
                         data = b'\r\nNX769J EDL READY 0123456789abcdef\r\n'
                 received.append(data)
                 return data
@@ -766,19 +780,22 @@ class MarkerCaptureTest(unittest.TestCase):
                 opened.return_value.write.side_effect = lambda data: sent.append(data) or len(data)
                 opened.return_value.read.side_effect = read
                 output = Path(tmp) / 'log'
-                rc = g['capture'](g['CDC'], None, output, 90 if mode == 'thermal' else 31,
+                rc = g['capture'](g['CDC'], None, output, 90 if mode in ('thermal', 'bcl') else 31,
                                   watchdog=True, build='24A446', early=True, until_fault=True, location='1-2.2',
                                   edl_at_end=mode != 'default', edl_on_fault=True,
                                   thermal_stop_c=85 if mode == 'thermal' else None)
-                self.assertEqual(rc, int(mode in ('no-lease', 'late-fault', 'thermal')))
+                self.assertEqual(rc, int(mode in ('no-lease', 'late-fault', 'thermal', 'bcl')))
+                if mode == 'bcl':
+                    self.assertIn('Power stop requested: BCL SID1 level bits 0x5', messages)
+                    self.assertEqual(len([w for w in sent if b' FEED ' in w]), 2)
                 if mode == 'thermal':
                     self.assertIn('Thermal stop requested: TSENS sample 1 reached 85.0 C', messages)
                     self.assertEqual(len([w for w in sent if b' FEED ' in w]), 2)
                 self.assertEqual(output.read_bytes(), b''.join(received))
                 opened.assert_called_once()
-                self.assertEqual(prepare in sent, mode in ('busy', 'no-ready', 'thermal'))
-                self.assertEqual([w for w in sent if b' GO ' in w], [go] if mode in ('busy', 'thermal') else [])
-                self.assertEqual(any('after CDC-EDL GO' in line for line in messages), mode in ('busy', 'thermal'))
+                self.assertEqual(prepare in sent, mode in ('busy', 'no-ready', 'thermal', 'bcl'))
+                self.assertEqual([w for w in sent if b' GO ' in w], [go] if mode in ('busy', 'thermal', 'bcl') else [])
+                self.assertEqual(any('after CDC-EDL GO' in line for line in messages), mode in ('busy', 'thermal', 'bcl'))
                 self.assertTrue(any('05c6:9008 on USB 1-2.2' in line for line in messages))
 
     def test_until_fault_reports_disconnect_without_claiming_a_timed_reset(self):

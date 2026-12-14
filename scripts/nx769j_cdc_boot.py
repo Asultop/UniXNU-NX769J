@@ -54,6 +54,7 @@ class KernelProgress:
                        rb'root preparation failed|root publisher stopped at window)\b[ -~]{0,220})')
     diagnostic = re.compile(rb'(UFS ROOT FAILURE|UFS CACHED SNAPSHOT): ([ -~]{1,220})')
     snapshot = re.compile(rb'(stage=[ -~]{1,96} result=[0-9a-fA-F]{8})\s*$')
+    bcl_trip = re.compile(rb'(?:\[ *\d+\.\d+\]: )?NX769J BCL trip sid=([17]) levels=([1-7])\r?')
     thermal = re.compile(
         rb'(?:\[ *\d+\.\d+\]: )?NX769J THERM n=([1-9]\d{0,9}) deciC=(-?\d{1,4}),(-?\d{1,4}),'
         rb'(-?\d{1,4}),(-?\d{1,4}) gpu=(-?\d{1,4}) retry=\d{1,2}\r?')
@@ -68,6 +69,7 @@ class KernelProgress:
         rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan)|GPU (?:ARC|gates|clocks|CX|GR0)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
+        rb'BCL (?:routes|sid=[17] state=[a-z-]+)|'
         rb'OPP (?:read-only|mapped|governor)|DVFS stop d=[0-3]|LUT d=[0-3]|THERM n=1|'
         rb'panel (?:start|readback=0|readback=[1-9]\d*|logo|handoff)|'
         rb'HID (?:family|meta|keys|digitizer|no metaclass|(?:touch )?interface=[01] driver=[01] registered=[01]|'
@@ -132,6 +134,7 @@ class KernelProgress:
         self.ui_failures = {}
         self.ui_pids = set()
         self.ui_loop = None
+        self.supply_trip = None
         self.temperature_sequence = 0
         self.temperature_peak = None
         self.temperature_incomplete = False
@@ -242,6 +245,11 @@ class KernelProgress:
                 self.in_header = False
             self._storage(line)
             self._userspace(line)
+            if match := self.bcl_trip.fullmatch(line):
+                sid, levels = map(int, match.groups())
+                if self.supply_trip is None:
+                    self.supply_trip = (sid, levels)
+                self._record(('bcl', sid, levels), f'NX769J BCL trip sid={sid} levels={levels}')
             if match := self.thermal.fullmatch(line):
                 sequence, *values = map(int, match.groups())
                 if sequence > self.temperature_sequence:
