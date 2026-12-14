@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare compiled TSENS banks and channel assignments with NX769J FDTs."""
+"""Compare compiled EPSS domains and TSENS banks with NX769J FDTs."""
 import argparse
 from pathlib import Path
 import struct
@@ -13,6 +13,21 @@ def check(board, source):
     banks = {}
     zones = {}
     device = dict(walk(source.read_bytes()))
+    for tree, node, fmt in ((board, '/soc/cpufreq@17d91000', '>8Q'),
+                            (device, '/soc/qcom,cpufreq-hw', '>8I')):
+        controller = tree[node]
+        expected = tuple(v for i in range(4) for v in (0x17d91000 + 4096 * i, 4096))
+        if (b'qcom,cpufreq-epss' not in controller['compatible'].split(b'\0') or
+                controller.get('status', b'okay\0') != b'okay\0' or
+                controller['reg-names'].split(b'\0') != [b'freq-domain%d' % i for i in range(4)] + [b''] or
+                struct.unpack(fmt, controller['reg']) != expected):
+            raise ValueError(f'{node}: unexpected EPSS hardware')
+        for i, domain in enumerate((0, 0, 3, 3, 3, 1, 1, 2)):
+            cpu = tree[f'/cpus/cpu@{i << 8:x}']
+            if (int.from_bytes(cpu['reg'], 'big') != i << 8 or
+                    cpu['qcom,freq-domain'] != controller['phandle'] + struct.pack('>I', domain)):
+                raise ValueError(f'{node}: unexpected CPU {i} affinity or frequency domain')
+    print(f'PASS {source.name} four EPSS domains, eight physical affinities')
     for bank, channels in enumerate((15, 16, 13)):
         base = 0xc228000 + 0x1000 * bank
         node = board[f'/soc/thermal-sensor@{base:x}']

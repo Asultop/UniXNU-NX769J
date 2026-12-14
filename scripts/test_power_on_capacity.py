@@ -180,6 +180,15 @@ class DiagnosticTests(unittest.TestCase):
                                                 state=b'waiting\0' if i else b'running\0')) for i in range(8)]
         root = dict(children=[dict(name='cpus', children=nodes), dict(name='psci', props=dict(method=b'smc\0'))])
         boot.check_early_console(image, paired, smp, root)
+        flags = ['nx769j-opp-ro=1', 'nx769j-fb=1', 'offline-legacy-cpu-present=1']
+        probe = image + b'NX769J OPP n=\0NX769J THERM n=\0'
+        boot.check_early_console(probe, paired, smp + flags, root)
+        with self.assertRaisesRegex(ValueError, 'Missing read-only OPP'):
+            boot.check_early_console(image, paired, smp + flags, root)
+        for bad in (args + flags, smp + flags[:-1], smp + flags * 2, smp + flags + ['nx769j-dvfs=1'],
+                    smp + flags + ['sheng-cpufreq=3'], smp + ['nx769j-opp-ro=2']):
+            with self.assertRaisesRegex(ValueError, 'Read-only OPP'):
+                boot.check_early_console(probe, paired, bad, root)
         for bad in (smp[:-1], smp + ['cpus=1'], smp + ['smp=1'], smp + ['cpumask=0xfd'],
                     smp + ['cpumask'], [a.replace('0xfd', '0xff') for a in smp]):
             with self.subTest(args=bad), self.assertRaises(ValueError):

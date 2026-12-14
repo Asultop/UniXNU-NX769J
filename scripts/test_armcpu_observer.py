@@ -1,0 +1,36 @@
+"""Check D94AP read-only OPP sampling with a host harness and CDC parser."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from nx769j_cdc_boot import ObserverText
+
+
+class ObserverTests(unittest.TestCase):
+    def test_opp_read_only_after_smp(self):
+        cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
+        if not cxx:
+            self.skipTest('C++ compiler required')
+        source = Path(__file__).resolve().parents[1] / 'package/cpu/tests/ObserverEpss.cpp'
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / 'opp.exe'
+            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)], check=True)
+            self.assertEqual(subprocess.check_output([binary, 'off'], timeout=5), b'')
+            raw = subprocess.check_output([binary], timeout=5)
+        for d, expected in enumerate((0, 50, 60, 30)):
+            self.assertIn(f'OPP n=2 d={d} khz={960000 + 19200 * d} busy={expected} '.encode(), raw)
+        self.assertIn(b'THERM n=1 deciC=428,428,428,428 gpu=-401 retry=2', raw)
+        self.assertIn(b'OPP n=3 d=0 unavailable enable=0x0', raw)
+        self.assertIn(b'OPP n=3 d=1 unavailable enable=0xffffffff', raw)
+        self.assertIn(b'busy=30 slots=3 req=2,1,-1', raw)
+        probe = ObserverText()
+        for pos in range(0, len(raw), 7):
+            probe.console(raw[pos:pos + 7])
+        events = list(probe.progress.events.values())
+        self.assertEqual(sum(row.startswith('NX769J LUT d=') for row in events), 4)
+        self.assertEqual(sum(row.startswith('NX769J OPP n=1 ') for row in events), 4)
+        self.assertEqual(sum(row.startswith('NX769J THERM n=1 ') for row in events), 1)
+        self.assertFalse(any(' n=2 ' in row for row in events))
+        self.assertIsNone(probe.failure)

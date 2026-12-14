@@ -257,6 +257,13 @@ def check_observer_cpus(root):
 
 def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
+    probe = [a for a in arguments if a.partition('=')[0] == 'nx769j-opp-ro']
+    if probe:
+        require(probe == ['nx769j-opp-ro=1'] and all(a in arguments for a in
+                (*OBSERVER_SMP, 'nx769j-cdc-early=1', 'nx769j-fb=1', 'offline-legacy-cpu-present=1')) and
+                not any(a.partition('=')[0] in ('nx769j-dvfs', 'sheng-cpufreq') for a in arguments),
+                'Read-only OPP diagnostics require supervised SMP without a governor')
+        require(b'NX769J OPP n=' in kernel and b'NX769J THERM n=' in kernel, 'Missing read-only OPP probe')
     if 'nx769j-cdc-early=1' not in arguments:
         return
     keys = {a.partition('=')[0] for a in (*OBSERVER_SMP, 'cpus')}

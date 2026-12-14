@@ -3,6 +3,7 @@
 #pragma once
 #include <stdint.h>
 
+extern void nx769j_opp_report(unsigned ready, unsigned active);
 extern unsigned int processor_count;
 extern uint32_t processor_avail_count;
 extern volatile uint32_t armcpu_smp_running, armcpu_boot_mpidr;
@@ -40,4 +41,6 @@ static inline void nx_observer_smp_report(unsigned lost)
         last_state = ready;
         reported = 1;
     }
+    nx769j_opp_report(ready == 0x7f && processor_count == 7 && processor_avail_count == 7 && armcpu_smp_running == 6,
+                      timer_mask == 0x7f && ipi_mask == 0x7f);
 }

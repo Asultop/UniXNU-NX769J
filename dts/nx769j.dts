@@ -63,6 +63,16 @@
     // same number of framebuffer services. AppleCLCD binds this board node and
     // publishes the GOP-backed iPhone X canvas.
     soc {
+        // Measured on NX769J vendor_boot and the live Android tree. The
+        // board monitor reads only the four EPSS domains, not the L3 vote.
+        epss: cpufreq@17d91000 {
+            compatible = "qcom,cpufreq-epss";
+            reg = <0 0x17d91000 0 0x1000>, <0 0x17d92000 0 0x1000>,
+                  <0 0x17d93000 0 0x1000>, <0 0x17d94000 0 0x1000>;
+            reg-names = "freq-domain0", "freq-domain1", "freq-domain2", "freq-domain3";
+            #freq-domain-cells = <1>;
+        };
+
         // The board probe reads TM status only. No IOKit provider or interrupt.
         thermal-sensor@c228000 {
             compatible = "qcom,sm8650-tsens", "qcom,tsens-v2";
@@ -98,7 +108,7 @@
 
 // SM8650 CPU clusters, from mainline sm8650.dtsi (u-boot/u-boot
 // dts/upstream/src/arm64/qcom/sm8650.dtsi). The MPIDR affinities are 0x100
-// apart and match the included DTSI, so only the compatible strings change.
+// apart and match the included DTSI. Frequency domains follow the vendor FDT.
 //
 //   cpu0-1  arm,cortex-a520   capacity-dmips-mhz 1024   efficiency cluster
 //   cpu2-6  arm,cortex-a720   capacity-dmips-mhz 2909   performance cluster
@@ -111,17 +121,17 @@
 // parsed CPU cluster; setting P on the other cores triggers a topology assert.
 //
 // The cpuN labels come from the included DTSI, so each block below merges into
-// the existing cpu@N node and replaces its `compatible`. The MPIDR affinities
+// the existing cpu@N node and sets its core and EPSS domain. The MPIDR affinities
 // are already correct and stay as the DTSI defines them.
 
-&cpu0 { compatible = "arm,cortex-a520"; };
-&cpu1 { compatible = "arm,cortex-a520"; };
-&cpu2 { compatible = "arm,cortex-a720"; };
-&cpu3 { compatible = "arm,cortex-a720"; };
-&cpu4 { compatible = "arm,cortex-a720"; };
-&cpu5 { compatible = "arm,cortex-a720"; };
-&cpu6 { compatible = "arm,cortex-a720"; };
-&cpu7 { compatible = "arm,cortex-x4"; };
+&cpu0 { compatible = "arm,cortex-a520"; qcom,freq-domain = <&epss 0>; };
+&cpu1 { compatible = "arm,cortex-a520"; qcom,freq-domain = <&epss 0>; };
+&cpu2 { compatible = "arm,cortex-a720"; qcom,freq-domain = <&epss 3>; };
+&cpu3 { compatible = "arm,cortex-a720"; qcom,freq-domain = <&epss 3>; };
+&cpu4 { compatible = "arm,cortex-a720"; qcom,freq-domain = <&epss 3>; };
+&cpu5 { compatible = "arm,cortex-a720"; qcom,freq-domain = <&epss 1>; };
+&cpu6 { compatible = "arm,cortex-a720"; qcom,freq-domain = <&epss 1>; };
+&cpu7 { compatible = "arm,cortex-x4"; qcom,freq-domain = <&epss 2>; };
 
 // UFS storage. ShengUfs drives the controller described by these nodes.
 // NX769J partitions userdata with f2fs (recovery.fstab: /data f2fs

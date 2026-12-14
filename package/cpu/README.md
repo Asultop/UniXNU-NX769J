@@ -112,7 +112,7 @@ Check `avail=7`, `ready=0x7f` and all six target and observed affinities with
 step 7, PSCI result 0 and failure 0. `timer` and `ipi` are bitmasks of logical
 CPUs whose counters changed since the preceding sample. Check more than one
 interval. `cdc_busy` counts dropped console writes, not USB disconnects.
-This is not an EPSS, per-process affinity or thermal policy test.
+Those counters do not establish EPSS, per-process affinity or thermal policy.
 
 On XNU 12377 the secondary sets `StartedState` before `PE_cpu_machine_init`.
 `processor_cpu_reinit` still requires `SIGPdisabled` until it unmasks IRQs.
@@ -123,3 +123,38 @@ The board patch keeps the secondary boot data cache writebacks. It leaves
 XNU's signal, idle and reinitialization checks intact. Repeat the ordinary,
 stop-FEED and unfed boots. Check each capture for a panic separately from
 its watchdog return, then verify recurring timer and IPI deltas under load.
+
+## D94AP read-only frequency and temperature samples
+
+`nx769j-opp-ro=1` selects `ObserverEpss.cpp` in the supervised RAM image.
+Omit the switch to disable it. It does not link the eight-core governor.
+The first sample requires seven available CPUs, six running secondaries,
+verified MPIDRs and full timer and IPI activity masks. Subsequent samples
+need the same topology, but do not require an interrupt on every CPU.
+Loss of topology resets load baselines. The panel worker samples with the
+SMP reports, not on the USB observer or the display copy work loop.
+
+The NX769J stock tree at vendor_boot index 2 and Android handoff FDT
+agree on four EPSS windows starting at `0x17d91000` with 4096-byte stride.
+The physical CPU order maps to domains `0,0,3,3,3,1,1,2`. Logical CPUs map
+to `0,3,3,3,1,1,2`. Domain 0 still has two hardware cores, but only logical
+CPU0 contributes scheduler load. This follows houji's read-only EPSS path
+without its L3 or frequency requests. All mappings use `VM_PROT_READ`.
+
+* `LUT`: number of non-boost XO rows, range and last boost rate in kHz.
+  Skip alternate-clock rows. Reject decreasing or invalid tables.
+* `OPP`: domain state L value times 19200 kHz, not a clock measurement.
+  `busy` is the largest XNU user plus system tick percentage in the domain
+  over the previous interval. `-1` means no usable delta. `req` gives raw
+  hardware indices, not filtered row numbers. `-1` is absent or invalid.
+* `THERM`: hottest channel per domain in order 0 through 3 and GPU, in
+  tenths of a degree Celsius. `-401` means an incomplete group. No SROT,
+  L3 or GPU control register is accessed. These are sparse snapshots, not
+  a peak temperature guarantee or a control loop.
+
+Compile `dts/nx769j.dts` with the pinned SoC include directory. Run the
+`check_tsens_dtb.py` comparison above and `python -m unittest discover -s
+scripts -p test_armcpu_observer.py`. The latter exercises the production
+observer with mock MMIO, invalid rows, missing sensors, counter rollover
+and the logical CPU mapping. On the phone check repeated sample numbers,
+request slots and all four enabled domains before considering any votes.

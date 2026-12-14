@@ -297,8 +297,8 @@ kernel_args = [
   "armcpu-diagnostics=1", "nx769j-cdc=1", "nx769j-cdc-wd=1", "nx769j-cdc-early=1",
   "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
   "nx769j-ufs-ro=1", "nx769j-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
-  # Diagnostic RAM image only: send up to five timed 558x1240 GOP previews.
-  "nx769j-fb=1",
+  # Diagnostic RAM image only: native GOP previews and read-only CPU telemetry.
+  "nx769j-fb=1", "nx769j-opp-ro=1",
   # Provide keybag notifications for the blank RAM volume. No wrapping identity.
   "offline-key-events=1", "sheng-aks=1",
   # The RAM defconfig links the D94AP GOP provider. The shared client probe
