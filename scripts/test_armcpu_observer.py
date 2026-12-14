@@ -9,6 +9,46 @@ from nx769j_cdc_boot import ObserverText
 
 
 class ObserverTests(unittest.TestCase):
+    def test_xnu_subsecond_ticks(self):
+        cc = shutil.which('cc') or shutil.which('clang') or shutil.which('gcc')
+        if not cc:
+            self.skipTest('C compiler required')
+        patches = Path(__file__).resolve().parents[1] / 'patches/xnu-12377'
+        name = 'nx769j-timebase.patch'
+        self.assertEqual((patches / 'series').read_text().splitlines().count(name), 1)
+        # Compile the actual hunk, including XNU's removal of whole seconds.
+        body = '\n'.join(line[1:] for line in (patches / name).read_text().splitlines()
+                         if line.startswith((' \t', '+\t')))
+        program = r"""
+#include <stdint.h>
+#include <assert.h>
+#define USEC_PER_SEC 1000000u
+static void convert(uint64_t abstime, uint32_t rtclock_sec_divisor, uint64_t *secs, uint32_t *microsecs) {
+    uint64_t t64;
+""" + body + r"""
+}
+int main(void) {
+    const uint32_t frequencies[] = {19200000, 24000000};
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t hz = frequencies[i], us;
+        uint64_t whole, start = UINT64_C(1000000000) * hz;
+        for (uint32_t t = 0; t <= hz; ++t) {
+            convert(start + t, hz, &whole, &us);
+            assert(whole == 1000000000 + (t == hz));
+            assert(us < USEC_PER_SEC);
+            if (t < hz) assert(us == (i ? t / 24 : (5 * t) / 96));
+            else assert(us == 0);
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as work:
+            source, binary = Path(work) / 'ticks.c', Path(work) / 'ticks.exe'
+            source.write_text(program, encoding='ascii')
+            subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', str(source),
+                            '-o', str(binary)], check=True)
+            subprocess.run([binary], check=True, timeout=5)
+
     def test_opp_read_only_after_smp(self):
         cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
         if not cxx:

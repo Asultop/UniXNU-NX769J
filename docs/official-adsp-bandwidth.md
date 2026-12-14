@@ -271,3 +271,61 @@ not establish an owned active command history.
 The [host tests](../package/battery/adsp/tests/AdspBandwidthTest.h) exercise
 1,536 overlap and restoration cases plus invalid records, partial execution,
 late completions and ownership changes through the existing ADSP test runner.
+
+## RAM40 DRV2 reads and vote ownership
+
+**The three saved runs establish repeatable completion on the expected
+DRV2 path. A zero response cannot establish an unused vote or an exact
+withdrawal value.** Each `console.log` below has eight `raw=0,0 paired=1`
+rows and three zero ARC results. Counting the timestamped and plain copies
+once gives 48 BCM samples. The last read status and all three Goodix L14B
+write statuses are `0x10101`. Status alone cannot distinguish the operations.
+
+| Run | L14B writes | ARC and BCM | Log SHA-256 prefix |
+| --- | --- | --- | --- |
+| `hw-ram38` | 776-777 | 1162-1181 | `5e1afbe0712943e6` |
+| `hw-ram38-supply-long` | 767-768 | 1155-1174 | `4b0a8e112afbf7e1` |
+| `hw-ram39` | 770-771 | 1172-1191 | `95f5ee41b1837e41` |
+
+**DRV selection.** The sole `RpmhDxe` HAL mapping at `0xe268` is
+`(map 2, base 0x17a00000, hardware DRV 2)`. The count and pointer are at
+`0xe278` and `0xe280`. Code at `0x6734..0x6774` installs the mapping.
+Both the command builder and response accessor add `0x20000` for DRV2.
+All nine trees agree. Android `qcom_rpmh.ko` reads `qcom,drv-id` and maps
+resource 2 at `0x3718..0x379c`. It uses bits 23-16 of `0x30200` to select
+the v3 layout at `0x3824..0x3854`. That check grants no ownership.
+
+**Active READ versus WRITE.** `RpmhDxe` sets length 8 and skips the cached
+vote lookup for type 2 at `0x5e18..0x5ea8`. The DRV2 branch at
+`0x7bd8..0x7bfc` calls `0x7964`. At `0x79dc..0x7a3c` message bit 16 is
+`type < 2` and bit 8 is `type != 0`. Types 0 and 1 produce writes `0x10008`
+and `0x10108`. Type 2 produces read `0x108`. The common store at
+`0x7a40..0x7a54` copies the zero-initialized data field even for type 2.
+This supplies no evidence that a read requires a `CMD_DATA` write.
+
+On completion only type 2 takes `0x49d0..0x4a04` through `0x5af8` to the
+raw response load at `0x76b4..0x76d4`. It stores the word at request `+4`
+and sets a separate flag at `+8` (`0x3f54..0x3f8c`). There is no BCM decode
+there. The traced `rpmh_issue_command_set` call at `0x3018` can only queue
+type 0 or 1 (`0x45fc..0x4620`). Android's `icc-bcm-voter.ko` passes active
+**state** 2 to `rpmh_write_batch` at `0xa64..0xa68`. `qcom_rpmh.ko` sends
+that batch at `0x4c78..0x4ce0` and always sets the write bit at
+`0x1834..0x1880`. Neither module provides a BCM readback control.
+
+**Blocker.** UEFI tracks per-resource, per-DRV requests in software
+(`0x2a3c..0x2aa4`, `0x4a94..0x4b08`). It records data and presence separately
+at `0x4d1c..0x4d38` and compares both against its cache at `0x4bfc..0x4c2c`.
+Even an explicit zero can have a present record. A raw word cannot recover
+that history or the contributing clients. Look for a stock trace pairing an
+independently confirmed, nonzero active DRV2 BCM command with a read of the
+same address under continuous ownership. That would test response encoding.
+Exact withdrawal still requires the owner's complete command history. Keep
+`OwnedActive` unavailable from these samples and leave BCM writes disabled.
+
+Fresh Official and HyperOS4 extracts match the [REA identities](official-adsp-loading.md#stock-evidence).
+Both `RpmhDxe` configuration ranges `[0xe210,0xe288)` have SHA-256
+`fe82bfad85ca410f7b6da750a29bb30c7dd6147e44d72c4a3c706e94ddfef0de`.
+The two releases match in `.text` and `.rela.text` for both Android modules.
+The `.text` SHA-256 digests are `fdf25c2ad58a721a0f88a81f53e58cd2687fdea2325ec406248ff09819544e12`
+for `qcom_rpmh.ko` and `84e78a16c7142c99b896eb9f763f8ba6aec2bad36ef27632d4ec819cb26d43b9`
+for `icc-bcm-voter.ko`.

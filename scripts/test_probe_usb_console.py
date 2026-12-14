@@ -806,6 +806,30 @@ class MarkerCaptureTest(unittest.TestCase):
         self.assertEqual(stream.progress.supply_min, 3238)
         self.assertIsNone(stream.progress.supply_trip)
 
+    def test_bcl_clock_legacy_wrap_and_explicit_microseconds(self):
+        row = b'NX769J BCL sid=7 state=valid rev=4 param=47 en=80 irq=10 raw=41 mv=3238 errors=0'
+        def sample(stream, stamp, suffix=b''):
+            data = b'[  ' + stamp + b']: ' + row + suffix + b'\r\n' + row + suffix + b'\n'
+            for i in range(0, len(data), 13):
+                stream.console(data[i:i + 13])
+            return stream.progress.supply_last_us
+        old = ObserverText()
+        self.assertEqual(sample(old, b'158.1002880'), 158_000_000 + 1002880 * 19 * 10 // 192)
+        self.assertEqual(sample(old, b'158.1010526'), 158_999_999)
+        self.assertEqual(sample(old, b'159.000000'), 159_000_000)
+        self.assertEqual(sample(old, b'162.999999'), 162_989_582)
+        self.assertIsNone(old.progress.supply_low)
+        self.assertEqual(sample(old, b'162.1002880'), 162_992_433)
+        self.assertEqual(old.progress.supply_low, 3238)
+        new = ObserverText()
+        for stamp in (b'158.1010527', b'158.0000000', b'158.99999', b'158.9999999'):
+            self.assertIsNone(sample(new, stamp))
+        self.assertIsNone(sample(new, b'158.1002880', b' clock=us'))
+        self.assertEqual(sample(new, b'158.999999', b' clock=us'), 158_999_999)
+        self.assertEqual(sample(new, b'159.000000', b' clock=us'), 159_000_000)
+        self.assertEqual(sample(new, b'158.999999', b' clock=us'), 159_000_000)
+        self.assertIsNone(new.progress.supply_low)
+
     def test_only_current_bcl_trip_stops_a_supervised_run(self):
         stream = ObserverText()
         stream.console(b'NX769J PON i=33 state=6 event=10 data=0440\nNX769J BCL sid=1 state=no-adc rev=4\n')

@@ -59,8 +59,8 @@ class KernelProgress:
     # Run 27 has no low-voltage latch. Count only timestamped readings. XNU
     # also emits an unprefixed copy which cannot count as another sample.
     voltage = re.compile(
-        rb'\[ *(\d{1,10})\.(\d{6})\]: NX769J BCL sid=7 state=valid rev=4 param=47 en=80 irq=([0-9a-f]{2}) '
-        rb'raw=([0-9a-f]{2}) mv=(\d{1,4}) errors=\d{1,10}\r?')
+        rb'\[ *(\d{1,10})\.(\d{6,7})\]: NX769J BCL sid=7 state=valid rev=4 param=47 en=80 irq=([0-9a-f]{2}) '
+        rb'raw=([0-9a-f]{2}) mv=(\d{1,4}) errors=\d{1,10}( clock=us)?\r?')
     thermal = re.compile(
         rb'(?:\[ *\d+\.\d+\]: )?NX769J THERM n=([1-9]\d{0,9}) deciC=(-?\d{1,4}),(-?\d{1,4}),'
         rb'(-?\d{1,4}),(-?\d{1,4}) gpu=(-?\d{1,4}) retry=\d{1,2}\r?')
@@ -88,7 +88,7 @@ class KernelProgress:
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-5]|incomplete|source|pm=[1-4]|'
         rb'swap valid=[01]|vsync event=[0-5]|cpu-copy|transfer failure)|'
-        rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan|split|stage|proxy|aoss|qmp|smp2p|master|grant|votes|bcm id=[0-7]|bcm|support|calls|load on=[01]|rails|fifo|link n=(?:1[0-2]|[1-9]))|GPU (?:ARC|gates|clocks|dispatch|skipped|RO skipped|CX deferred reason=(?:smp|control|opp)|CX deferred|CX skipped|CX blocked|CX|GR0|GMU plan|GMU tcm|GMU tables|GMU clean|GMU released|SMMU scan)|'
+        rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan|split|stage|proxy|aoss|qmp|smp2p|master|binding step=[1-8]|grant|votes|bcm id=[0-7]|bcm|support|calls|load on=[01]|rails|fifo|link n=(?:1[0-2]|[1-9]))|GPU (?:ARC|gates|clocks|dispatch|skipped|RO skipped|CX deferred reason=(?:smp|control|opp)|CX deferred|CX skipped|CX blocked|CX|GR0|GMU plan|GMU tcm|GMU tables|GMU clean|GMU released|SMMU scan)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
         rb'BAT boot|QBG (?:unavailable|n=(?:[1-9]|[1-3]\d|40))|SCPQ (?:routes|(?:input |usbin )?n=(?:[1-9]|[1-3]\d|40))|'
@@ -296,7 +296,18 @@ class KernelProgress:
                 self._record('bcl-low', f'NX769J BCL low sid=7 mv={mv} samples=4')
         if not (match := self.voltage.fullmatch(line)):
             return
-        us = int(match[1]) * 1000000 + int(match[2])
+        field = int(match[2])
+        if match[6]:
+            if len(match[2]) != 6:
+                return
+        else:
+            # Through RAM39, XNU printed floor(subsecond ticks / 19).
+            # Recover the lower bound of that bucket on the 19.2 MHz timer.
+            ticks = field * 19
+            if ticks >= 19_200_000 or (field < 1_000_000 and len(match[2]) != 6):
+                return
+            field = ticks * 1_000_000 // 19_200_000
+        us = int(match[1]) * 1_000_000 + field
         raw, mv = int(match[4], 16), int(match[5])
         if int(match[3], 16) & 7 or not 0 < raw < 127 or raw * 49827 // 1000 != mv:
             return

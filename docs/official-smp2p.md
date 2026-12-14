@@ -147,3 +147,70 @@ replay the TCSR contention, release and readback cases on the host.
 bell=1 expected=0x1a3070` at 38.589341 s. The item mask went from `0xc`
 in the first two samples to `0xe` in the next ten. TX remained empty.
 There was no peer response or DSP launch in this run.
+
+## RAM40 persistent Q6 owner
+
+The [RAM39 probe](official-adsp-startup.md#ram39-pas-coverage) reported
+`checked=66 available=66` and `submitted=0`. It supplies no authentication
+grant. The [RAM40 survey](../package/battery/adsp/Survey.cpp) keeps the
+same [owner](../package/battery/transport/Smp2pBoot.h) through the handoff
+to the UFS publication thread. The SMP worker publishes once with
+`prepare(1, hooks)`. `BootGrant` transfers the instance after the verified
+pair arrives. Only `Prepare` is permitted. `recheck()` reacquires mutex 3
+and checks the published AP entry and idle cursors. It never rings another
+doorbell. The lock is released before each proxy call. A changed layout or
+failed release retires the generation. A busy check stops the probe.
+
+Look for `ADSP binding step=1 rc=0` on receipt and `step=8 rc=0` after
+`load_state off`. A failed check at any point reports its step and result.
+The UFS worker disconnects the owner on return. No production path grants
+`Service` or `RequestStop`. The remaining calls below describe the
+firmware launch interface exercised by the host replay.
+
+Pin the bus and its SMEM, mutex and IPCC mappings for the owner's lifetime.
+Serialize the worker handoff. `Hooks{context, allows, nowMs, sleepMs, watchdog}`
+borrows the context through `disconnect(gen)`. `allows(context, gen, action)`
+must check the current generation and its operation grant without sleeping.
+The endpoint can call it under mutex 3 and again before a doorbell. Use
+monotonic milliseconds and a bounded worker sleep independent of the AOP
+mailbox deadline. Only the watchdog counter is optional.
+
+1. `prepare` needs exclusive `Prepare` permission in the quiescent epoch.
+   Use increasing nonzero 64-bit generations. Only `Busy` allows a bounded
+   retry of the same claim. Require `Ok` and keep the existing `published()`
+   pre-start checks. The owner maps the mutex once and acquires it anew for
+   each operation. Live checks allow a late 443, 480 and moving FIFO cursors.
+2. In the [platform](../package/battery/adsp/AdspBoot.h), retain the actual
+   `pas(Auth, Dsp, ...)` reply for this generation. Initialize it to `Unknown`
+   because zero means `Accepted`. Call `begin(gen, dspAuth)` once immediately
+   after PAS 1 authentication. It requires `Accepted` and a separate `Service`
+   grant. It takes the first sample and starts the Ready deadline. Map a
+   failed begin to `Fault`. Never substitute PAS 36, a capability check,
+   an open channel or a previous launch's reply.
+3. Return `ready(gen)` from `service()`. The first call waits for a clean
+   Ready rise. It returns `Started` or, if Handover also occurred,
+   `HandedOver`. Later calls poll once and can return `Waiting` on contention.
+   Keep polling for late Handover and faults. Let `AdspBoot` release proxies
+   once. On `Fault` retire GLINK and preserve reservations.
+4. After `retirePeer()` quiesces GLINK, grant `RequestStop`, keep `Service`
+   valid for ACK polling and authorize `ClearStop` independently. Return
+   `stop(gen)` from `stopPeer()`. Only `true` proves a fresh ACK and confirmed
+   clear without a fault. An owned request gets a clear attempt even on
+   timeout or peer fault. If `report().clear == Result::Busy`, `clear(gen)`
+   permits one cleanup attempt per call. Bound retries externally. Cleanup
+   cannot turn a failed stop into success. Never replay an uncertain store.
+
+Ready and Stop each have a [five-second deadline](official-adsp-stop.md#start-and-stop-decisions)
+and a cap of 5000 one-millisecond sleeps outside the lock. Stop includes
+claim, ACK and clear in one budget. A backward clock, a late result or a
+change in `watchdog(context)` fails the operation. Supply a cumulative Q6
+IRQ count when available. With a null callback `report().monitored` is false
+and watchdog correlation is unavailable. Polling can miss a short pulse.
+The existing `void ring()` only confirms that the sender issued the write.
+
+Copy `report()` and `lifecycle()` before `disconnect(gen)`. They contain raw
+observations, including samples that may have crossed the deadline. Use the
+method results for decisions. Disconnect never writes or frees SMEM.
+The [host replay](../package/battery/transport/tests/Smp2pBoot.cpp) simulates
+authentication, contention, peer transitions, clock and watchdog faults and
+cleanup. Hardware authentication, IRQ delivery and shutdown remain unverified.

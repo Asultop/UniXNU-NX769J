@@ -86,6 +86,27 @@ struct AopBus {
     }
 };
 AopBus bus{};
+using Q6 = Smp2pBoot<AopBus>;
+// One cold publication per supervised boot. The release/acquire pair in
+// BootGrant transfers this exact owner to UFS, never an inherited item.
+constexpr uint64_t Generation = 1;
+Q6 *binding;
+static bool preStart(void *, uint64_t gen, Q6::Action action) {
+    return gen == Generation && action == Q6::Action::Prepare &&
+           __atomic_load_n(&pairVerified, __ATOMIC_ACQUIRE);
+}
+static uint64_t nowMs(void *) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+static bool bound(unsigned step) {
+    const auto rc = binding ? binding->recheck(Generation) : Q6::Result::Stale;
+    if (step == 1 || step == 8 || rc != Q6::Result::Ok)
+        printf("NX769J ADSP binding step=%u rc=%u gen=%u submitted=0\n",
+               step, unsigned(rc), unsigned(Generation));
+    return rc == Q6::Result::Ok;
+}
 static bool requestedProxy() {
     uint32_t opt = 0;
     return PE_parse_boot_argn("nx769j-adsp-proxy", &opt, sizeof(opt)) && opt == 1 &&
@@ -99,7 +120,7 @@ static bool loadMessage(AdspLoadState &load, bool on) {
     return result == AdspLoadState::Ack;
 }
 static void proxyPass() {
-    if (!Smp2pBoot<AopBus>::published(bus, base)) {
+    if (!bound(1)) {
         printf("NX769J ADSP grant changed=1\n");
         return;
     }
@@ -107,13 +128,13 @@ static void proxyPass() {
     static AdspRails<RailBus> rails(rsc);
     rsc.regs = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
         AppsRsc::Base, AppsRsc::Size, VM_PROT_READ | VM_PROT_WRITE));
-    if (!rsc.regs || !Smp2pBoot<AopBus>::published(bus, base)) return;
+    if (!rsc.regs || !bound(2)) return;
     AdspVotes prior{};
     const auto read = rails.snapshot(prior);
     printf("NX769J ADSP votes rc=%u cx=%x mx=%x xo=%x held=%u cmds=%u last=%x status=%x resp=%x\n",
            unsigned(read), prior.cx, prior.mx, prior.xo, unsigned(rails.held()), rsc.triggers,
            rsc.command, rsc.status, rsc.response);
-    if (read != AdspRailResult::Ok || !Smp2pBoot<AopBus>::published(bus, base)) return;
+    if (read != AdspRailResult::Ok || !bound(3)) return;
     uint32_t opt = 0;
     if (PE_parse_boot_argn("nx769j-bcm-ro", &opt, sizeof(opt)) && opt == 1) {
         CmdDb db{commandDb, 0};
@@ -128,12 +149,12 @@ static void proxyPass() {
                    e.name, e.address, unsigned(e.paths), sample.raw[i].first, sample.raw[i].second,
                    unsigned(i + AdspBandwidth::Count < sample.completed));
         }
-        if (rc != AdspRailResult::Ok || rails.held() || !Smp2pBoot<AopBus>::published(bus, base)) return;
+        if (rc != AdspRailResult::Ok || rails.held() || !bound(4)) return;
     }
-    if (!probePas() || !Smp2pBoot<AopBus>::published(bus, base)) return;
+    if (!probePas() || !bound(5)) return;
     AdspLoadState load{};
     if (!loadMessage(load, true)) return;
-    if (!Smp2pBoot<AopBus>::published(bus, base)) return;
+    if (!bound(6)) return;
     // A matched on/off transaction does not launch a processor. Only
     // exercise active votes if the independent EPSS worker grants power.
     const unsigned clear = nx769j_adsp_power_ready();
@@ -144,7 +165,7 @@ static void proxyPass() {
                unsigned(rc), unsigned(release), unsigned(rails.held()), rsc.triggers);
         if (rails.held() || release != AdspRailResult::Ok) return;
     } else printf("NX769J ADSP rails deferred supply=0\n");
-    if (Smp2pBoot<AopBus>::published(bus, base)) loadMessage(load, false);
+    if (bound(7) && loadMessage(load, false)) bound(8);
 }
 } // namespace
 
@@ -164,7 +185,11 @@ extern "C" unsigned nx769j_adsp_pair_verified(const nx769j_power::FirmwarePair *
     clock_interval_to_deadline(18000, kMillisecondScale, &deadline);
     while (grant.state() == BootGrant::Waiting && mach_absolute_time() < deadline) IOSleep(10);
     grant.cancel();
-    if (grant.take()) proxyPass();
+    if (grant.take()) {
+        proxyPass();
+        if (binding) binding->disconnect(Generation);
+        binding = nullptr;
+    }
     else printf("NX769J ADSP grant expired=1\n");
     return 0;
 }
@@ -244,9 +269,12 @@ extern "C" void nx769j_adsp_survey(void) {
             printf("NX769J ADSP master blocked qmp=%u unique=%u\n", unsigned(result), unsigned(unique));
             return;
         }
-        Smp2pBoot<AopBus> owner(bus, base);
-        const auto rcMaster = owner.publish();
-        published = rcMaster == Smp2pEndpoint::Result::Ok && owner.notified;
+        static Q6 owner(bus, nullptr);
+        if (!owner.attach(base)) return;
+        const auto rcMaster = owner.prepare(Generation, {nullptr, preStart, nowMs,
+            [](void *, unsigned ms) { IOSleep(ms); }, nullptr});
+        published = rcMaster == Q6::Result::Ok && owner.notified;
+        if (published) binding = &owner;
         printf("NX769J ADSP master rc=%u lock=%x,%x,%x bell=%u expected=0x%x\n",
                unsigned(rcMaster), owner.before, owner.claim, owner.after, unsigned(owner.notified), owner.Offset);
         return;

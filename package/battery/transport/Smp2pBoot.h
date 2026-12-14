@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One AP owner on the D94AP worker before DSP startup. See docs/official-smp2p.md.
+// One serialized AP owner on D94AP. See docs/official-smp2p.md.
 #pragma once
 #include "Smp2pEndpoint.h"
+#include "../adsp/AdspBoot.h"
 
 namespace nx769j_power {
 // This worker is the sole AP allocator in the supervised RAM kernel. Refuse an
@@ -9,12 +10,37 @@ namespace nx769j_power {
 template<class Bus>
 class Smp2pBoot {
     using Endpoint = Smp2pEndpoint;
+public:
     using Action = Endpoint::Action;
-    enum class Phase { Initial, Held, Released, Finished };
+    using Result = Endpoint::Result;
+    static constexpr unsigned TimeoutMs = 5000;
+    struct Hooks {
+        void *context = nullptr;
+        // Attest this generation and operation, including under mutex 3.
+        bool (*allows)(void *, uint64_t, Action) = nullptr;
+        uint64_t (*nowMs)(void *) = nullptr;
+        void (*sleepMs)(void *, unsigned) = nullptr;
+        uint64_t (*watchdog)(void *) = nullptr; // Optional independent IRQ count.
+    };
+    struct Report {
+        Result last = Result::Stale, request = Result::Stale, clear = Result::Stale;
+        Smp2p::Event event{};
+        uint64_t watchdogStart = 0, watchdogLast = 0;
+        bool monitored = false, watchdogChanged = false, timeout = false, clockLost = false;
+    };
+private:
+    enum class Stage { Idle, Claiming, Prepared, Starting, Online, Retired };
+    enum class Phase { Initial, Held, Released };
+    Stage stage = Stage::Idle;
     Phase phase = Phase::Initial;
     Bus &bus;
     volatile uint32_t *memory;
     Endpoint endpoint;
+    Hooks hooks{};
+    Report report_{};
+    uint64_t generation = 0, since = 0, lastMs = 0;
+    unsigned waits = 0;
+    bool mapped = false;
 
     static constexpr uint32_t Region = 0x19f000, Bytes = 0x60000, Used = 0x4060;
     static constexpr unsigned Index = 3, Token = 1;
@@ -47,13 +73,22 @@ class Smp2pBoot {
     static Smp2pBoot &self(void *ctx) { return *static_cast<Smp2pBoot *>(ctx); }
     static bool allowed(void *ctx, uint64_t gen, Action action) {
         auto &s = self(ctx);
-        if (gen != 1 || action != Action::Prepare || s.phase == Phase::Finished || !s.bus.open()) return false;
-        if (!s.layout(s.phase == Phase::Released)) return false;
+        if (gen != s.generation) return false;
+        if (s.hooks.allows) {
+            if (!s.hooks.allows(s.hooks.context, gen, action)) return false;
+        } else if (action != Action::Prepare) return false;
+        if (!s.bus.open()) return false;
+        // A live DSP can append 443 and 480 and use the FIFOs. The endpoint
+        // checks layout continuity and both snapshots on every transaction.
+        if (action == Action::Prepare && !s.layout(s.phase == Phase::Released)) return false;
         return s.phase != Phase::Held || s.bus.lockRead() == Token;
     }
     static bool acquire(void *ctx, uint32_t index) {
         auto &s = self(ctx);
-        if (index != Index || s.phase != Phase::Initial || !s.bus.mapMutex()) return false;
+        if (index != Index || s.phase == Phase::Held) return false;
+        if (!s.mapped && !s.bus.mapMutex()) return false;
+        s.mapped = true;
+        s.claim = s.after = ~0u;
         s.bus.enter();
         s.before = s.bus.lockRead();
         if (!s.before) {
@@ -81,27 +116,199 @@ class Smp2pBoot {
     }
     static bool notify(void *ctx, uint32_t client, uint32_t signal) {
         auto &s = self(ctx);
-        if (s.phase != Phase::Released || client != 3 || signal != 2 || s.notified) return false;
+        if (s.phase != Phase::Released || client != 3 || signal != 2) return false;
+        s.phase = Phase::Initial;
         s.bus.ring((client << 16) | signal);
         s.notified = true;
         return true;
+    }
+
+    Result bind(uint64_t gen) {
+        generation = gen;
+        phase = Phase::Initial;
+        before = claim = after = ~0u;
+        notified = false;
+        return endpoint.prepare(gen, {memory, SmemBase, SmemSize, this, allowed, acquire, release, notify});
+    }
+
+    // Check both sides of a transaction. A late sample or a watchdog racing
+    // the ACK cannot complete a wait. Cleanup still has its own grant.
+    bool healthy(bool timed) {
+        if (hooks.watchdog) {
+            report_.watchdogLast = hooks.watchdog(hooks.context);
+            if (report_.watchdogLast != report_.watchdogStart) report_.watchdogChanged = true;
+        }
+        const uint64_t now = hooks.nowMs(hooks.context);
+        if (now < lastMs) report_.clockLost = true;
+        else if (timed && now - since >= TimeoutMs) report_.timeout = true;
+        lastMs = now;
+        return !report_.clockLost && !report_.timeout && !report_.watchdogChanged;
+    }
+    bool delay() {
+        // Also bound a clock that stops advancing. Never sleep under TCSR.
+        if (waits++ >= TimeoutMs) {
+            report_.timeout = true;
+            return false;
+        }
+        hooks.sleepMs(hooks.context, 1);
+        return true;
+    }
+    bool progress(bool timed) {
+        return healthy(timed) && (report_.last == Result::Ok || report_.last == Result::Waiting ||
+                                  report_.last == Result::Busy);
+    }
+    bool sample(bool timed) {
+        if (!healthy(timed)) return false;
+        report_.last = endpoint.service(generation, report_.event);
+        return progress(timed);
+    }
+    bool waitStop() {
+        do {
+            if (!endpoint.stopping()) {
+                if (!healthy(true)) return false;
+                report_.request = report_.last = endpoint.setStop(generation, true);
+                if (!progress(true)) return false;
+            }
+            // The peer may have answered before the request doorbell returned.
+            if (endpoint.stopping()) {
+                if (!sample(true)) return false;
+                if (report_.last == Result::Ok && lifecycle().stopAck) return true;
+            }
+        } while (delay());
+        return false;
     }
 public:
     static constexpr uint32_t Address = 0x1f40000 + Index * 0x1000, Offset = Region + Used + 16;
     uint32_t before = ~0u, claim = ~0u, after = ~0u;
     bool notified = false;
-    Smp2pBoot(Bus &b, volatile uint32_t *ram) : bus(b), memory(ram) {}
+    constexpr Smp2pBoot(Bus &b, volatile uint32_t *ram) : bus(b), memory(ram) {}
+    // XNU forbids guarded initialization. Attach the mapping once after
+    // the early survey, before any claim or cross-thread handoff.
+    bool attach(volatile uint32_t *ram) {
+        if (!ram || memory || generation || stage != Stage::Idle) return false;
+        memory = ram;
+        return true;
+    }
     // Revalidate the complete published object and inherited idle endpoints
     // after the UFS worker wakes. Never adopt an existing remote processor.
     static bool published(Bus &bus, volatile uint32_t *ram) {
         return ram && bus.open() && Smp2pBoot(bus, ram).layout(true);
     }
-    Endpoint::Result publish() {
-        if (phase != Phase::Initial) return Endpoint::Result::Stale;
-        const auto result = endpoint.prepare(1, {memory, SmemBase, SmemSize, this, allowed, acquire, release, notify});
-        phase = Phase::Finished;
+    Result publish() {
+        if (generation) return Result::Stale;
+        const auto result = bind(1);
+        stage = Stage::Retired;
         endpoint.disconnect(1);
         return result;
     }
+
+    // Persistent alternative to publish(). Only a pre-claim Busy can be
+    // retried in the same generation. Pin the bus, mapping and hook context.
+    Result prepare(uint64_t gen, Hooks owner) {
+        if (stage == Stage::Claiming) {
+            if (gen != generation) return Result::Stale;
+        } else if (stage != Stage::Idle || gen <= generation) return Result::Stale;
+        if (!owner.allows || !owner.nowMs || !owner.sleepMs) return Result::Invalid;
+        hooks = owner;
+        report_ = {};
+        report_.last = bind(gen);
+        if (report_.last == Result::Busy) stage = Stage::Claiming;
+        else if (report_.last == Result::Ok) {
+            stage = Stage::Prepared;
+            if (hooks.watchdog) {
+                report_.monitored = true;
+                report_.watchdogStart = report_.watchdogLast = hooks.watchdog(hooks.context);
+            }
+        } else stage = Stage::Retired;
+        return report_.last;
+    }
+
+    // Recheck the exact AP publication across the worker handoff. Do not
+    // service an unauthenticated peer or hold mutex 3 across a proxy call.
+    Result recheck(uint64_t gen) {
+        if (gen != generation || stage != Stage::Prepared || !endpoint.bound() || !notified)
+            return Result::Stale;
+        const auto permitted = [&]() {
+            return hooks.allows(hooks.context, gen, Action::Prepare) && bus.open();
+        };
+        Result rc = Result::Denied;
+        if (permitted() && healthy(false)) {
+            if (!acquire(this, Index)) return Result::Busy;
+            if (permitted() && bus.lockRead() == Token) rc = layout(true) ? Result::Ok : Result::Invalid;
+            if (!release(this, Index)) rc = Result::UnlockFailed;
+            else if (rc == Result::Ok && (!permitted() || !healthy(false))) rc = Result::Denied;
+        }
+        if (rc != Result::Ok) stage = Stage::Retired;
+        report_.last = rc;
+        return rc;
+    }
+
+    // Supply the actual PAS 1 AUTH_AND_RESET reply for this cold launch.
+    // Take the first authenticated sample immediately, even if 443 is late.
+    bool begin(uint64_t gen, AdspBoot::Reply dspAuth) {
+        if (gen != generation || stage != Stage::Prepared) return false;
+        stage = Stage::Retired;
+        if (dspAuth != AdspBoot::Accepted) {
+            report_.last = Result::Denied;
+            return false;
+        }
+        since = lastMs = hooks.nowMs(hooks.context);
+        waits = 0;
+        if (!sample(true)) return false;
+        stage = Stage::Starting;
+        return true;
+    }
+
+    // First service waits for Ready. Later calls poll once for Handover or
+    // loss of continuity. Never return a cached success on lock contention.
+    AdspBoot::Peer ready(uint64_t gen) {
+        if (gen != generation || (stage != Stage::Starting && stage != Stage::Online)) return AdspBoot::Fault;
+        const bool starting = stage == Stage::Starting;
+        do {
+            if (!sample(starting)) break;
+            if (report_.last == Result::Ok && lifecycle().ready) {
+                stage = Stage::Online;
+                return lifecycle().handover ? AdspBoot::HandedOver : AdspBoot::Started;
+            }
+            if (!starting) return AdspBoot::Waiting;
+        } while (delay());
+        stage = Stage::Retired;
+        return AdspBoot::Fault;
+    }
+
+    // RequestStop requires prior GLINK retirement. Attempt an authorized
+    // clear even after timeout or peer fault, never after losing the binding.
+    bool stop(uint64_t gen) {
+        if (gen != generation || stage != Stage::Online) return false;
+        stage = Stage::Retired;
+        if (!healthy(false)) return false;
+        since = lastMs;
+        waits = 0;
+        const bool ack = waitStop();
+        if (!endpoint.stopping()) return false;
+        do {
+            const auto rc = clear(gen);
+            if (!healthy(true)) return false;
+            if (rc != Result::Busy)
+                return ack && rc == Result::Ok && lifecycle().cleared && lifecycle().stopAck && !lifecycle().fault();
+        } while (delay());
+        return false;
+    }
+
+    // One cleanup attempt for an owned request left busy. Never credit ACK
+    // here or reopen a failed stop. The caller bounds any further retries.
+    Result clear(uint64_t gen) {
+        if (gen != generation || !endpoint.stopping()) return Result::Stale;
+        report_.clear = endpoint.setStop(gen, false);
+        return report_.clear;
+    }
+    void disconnect(uint64_t gen) {
+        if (gen != generation || !hooks.allows) return;
+        endpoint.disconnect(gen);
+        hooks = {};
+        stage = Stage::Idle;
+    }
+    const Endpoint::Lifecycle &lifecycle() const { return endpoint.lifecycle(); }
+    const Report &report() const { return report_; }
 };
 } // namespace nx769j_power

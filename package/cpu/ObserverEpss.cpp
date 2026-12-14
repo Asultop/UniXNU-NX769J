@@ -76,7 +76,7 @@ void monitorSupply(bool report) {
         if (changed || (report && b.tripped))
             printf("NX769J BCL trip sid=%u levels=%u\n", sid, unsigned(b.tripped));
         if (report || changed)
-            printf("NX769J BCL sid=%u state=%s rev=%u param=%02x en=%02x irq=%02x raw=%02x mv=%u errors=%u\n",
+            printf("NX769J BCL sid=%u state=%s rev=%u param=%02x en=%02x irq=%02x raw=%02x mv=%u errors=%u clock=us\n",
                    sid, nx769j_bcl::name(b.state), unsigned(b.major), unsigned(b.param), unsigned(b.enable),
                    unsigned(b.irq), unsigned(b.raw), b.mv, b.faults);
     }
