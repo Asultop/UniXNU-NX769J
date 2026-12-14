@@ -1012,3 +1012,33 @@ No GO or panic was captured. A second, unfed CDC appeared before COM10
 returned on USB 1-2.2. The [two captures and PMIC FIFO delta](official-reset-evidence.md)
 record another SID1 UVLO. Do not count this as a direct return or infer
 state of charge from the USB_CHARGER trigger.
+
+## D94AP RAM run 27
+
+On December 14, 2026, `7024d3b` built the 24A446 fileset
+`b445cc1ac85061bb701d62231a00e3da537246baa402f2084b75699df154c984`.
+QEMU checked the Android action and 788 argument bytes. The `boot_a`
+backup matched run 26. Only this partition was written. Its complete
+96 MiB readback matched
+`43036fa8a2e123264399c250314ef39a4ebc3b810f7a6cad3067e5f326435d27`.
+
+Both root policies verified and Data mounted in RAM. The ADSP reader
+recognized the family 2 layout. Seven XNU CPUs reported timer and IPI masks
+`0x7f`. The last d1/d2/d3 totals were 679/351/796 confirmed requests with
+zero failures. TSENS peaked at 50.5 C. The read-only GPU survey found CX
+off. Goodix reported 1452 frames, 1440 contact samples, three downs and
+zero checksum failures or resets. HID accepted at least 1408 reports and
+refused none. These counts alone cannot confirm UI response.
+
+SpringBoard and backboardd ran. The last GOP counters were five swaps,
+copies and retires, with no reported errors. The only complete screenshot
+at 143093324 device us showed the logo. Desktop presentation remains open.
+
+The raw CDC capture had 493507 bytes and 88 watchdog ACKs. SHA-256 was
+`bbec27dc00fe9d908dc58640d5aaa990581be4401009f3b0e1fa1fb3e1f03c62`.
+No panic was captured. SID7 fell from 3537 to 3089 mV without a comparator
+trip. Capture was interrupted manually. The trial exited with capture code
+4294967295 and no 9008. A separate request on COM20 received `NX769J EDL
+REQUESTED`, followed by a fresh `05c6:9008` on COM10 at USB 1-2.2. This
+verified a manual early return only. Preserve both `hw.log` and
+`early-return.log` under `out/ios27/ram27/`.

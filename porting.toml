@@ -374,6 +374,13 @@ revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
 command = "Compare SMP online counts and all EPSS state fields across the CDC heartbeats."
 result = "All eight CPUs were available. EPSS state changed on d0, d1, d2 and d3 within 364-2265, 499-2956, 480-3052 and 499-3148 MHz respectively. No boost, thermal or interrupt delivery test was performed."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "Seven XNU CPUs reported both masks 0x7f. Final d1/d2/d3 confirmed requests were 679/351/796 with zero failures and a persistent half-frequency cap."
+
 [[area]]
 id = "memory"
 status = "implemented"
@@ -585,6 +592,14 @@ reference = "out/gpu-ib-20261213/device/boot.cdc"
 revision = "d8e669c32fc5bdf98ed5289bb342304ee7fafb60"
 command = "Inspect APFS mount messages and boot arguments in the verified CDC capture."
 result = "iOS 16.5 mounted disk5s1, SystemCryptex disk3s1 and RAM OwnerData disk1s1. The boot arguments retained data-persist=0; no Android data partition was mounted or modified."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "OS and SystemOS verified. Data mounted in RAM. The modem reader identified family 2 and 55 ADSP load segments."
+
 [[area]]
 id = "display"
 status = "implemented"
@@ -739,6 +754,13 @@ revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
 command = "Decode the CRC-checked frame again from screen.cdcshot with capture-nx769j-screen.py --replay."
 result = "The lock screen was visible at 1116 x 2480. The live and replayed PNGs shared SHA-256 f57131505523cb0de53861cfb83989f92d3504ae6355cb88866175f2e9cd80ec. The device clock displayed December 12 during this December 13 capture."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "Five swaps, copies and retires completed without reported errors. The full 143093324 us screenshot showed the logo despite SpringBoard and backboardd running."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -879,6 +901,13 @@ reference = "out/cdc-wd-20261213/houji-keys/auto/boot.cdc"
 revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
 command = "Inspect the 40 ms sampler and the HID and Goodix reports including console bytes from the verified frame."
 result = "5701 side-key polls, zero faults and zero physical events. The two queued events were the boot self-test. Goodix reported 51904 polls, zero contacts and no reset. Physical interaction remains untested on this build."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "Goodix reported 1452 frames, 1440 contacts, three downs and no checksum failures or resets. HID accepted at least 1408 reports with zero refusals."
 
 [[area]]
 id = "gpu"
@@ -1048,6 +1077,13 @@ revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
 command = "python -X utf8 scripts/nx769j-milestone.py out/cdc-wd-20261213/houji-keys/auto/boot.cdc --sidecar out/cdc-wd-20261213/houji-keys/auto/screen.cdcshot"
 result = "All 20 independent probe rounds completed. The last sample had 76/76 vktest and 2687/2687 mtltest jobs. Both system processes read both Metal keys. backboardd requested one plugin client and the driver returned one object. The log also reports an AGXDeviceUserClient MACF denial. SpringBoard was absent from the addon clients and made no plugin request. Neither process submitted a job."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "The inherited clock survey found CX off. This image made no GPU power requests and ran no commands."
+
 [[area]]
 id = "network"
 status = "planned"
@@ -1200,6 +1236,13 @@ reference = "out/cdc-wd-20261213/houji-keys/auto/boot.cdc"
 revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
 command = "Inspect the BATT and SMP records while evaluating the new sidecar diagnostics."
 result = "The scan covered 180 mapped peripherals and produced no consistent voltage pair. The verified screenshot and GPU controls provide no battery charge measurement."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "SID1 reported parameter 30 without ADC. SID7 reported 47 and fell from 3537 to 3089 mV in 53 reports without a comparator trip. TSENS peaked at 50.5 C."
 
 [[area]]
 id = "packaging"
@@ -1619,6 +1662,13 @@ revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
 command = "Compare the full boot_a readback with the image that passed the eight QEMU entry checks."
 result = "The 96 MiB boot_a image d048d00964b0d7ae77a427febf96d9103146ccc43b6978fb578738200964a423 changed only kernel.macho in the FAT volume. The unchanged addon names vktest, mtltest and backboardd. A separate diagnostic observer also tracks SpringBoard."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "Run 27 passed QEMU with 788 argument bytes and the Android entry. The full 96 MiB boot_a readback matched 43036fa8a2e123264399c250314ef39a4ebc3b810f7a6cad3067e5f326435d27."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -1925,3 +1975,10 @@ reference = "out/cdc-wd-20261213/houji-keys/auto/trial.log"
 revision = "3c64659d210ed268ad6345a3371a13b488f515b6"
 command = "Inspect the raw capture, replay the sidecar and compare the PNG digests before checking the CDC to EDL transition."
 result = "1426288 console bytes, 77 console ACKs and five frame ACKs. The last CDC heartbeat reported no drop, stall or rearm. No panic was observed. COM10 returned at USB 1-2.2 2.779 seconds after the frame completed."
+
+[[area.evidence]]
+kind = "device"
+reference = "docs/EARLY-CDC.md"
+revision = "7024d3bc7607c30ab2bef18f4bab2c029d596b93"
+command = "Inspect D94AP RAM run 27, out/ios27/ram27/hw.log and early-return.log against the saved boot.cdc and verified.json."
+result = "The interrupted trial recorded 493507 bytes and 88 ACKs. A separate CDC request received EDL REQUESTED on COM20 before COM10 reappeared at USB 1-2.2. Automatic low voltage return was untested."

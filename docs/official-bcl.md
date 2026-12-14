@@ -65,3 +65,17 @@ python -B -m unittest discover -s scripts -p test_power_on_capacity.py
 $base = 'D:/UniXNU-NX769J/24A446'
 python -B scripts/nx769j_pon.py "$base/hw-ram26/reboot.cdc" "$base/hw-ram27/boot.cdc"
 ```
+
+## Run 27 observations
+
+The live arbiter resolved SID1 to APID 555 and SID7 to APID 588. Resolve
+these again on each boot. Both reported major 4, enable `80` and IRQ `10`.
+SID1 parameter `30` lacks an ADC. SID7 parameter `47` permits a reading.
+The 53 reports showed no read failures and no comparator trip. SID7 went
+from 3537 to 3089 mV. The two-ADC condition in run 27 therefore held the
+half-frequency cap for the whole run. The last limits on d1/d2/d3 were
+1401600, 1478400 and 1497600 kHz.
+
+Comparing the run 26 reboot FIFO with the next boot retained 41 events and
+added 17. None of those 17 was a UVLO. The old SID1 entry cannot identify
+a new reset. See [the capture summary](EARLY-CDC.md#d94ap-ram-run-27).
