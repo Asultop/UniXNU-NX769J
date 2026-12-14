@@ -112,6 +112,15 @@ class ObserverMilestoneTests(unittest.TestCase):
         self.assertEqual(self.rows(start + up.replace(b'224001000', b'224005001'))['GOP bar'], 'FAIL')
         self.assertEqual(self.rows(start + up + up.replace(b'224005000', b'224005001'))['GOP bar'], 'FAIL')
 
+    def test_clears_have_their_own_device_times_not_another_preview(self):
+        a = b'NX769J GOP blank=1 after_copy=947 us=253000123\n'
+        b = b'NX769J GOP blank=2 after_copy=947 us=253017012\n'
+        rows = self.rows(a + b'[  253.0031]: ' + a + b)
+        self.assertEqual((rows['GOP blank'], rows['cdc frames']), ('INFO', 'PARTIAL'))
+        self.assertEqual(self.rows(b)['GOP blank'], 'PARTIAL')
+        self.assertEqual(self.rows(a + b.replace(b'947', b'946'))['GOP blank'], 'FAIL')
+        self.assertEqual(self.rows(a + b.replace(b'253017012', b'252000000'))['GOP blank'], 'FAIL')
+
     def test_observer_uses_embedded_frames_not_the_legacy_sidecar(self):
         frame = b''.join(line(y=y) for y in range(HEIGHT))
         ack = b'\r\nNX769J WD ACK 01234567\r\n'
@@ -223,11 +232,22 @@ int main() {
     ticks += 8000000;
     assert(!nx769j_preview_copy(image,1116,2480,13));
     ticks += 9000000;
+    // The same indicator moves down to ram14 copy 324's resting position.
+    memset(image, 0, sizeof(image));
+    for (unsigned y = 1220; y <= 1227; y++)
+        for (unsigned x = 179; x <= 377; x++) image[(2*y+1)*1116+2*x+1] = 0xffffff;
+    assert(brightBar(image));
     assert(!nx769j_preview_copy(image,1116,2480,14));
     memset(image, 0xff, sizeof(image));
     ticks += 11000000;
     assert(!nx769j_preview_copy(image,1116,2480,15));
     assert(produced == limit);
+    nx769j_preview_blank(1,15);
+    nx769j_preview_blank(17,15);
+    memset(image, 0, sizeof(image));
+    for (unsigned y = 1220; y <= 1227; y++)
+        for (unsigned x = 0; x < 558; x++) image[(2*y+1)*1116+2*x+1] = 0xffffff;
+    assert(!brightBar(image));
 }
 '''
         with tempfile.TemporaryDirectory() as work:
@@ -237,6 +257,8 @@ int main() {
                                              if not line.startswith('#include')) + harness, encoding='ascii')
             subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(unit), '-o', str(program)], check=True)
             raw = subprocess.check_output([str(program)], timeout=10)
+        self.assertEqual(raw.count(b'NX769J GOP blank='), 1)
+        self.assertIn(b'blank=1 after_copy=15 us=5003040347', raw)
         self.assertEqual(raw.count(b'NX769J GOP bar='), 3)
         self.assertIn(b'bar=1 copy=13 us=5003020347 prev=12 prev_us=5003012347', raw)
         self.assertIn(b'bar=0 copy=15 us=5003040347 prev=14 prev_us=5003029347', raw)

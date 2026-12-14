@@ -200,10 +200,27 @@ def observer_bar(text):
     yield 'GOP bar', 'INFO', f'{detail}; pixel pattern only'
 
 
+def observer_blanks(text):
+    pattern = (r'^(?:\[ *\d+\.\d+\]: )?NX769J GOP blank=(\d{1,2}) '
+               r'after_copy=(\d{1,10}) us=(\d{1,20})\r?$')
+    last_number = last_copy = last_us = 0
+    events = []
+    for record in dict.fromkeys(re.findall(pattern, text, re.M)):
+        number, copy, us = map(int, record)
+        if not (last_number < number <= 16 and last_copy <= copy <= 0xffffffff and last_us < us < 1 << 64):
+            yield 'GOP blank', 'FAIL', 'inconsistent clear order or timestamps'
+            return
+        events.append(f'#{number} after copy {copy} at {us} us')
+        last_number, last_copy, last_us = number, copy, us
+    if events:
+        yield 'GOP blank', 'INFO' if last_number == len(events) else 'PARTIAL', '; '.join(events)
+
+
 def observer_hardware(text):
     """Report the D94AP hardware stages independently. Never infer user-visible actions."""
     yield from observer_timing(text)
     yield from observer_bar(text)
+    yield from observer_blanks(text)
     totals = re.findall(r'NX769J GOP totals swaps=(\d+) refused=(\d+) copies=(\d+) retired=(\d+) '
                         r'blanks=(\d+) errors=(\d+)\b', text)
     # ram07 predates periodic totals. Do not infer any unreported counts.

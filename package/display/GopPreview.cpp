@@ -28,19 +28,26 @@ uint32_t enabled, produced, consumed, sampling;
 uint64_t last, lastLogo, nextAttempt;
 bool handedOff;
 
-// Probe the gesture bar geometry seen on both ram13 prompt frames. The
-// coordinates below use the same odd GOP pixels as the 558x1240 previews.
-// Require dark margins to reject bright pages and full-width bands.
+// The bar moves: its top row was 1202 in ram13 but 1203 and 1220 on
+// different ram14 copies. Scan a bounded strip on the odd GOP pixel grid.
+// A match needs a bright interior and dark margins on all four sides.
 bool brightBar(const volatile uint32_t *pixels) {
     auto level = [pixels](unsigned x, unsigned y) {
         uint32_t p = pixels[(2 * y + 1) * 1116 + 2 * x + 1];
         return ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255);
     };
-    for (unsigned x = 186; x <= 372; x += 31) {
-        if (level(x, 1204) < 3 * 128 || level(x, 1207) < 3 * 128 ||
-            level(x, 1199) > 3 * 48 || level(x, 1212) > 3 * 48) return false;
+    constexpr unsigned light = 3 * 128, dark = 3 * 48;
+    for (unsigned y = 1190; y <= 1228; y++) {
+        if (level(279, y) < light || level(279, y - 3) > dark || level(279, y + 10) > dark) continue;
+        if (level(174, y + 3) > dark || level(382, y + 3) > dark) continue;
+        unsigned x = 186;
+        for (; x <= 372; x += 31) {
+            if (level(x, y + 1) < light || level(x, y + 6) < light ||
+                level(x, y - 3) > dark || level(x, y + 10) > dark) break;
+        }
+        if (x > 372) return true;
     }
-    return level(174, 1205) <= 3 * 48 && level(382, 1205) <= 3 * 48;
+    return false;
 }
 
 // Sample every accepted copy even when the worker is busy or has freed
@@ -178,6 +185,15 @@ extern "C" void nx769j_preview_start(void) {
     thread_deallocate(thread);
     __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
     printf("NX769J GOP preview=2 %ux%u RGB565 max=%u\n", width, height, limit);
+}
+
+// kind 1 is a store-barrier-complete GOP clear, not a CPU surface copy.
+// Record it even if the compositor never asks for another frame.
+extern "C" void nx769j_preview_blank(uint32_t blanks, uint32_t copy) {
+    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || blanks > 16) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    printf("NX769J GOP blank=%u after_copy=%u us=%llu\n", blanks, copy, (unsigned long long)(ns / 1000));
 }
 
 // The copy callback runs after the component's store barrier. Do not sleep,

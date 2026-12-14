@@ -31,8 +31,8 @@ and the first clear new image to bound a visual transition, not the CDC
 receive time, swap number, overlay handoff or duration of the host run.
 
 The D94AP observer also checks a narrow bright bar with dark margins near
-the bottom of every CPU copy. The probe uses the measured coordinates from
-both run 13 swipe prompts. It records the initial state and up to 15 changes,
+the bottom of every CPU copy. The search covers top rows 1190 through
+1228 in the preview grid, including the lower resting position in run 14. It records the initial state and up to 15 changes,
 including changes after the fifth preview. Each record identifies the current
 copy and the preceding observation on the same device clock.
 
@@ -46,6 +46,13 @@ baseline, repeated state change or skipped copy makes the result partial.
 The bar can move, dim or appear on another screen. Check the nearest PNG for
 context. Verify physical input and unlock independently. Once the log budget
 is spent, a missing edge provides no information about later frames.
+
+`GOP blank` is a separate timestamp for a completed GOP clear. The display
+can blank without sending another surface. The first 16 clears use the form
+`NX769J GOP blank=1 after_copy=947 us=253000123`. Compare `after_copy` with
+the last captured surface and later totals. A clear is not a new PNG, proof
+of panel power state or evidence of a process exit. A black image delivered
+by the compositor as a regular copy is not a clear event either.
 
 The worker emits the following versioned line. No extra poller, host port
 or feed channel is needed. A full queue never makes the copy path wait.

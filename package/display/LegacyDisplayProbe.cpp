@@ -23,6 +23,7 @@ kern_return_t OSKextLoadKextWithIdentifier(const char *);
 int nx769j_keystore_publish(void);
 void nx769j_keys_start(void);
 void nx769j_preview_start(void);
+void nx769j_preview_blank(uint32_t, uint32_t);
 uint64_t native_legacy_surface_stride(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
 void nx769j_panel_prepare(void);
@@ -198,8 +199,9 @@ void native_legacy_retirement_observed(IOService *display) {
 }
 void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
     if (kind == 1) {
-        nx769j_panel_complete(false, count(copies));
-        __atomic_add_fetch(&blanks, 1, __ATOMIC_RELAXED);
+        const uint32_t copy = count(copies);
+        nx769j_preview_blank(__atomic_add_fetch(&blanks, 1, __ATOMIC_RELAXED), copy);
+        nx769j_panel_complete(false, copy);
     }
 }
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
