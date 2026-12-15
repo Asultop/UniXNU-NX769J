@@ -68,6 +68,8 @@ struct Bus {
         prior = injected;
         return true;
     }
+    unsigned approvals = 0, denyAt = 0;
+    bool canRaise() { assert(owned()); return ++approvals != denyAt; }
     bool owned() const { return leased && !lost; }
     void release() { assert(owned()); leased = false; ++releases; }
     uint32_t &value(uint32_t address) {
@@ -157,6 +159,28 @@ struct Bus {
         check(i + 2, readMsg, xo);
     }
 };
+
+void supplyLoss() {
+    for (unsigned refused = 1; refused <= 3; ++refused) {
+        Bus b;
+        b.denyAt = refused;
+        Rails rails(b);
+        assert(rails.activate(cx, mx, xo) == Result::SupplyLost);
+        assert(b.approvals == refused && b.releases == 1 && !rails.held());
+        assert(b.history.size() == 3 + 2 * (refused - 1));
+        b.checkReads();
+        if (refused >= 2) {
+            b.check(3, writeMsg, xo, 3);
+            b.check(b.history.size() - 1, writeMsg, xo, base.xo);
+        }
+        if (refused == 3) {
+            b.check(4, writeMsg, cx, 7);
+            b.check(5, writeMsg, cx, base.cx);
+        }
+        b.restored();
+        assert(same(b.live, base) && rails.rollback() == Result::Ok);
+    }
+}
 
 void allPriors() {
     for (unsigned c = 0; c < 8; ++c) for (unsigned m = 0; m < 5; ++m) for (unsigned x = 0; x < 4; ++x) {
@@ -488,6 +512,7 @@ void ownershipLoss() {
 
 int main() {
     allPriors();
+    supplyLoss();
     snapshotAndRefresh();
     bandwidth();
     guards();

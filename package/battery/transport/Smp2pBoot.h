@@ -194,6 +194,17 @@ public:
     static bool published(Bus &bus, volatile uint32_t *ram) {
         return ram && bus.open() && Smp2pBoot(bus, ram).layout(true);
     }
+    // Read-only check before transferring this owner to UFS. A bad scan
+    // must survive even if the live cursors return to zero before layout().
+    // UFS still runs recheck() under mutex 3 before touching the proxy.
+    bool canTransfer(uint64_t gen, int scanResult, const Survey &sample) const {
+        return !scanResult && gen == generation && stage == Stage::Prepared && notified && endpoint.bound() &&
+               sample.coldTx(true) && sample.offsets[Survey::Out] == Offset &&
+               sample.offsets[Survey::Desc] == Region + 48 && sample.offsets[Survey::Tx] == Region + 96 &&
+               sample.part.offset == Region && sample.part.size == Bytes && sample.part.cached == Bytes &&
+               sample.part.uncached == Used + Smp2pLayout::Extent && sample.part.cacheline == 32 &&
+               hooks.allows(hooks.context, gen, Action::Prepare) && bus.open() && layout(true);
+    }
     Result publish() {
         if (generation) return Result::Stale;
         const auto result = bind(1);

@@ -11,7 +11,7 @@ struct AdspVotes {
 };
 
 enum class AdspRailResult : unsigned {
-    Ok, Invalid, Busy, Unknown, Lost, VerifyFailed, TimedOut, Incomplete
+    Ok, Invalid, Busy, Unknown, Lost, VerifyFailed, TimedOut, Incomplete, SupplyLost
 };
 
 // The caller serializes this instance. acquire(prior) reserves AP DRV2, its
@@ -224,6 +224,11 @@ private:
             !interrupt(true) || !set(Control, Mode) || !programmed() || !available(1) ||
             read(Control) != Mode || read(0) != DrvId || !owner()) return error();
 
+        // A baseline read or previous AMC can outlive the EPSS clearance.
+        // A refusal leaves an untriggered setup for abortAttempt to restore.
+        // Always allow withdrawals under the continuous DRV2 lease.
+        if (command.op == Op::Raise && !bus.canRaise()) return Result::SupplyLost;
+        if (!owner()) return Result::Lost;
         // A triggered raise may already have changed the rail on timeout.
         if (command.op == Op::Raise) ++depth;
         phase = Phase::Pending;

@@ -271,7 +271,37 @@ static void notifications() {
     assert(b.receive(1, 2002, note, 16) == Result::Ignored);
 }
 
+static void androidUnits() {
+    Battmgr::Sample s{};
+    s.sampledMs = 42;
+    for (const auto &r : readings) {
+        s.valid |= 1u << r.field;
+        s.value[r.field] = r.value;
+    }
+    Battmgr::Supply out{};
+    constexpr int cases[][4] = {{49,0,-4,0}, {50,1,-5,-1}, {9950,100,5,1},
+                                          {10000,100,-125,-13}, {0,0,0,0}};
+    for (const auto &v : cases) {
+        s.value[Battmgr::Capacity] = v[0];
+        s.value[Battmgr::Temperature] = v[2];
+        assert(s.supply(42 + Battmgr::FreshMs, out) && out.valid == s.valid);
+        assert(out.value[Battmgr::Capacity] == v[1] && out.value[Battmgr::Temperature] == v[3]);
+        assert(out.value[Battmgr::Voltage] == 4045000 && out.value[Battmgr::Current] == -643000);
+        assert(s.value[Battmgr::Temperature] == v[2] && s.value[Battmgr::Capacity] == v[0]);
+    }
+    assert(!s.supply(41, out) && !out.valid);
+    assert(!s.supply(43 + Battmgr::FreshMs, out) && !out.valid);
+    s.value[Battmgr::Temperature] = INT32_MIN;
+    assert(s.supply(42, out) && !out.has(Battmgr::Temperature));
+    s.value[Battmgr::Status] = 0;
+    assert(!s.supply(42, out) && !out.valid);
+    s.value[Battmgr::Status] = 4;
+    s.valid &= ~(1u << Battmgr::Present);
+    assert(!s.supply(42, out) && !out.valid);
+}
+
 int main() {
+    androidUnits();
     completeCycle();
     slowCycle();
     linkChanges();

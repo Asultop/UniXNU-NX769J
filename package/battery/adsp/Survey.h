@@ -145,6 +145,15 @@ struct Survey {
                cursors.txValid(sizes[Tx]);
     }
 
+    // A pre-start sample has no DSP item or RX FIFO. An empty ring with
+    // nonzero cursors still proves traffic outside this AP generation.
+    bool coldTx(bool published) const {
+        const unsigned expected = (1u << Desc) | (1u << Tx) | (published ? 1u << Out : 0);
+        return present == expected && valid == expected && !hasSlave && txLayout() &&
+               !cursors.txHead && !cursors.txTail && !cursors.rxHead && !cursors.rxTail &&
+               (!published || (uncached(Out) && sizes[Out] == Smp2p::ItemBytes));
+    }
+
     bool fifoLayout() const {
         return txLayout() && uncached(Rx) && cursors.rxValid(sizes[Rx]);
     }

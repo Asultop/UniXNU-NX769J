@@ -15,6 +15,7 @@ struct RailBus {
     uint32_t command, status, response;
     bool acquire(AdspVotes &) const { return regs && appsDrv2.acquire(Drv2::Adsp); }
     bool owned() const { return appsDrv2.owned(Drv2::Adsp); }
+    bool canRaise() const { return nx769j_adsp_power_ready() != 0; }
     void release() const { appsDrv2.release(Drv2::Adsp); }
     uint32_t read(unsigned at) {
         const uint32_t value = regs[at / 4];

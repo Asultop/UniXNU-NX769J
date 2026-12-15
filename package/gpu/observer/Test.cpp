@@ -2,6 +2,10 @@
 #include <cassert>
 #include "GpuPowerObserve.h"
 #include "GpuReadPolicy.h"
+#include "GmuPerf.h"
+#include "GmuBandwidth.h"
+#include <cstring>
+#include <initializer_list>
 
 struct Fixture {
     unsigned count, fail, closed, last;
@@ -30,7 +34,79 @@ static ggp_report run(Fixture &f) {
     return r;
 }
 namespace { void testPrepare(); }
+static void testBandwidth() {
+    namespace bw = nx_gpu::bandwidth;
+    // Synthetic command DB with the four stock BCM descriptors. The live
+    // reader must reject changed or missing fields before allocating an image.
+    uint32_t mem[128]{};
+    mem[1] = 0x0c0330db;
+    mem[2] = 5;
+    mem[3] = (4u << 16) | 96;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto &r = bw::Routes[i];
+        auto *record = mem + 36 + 6 * i;
+        std::memcpy(record, r.name, 8);
+        record[4] = r.address;
+        record[5] = 8 | (i << 19);
+        mem[60 + 2*i] = r.unit;
+        mem[61 + 2*i] = r.width | (uint32_t(r.vcd) << 16);
+    }
+    auto valid = [&]() {
+        nx769j_power::CmdDb db{mem, 0};
+        return bw::identify(db);
+    };
+    assert(valid());
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned off : {36 + 6*i, 40 + 6*i, 41 + 6*i, 60 + 2*i, 61 + 2*i}) {
+            mem[off] ^= 1;
+            assert(!valid());
+            mem[off] ^= 1;
+        }
+    }
+    bw::Table t;
+    std::memset(&t, 0xa5, sizeof(t));
+    bw::build(t);
+    assert(t.words[0] == 3 && t.words[5] == 7 && t.words[159] == 0);
+    assert(t.words[12] == bw::Commit && t.words[18] == 0x60004001);
+    assert(t.words[32] == bw::Commit && t.words[74] == 0x60000000 && t.words[82] == 0x60000004);
+    assert(bw::vote(0, 0, UINT32_MAX) == 0x6fffffff);
+}
+
+static void testDcvs() {
+    using namespace nx_gpu::dcvs;
+    uint16_t gfx[] = {0,52,56,60,64,80,128,144,192,224,256,320,384,416,432};
+    using namespace nx_gpu::perf;
+    uint16_t system[] = {0,16,64,128,192,256,320,384,416,480};
+    Table table{};
+    assert(build(Version, {gfx,15}, {system,10}, {system,10}, table));
+    assert(table.words[0] == 0x3a0f && table.words[5] == 0 && table.words[6] == UINT32_MAX);
+    assert(table.words[8] == 0x00340201 && table.words[10] == 231000 && table.words[49] == 1000000);
+    assert(table.words[50] == 3 && table.words[51] == 2 && table.words[57] == 625000);
+    table.words[0] = 1;
+    assert(!build(Version-1, {gfx,15}, {system,10}, {system,10}, table));
+    assert(!build(Version, {gfx,15}, {system,10}, {system,8}, table));
+    assert(!build(Version, {gfx,15}, {system,2}, {system,10}, table));
+    assert(!build(Version, {nullptr,15}, {system,10}, {system,10}, table));
+    assert(table.words[0] == 1);
+    Command cmd{};
+    assert(inspect(gfx, 15, cmd) && cmd.performance == 1 && cmd.bandwidth == 0xffff0001);
+    gfx[13] = 415;
+    assert(!inspect(gfx, 15, cmd) && !cmd.header);
+    assert(!inspect(nullptr, 15, cmd) && !inspect(gfx, 14, cmd));
+    for (unsigned i = 0; i < Count; ++i) {
+        assert(prepare(i, Levels[i].bus, false, NoAverage, cmd) == Result::Prepared);
+        assert(cmd.header == 30 && cmd.ack == 1 && cmd.performance == 14-i);
+        assert(cmd.bandwidth == (0xffff0000u | Levels[i].bus));
+    }
+    assert(prepare(14, 1, true, 100, cmd) == Result::Invalid && !cmd.header);
+    assert(prepare(Unchanged, 0, false, 0, cmd) == Result::Skip && !cmd.header);
+    assert(prepare(Unchanged, 10, true, 33000, cmd) == Result::Prepared);
+    assert(cmd.performance == Unchanged && cmd.bandwidth == 0x800001ff);
+    assert(quantize(true, 66000) == 0x100 && quantize(true, NoAverage) == 0xffff0000u);
+}
 int main() {
+    testDcvs();
+    testBandwidth();
     testPrepare();
     unsigned words = 0;
     for (unsigned w = 0; w <= GGP_WINDOWS; ++w)

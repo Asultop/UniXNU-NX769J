@@ -1,5 +1,7 @@
 """Check inherited clock and GR0 reads without an MMIO connection."""
+import os
 from pathlib import Path
+import struct
 import shutil
 import subprocess
 import tempfile
@@ -20,9 +22,30 @@ class GpuObserverTests(unittest.TestCase):
                 subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(binary)], check=True)
                 subprocess.run([binary], check=True, timeout=5)
 
+    @unittest.skipUnless(os.getenv('NX769J_FIRMWARE'), 'stock firmware directory required')
+    def test_bandwidth_routes(self):
+        for directory in ('Official/9008', 'HyperOS4/Firmware/Firmware'):
+            image = (Path(os.environ['NX769J_FIRMWARE']) / directory / 'aop.img').read_bytes()
+            for off, name, address, unit, width, vcd in (
+                    (0x1ed10, b'SH0', 0x50004, 4200000, 64, 1),
+                    (0x1ec98, b'MC0', 0x50000, 4200000, 16, 0),
+                    (0x1ef68, b'ACV', 0x50068, 1, 0, 12),
+                    (0x1ee60, b'CN0', 0x50030, 140000, 4, 5)):
+                with self.subTest(directory=directory, name=name):
+                    key, addr, length, aux = struct.unpack_from('<8s8xIHH', image, off)
+                    self.assertEqual((key.rstrip(b'\0'), addr, length), (name, address, 8))
+                    self.assertEqual(struct.unpack_from('<IHBB', image, 0x1eba0 + aux), (unit, width, vcd, 0))
+
     def test_console(self):
         probe = ObserverText()
         data = (b'NX769J GPU ARC match=1 reads=1091 cx=10 mx=10 gfx=15\n'
+                b'NX769J GPU DCVS plan=1 bin=0 levels=14 perf=1 bw=ffff0001 sent=0\n'
+                b'NX769J GPU PERF plan=1 fw=20060001 header=3a0f gpu=15 gmu=3 sent=0\n'
+                b'NX769J GPU BW plan=1 header=3 words=160 ddr=10 cnoc=1 sent=0\n'
+                b'NX769J GPU ACD plan=1 header=4507 mask=5ffe rows=13 sent=0\n'
+                b'NX769J GPU HFI plan=1 perf=3a0f bw=a003 core=20e dcvs=41e sent=0\n'
+                b'NX769J GPU CTRL plan=1 count=8 lpac_id=24 cp_words=11 sent=0\n'
+                b'NX769J BCL mirror sid=7 android_ma=-93 cached=1 diagnostic=1\n'
                 b'NX769J GPU GMU tcm=0 words=119,10,6 dst=1b400,1d3e6,1d3f7 written=0\n'
                 b'NX769J GPU GMU clean=1 line=64 held=1 mapped=0\n'
                 b'NX769J GPU GMU released private=1 mapped=0\n'

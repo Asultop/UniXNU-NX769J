@@ -93,6 +93,14 @@ class AdspTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'HLOS voter'):
                         check_bandwidth(nodes, dsp)
 
+    def test_grant_failure_after_valid_pair(self):
+        for outcome in (b'revoked=1 n=3 rc=-4 present=0x0 valid=0x0', b'expired=1'):
+            probe = ObserverText()
+            raw = b'NX769J ADSP grant valid=1 ram=8c0004000,80000000 mdt64=1,1\nNX769J ADSP grant ' + outcome + b'\n'
+            for byte in raw:
+                probe.console(bytes([byte]))
+            self.assertEqual(list(probe.progress.events.values()), raw.decode().splitlines())
+
     def test_fragmented_cdc(self):
         probe = ObserverText()
         raw = (b'NX769J ADSP smem rc=0 reads=81 last=0x19f010 items=0xc valid=0xc slave=0 state=0x0\n'
@@ -108,6 +116,7 @@ class AdspTests(unittest.TestCase):
                b'NX769J ADSP qmp result=0 before=0,0 after=ffff,ffff up=0xff kicks=1 polls=2 pending=0,0\n'
                b'NX769J ADSP master rc=0 lock=0,1,0 bell=1 expected=0x1a3070\n'
                b'NX769J ADSP grant valid=1 ram=8c0004000,80000000 mdt64=1,1\n'
+               b'NX769J ADSP grant accepted=1 n=4 supply=0\n'
                b'NX769J ADSP votes rc=0 cx=0 mx=0 xo=3 held=0\n'
                b'NX769J ADSP bcm rc=0 match=8 complete=16 changed=0 held=0 last=50068 status=10101 resp=0 reads=2968\n'
                b'NX769J ADSP bcm id=0 name=LP0 address=50050 path=1 raw=0,0 paired=1\n'

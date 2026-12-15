@@ -168,6 +168,9 @@ void coldChecks() {
     { Bus b; image.backing[0] ^= 1; b.refused(); image.backing[0] ^= 1; }
     { Bus b; image.runtime.ttbr0Base ^= 4096; b.refused(); image.runtime.ttbr0Base ^= 4096; }
     { Bus b; image.runtime.log.value ^= 1; b.refused(); image.runtime.log.value ^= 1; }
+    { Bus b; image.runtime.performance.words[49] ^= 1; b.refused(); image.runtime.performance.words[49] ^= 1; }
+    { Bus b; image.runtime.acd.words[2] ^= 1; b.refused(); image.runtime.acd.words[2] ^= 1; }
+    { Bus b; image.runtime.lowest.performance ^= 1; b.refused(); image.runtime.lowest.performance ^= 1; }
     Bus b;
     unsigned n = 0;
     assert(!b.owner.verify(fw, [&](const void *p) -> uint64_t {

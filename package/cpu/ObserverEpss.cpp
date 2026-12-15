@@ -27,7 +27,7 @@ extern "C" void nx769j_opp_report(unsigned ready, unsigned active);
 namespace {
 namespace ts = nx769j_tsens;
 constexpr unsigned kCpus = 7, kDomains = 4, kRows = nx769j_epss::Rows;
-constexpr unsigned kWindow = 0x1000, kXoKHz = 19200;
+constexpr unsigned kWindow = 0x1000;
 constexpr uint64_t kEpss = 0x17d91000;
 // Physical 1 (0x100) runs CDC, outside the scheduler. Logical 1 is 0x200.
 constexpr unsigned kLogicalDomain[kCpus] = {0, 3, 3, 3, 1, 1, 2};
@@ -49,6 +49,7 @@ uint32_t readReg(Regs regs, unsigned offset) {
 
 using nx769j_epss::Table;
 using nx769j_epss::Policy;
+namespace ep = nx769j_epss;
 Policy policies[kDomains];
 nx769j_bcl::Guard supply;
 
@@ -66,6 +67,9 @@ void monitorSupply(bool report) {
         const auto status = supply.current(nx769j_bcl_current, raw, ma);
         printf("NX769J BCL current sid=7 valid=%u raw=%02x scaled_ma=%d result=%s\n",
                unsigned(status == nx769j_bcl::Current::Valid), unsigned(raw), ma, nx769j_bcl::name(status));
+        if (supply.haveAndroidMa && (status == nx769j_bcl::Current::Zero || status == nx769j_bcl::Current::Rejected))
+            printf("NX769J BCL mirror sid=7 android_ma=%d cached=%u diagnostic=1\n",
+                   supply.lastAndroidMa, unsigned(status == nx769j_bcl::Current::Zero));
         supply.resetWindow();
     }
     if (supply.lowMv && (report || !low))
@@ -84,30 +88,8 @@ void monitorSupply(bool report) {
 }
 Table tables[kDomains];
 
-// Same source and core-count rules as the board's 20F66 CpuDvfs. Do not
-// decode alternate-clock rows as XO multiples or use a request as a LUT index.
 Table scan(Regs regs) {
-    Table table = {};
-    unsigned previous = 0;
-    for (unsigned i = 0; i < kRows; ++i) {
-        const uint32_t row = readReg(regs, 0x100 + 4 * i);
-        if (row == UINT32_MAX) return {};
-        if (!(row >> 30)) continue;
-        const unsigned khz = (row & 255) * kXoKHz;
-        if (!khz || khz < previous || khz > 3500000) return {};
-        if (khz == previous) break;
-        previous = khz;
-        if (((row >> 16) & 7) == 1) {
-            table.boost = khz;
-        } else {
-            if (!table.rows) table.lowest = khz;
-            table.highest = khz;
-            table.khz[table.rows] = khz;
-            table.index[table.rows++] = uint8_t(i);
-        }
-    }
-    table.scanned = table.rows >= 2;
-    return table;
+    return Table::scan([regs](unsigned i) { return readReg(regs, ep::lutOffset(i)); });
 }
 
 struct Load {
@@ -147,22 +129,23 @@ void domain(unsigned seq, unsigned id, int busy) {
     Table &lut = tables[id];
     if (!lut.scanned) {
         lut = scan(regs);
-        printf("NX769J LUT d=%u valid=%u rows=%u min=%u max=%u boost=%u\n",
-               id, (unsigned)lut.scanned, lut.rows, lut.lowest, lut.highest, lut.boost);
+        printf("NX769J LUT d=%u valid=%u rows=%u min=%u max=%u boost=%u boosts=%u max_cc=%u match=%u\n",
+               id, (unsigned)lut.scanned, lut.rows, lut.lowest, lut.highest, lut.boost, lut.boosts,
+               lut.maxCores, unsigned(lut.matches(id)));
     }
-    const uint32_t control = readReg(regs, 0xb0), state = readReg(regs, 0x20);
+    const uint32_t control = readReg(regs, ep::ControlOffset), state = readReg(regs, ep::StateOffset);
     if (control == UINT32_MAX || state == UINT32_MAX) {
         printf("NX769J OPP n=%u d=%u unavailable state=0x%x ctrl=0x%x\n", seq, id, state, control);
         return;
     }
-    const unsigned count = (control & 1) ? kCores[id] : 1;
+    const unsigned count = ep::requestSlots(control, kCores[id]);
     int req[3] = {-1, -1, -1};
     for (unsigned slot = 0; slot < count; ++slot) {
-        const auto value = readReg(regs, 0x320 + 4 * slot);
+        const auto value = readReg(regs, ep::requestOffset(slot));
         if (value < kRows) req[slot] = (int)value;
     }
     printf("NX769J OPP n=%u d=%u khz=%u busy=%d slots=%u req=%d,%d,%d\n",
-           seq, id, (state & 255) * kXoKHz, busy, count, req[0], req[1], req[2]);
+           seq, id, ep::stateKHz(state), busy, count, req[0], req[1], req[2]);
     if (performance && id) {
         const auto &p = policies[id];
         printf("NX769J DVFS n=%u d=%u khz=%u cap=%u votes=%u hints=%u failed=%u\n", seq, id,
@@ -216,12 +199,12 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
     auto regs = performance + (id - 1) * (kWindow / 4);
     // All three performance domains had a single request slot on RAM23.
     // Do not guess how another firmware assigns per-core requests.
-    uint32_t enable = readReg(regs, 0), ctrl = readReg(regs, 0xb0);
-    uint32_t req = readReg(regs, 0x320);
+    uint32_t enable = readReg(regs, 0), ctrl = readReg(regs, ep::ControlOffset);
+    uint32_t req = readReg(regs, ep::requestOffset());
     if (!lut.matches(id)) return stop(id, "inventory");
     if (enable == UINT32_MAX || !(enable & 1) || (ctrl & 1) || req >= kRows ||
-        readReg(regs, 0x20) == UINT32_MAX) return stop(id, "layout");
-    if (!p.started) p.start(lut, req);
+        readReg(regs, ep::StateOffset) == UINT32_MAX) return stop(id, "layout");
+    if (!p.started && !p.start(lut, req)) return stop(id, "request");
     if (req != p.last) return stop(id, "external-request");
     if (updateTemp) p.temperature(lut, temperature[id]);
     // A supply cap is immediate, not subject to load hysteresis. Never
@@ -231,14 +214,14 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
     unsigned target = p.choose(lut, busy, touch, frames);
     unsigned raw = lut.index[target];
     if (req == raw) return;
-    const uint32_t row = readReg(regs, 0x100 + 4 * raw);
-    if (!(row >> 30) || ((row >> 16) & 7) == 1 || (row & 255) * kXoKHz != lut.khz[target] ||
-        readReg(regs, 0x320) != req) return stop(id, "changed");
-    regs[0x320 / 4] = raw;
+    if (!lut.containsRequest(raw) || readReg(regs, ep::lutOffset(raw)) != lut.words[raw] ||
+        readReg(regs, ep::ControlOffset) != ctrl || readReg(regs, ep::requestOffset()) != req)
+        return stop(id, "changed");
+    regs[ep::requestOffset() / 4] = raw;
 #ifndef NX769J_OPP_HOST_TEST
     __asm__ volatile("dsb sy" ::: "memory");
 #endif
-    if (readReg(regs, 0x320) != raw) return stop(id, "readback");
+    if (readReg(regs, ep::requestOffset()) != raw) return stop(id, "readback");
     p.current = target;
     p.last = raw;
     ++p.votes;
@@ -321,7 +304,7 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     }
     for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample);
     unsigned domains = 0, sensors = 0;
-    const bool clear = supply.enabled && !late && powerReady(domains, sensors);
+    const bool clear = !late && powerReady(domains, sensors);
     __atomic_store_n(&adspClearance, clear ? lastThermal : 0, __ATOMIC_RELEASE);
 }
 

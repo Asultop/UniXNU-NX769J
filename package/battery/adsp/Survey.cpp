@@ -184,13 +184,14 @@ extern "C" unsigned nx769j_adsp_pair_verified(const nx769j_power::FirmwarePair *
     uint64_t deadline;
     clock_interval_to_deadline(18000, kMillisecondScale, &deadline);
     while (grant.state() == BootGrant::Waiting && mach_absolute_time() < deadline) IOSleep(10);
-    grant.cancel();
+    if (grant.cancel()) printf("NX769J ADSP grant expired=1\n");
     if (grant.take()) {
-        proxyPass();
+        // A grant racing the deadline still transfers cleanup responsibility.
+        if (mach_absolute_time() < deadline) proxyPass();
+        else printf("NX769J ADSP grant expired=1\n");
         if (binding) binding->disconnect(Generation);
         binding = nullptr;
     }
-    else printf("NX769J ADSP grant expired=1\n");
     return 0;
 }
 
@@ -235,8 +236,21 @@ extern "C" void nx769j_adsp_survey(void) {
         if (!pending) {
             // EPSS starts after endpoint publication. Wait for its normal
             // eight-sample clearance, then fall back to the no-raise pass.
-            if (grant.state() == BootGrant::Waiting && published &&
-                (nx769j_adsp_power_ready() || samples >= 4)) grant.grant();
+            if (!published || grant.state() != BootGrant::Waiting) return;
+            // Stop on the first discontinuity, including while waiting for
+            // supply clearance. Never retry the same cold generation.
+            if (!binding || !binding->canTransfer(Generation, rc, survey)) {
+                if (grant.cancel()) {
+                    if (binding) binding->disconnect(Generation);
+                    binding = nullptr;
+                    printf("NX769J ADSP grant revoked=1 n=%u rc=%d present=0x%x valid=0x%x\n",
+                           samples, rc, survey.present, survey.valid);
+                }
+                return;
+            }
+            const unsigned clear = nx769j_adsp_power_ready();
+            if ((clear || samples >= 4) && grant.grant())
+                printf("NX769J ADSP grant accepted=1 n=%u supply=%u\n", samples, clear);
             return;
         }
         if (!__atomic_load_n(&pairVerified, __ATOMIC_ACQUIRE)) {
@@ -244,7 +258,7 @@ extern "C" void nx769j_adsp_survey(void) {
             return;
         }
         pending = false;
-        if (rc || survey.present != 0xc || !survey.txLayout() || c.txHead || c.txTail || c.rxHead || c.rxTail) {
+        if (rc || !survey.coldTx(false)) {
             printf("NX769J ADSP qmp blocked items=0x%x rc=%d\n", survey.present, rc);
             return;
         }
@@ -317,7 +331,7 @@ extern "C" void nx769j_adsp_survey(void) {
     const bool requested = PE_parse_boot_argn("nx769j-aop-link", &opt, sizeof(opt)) && opt == 1;
     const bool enable = requested && resolved && known && apps.id == 0x30200 && !rc &&
         cx.address == 0x30030 && mx.address == 0x30040 && xo.address == 0x300d0 &&
-        survey.present == 0xc && survey.txLayout() && !c.txHead && !c.txTail && !c.rxHead && !c.rxTail;
+        survey.coldTx(false);
     bus.ram = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
         Aoss::Base, Aoss::Size, enable ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ));
     const auto state = bus.ram ? initial.inspect([](unsigned off) { return bus.read(off); }) : Aoss::Invalid;

@@ -9,6 +9,16 @@ from nx769j_cdc_boot import ObserverText
 
 
 class QbgTests(unittest.TestCase):
+    def test_fan_lpg(self):
+        self.compile_reader('FanLpg')
+        stream = ObserverText()
+        rows = ['NX769J FAN unavailable apid=-1 status=1',
+                'NX769J FAN lpg apid=123 subtype=b bits=9 hz=19200000 div=3 exp=1 count=409 ctrl=84 direct=1 enabled=1']
+        for row in rows:
+            stream.console((row + '\n').encode())
+        self.assertEqual(list(stream.progress.events.values()), rows)
+        self.assertIsNone(stream.progress.supply_min)
+
     def test_paired_registers(self):
         self.compile_reader('Qbg')
 

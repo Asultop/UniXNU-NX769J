@@ -303,6 +303,7 @@ kernel_args = [
   "nx769j-modem-ro=1", "nx769j-split-ro=1", "nx769j-adsp-stage=1", "nx769j-aop-link=1",
   "nx769j-smp2p=1", "nx769j-adsp-proxy=1", "nx769j-bcm-ro=1",
   "nx769j-bcl=1", "nx769j-qbg-ro=1", "nx769j-scpq-ro=1", "nx769j-gmu-plan=1",
+  "nx769j-fan-ro=1",
   # XNU 12377 DEVELOPMENT. Skip only preemption and IRQ timing on this profile.
   # Retain watchdogs, assertions, page checks and thermal sampling.
   "validation_disables=0x10040",

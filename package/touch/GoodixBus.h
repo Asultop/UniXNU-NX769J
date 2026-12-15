@@ -6,6 +6,12 @@
 
 namespace nx769j_touch {
 
+// The pineapple GPIO registers start 1 MiB into the DT TLMM resource.
+constexpr uint64_t kTlmm = 0xf100000, kTlmmSize = 0xb0000;
+constexpr unsigned kMiso = 48, kMosi = 49, kClk = 50, kCs = 51, kIoSupply = 28, kReset = 161, kIrq = 162;
+constexpr uint32_t gpioConfig(unsigned pin) { return pin * 0x1000; }
+static_assert(gpioConfig(kIrq) + 16 <= kTlmmSize, "Goodix GPIO window");
+
 // Status lines kept for the heartbeat (GoodixTouch.cpp prints them).
 void line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -19,6 +25,16 @@ void chip_reset_pulse();
 bool avdd_on();
 
 // Berlin SPI: read is F1 + 32-bit big-endian address + 3 dummy bytes, write is F0 + address.
+struct BerlinRead { uint8_t bytes[8]; };
+struct BerlinWrite { uint8_t bytes[5]; };
+constexpr BerlinWrite write_prefix(uint32_t addr)
+{
+	return {{0xf0, uint8_t(addr >> 24), uint8_t(addr >> 16), uint8_t(addr >> 8), uint8_t(addr)}};
+}
+constexpr BerlinRead read_prefix(uint32_t addr)
+{
+	return {{0xf1, uint8_t(addr >> 24), uint8_t(addr >> 16), uint8_t(addr >> 8), uint8_t(addr), 0xff, 0xff, 0xff}};
+}
 void spi_read(uint32_t addr, uint8_t *buf, size_t len);
 void spi_write(uint32_t addr, const uint8_t *buf, size_t len);
 

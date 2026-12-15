@@ -11,6 +11,7 @@ CXX = next((p for name in ('c++', 'g++', 'clang++') if (p := shutil.which(name))
 
 FIXTURE = r'''
 #include "GoodixContacts.h"
+#include "GoodixBus.h"
 #include "GoodixDigitizer.h"
 #include <cassert>
 #include <initializer_list>
@@ -38,6 +39,12 @@ static std::vector<uint8_t> packet(std::initializer_list<Raw> points)
 
 int main()
 {
+    constexpr auto rd = read_prefix(0x01234567);
+    constexpr auto wr = write_prefix(0xfedcba98);
+    static_assert(sizeof(rd.bytes) == 8 && sizeof(wr.bytes) == 5);
+    assert(rd.bytes[0] == 0xf1 && rd.bytes[1] == 1 && rd.bytes[2] == 0x23 && rd.bytes[3] == 0x45 && rd.bytes[4] == 0x67);
+    assert(rd.bytes[5] == 0xff && rd.bytes[6] == 0xff && rd.bytes[7] == 0xff);
+    assert(wr.bytes[0] == 0xf0 && wr.bytes[1] == 0xfe && wr.bytes[2] == 0xdc && wr.bytes[3] == 0xba && wr.bytes[4] == 0x98);
     // D94AP: no 20F66 canvas offsets. A surviving contact and a lift share
     // one report, even when the surviving ID moves to a different slot.
     ContactTracker hardware;

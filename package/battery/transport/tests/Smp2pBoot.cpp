@@ -424,6 +424,55 @@ static void shutdown() {
     assert(uncertain.ap[9] && uncertain.bells == 1 && uncertain.owner.clear(uncertain.gen) == Result::Stale);
 }
 
+static void transfer() {
+    Live s;
+    auto snapshot = [&]() {
+        auto reader = SmemWindow{s.mem, sizeof(s.mem)};
+        auto r = reader.reader();
+        Survey current{};
+        assert(!current.scan(r));
+        return current;
+    };
+    const auto initial = snapshot();
+    assert(initial.coldTx(false) && !initial.coldTx(true));
+    assert(s.owner.prepare(s.gen, s.hooks()) == Result::Ok);
+    const auto valid = snapshot();
+    const auto can = [&](const Survey &sample) { return s.owner.canTransfer(s.gen, 0, sample); };
+    assert(can(valid) && !can(initial) && !valid.coldTx(false));
+    assert(!s.owner.canTransfer(s.gen + 1, 0, valid));
+    assert(!s.owner.canTransfer(s.gen, HoujiSmemChanged, valid));
+    for (unsigned i = 0; i < 4; ++i) {
+        s.d[i] = 8;
+        const auto moved = snapshot();
+        assert(!can(valid)); // Cursor moved after the survey.
+        s.d[i] = 0;
+        assert(!can(moved)); // Returning to zero cannot repair that sample.
+    }
+    auto stale = valid;
+    stale.present |= 1u << Survey::Rx;
+    assert(!can(stale));
+    stale = valid;
+    stale.valid &= ~(1u << Survey::Out);
+    assert(!can(stale));
+    stale = valid;
+    stale.offsets[Survey::Out] -= 8;
+    assert(!can(stale));
+    stale = valid;
+    stale.part.uncached += 8;
+    assert(!can(stale));
+    s.cold = false;
+    assert(!can(valid));
+    s.cold = true;
+    s.ap[9] = 1;
+    assert(!can(valid));
+    s.ap[9] = 0;
+    s.closeAt = s.calls + 1;
+    assert(!can(valid));
+    s.addPeer();
+    assert(!can(valid) && !can(snapshot()));
+    assert(s.bells == 1 && s.writes == 2 && s.enters == 1 && s.exits == 1);
+}
+
 static void handoff() {
     Live s;
     Live::Boot deferred(s, nullptr);
@@ -453,6 +502,7 @@ static void handoff() {
 }
 
 int main() {
+    transfer();
     handoff();
     publication();
     grants();

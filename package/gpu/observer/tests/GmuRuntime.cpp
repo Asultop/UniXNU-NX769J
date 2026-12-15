@@ -29,6 +29,28 @@ void expectReject(Firmware input, Status reason) {
 }
 
 void invalid() {
+    using namespace nx_gpu::hfi;
+    uint32_t ring[Capacity] = {}, request = 7;
+    const uint32_t core[] = {0x0e, 0};
+    Cursor pos{4, 0};
+    assert(!enqueuePrivate(ring, pos, core, 2, 1, request) && !ring[0] && request == 7);
+    assert(!enqueuePrivate(ring, pos, ring, 2, 1, request));
+    assert(!prepare({}, 0x10e, 2, 1, request) && !prepare({}, 1, 256, 1, request));
+    assert(!prepare({1, 4}, 1, 1, 1, request) && !prepare({0, 1024}, 1, 1, 1, request));
+    request = 0x10020e;
+    for (unsigned n = 0; n <= 255; ++n) {
+        ring[0] = 0x10000 | n << 8;
+        ring[1] = request;
+        Cursor reply{0, 4};
+        const Reply want = n < 3 || n > 19 ? Reply::Invalid : n > 4 ? Reply::Partial : Reply::Accepted;
+        assert(acknowledge(ring, reply, request) == want);
+        assert(reply.read == (want == Reply::Accepted ? 4u : 0u));
+    }
+    ring[0] = 0x300;
+    Cursor reply{0, 4};
+    assert(acknowledge(ring, reply, request) == Reply::Invalid && !reply.read);
+    reply = {};
+    assert(acknowledge(ring, reply, request) == Reply::Empty);
     expectReject({nullptr, FirmwareBytes}, Status::BadFirmware);
     expectReject({bytes, FirmwareBytes - 1}, Status::BadFirmware);
     expectReject({image.backing, FirmwareBytes}, Status::Alias);
@@ -100,6 +122,89 @@ void replay() {
     puts("PASS GMU runtime 36-bit root, external payload, 17 split rings, log and VRB to trace");
 }
 
+void rejectStaleCommands() {
+    assert(verifyRuntime(fw, image, physical));
+    auto corrupt = [](uint32_t &word) {
+        word ^= 1;
+        assert(!verifyRuntime(fw, image, physical));
+        word ^= 1;
+    };
+    auto &r = image.runtime;
+    assert(r.performance.words[0] == 0x3a0f && r.performance.words[57] == 625000);
+    assert(r.lowest.header == 0x1e && r.lowest.performance == 1 && r.lowest.bandwidth == 0xffff0001);
+    using namespace nx_gpu::hfi;
+    uint32_t ring[Capacity] = {};
+    const uint32_t headers[] = {0x3a0f, 0xa003, 0x20e, 0x41e, 0x4507};
+    static_assert(sizeof(headers) / sizeof(headers[0]) == Runtime::Packets, "all private packet types");
+    assert(r.acd.words[2] == 0x5ffe && r.acd.words[4] == 13);
+    assert(r.acd.words[5] == 0xc82f5ffd && r.acd.words[17] == 0x882a5ffd);
+    for (auto &word : r.acd.words) corrupt(word);
+    for (unsigned i = 0; i < Runtime::Packets; ++i) {
+        assert(headers[i] == r.headers[i]);
+        corrupt(r.headers[i]);
+        Cursor pos{1020, 1020};
+        uint32_t request = 0;
+        assert(r.command(Runtime::Packet(i), ring, pos, 9, request));
+        assert(request == (headers[i] | 9u << 20) && ring[1020] == request);
+        const unsigned n = headers[i] >> 8;
+        assert(pos.write == (1020 + padded(n)) % Capacity);
+        for (unsigned j = 1; j < n; ++j) {
+            const uint32_t vote[] = {0, 1, 1, 0xffff0001};
+            const auto value = i == Runtime::Performance ? r.performance.words[j] :
+                               i == Runtime::Bandwidth ? r.bus.words[j] : i == Runtime::CoreStart ? 0 :
+                               i == Runtime::AcdTable ? r.acd.words[j] : vote[j];
+            assert(ring[(1020 + j) % Capacity] == value);
+        }
+        for (unsigned j = n; j < padded(n); ++j) assert(ring[(1020 + j) % Capacity] == Padding);
+    }
+    Cursor ctl{};
+    uint32_t request = 0;
+    for (unsigned i = 0; i < nx_gpu::features::Count; ++i) {
+        const unsigned first = ctl.write;
+        namespace f = nx_gpu::features;
+        const auto feature = f::Request(i);
+        const auto early = f::Phase::BeforeCore, late = f::Phase::AfterPreemption;
+        assert(!Runtime::control(feature, feature == f::Lpac ? early : late, true, ring, ctl, i, request));
+        if (feature == f::Lpac) assert(!Runtime::control(feature, late, false, ring, ctl, i, request));
+        assert(ctl.write == first);
+        assert(Runtime::control(feature, feature == f::Lpac ? late : early, true, ring, ctl, i, request));
+        const auto &msg = nx_gpu::features::Controls[i];
+        assert(request == ((i << 20) | 0x400 | msg[0]) && ring[first] == request);
+        assert(ctl.write == first + 4 && !memcmp(&ring[first + 1], msg + 1, 12));
+    }
+    namespace f = nx_gpu::features;
+    assert(!Runtime::control(f::Count, f::Phase::BeforeCore, true, ring, ctl, 0, request));
+    f::CpInit cp{};
+    assert(!f::cpInit(f::Engine::Lpac, false, true, 0x1000, cp));
+    assert(!f::cpInit(f::Engine::Main, false, true, 0, cp));
+    assert(!f::cpInit(f::Engine::Main, false, false, 0x1fff, cp));
+    assert(!f::cpInit(f::Engine(2), true, true, 0x1000, cp));
+    for (auto value : cp.words) assert(!value);
+    assert(f::cpInit(f::Engine::Main, false, false, 0x1234567000ull, cp));
+    assert(cp.words[0] == 0x83 && cp.words[4] == 0x94b && cp.words[8] == 0x34567000 && cp.words[9] == 0x12);
+    assert(f::cpInit(f::Engine::Lpac, true, true, 0x1234567000ull, cp));
+    Cursor cpPos{1020, 1020};
+    assert(enqueuePrivate(ring, cpPos, cp.words, f::CpWords, 1, request));
+    assert(request == 0x100b87 && cpPos.write == 8 && ring[0] == 0x14b && ring[7] == Padding);
+    for (auto &word : r.performance.words) corrupt(word);
+    assert(r.bus.words[0] == 3 && r.bus.words[1] == 10 && r.bus.words[6] == 0x50030);
+    assert(r.bus.words[12] == 0x40000000 && r.bus.words[18] == 0x60004001);
+    assert(r.bus.words[74] == 0x60000000 && r.bus.words[82] == 0x60000004);
+    for (auto &word : r.bus.words) corrupt(word);
+    corrupt(r.lowest.header);
+    corrupt(r.lowest.ack);
+    corrupt(r.lowest.performance);
+    corrupt(r.lowest.bandwidth);
+    for (unsigned q = 0; q < QueueCount; ++q) {
+        auto &last = image.backing[FirmwareBacking + RingOffset + (q + 1) * RingBytes - 1];
+        last = 1;
+        assert(!verifyRuntime(fw, image, physical));
+        last = 0;
+    }
+    assert(verifyRuntime(fw, image, physical));
+    puts("PASS GMU runtime 58 performance words, 160 bandwidth words, four DCVS words and 17 cold rings");
+}
+
 void rejectStaleFrames() {
     const uint64_t root = image.tables[0];
     image.tables[0] = 0x12345000;
@@ -156,6 +261,7 @@ int main(int argc, char **argv) {
     assert(fgetc(file) == EOF && !ferror(file) && fclose(file) == 0);
     prepare();
     replay();
+    rejectStaleCommands();
     rejectStaleFrames();
     rejectCorruption();
     assert(bindRuntime(fw, image, physical) == Status::Ok);

@@ -84,6 +84,17 @@ static void processor_cpu_load_info(processor *cpu, unsigned ticks[4]) {
 #include "../ObserverEpss.cpp"
 
 static void checkGovernor() {
+    // EPSS uses cc < first_cc. cc == 1 alone is insufficient.
+    using nx769j_epss::decode;
+    assert(!decode(0x40010023, 1).boost && decode(0x40020023, 3).boost);
+    assert(decode(0x000300ff, 3, 300000).khz == 300000);
+    for (unsigned raw = 0; raw < 256; ++raw) {
+        const auto i = nx769j_bcl::ibat(uint8_t(raw), 123);
+        const auto v = nx769j_bcl::vbat(uint8_t(raw), 456);
+        assert(i.cached == !raw && v.cached == (raw == 127));
+        assert(i.value == (raw ? (raw < 128 ? int(raw) : int(raw)-256) * 10 * 93753 / 10000 : 123));
+        assert(v.value == (raw == 127 ? 456 : int(raw)*49827/1000));
+    }
     IdleLoad sample = {};
     assert(sample.update(0) == -1);
     clockNs += 50000000;
@@ -105,11 +116,32 @@ static void checkGovernor() {
     for (unsigned d = 0; d < 4; ++d) {
         auto regs = domains + 1024 * d;
         regs[0] = 1;
-        unsigned n[] = {18, 29, 31, 32}, lo[] = {19, 26, 25, 26}, hi[] = {118, 154, 159, 164};
-        // A skipped alternate-clock row distinguishes hardware from filtered indices.
-        for (unsigned i = 0; i < n[d]; ++i)
-            regs[0x100/4 + 1 + i] = 0x40020000 | (lo[d] + (hi[d]-lo[d])*i/(n[d]-1));
-        if (d == 2) regs[0x100/4 + 32] = 0x40010000 | 177;
+        // Android sysfs lists, with a synthetic leading alternate source.
+        constexpr unsigned n[] = {18, 29, 31, 32};
+        constexpr unsigned l[4][37] = {
+            {19,24,29,35,41,47,53,59,65,70,76,82,88,94,100,106,112,118},
+            {26,32,38,44,50,56,62,67,73,78,84,89,95,100,106,111,114,117,121,124,127,131,134,137,141,144,148,151,154},
+            {25,30,35,41,47,53,59,65,71,77,83,89,95,101,106,110,113,117,120,124,127,130,133,137,140,143,146,150,153,156,159,
+             162,166,169,172,174,177},
+            {26,32,38,44,50,56,62,67,73,78,84,89,95,100,106,111,114,117,121,124,127,131,134,137,141,144,148,151,154,157,160,164},
+        };
+        const unsigned total = n[d] + (d == 2 ? 6 : 0);
+        auto lut = regs + 0x100/4;
+        lut[0] = 3u << 16;
+        for (unsigned i = 0; i < total; ++i)
+            lut[1+i] = (i < n[d] ? 0x40030000 : 0x40020000) | l[d][i];
+        lut[total+1] = lut[total];
+        const auto original = scan(regs);
+        assert(original.matches(d) && original.index[0] == 1 && original.rows == n[d]);
+        ++lut[3]; // Same endpoints and count, different interior rate.
+        assert(!scan(regs).matches(d));
+        --lut[3];
+        if (d == 2) {
+            assert(original.boosts == 6);
+            ++lut[32];
+            assert(!scan(regs).matches(d));
+            --lut[32];
+        }
         regs[0x320/4] = d == 2 ? 36 : n[d];
     }
     nx769j_opp_report(1, 0);
@@ -154,11 +186,16 @@ static void checkGovernor() {
         assert(sample() == Current::Valid && ma == -12000);
         adc = 0xff;
         assert(sample() == Current::Rejected && raw == 255 && !ma);
+        assert(supply.haveAndroidMa && supply.lastAndroidMa == -93);
+        adc = 0;
+        assert(sample() == Current::Zero && ma == 0 && supply.lastAndroidMa == -93);
+        adc = 0x10;
         currentTimeout = true;
         assert(sample() == Current::Timeout && !ma && !raw);
         currentTimeout = false;
         badSid = 7;
         assert(sample() == Current::Error && !ma && !raw);
+        assert(supply.lastAndroidMa == -93);
         Guard idle{};
         assert(idle.current(nx769j_bcl_current, raw, ma) == Current::Skipped && !ma && !raw);
         badSid = 0;
@@ -245,7 +282,8 @@ static void checkGovernor() {
         return;
     }
     tick(0);
-    assert(nx769j_opp_cx_ready());
+    // EPSS alone can govern the CPU but cannot grant GPU or ADSP power.
+    assert(!nx769j_opp_cx_ready() && !nx769j_adsp_power_ready());
     const int gpu = temperature[4];
     temperature[4] = 700;
     assert(!nx769j_opp_cx_ready());
@@ -295,7 +333,7 @@ int main(int argc, char **argv) {
         regs[0x20/4] = 50 + d;
         regs[0xb0/4] = d != 0;
         auto lut = regs + 0x100/4;
-        lut[0] = 0;
+        lut[0] = 2u << 16;
         lut[1] = 0x40020020;
         lut[2] = 0x40020050;
         lut[3] = lut[4] = 0x40010060;

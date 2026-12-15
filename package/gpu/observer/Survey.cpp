@@ -4,6 +4,7 @@
 #include <mach/vm_prot.h>
 #include "CxPrepare.h"
 #include "GmuOwnership.h"
+#include "GmuPerf.h"
 #ifdef NX769J_STAGE_GMU
 #include "GmuHandoff.h"
 #include "GmuCache.h"
@@ -70,7 +71,7 @@ bool supervised() {
     };
     unsigned other = 0;
     return arg("nx769j-gpu-cx", 1) && arg("nx769j-cdc-early", 1) && arg("nx769j-cdc-wd", 1) &&
-           arg("nx769j-epss", 1) && arg("nx769j-root", 1) && arg("nx769j-ufs-ro", 1) &&
+           arg("nx769j-epss", 1) && arg("nx769j-bcl", 1) && arg("nx769j-root", 1) && arg("nx769j-ufs-ro", 1) &&
            arg("data-persist", 0) && arg("sheng-data-persist", 0) && arg("offline-legacy-cpu-present", 1) &&
            !PE_parse_boot_argn("nx769j-gpu-ro", &other, sizeof(other)) &&
            !PE_parse_boot_argn("nx769j-gpu", &other, sizeof(other)) &&
@@ -126,14 +127,12 @@ bool matches(const nx769j_power::Resource &r, uint32_t address, const uint16_t (
 
 extern "C" unsigned nx769j_gpu_preflight(void) {
     using namespace nx769j_power;
-    static constexpr uint16_t system[] = {0, 16, 64, 128, 192, 256, 320, 384, 416, 480};
-    static constexpr uint16_t gfx[] = {0, 52, 56, 60, 64, 80, 128, 144, 192, 224, 256, 320, 384, 416, 432};
     auto db = reinterpret_cast<const volatile uint32_t *>(ml_io_map_with_prot(CmdDbBase, CmdDbSize, VM_PROT_READ));
     CmdDb words = {db, 0};
     Resource cx = {}, mx = {}, gpu = {};
-    const bool rails = words.find("cx.lvl\0\0", 3, cx) && matches(cx, 0x30000, system) &&
-                       words.find("mx.lvl\0\0", 3, mx) && matches(mx, 0x30010, system) &&
-                       words.find("gfx.lvl\0", 3, gpu) && matches(gpu, 0x30050, gfx);
+    const bool rails = words.find("cx.lvl\0\0", 3, cx) && matches(cx, 0x30000, nx_gpu::perf::System) &&
+                       words.find("mx.lvl\0\0", 3, mx) && matches(mx, 0x30010, nx_gpu::perf::System) &&
+                       words.find("gfx.lvl\0", 3, gpu) && matches(gpu, 0x30050, nx_gpu::perf::Graphics);
     printf("NX769J GPU ARC match=%u reads=%u cx=%u mx=%u gfx=%u\n",
            unsigned(rails), words.reads, cx.count, mx.count, gpu.count);
     if (!rails) return 0;
@@ -141,6 +140,10 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
     if (!PE_parse_boot_argn("nx769j-gmu-plan", &opt, sizeof(opt))) return 1;
     if (opt != 1 || !PE_parse_boot_argn("nx769j-bcl", &opt, sizeof(opt)) || opt != 1) return 0;
 #ifdef NX769J_STAGE_GMU
+    if (!nx_gpu::bandwidth::identify(words)) {
+        printf("NX769J GPU BW plan=0 reads=%u sent=0\n", words.reads);
+        return 0;
+    }
     // The SMMU uses 4K frames even with a larger host page size. Translate
     // each separately and keep all addresses private to this wired buffer.
     if (!pending.empty()) return 0;
@@ -180,6 +183,21 @@ extern "C" unsigned nx769j_gpu_preflight(void) {
                gmu::TableInputBits, frames.outputBits);
     }
     if (status == gmu::Status::Ok) {
+        const auto &r = tmp->runtime;
+        printf("NX769J GPU DCVS plan=1 bin=0 levels=%u perf=%u bw=%x sent=0\n",
+               nx_gpu::dcvs::Count, r.lowest.performance, r.lowest.bandwidth);
+        printf("NX769J GPU PERF plan=1 fw=%x header=%x gpu=%u gmu=%u sent=0\n",
+               nx_gpu::perf::Version, r.performance.words[0], nx_gpu::perf::GpuRows, nx_gpu::perf::GmuRows);
+        printf("NX769J GPU BW plan=1 header=%x words=%u ddr=%u cnoc=%u sent=0\n",
+               r.bus.words[0], nx_gpu::bandwidth::Words, r.bus.words[1], r.bus.words[2]);
+        printf("NX769J GPU ACD plan=1 header=%x mask=%x rows=%u sent=0\n",
+               r.headers[gmu::Runtime::AcdTable], r.acd.words[2], r.acd.words[4]);
+        printf("NX769J GPU HFI plan=1 perf=%x bw=%x core=%x dcvs=%x sent=0\n",
+               r.headers[gmu::Runtime::Performance], r.headers[gmu::Runtime::Bandwidth],
+               r.headers[gmu::Runtime::CoreStart], r.headers[gmu::Runtime::Dcvs]);
+        printf("NX769J GPU CTRL plan=1 count=%u lpac_id=%u cp_words=%u sent=0\n",
+               unsigned(nx_gpu::features::Count), nx_gpu::features::Controls[nx_gpu::features::Lpac][1],
+               nx_gpu::features::CpWords);
         uint64_t ctr;
         __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
         const unsigned line = 4u << ((ctr >> 16) & 15);

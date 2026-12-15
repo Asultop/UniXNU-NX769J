@@ -17,6 +17,21 @@ inline const char *name(Current state) {
     return names[unsigned(state)];
 }
 
+// bcl_pmic5.ko, PM8550B major 4, no QG or CCM override. The vendor
+// thermal interface substitutes last_val on different codes per channel.
+// A substituted value is never a new sample for the XNU guard.
+struct Adc {
+    int value;
+    bool cached;
+};
+inline Adc ibat(uint8_t raw, int last) {
+    const int code = raw < 128 ? int(raw) : int(raw) - 256;
+    return raw ? Adc{code * 93753 / 1000, false} : Adc{last, true};
+}
+inline Adc vbat(uint8_t raw, int last) {
+    return raw == 0x7f ? Adc{last, true} : Adc{int(raw) * 49827 / 1000, false};
+}
+
 // One owner, the 50 ms EPSS worker. Cache only immutable identification.
 struct Bank {
     State state;
@@ -50,8 +65,9 @@ struct Bank {
         }
         if (!(param & 1)) { state = NoAdc; return; }
         if (!get(0x76, raw)) return;
-        if (!raw || raw >= 0x7f) { state = NoSample; return; }
-        mv = unsigned(raw) * 49827u / 1000;
+        const auto voltage = vbat(raw, 0);
+        if (voltage.cached || !raw || raw > 0x7f) { state = NoSample; return; }
+        mv = unsigned(voltage.value);
         state = Valid;
     }
 };
@@ -68,9 +84,11 @@ struct Guard {
     // Five-second report window. Capture dips between printed samples.
     unsigned samples, invalid, minimumMv, floorTicks;
 
-    // Stock bcl_read_ibat uses a signed byte at SID7:4786. Keep this
-    // separate from safety decisions. Never carry forward a stale zero.
-    template<class Read> Current current(Read read, uint8_t &raw, int &ma) const {
+    // Only the diagnostic mirror keeps Android last_val. An uninitialized
+    // cache and a successful zero read are both unavailable to XNU.
+    int lastAndroidMa;
+    bool haveAndroidMa;
+    template<class Read> Current current(Read read, uint8_t &raw, int &ma) {
         const Bank &b = banks[1];
         raw = 0;
         ma = 0;
@@ -79,10 +97,12 @@ struct Guard {
         const auto status = read(&value);
         if (status != Current::Valid) return status;
         raw = value;
-        if (!raw) return Current::Zero;
+        const auto current = ibat(raw, lastAndroidMa);
+        if (current.cached) return Current::Zero;
+        lastAndroidMa = current.value;
+        haveAndroidMa = true;
         if (raw == 0xff) return Current::Rejected;
-        const int code = raw < 128 ? int(raw) : int(raw) - 256;
-        ma = code * 93753 / 1000;
+        ma = current.value;
         return Current::Valid;
     }
 
@@ -93,7 +113,7 @@ struct Guard {
     void resetWindow() { samples = invalid = minimumMv = floorTicks = 0; }
 
     bool tripped() const { return lowMv || banks[0].tripped || banks[1].tripped; }
-    bool ready() const { return !enabled || (!tripped() && good == 8); }
+    bool ready() const { return enabled && !tripped() && good == 8; }
     unsigned cap(unsigned highest) const {
         if (!enabled) return highest;
         if (tripped() || low || band == Minimum) return 0;

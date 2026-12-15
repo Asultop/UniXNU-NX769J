@@ -63,7 +63,7 @@ int main(void) {
             self.assertNotIn(b'OPP n=', failed)
             controlled = subprocess.check_output([binary, 'control'], timeout=5)
             self.assertIn(b'DVFS stop d=2 reason=external-request', controlled)
-            self.assertIn(b'CX blocked map=1 supply=1 mv=0 good=0 trip=0 stale=1 domains=0xe', controlled)
+            self.assertIn(b'CX blocked map=1 supply=0 mv=0 good=0 trip=0 stale=1 domains=0xe', controlled)
             self.assertIn(b'stale=0 domains=0x0 sensors=0x10', controlled)
             self.assertIn(b'stale=1 domains=0x0 sensors=0x0', controlled)
             guarded = subprocess.check_output([binary, 'bcl'], timeout=5)

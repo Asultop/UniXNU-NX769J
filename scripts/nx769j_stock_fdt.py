@@ -295,6 +295,39 @@ def thermal(base, live):
     return dict(banks=banks, base=thermal_counts(base), live=thermal_counts(live))
 
 
+def fan_route(nodes):
+    """Resolve the NX769J fan channel and its pins before any observer read."""
+    bus = '/soc/qcom,spmi@c42d000'
+    pmic = bus + '/qcom,pm8550@1'
+    fan = pmic + '/qcom,fan@ef00'
+    pwm = pmic + '/pwms@eb00'
+    tlmm = '/soc/pinctrl@f000000'
+    gpio = pmic + '/pinctrl@8800'
+    providers = handles(nodes)
+    for path in (bus, pmic, fan, fan + '/fan', pwm, tlmm, gpio):
+        require(path in nodes and nodes[path].get('status', b'okay\0') in (b'okay\0', b'ok\0'),
+                'missing or inactive fan resource ' + path)
+    for path, compatible, reg in ((tlmm, b'qcom,pineapple-pinctrl\0', struct.pack('>II', 0xf000000, 0x1000000)),
+                                  (gpio, b'qcom,pm8550-gpio\0', struct.pack('>I', 0x8800))):
+        require(nodes[path].get('compatible') == compatible and nodes[path].get('reg') == reg and
+                nodes[path].get('gpio-controller') == b'' and nodes[path].get('#gpio-cells') == struct.pack('>I', 2),
+                'unexpected fan GPIO controller ' + path)
+    require(nodes[bus].get('compatible') == b'qcom,spmi-pmic-arb\0' and
+            nodes[pmic].get('compatible') == b'qcom,spmi-pmic\0' and
+            nodes[pmic].get('reg') == struct.pack('>II', 1, 0) and
+            nodes[fan].get('compatible') == b'soc,fan\0' and nodes[fan].get('reg') == struct.pack('>I', 0xef00) and
+            nodes[pwm].get('compatible') == b'qcom,pwm-lpg\0' and
+            nodes[pwm].get('reg') == struct.pack('>I', 0xeb00) and
+            nodes[pwm].get('#pwm-cells') == struct.pack('>I', 2) and
+            nodes[pwm].get('qcom,num-lpg-channels') == struct.pack('>I', 1), 'unexpected PM8550 fan controller')
+    for path, key, provider, index, arg in (
+            (fan, 'fan,en-gpio', tlmm, 173, 0), (fan, 'fan,speed-gpio', tlmm, 174, 0),
+            (fan, 'fan,pwm-gpio', gpio, 9, 0), (fan + '/fan', 'pwms', pwm, 0, 1000000)):
+        spec = nodes[path].get(key, b'')
+        require(providers.get(spec[:4]) == provider and spec[4:] == struct.pack('>II', index, arg),
+                'unexpected fan ' + key)
+
+
 def goodix(base, live, by_id):
     touch = live[TOUCH]
     supply = by_id[touch['avdd-supply']]

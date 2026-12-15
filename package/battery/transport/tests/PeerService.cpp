@@ -13,6 +13,7 @@ struct Board : Smp2pEdge {
     PeerService service;
     PeerService::Stamp now{37, 100};
     Battmgr::Sample sample{};
+    Battmgr::Supply supply{};
     bool revokeOnBell = false;
 
     static bool notify(void *ctx, uint32_t client, uint32_t signal) {
@@ -32,7 +33,9 @@ struct Board : Smp2pEdge {
     Result tick(unsigned ms = 1) {
         now.ms += ms;
         sample.valid = ~0u;
-        const auto result = service.poll(now, sample);
+        supply.valid = ~0u;
+        const auto result = service.poll(now, sample, supply);
+        assert(result == Result::Sample || !supply.valid);
         assert(result == Result::Sample || (!sample.valid && !sample.sampledMs));
         return result;
     }
@@ -125,6 +128,10 @@ static void cycle(Battmgr::Field failed = Battmgr::Fields, bool revoke = false) 
     assert(m.sample.sampledMs == capacityMs && m.sample.valid == (0x7ffu & ~(1u << failed)));
     for (unsigned i = 0; i < Battmgr::Fields; ++i)
         if (i != failed) assert(m.sample.value[i] == values[i]);
+    assert(m.supply.valid == m.sample.valid);
+    assert(m.supply.value[Battmgr::Capacity] == 68 && m.supply.value[Battmgr::Temperature] == -13);
+    assert(m.supply.value[Battmgr::Current] == -644000);
+    assert(m.supply.value[Battmgr::Voltage] == (failed == Battmgr::Voltage ? 0 : 8075000));
     m.stopped(Result::Sample);
 }
 

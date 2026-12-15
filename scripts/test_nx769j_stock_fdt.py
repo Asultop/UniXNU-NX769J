@@ -67,6 +67,36 @@ SYMBOLS = {'spi': string(stock.SPI), 'mdp': string(stock.MDP), 'L14B': string('/
 CHIP = {'qcom,chipid': u32(0x43051401)}
 
 
+class FanRouteTests(unittest.TestCase):
+    def test_fan_pin_and_channel_ownership(self):
+        bus = '/soc/qcom,spmi@c42d000'
+        pmic = bus + '/qcom,pm8550@1'
+        fan, pwm = pmic + '/qcom,fan@ef00', pmic + '/pwms@eb00'
+        tlmm, gpio = '/soc/pinctrl@f000000', pmic + '/pinctrl@8800'
+        pins = {'gpio-controller': b'', '#gpio-cells': u32(2)}
+        nodes = {
+            bus: {'compatible': string('qcom,spmi-pmic-arb')},
+            pmic: {'compatible': string('qcom,spmi-pmic'), 'reg': u32(1, 0)},
+            tlmm: pins | {'compatible': string('qcom,pineapple-pinctrl'), 'reg': u32(0xf000000, 0x1000000),
+                          'phandle': u32(1)},
+            gpio: pins | {'compatible': string('qcom,pm8550-gpio'), 'reg': u32(0x8800), 'phandle': u32(2)},
+            pwm: {'compatible': string('qcom,pwm-lpg'), 'reg': u32(0xeb00), '#pwm-cells': u32(2),
+                  'phandle': u32(3), 'qcom,num-lpg-channels': u32(1)},
+            fan: {'compatible': string('soc,fan'), 'reg': u32(0xef00), 'fan,en-gpio': u32(1, 173, 0),
+                  'fan,speed-gpio': u32(1, 174, 0), 'fan,pwm-gpio': u32(2, 9, 0)},
+            fan + '/fan': {'pwms': u32(3, 0, 1000000)},
+        }
+        stock.fan_route(nodes)
+        for path, key, value in ((bus, 'status', string('disabled')), (pmic, 'reg', u32(7, 0)),
+                                 (tlmm, 'reg', u32(0xf100000, 0x1000000)), (gpio, '#gpio-cells', u32(3)),
+                                 (fan, 'fan,en-gpio', u32(1, 174, 0)), (fan, 'fan,speed-gpio', u32(1, 174, 1)),
+                                 (fan, 'fan,pwm-gpio', u32(1, 9, 0)), (pwm, 'reg', u32(0xec00)),
+                                 (fan + '/fan', 'pwms', u32(3, 1, 1000000)),
+                                 (fan + '/fan', 'pwms', u32(3, 0, 40000))):
+            with self.subTest(path=path, key=key), self.assertRaisesRegex(ValueError, 'fan'):
+                stock.fan_route(nodes | {path: nodes[path] | {key: value}})
+
+
 class ImageTests(unittest.TestCase):
     def test_base_needs_symbols_and_chip_not_index_or_model(self):
         base = {'/': {'model': string('SoC')}, '/__symbols__': SYMBOLS, stock.GPU: CHIP}

@@ -26,7 +26,6 @@ vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 
 namespace nx769j_touch {
 namespace {
-constexpr uint64_t kTlmm = 0xf100000, kTlmmSize = 0xb0000;
 constexpr uint64_t kRscDrv2 = 0x17a20000, kRscSize = 0x10000;   // apps_rsc drv-2 (HLOS)
 constexpr unsigned kVrmSlave = 4;
 #ifndef NX769J_HID_27
@@ -34,7 +33,6 @@ constexpr uint32_t kTcsOffset = 0xd00;                          // qcom,tcs-offs
 constexpr unsigned kActiveTcs = 3;                              // tcs-config: ACTIVE 3 first, so TCS 0..2
 constexpr unsigned kLdoMillivolts = 3200, kLdoModeHpm = 7;
 #endif
-constexpr unsigned kMiso = 48, kMosi = 49, kClk = 50, kCs = 51, kIoSupply = 28, kReset = 161, kIrq = 162;
 
 volatile uint32_t *gTlmm;
 
@@ -44,12 +42,12 @@ void wr(volatile uint32_t *base, uint32_t off, uint32_t v) { base[off / 4] = v; 
 
 // TLMM per pin (pinctrl-sm8650.c): CFG +0 (pull 1:0, function 5:2, drive 8:6, output enable 9), IN_OUT +4 (bit 0 in,
 // bit 1 out), INTR_CFG +8 (enable 0, polarity 1, detection 3:2, raw status 4), INTR_STATUS +0xc (bit 0, write 0 acks).
-void set_out(unsigned n, int high) { wr(gTlmm, n * 0x1000 + 4, high ? 2 : 0); }
-int get_in(unsigned n) { return rd(gTlmm, n * 0x1000 + 4) & 1; }
+void set_out(unsigned n, int high) { wr(gTlmm, gpioConfig(n) + 4, high ? 2 : 0); }
+int get_in(unsigned n) { return rd(gTlmm, gpioConfig(n) + 4) & 1; }
 void make_output(unsigned n, int high)
 {
 	set_out(n, high);
-	wr(gTlmm, n * 0x1000, (2u << 6) | (1u << 9));                    // GPIO, no pull, 6 mA, output
+	wr(gTlmm, gpioConfig(n), (2u << 6) | (1u << 9));                    // GPIO, no pull, 6 mA, output
 }
 
 // SPI mode 0 by hand: MOSI changes while CLK is low, MISO is sampled after the rising edge.
@@ -182,16 +180,16 @@ bool bus_init()
 {
 	gTlmm = map(kTlmm, kTlmmSize);
 	if (!gTlmm) return false;
-	wr(gTlmm, kMiso * 0x1000, (2u << 6) | 1u);                        // MISO: input, pull-down
+	wr(gTlmm, gpioConfig(kMiso), (2u << 6) | 1u);                        // MISO: input, pull-down
 	make_output(kMosi, 0);
 	make_output(kClk, 0);
 	make_output(kCs, 1);
 	make_output(kReset, 0);
 	make_output(kIoSupply, 0);
-	wr(gTlmm, kIrq * 0x1000, (2u << 6) | 3u);                         // interrupt pin: input, pull-up
+	wr(gTlmm, gpioConfig(kIrq), (2u << 6) | 3u);                         // interrupt pin: input, pull-up
 	// Falling edge (detection 2, polarity 1) latched in INTR_STATUS by the raw status enable; not enabled to the GIC.
-	wr(gTlmm, kIrq * 0x1000 + 8, (1u << 4) | (2u << 2) | (1u << 1));
-	wr(gTlmm, kIrq * 0x1000 + 0xc, 0);
+	wr(gTlmm, gpioConfig(kIrq) + 8, (1u << 4) | (2u << 2) | (1u << 1));
+	wr(gTlmm, gpioConfig(kIrq) + 0xc, 0);
 	return true;
 }
 
@@ -224,10 +222,9 @@ bool avdd_on()
 
 void spi_read(uint32_t addr, uint8_t *buf, size_t len)
 {
-	const uint8_t head[8] = {0xf1, (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr,
-	    0xff, 0xff, 0xff};
+	const auto head = read_prefix(addr);
 	set_out(kCs, 0);
-	for (uint8_t b : head) {
+	for (uint8_t b : head.bytes) {
 		xfer_byte(b);
 	}
 	for (size_t i = 0; i < len; i++) {
@@ -239,9 +236,9 @@ void spi_read(uint32_t addr, uint8_t *buf, size_t len)
 
 void spi_write(uint32_t addr, const uint8_t *buf, size_t len)
 {
-	const uint8_t head[5] = {0xf0, (uint8_t)(addr >> 24), (uint8_t)(addr >> 16), (uint8_t)(addr >> 8), (uint8_t)addr};
+	const auto head = write_prefix(addr);
 	set_out(kCs, 0);
-	for (uint8_t b : head) {
+	for (uint8_t b : head.bytes) {
 		xfer_byte(b);
 	}
 	for (size_t i = 0; i < len; i++) {
@@ -253,9 +250,9 @@ void spi_write(uint32_t addr, const uint8_t *buf, size_t len)
 
 bool irq_pending()
 {
-	bool latched = rd(gTlmm, kIrq * 0x1000 + 0xc) & 1;
+	bool latched = rd(gTlmm, gpioConfig(kIrq) + 0xc) & 1;
 	if (latched) {
-		wr(gTlmm, kIrq * 0x1000 + 0xc, 0);
+		wr(gTlmm, gpioConfig(kIrq) + 0xc, 0);
 	}
 	return latched || !get_in(kIrq);
 }

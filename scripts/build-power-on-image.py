@@ -20,6 +20,7 @@ import zlib
 from pyfatfs.PyFatFS import PyFatFS
 import fdt
 import nx769j_adsp
+import nx769j_stock_fdt
 
 ROOT = Path(__file__).resolve().parents[1]
 REC = runpy.run_path(str(ROOT / 'scripts/build-recovery-menu-image.py'))
@@ -355,6 +356,11 @@ def check_early_console(kernel, loader, arguments, root=None):
     plan = [a for a in arguments if a.partition('=')[0] == 'nx769j-gmu-plan']
     qbg = [a for a in arguments if a.partition('=')[0] == 'nx769j-qbg-ro']
     scpq = [a for a in arguments if a.partition('=')[0] == 'nx769j-scpq-ro']
+    fan = [a for a in arguments if a.partition('=')[0] == 'nx769j-fan-ro']
+    if fan:
+        require(fan == ['nx769j-fan-ro=1'] and qbg == ['nx769j-qbg-ro=1'] and
+                all(marker in kernel for marker in (b'nx769j-fan-ro\0', b'NX769J FAN lpg', b'NX769J FAN unavailable')),
+                'Fan LPG needs the supervised read-only SPMI observer')
     if scpq:
         require(scpq == ['nx769j-scpq-ro=1'] and qbg == ['nx769j-qbg-ro=1'] and
                 all(marker in kernel for marker in (b'nx769j-scpq-ro\0', b'NX769J SCPQ routes',
@@ -377,7 +383,9 @@ def check_early_console(kernel, loader, arguments, root=None):
         if cx_inventory:
             require(all(marker in kernel for marker in (b'NX769J GPU GMU tcm=', b'NX769J GPU SMMU scan=',
                                                         b'NX769J GPU CX deferred', b'NX769J GPU GMU clean=',
-                                                        b'NX769J GPU GMU released',
+                                                        b'NX769J GPU GMU released', b'NX769J GPU PERF plan=',
+                                                        b'NX769J GPU DCVS plan=', b'NX769J GPU BW plan=1', b'NX769J GPU HFI plan=1', b'NX769J GPU ACD plan=1',
+                                                        b'NX769J GPU CTRL plan=1',
                                                         b'NX769J GPU GMU tables=')),
                     'GMU inventory requires the monitored CX worker and private translation tables')
     if bcl:
@@ -402,6 +410,7 @@ def check_early_console(kernel, loader, arguments, root=None):
         require(proxy == ['nx769j-adsp-proxy=1'] and smp2p == ['nx769j-smp2p=1'] and
                 bcl == ['nx769j-bcl=1'] and not any(a.partition('=')[0] == 'outside-unused-pil' for a in arguments) and
                 all(marker in kernel for marker in (b'nx769j-adsp-proxy\0', b'NX769J ADSP grant valid=',
+                                                     b'NX769J ADSP grant revoked=', b'NX769J ADSP grant accepted=',
                                                      b'NX769J ADSP votes rc=', b'NX769J ADSP support api=',
                                                      b'NX769J ADSP load on=', b'NX769J ADSP rails ')),
                 'ADSP proxy requires BCL, the AP endpoint and the supervised single memory window')
@@ -434,10 +443,10 @@ def check_early_console(kernel, loader, arguments, root=None):
     if gpu:
         cx = gpu == ['nx769j-gpu-cx=1']
         if cx:
-            require(control == ['nx769j-epss=1'] and
+            require(control == ['nx769j-epss=1'] and bcl == ['nx769j-bcl=1'] and
                     [a for a in arguments if a.partition('=')[0] == 'nx769j-root'] == ['nx769j-root=1'] and
                     b'NX769J GPU CX status=' in kernel and b'nx769j-gpu-cx' in kernel,
-                    'GPU CX requires the supervised governor, verified root and guarded CX driver')
+                    'GPU CX requires BCL, the supervised governor, verified root and guarded CX driver')
         require((cx or gpu == ['nx769j-gpu-ro=1']) and survey == ['nx769j-adsp-ro=1'] and
                 not any(a.partition('=')[0] in ('nx769j-gpu', 'gpu-addon') for a in arguments) and
                 all(marker in kernel for marker in (b'NX769J GPU gates stage=', b'NX769J GPU ARC match=')),
@@ -613,6 +622,8 @@ def large_fat(args, dest, loader):
         check_early_console(kernel, loader, spec['kernel_args'], root)
         if 'nx769j-bcl=1' in spec['kernel_args']:
             check_bcl_handoff(args.abl_fdt.read_bytes())
+        if 'nx769j-fan-ro=1' in spec['kernel_args']:
+            nx769j_stock_fdt.fan_route(nx769j_stock_fdt.tree(args.abl_fdt.read_bytes()))
         if 'nx769j-adsp-ro=1' in spec['kernel_args']:
             require(has_data, 'ADSP survey needs a RAM Data seed')
             nx769j_adsp.check_handoff(args.abl_fdt.read_bytes())

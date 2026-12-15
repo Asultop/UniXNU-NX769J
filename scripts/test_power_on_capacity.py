@@ -257,16 +257,26 @@ class DiagnosticTests(unittest.TestCase):
                 boot.check_early_console(monitored, paired, bad, root)
         cx = survey + ['nx769j-root=1', 'nx769j-gpu-cx=1']
         guarded = observed + b'NX769J GPU CX status=\0nx769j-gpu-cx\0'
-        boot.check_early_console(guarded, paired, cx, root)
+        with self.assertRaisesRegex(ValueError, 'GPU CX'):
+            boot.check_early_console(guarded, paired, cx, root)
         inventory = cx + plan + ['nx769j-keys=1', 'nx769j-bcl=1']
         stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred',
                   b'NX769J GPU GMU tcm=', b'NX769J GPU GMU tables=',
+                  b'NX769J GPU PERF plan=', b'NX769J GPU DCVS plan=', b'NX769J GPU BW plan=1', b'NX769J GPU HFI plan=1', b'NX769J GPU ACD plan=1',
+                  b'NX769J GPU CTRL plan=1',
                   b'NX769J GPU GMU clean=', b'NX769J GPU GMU released')
         kernel = planned + b'NX769J GPU CX status=\0nx769j-gpu-cx\0' + b'\0'.join(stages)
         boot.check_early_console(kernel, paired, inventory, root)
         qbg = ['nx769j-qbg-ro=1']
         gauge = kernel + b'NX769J QBG n=\0NX769J QBG unavailable\0nx769j-qbg-ro\0ibat_raw='
         boot.check_early_console(gauge, paired, inventory + qbg, root)
+        fan = ['nx769j-fan-ro=1']
+        lpg = gauge + b'\0nx769j-fan-ro\0NX769J FAN lpg\0NX769J FAN unavailable'
+        boot.check_early_console(lpg, paired, inventory + qbg + fan, root)
+        for img, invalid in ((gauge, inventory + qbg + fan), (lpg, inventory + fan),
+                             (lpg, inventory + qbg + fan * 2), (lpg, inventory + qbg + ['nx769j-fan-ro=0'])):
+            with self.assertRaisesRegex(ValueError, 'Fan LPG'):
+                boot.check_early_console(img, paired, invalid, root)
         scpq = ['nx769j-scpq-ro=1']
         charger = gauge + b'nx769j-scpq-ro\0NX769J SCPQ routes\0NX769J SCPQ n=\0path=%s state=%s check='
         with self.assertRaisesRegex(ValueError, 'SCPQ'):
@@ -313,6 +323,7 @@ class DiagnosticTests(unittest.TestCase):
         power_chain = split + stage + link + master + ['nx769j-keys=1', 'nx769j-bcl=1']
         proxy = ['nx769j-adsp-proxy=1']
         ready = (smem + monitored + b'nx769j-adsp-proxy\0NX769J ADSP grant valid=\0NX769J ADSP votes rc=\0'
+                 b'NX769J ADSP grant revoked=\0NX769J ADSP grant accepted=\0'
                  b'NX769J ADSP support api=\0NX769J ADSP load on=\0NX769J ADSP rails ')
         boot.check_early_console(ready, paired, power_chain + proxy, root)
         bcm = ['nx769j-bcm-ro=1']
@@ -323,6 +334,8 @@ class DiagnosticTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'BCM'):
                 boot.check_early_console(img, paired, power_chain + switches, root)
         for img, switches in ((smem + monitored, power_chain), (ready, power_chain + proxy),
+                          (ready.replace(b'grant revoked=', b''), power_chain),
+                          (ready.replace(b'grant accepted=', b''), power_chain),
                           (ready, power_chain[:-1]), (ready, power_chain + ['outside-unused-pil=1']),
                           (ready, [a for a in power_chain if a not in master])):
             with self.assertRaisesRegex(ValueError, 'ADSP proxy'):

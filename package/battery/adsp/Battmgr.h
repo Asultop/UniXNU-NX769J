@@ -23,12 +23,42 @@ public:
     static constexpr uint32_t Required = (1u << Capacity) | (1u << Present) |
                                          (1u << Status) | (1u << UsbOnline);
 
+    // Numeric power_supply properties. Only capacity (%) and temperature
+    // (0.1 C) change units. Keep voltage in uV and signed current in uA.
+    // No healthd cache, fast-capacity override or inferred charge direction.
+    struct Supply {
+        uint32_t valid;
+        int32_t value[Fields];
+        bool has(Field field) const { return field < Fields && (valid & (1u << field)); }
+    };
+
     struct Sample {
         uint64_t sampledMs;
         uint32_t valid;
         int32_t value[Fields];  // Only fields marked valid have a reading.
 
         bool has(Field field) const { return field < Fields && (valid & (1u << field)); }
+
+        // The caller owns the authenticated epoch. Recheck the age on a
+        // copied result too, after the original channel has been retired.
+        bool supply(uint64_t nowMs, Supply &out) const {
+            out = {};
+            if (nowMs < sampledMs || nowMs - sampledMs > FreshMs || (valid & Required) != Required)
+                return false;
+            for (unsigned i = 0; i < Fields; ++i) {
+                if (!has(Field(i))) continue;
+                const auto v = value[i];
+                if (v < properties[i].minimum || v > properties[i].maximum) {
+                    if (Required & (1u << i)) { out = {}; return false; }
+                    continue;
+                }
+                if (i == Capacity) out.value[i] = (v + 50) / 100;
+                else if (i == Temperature) out.value[i] = (v + (v > 0 ? 5 : -5)) / 10;
+                else out.value[i] = v;
+                out.valid |= 1u << i;
+            }
+            return true;
+        }
     };
 
     // Each channel opening gets a strictly increasing, nonzero generation.

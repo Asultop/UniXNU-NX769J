@@ -39,6 +39,7 @@
 #include "Qbg.h"
 #include "Scpq.h"
 #include "../cpu/Bcl.h"
+#include "../cpu/FanLpg.h"
 #endif
 
 #ifndef NX769J_KEY_MONITOR
@@ -183,6 +184,28 @@ int fQbgApid = -1;
 unsigned fPowerSamples;
 int fScpqApid[nx769j_scpq::Count];
 bool fScpqEnabled;
+
+// One snapshot before starting the key worker. All accesses use the AP
+// observer. Do not request a tachometer reading or reconfigure the fan.
+void
+reportFan()
+{
+	namespace lpg = nx769j_fan::lpg;
+	const int apid = findApid(lpg::Ppid);
+	lpg::Snapshot s{};
+	const auto status = lpg::sample([apid](unsigned offset, uint8_t &v) {
+		return apid >= 0 && read8(apid, offset, &v) == READ_OK;
+	}, s);
+	if (status != lpg::Result::Ok) {
+		IOLog("NX769J FAN unavailable apid=%d status=%u\n", apid, unsigned(status));
+		return;
+	}
+	const auto &c = s.config;
+	const auto &r = s.regs;
+	IOLog("NX769J FAN lpg apid=%d subtype=%x bits=%u hz=%u div=%u exp=%u count=%u ctrl=%02x direct=%u enabled=%u\n",
+	    apid, c.subtype, c.bits, c.hz, c.divider, c.exponent, s.count, unsigned(r.control),
+	    unsigned((r.control & 6) == 4), unsigned(r.control >> 7));
+}
 
 bool
 readScpq(nx769j_scpq::Field field, uint16_t &value)
@@ -523,6 +546,7 @@ nx769j_keys_start(void)
 		IOLog("NX769J BCL routes sid1=%d sid7=%d\n", fBclApid[0], fBclApid[1]);
 		if (bootArg("nx769j-qbg-ro") == 1 && bootArg("nx769j-cdc-wd") == 1 &&
 		    bootArg("nx769j-cdc-early") == 1 && bootArg("nx769j-ufs-ro") == 1) {
+			if (bootArg("nx769j-fan-ro") == 1) reportFan();
 			fQbgApid = findApid(nx769j_qbg::Ppid);
 			if (fQbgApid < 0) IOLog("NX769J QBG unavailable no route\n");
 			if (bootArg("nx769j-scpq-ro") == 1) {

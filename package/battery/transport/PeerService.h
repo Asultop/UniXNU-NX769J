@@ -50,6 +50,9 @@ public:
         if (active() && generation == last_.generation) finish(Result::Cancelled);
     }
 
+    // The supply view and wire sample always refer to the same GET cycle.
+    Result poll(Stamp when, Battmgr::Sample &sample, Battmgr::Supply &supply);
+
     // Call on a short worker timer. No sleeps, retries on failure or refresh.
     // Only Sample returns data. A late poll cannot replay a completed sample.
     Result poll(Stamp when, Battmgr::Sample &sample) {
