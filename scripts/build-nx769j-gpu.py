@@ -289,6 +289,20 @@ def compile_command(record, source, destination, includes, cxx):
     return command + flags
 
 
+def local_soc_source():
+    """Prefer the device's configured local SM8650 source before fetched feeds."""
+    for source in tomllib.loads((DEVICE / 'local.toml').read_text()).get('source', []) if (DEVICE / 'local.toml').is_file() else []:
+        if source.get('name') == 'sm8650' and source.get('local'):
+            path = (DEVICE / source['local']).resolve()
+            if path.is_dir():
+                return path
+    for relative in ('drivers/Unixnu-sm8650-common', '3rds/UniXNU-sm8650-common'):
+        path = (DEVICE / relative).resolve()
+        if path.is_dir():
+            return path
+    return None
+
+
 def main():
     pins = check_inputs()
     GEN.mkdir(parents=True, exist_ok=True)
@@ -297,12 +311,15 @@ def main():
     firmware_source()
     OUT.mkdir(parents=True, exist_ok=True)
     feed_pin = tomllib.loads((DEVICE / 'unixnu.lock').read_text())['source']['sm8650']['commit']
-    feed_dirs = (ROOT.parents[3] / 'feeds', UNIXNU / 'out/feeds')
-    feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8650-common-*'))
-    soc = next((path for path in feeds if subprocess.check_output(
-        ['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip() == feed_pin), None)
+    soc = local_soc_source()
     if soc is None:
-        raise SystemExit(f'Missing UniXNU-sm8650-common feed at {feed_pin}')
+        feed_dirs = (ROOT.parents[3] / 'feeds', UNIXNU / 'out/feeds')
+        feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8650-common-*'))
+        soc = next((path for path in feeds if subprocess.check_output(
+            ['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip() == feed_pin), None)
+    if soc is None or subprocess.check_output(
+            ['git', '-C', soc, 'rev-parse', 'HEAD'], text=True).strip() != feed_pin:
+        raise SystemExit(f'Missing UniXNU-sm8650-common source at {feed_pin}')
     platform = soc / 'kits/Sm8650Platform'
     kits = UNIXNU / 'kits'
     adreno = OUT / 'adreno740'

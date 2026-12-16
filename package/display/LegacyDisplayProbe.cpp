@@ -13,7 +13,10 @@
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
+#include <sys/param.h>
 #include <mach/mach_time.h>
+#include "Nx769jHalfCopy.h"
+#include "Nx769jVmReport.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -23,6 +26,7 @@ IOService *native_legacy_display_allocate(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 int nx769j_keystore_publish(void);
 void nx769j_keys_start(void);
+void nx769j_wifi_survey(void);
 void nx769j_preview_start(void);
 void nx769j_preview_blank(uint32_t, uint32_t);
 uint64_t native_legacy_surface_stride(OSObject *);
@@ -30,6 +34,12 @@ uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(
 void nx769j_panel_prepare(void);
 void nx769j_panel_complete(int, unsigned);
 bool nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t);
+bool nx769j_half_copy_convert(volatile void *, uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t, const uint8_t *);
+void nx769j_half_copy_observed(uint64_t, uint64_t);
+extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_inactive_count;
+extern unsigned int vm_page_wire_count, vm_page_speculative_count, vm_page_purgeable_count;
+extern uint32_t vm_page_pages;
+extern unsigned int memorystatus_available_pages;
 }
 
 namespace {
@@ -70,9 +80,10 @@ struct Timing {
                       name, n, total / n, peak, over16, over33, over100);
     }
 };
-Timing copyTime, gapTime, probeTime;
+Timing copyTime, halfCopyTime, gapTime, probeTime;
 uint64_t lastCopy;
 uint32_t sourceCopies;
+uint64_t halfPairs, halfDuplicatePairs, halfScalarPixels;
 
 uint64_t elapsedUs(uint64_t delta) {
     uint64_t ns = 0;
@@ -157,6 +168,7 @@ void native_legacy_display_late_probe(void) {
     printf("NX769J RAM events status=0x%x\n", (unsigned)nx769j_keystore_publish());
     nx769j_preview_start();
     nx769j_keys_start();
+    nx769j_wifi_survey();
     printf("NX769J GOP graphics=0x%x pending=%d\n", (unsigned)native_mobile_graphics_load_status, pending != nullptr);
     if (!pending) return;
     IOService *display = pending;
@@ -217,6 +229,13 @@ void nx769j_preview_status(void) {
     auto us = [](uint64_t &t) { return elapsedUs(__atomic_load_n(&t, __ATOMIC_RELAXED)); };
     printf("NX769J GOP first_us enter=%llu open=%llu valid=%llu prepare=%llu copy=%llu retire=%llu\n",
            us(firstOpen), us(firstClient), us(firstValidation), us(firstPrepare), us(firstCopy), us(firstRetire));
+    Nx769jVmReport::Snapshot vm = {
+        vm_page_pages, vm_page_free_count, vm_page_active_count, vm_page_inactive_count,
+        vm_page_wire_count, vm_page_speculative_count, vm_page_purgeable_count,
+        memorystatus_available_pages, max_mem, uint64_t(PAGE_SIZE)
+    };
+    char vmLine[384];
+    if (Nx769jVmReport::format(vmLine, sizeof(vmLine), vm) > 0) printf("%s\n", vmLine);
 }
 void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uint32_t planes,
                                     uint64_t stride, uint64_t allocation, uint64_t length) {
@@ -231,7 +250,20 @@ bool native_legacy_prepare_scanout(void) {
     return true;
 }
 // The checked BGRA path borrows the component's read-only map until return.
-// Converted half floats and unknown layouts still use the finished GOP image.
+// Unknown layouts still use the finished GOP image.
+bool nx769j_half_copy_convert(volatile void *dst, uint64_t dstLength, uint64_t dstStride,
+                              const void *src, uint64_t srcLength, uint64_t srcStride,
+                              uint32_t width, uint32_t height, const uint8_t *table) {
+    Nx769jHalfCopy::Stats stats = {};
+    const bool ok = Nx769jHalfCopy::convert(dst, dstLength, dstStride, src, srcLength, srcStride,
+                                           width, height, table, &stats);
+    if (ok) {
+        __atomic_add_fetch(&halfPairs, stats.pairs, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&halfDuplicatePairs, stats.duplicatePairs, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&halfScalarPixels, stats.scalarPixels, __ATOMIC_RELAXED);
+    }
+    return ok;
+}
 void nx769j_bgra_copy_observed(uint64_t delta, uint64_t bytes, const uint32_t *src, uint64_t length,
                                uint64_t stride, uint64_t w, uint64_t h, uint32_t format, uint32_t planes) {
     const uint64_t now = mach_absolute_time();
@@ -254,6 +286,30 @@ void nx769j_bgra_copy_observed(uint64_t delta, uint64_t bytes, const uint32_t *s
     if (report) {
         printf("NX769J GOP cpu-copy=%u bytes=%llu cached=%u\n", copy, bytes, sourceCopies);
         copyTime.report("copy");
+        gapTime.report("gap");
+        probeTime.report("probe");
+    }
+}
+void nx769j_half_copy_observed(uint64_t delta, uint64_t bytes) {
+    const uint64_t now = mach_absolute_time();
+    const bool report = sample(copies, 120);
+    if (report) stamp(firstCopy, now);
+    const uint32_t copy = count(copies);
+    const bool logo = owner && pixels && bytes && nx769j_preview_copy(pixels, kWidth, kHeight, copy, kWidth);
+    nx769j_panel_complete(logo, copy);
+    probeTime.add(elapsedUs(mach_absolute_time() - now));
+    if (lastCopy) gapTime.add(elapsedUs(now - lastCopy));
+    lastCopy = now;
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (hz && delta <= UINT64_MAX / 1000000) halfCopyTime.add(delta * 1000000 / hz);
+    if (report) {
+        printf("NX769J GOP cpu-copy=%u bytes=%llu half=1\n", copy, bytes);
+        printf("NX769J GOP half pairs=%llu duplicate=%llu scalar=%llu\n",
+               __atomic_load_n(&halfPairs, __ATOMIC_RELAXED),
+               __atomic_load_n(&halfDuplicatePairs, __ATOMIC_RELAXED),
+               __atomic_load_n(&halfScalarPixels, __ATOMIC_RELAXED));
+        halfCopyTime.report("half");
         gapTime.report("gap");
         probeTime.report("probe");
     }
@@ -291,15 +347,18 @@ __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *
 // weak imports. Report unavailable, never a completed fence or a mapped page.
 bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
 void native_legacy_gpu_fallback_observed(int) {}
-int native_gpu_trace_enabled(void) { return 0; }
-void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
-bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
-bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
+// Weak so the GPU archive's strong definitions win when both are linked.
+__attribute__((weak)) int native_gpu_trace_enabled(void) { return 0; }
+__attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+__attribute__((weak)) bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
+__attribute__((weak)) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
 struct NativeAdrenoSurfaceFenceInfo;
 bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
 void native_adreno_register_display_wake(void (*)(void *), void *) {}
 void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
 void native_adreno_disarm_display_watch(void) {}
-volatile uint32_t native_ufs_dpu_state;
-uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+// ShengUfs NativeUfs provides strong definitions; keep weak fallbacks for
+// configurations that link the display objects without the storage archive.
+__attribute__((weak)) volatile uint32_t native_ufs_dpu_state;
+__attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 }

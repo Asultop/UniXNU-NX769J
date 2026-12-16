@@ -38,7 +38,7 @@ Adapted from UniXNU-sheng via hannana-26/UniXNU-houji-ios27 7f433e5.
 +}
 --- a/iokit/Kernel/IOUserServer.cpp
 +++ b/iokit/Kernel/IOUserServer.cpp
-@@ -8046,3 +8046,92 @@
+@@ -8046,3 +8046,108 @@
  {
  	return kIOReturnUnsupported;
  }
@@ -130,6 +130,22 @@ Adapted from UniXNU-sheng via hannana-26/UniXNU-houji-ios27 7f433e5.
 +		}
 +	}
 +	return kIOReturnSuccess;
++}
++
++/*
++ * A DriverKit call of a kernel platform function (macOS 27). A kernel service
++ * answers it through a user platform function handler it registers; this
++ * kernel registers none, so the call is unsupported, as for a service without
++ * a handler. Calls are not forwarded to other DriverKit processes.
++ */
++kern_return_t
++IOService::CallPlatformFunction_Impl(OSString * functionName, bool waitForFunction __unused,
++    OSDictionary * inParam __unused, OSDictionary ** outParam __unused)
++{
++	if (functionName == NULL) {
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnUnsupported;
 +}
 --- a/bsd/kern/code_signing/xnu.c
 +++ b/bsd/kern/code_signing/xnu.c
