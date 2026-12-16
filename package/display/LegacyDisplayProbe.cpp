@@ -26,7 +26,7 @@ IOService *native_legacy_display_allocate(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 int nx769j_keystore_publish(void);
 void nx769j_keys_start(void);
-void nx769j_wifi_survey(void);
+void nx769j_wifi_survey(void) __attribute__((weak));
 void nx769j_preview_start(void);
 void nx769j_preview_blank(uint32_t, uint32_t);
 uint64_t native_legacy_surface_stride(OSObject *);
@@ -168,7 +168,7 @@ void native_legacy_display_late_probe(void) {
     printf("NX769J RAM events status=0x%x\n", (unsigned)nx769j_keystore_publish());
     nx769j_preview_start();
     nx769j_keys_start();
-    nx769j_wifi_survey();
+    if (nx769j_wifi_survey) nx769j_wifi_survey();
     printf("NX769J GOP graphics=0x%x pending=%d\n", (unsigned)native_mobile_graphics_load_status, pending != nullptr);
     if (!pending) return;
     IOService *display = pending;
