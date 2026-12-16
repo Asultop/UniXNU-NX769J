@@ -1,0 +1,194 @@
+# NativeMetal V2 on iOS 27 (24A446)
+
+> Current status: read [NATIVEMETAL-IOS27-USERLAND.md](NATIVEMETAL-IOS27-USERLAND.md)
+> first. It supersedes the early hardware and handoff records. The
+> [documentation index](README.md) identifies the current and historical files.
+
+## Source pins
+
+| Input | Revision |
+| --- | --- |
+| NativeMetal V2 | UniXNU/NativeMetal `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9` |
+| Mesa compiler | `85fda3b36405bcaea8bffc64aa4f2651dc90770d` |
+| Target | arm64e, iphoneos, deployment target 26.5 |
+| Kernel fixture | D94AP 24A446, XNU 12377.121.6, arm64e |
+
+`scripts/data/nx769j-nativemetal.json` records the pins and the nine Mesa compiler
+archives. Only Mesa's NIR/IR3/compiler static archives are linked; the addon contains
+no Turnip runtime.
+
+## Host build
+
+Fetch the two source trees and apply the ordered iOS 27 patches from
+`patches/nativemetal/ios27/series`:
+
+```sh
+python3 scripts/fetch-nx769j-nativemetal.py --mesa --out .cache/nativemetal-ios27
+```
+
+Build the plugin bundle and probe. `MESA_BUILD` must contain the nine archives
+listed in `scripts/data/nx769j-nativemetal.json`; `SIGNED` receives the signed flat
+directory used by the addon packer:
+
+```sh
+python3 scripts/build-nx769j-nativemetal-ios27.py \
+  --nativemetal .cache/nativemetal-ios27/nativemetal \
+  --mesa-source .cache/nativemetal-ios27/mesa \
+  --mesa-build [MESA_BUILD] \
+  --pac-rewriter [UNIXNU]/scripts/rust-pac-rewrite.py \
+  --out [BUILD_OUT]
+```
+
+The script compiles the PM4 and AIR translation units with the Mesa headers, builds
+the Rust `native-metal-v2-ffi` static library for `arm64e-apple-ios`, links the
+`NativeAdrenoMetal.bundle` plugin, builds `nm-gpubench`, and signs both with the
+probe entitlements in `patches/nativemetal/ios27/nmgpubench.entitlements`.
+`SIGNED/vktest` is `nm-gpubench` renamed for the existing kernel job trace.
+The nine Mesa archives must also be arm64e. The builder uses the existing
+UniXNU PAC rewriter at the SHA-256 in the source pin file, with upstream
+RustPacBoundary callbacks and a linked-image audit before 4 KiB-page signing.
+The arm64e Cargo target needs Rust source and `build-std=std,panic_abort`.
+
+Pack the NGPUADD2 addon and append its module hashes to the owner trust bundle:
+
+```sh
+python3 scripts/make-nx769j-gpu-addon.py [TRUST_IN] [ADDON_OUT] [TRUST_OUT] \
+  --nmv2 [BUILD_OUT]/signed
+```
+
+The packer checks the bundle plist and probe entitlements, then writes:
+
+* `addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal`
+* `addons/NativeAdrenoMetal.bundle/Info.plist`
+* `addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources`
+* `addons/NativeAdrenoMetal.publish`, `addons/NativeAdrenoMetal.clients`, and
+  `addons/NativeAdrenoMetal.manifest`
+* `bin/vktest` and `daemons/org.unixnu.nx769j.vktest.plist`
+
+Run 13 uses trust bundle
+`6e27f116b07a2e9a3f740fffa5902ab0c39f8b85b5a2846d83816aac220e002d`
+and a system-client addon. The profile retains earlier hashes for reproducible
+historical candidates. Use `--system-clients` to admit the named system renderers
+and the opt-in `@ios-apps` selector. The current application follow-up can add
+`--open-settings` after the original GPU tests. Default packaging leaves this
+launch test disabled.
+
+```sh
+python3 scripts/make-nx769j-gpu-addon.py [TRUST_IN] [ADDON_OUT] [TRUST_OUT] \
+  --nmv2 [BUILD_OUT]/signed --system-clients --open-settings
+```
+
+## Kernel and boot inputs
+
+The iOS 27 RAM defconfig force-loads `libNX769JKeys.a` and `libNX769JGpu.a` after
+the CDC and ShengUfs archives. The boot command line selects:
+
+* `nx769j-gpu=11` for NativeAdrenoPublish and IOAcceleratorES/AGXAccelerator;
+* `sheng-gpu-addon=1` for the read-only `/private/var/ngpu` addon mount;
+* `nx769j-gpu-diag=1` for per-owner client and job counters;
+* `nx769j-execswap=/usr/sbin/bluetoothd=/private/var/ngpu/bin/vktest` for the
+  diagnostic launch path.
+
+Do not set `gpu-addon`: the D94 user-space runtime skips its setup when that boot
+argument is present. The shared mount patch was moved to `sheng-gpu-addon` by
+`patches/xnu-12377/nx769j-gpu-addon-sheng.patch`.
+
+Two iOS 27 build inputs are required in addition to the device sources:
+
+* The Linux v6.16 files listed in `scripts/data/nx769j-adreno-inputs.json` are
+  verified in `device/.cache/adreno-source`.
+* `scripts/build-nx769j-gpu.py` resolves the SM8650 feed pinned in `unixnu.lock`
+  from `out/feeds` (or `UNIXNU/out/feeds`). The feed must be a Git checkout whose
+  HEAD is the pinned commit.
+* The iOS 16-only `patches/drivers/Adreno740/ios16-no-gpu-role.patch` is skipped on
+  iOS 27 because XNU 12377 already declares `task_get_gpu_role` and
+  `PRIO_DARWIN_GPU_*`.
+
+The iOS 27 OID runtime mounts the addon and starts the probe from the run-at-load
+vktest plist or the bluetoothd exec swap. The addon's stage check still expects
+`/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist`; its absence is
+logged but does not unmount the addon.
+
+## Counter and probe observations
+
+Each heartbeat reports:
+
+* `NX769J GPU clients opened N closed M`;
+* `NX769J GPU discovery vktest name ... class ... plugin ... created ...`;
+* `NX769J GPU jobs vktest submit ... retire ... drop ...`;
+* `NX769J GPU submits calls ... IBs ... max ... over16 ...`.
+
+`vktest` runs all seven original nm-gpubench scenarios with the upstream
+defaults of 60 timed iterations and five warmups, with `NM_GPU_TIMESTAMPS=1`. A successful probe prints `nm-gpubench`, the selected device,
+the timing and correctness tables, and `overall: PASS`. A negative result is recorded
+as the exact device/discovery line and the first error, without selecting Turnip or
+metal2adreno as a fallback.
+
+## Current hardware result
+
+The [user-space follow-up](NATIVEMETAL-IOS27-USERLAND.md) has reached real Metal
+device discovery, online MSL compilation, guarded compute and seven passing
+render scenarios with the arm64e build. Run 13 also records actual backboardd
+GPU jobs and Home Screen pixels. Weather and Settings remain separate open
+UI checkpoints. This is separate from the earlier kernel repair below.
+
+## Historical kernel and ABI diagnosis
+
+The [December 16 hardware cycle](NATIVEMETAL-IOS27-HARDWARE.md) supersedes the
+failure below. Image
+`9ffc3e9f8fd21901fb094c8a716f91622bd78c1d3453b222c66f8a905cb0e929`
+matched its full boot_a readback, booted through UEFI and UniXNU to the lock
+screen, and returned through explicit CDC-EDL to fresh same-path COM10 9008.
+GPU metadata and vtables now remain in permanent `__DATA`. GMU/HFI, CP_INIT
+and the GPU scratch write completed. That earlier run had a user-space PAC failure.
+The later arm64e builds and user-space record supersede that failure status.
+
+The previous image `19a629175fc70cfb96a3d198a1ee5e35a838a18d61becb98d0c4501e3b9a96bb`
+was written to active `boot_a` and its complete readback matched. The capture
+in `out/sm8650-loop/hw-nmv2-2/final/cdc.raw` records a static-initialization
+panic in `OSMetaClass::OSMetaClass` at `0xfffffff00b2433b0`, called from
+`__GLOBAL__sub_I_NativeAdrenoPublish.cpp`. It reached corecrypto POST and
+stopped before XNU IRQ, HID registration, GPU initialization and the probe.
+The corrected build removes GPU data from `__KLDDATA`, which XNU makes
+read-only and later reclaims.
+
+The last bootable backup is
+`out/sm8650-loop/hw-nmv2-2/final/backup/boot-before.img`, SHA-256
+`6030b04b8d1bc867a6d1b082cb9b316d7816ea3ebf115247c7f31a3e21ebf818`.
+After the corrected cycle, PnP enumeration on December 16, 2026 reports
+`05c6:9008` on COM10 at USB `1-2.2`. The current cycle's backup is the failed
+image above. It is retained separately from the earlier bootable backup.
+
+## Existing A750 implementations and iOS backend
+
+[The SM8650 source review](SM8650-METAL-REFERENCES.md) pins the existing
+NativeMetal, Caihong, TB710FU, SnapMetal and metal2adreno implementations.
+The selected NativeMetal already supplies A750 shader and PM4 support.
+
+Ordered patch `0003-ios-xnu-backend.patch` makes its existing Rust IOKit,
+PM4 emission and fence paths available on iOS. The earlier iOS build selected
+`MockXnuTransport` and mock submissions because those gates recognized only
+macOS. Unit tests and the explicit `host-mock` feature retain their mock paths.
+
+An isolated build with `cargo build --locked --release -p native-metal-v2-ffi
+--target aarch64-apple-ios` and `CARGO_PROFILE_RELEASE_LTO=false` completed.
+Its library linked into the iOS bundle with the existing ObjC, PM4, AIR and
+Mesa objects. Strict ad-hoc signature verification passed. The resulting
+bundle imports `IOServiceOpen` and `IOConnectCallStructMethod`. This verifies
+host linking and signing. This early arm64 link result is historical. Current arm64e device evidence is
+recorded in the user-space follow-up.
+
+The revised repository builder also completed a fresh full build in its own
+directory. It used Cargo target `aarch64-apple-ios`, Clang deployment target
+`arm64-apple-ios26.5` and the existing pinned Mesa compiler archives. The plugin
+and probe passed strict signing checks. All four copied output hashes match
+`out/nativemetal-reference-review/full-build-manifest.json`. The plugin SHA-256
+is `0d0058eb7e46af44eab6e0066124b099e6b3733ac609325c05743e7cc8540db5`.
+The final-binary check rejected the previous mock-only plugin for its missing
+`IOConnectCallStructMethod` import and accepted the rebuilt plugin. The build
+log retains upstream deprecation and dead-code warnings.
+
+Run the source and conditional-compilation checks on the host with
+`python -m unittest discover -s scripts -p 'test_nx769j_nativemetal*.py'`.
+Set `NX769J_NATIVEMETAL_SOURCE` to the pristine pinned source when the default
+reference snapshot is absent.

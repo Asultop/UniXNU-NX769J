@@ -8,6 +8,22 @@
 
 /3rds/
 /3rd/
+
+/plan/
+
 __pycache__/
 *.pyc
 .DS_Store
+
+
+CLAUDE.md
+
+# Generated local captures, images and virtual environments.
+*.dbr
+*.raw
+*.img
+*.cdc
+*.log
+*.tmp
+/venv*/
+/.venv*/
