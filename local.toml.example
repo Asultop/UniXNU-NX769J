@@ -10,5 +10,5 @@ kits = "~/Code/dev/kits"
 #
 # [[source]]
 # kind = "soc"
-# name = "sm8550"
-# local = "../UniXNU-sm8550-common"
+# name = "sm8650"
+# local = "drivers/Unixnu-sm8650-common"
