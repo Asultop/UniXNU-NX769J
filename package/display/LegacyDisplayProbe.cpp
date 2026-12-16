@@ -347,6 +347,9 @@ __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *
 // weak imports. Report unavailable, never a completed fence or a mapped page.
 bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
 void native_legacy_gpu_fallback_observed(int) {}
+// Optional WiFi archive supplies the strong survey; keep the display archive linkable without it.
+__attribute__((weak)) void nx769j_wifi_survey(void) {}
+
 // Weak so the GPU archive's strong definitions win when both are linked.
 __attribute__((weak)) int native_gpu_trace_enabled(void) { return 0; }
 __attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
