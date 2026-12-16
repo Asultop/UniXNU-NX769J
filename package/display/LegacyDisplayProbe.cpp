@@ -350,6 +350,11 @@ void native_legacy_gpu_fallback_observed(int) {}
 // Optional WiFi archive supplies the strong survey; keep the display archive linkable without it.
 __attribute__((weak)) void nx769j_wifi_survey(void) {}
 
+// The 24A446 CPU-only display object still calls the optional UFS/GPU direct
+// scanout hooks. Provide local no-op definitions so the native kernel has no
+// chained imports; GPU-enabled configurations link their real providers.
+volatile uint32_t native_ufs_dpu_state = 0;
+uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 // Weak so the GPU archive's strong definitions win when both are linked.
 __attribute__((weak)) int native_gpu_trace_enabled(void) { return 0; }
 __attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
