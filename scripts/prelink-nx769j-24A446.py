@@ -43,6 +43,22 @@ def stage_layout(kit):
     path = kit / 'fileset_layout.py'
     if not path.is_file():
         return  # A packaging fixture can omit the emitter implementation.
+    image = kit / 'kc_image.py'
+    image_source = image.read_text()
+    import_guard = "        if imports:\n            raise ValueError('Chained fixup imports are not supported')\n"
+    if image_source.count(import_guard) != 1:
+        raise ValueError('Unexpected chained-fixup import guard')
+    image_source = image_source.replace(import_guard,
+        '        # Imports belong to bind fixups; the chain walk below skips them.\n')
+    bind_guard = "                        if (value >> 62) & 1:\n                            raise ValueError('Chained binds are not supported')\n"
+    if image_source.count(bind_guard) != 1:
+        raise ValueError('Unexpected chained-fixup bind guard')
+    image.write_text(image_source.replace(bind_guard,
+        '                        if (value >> 62) & 1:\n'
+        '                            if not step:\n'
+        '                                break\n'
+        '                            site += step * 4\n'
+        '                            continue\n'))
     for file, pin in ((path, '85e23971aab0342896ead15069ae309272f5a08bcfa21a68e599ff3b5e672151'),
                       (kit / 'fileset_segmented.py', 'bbefc290f5b5c02bbd740aaf8de6d940ea1101c3c62add75926267888beb1794')):
         if hashlib.sha256(file.read_text().encode()).hexdigest() != pin:

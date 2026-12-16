@@ -360,8 +360,5 @@ bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfa
 void native_adreno_register_display_wake(void (*)(void *), void *) {}
 void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
 void native_adreno_disarm_display_watch(void) {}
-// ShengUfs NativeUfs provides strong definitions; keep weak fallbacks for
-// configurations that link the display objects without the storage archive.
-__attribute__((weak)) volatile uint32_t native_ufs_dpu_state;
-__attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+
 }
