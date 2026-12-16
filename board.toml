@@ -16,13 +16,12 @@ schema_version = 2
 [board]
 name = "nx769j"
 soc = "SM8650"
-# There is no UniXNU-sm8650-common yet. sm8550-common is pinned because its SoC
-# register map matches SM8650 for every resource this port uses: GIC distributor
-# 0x17100000 and redistributors 0x17180000, UFS host 0x1d84000/0x3000, UFS PHY
-# 0x1d80000/0x2000, GPU 0x3d00000, GMU 0x3d6a000 and GPU SMMU 0x3da0000. The CPU
-# compatible strings and the Adreno generation do differ and are overridden in
-# dts/nx769j.dts and configs/nx769j_defconfig.
-soc_source = "sm8550"
+# UniXNU-sm8650-common supplies the SM8650 SoC DTSI (sm8650.dtsi), its CPU
+# compatibles (2x Cortex-A520, 5x Cortex-A720, 1x Cortex-X4) and the
+# Sm8650Platform kit. The GPU, GMU and GPU SMMU board overrides in dts/nx769j.dts
+# stay because the Adreno 750 identity and its rscc/cx_misc and gmu_ao_blk_dec0
+# windows are board specific.
+soc_source = "sm8650"
 os_profile = "ios-27.0.1-24A446"
 description = "nubia RedMagic 9 Pro / 9 Pro+ / 9S Pro / 9S Pro+ (NX769J)"
 kit = "nx769j"
@@ -37,7 +36,7 @@ include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "R
 
 [kernel]
 defconfig = "nx769j_ios27_defconfig"
-config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config", "device:configs/nx769j_ios27.config"]
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/ios.config", "device:configs/nx769j_ios27.config"]
 patch_series = [
   "arch:patches/xnu/series",
   "soc:patches/xnu-12377/series",
@@ -56,6 +55,7 @@ archives = [
   "component:AppleKeyStoreState",
   "build-gop-legacy-display-27.py",
   "build-nx769j-sheng-ufs.py",
+  "build-nx769j-gpu.py",
 ]
 
 [kernel.embedded_components]
@@ -91,7 +91,7 @@ vmm-present = 1
 [os_overrides."ios-16.5-20F66".components]
 # Arrays replace the inherited arrays from the ARM64, SoC and OS profiles, so
 # this list is the complete selection. Deliberately omitted:
-#   Adreno740, Sm8550Platform, AdrenoFirmware, AdrenoPM4, ArmSmmu4K - selecting
+#   Adreno740, Sm8650Platform, AdrenoFirmware, AdrenoPM4, ArmSmmu4K - selecting
 #                them asks for the A740 component archives. The Adreno 750
 #                ("qcom,adreno-43051401", gen7_9_1) bring-up compiles the sources
 #                it needs straight from the catalog in scripts/build-nx769j-gpu.py.
@@ -166,7 +166,7 @@ archives = [
   "build-nx769j-gpu.py",
   "build-storage-bindings.py",
 ]
-config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config"]
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/ios.config"]
 # XNU 8796 uses only the board rebases.
 patch_series = ["device:patches/xnu/series"]
 
@@ -291,31 +291,15 @@ panic_screen = false
 tools = false
 timeout = 8
 kernel_args = [
-  "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic",
-  # XNU enumerates the verified ADT in order. Keep MPIDR 0x100 for USB recovery.
-  "use_contiguous_hint=0", "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1",
-  "armcpu-diagnostics=1", "nx769j-cdc=1", "nx769j-cdc-wd=1", "nx769j-cdc-early=1",
-  "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
-  "nx769j-ufs-ro=1", "nx769j-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
-  # Diagnostic RAM image only: GOP previews and bounded d1..3 EPSS votes.
-  # Inspect SMMU ownership only after a guarded CX request and a private GMU table walk.
-  "nx769j-fb=1", "nx769j-epss=1", "nx769j-pon-log=1", "nx769j-adsp-ro=1", "nx769j-gpu-cx=1",
-  "nx769j-modem-ro=1", "nx769j-split-ro=1", "nx769j-adsp-stage=1", "nx769j-aop-link=1",
-  "nx769j-smp2p=1", "nx769j-adsp-proxy=1", "nx769j-bcm-ro=1",
-  "nx769j-bcl=1", "nx769j-qbg-ro=1", "nx769j-scpq-ro=1", "nx769j-gmu-plan=1",
-  "nx769j-fan-ro=1",
-  # XNU 12377 DEVELOPMENT. Skip only preemption and IRQ timing on this profile.
-  # Retain watchdogs, assertions, page checks and thermal sampling.
-  "validation_disables=0x10040",
-  # The D94AP RAM profile uses sealed apps and an optional phone wallpaper layer.
-  "owner-staged-apps=1", "owner-dataprotect=1", "nx769j-wallpaper=1",
-  # Provide keybag notifications for the blank RAM volume. No wrapping identity.
-  "offline-key-events=1", "sheng-aks=1",
-  # The RAM defconfig links the D94AP GOP provider. The shared client probe
-  # is not needed for registration. Never enable direct scanout on this path.
-  "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-phase=4",
-  "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1",
-  "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "vsync=60",
+  "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+  "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1", "nx769j-cdc=1",
+  "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
+  "nx769j-ufs-ro=1", "nx769j-root=1", "native-ufs-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
+  "nx769j-fb=1", "nx769j-epss=1", "nx769j-adsp-ro=1", "nx769j-modem-ro=1", "nx769j-adsp-stage=1", "nx769j-aop-link=1",
+  "nx769j-gpu=11", "sheng-gpu-addon=1", "nx769j-gpu-diag=1", "nx769j-execswap=/usr/sbin/bluetoothd=/private/var/ngpu/bin/vktest",
+  "validation_disables=0x10040", "owner-staged-apps=1", "owner-dataprotect=1", "offline-key-events=1", "sheng-aks=1", "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1", "vsync=60",
 ]
 
 [payload.adt]

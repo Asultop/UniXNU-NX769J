@@ -1,0 +1,163 @@
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index c1f869a..3c730f2 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -23,6 +23,8 @@
+ #include <fcntl.h>
+ #include <dlfcn.h>
+ #include <errno.h>
++#include <signal.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include <algorithm>
+@@ -49,6 +51,30 @@
+ 
+ namespace {
+ 
++static uint64_t nxMonotonicUs() {
++    struct timespec now = {};
++    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
++    return uint64_t(now.tv_sec) * 1000000ULL + uint64_t(now.tv_nsec) / 1000ULL;
++}
++
++static bool nxProcessAlive(int pid) {
++    if (pid <= 0) return false;
++    if (!kill(pid, 0)) return true;
++    return errno == EPERM;
++}
++
++static NSString *nxFrontmostApplication(void *service) {
++    using Frontmost = CFStringRef (*)(void);
++    Frontmost frontmost = service ? (Frontmost)dlsym(service, "SBSCopyFrontmostApplicationDisplayIdentifier") : nullptr;
++    CFStringRef front = frontmost ? frontmost() : nullptr;
++    char name[256] = {};
++    NSString *result = nil;
++    if (front && CFStringGetCString(front, name, sizeof(name), kCFStringEncodingUTF8))
++        result = [NSString stringWithUTF8String:name];
++    if (front) CFRelease(front);
++    return result;
++}
++
+ // ============================================================================
+ // Shaders
+ // ============================================================================
+@@ -468,6 +494,7 @@ static void nxOpenSettings() {
+     if ((!enabled || strcmp(enabled,"1")) &&
+         access("/System/Library/Extensions/NativeAdrenoMetal.ui-test",R_OK)) return;
+     while ([NSProcessInfo processInfo].systemUptime < 240.0) usleep(100000);
++    const uint64_t begin=nxMonotonicUs();
+     void *service=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW|RTLD_LOCAL);
+     using Launch = int (*)(CFStringRef, Boolean);
+     Launch launch=service ? (Launch)dlsym(service,"SBSLaunchApplicationWithIdentifier") : nullptr;
+@@ -481,31 +508,39 @@ static void nxOpenSettings() {
+     NSDictionary *options=(unlock && *unlock) ? @{(__bridge NSString *)*unlock:@YES} : @{};
+     int status=launchOptions ? launchOptions(CFSTR("com.apple.Preferences"),(__bridge CFDictionaryRef)options,false) :
+         launch(CFSTR("com.apple.Preferences"),false);
+-    char message[128];
++    const uint64_t sbsReturn=nxMonotonicUs();
++    char message[160];
+     snprintf(message,sizeof(message),"ui-launch=%d app=com.apple.Preferences",status);
+     nxStage(message);
++    fprintf(stderr,"NXNM ui-stage=sbs-return status=%d elapsed_us=%llu\n",status,
++        (unsigned long long)(sbsReturn-begin));
+     using Describe = CFStringRef (*)(int);
+     Describe describe=(Describe)dlsym(service,"SBSApplicationLaunchingErrorString");
+     if (status && describe) {
+         CFStringRef reason=describe(status);
+         char detail[384]={};
+-        if (reason && CFStringGetCString(reason,detail,sizeof(detail),kCFStringEncodingUTF8)) {
++        if (reason && CFStringGetCString(reason,detail,sizeof(detail),kCFStringEncodingUTF8))
+             fprintf(stderr,"NXNM ui-launch-error=%s\n",detail);
+-        }
+     }
+-    // Reuse the FBSSystemService launch interface described in frida-core's
+-    // src/darwin/springboard.h. No injection or bootstrap interception is used.
+-    if (status) {
+-        void *fbs=dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",RTLD_NOW|RTLD_LOCAL);
+-        Class type=fbs ? NSClassFromString(@"FBSSystemService") : Nil;
+-        id<NXNMApplicationService> manager=type ? [(id<NXNMApplicationService>)type sharedService] : nil;
+-        if (manager && [manager respondsToSelector:@selector(openApplication:options:clientPort:withResult:)]) {
++
++    // FBSSystemService supplies the process identity and a callback when the
++    // SpringBoard launch API returns an error. A successful SBS launch is
++    // followed by a bounded PID poll instead of a duplicate open request.
++    void *fbs=dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",RTLD_NOW|RTLD_LOCAL);
++    Class type=fbs ? NSClassFromString(@"FBSSystemService") : Nil;
++    id<NXNMApplicationService> manager=type ? [(id<NXNMApplicationService>)type sharedService] : nil;
++    int pid=0;
++    if (manager) {
++        if (status && [manager respondsToSelector:@selector(openApplication:options:clientPort:withResult:)]) {
+             __block BOOL finished=NO;
+             __block NSError *failure=nil;
+-            const CFStringRef *unlock=(const CFStringRef *)dlsym(fbs,"FBSOpenApplicationOptionKeyUnlockDevice");
+-            NSDictionary *options=(unlock && *unlock) ? @{(__bridge NSString *)*unlock:@YES} : @{};
++            const CFStringRef *fbsUnlock=(const CFStringRef *)dlsym(fbs,"FBSOpenApplicationOptionKeyUnlockDevice");
++            NSDictionary *fbsOptions=(fbsUnlock && *fbsUnlock) ? @{(__bridge NSString *)*fbsUnlock:@YES} : @{};
+             mach_port_t port=[manager createClientPort];
+-            [manager openApplication:@"com.apple.Preferences" options:options clientPort:port withResult:^(NSError *error) {
++            const uint64_t fbsStart=nxMonotonicUs();
++            fprintf(stderr,"NXNM ui-stage=fbs-request elapsed_us=%llu\n",
++                (unsigned long long)(fbsStart-begin));
++            [manager openApplication:@"com.apple.Preferences" options:fbsOptions clientPort:port withResult:^(NSError *error) {
+                 failure=error;
+                 finished=YES;
+             }];
+@@ -513,22 +548,44 @@ static void nxOpenSettings() {
+             while (!finished && deadline.timeIntervalSinceNow>0)
+                 [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+             [manager cleanupClientPort:port];
+-            int pid=[manager respondsToSelector:@selector(pidForApplication:)] ?
++            pid=[manager respondsToSelector:@selector(pidForApplication:)] ?
+                 [manager pidForApplication:@"com.apple.Preferences"] : 0;
+             NSString *detail=[[failure description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+-            fprintf(stderr,"NXNM ui-fbs completed=%d pid=%d error=%s\n",finished,pid,detail.UTF8String ?: "none");
+-        } else nxStage("ui-fbs=UNAVAILABLE");
++            fprintf(stderr,"NXNM ui-stage=fbs-callback completed=%d pid=%d elapsed_us=%llu error=%s\n",
++                finished,pid,(unsigned long long)(nxMonotonicUs()-begin),detail.UTF8String ?: "none");
++        } else if (!status && [manager respondsToSelector:@selector(pidForApplication:)]) {
++            NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:10];
++            while (!pid && deadline.timeIntervalSinceNow>0) {
++                pid=[manager pidForApplication:@"com.apple.Preferences"];
++                if (!pid) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
++            }
++            fprintf(stderr,"NXNM ui-stage=fbs-pid status=%d pid=%d elapsed_us=%llu\n",
++                status,pid,(unsigned long long)(nxMonotonicUs()-begin));
++        }
++    } else nxStage("ui-fbs=UNAVAILABLE");
++
++    // A white Settings frame that disappears is a process-liveness failure.
++    // Record identity and frontmost changes without injecting input or
++    // changing process state. Monitoring stays bounded to 30 seconds.
++    int previousPid=-1, previousAlive=-1;
++    char previousFront[256]={};
++    for (int second=0; second<30; ++second) {
++        if (manager && [manager respondsToSelector:@selector(pidForApplication:)])
++            pid=[manager pidForApplication:@"com.apple.Preferences"];
++        const int alive=nxProcessAlive(pid) ? 1 : 0;
++        NSString *front=nxFrontmostApplication(service);
++        const char *frontName=front.UTF8String ?: "none";
++        if (second==0 || second==5 || second==15 || second==29 ||
++            pid!=previousPid || alive!=previousAlive || strcmp(frontName,previousFront)) {
++            fprintf(stderr,"NXNM ui-monitor second=%d pid=%d alive=%d frontmost=%s elapsed_us=%llu\n",
++                second,pid,alive,frontName,(unsigned long long)(nxMonotonicUs()-begin));
++            previousPid=pid;
++            previousAlive=alive;
++            snprintf(previousFront,sizeof(previousFront),"%s",frontName);
++        }
++        sleep(1);
+     }
+-    sleep(5);
+-    using Frontmost = CFStringRef (*)(void);
+-    Frontmost frontmost=(Frontmost)dlsym(service,"SBSCopyFrontmostApplicationDisplayIdentifier");
+-    CFStringRef front=frontmost ? frontmost() : nullptr;
+-    char name[256]={};
+-    if (front && CFStringGetCString(front,name,sizeof(name),kCFStringEncodingUTF8))
+-        fprintf(stderr,"NXNM ui-frontmost=%s\n",name);
+-    if (front) CFRelease(front);
+-    // Keep this attachment alive while the host records the app and compositor.
+-    sleep(55);
++    sleep(20);
+ }
+ 
+ // Reuse mtlshare.m's IOSurface import and padded-row checks at a bounded size.

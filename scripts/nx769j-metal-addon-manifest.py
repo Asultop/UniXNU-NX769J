@@ -92,15 +92,42 @@ def judge(header, files, *, require_compositor=False):
                  fields.get('clients', '').split(',') == listed,
                  '%r vs %r' % (fields.get('clients'), ','.join(listed))))
     composer = 'present' if {'backboardd', 'SpringBoard'} <= set(listed) else 'missing'
-    rows.append(('the manifest agrees about the compositor',
-                 fields.get('compositor') == composer,
-                 '%r vs %r' % (fields.get('compositor'), composer)))
+    nmv2 = fields.get('backend') == 'NativeMetalV2'
+    if nmv2:
+        rows.append(('NativeMetal V2 client policy',
+                     'vktest' in listed and '*' not in listed and len(set(listed)) == len(listed)
+                     and len(clients) <= 1024 and fields.get('compositor', composer) == composer,
+                     f'{listed!r}, compositor {composer}'))
+    else:
+        rows.append(('the manifest agrees about the compositor',
+                     fields.get('compositor') == composer,
+                     '%r vs %r' % (fields.get('compositor'), composer)))
     if require_compositor:
         rows.append(('both system clients are listed', composer == 'present', composer))
     try:
         info = plistlib.loads(by_name.get('addons/NativeAdrenoMetal.bundle/Info.plist', b''))
     except plistlib.InvalidFileException:
         info = {}
+    if nmv2:
+        plugin = by_name.get('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', b'')
+        program = by_name.get('bin/vktest', b'')
+        rows.append(('NativeMetal V2 identity and factory',
+                     fields.get('format') == MAGIC.decode() and fields.get('abi') == '2'
+                     and fields.get('bundle') == 'NativeAdrenoMetal'
+                     and isinstance(info, dict) and info.get('CFBundleExecutable') == 'NativeAdrenoMetal'
+                     and info.get('MetalPluginClassName') == info.get('NSPrincipalClass') == 'NativeAdrenoMetalDevice',
+                     f"ABI {fields.get('abi')}, bundle {fields.get('bundle')}"))
+        rows.append(('NativeMetal V2 transport and PM4 in the plugin',
+                     all(marker in plugin for marker in (b'_IOServiceOpen', b'_IOConnectCallStructMethod',
+                         b'_nm_pm4_a740_emit_batch_inprocess_borrowed', b'NativeAdrenoMetal.clients'))
+                     and not any(name.endswith('libvulkan_freedreno.dylib') for name in names),
+                     'IOKit, PM4 and client list'))
+        rows.append(('NativeMetal V2 validation probe',
+                     fields.get('probe') == 'nm-gpubench' and all(marker in program for marker in (
+                         b'nm-gpubench', b'MTLCreateSystemDefaultDevice', b'result=%s pixels=256 wrong=%u',
+                         b'pass_fusion_plain_1k', b'fetch_blend_order')),
+                     fields.get('probe') or 'missing'))
+        return rows
     declared = info.get('NX769JProbe') if isinstance(info, dict) else None
     markers = {b'MTLBLIT:', b'MTLAIR:', b'MTLXPROC:', b'MTLSTREAM:', b'MTLQC:', b'MTLTEST:'}
     found = {tag for tag in markers if tag in by_name.get('bin/mtltest', b'')}

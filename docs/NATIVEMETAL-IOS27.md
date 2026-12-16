@@ -68,7 +68,7 @@ The packer checks the bundle plist and probe entitlements, then writes:
 Run 13 uses trust bundle
 `6e27f116b07a2e9a3f740fffa5902ab0c39f8b85b5a2846d83816aac220e002d`
 and a system-client addon. The profile retains earlier hashes for reproducible
-historical candidates. Use `--system-clients` to admit the named system renderers
+historical candidates. Use `--system-clients` to write the service-scoped `*` client policy used by Sheng
 and the opt-in `@ios-apps` selector. The current application follow-up can add
 `--open-settings` after the original GPU tests. Default packaging leaves this
 launch test disabled.

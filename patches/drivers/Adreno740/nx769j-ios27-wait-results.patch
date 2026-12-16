@@ -1,0 +1,32 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -549,6 +549,16 @@
+ /* Fence waits as the callers see them (int-147; method 6's own statistics count every poll): [0] waits, [1] us waited in total, [2] pauses
+  * taken outside the connection lock, [3] the longest wait in us, [4] polls answered without the lock. */
+ extern "C" {volatile uint64_t native_adreno_wait_outer[5];}
++/* Count final API results separately from zero-deadline polls in the core. */
++extern "C" {volatile uint32_t nx769j_adreno_wait_outcome[5];}
++static unsigned nx769j_note_wait_result(IOReturn status,uint64_t timeout_us,uint64_t waited)
++{
++    const unsigned result=status==kIOReturnSuccess?1:
++        status==kIOReturnTimeout?(timeout_us==0?2:waited>=timeout_us?3:4):4;
++    __atomic_add_fetch(&nx769j_adreno_wait_outcome[0],1u,__ATOMIC_RELAXED);
++    __atomic_add_fetch(&nx769j_adreno_wait_outcome[result],1u,__ATOMIC_RELAXED);
++    return result;
++}
+ static void lockTimed(uint64_t *clock)
+ {
+     if(!clock) {IOLockLock(g.lock);return;}
+@@ -633,6 +643,12 @@
+                 break;
+             }
+         }
++        const unsigned outcome=nx769j_note_wait_result(status,timeout_us,waited);
++        if(outcome>=3 && nx769j_adreno_wait_outcome[outcome]<=8) {
++            char who[20]={};proc_selfname(who,sizeof who);
++            printf("NX769J GPU wait error owner=%s fence=%llu budget_us=%llu waited_us=%llu status=%08x\n",
++                who,poll.fence,timeout_us,waited,unsigned(status));
++        }
+         native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
+         if(waited>native_adreno_wait_outer[3])native_adreno_wait_outer[3]=waited;
+     } else {

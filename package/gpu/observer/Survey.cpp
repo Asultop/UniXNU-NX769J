@@ -113,6 +113,19 @@ void surveyOwnership(Windows &windows, const ggp_report &s) {
     printf("NX769J GPU SMMU scan=%u reads=%u last=%x valid=%x nonfault=%x sid5=%x active=%x slot=%u cb=%u mapped=0\n",
            unsigned(status), report.reads, report.last, report.valid, report.nonfault,
            report.matches, report.active, report.slot, report.bank);
+    if (report.retainedSmr || report.retainedCb) {
+        printf("NX769J GPU SMMU retained smr=%x all=%x any=%x cb=%x all=%x any=%x mapped=0\n",
+               report.retainedSmr, report.smrAll, report.smrAny,
+               report.retainedCb, report.cbAll, report.cbAny);
+        // Preserve individual CB2..21 values from the existing two walks.
+        // Aggregates alone cannot show which disabled controls vary at boot.
+        static_assert(own::Banks == 22, "expected twenty non-graphics contexts");
+        for (unsigned i = 0; i < own::Banks - 2; i += 4) {
+            const auto *v = report.controls + i;
+            printf("NX769J GPU SMMU controls first=%u values=%x,%x,%x,%x mapped=0\n",
+                   i + 2, v[0], v[1], v[2], v[3]);
+        }
+    }
 }
 
 // Compare with the ARC resources common to both stock AOP images. An ARC

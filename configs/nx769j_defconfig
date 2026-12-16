@@ -3,7 +3,7 @@
 # and 0, a quoted string or a number is passed through, {tree} is the build tree.
 #
 # Configuration fragments apply first in this order:
-#   arch:configs/common.config  soc:configs/sm8550.config  os:configs/ios.config
+#   arch:configs/common.config  soc:configs/sm8650.config  os:configs/ios.config
 # and this file is applied last, so a value set here replaces the inherited one.
 
 # Supplied by arch:configs/common.config and repeated for readability:
@@ -47,11 +47,11 @@ CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/io-storage-family/lib
 # CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set
 # CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
 
-# soc:configs/sm8550.config sets CONFIG_XNU_NATIVE_ADRENO=y. The SM8550 GPU
-# stack targets Adreno 740; NX769J has Adreno 750 (qcom,adreno-43051401 with
-# qcom,adreno-gmu-750.1) and has no qualified driver, so the native GPU path is
-# off until one is selected.
-CONFIG_XNU_NATIVE_ADRENO=n
+# soc:configs/sm8650.config sets CONFIG_XNU_NATIVE_ADRENO=y. NX769J has Adreno
+# 750 (qcom,adreno-43051401 with qcom,adreno-gmu-750.1) and no qualified driver
+# is selected yet, so the device defconfig, applied last, turns the native GPU
+# path off.
+# CONFIG_XNU_NATIVE_ADRENO is not set
 
 # Not a QEMU board. The ArmVirtPlatform expert would claim the platform.
 # CONFIG_XNU_ARMVIRT_PLATFORM is not set

@@ -389,7 +389,33 @@ jobs. The panel showed a predominantly white Settings surface and white widget
 cards, so this run establishes the remaining rendering boundary rather than a
 Settings completion.
 
-A later wildcard experiment (`83adbe64`) was rejected: it reached an early
-`vm_pageout_page_queue` data abort, then recovered through CDC-EDL. The
-wildcard all-client grant is not a valid NX769J configuration. Preserve the
-capture and use the app-path grant only; do not repeat the wildcard experiment.
+A later wildcard experiment (`83adbe64`) reached an early
+`vm_pageout_page_queue` data abort and recovered through CDC-EDL. That image
+did not carry Sheng's explicit wildcard branch or the connect-mapping grant.
+The correct design remains service-scoped: only the accelerator's
+`NativeSandboxGrantProcess` value is honored, and the mapping grant is limited
+to `AGXDeviceUserClient`. Do not introduce an unconditional all-client
+carveout.
+
+
+## Sheng-aligned admission correction after run 17
+
+The device log contains repeated `Sandbox: ... deny(1) iokit-open-user-client
+AGXDeviceUserClient` messages for widget extensions. The earlier `"*"` value was
+not sufficient because the NX769J XNU patch did not yet port Sheng's explicit
+wildcard branch. The accelerator property only selects the grant for this
+service; it is not a system-wide sandbox change.
+
+The local XNU grant now follows Sheng's implementation. It returns success
+when `NativeSandboxGrantProcess` is exactly `"*"`, and it adds the
+`native_kobj_map_grant` path for selectors 2863 and 2864, limited to the
+`AGXDeviceUserClient` class. `GpuPublish.cpp` restores the service-scoped `"*"`
+property, adds Sheng's `IOGLBundleName`, and attaches to
+`native_adreno_published_service()` when that weak export exists, falling back
+to the platform service. The A750 chip, GMEM, UCHE and UBWC facts come from
+`drivers/Unixnu-sm8650-common/kits/Sm8650Platform/Sm8650Gpu.h`; the board keeps
+its rails, firmware, display geometry and client policy. Host checks cover the
+wildcard branch, connect-map grant, shared A750 facts and the accelerator
+properties. Hardware proof still requires a new boot that records widget and
+app opens, non-zero GPU jobs, Settings and widget pixels, then returns through
+CDC-EDL.

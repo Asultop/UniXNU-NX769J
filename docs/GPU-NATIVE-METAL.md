@@ -40,7 +40,7 @@ translation units ([GpuPower.cpp](package/gpu/GpuPower.cpp#L1-L21),
 OPP/BCM tables, sheng's HFI vote builder ([ShengGmuVotes.c](package/gpu/ShengGmuVotes.c)), and the
 catalog sources compiled by path: Adreno740's sixteen files listed in
 [nx769j-adreno-inputs.json](scripts/data/nx769j-adreno-inputs.json#L46-L63), AdrenoFirmware,
-ArmSmmu4K, AdrenoPM4 and Sm8550Platform (`ShengGmu.c`, `ShengGmuCommandDb.c`). The recorded build
+ArmSmmu4K, AdrenoPM4 and Sm8650Platform (`ShengGmu.c`, `ShengGmuCommandDb.c`). The recorded build
 audited 37 arm64 objects against the iOS 16.5 target and produced a 2 630 024-byte archive.
 
 `nx769j-gpu=<mode>` selects the last stage that runs; the table is in
@@ -80,11 +80,11 @@ call and one `PE_parse_boot_argn`: no MMIO, no thread. The 15 s heartbeat calls
 
 ### 1.3 What is gated off
 
-- [nx769j_defconfig](configs/nx769j_defconfig#L50-L54) sets `CONFIG_XNU_NATIVE_ADRENO=n`, overriding
-  the y that `soc:configs/sm8550.config` sets, so the catalog GPU driver does not probe.
+- [nx769j_defconfig](configs/nx769j_defconfig#L50-L55) disables `CONFIG_XNU_NATIVE_ADRENO`, overriding
+  the y that `soc:configs/sm8650.config` sets, so the catalog GPU driver does not probe.
 - `&gpu`, `&gmu` and `&gpu_smmu` stay disabled in `dts/nx769j.dts`; `package/gpu` maps the windows
   itself ([GpuPowerBoard.h](package/gpu/GpuPowerBoard.h#L16-L27)).
-- No `Adreno740`, `AdrenoFirmware`, `ArmSmmu4K`, `AdrenoPM4` or `Sm8550Platform` component is
+- No `Adreno740`, `AdrenoFirmware`, `ArmSmmu4K`, `AdrenoPM4` or `Sm8650Platform` component is
   selected ([board.toml](board.toml#L34-L60)); those sources are compiled by path from a private copy of
   Adreno740 at `c6cb924f` with [patches/drivers/Adreno740](patches/drivers/Adreno740) applied to the copy.
 - `AdrenoMetal` is not selected: the catalog frontend targets the iPadOS 17 GPU ABI and this profile is
@@ -913,8 +913,8 @@ not exist unless this kernel defines them. [GpuPublish.cpp](package/gpu/GpuPubli
 - a subclass **named** `AGXAccelerator`, the name Apple's sandbox profiles accept, whose
   `newUserClient` forwards to `native_adreno_new_user_client()` for every type;
 - the properties `MetalPluginName = NativeAdrenoMetal`, `MetalPluginClassName = NativeAdrenoMetalDevice`
-  and `NativeSandboxGrantProcess = "*"`;
-- attachment to `IOService::getPlatform()` followed by `registerService()`.
+  and `NativeSandboxGrantProcess = "*"`, which the ordered XNU patch expands only for this accelerator service;
+- attachment to the published NativeAdreno service when available, otherwise `IOService::getPlatform()`, followed by `registerService()`.
 
 Three things outside that file complete the surface.
 [zzw-native-adreno-sandbox-grant.patch](patches/xnu/zzw-native-adreno-sandbox-grant.patch) turns the

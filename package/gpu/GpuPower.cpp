@@ -48,7 +48,7 @@ void nx769j_gpu_report(void);
 
 namespace {
 constexpr unsigned kLines = 40, kWidth = 168, kMaxMode = 11;
-char gLines[kLines][kWidth];
+char (*gLines)[kWidth];
 unsigned gCount, gMode;
 unsigned gVerified;   // line index of the last mode 9 line once the GPU wrote memory; nx769j-quiet=1 prints from there
 volatile unsigned gStage;   // last stage started, printed by the heartbeat
@@ -226,7 +226,7 @@ bool gmuPrerequisites(unsigned &parse, unsigned &build)
 	stage(0x51);
 	gpb_read_gmu_clocks(&gIo, &scratch, &gClocks);
 	clockLine("clocks", gClocks);
-	if (gMode >= 6 && gClocks.done) {
+	if (gMode >= 6 && gClocks.done && !scratch.io_error) {
 		stage(0x61);
 		gpb_gmu_clocks_on(&gIo, &scratch, &gClocks, &gClockOn);
 		const gpb_gmu_clock_on &o = gClockOn;
@@ -483,6 +483,14 @@ void worker(void *, wait_result_t)
 	}
 	stage(nx769j_gpu::publish() ? 0xfc : 0xfb);
 }
+
+void gpuHeartbeat(void *, wait_result_t)
+{
+	for (;;) {
+		IOSleep(5000);
+		nx769j_gpu_report();
+	}
+}
 } // namespace
 
 // Accessors for GpuCommand.cpp, valid after a successful cold start (stage 7).
@@ -539,9 +547,21 @@ nx769j_gpu_start(void)
 	if (gMode > kMaxMode) {
 		gMode = kMaxMode;
 	}
+	// Keep diagnostic storage outside the bounded prelinked __DATA window.
+	// The worker and heartbeat retain these rows for the entire boot.
+	gLines = static_cast<char (*)[kWidth]>(IOMallocZero(kLines * kWidth));
+	if (!gLines) {
+		printf("NX769J GPU log allocation failed\n");
+		gMode = 0;
+		return;
+	}
 	thread_t thread;
 	if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	}
+	thread_t report;
+	if (kernel_thread_start(gpuHeartbeat, nullptr, &report) == KERN_SUCCESS) {
+		thread_deallocate(report);
 	}
 }
 

@@ -13,7 +13,7 @@ Generated, as sheng's prepare-sheng-gmu.py and prepare-sheng-gmu-votes.py do for
   ShengGmuCommandDbSource.h   the cmd-db reservation
   NX769JGpuFirmware.c         the three firmware images as const arrays
 
-Compiled with the kernel's own compile records: Sm8550Platform (ShengGmu.c, ShengGmuCommandDb.c), package/gpu
+Compiled with the kernel's own compile records: Sm8650Platform (ShengGmu.c, ShengGmuCommandDb.c), package/gpu
 (ShengGmuVotes.c, GpuPower.cpp, GpuCommand.cpp, GpuPublish.cpp), AdrenoFirmware, ArmSmmu4K, AdrenoPM4 and the Adreno740 driver sources the
 bring-up uses. Adreno740 is copied to build/nx769j-gpu/adreno740 first and patches/drivers/Adreno740/*.patch applied there,
 so the catalog checkout stays unchanged.
@@ -36,7 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from kernel_target import TRIPLE, check_object  # noqa: E402
+from kernel_target import IOS_VERSION, TRIPLE, check_object  # noqa: E402
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
 UNIXNU = Path(os.path.realpath(ROOT / 'components.toml')).parent
@@ -282,6 +282,8 @@ def compile_command(record, source, destination, includes, cxx):
              '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-unused-but-set-variable',
              '-Wno-implicit-fallthrough', '-Wno-shadow', '-Wno-unused-private-field', '-Wno-vla-cxx-extension']
     flags = ['-Wall', '-Werror', *quiet, '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+    if IOS_VERSION == '27.0':
+        flags += ['-DNX769J_GPU_WAIT_RESULTS=1']
     for include in includes:
         flags += ['-I', str(include)]
     return command + flags
@@ -294,14 +296,14 @@ def main():
     records = votes_source()
     firmware_source()
     OUT.mkdir(parents=True, exist_ok=True)
-    feed_pin = tomllib.loads((DEVICE / 'unixnu.lock').read_text())['source']['sm8550']['commit']
+    feed_pin = tomllib.loads((DEVICE / 'unixnu.lock').read_text())['source']['sm8650']['commit']
     feed_dirs = (ROOT.parents[3] / 'feeds', UNIXNU / 'out/feeds')
-    feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8550-common-*'))
+    feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8650-common-*'))
     soc = next((path for path in feeds if subprocess.check_output(
         ['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip() == feed_pin), None)
     if soc is None:
-        raise SystemExit(f'Missing UniXNU-sm8550-common feed at {feed_pin}')
-    platform = soc / 'kits/Sm8550Platform'
+        raise SystemExit(f'Missing UniXNU-sm8650-common feed at {feed_pin}')
+    platform = soc / 'kits/Sm8650Platform'
     kits = UNIXNU / 'kits'
     adreno = OUT / 'adreno740'
     shutil.rmtree(adreno, ignore_errors=True)
@@ -313,6 +315,12 @@ def main():
     with tarfile.open(fileobj=io.BytesIO(archived.stdout)) as archive:
         archive.extractall(adreno, filter='data')
     for patch in sorted((DEVICE / 'patches/drivers/Adreno740').glob('*.patch')):
+        # XNU 12377 (iOS 27) already declares task_get_gpu_role and the PRIO_DARWIN_GPU_*
+        # values. The 8796 fallback would then be a conflicting static declaration.
+        if patch.name == 'ios16-no-gpu-role.patch' and IOS_VERSION == '27.0':
+            continue
+        if patch.name in ('nx769j-ios27-system-acquire.patch', 'nx769j-ios27-wait-results.patch') and IOS_VERSION != '27.0':
+            continue
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
     includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', kits / 'ArmSmmu4K', kits / 'AdrenoPM4', adreno]
     sources = [platform / 'ShengGmu.c', platform / 'ShengGmuCommandDb.c', PACKAGE / 'ShengGmuVotes.c', GEN / 'NX769JGpuFirmware.c']
@@ -338,9 +346,21 @@ def main():
         objects.append(destination)
     if failures:
         raise SystemExit('\n'.join(failures))
+    parts = OUT / 'libNX769JGpu.parts.a'
+    parts.unlink(missing_ok=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', parts, *objects], check=True)
+    # Keep all GPU state in permanent mappings. XNU protects and later frees
+    # __KLDDATA. A separate writable pointer-table section avoids exhausting
+    # D94AP's __DATA_CONST hole while preserving relocations and vtable lifetime.
+    # Runtime-only board buffers are heap allocated to leave room in __DATA.
+    combined = OUT / 'NX769JGpu.combined.o'
+    combined.unlink(missing_ok=True)
+    subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', IOS_VERSION, IOS_VERSION,
+                    '-all_load', '-rename_section', '__DATA', '__const', '__DATA', '__gpu_const',
+                    '-o', str(combined), str(parts)], check=True)
     archive = OUT / 'libNX769JGpu.a'
     archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, str(combined)], check=True)
     (OUT / 'gpu-build.json').write_text(json.dumps({
         'chip_id': hex(CHIP_ID), 'gmu_fw_chip_id': hex(fw_chip), 'gpu_opps': records['gpu'], 'gmu_opps': records['gmu'],
         'objects': [o.name for o in objects], 'target': TRIPLE}, indent=2) + '\n')

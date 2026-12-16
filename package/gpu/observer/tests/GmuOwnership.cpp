@@ -63,6 +63,26 @@ int main() {
     assert(run() == Status::Read && r.reads == 70);
     data.control[21] = 0; data.control[2] = 0x1000; data.smr[0] = 1;
     assert(run() == Status::Idle && r.slot == 1 && r.bank == 3);
+    assert(r.retainedSmr == 1 && r.retainedCb == 4);
+    // RAM47: Busy with no valid stream, nonfault route or enabled bank.
+    // Distinguish exhausted stream slots from retained disabled banks.
     for (auto &v : data.control) v = 2;
+    data.control[0] = data.control[1] = 0x100;
     assert(run() == Status::Busy && r.slot == None && r.bank == None);
+    assert(!r.valid && !r.nonfault && !r.active && r.retainedCb == 0x3ffffc);
+    assert(r.cbAll == 2 && r.cbAny == 2 && r.smrAll == 0 && r.smrAny == 1);
+    for (unsigned i = 2; i < Banks; ++i) data.control[i] = 0x2102 | (i << 16);
+    assert(run() == Status::Busy && r.reads == 140 && r.bank == None);
+    for (unsigned i = 2; i < Banks; ++i) assert(r.controls[i-2] == data.control[i]);
+    for (auto &v : data.control) v = 2;
+    data.control[2] = 0;
+    for (auto &v : data.smr) v = 4;
+    data.smr[23] = 6;
+    assert(run() == Status::Busy && r.slot == None && r.bank == None);
+    assert(r.retainedSmr == 0xffffff && r.smrAll == 4 && r.smrAny == 6);
+    assert(r.retainedCb == 0x3ffff8 && !r.cbAll && r.cbAny == 2);
+    change = 140;
+    assert(run() == Status::Changed && !r.retainedSmr && !r.retainedCb);
+    for (auto value : r.controls) assert(!value);
+    assert(!r.smrAny && !r.smrAll && !r.cbAny && !r.cbAll);
 }

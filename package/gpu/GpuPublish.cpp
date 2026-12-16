@@ -32,6 +32,7 @@ extern "C" {
 #include "NativeAdrenoVm.h"
 #include "GpuBridge.h"
 #include "GpuJobOwners.h"
+#include "Sm8650Gpu.h"
 
 extern "C" void proc_selfname(char *, int);
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit *submit, NativeAdrenoRing *ring,
@@ -39,6 +40,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit
     uint32_t input_bits, uint32_t output_bits);
 extern "C" IOReturn native_adreno_new_user_client(IOService *, task_t, void *, UInt32, OSDictionary *, IOUserClient **,
     unsigned);
+extern "C" IOService *native_adreno_published_service() __attribute__((weak));
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed);
 extern "C" volatile uint32_t native_adreno_cp_aperture[4];
 extern "C" volatile uint32_t native_adreno_cp_check[6];
@@ -48,6 +50,10 @@ extern "C" volatile uint32_t native_adreno_io_coherent, native_adreno_diag;
 extern "C" volatile uint32_t native_adreno_coherence[8], native_adreno_wc_audit[6];
 extern "C" volatile uint32_t native_adreno_wc_distrusted;
 extern "C" volatile uint32_t native_adreno_fence_wait[8], native_adreno_submit_ibs[4];
+#if NX769J_GPU_WAIT_RESULTS
+extern "C" volatile uint32_t nx769j_adreno_wait_outcome[5];
+extern "C" volatile uint64_t native_adreno_wait_outer[5];
+#endif
 extern "C" volatile uint64_t native_adreno_maint_phase[8][2];
 
 // Apple's base of every GPU accelerator, as iOS 16's Metal discovery matches it. Empty: Metal only reads its properties
@@ -72,7 +78,7 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES);
 namespace {
 unsigned callerIndex()
 {
-	char name[20]{};
+	char name[64]{};
 	proc_selfname(name, sizeof(name));
 	return nx769j_gpu::GpuJobOwners::classify(name);
 }
@@ -132,10 +138,12 @@ void say(const char *fmt, ...)
 	report(text);
 }
 
-NativeAdrenoSubmit gSubmit;
+NativeAdrenoSubmit *gSubmit;
 NativeAdrenoTimer gTimer;
 NativeAdrenoRingClock gClock;
-NativeAdrenoAbiDeviceInfo gInfo = {0x43051401u, 3u << 20, 0x1000000ull, 0x1fffffffff000ull, GpuClientVaStart, 0, 16, 6, 1, 4,
+NativeAdrenoAbiDeviceInfo gInfo = {Sm8650GpuChipId, Sm8650GpuGmemBytes, SM8650_GPU_GMEM_BASE,
+                                   SM8650_GPU_UCHE_TRAP_BASE, GpuClientVaStart, 0, Sm8650GpuUbwcHighestBankBit,
+                                   Sm8650GpuUbwcSwizzle, Sm8650GpuUbwcMacrotileMode, Sm8650GpuUbwcVersion,
                                    NativeAdrenoDeviceClientIova, 0};
 
 int timerRead(void *, uint32_t reg, uint32_t *value) { return gpuRead32(nullptr, reg, value); }
@@ -143,8 +151,8 @@ const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
 
 // Run before IOService publication. No user connection or process page table is involved.
 // Retain the client and all of its mappings on an uncertain submit or fence timeout.
-NativeAdrenoUserClient gProbe;
-NativeAdrenoAbiSubmit gProbeRequest;   // too large for the worker stack
+NativeAdrenoUserClient *gProbe;
+NativeAdrenoAbiSubmit *gProbeRequest;   // allocated only for the optional IB probe
 
 constexpr unsigned kSide = 16, kPixels = kSide * kSide;
 constexpr unsigned kOutput = 512, kIbWords = 3 + kPixels;
@@ -166,17 +174,17 @@ bool probeTransfer(NativeAdrenoRing *ring, unsigned pass)
 		    (unsigned long long)bo.handle, (unsigned long long)submitted.fence, ring->completedFence());
 		return false;
 	};
-	IOReturn status = gProbe.allocBo(&alloc, &bo);
+	IOReturn status = gProbe->allocBo(&alloc, &bo);
 	if (status) return failed("allocate", status);
 	NativeAdrenoAbiBoMap map{bo.handle, GpuClientVaStart, 3, 0, 2, 0};
 	NativeAdrenoAbiBoMapReply mapped{};
-	status = gProbe.mapBo(&map, &mapped);
+	status = gProbe->mapBo(&map, &mapped);
 	if (status || mapped.iova != map.iova) return failed("GPU map", status ? status : kIOReturnBadArgument);
 	NativeAdrenoAbiBoCpuMap cpu{bo.handle};
 	NativeAdrenoAbiBoCpuMapReply view{};
-	status = gProbe.cpuMap(&cpu, &view);
+	status = gProbe->cpuMap(&cpu, &view);
 	if (status) return failed("CPU map", status);
-	NativeAdrenoMemory *memory = gProbe.memoryForToken(view.token);
+	NativeAdrenoMemory *memory = gProbe->memoryForToken(view.token);
 	if (!memory || !memory->mapping() || view.bytes != GpuPageBytes || memory->bytes() != view.bytes) {
 		return failed("CPU view", kIOReturnBadArgument);
 	}
@@ -193,13 +201,13 @@ bool probeTransfer(NativeAdrenoRing *ring, unsigned pass)
 	status = memory->publishForDevice(0, view.bytes, true);
 	if (status) return failed("publish", status);
 
-	gProbeRequest.buffer_count = 1;
-	gProbeRequest.buffers[0] = {bo.handle, mapped.iova, kIbWords * sizeof(uint32_t)};
+	gProbeRequest->buffer_count = 1;
+	gProbeRequest->buffers[0] = {bo.handle, mapped.iova, kIbWords * sizeof(uint32_t)};
 	const uint32_t previous = ring->lastSubmitted();
-	status = gProbe.submit(&gProbeRequest, &submitted, &gClock);
+	status = gProbe->submit(gProbeRequest, &submitted, &gClock);
 	if (status || submitted.fence != uint64_t(previous) + 1) return failed("submit", status ? status : kIOReturnIOError);
 	NativeAdrenoAbiWaitFence wait{submitted.fence, 200000000};
-	status = gProbe.waitFence(&wait, &gClock);
+	status = gProbe->waitFence(&wait, &gClock);
 	if (status || ring->completedFence() != submitted.fence) return failed("wait", status ? status : kIOReturnIOError);
 	status = memory->acquireDeviceWrites(0, view.bytes);
 	if (status) return failed("acquire", status);
@@ -220,10 +228,10 @@ bool probeTransfer(NativeAdrenoRing *ring, unsigned pass)
 	say("ib %u fence %u seen %u correct %u untouched %u wrong %u guard_changed %u", pass,
 	    unsigned(submitted.fence), ring->completedFence(), correct, untouched, wrong, guard);
 	NativeAdrenoAbiBoCpuUnmap unmap{bo.handle, view.token, 0};
-	status = gProbe.cpuUnmap(&unmap);
+	status = gProbe->cpuUnmap(&unmap);
 	if (status) return failed("CPU unmap", status);
 	NativeAdrenoAbiBoFree release{bo.handle};
-	status = gProbe.freeBo(&release);
+	status = gProbe->freeBo(&release);
 	if (status) return failed("free", status);
 	return correct == kPixels && guard == 0;
 }
@@ -231,16 +239,19 @@ bool probeTransfer(NativeAdrenoRing *ring, unsigned pass)
 bool probeClient(NativeAdrenoVm *vm, NativeAdrenoRing *ring, unsigned ias)
 {
 	progress(0xc3);
-	IOReturn status = gProbe.open(NativeAdrenoAbiVersion, vm, &gSubmit, ring, ias, 40);
-	if (!status) status = gProbe.setScope(0, GpuClientVaStart, GpuPageBytes);
+	gProbe = new NativeAdrenoUserClient;
+	gProbeRequest = static_cast<NativeAdrenoAbiSubmit *>(IOMallocZero(sizeof(*gProbeRequest)));
+	if (!gProbe || !gProbeRequest) return false;
+	IOReturn status = gProbe->open(NativeAdrenoAbiVersion, vm, gSubmit, ring, ias, 40);
+	if (!status) status = gProbe->setScope(0, GpuClientVaStart, GpuPageBytes);
 	say("ib kernel client: open/scope %x ABI %u", unsigned(status), unsigned(NativeAdrenoAbiVersion));
 	if (status) return false;
 	for (unsigned pass = 1; pass <= 2; pass++) {
 		progress(0xc3 + pass);
 		if (!probeTransfer(ring, pass)) return false;
 	}
-	status = gProbe.close();
-	say("ib kernel client: close %x live %u", unsigned(status), unsigned(gProbe.liveObjects()));
+	status = gProbe->close();
+	say("ib kernel client: close %x live %u", unsigned(status), unsigned(gProbe->liveObjects()));
 	return status == kIOReturnSuccess;
 }
 } // namespace
@@ -265,7 +276,14 @@ publish()
 	native_adreno_wc_enabled = wc == 1;
 	native_adreno_diag = diag == 1;
 	say("cache policy: native BO write-combine %u", unsigned(native_adreno_wc_enabled));
-	const IOReturn attached = gSubmit.attach(vm, ring);
+	// The submitter lives until reset. Allocate after IOKit startup so its
+	// buffers do not consume the fixed D94AP prelink data window.
+	gSubmit = new NativeAdrenoSubmit;
+	if (!gSubmit) {
+		say("publish: submit allocation failed");
+		return false;
+	}
+	const IOReturn attached = gSubmit->attach(vm, ring);
 	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
 	const unsigned ias = NativeAdrenoGpuContextInputBits();
 	gInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
@@ -278,7 +296,7 @@ publish()
 	}
 	progress(0xc1);
 	const IOReturn published = attached ? attached :
-	    native_adreno_publish(vm, &gSubmit, ring, &gClock, timer ? nullptr : &gTimer, &gInfo, ias, 40);
+	    native_adreno_publish(vm, gSubmit, ring, &gClock, timer ? nullptr : &gTimer, &gInfo, ias, 40);
 	say("publish: submit %x timer %x ias %u va %llx -> %x", unsigned(attached), unsigned(timer), ias,
 	    (unsigned long long)gInfo.va_size, unsigned(published));
 	if (published) {
@@ -294,8 +312,12 @@ publish()
 	// mount. Publication and driver creation precede the final IOKit open result.
 	accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
 	accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+	// Sheng's service-scoped wildcard is expanded by the ordered XNU patch. It grants only opens on this accelerator.
 	accelerator->setProperty("NativeSandboxGrantProcess", "*");
-	if (!accelerator->attach(IOService::getPlatform())) {
+	accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+	IOService *attach_parent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
+	if (!attach_parent) attach_parent = IOService::getPlatform();
+	if (!accelerator->attach(attach_parent)) {
 		accelerator->release();
 		say("accelerator: attach failed");
 		return false;
@@ -409,6 +431,14 @@ publishReport()
 	    unsigned(native_adreno_fence_wait[6]), unsigned(native_adreno_fence_wait[7]));
 	printf("NX769J GPU submits calls %u IBs %u max %u over16 %u\n",
 	    native_adreno_submit_ibs[0], native_adreno_submit_ibs[1], native_adreno_submit_ibs[2], native_adreno_submit_ibs[3]);
+#if NX769J_GPU_WAIT_RESULTS
+	printf("NX769J GPU wait results calls %u completed %u pending %u expired %u failed %u\n",
+	    nx769j_adreno_wait_outcome[0], nx769j_adreno_wait_outcome[1], nx769j_adreno_wait_outcome[2],
+	    nx769j_adreno_wait_outcome[3], nx769j_adreno_wait_outcome[4]);
+	printf("NX769J GPU wait timing calls %llu total_us %llu polls %llu max_us %llu unlocked %llu\n",
+	    native_adreno_wait_outer[0], native_adreno_wait_outer[1], native_adreno_wait_outer[2],
+	    native_adreno_wait_outer[3], native_adreno_wait_outer[4]);
+#endif
 	reportFirstStall();
 }
 } // namespace nx769j_gpu

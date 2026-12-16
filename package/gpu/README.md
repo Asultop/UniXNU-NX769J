@@ -1,5 +1,10 @@
 # GPU
 
+The current [24A446 NativeMetal record](../../docs/NATIVEMETAL-IOS27-USERLAND.md)
+contains the active hardware results. The sections below also preserve earlier
+bring-up modes. Run 13 executes real backboardd GPU jobs and presents Home Screen
+frames. Full application and widget behavior remains in progress.
+
 ## 24A446 inherited clocks
 
 `nx769j-gpu-ro=1` selects a single read-only survey after all seven XNU
@@ -101,6 +106,18 @@ passes agreed and the cold paths were idle. Values 1 through 5 indicate
 geometry, read, change, busy and lost prerequisites. Slot or CB 255 means
 no candidate. A candidate gives no authority to change the live routing.
 
+On a stable inactive scan, `SMMU retained` reports nonzero invalid SMRs
+and disabled SCTLRs in CB2 through CB21. Each mask uses hardware indices.
+`all` and `any` are the bitwise AND and OR across the respective full set,
+including zero entries. A uniform nonzero value still blocks selection.
+This uses the same 140 reads and does not change the ownership policy.
+
+A retained snapshot includes five `SMMU controls` rows. Each lists four
+SCTLR values starting at `first` in hardware order. The milestone reader
+checks all five rows against the scan and summary. Compare by bank across
+boots. A change in a disabled control does not identify its owner or give
+the GMU permission to map it.
+
 Compare the [stock allocation order](../../docs/official-gmu-smmu.md)
 and [UEFI modules](../../docs/official-uefi-comparison.md). Keep CB0 and
 CB1 for graphics. A masked match can already include SID 5.
@@ -159,7 +176,7 @@ and Metal presentation each need separate tests.
 - Generates the GMU registers, the RSC/PDC setup, the OPP and BCM tables and the firmware arrays from
   `.cache/adreno-source` (Linux v6.16) and `.cache/gpu-firmware` (stock vendor/firmware). Both are pinned in
   `scripts/data/nx769j-adreno-inputs.json` and not committed.
-- Compiles the needed Adreno740, AdrenoFirmware, ArmSmmu4K, AdrenoPM4 and Sm8550Platform sources from the UniXNU catalog.
+- Compiles the needed Adreno740, AdrenoFirmware, ArmSmmu4K, AdrenoPM4 and Sm8650Platform sources from the UniXNU-sm8650-common SoC feed and the UniXNU catalog.
   Adreno740 is copied to `build/nx769j-gpu/adreno740` first and `patches/drivers/Adreno740/*.patch` applied to the copy.
   `gen70900-sqe-size.patch` raises `GpuSqeBytes` to 0x16000: the A750 SQE is 85360 bytes and A740's buffer holds 77824.
 
@@ -596,7 +613,7 @@ python3 scripts/make-nx769j-gpu-addon.py "$TRUST_IN" system.addon system.trustca
 python3 scripts/nx769j-metal-addon-manifest.py --addon system.addon --require-compositor
 ```
 
-`--system-clients` selects `vktest,mtltest,backboardd,SpringBoard`.
+`--system-clients` selects the Sheng service-scoped `*` policy for NativeMetal V2 clients.
 It is mutually exclusive with `--clients` and `--vktest-only`. The default
 remains `vktest,mtltest`. The checker exits nonzero for a missing file,
 malformed archive or inconsistent manifest. `--require-compositor` also

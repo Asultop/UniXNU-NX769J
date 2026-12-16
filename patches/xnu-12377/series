@@ -15,3 +15,7 @@ nx769j-surface-memory.patch
 nx769j-desktop.patch
 nx769j-ios27-runtime.patch
 nx769j-power-trace.patch
+nx769j-gpu-addon-sheng.patch
+nx769j-gpu-hooks.patch
+nx769j-exec-swap-ios27.patch
+nx769j-gpu-app-grants.patch

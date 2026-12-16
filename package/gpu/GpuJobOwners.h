@@ -8,14 +8,20 @@ namespace nx769j_gpu {
 // Keep repeated probe invocations from displacing the compositor counters.
 class GpuJobOwners {
 public:
-    enum : uint8_t { Backboardd, SpringBoard, VkTest, MtlTest, Count };
+    enum : uint8_t {
+        Backboardd, SpringBoard, Preferences, WidgetDefault, WidgetHome, Weather, WeatherWidget,
+        CalendarWidget, VkTest, MtlTest, Count
+    };
     enum Stage { Submitted, Retired, Dropped, StageCount };
     struct Sample { uint32_t count, pid, fence; };
 
     static const char *name(unsigned owner)
     {
-        static constexpr const char *names[] = {"backboardd", "SpringBoard", "vktest", "mtltest"};
-        return names[owner];
+        static constexpr const char *names[] = {
+            "backboardd", "SpringBoard", "Preferences", "WidgetRenderer_Default",
+            "WidgetRenderer_Home", "Weather", "WeatherWidget", "CalendarWidget", "vktest", "mtltest"
+        };
+        return owner < Count ? names[owner] : "unknown";
     }
 
     static uint8_t classify(const char *process)

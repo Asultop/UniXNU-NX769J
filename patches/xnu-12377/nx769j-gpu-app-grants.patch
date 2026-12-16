@@ -1,0 +1,136 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -46,6 +46,8 @@
+ #include <libkern/OSDebug.h>
+ #include <DriverKit/OSAction.h>
+ #include <sys/proc.h>
++#include <sys/vnode.h>
++#include <libkern/libkern.h>
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
+ #include <sys/code_signing.h>
+@@ -4101,7 +4103,7 @@
+ }
+ 
+ 
+-static bool native_sandbox_grant(IOService * service);
++static bool native_sandbox_grant(IOService * service, bool app_open = false);
+ /* Routine io_registry_entry_set_properties */
+ kern_return_t
+ is_io_registry_entry_set_properties
+@@ -4383,8 +4385,49 @@
+  * sandbox's verdict: the original profiles name no class of that driver. Nothing else is affected.
+  */
+ extern "C" void proc_selfname(char * buf, int size);
++extern "C" vnode_t proc_getexecutablevnode(proc_t);
++static bool nx769j_gpu_app_path(const char *path)
++{
++    if (!path || !*path) return false;
++    static const char *const roots[] = {
++        "/private/var/containers/Bundle/Application/",
++        "/var/containers/Bundle/Application/",
++        "/private/var/staged_system_apps/",
++        "/Applications/", "/System/Applications/",
++        "/System/Cryptexes/OS/Applications/"
++    };
++    for (const char *root : roots) {
++        size_t n = strlen(root);
++        if (strncmp(path, root, n)) continue;
++        const char *app = strnstr(path + n, ".app/", 1024 - n);
++        if (app && app > path + n && app[5]) return true;
++    }
++    return !strncmp(path, "/System/Library/", 16) &&
++        (strnstr(path, "/GPUExtension.appex/", 1024) || strnstr(path, "/WebContentExtension.appex/", 1024));
++}
++static bool nx769j_gpu_app_open(IOService *service)
++{
++    // Restrict the opt-in path policy to this accelerator and the open/filter path.
++    if (!service || !service->metaCast("AGXAccelerator")) return false;
++    vnode_t executable = proc_getexecutablevnode(current_proc());
++    if (!executable) return false;
++    char path[1024] = {};
++    int length = sizeof(path);
++    const int status = vn_getpath_fsenter(executable, path, &length);
++    vnode_put(executable);
++    return !status && length > 0 && length <= int(sizeof(path)) &&
++        memchr(path, 0, sizeof(path)) && nx769j_gpu_app_path(path);
++}
++extern "C" boolean_t
++native_adreno_connect_granted(io_object_t obj)
++{
++    IOUserClient *client = OSDynamicCast(IOUserClient, (OSObject *)obj);
++    return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
++}
+ static bool
+-native_sandbox_grant(IOService * service)
++native_sandbox_grant(IOService * service, bool app_open)
+ {
++	if (app_open && nx769j_gpu_app_open(service)) return true;
+ 	OSString * list = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
+ 	char name[17] = {};
++    if (list && list->isEqualTo("*")) return true;
+@@ -4397,6 +4439,8 @@
+ 		while (at[length] && at[length] != ',') {
+ 			++length;
+ 		}
++        if (app_open && length == 9 && !strncmp(at, "@ios-apps", 9) &&
++            nx769j_gpu_app_open(service)) return true;
+ 		/* A process name holds 16 characters, so a longer entry is compared by its first 16. */
+ 		if (length && 0 == strncmp(name, at, length < sizeof(name) - 1 ? length : sizeof(name) - 1)
+ 		    && (length >= sizeof(name) - 1 || name[length] == 0)) {
+@@ -4435,7 +4479,7 @@
+ 	}
+ 
+ #if CONFIG_MACF
+-	if (!native_sandbox_grant(service) && mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
++	if (!native_sandbox_grant(service, true) && mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -4595,7 +4639,7 @@
+ 			}
+ #if CONFIG_MACF
+ 			/* The service's grant (native_sandbox_grant) stands in for the sandbox's verdict on the render server's open. */
+-			else if (!native_sandbox_grant(service)
++			else if (!native_sandbox_grant(service, true)
+ 			    && 0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
+ 				IOLog("IOUC %s failed MACF in process %s\n",
+ 				    client->getMetaClass()->getClassName(), creatorNameCStr);
+@@ -4604,7 +4648,7 @@
+ #endif
+ 
+ 			if ((kIOReturnSuccess == res)
+-			    && !native_sandbox_grant(service)
++			    && !native_sandbox_grant(service, true)
+ 			    && gIOUCFilterCallbacks
+ 			    && gIOUCFilterCallbacks->io_filter_resolver) {
+ 				io_filter_policy_t filterPolicy;
+diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -125,6 +125,25 @@ iokit_lookup_connect_port(ipc_port_t port)
+ 	return iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);
+ }
+ 
++/* io_connect_map_memory_into_task (2863) and io_connect_unmap_memory_from_task (2864) on the native GPU driver's user client:
++ * allowed past the sandbox's kobject filter (ipc_kobject_server_internal). Any other routine or object: false. */
++extern boolean_t native_adreno_connect_granted(io_object_t obj);
++boolean_t native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++boolean_t
++native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id)
++{
++	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
++		return FALSE;
++	}
++	io_object_t obj = iokit_lookup_connect_port(port);
++	if (!obj) {
++		return FALSE;
++	}
++	boolean_t granted = native_adreno_connect_granted(obj);
++	iokit_remove_connect_reference(obj);
++	return granted;
++}
++
+ MIGEXTERN io_object_t
+ iokit_lookup_ident_port(ipc_port_t port)
+ {

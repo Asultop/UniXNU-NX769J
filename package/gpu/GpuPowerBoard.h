@@ -113,27 +113,29 @@ static inline void gpb_run(const struct gpb_io *io, unsigned mode, unsigned have
     if (!mode || !(have & (1u << GPB_WIN_GCC_GPU))) {r->gcc = (mode ? GPB_NOMAP : GPB_SKIPPED_MODE); return;}
     // Stage 1: GCC. Always safe: the same window family the touch and UFS probes already read.
     if (gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_CFG_AHB, &r->cfg_ahb)) return;
-    gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX, &r->memnoc);
-    gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_SNOC_DVM_GFX, &r->dvm);
-    if (have & (1u << GPB_WIN_GCC_VOTE)) gpb_rd(io, r, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &r->pll_vote);
+    if (gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_MEMNOC_GFX, &r->memnoc) ||
+        gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_SNOC_DVM_GFX, &r->dvm) ||
+        ((have & (1u << GPB_WIN_GCC_VOTE)) && gpb_rd(io, r, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &r->pll_vote))) return;
     r->cfg_ahb_after = r->cfg_ahb;
     if (!gpb_cfg_ahb_enabled(r->cfg_ahb) && mode >= 2) {
         // The single write Linux's gcc-sm8650 probe makes (qcom_branch_set_clk_en); mode 1 never writes.
-        if (!io->write32(io->cookie, GPB_WIN_GCC_GPU, GPB_GCC_GPU_CFG_AHB, r->cfg_ahb | GPB_CBCR_ENABLE)) {
-            r->enabled_ahb = 1;
-            gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_CFG_AHB, &r->cfg_ahb_after);
-        } else r->io_error = 1;
+        if (io->write32(io->cookie, GPB_WIN_GCC_GPU, GPB_GCC_GPU_CFG_AHB, r->cfg_ahb | GPB_CBCR_ENABLE)) {
+            r->io_error = 1;
+            return;
+        }
+        r->enabled_ahb = 1;
+        if (gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_GPU_CFG_AHB, &r->cfg_ahb_after)) return;
     }
     r->gcc = GPB_DONE;
     // Stage 2: GPUCC needs gcc_gpu_cfg_ahb_clk running.
     if (!(have & (1u << GPB_WIN_GPUCC))) r->cc = GPB_NOMAP;
     else if (!gpb_cfg_ahb_enabled(r->cfg_ahb_after)) r->cc = GPB_SKIPPED_PREREQ;
     else {
-        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &r->cx_gdscr);
-        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_GX_GDSCR, &r->gx_gdscr);
-        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, &r->cc_ahb);
-        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &r->cc_smmu);
-        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK, &r->cc_gmu);
+        if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &r->cx_gdscr) ||
+            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_GX_GDSCR, &r->gx_gdscr) ||
+            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, &r->cc_ahb) ||
+            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &r->cc_smmu) ||
+            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK, &r->cc_gmu)) return;
         r->cc = GPB_DONE;
     }
     // Mode 3 (writes, mirrors gdsc.c gdsc_enable for gpu_cc_cx_gdsc and the three clock enables Linux's adreno-smmu needs): only when
@@ -153,12 +155,19 @@ static inline void gpb_run(const struct gpb_io *io, unsigned mode, unsigned have
             }
             r->cx_hwctrl = st;
             if (!bad && gpb_gdsc_on(st)) {
-                gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &v);          // gdsc_force_mem_on, then retain_ff_on, 1 us apart
-                bad |= io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, v | GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH);
-                if (io->delay_us) io->delay_us(io->cookie, 1);
-                bad |= io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, v | GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH | GPB_GDSC_RETAIN_FF);
-                if (io->delay_us) io->delay_us(io->cookie, 1);
-                gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &r->cx_gdscr);
+                bad |= gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &v);
+                if (!bad) {
+                    // gdsc_force_mem_on, then retain_ff_on, 1 us apart
+                    bad |= io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR,
+                                       v | GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH);
+                }
+                if (!bad && io->delay_us) io->delay_us(io->cookie, 1);
+                if (!bad) {
+                    bad |= io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR,
+                                       v | GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH | GPB_GDSC_RETAIN_FF);
+                }
+                if (!bad && io->delay_us) io->delay_us(io->cookie, 1);
+                if (!bad) bad |= gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &r->cx_gdscr);
                 r->powered_cx = !bad && gpb_gdsc_on(r->cx_hwctrl);
             }
         }
@@ -169,16 +178,18 @@ static inline void gpb_run(const struct gpb_io *io, unsigned mode, unsigned have
             uint32_t a = 0, c = 0;
             gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, &a);
             gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &c);
-            int cbad = io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, a | GPB_CBCR_ENABLE);
-            cbad |= io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, c | GPB_CBCR_ENABLE);
+            int cbad = gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, &a) ||
+                       gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &c);
+            if (!cbad) cbad = io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, a | GPB_CBCR_ENABLE);
+            if (!cbad) cbad = io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, c | GPB_CBCR_ENABLE);
             unsigned waited = 0;
-            for (;;) {
+            for (; !cbad;) {
                 if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_SMMU_VOTE_CLK, &r->cc_smmu)) {cbad = 1; break;}
                 if (gpb_clock_on(r->cc_smmu) || waited >= 500) break;
                 if (io->delay_us) io->delay_us(io->cookie, 10);
                 waited += 10;
             }
-            gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, &r->cc_ahb);
+            if (!cbad) cbad = gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_AHB_CLK, &r->cc_ahb);
             r->powered_clocks = !cbad && gpb_clock_on(r->cc_smmu);
             if (cbad) r->io_error = 1;
         }
@@ -189,11 +200,11 @@ static inline void gpb_run(const struct gpb_io *io, unsigned mode, unsigned have
     if (!(have & (1u << GPB_WIN_SMMU))) r->smmu = GPB_NOMAP;
     else if (r->cc != GPB_DONE || !gpb_gdsc_on(r->cx_gdscr) || !gpb_clock_on(r->cc_smmu)) r->smmu = GPB_SKIPPED_PREREQ;
     else {
-        gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_SCR0, &r->scr0);
-        gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_ID0, &r->id0);
-        gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_ID1, &r->id1);
-        gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_ID2, &r->id2);
-        gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_GFSR, &r->gfsr);
+        if (gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_SCR0, &r->scr0) ||
+            gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_ID0, &r->id0) ||
+            gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_ID1, &r->id1) ||
+            gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_ID2, &r->id2) ||
+            gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_GFSR, &r->gfsr)) return;
         unsigned n = gpb_smmu_num_smr(r->id0);
         if (n > GPB_SMMU_MAX_SMR) n = GPB_SMMU_MAX_SMR;
         r->smr_first = 0xffffffffu;
@@ -204,7 +215,7 @@ static inline void gpb_run(const struct gpb_io *io, unsigned mode, unsigned have
                 ++r->smr_valid;
                 if (r->smr_first == 0xffffffffu) {
                     r->smr_first = i; r->smr_first_val = smr;
-                    gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_S2CR(i), &r->s2cr_first_val);
+                    if (gpb_rd(io, r, GPB_WIN_SMMU, GPB_SMMU_S2CR(i), &r->s2cr_first_val)) return;
                 }
             }
         }
@@ -214,7 +225,7 @@ static inline void gpb_run(const struct gpb_io *io, unsigned mode, unsigned have
     if (!(have & (1u << GPB_WIN_GPU))) r->gpu = GPB_NOMAP;
     else if (r->cc != GPB_DONE || !gpb_gdsc_on(r->cx_gdscr) || !gpb_gdsc_on(r->gx_gdscr)) r->gpu = GPB_SKIPPED_PREREQ;
     else {
-        gpb_rd(io, r, GPB_WIN_GPU, GPB_RBBM_STATUS_BYTES, &r->rbbm_status);
+        if (gpb_rd(io, r, GPB_WIN_GPU, GPB_RBBM_STATUS_BYTES, &r->rbbm_status)) return;
         r->gpu = GPB_DONE;
     }
 }
@@ -252,23 +263,23 @@ static inline int gpb_gmu_regs_readable(const struct gpb_result *r, const struct
 }
 static inline void gpb_read_gmu_clocks(const struct gpb_io *io, struct gpb_result *r, struct gpb_gmu_clocks *k) {
     __builtin_memset(k, 0, sizeof *k);
-    if (r->cc != GPB_DONE || !gpb_cfg_ahb_enabled(r->cfg_ahb_after)) return;
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &k->pll1_mode);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, &k->pll1_opmode);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_L_VAL, &k->pll1_l);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, &k->pll1_user);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_GMU_RCGR, &k->gmu_cmd);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_GMU_RCGR + 4, &k->gmu_cfg);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_RCGR, &k->hub_cmd);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_RCGR + 4, &k->hub_cfg);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK, &k->cx_gmu);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK, &k->cxo);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK, &k->hub_cx_int);
-    gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK, &k->demet);
-    gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI, &k->axi);
+    if (r->io_error || r->cc != GPB_DONE || !gpb_cfg_ahb_enabled(r->cfg_ahb_after)) return;
+    if (gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_MODE, &k->pll1_mode) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_OPMODE, &k->pll1_opmode) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_L_VAL, &k->pll1_l) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_PLL1 + GPB_PLL_USER_CTL, &k->pll1_user) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_GMU_RCGR, &k->gmu_cmd) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_GMU_RCGR + 4, &k->gmu_cfg) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_RCGR, &k->hub_cmd) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_RCGR + 4, &k->hub_cfg) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CX_GMU_CLK, &k->cx_gmu) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_CXO_CLK, &k->cxo) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_HUB_CX_INT_CLK, &k->hub_cx_int) ||
+        gpb_rd(io, r, GPB_WIN_GPUCC, GPB_CC_DEMET_CLK, &k->demet) ||
+        gpb_rd(io, r, GPB_WIN_GCC_GPU, GPB_GCC_DDRSS_GPU_AXI, &k->axi)) return;
     k->memnoc = r->memnoc;
     // Read again (int-012 showed the stale stage-1 word after the bring-up had set the votes).
-    if (gpb_rd(io, r, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &k->gpll0_vote)) k->gpll0_vote = r->pll_vote;
+    if (gpb_rd(io, r, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &k->gpll0_vote)) return;
     k->done = 1;
 }
 
@@ -349,7 +360,7 @@ static inline void gpb_gmu_clocks_on(const struct gpb_io *io, struct gpb_result 
     int e = 0;
     uint32_t v = 0;
     o->step = 1;
-    if (!k->done || !gpb_gdsc_on(r->cx_gdscr)) {o->failed = 1; return;}
+    if (!k->done || r->io_error || !gpb_gdsc_on(r->cx_gdscr)) {o->failed = 1; return;}
     if (gpb_rd(io, r, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &v)) goto io;
     if ((v & GPB_GPLL0_VOTES) != GPB_GPLL0_VOTES) {
         if (io->write32(io->cookie, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, v | GPB_GPLL0_VOTES)) goto io;

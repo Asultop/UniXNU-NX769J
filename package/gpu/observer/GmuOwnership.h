@@ -24,6 +24,8 @@ struct Snapshot {
 struct Report {
     uint32_t reads, last, valid, nonfault, matches, active;
     unsigned slot, bank;
+    uint32_t controls[Banks - 2]; // Stable, inactive GMU candidates only.
+    uint32_t retainedSmr, smrAll, smrAny, retainedCb, cbAll, cbAny;
 };
 enum class Status : unsigned { Idle, Geometry, Read, Changed, Busy, Unavailable };
 
@@ -75,11 +77,26 @@ Status inspect(const ggp_report &s, Read read, Ready ready, Report &out) {
     for (unsigned i = 0; i < Banks; ++i)
         if (first.control[i] & 1) out.active |= 1u << i;
     if (out.valid || out.nonfault || out.active) return Status::Busy;
+    // Only summarize a stable, inactive snapshot. Common bits distinguish
+    // a uniform nonzero reset value from unrelated retained state. Neither
+    // means the controls may be overwritten. CB0/1 are graphics-only.
+    out.smrAll = out.cbAll = UINT32_MAX;
+    for (unsigned i = 0; i < Streams; ++i) {
+        if (first.smr[i]) out.retainedSmr |= 1u << i;
+        out.smrAll &= first.smr[i];
+        out.smrAny |= first.smr[i];
+    }
+    for (unsigned i = 2; i < Banks; ++i) {
+        out.controls[i - 2] = first.control[i];
+        if (first.control[i]) out.retainedCb |= 1u << i;
+        out.cbAll &= first.control[i];
+        out.cbAny |= first.control[i];
+    }
     // Match KGSL's allocation order. CB0 and CB1 belong to graphics. Do
     // not nominate a disabled context with retained control bits.
     unsigned slot = 0, bank = 2;
-    while (slot < Streams && first.smr[slot]) ++slot;
-    while (bank < Banks && first.control[bank]) ++bank;
+    while (slot < Streams && (out.retainedSmr & (1u << slot))) ++slot;
+    while (bank < Banks && (out.retainedCb & (1u << bank))) ++bank;
     if (slot == Streams || bank == Banks) return Status::Busy;
     out.slot = slot;
     out.bank = bank;

@@ -1,0 +1,45 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -37463,6 +37463,32 @@
+     return deviceCls;
+ }
+ 
++#if TARGET_OS_IPHONE
++// Match the exact executable name against the board addon's client list.
++// During an exec swap argv[0] can still name the original daemon.
++static bool nx_client_enabled() {
++    char path[1024] = {};
++    uint32_t size = sizeof(path);
++    if (_NSGetExecutablePath(path, &size) != 0) return false;
++    const char *leaf = strrchr(path, '/');
++    if (!leaf || !leaf[1]) return false;
++    FILE *file = fopen("/System/Library/Extensions/NativeAdrenoMetal.clients", "r");
++    if (!file) return false;
++    char clients[1025];
++    size_t n = fread(clients, 1, sizeof(clients), file);
++    bool valid = n && n < sizeof(clients) && !ferror(file) && !memchr(clients, 0, n);
++    fclose(file);
++    if (!valid) return false;
++    clients[n] = 0;
++    char *state = nullptr;
++    for (char *name = strtok_r(clients, " ,\t\r\n", &state); name;
++         name = strtok_r(nullptr, " ,\t\r\n", &state)) {
++        if (strcmp(name, leaf + 1) == 0) return true;
++    }
++    return false;
++}
++#endif
++
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -37478,6 +37504,9 @@
+         [keptShells addObject:self];
+     }
+ 
++#if TARGET_OS_IPHONE
++    if (!nx_client_enabled()) return nil;
++#endif
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
