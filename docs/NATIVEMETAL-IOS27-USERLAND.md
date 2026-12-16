@@ -419,3 +419,32 @@ wildcard branch, connect-map grant, shared A750 facts and the accelerator
 properties. Hardware proof still requires a new boot that records widget and
 app opens, non-zero GPU jobs, Settings and widget pixels, then returns through
 CDC-EDL.
+## Device run 18 with Sheng-aligned admission
+
+Image `f9e915715af1b4b972ebb1b89f407758fbc2135646f0be1103e5dba8ef3c5a62`
+was built from device `35f950e`, SM8650 common `9e6fc5d`, kernel
+`88eb73753cd7c426eabe5e6dadc64e49cb6dcb85e0bd39ab3b65ce96c6a7993c`,
+repacked addon `cf3fa6aaea9c8f1b0d74dded4880af4fad0c2aca3fce97780580001a37324787`
+and trust `555e1fc2bb9b1d85412c11de2ad124349d22a6a230ee807f6898080cb4250c1b`.
+QEMU passed all eleven packed-image, menu, Android fallback, DarwinBoot and
+argument cases. The full active `boot_a` backup matched
+`83adbe644d8d0048b4dc8fa3c7bc8190ab43247d03a102f0c47bc60db037c118`;
+the complete 96 MiB readback matched the candidate.
+
+The handset reached UEFI, UniXNU, XNU IRQ, SpringBoard and backboardd. The
+benchmark completed with `overall: PASS`: 232 vktest submissions and
+retirements, 235 GPU submissions and 235 completed final waits, with pending,
+expired and failed all zero. Backboardd created one accelerator client and
+completed three jobs without drops. The earlier `AGXDeviceUserClient` denial
+records were limited to three early backboardd attempts before publication.
+
+The Settings smoke still returned 11 (`timeout`), the FrontBoardServices
+callback returned `completed=0 pid=-1`, and no `ui-monitor` samples followed.
+Preferences, WidgetRenderer_Default, WidgetRenderer_Home, Weather and
+CalendarWidget therefore remained at zero discovery and zero GPU jobs. This
+run proves the Sheng wildcard and connect-map path reaches real user GPU work;
+it does not yet prove Settings or widget rendering.
+
+Explicit CDC-EDL returned to COM10 `05c6:9008` on USB `1-2.2` in 0.502 seconds.
+Peak TSENS was 45.9 C. Raw CDC SHA-256 is
+`0957f753fecdda5087e7c1be34e94bcf664178dc92fc3534215060a156e8cb78`.

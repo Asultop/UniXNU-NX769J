@@ -1718,6 +1718,12 @@ revision = "2303ce7be3dee7a17016fcf041bd2b8b8fa89fca"
 command = "Run SHA-pinned hw-nmv2-15 and hw-nmv2-16 through nx769j-9008-loop.py, replay cdc.raw with scripts/nx769j-metal-capture-report.py, and compare the surface and UI checkpoints with the final GOP counters."
 result = "Run 15 reported surface padding=111, Settings timeout 11 and Backboardd 288 completed jobs without drops. Run 16 reported surface=PASS with padding=0, Preferences PID 529, ui-launch=0, Backboardd 185 completed jobs and 423 completed outer waits. SpringBoard submitted zero jobs in both runs. Run 16 GOP totals and opens stopped advancing after 167 retirements, so compositor liveness remains open."
 
+[[area.evidence]]
+kind = "device"
+reference = "docs/NATIVEMETAL-IOS27-USERLAND.md"
+revision = "35f950e"
+command = "Build image f9e915715af1b4b972ebb1b89f407758fbc2135646f0be1103e5dba8ef3c5a62 with SM8650 common 9e6fc5d, run QEMU 11 cases, then run scripts/nx769j-9008-loop.py with one 300-second supervised capture and explicit CDC-EDL."
+result = "QEMU 11/11 passed. Full boot_a backup and 96 MiB readback matched. UEFI, UniXNU, XNU IRQ, SpringBoard and backboardd were observed. Benchmark overall PASS with 232 vktest submissions/retirements, 235 GPU submissions and 235 completed final waits; pending, expired and failed were zero. Backboardd created an accelerator client and completed three jobs without drops. Settings returned 11 timeout and the FBS callback returned completed=0 pid=-1; Preferences and widget owners remained at zero discovery/jobs. Explicit CDC-EDL returned to same-path COM10 05c6:9008 in 0.502 seconds at peak 45.9 C. Raw CDC SHA-256 0957f753fecdda5087e7c1be34e94bcf664178dc92fc3534215060a156e8cb78."
 [[area]]
 id = "network"
 status = "planned"
