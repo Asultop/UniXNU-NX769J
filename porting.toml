@@ -984,8 +984,10 @@ kind = "source"
 reference = "scripts/nx769j-storage-data-role.py"
 result = "Host command python scripts/nx769j-storage-data-role.py out/ufs-r20/r22/data.dbr <temporary-output> --volume-uuid 8B08A137-2902-40D5-8DC1-44B8F570ABB8 checked the active 4 GiB direct Data seed has SHA-256 308b245a0d31d120b14c167a55fc6e132442bdaaea5392a5409bf75b4086cbdd. All seven matching APSB copies already carry APFS_VOL_ROLE_DATA (0x40), so the operation is a byte-identical no-op and no device write is implied."
 [[area.evidence]]
-kind = "source"
+kind = "device"
 reference = "out/data-nosep-r1/hardware-nosep1/record.json"
+revision = "2118279ec9196d51c56f7674e9d262f6a17dd1e7"
+command = "Run scripts/repack-nx769j-boot-adt.py on the verified UEFI/TWRP menu candidate, run the 11 physical-entry and four menu QEMU cases, then use scripts/nx769j-9008-loop.py to back up and fully read back boot_a while preserving recovery_a and LUN4 GPT. Collect 1209:316d CDC after reset."
 result = "Candidate e31ca823ee37d6d575ddb71f710452eea4fe1740aacdf5c34607f525ea3b57cf passed AVB and QEMU. Full boot_a readback matched, recovery_a remained cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b and LUN4 GPT remained 29e76dcb0ee2ba8b4735bbc2682148d6c9e2537072ffcf92d9ade89e92636716. The handset mounted disk2s1 OwnerData class D, reached launchd PID 1 and registered NativeAdrenoMetal without the previous APFS unencrypted-Data panic."
 
 [[area]]
