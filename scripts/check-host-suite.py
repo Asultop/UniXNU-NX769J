@@ -25,6 +25,7 @@ EXTRA_TESTS = (
     'test_nx769j_panel_modes.py',
     'test_nx769j_panel_refresh.py',
     'test_nx769j_storage_data_role.py',
+    'test_nx769j_data_adt.py',
     'test_nx769j_recovery_initrd.py',
     'test_nx769j_camera.py',
 )
@@ -33,6 +34,7 @@ DOMAIN_TESTS = {
     'storage': (
         'test_nx769j_owner_disk.py',
         'test_nx769j_storage_data_role.py',
+        'test_nx769j_data_adt.py',
         'test_nx769j_storage_services.py',
         'test_nx769j_ufs.py',
     ),

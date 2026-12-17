@@ -409,6 +409,41 @@ logical size 4 GiB, and all seven APFS superblock copies carry role
 `APFS_VOL_ROLE_DATA` (0x40). The remaining tail is reserved for the future
 12 GiB Data image and is not claimed by the direct window.
 
+### Scratch Data and the APFS SEP gate
+
+The first 24A446 direct Data handset boot mounted the signed OS and SystemOS
+roots, then panicked in APFS at `apfs_vfsops.c:2399` with
+`unencrypted data volume is not allowed`. The capture is
+`out/uefi-action-stage2/hardware-smoke2/cdc.raw`; the readback kept `boot_a`
+SHA-256 `a484c7db7276f6668922c7fc80ca558f210927a6a4bdab82caf94648305af60d`,
+`recovery_a` SHA-256
+`cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b`, and the
+LUN4 GPT unchanged.
+
+The APFS binary looks up `/filesystems/DoNotUseSEP` before that guard. A
+non-null property object is enough for the check and produces its
+`insecure boot is enabled` diagnostic. **scripts/nx769j_data_adt.py** adds that
+node with a four-byte value of one to the direct scratch Data ADT only. The
+builder requires `nx-data=1`, installs the marker before the startup identity
+and rejects duplicate or malformed filesystems nodes.
+**scripts/test_nx769j_data_adt.py** covers deterministic append, idempotence,
+the exact property value and corrupt, duplicate and trailing-node rejection.
+
+This marker is a development escape hatch, not APFS encryption or SEP-backed
+key protection. Do not use it for a production Data volume or claim data
+confidentiality from this path. The corrected candidate is
+`out/data-nosep-r1/boot.img`, SHA-256
+`e31ca823ee37d6d575ddb71f710452eea4fe1740aacdf5c34607f525ea3b57cf`;
+its kernel, FD, DTB and every FAT member except `kernel.macho.adt` match the
+prior candidate. AVB, the 11 physical-entry cases and all four QEMU menu
+routes pass. Full `boot_a` readback passed with `recovery_a` and LUN4 GPT
+unchanged. The handset then mounted `disk2s1` as `OwnerData`, reported
+`NX769J OwnerData class D (unencrypted RAM)`, reached `launchd PID 1`, and
+registered the NativeAdrenoMetal accelerator. The raw evidence is
+`out/data-nosep-r1/hardware-nosep1/record.json` and `cdc.raw`. Writable
+persistence across a second reboot and nonzero Settings capacity remain
+device-acceptance items.
+
 The stock D94AP launchd cache also gates **com.apple.spaceattributiond** with an **_LimitLoadToDeviceTree** requirement of **filesystems:e-apfs**. The board record lists that job in **launchd_job_device_tree**, with the generic runtime disabled because this image still uses the board archive scripts. **unixnu-patches/0004-runtime-launchd-device-tree.patch** removes that one job key from the merged cache and preserves every other cache entry. Do not set the root **/filesystems e-apfs** property merely to satisfy the gate. The APFS kext uses the same property to enable Enhanced APFS, and the current RAM Data seed does not claim that format.
 
 **scripts/patch-launchd-device-tree.py** applies the same narrow operation to an existing cache for inspection or recovery. The modified cache needs the caller's normal signing step before it can replace a sealed image copy.

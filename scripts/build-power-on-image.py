@@ -26,6 +26,9 @@ import nx769j_wifi
 ROOT = Path(__file__).resolve().parents[1]
 REC = runpy.run_path(str(ROOT / 'scripts/build-recovery-menu-image.py'))
 adt_node = runpy.run_path(str(ROOT / 'scripts/extract-ipsw-pins.py'))['adt_node']
+data_adt_tool = runpy.run_path(str(ROOT / 'scripts/nx769j_data_adt.py'))
+add_scratch_data_marker = data_adt_tool['add_scratch_data_marker']
+check_scratch_data_marker = data_adt_tool['check_scratch_data_marker']
 PINS = dict(runpy.run_path(str(ROOT / 'scripts/build-ram-probe-payload.py'))['KERNEL_CDC'],
             **{'kernel.macho': 'c8f459b910861a4ccac528abcb1bb94cc6748fe0a7f6c8e5e35a55917ef8cbe9'})
 BASE, INFO, ENTRY, SHIM, FAT = 0xa8000000, 0x02800000, 0x02801000, 0x02820000, 0x02b21000
@@ -131,6 +134,13 @@ def data_adt(blob):
     result = result.replace(memory_request(256 << 20), memory_request(LEGACY_OWNED_SIZE))
     require(hashlib.sha256(result).hexdigest() == DATA_ADT, 'Unexpected 3 GiB Data ADT')
     return result
+
+
+def scratch_data_adt(blob):
+    """Allow APFS scratch Data without opening the production SEP path."""
+    changed = add_scratch_data_marker(blob)
+    check_scratch_data_marker(changed)
+    return changed
 
 
 def lockscreen_fat(args, dest):
@@ -776,14 +786,18 @@ def large_fat(args, dest, loader):
         adt_path = prefix + '.adt'
         blob = volume.readbytes(adt_path)
         require(hashlib.sha256(blob).hexdigest() == pins[adt_path], 'Unexpected source ADT digest')
+        updated = blob
+        if has_data:
+            require('nx-data=1' in spec['kernel_args'], 'Scratch Data marker requires nx-data=1')
+            updated = scratch_data_adt(updated)
         if has_data and 'owner-staged-apps=1' in spec['kernel_args']:
-            updated = startup_adt(blob, profile, spec, has_addon=bool(report['gpu_addon_sha256']))
-            if updated != blob:
-                volume.remove(adt_path)
-                volume.writebytes(adt_path, updated)
-                pins[adt_path] = hashlib.sha256(updated).hexdigest()
-                print('RAM startup ADT sha256', pins[adt_path])
-                blob = updated
+            updated = startup_adt(updated, profile, spec, has_addon=bool(report['gpu_addon_sha256']))
+        if updated != blob:
+            volume.remove(adt_path)
+            volume.writebytes(adt_path, updated)
+            pins[adt_path] = hashlib.sha256(updated).hexdigest()
+            print('RAM Data ADT sha256', pins[adt_path])
+            blob = updated
         root = check_adt(blob, profile, spec, bool(report['gpu_addon_sha256']), has_data)
         require(b'NX769J RAM base=' in kernel and b'NX769J loader usable=' in loader,
                 'Rebuild XNU and DarwinBoot for the supervised split window')
