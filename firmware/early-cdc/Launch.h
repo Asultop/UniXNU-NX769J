@@ -38,6 +38,21 @@ STATIC CONST UINT8 NxObserverCode[] = {
 };
 STATIC_ASSERT (sizeof (NxObserverCode) <= EFI_PAGES_TO_SIZE (NX_DIAG_PAGES - 1), "observer size");
 
+// The high span includes both firmware gaps. Only the head is contiguous.
+// Low conventional memory may be adopted after reserving the observer.
+STATIC
+BOOLEAN
+NxObserverWindow (UINT64 Base, UINT64 Span, UINT64 Head, BOOLEAN Excluded,
+                  BOOLEAN Outside, UINTN ExcludedSlots, UINTN OutsideSlots, BOOLEAN OutsideBs)
+{
+  if (!Excluded && !Outside) {
+    return (Span == 0x80000000ULL) && (Base >= 0x8C0000000ULL) && (Base < 0x9C0000000ULL);
+  }
+  return Excluded && Outside && !OutsideBs && (ExcludedSlots == 64) && (OutsideSlots == 64) &&
+         (Span == 0x380000000ULL) && (Base >= 0x880000000ULL) && (Base < 0x8AF700000ULL) &&
+         (Head >= DARWIN_WINDOW_RESERVE (Span)) && (Head <= 0x8AF700000ULL - Base);
+}
+
 STATIC
 EFI_STATUS
 NxPrepareObserver (CONST KERNEL *Kernel, DARWIN_BOOT_ARGS *Args, EFI_PHYSICAL_ADDRESS *Region)
@@ -78,13 +93,13 @@ NxPrepareObserver (CONST KERNEL *Kernel, DARWIN_BOOT_ARGS *Args, EFI_PHYSICAL_AD
     "video base 0x%lx %lux%lu row %lu bytes %lu bpp\r\n"
     "entry words %08x %08x %08x %08x\r\n"
     "CurrentEL %lu SCTLR_EL1 0x%lx TCR_EL1 0x%lx ID_AA64MMFR0_EL1 0x%lx ID_AA64PFR0_EL1 0x%lx\r\n"
-    "observer 0x%lx mailbox 0x%lx\r\nargs %a\r\n",
+    "observer 0x%lx mailbox 0x%lx\r\nNX769J loader usable=0x%lx\r\nargs %a\r\n",
     Kernel->Base, Args->PhysicalBase, Entry, (UINT64)(UINTN)Args, Args->MemorySize,
     Args->Video[0], Args->Video[3], Args->Video[4], Args->Video[2], Args->Video[5],
     U32 ((VOID *)(UINTN)Entry), U32 ((VOID *)(UINTN)(Entry + 4)),
     U32 ((VOID *)(UINTN)(Entry + 8)), U32 ((VOID *)(UINTN)(Entry + 12)),
     DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1),
-    READ_SYSREG (id_aa64mmfr0_el1), READ_SYSREG (id_aa64pfr0_el1), Base, Mailbox, Args->CommandLine);
+    READ_SYSREG (id_aa64mmfr0_el1), READ_SYSREG (id_aa64pfr0_el1), Base, Mailbox, Args->MemorySizeActual, Args->CommandLine);
   return EFI_SUCCESS;
 }
 

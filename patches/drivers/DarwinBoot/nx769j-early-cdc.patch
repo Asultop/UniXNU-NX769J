@@ -20,15 +20,16 @@
 +  EFI_PHYSICAL_ADDRESS            Observer = 0;
    VOID                            *Image;
    VOID                            *Tree;
-@@ -1344,4 +1347,17 @@
+@@ -1344,4 +1347,18 @@
           Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
    Print (L"DARWINBOOT: command line: %a\n", CommandLine);
 +  if (DarwinBootArgDisabled (CommandLine, "nx769j-cdc-early=1") &&
-+      (Address >= 0x8C0000000ULL) && (Address < 0x9C0000000ULL) && (Video[0] == 0xE3940000)) {
++      (Video[0] == 0xE3940000)) {
 +    // The observer owns physical CPU1 throughout the XNU boot.
 +    // Reject duplicate keys before making a PSCI call.
 +    if (!NxObserverCpuArgs (CommandLine) ||
-+        (Excluded != NULL) || (OutsideOffset != MAX_UINTN) || (WindowSize != 0x80000000ULL) ||
++        !NxObserverWindow (Address, WindowSize, HeadSize, Excluded != NULL, OutsideOffset != MAX_UINTN,
++                           ExcludedCapacity, OutsideCapacity, OutsideBootServices) ||
 +        ((READ_SYSREG (mpidr_el1) & 0xff00ffffffULL) != 0)) {
 +      Status = EFI_UNSUPPORTED;
 +      goto Fail;
@@ -38,22 +39,36 @@
 +  }
    Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
  
-@@ -1419,5 +1435,6 @@
+@@ -1393,6 +1410,11 @@
+     if (OutsideOffset != MAX_UINTN) {
+       {
+-        DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT];
++        DARWIN_PHYS_RANGE  InputEx[DARWIN_INPUT_COUNT + 1];
+         UINTN              InputExCount = CollectUnreleasedInputs (Inputs, ReleaseOutsidePayload, InputEx);
++        // CPU1 still owns this low allocation after ExitBootServices.
++        if (Observer != 0) {
++          InputEx[InputExCount].Base = Observer;
++          InputEx[InputExCount++].Size = EFI_PAGES_TO_SIZE (NX_DIAG_PAGES);
++        }
+         if (ReleaseOutsideSplashTail && (FirmwareFdt != 0)) {
+           DarwinReleaseOutsideSplashTail (Map, &MapSize, Capacity, Stride, Address, WindowSize,
+@@ -1418,6 +1440,7 @@
+     Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
++      UINT64 Mailbox = (Observer != 0) ? NxStartObserver (Observer) : 0;
        if (Excluded == NULL) {
 -        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
-+        UINT64 Mailbox = (Observer != 0) ? NxStartObserver (Observer) : 0;
 +        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4], Mailbox);
          CpuDeadLoop ();
        }
-@@ -1430,5 +1447,5 @@
+@@ -1430,5 +1453,5 @@
        }
        if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
 -      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
-+      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4], 0);
++      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4], Mailbox);
        CpuDeadLoop ();
      }
-@@ -1438,4 +1455,5 @@
+@@ -1438,4 +1461,5 @@
    return EFI_ABORTED;
  Fail:
 +  if (Observer != 0) { gBS->FreePages (Observer, NX_DIAG_PAGES); }

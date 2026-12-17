@@ -38,6 +38,10 @@ SIGNATURE = 0x315257504a36374e
 require = REC['require']
 
 
+def option_int(value):
+    return int(str(value), 0)
+
+
 def checked_fat(source, dest, kernel_sha256):
     shutil.copyfile(source, dest)
     require(dest.stat().st_size == LEGACY_SIZE, 'Unexpected FAT size')
@@ -56,14 +60,61 @@ def checked_fat(source, dest, kernel_sha256):
     return dest.read_bytes()
 
 
-HIGH_BASE = 0x8c0000000
-HIGH_SIZE = 4 << 30
-OWNED_SIZE = 3 << 30
+# The 16 GiB NX769J SKU exposes upper memory as four conventional runs.
+# DarwinBoot owns the 14 GiB envelope from High_RAM0 through High_RAM3; the
+# two holes stay excluded from the XNU window by the ADT table.
+HIGH_RAM = (
+    ('High_RAM0', 0x880000000, 0x02F700000),
+    ('High_RAM1', 0x8B0000000, 0x008F00000),
+    ('High_RAM2', 0x8C0000000, 0x140000000),
+    ('High_RAM3', 0xA00000000, 0x200000000),
+)
+HIGH_BASE = HIGH_RAM[0][1]
+HIGH_SIZE = OWNED_SIZE = 0x380000000
+LEGACY_OWNED_SIZE = 3 << 30
+DRAM_SIZE = 0xB80000000
+OWNED_RANGE_SLOTS = 64
 BASE_FAT = 'a2e82b70273f98a2ef393eee45387d535dd449ab7712298c504427e3d5329bf4'
 DATA_SEED = '09ec91c102655901cf43e05b191de6bf63cd7d0ffe340ae52dbae2bd6e2605dd'
 DATA_UUID = '69971F45-B35F-4712-9051-376F36B9DDBC'
 DATA_ADT = 'c2777a3db7f2bb72a5ad9e53dea6459f8774f809c8cb18a43dea50be0528661f'
 DATA_TRUST = 'd29198a360894248df37b1aab9c470596903048c7333c732e7d7a7f251dbbd5c'
+
+
+def check_memory_window(spec):
+    """Pin the 24A446 SKU to the live MemoryMapLib high-RAM split."""
+    adt = spec['adt']
+    owned = option_int(adt['owned_memory_size'])
+    excluded = option_int(adt.get('owned_memory_excluded_ranges', 0))
+    outside = option_int(adt.get('owned_memory_outside_ranges', 0))
+    span = HIGH_RAM[-1][1] + HIGH_RAM[-1][2] - HIGH_RAM[0][1]
+    require(option_int(spec['dram_size']) == DRAM_SIZE, 'Expected the NX769J 16 GiB DDR envelope')
+    require(owned == OWNED_SIZE == span, 'Expected a 14 GiB DarwinBoot high-memory window')
+    require(excluded == outside == OWNED_RANGE_SLOTS,
+            'Expected 64 excluded and 64 outside high-memory ranges')
+    args = spec['kernel_args']
+    for option in ('window-auto=0', 'outside-bs=0', 'outside-splash-tail=0',
+                   'payload-disk-outside=0', 'vm_compression_limit=524288'):
+        key = option.partition('=')[0]
+        require([item for item in args if item.partition('=')[0] == key] == [option],
+                'Split-memory boot requires exactly one ' + option)
+    require(not any(item.partition('=')[0] in ('maxmem', 'outside-unused-pil') for item in args),
+            'Do not truncate the managed span or reclaim firmware memory')
+    require(all(left[1] + left[2] <= right[1] for left, right in zip(HIGH_RAM, HIGH_RAM[1:])),
+            'High_RAM descriptors must be ordered and separated by the live holes')
+
+
+def high_ram_descriptor(name, address, length):
+    return struct.pack('<32sQQIIIIQ', name.encode(), address, length, 1, 0, 0x703c07, 7, 1)
+
+
+def check_high_ram_descriptors(fd):
+    """Require every split conventional descriptor, not the obsolete 4 GiB run."""
+    require(high_ram_descriptor('High_RAM', 0x8c0000000, 4 << 30) not in fd,
+            'FD contains the obsolete single High_RAM descriptor')
+    for name, address, length in HIGH_RAM:
+        require(fd.count(high_ram_descriptor(name, address, length)) == 1,
+                'FD requires exactly one ' + name + ' conventional memory descriptor')
 
 
 def data_adt(blob):
@@ -76,7 +127,7 @@ def data_adt(blob):
         return struct.pack('<32sIQ', b'darwinboot-memory-size', 8, count)
 
     result = blob.replace(map_header(2), map_header(3) + struct.pack('<32sI16x', b'PackedRAMDisk', 16))
-    result = result.replace(memory_request(256 << 20), memory_request(OWNED_SIZE))
+    result = result.replace(memory_request(256 << 20), memory_request(LEGACY_OWNED_SIZE))
     require(hashlib.sha256(result).hexdigest() == DATA_ADT, 'Unexpected 3 GiB Data ADT')
     return result
 
@@ -163,18 +214,30 @@ def check_adt(blob, profile, spec, has_addon, has_data=False):
     require(end == len(blob) and props.get('model') == identity['product'].encode() + b'\0' and
             props.get('compatible', b'').startswith(identity['device_class'].upper().encode() + b'\0'),
             'Unexpected D94AP ADT identity or length')
-    owned = int(spec['adt']['owned_memory_size'], 0)
+    owned = option_int(spec['adt']['owned_memory_size'])
     vnode_target = owned // 65536 + 1024
-    require(child(root, 'defaults')['props'].get('kern.maxvnodes') == struct.pack('<I', vnode_target),
+    defaults = child(root, 'defaults')['props']
+    require('hw.memsize' not in defaults, 'Do not cap the split window through hw.memsize')
+    require(defaults.get('kern.maxvnodes') == struct.pack('<I', vnode_target),
             'D94AP ADT must size vnodes for its owned memory window')
     chosen = child(root, 'chosen')
     props = chosen['props']
+    require(props.get('dram-base') == struct.pack('<Q', 0x80000000) and
+            props.get('dram-size') == struct.pack('<Q', DRAM_SIZE),
+            'Unexpected physical DRAM envelope')
     seed = props.get('unique-chip-id', b'')
     require(props.get('chip-id') == struct.pack('<I', identity['chip_id']) and
             props.get('board-id') == struct.pack('<I', identity['board_id']) and
             props.get('darwinboot-memory-size') == struct.pack('<Q', owned) and
             len(props.get('random-seed', b'')) == 256 and len(seed) == 8 and any(seed),
             'Unexpected D94AP ADT chosen properties')
+    for key, name in (('owned_memory_excluded_ranges', 'darwinboot-memory-excluded'),
+                      ('owned_memory_outside_ranges', 'darwinboot-memory-outside')):
+        slots = option_int(spec['adt'].get(key, 0))
+        if slots:
+            require(props.get(name) == bytes(16 * slots), 'Unexpected ' + name + ' table')
+        else:
+            require(name not in props, 'Unexpected ' + name + ' table')
     memory = child(chosen, 'memory-map')
     expected = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
     if has_data:
@@ -570,10 +633,21 @@ def check_ram_data(blob, kernel, arguments):
     print(f'RAM Data: {logical} bytes, {len(blob)} packed, UUID {str(volume).upper()}')
 
 
+def power_menu(first, timeout, *, edl_test=False):
+    """Build the final FAT menu. Keep the verified kernel arguments unchanged."""
+    default = 'edl' if edl_test else 'xnu'
+    return (f'version = 1\n[boot]\ndefault = "{default}"\ntimeout = {timeout}\nfallback_timeout = {timeout}\n'
+            '[ui]\ntheme = "oc-like"\n[kits]\nautoload = false\n[[entry]]\n' +
+            ''.join(f'{key} = {json.dumps(value)}\n' for key, value in first.items()) +
+            '[[entry]]\nid = "android"\ntitle = "Android"\ntype = "action"\naction = "boot-android"\n'
+            '[[entry]]\nid = "edl"\ntitle = "EDL (9008)"\ntype = "action"\naction = "edl"\n')
+
+
 def large_fat(args, dest, loader):
     """Install the dual-boot menu and the RAM-only startup identity on a copy."""
     board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
     spec = board['payload']
+    check_memory_window(spec)
     profile = tomllib.loads((ROOT / 'os-profiles' / PROFILE / 'profile.toml').read_text(encoding='utf-8'))
     report = json.loads(args.payload_report.read_bytes())
     require(board['board']['os_profile'] == PROFILE and spec['size_mib'] << 20 == LARGE_SIZE and
@@ -619,6 +693,8 @@ def large_fat(args, dest, loader):
                 print('RAM startup ADT sha256', pins[adt_path])
                 blob = updated
         root = check_adt(blob, profile, spec, bool(report['gpu_addon_sha256']), has_data)
+        require(b'NX769J RAM base=' in kernel and b'NX769J loader usable=' in loader,
+                'Rebuild XNU and DarwinBoot for the supervised split window')
         check_early_console(kernel, loader, spec['kernel_args'], root)
         if 'nx769j-bcl=1' in spec['kernel_args']:
             check_bcl_handoff(args.abl_fdt.read_bytes())
@@ -634,8 +710,7 @@ def large_fat(args, dest, loader):
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])
             require(b'NX769J RAM events status=' in kernel, 'Missing D94AP RAM notification provider')
             check_gop_display(root, record, spec['kernel_args'])
-        # The shared payload builder adds reset and shutdown. Keep only XNU
-        # and the board action that restores the original Linux Image header.
+        # Replace the generic reset and shutdown actions on the packaged copy.
         config = tomllib.loads(volume.readtext(menu))
         first = config['entry'][0]
         expected = dict(id='xnu', title=spec['title'], type='xnu', path='Payloads/kernel.macho')
@@ -643,17 +718,13 @@ def large_fat(args, dest, loader):
             expected['initrd'] = 'Payloads/scratch-data.img'
         expected['args'] = report['kernel_args']
         require(first == expected, 'Unexpected XNU entry')
-        timeout = spec['timeout']
-        dual = (f'version = 1\n[boot]\ndefault = "xnu"\ntimeout = {timeout}\nfallback_timeout = {timeout}\n'
-                '[ui]\ntheme = "oc-like"\n[kits]\nautoload = false\n[[entry]]\n' +
-                ''.join(f'{key} = {json.dumps(first[key])}\n' for key in expected) +
-                '[[entry]]\nid = "android"\ntitle = "Android"\ntype = "action"\naction = "boot-android"\n')
+        menu_bytes = power_menu(expected, spec['timeout'], edl_test=args.edl_menu_test).encode()
         # pyfatfs truncates multi-cluster files by freeing the tail without
         # terminating the first cluster. Recreate the menu on this copy.
         volume.remove(menu)
-        volume.writebytes(menu, dual.encode())
+        volume.writebytes(menu, menu_bytes)
     with PyFatFS(str(dest), read_only=True) as volume:
-        require(volume.readbytes(menu) == dual.encode(), 'FAT menu readback failed')
+        require(volume.readbytes(menu) == menu_bytes, 'FAT menu readback failed')
         for name, digest in pins.items():
             require(hashlib.sha256(volume.readbytes(name)).hexdigest() == digest, 'FAT readback failed for ' + name)
         fs = volume.fs
@@ -679,7 +750,8 @@ def verify_layout(abl, phys, high_memory=False, fat_size=LEGACY_SIZE):
             return
         require(addr >= bundle_end or addr + length <= FD_ADDRESS, 'ABL reservation overlaps boot bundle: ' + source)
         if high_memory:
-            require(addr >= HIGH_BASE + HIGH_SIZE or addr + length <= HIGH_BASE, 'High_RAM overlaps ' + source)
+            require(not any(addr < base + size and addr + length > base for _, base, size in HIGH_RAM),
+                    'High_RAM overlaps ' + source)
 
     for name in ('/', '/reserved-memory'):
         require(nodes[name]['#address-cells'] == nodes[name]['#size-cells'] == b'\0\0\0\2', 'Expected 64-bit FDT cells')
@@ -688,8 +760,9 @@ def verify_layout(abl, phys, high_memory=False, fat_size=LEGACY_SIZE):
     require(any(base <= FD_ADDRESS and base + size >= LIMIT for base, size in banks),
             'Boot window is outside the installed ABL memory map')
     if high_memory:
-        require(any(base <= HIGH_BASE and base + size >= HIGH_BASE + HIGH_SIZE for base, size in banks),
-                'High_RAM is outside the installed ABL memory map')
+        for name, high_base, high_size in HIGH_RAM:
+            require(any(base <= high_base and base + size >= high_base + high_size for base, size in banks),
+                    name + ' is outside the installed ABL memory map')
     for path, props in nodes.items():
         if path.startswith('/reserved-memory/') and 'reg' in props:
             for addr, length in struct.iter_unpack('>QQ', props['reg']):
@@ -744,10 +817,12 @@ def build(args, work):
             not {'Nx769jRecoveryFatDxe', 'UniXNURamDiskDxe'} & names, 'Expected the normal-entry board FD')
     entry = args.entry.read_bytes()
     if data_profile or large:
-        descriptor = struct.pack('<32sQQIIIIQ', b'High_RAM', HIGH_BASE, HIGH_SIZE, 1, 0, 0x703c07, 7, 1)
-        require(descriptor in fd, 'FD is missing the High_RAM conventional memory descriptor')
+        check_high_ram_descriptors(fd)
     if large:
         check_large_firmware(entry, drivers['Nx769jPowerOnFatDxe'])
+        require(b'action: nx769j-edl smccc-v1' in drivers['UniXNU'] and
+                b'MODE RESTORE READBACK' in drivers['UniXNU'],
+                'The 24A446 menu needs the checked NX769J EDL action')
         fat = large_fat(args, work / 'menu.fat', drivers['DarwinBoot'])
     elif data_profile:
         fat = lockscreen_fat(args, work / 'menu.fat')
@@ -802,7 +877,11 @@ if __name__ == '__main__':
     cli.add_argument('--payload-report', type=Path, help='24A446 payload.json for the 128 MiB normal volume')
     cli.add_argument('--kernel-report', type=Path, help='matching 24A446 kernel.json from UniXNU')
     cli.add_argument('--fdt-address', type=lambda s: int(s, 0), required=True)
+    cli.add_argument('--edl-menu-test', action='store_true',
+                     help='temporary 24A446 test only: select EDL on the menu countdown')
     args = cli.parse_args()
+    if args.edl_menu_test and not args.payload_report:
+        cli.error('--edl-menu-test requires a 24A446 payload')
     with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         os.link(build(args, Path(tmp)), args.out)
     with args.out.open('rb') as fp:

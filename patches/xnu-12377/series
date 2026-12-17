@@ -19,3 +19,6 @@ nx769j-gpu-addon-sheng.patch
 nx769j-gpu-hooks.patch
 nx769j-exec-swap-ios27.patch
 nx769j-gpu-app-grants.patch
+window-memory-excluded-ranges.patch
+window-outside-memory-adoption.patch
+nx769j-memory-16g.patch

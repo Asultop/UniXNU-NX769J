@@ -131,6 +131,14 @@ def check_agreement(uefi: Path, device: Path, check: Check) -> None:
     firmware = board.get('firmware', {})
     check.require(firmware.get('config') == 'nx769j', 'board.toml firmware.config is not nx769j')
 
+    # Mu builds its own overlay, not the source under the device checkout.
+    # Stop before EDK II if the staged map still describes a different SKU.
+    rel = Path('Platforms/ZTE/nx769jPkg/Library/MemoryMapLib/MemoryMapLib.c')
+    source, staged = device / 'firmware' / rel, uefi / rel
+    check.require(source.is_file() and staged.is_file() and
+                  source.read_text(encoding='utf-8') == staged.read_text(encoding='utf-8'),
+                  f'MemoryMapLib mismatch: stage {source} at {staged} before building firmware')
+
     expected_fd = firmware.get('fd', '')
     match = re.match(r'Build/(\w+)/\{target\}_CLANGPDB/FV/SILICIUM_UEFI\.fd', expected_fd)
     check.require(bool(match), f'board.toml firmware.fd is not the Mu-Silicium FD layout: {expected_fd}')

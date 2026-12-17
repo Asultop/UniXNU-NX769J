@@ -34,6 +34,17 @@ def dram_region(name: str, address: int, length: int) -> Region:
     return Region(name, address, length, 'map', 'SYS_MEM')
 
 
+def high_banks() -> list[Region]:
+    return [dram_region('High_RAM0', 0x880000000, 0x2F700000),
+            dram_region('High_RAM1', 0x8B0000000, 0x08F00000),
+            dram_region('High_RAM2', 0x8C0000000, 0x140000000),
+            dram_region('High_RAM3', 0xA00000000, 0x200000000)]
+
+
+def audit_low(descriptors, reservations):
+    return memory_map.audit(descriptors + high_banks(), reservations, DRAM)
+
+
 class AuditTest(unittest.TestCase):
     def test_map_covering_every_reservation_has_no_problem(self):
         # Arrange
@@ -44,7 +55,7 @@ class AuditTest(unittest.TestCase):
         descriptors.append(dram_region('Ramoops', 0xD7E00000, 0x00200000))
 
         # Act
-        problems, claimed, unexplained = memory_map.audit(descriptors, reservations, DRAM)
+        problems, claimed, unexplained = audit_low(descriptors, reservations)
 
         # Assert
         self.assertEqual(problems, [])
@@ -57,7 +68,7 @@ class AuditTest(unittest.TestCase):
         reservations = [Region('ramoops', 0xD7E00000, 0x00200000, 'dtb')]
 
         # Act
-        problems, _, _ = memory_map.audit(descriptors, reservations, DRAM)
+        problems, _, _ = audit_low(descriptors, reservations)
 
         # Assert
         self.assertTrue(any('not covered' in problem for problem in problems), problems)
@@ -69,7 +80,7 @@ class AuditTest(unittest.TestCase):
         reservations = [Region('ramoops', 0xD7E00000, 0x00200000, 'dtb')]
 
         # Act
-        problems, _, _ = memory_map.audit(descriptors, reservations, DRAM)
+        problems, _, _ = audit_low(descriptors, reservations)
 
         # Assert
         self.assertTrue(any('not covered' in problem for problem in problems), problems)
@@ -80,7 +91,7 @@ class AuditTest(unittest.TestCase):
                        dram_region('Kernel', 0xD7CB0000, 0x00100000)]
 
         # Act
-        problems, _, _ = memory_map.audit(descriptors, [], DRAM)
+        problems, _, _ = audit_low(descriptors, [])
 
         # Assert
         self.assertTrue(any('descriptors overlap' in problem for problem in problems), problems)
@@ -93,7 +104,7 @@ class AuditTest(unittest.TestCase):
                         Region('aop_image', 0x81C00000, 0x00060000, 'dtb')]
 
         # Act
-        problems, claimed, _ = memory_map.audit(descriptors, reservations, DRAM)
+        problems, claimed, _ = audit_low(descriptors, reservations)
 
         # Assert
         self.assertEqual(problems, [])
@@ -104,7 +115,7 @@ class AuditTest(unittest.TestCase):
         descriptors = [dram_region('DDR Hole', 0x100000000, 0x00100000)]
 
         # Act
-        problems, _, _ = memory_map.audit(descriptors, [], DRAM)
+        problems, _, _ = audit_low(descriptors, [])
 
         # Assert
         self.assertTrue(any('not inside the DRAM window' in problem for problem in problems),
@@ -115,7 +126,7 @@ class AuditTest(unittest.TestCase):
         descriptors = [Region('TLMM', 0x0F000000, 0x01000000, 'map', 'MMAP_IO')]
 
         # Act
-        problems, _, _ = memory_map.audit(descriptors, [], DRAM)
+        problems, _, _ = audit_low(descriptors, [])
 
         # Assert
         self.assertEqual(problems, [])
@@ -123,29 +134,70 @@ class AuditTest(unittest.TestCase):
     def test_uefi_region_covering_nothing_is_accepted(self):
         # Arrange
         descriptors = [dram_region(name, 0xA7000000 + index * 0x1000, 0x1000)
-                       for index, name in enumerate(UEFI_REGIONS) if name != 'High_RAM']
+                       for index, name in enumerate(UEFI_REGIONS) if name not in memory_map.HIGH_RAM]
 
         # Act
-        problems, _, unexplained = memory_map.audit(descriptors, [], DRAM)
+        problems, _, unexplained = audit_low(descriptors, [])
 
         # Assert
         self.assertEqual(problems, [])
         self.assertEqual(unexplained, [])
 
-    def test_high_ram_uses_only_the_measured_bank(self):
-        high = dram_region('High_RAM', 0x8c0000000, 0x100000000)
-        self.assertEqual(memory_map.audit([high], [], DRAM)[0], [])
-        bands = memory_map.free_bands(DRAM, [high])
+    def test_high_ram_uses_only_the_four_measured_banks(self):
+        high = high_banks()
+        self.assertEqual(memory_map.audit(high, [], DRAM)[0], [])
+        bands = memory_map.free_bands(DRAM, high)
         self.assertEqual([(b.address, b.length) for b in bands], [(DRAM.address, DRAM.length)])
-        high.address = 0x100000000
-        self.assertTrue(memory_map.audit([high], [], DRAM)[0])
+
+    def test_every_high_bank_is_required_exactly_once(self):
+        for bank in high_banks():
+            others = [r for r in high_banks() if r.name != bank.name]
+            for copies in (0, 2):
+                with self.subTest(bank=bank.name, copies=copies):
+                    issues = memory_map.audit(others + [bank] * copies, [], DRAM)[0]
+                    self.assertTrue(any(f'exactly one {bank.name} ' in msg for msg in issues))
+
+    def test_high_banks_require_exact_resources_and_extents(self):
+        for index in range(4):
+            for field in ('address', 'length', 'resource'):
+                banks = high_banks()
+                bank = banks[index]
+                with self.subTest(bank=bank.name, field=field):
+                    value = 'MMAP_IO' if field == 'resource' else getattr(bank, field) + 0x1000
+                    setattr(bank, field, value)
+                    issues = memory_map.audit(banks, [], DRAM)[0]
+                    self.assertTrue(any(bank.name in msg and 'must be SYS_MEM' in msg for msg in issues))
+
+    def test_old_and_extra_high_descriptors_are_rejected(self):
+        for name in ('High_RAM', 'High_RAM4'):
+            with self.subTest(name=name):
+                issues = audit_low([dram_region(name, 0x8AF700000, 0x1000)], [])[0]
+                self.assertTrue(any('unexpected high RAM' in msg for msg in issues))
+
+    def test_high_bank_cannot_claim_a_reserved_page(self):
+        issues = audit_low([], [Region('reserved', 0x880001000, 0x1000, 'dtb')])[0]
+        self.assertTrue(any('overlaps allocatable bank High_RAM0' in msg for msg in issues))
+
+    def test_only_empty_fdt_demura_entries_are_placeholders(self):
+        for name in ('demura_region_0', 'demura_region_1'):
+            with self.subTest(name=name):
+                empty = Region(name, 0, 0, 'dtb')
+                self.assertTrue(empty.empty_demura)
+                self.assertEqual(audit_low([], [empty]), ([], [], []))
+                issues = audit_low([], [Region(name, 0, 0x1000, 'dtb')])[0]
+                self.assertTrue(any('not covered' in msg for msg in issues))
+                issues = audit_low([], [Region(name, DRAM.address, 0, 'dtb')])[0]
+                self.assertTrue(any('unexpected empty reservation' in msg for msg in issues))
+        for name, source in [('other', 'dtb'), ('demura_region_0', 'boot image')]:
+            issues = audit_low([], [Region(name, DRAM.address, 0, source)])[0]
+            self.assertTrue(any('unexpected empty reservation' in msg for msg in issues))
 
     def test_unknown_region_covering_nothing_is_reported(self):
         # Arrange
         descriptors = [dram_region('Mystery', 0xA7000000, 0x1000)]
 
         # Act
-        problems, _, unexplained = memory_map.audit(descriptors, [], DRAM)
+        problems, _, unexplained = audit_low(descriptors, [])
 
         # Assert
         self.assertEqual([region.name for region in unexplained], ['Mystery'])

@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Exercise the menu and DarwinBoot extracted from an NX769J 24A446 boot image."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import struct
+import subprocess
+import tempfile
+import time
+import tomllib
+import zlib
+
+HERE = Path(__file__).resolve().parent
+FIXTURE = 'b29e5892488cc0924bcdcd8a7e65d6e29f9d850edc4fa3303c66b02b2c3f998e'
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def prepare(image, fat, fixture, report, diagnostic):
+    from pyfatfs.PyFatFS import PyFatFS
+    ffs = runpy.run_path(str(HERE / 'extract-uefi-drivers.py'))
+    with image.open('rb') as stream:
+        header = stream.read(4096)
+        length = struct.unpack_from('<I', header, 8)[0]
+        raw = zlib.decompress(stream.read(length), 31)
+    require(len(raw) == 0x2b21000 + (128 << 20), 'wrong bundle size')
+    # The board's pinned 192-byte BootShim precedes the 3 MiB FD.
+    start = 0x2820000 + 192
+    fd = raw[start:start + 0x300000]
+    drivers = {f['name']: f['payload'] for f in ffs['flatten'](ffs['collect'](fd))}
+    require(b'action: nx769j-edl smccc-v1' in drivers['UniXNU'], 'missing recovery action')
+    test = fixture.read_bytes()
+    require(hashlib.sha256(test).hexdigest() == FIXTURE, 'unexpected FAT/Android test driver')
+    fat.write_bytes(raw[0x2b21000:])
+    del raw
+    menu = '/EFI/UniXNU/unixnu.toml'
+    with PyFatFS(str(fat)) as vol:
+        config = vol.readbytes(menu)
+        spec = tomllib.loads(config.decode())
+        default = 'edl' if diagnostic else 'xnu'
+        require(spec['boot']['default'] == default and spec['boot']['timeout'] == 8, 'wrong default')
+        entries = spec['entry']
+        require([e['id'] for e in entries] == ['xnu', 'android', 'edl'] and
+                [e['action'] for e in entries[1:]] == ['boot-android', 'edl'], 'wrong actions')
+        require(entries[0]['args'] == report['kernel_args'], 'XNU arguments changed')
+        vol.makedirs('/EFI/BOOT', recreate=True)
+        vol.writebytes('/EFI/BOOT/BOOTAA64.EFI', drivers['UniXNU'])
+        for name, binary in [('Test', test), ('DarwinBoot', drivers['DarwinBoot'])]:
+            vol.writebytes('/EFI/UniXNU/Payloads/' + name + '.efi', binary)
+            config += f'\n[[driver]]\npath="Payloads/{name}.efi"\n'.encode()
+        vol.remove(menu)
+        vol.writebytes(menu, config)
+    return {name: hashlib.sha256(drivers[name]).hexdigest() for name in ('DarwinBoot', 'UniXNU')}
+
+
+def exercise(args, fat, work, mode, command):
+    log = args.out / (mode + '.log')
+    err = log.with_suffix('.stderr')
+    cmd = command(fat, args.qemu, work / (mode + '.vars'))
+    if mode == 'xnu':
+        cmd[cmd.index('-m') + 1] = f'{max(8, args.gib + 3)}G'
+    cmd += ['-display', 'none', '-serial', f'file:{log}', '-monitor', 'stdio',
+            '-semihosting-config', 'enable=on,target=native']
+    start = b"menu: shown 3 entries, default " + (b"2 'edl'" if args.edl_menu_test else b"0 'xnu'")
+    keys = []
+    if mode == 'android':
+        keys = [(start, 'up' if args.edl_menu_test else 'down'), (b'menu: focus android', 'ret')]
+    if mode == 'edl':
+        keys = [(start, 'up'), (b'menu: focus edl', 'ret')]
+    with err.open('wb') as sink, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                stderr=sink) as vm:
+        try:
+            end = time.monotonic() + 90
+            while time.monotonic() < end:
+                data = log.read_bytes() if log.exists() else b''
+                if keys and keys[0][0] in data:
+                    vm.stdin.write(f'sendkey {keys.pop(0)[1]}\n'.encode())
+                    vm.stdin.flush()
+                ready = start in data and b'PASS NX769J FAT 128 MiB read-only LBA 262143' in data
+                if ready and not keys:
+                    if mode == 'android' and vm.poll() is not None:
+                        require(b'PASS restored header' in err.read_bytes() and
+                                b'action: boot-android: Success' in data, 'Android handoff failed')
+                        return
+                    edl = (b'action: nx769j-edl smccc-v1' in data and
+                           b'menu: entry 2 returned Unsupported' in data)
+                    if mode == 'edl' and edl:
+                        return
+                    if mode == 'xnu' and b'inputs validated; exiting boot services' in data:
+                        if args.edl_menu_test:
+                            require(edl, 'missing diagnostic EDL dispatch or A72 guard')
+                        match = re.search(rb'ARM64 va=\S+ pa=\S+ args=(0x[0-9a-fA-F]+)', data)
+                        require(match and f'owned=0x{args.gib << 30:x}'.encode() in data.lower(), 'wrong memory handoff')
+                        dump = work / 'args.bin'
+                        vm.stdin.write(f'stop\npmemsave {match[1].decode()} 4096 "{dump.as_posix()}"\n'.encode())
+                        vm.stdin.flush()
+                        for _ in range(80):
+                            if dump.exists() and dump.stat().st_size == 4096:
+                                break
+                            time.sleep(.05)
+                        page = dump.read_bytes()
+                        expected = json.loads(args.report.read_bytes())['kernel_args'].encode()
+                        require(len(page) == 4096 and page.count(expected) == 1 and
+                                page.split(expected)[1].startswith((b' nx769j-fw=', bytes(1))), 'boot_args truncated')
+                        return
+                if vm.poll() is not None:
+                    break
+                time.sleep(.12)
+            raise RuntimeError(f'{mode}: {data[-600:]!r}, {err.read_bytes()[-150:]!r}')
+        finally:
+            if vm.poll() is None:
+                vm.terminate()
+                vm.wait(timeout=10)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for name in ('boot', 'report', 'fixture', 'qemu', 'out'):
+        cli.add_argument('--' + name, type=Path, required=True)
+    cli.add_argument('--edl-menu-test', action='store_true')
+    cli.add_argument('--gib', type=int, default=2)
+    args = cli.parse_args()
+    args.out.mkdir(parents=True, exist_ok=False)
+    before = hashlib.sha256(args.boot.read_bytes()).hexdigest()
+    command = runpy.run_path(str(HERE / 'verify-menu64-payload.py'))['vm_command']
+    with tempfile.TemporaryDirectory(dir=args.out) as tmp:
+        work = Path(tmp).resolve()
+        fat = work / 'test.fat'
+        pins = prepare(args.boot, fat, args.fixture, json.loads(args.report.read_bytes()), args.edl_menu_test)
+        for mode in (['android', 'xnu'] if args.edl_menu_test else ['android', 'edl', 'xnu']):
+            exercise(args, fat, work, mode, command)
+            print('PASS QEMU', mode, flush=True)
+    require(before == hashlib.sha256(args.boot.read_bytes()).hexdigest(), 'image changed during QEMU')
+    (args.out / 'verified.json').write_text(json.dumps(dict(boot_sha256=before, drivers=pins,
+        edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE), indent=2))
+
+
+if __name__ == '__main__':
+    main()

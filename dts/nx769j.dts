@@ -19,13 +19,12 @@
     compatible = "nubia,nx769j", "qcom,pineapple-mtp", "qcom,pineapple",
                  "qcom,pineapplep-mtp", "qcom,pineapplep", "qcom,mtp";
 
-    // DRAM handoff window, not the installed RAM. NX769J ships 8 to 24 GiB
-    // depending on SKU; 0x80000000 is the window the payload asks the firmware
-    // for (board.toml payload.dram_size) and matches the ports that have been
-    // verified on this SoC family. 0x80000000 is the ARM64 Qualcomm DRAM base.
+    // ADT dram-base and dram-size cover the physical address envelope.
+    // The 30 GiB gap between DDR0 and DDR1 has no firmware RAM descriptor.
+    // DarwinBoot publishes only the EFI map's usable runs to XNU.
     memory@80000000 {
         device_type = "memory";
-        reg = <0 0x80000000 0 0x80000000>;
+        reg = <0 0x80000000 0xb 0x80000000>;
     };
 
     // Reservations measured on the device from

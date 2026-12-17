@@ -33,6 +33,11 @@ payload = tomllib.loads((HERE.parent / 'board.toml').read_text(encoding='utf-8')
 
 
 class CapacityTests(unittest.TestCase):
+    def test_payload_and_darwinboot_argument_budgets(self):
+        arguments = ' '.join(payload['kernel_args']).encode('ascii')
+        self.assertLessEqual(len(arguments), 1000)
+        self.assertLessEqual(len(arguments + b' nx769j-fw=0x11\0'), 1024)
+
     def test_bcl_requires_both_enabled_stock_peripherals(self):
         bus = '/soc/qcom,spmi@c42d000'
         nodes = {bus: {}}
@@ -106,17 +111,58 @@ class CapacityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 boot.check_large_firmware(entry, driver)
 
+    def test_16g_sku_window_and_split_high_ram(self):
+        boot.check_memory_window(payload)
+        self.assertEqual((boot.HIGH_BASE, boot.HIGH_SIZE), (0x880000000, 0x380000000))
+        self.assertEqual(boot.HIGH_RAM[-1][1] + boot.HIGH_RAM[-1][2] - boot.HIGH_RAM[0][1],
+                         boot.option_int(payload['adt']['owned_memory_size']))
+        fd = b''.join(boot.high_ram_descriptor(name, address, length)
+                      for name, address, length in boot.HIGH_RAM)
+        boot.check_high_ram_descriptors(fd)
+        with self.assertRaisesRegex(ValueError, 'High_RAM0'):
+            boot.check_high_ram_descriptors(fd + boot.high_ram_descriptor(*boot.HIGH_RAM[0]))
+        with self.assertRaisesRegex(ValueError, 'obsolete'):
+            boot.check_high_ram_descriptors(fd + boot.high_ram_descriptor('High_RAM', 0x8c0000000, 4 << 30))
+        for name, address, length in boot.HIGH_RAM:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                boot.check_high_ram_descriptors(fd.replace(
+                    boot.high_ram_descriptor(name, address, length), b''))
+        for key, value in (('dram_size', '0x380000000'), ('owned_memory_size', '0xC0000000'),
+                           ('owned_memory_excluded_ranges', 63), ('owned_memory_outside_ranges', 63)):
+            bad = dict(payload, adt=dict(payload['adt']))
+            if key == 'dram_size':
+                bad[key] = value
+            else:
+                bad['adt'][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                boot.check_memory_window(bad)
+
+    def test_reject_unsafe_memory_arguments(self):
+        args = payload['kernel_args']
+        for bad in ([s for s in args if not s.startswith('vm_compression_limit=')],
+                    args + ['vm_compression_limit=0'], args + ['outside-bs=1'],
+                    args + ['window-auto=1'], args + ['maxmem=2048'],
+                    args + ['outside-unused-pil=1']):
+            with self.subTest(args=bad), self.assertRaises(ValueError):
+                boot.check_memory_window(dict(payload, kernel_args=bad))
+
     def test_gzip_offset_and_reserved_ranges(self):
         blob = bytearray(128)
         struct.pack_into('>5I', blob, 0, boot.fdt.DTB_MAGIC, len(blob), 0, 0, 40)
         cells = {'#address-cells': b'\0\0\0\2', '#size-cells': b'\0\0\0\2'}
+        high = [value for _, address, length in boot.HIGH_RAM for value in (address, length)]
         nodes = {'/': cells, '/reserved-memory': dict(cells, ranges=b''),
                  '/chosen': {'linux,initrd-start': struct.pack('>Q', 0xb7591000),
                              'linux,initrd-end': struct.pack('>Q', 0xb7ffe780)},
-                 '/memory': {'reg': struct.pack('>4Q', 0xa0000000, 0x20000000, boot.HIGH_BASE, boot.HIGH_SIZE)}}
+                 '/memory': {'reg': struct.pack('>10Q', 0xa0000000, 0x20000000, *high)}}
         end = boot.BASE + boot.GZIP_LOAD_OFFSET + boot.FAT + boot.LARGE_SIZE
         with patch.object(boot.fdt, 'walk', return_value=nodes.items()):
             boot.verify_layout(blob, end, True, boot.LARGE_SIZE)
+            split = nodes['/memory']['reg']
+            nodes['/memory']['reg'] = split[:-16]
+            with self.assertRaisesRegex(ValueError, 'High_RAM3'):
+                boot.verify_layout(blob, end, True, boot.LARGE_SIZE)
+            nodes['/memory']['reg'] = split
             with self.assertRaisesRegex(ValueError, 'load bounds'):
                 boot.verify_layout(blob, end - 8, True, boot.LARGE_SIZE)
             struct.pack_into('>QQ', blob, 40, end - 8, 8)
@@ -496,11 +542,19 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_adt_structure_and_sidecars(self):
         root = {'model': b'iPhone17,2\0', 'compatible': b'D94AP\0nubia,nx769j\0'}
+        # Derive the window from board.toml: check_adt() sizes the vnode cache
+        # from the owned memory, so a hardcoded 2 GiB fixture would drift.
+        owned = boot.option_int(payload['adt']['owned_memory_size'])
+        excluded = payload['adt']['owned_memory_excluded_ranges']
+        outside = payload['adt']['owned_memory_outside_ranges']
         chosen = {'name': b'chosen\0', 'chip-id': struct.pack('<I', 0x8140), 'board-id': struct.pack('<I', 14),
+                  'dram-base': struct.pack('<Q', 0x80000000), 'dram-size': struct.pack('<Q', 0xb80000000),
                   'random-seed': bytes(256), 'unique-chip-id': struct.pack('<Q', 1),
-                  'darwinboot-memory-size': struct.pack('<Q', 2 << 30)}
+                  'darwinboot-memory-size': struct.pack('<Q', owned),
+                  'darwinboot-memory-excluded': bytes(16 * excluded),
+                  'darwinboot-memory-outside': bytes(16 * outside)}
         memory = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
-        defaults = node({'name': b'defaults\0', 'kern.maxvnodes': struct.pack('<I', 33792)})
+        defaults = node({'name': b'defaults\0', 'kern.maxvnodes': struct.pack('<I', owned // 65536 + 1024)})
 
         def tree(mem):
             return node(root, defaults, node(chosen, node(mem)))
@@ -531,6 +585,11 @@ class DiagnosticTests(unittest.TestCase):
         boot.check_adt(addon, profile, payload, True)
         wrong = node({'name': b'defaults\0', 'kern.maxvnodes': struct.pack('<I', 1024)})
         for bad in [data[:-1], data + b'\0', addon, tree(dict(memory, RAMDisk=bytes(16))),
+                    node(root, defaults, node(dict(chosen, **{'dram-size': struct.pack('<Q', owned)}), node(memory))),
+                    node(root, defaults, node(dict(chosen, **{'darwinboot-memory-outside': bytes(1008)}), node(memory))),
+                    node(root, node({'name': b'defaults\0', 'hw.memsize': struct.pack('<Q', 2 << 30),
+                                     'kern.maxvnodes': struct.pack('<I', 230400)}), node(chosen, node(memory))),
+                    node(root, defaults, node(dict(chosen, **{'darwinboot-memory-excluded': bytes(1008)}), node(memory))),
                     node(root, defaults, node({**chosen, 'board-id': bytes(4)}, node(memory))),
                     node(dict(root, compatible=b'other\0D94AP\0'), defaults, node(chosen, node(memory))),
                     node(root, defaults, node(chosen, node(memory)), node(chosen, node(memory))),

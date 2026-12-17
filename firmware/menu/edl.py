@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Stage the NX769J recovery action in the pinned power-on selector."""
+
+import shutil
+from pathlib import Path
+
+LIB = Path('UniXNUPkg/Library/UniXNULib')
+USB = Path(__file__).resolve().parents[2] / 'package/usb'
+
+# Probe/DXE.inc has no Qualcomm SCM protocol. Use the same SMCCC continuation,
+# cookie check and failure rollback as the physical observer, without USB I/O.
+HELPER = r'''
+#define NX_EDL_QUIET_ONLY 1
+#include "Nx769jEdl.inc"
+#include "Nx769jEdlSmc.h"
+
+STATIC
+EFI_STATUS
+NxEnterEdl (VOID)
+{
+  CONST CHAR8  *Failure;
+  UINT64       Midr;
+  UINT64       Level;
+
+  __asm__ volatile ("mrs %0, midr_el1" : "=r" (Midr));
+  __asm__ volatile ("mrs %0, CurrentEL" : "=r" (Level));
+  Midr &= 0xff00fff0ULL;
+  UniXNULog ("action: nx769j-edl smccc-v1 EL%u midr=%lx", (UINT32)(Level >> 2), Midr);
+  // This image also runs in the A72 QEMU fixture. Never issue board SCM
+  // requests there. Accept the three core types observed on the handset.
+  if ((Level != 4) || ((Midr != 0x4100d800) && (Midr != 0x4100d810) && (Midr != 0x4100d820))) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Failure = nx_edl_reset (edl_smc_quiet);
+  // A real reset cannot return. Do not follow a failed cookie check with
+  // a generic reset, which could silently start the wrong OS.
+  UniXNULog ("action: nx769j-edl failed: %a", Failure);
+  Print (L"EDL failed: %a\r\n", Failure);
+  gBS->Stall (2000000);
+  return EFI_DEVICE_ERROR;
+}
+'''
+
+
+def extend(name, anchor, addition):
+    path = LIB / name
+    text = path.read_text(encoding='utf-8')
+    if text.count(anchor) != 1:
+        raise SystemExit(f'edl: {name} anchor matched {text.count(anchor)} times')
+    if anchor + addition in text:
+        return
+    path.write_text(text.replace(anchor, anchor + addition), encoding='utf-8')
+
+
+def main():
+    if not (LIB / 'Boot.c').is_file():
+        raise SystemExit('edl: run from the staged UniXNU package')
+    for name in ('Nx769jEdl.h', 'Nx769jEdlSmc.h', 'Nx769jEdl.c'):
+        shutil.copyfile(USB / name, LIB / name.replace('.c', '.inc'))
+    extend('Internal.h', '  UniXNUActionExit,\n', '  UniXNUActionEdl,\n')
+    extend('Config.c',
+           '    } else if (AsciiStrCmp (Action, "exit") == 0) {\n'
+           '      Entry->Action = UniXNUActionExit;\n',
+           '    } else if (AsciiStrCmp (Action, "edl") == 0) {\n'
+           '      Entry->Action = UniXNUActionEdl;\n')
+    extend('Boot.c', '#include <Protocol/UniXNULoader.h>\n', HELPER)
+    extend('Boot.c',
+           '    case UniXNUActionExit:\n'
+           '      UniXNULog ("action: exit");\n'
+           '      return EFI_SUCCESS;\n',
+           '    case UniXNUActionEdl:\n'
+           '      return NxEnterEdl ();\n')
+    # Keep a manual recovery entry even with an old or unreadable payload.
+    # ConfigLoad has already resolved the default by ID. Never change it.
+    extend('Config.c',
+           '  Config->SourceLabel = AllocateCopyPool (StrSize (Label), Label);\n',
+           '''
+  if (Config->EntryCount > 0) {
+    UINTN  Idx;
+
+    for (Idx = 0; Idx < Config->EntryCount; ++Idx) {
+      if (Config->Entries[Idx].Action == UniXNUActionEdl) {
+        break;
+      }
+    }
+
+    if (Idx == Config->EntryCount) {
+      CHAR8   *Id = AsciiDup ("edl");
+      CHAR16  *Title = AllocateCopyPool (sizeof (L"EDL (9008)"), L"EDL (9008)");
+      UNIXNU_ENTRY *Slot = NULL;
+
+      if ((Id != NULL) && (Title != NULL)) {
+        Slot = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
+      }
+
+      if (Slot != NULL) {
+        Slot->Type   = UniXNUEntryAction;
+        Slot->Action = UniXNUActionEdl;
+        Slot->Id     = Id;
+        Slot->Title  = Title;
+      } else {
+        if (Id != NULL) { FreePool (Id); }
+        if (Title != NULL) { FreePool (Title); }
+        UniXNULog ("EDL entry allocation failed");
+      }
+    }
+  }
+''')
+    # Give an unattended failure before ExitBootServices a bounded way out.
+    # Give the diagnostic EDL default the same escape to supervised XNU.
+    # Never alternate between two failed entries.
+    extend('Main.c', '  BOOLEAN          Countdown;\n',
+           '  BOOLEAN          RecoveryTried = FALSE;\n')
+    extend('Main.c',
+           '    gBS->SetWatchdogTimer (0, 0, 0, NULL);\n'
+           '    Countdown = FALSE;\n',
+           '''
+    if (EFI_ERROR (Status) && !RecoveryTried &&
+        (Index == Config.DefaultIndex) && (Config.Timeout > 0)) {
+      UINTN  Recovery;
+
+      for (Recovery = 0; Recovery < Config.EntryCount; ++Recovery) {
+        if (((Entry->Type == UniXNUEntryXnu) &&
+             (Config.Entries[Recovery].Type == UniXNUEntryAction) &&
+             (Config.Entries[Recovery].Action == UniXNUActionEdl)) ||
+            ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionEdl) &&
+             (Config.Entries[Recovery].Type == UniXNUEntryXnu))) {
+          RecoveryTried = TRUE;
+          Config.DefaultIndex = Recovery;
+          Countdown = TRUE;
+          break;
+        }
+      }
+    }
+''')
+    print('edl: installed shared NX769J reset and menu action')
+
+
+if __name__ == '__main__':
+    main()

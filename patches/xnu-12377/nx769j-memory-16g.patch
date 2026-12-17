@@ -1,0 +1,123 @@
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 57d05d5..e356b19 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,10 +116,9 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+- * The physical and virtual bases may each straddle an extra 1 GiB region.
+- */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++/* Two roots and five L2s per map cover a misaligned 4 GiB window.
++ * A larger, sparse span maps only its contiguous boot head in start.s. */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 12)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index e811451..63d5361 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -677,7 +677,8 @@ arm_vm_outside_init(void)
+ 		reserved_size = 0;
+ 	}
+ 	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
+-		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
++		if (base < 0xb8000000ULL || end > 0xd7cc0000ULL ||
++		    end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
+ 			continue;
+ 		}
+ 		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+@@ -2250,11 +2251,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if DEVELOPMENT || DEBUG
+ 	/* Sanity check - assert that BOOTSTRAP_TABLE_SIZE is sufficiently-large to
+ 	 * hold our bootstrap mappings for any possible slide */
+-	size_t bytes_mapped = dynamic_memory_begin - gVirtBase;
++	size_t bytes_mapped = mem_size;
++	if (mem_size == 0x380000000ULL) {
++		bytes_mapped = ROUND_TWIG(args->topOfKernelData - gPhysBase +
++		    ARM_VM_EXCLUDED_RESERVE(mem_size) + (gPhysBase & ARM_TT_TWIG_OFFMASK));
++	}
+ 	size_t l1_entries = 1 + ((bytes_mapped + ARM_TT_L1_SIZE - 1) / ARM_TT_L1_SIZE);
+ 	/* 1 L1 each for V=P and KVA, plus 1 page for each L2 */
+ 	size_t pages_used = 2 * (l1_entries + 1);
+-	if (pages_used > BOOTSTRAP_TABLE_SIZE) {
++	if (pages_used > BOOTSTRAP_TABLE_SIZE / ARM_PGBYTES) {
+ 		panic("BOOTSTRAP_TABLE_SIZE too small for memory config");
+ 	}
+ #endif
+@@ -2272,6 +2277,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	first_avail_phys = avail_start = args->topOfKernelData;
+ 	arm_vm_excluded_init(args);
++	/* Only the final loader map can describe a split span. */
++	if (args->memSize == 0x380000000ULL &&
++	    (mem_size != args->memSize || !arm_vm_excluded_count || args->memSizeActual != mem_size - arm_vm_excluded_size ||
++	    gPhysBase < 0x880000000ULL || gPhysBase >= 0x8af700000ULL ||
++	    arm_vm_excluded_bytes(0x8af700000ULL, 0x8b0000000ULL) != 0x900000ULL ||
++	    arm_vm_excluded_bytes(0x8b8f00000ULL, 0x8c0000000ULL) != 0x7100000ULL ||
++	    arm_vm_excluded_bytes(0xc00000000ULL, gPhysBase + mem_size) != gPhysBase + mem_size - 0xc00000000ULL)) {
++		panic("NX769J missing upper RAM exclusions");
++	}
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ 	arm_replace_identity_map();
+@@ -2565,6 +2579,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	/* Excluded ranges are not memory: the sizes the VM and the BSD layer scale by leave them out. */
+ 	sane_size = mem_size - (avail_start - gPhysBase) - arm_vm_excluded_size;
+ 	max_mem = mem_size - arm_vm_excluded_size;
++	printf("NX769J RAM base=0x%llx span=%llu excluded=%llu usable=%llu ranges=%u\n",
++	    (unsigned long long)gPhysBase, (unsigned long long)mem_size,
++	    (unsigned long long)arm_vm_excluded_size, (unsigned long long)max_mem, arm_vm_excluded_count);
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index d945a6d..e3c51b9 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -604,6 +604,22 @@ Linvalidate_bootstrap:							// do {
+ 
+ Lkernelcache_base_found:
+ 	nx769j_mark 5
++	/* Only the allocated image and the 1/64 reserve need V=P and KVA.
++	 * Keep the true span in boot_args for the final sparse aperture. */
++	mov		x1, #0x380000000
++	cmp		x24, x1
++	b.ne		Lnx769j_boot_map_ready
++	ldr		x1, [x20, BA_TOP_OF_KERNEL_DATA]
++	sub		x1, x1, x23
++	add		x24, x1, x24, lsr #6
++	and		x1, x23, #0x1fffff
++	add		x24, x24, x1
++	add		x24, x24, #0x1ff, lsl #12
++	add		x24, x24, #0xfff
++	bic		x24, x24, #0x1fffff
++	cmp		x24, #0x200, lsl #12
++	b.lo		Lbootstrap_tables_exhausted
++Lnx769j_boot_map_ready:
+ 	/*
+ 	 * Adjust physical and virtual base addresses to account for physical
+ 	 * memory preceeding xnu Mach-O header
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 5c29bad..153b762 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -543,6 +543,15 @@ uint64_t        booter_size;  /* external so it can be found in core dumps */
+ 
+ SCALABLE_COUNTER_DEFINE(vm_page_purgeable_count);
+ SCALABLE_COUNTER_DEFINE(vm_page_purgeable_wired_count);
++
++/* Keep the per-CPU counter representation private to XNU. */
++uint64_t nx769j_vm_purgeable_pages(void);
++uint64_t
++nx769j_vm_purgeable_pages(void)
++{
++	return counter_load(&vm_page_purgeable_count);
++}
++
+ uint64_t        vm_page_purged_count = 0;    /* total count of purged pages */
+ 
+ unsigned int    vm_page_xpmapped_external_count = 0;

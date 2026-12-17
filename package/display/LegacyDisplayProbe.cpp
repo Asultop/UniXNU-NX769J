@@ -37,7 +37,8 @@ bool nx769j_preview_copy(const volatile uint32_t *, uint32_t, uint32_t, uint32_t
 bool nx769j_half_copy_convert(volatile void *, uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t, const uint8_t *);
 void nx769j_half_copy_observed(uint64_t, uint64_t);
 extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_inactive_count;
-extern unsigned int vm_page_wire_count, vm_page_speculative_count, vm_page_purgeable_count;
+extern unsigned int vm_page_wire_count, vm_page_speculative_count;
+uint64_t nx769j_vm_purgeable_pages(void);
 extern uint32_t vm_page_pages;
 extern unsigned int memorystatus_available_pages;
 }
@@ -231,8 +232,8 @@ void nx769j_preview_status(void) {
            us(firstOpen), us(firstClient), us(firstValidation), us(firstPrepare), us(firstCopy), us(firstRetire));
     Nx769jVmReport::Snapshot vm = {
         vm_page_pages, vm_page_free_count, vm_page_active_count, vm_page_inactive_count,
-        vm_page_wire_count, vm_page_speculative_count, vm_page_purgeable_count,
-        memorystatus_available_pages, max_mem, uint64_t(PAGE_SIZE)
+        vm_page_wire_count, vm_page_speculative_count, nx769j_vm_purgeable_pages(),
+        memorystatus_available_pages, max_mem, uint64_t(PAGE_SIZE), elapsedUs(mach_absolute_time())
     };
     char vmLine[384];
     if (Nx769jVmReport::format(vmLine, sizeof(vmLine), vm) > 0) printf("%s\n", vmLine);

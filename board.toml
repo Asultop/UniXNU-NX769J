@@ -84,8 +84,8 @@ home-button-type = 2
 [os_overrides."ios-27.0.1-24A446".adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 1
-# XNU sizing for the owned 2 GiB without the xsmall vnode cap.
-"kern.maxvnodes" = 33792
+# Size vnodes from the upper span, as checked by the image builder.
+"kern.maxvnodes" = 230400
 
 # Keep the old static prelink and its board-owned archives together.
 [os_overrides."ios-16.5-20F66".components]
@@ -207,7 +207,11 @@ dsc = "Platforms/ZTE/nx769jPkg/nx769j.dsc"
 fd = "Build/nx769jPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 # A preflight script checks the vendor inputs before EDK II runs, so a missing
 # or wrong firmware binary fails here instead of deep inside a C build.
-preflight = ["scripts/check-nx769j-firmware.py"]
+# The vendor inputs are checked first, then the early console is embedded into
+# the staged DarwinBoot component. The component carries no board code, so the
+# console that publishes the handoff arguments exists only after this step;
+# scripts/build-power-on-image.py refuses an image whose DarwinBoot lacks it.
+preflight = ["scripts/check-nx769j-firmware.py", "scripts/stage-nx769j-darwinboot.py"]
 # Mu-Silicium submodules this board needs. Mu_Basecore is not listed: it is the
 # separate {edk2} checkout that ./unixnu fetch resolves, and firmware.py points
 # EDK_TOOLS_PATH at it rather than at the submodule.
@@ -246,6 +250,12 @@ DEVICE_MODEL = "nx769j"
 # SiliciumPkg/Library/SecureBootHandlerLib as an empty token and fails the
 # preprocessor. Same set, same values as the sibling RedMagic port.
 ENABLE_SECUREBOOT = "1"
+# The volume scripts/build-power-on-image.py packs: it must carry
+# Nx769jPowerOnFatDxe instead of the recovery one, hand the kernel to DarwinBoot,
+# and expose the CDC console. The recovery menu image is a separate build.
+NX769J_POWER_ON_MENU = "1"
+NX769J_RAM_PROBE = "1"
+NX769J_CDC_HAL = "1"
 MEMORY_PROTECTION = "TRUE"
 SHIP_MODE = "FALSE"
 BUILDID_STRING = "nx769j-research"
@@ -286,12 +296,18 @@ volume = "NX769JESP"
 size_mib = 128
 loader = "firmware"
 title = "UniXNU iOS 27.0.1 (kernel diagnostics)"
-dram_size = "0x80000000"
+# Address envelope from DDR0 to the end of DDR2. DarwinBoot reports usable
+# high memory and free low runs separately. Gaps never become conventional RAM.
+dram_size = "0xB80000000"
 panic_screen = false
 tools = false
 timeout = 8
 kernel_args = [
   "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+  # Use the measured high span. Keep the CPU1 observer and all EFI allocations out of low RAM adoption.
+  "window-auto=0", "outside-bs=0", "outside-splash-tail=0", "payload-disk-outside=0",
+  # Reserve 2 GiB for the compressor on this 4 KiB kernel. Leave VA for the KMEM ranges.
+  "vm_compression_limit=524288",
   "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1", "nx769j-cdc=1",
   "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
   "nx769j-ufs-ro=1", "nx769j-root=1", "native-ufs-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
@@ -304,7 +320,9 @@ kernel_args = [
 
 [payload.adt]
 chip_id = "0x8140"
-owned_memory_size = "0x80000000"
+owned_memory_size = "0x380000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
 cpu_regs = "0"
 psci_method = "smc"
 packed_data_ramdisk = true

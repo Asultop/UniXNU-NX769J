@@ -6,7 +6,11 @@ static struct nx_edl_result edl_smc_call(uint32_t fid, uint64_t arg1, uint64_t a
 {
     /* A timed-out poller can be holding busy in MMIO. The watchdog must
      * never touch the controller, not even to print the reset trace. */
+#ifndef NX_EDL_QUIET_ONLY
     if (trace_usb) edl_trace_call(fid, arg1);
+#else
+    (void)trace_usb;
+#endif
     register uint64_t x0 __asm__("x0") = fid, x1 __asm__("x1") = arg1;
     register uint64_t x2 __asm__("x2") = arg2, x3 __asm__("x3") = arg3;
     register uint64_t x4 __asm__("x4") = 0, x5 __asm__("x5") = 0;
@@ -20,10 +24,12 @@ static struct nx_edl_result edl_smc_call(uint32_t fid, uint64_t arg1, uint64_t a
          * the original arguments and the continuation in x6. */
         if ((fid >> 24) == 0x02 && (int32_t)x0 > 0) continue;
         if ((fid >> 24) != 0xc2 || x0 != 1) {
+#ifndef NX_EDL_QUIET_ONLY
             char trace[] = "\r\nNX769J EDL SMC 0000000000000000 0000000000000000\r\n";
             nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC ") - 1, fid);
             nx_edl_hex(trace + sizeof("\r\nNX769J EDL SMC 0000000000000000 ") - 1, x0);
             if (trace_usb) dwc3_queue(dev, trace, sizeof(trace) - 1);
+#endif
             return (struct nx_edl_result){(int32_t)x0, x1};
         }
         x1 = arg1;
@@ -34,10 +40,12 @@ static struct nx_edl_result edl_smc_call(uint32_t fid, uint64_t arg1, uint64_t a
     return (struct nx_edl_result){-1, 0};
 }
 
+#ifndef NX_EDL_QUIET_ONLY
 static struct nx_edl_result edl_smc(uint32_t fid, uint64_t a, uint64_t b, uint64_t c)
 {
     return edl_smc_call(fid, a, b, c, 1);
 }
+#endif
 
 static struct nx_edl_result edl_smc_quiet(uint32_t fid, uint64_t a, uint64_t b, uint64_t c)
 {

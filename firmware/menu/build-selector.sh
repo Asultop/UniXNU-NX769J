@@ -27,6 +27,10 @@ git -C "$1" archive "$revision" package | tar -x -C "$stage"
   if [[ $mode == power-on ]]; then
     git apply "$board_menu/power-on.patch"
     cp "$board_menu/../Platforms/ZTE/nx769jPkg/Include/Nx769jAndroidBoot.h" UniXNUPkg/Library/UniXNULib/
+    # A menu entry that enters download mode, so recovery never depends on the
+    # key combination or on the panel answering. Anchored edits rather than a
+    # context patch, because the two patches above move this code.
+    python3 "$board_menu/edl.py"
   fi
   UNIXNU_BUILD_DIR="$PWD" bash build.sh -b DEBUG -t CLANGPDB
 )

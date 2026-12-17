@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "Nx769jEdl.h"
 
+#ifndef NX_EDL_QUIET_ONLY
 void nx_edl_hex(char out[16], uint64_t number)
 {
     static const char digits[] = "0123456789abcdef";
@@ -36,6 +37,7 @@ enum nx_edl_request nx_edl_byte(struct nx_edl_input *s, uint8_t byte)
     s->challenge = 0;
     return valid ? NX_EDL_GO : NX_EDL_NONE;
 }
+#endif
 
 /* HyperOS4 ResetRuntimeDxe, EfiResetPlatformSpecific("EDL"). The cookie
  * address is DloadCookieAddr from the stock uefiplat.cfg. Use the SCM I/O

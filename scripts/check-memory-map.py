@@ -38,12 +38,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fdt  # noqa: E402  the scripts directory is not a package
 
+# Exact usable high banks on the 16 GiB NX769J. The gaps are not allocatable.
+HIGH_RAM = {
+    'High_RAM0': (0x880000000, 0x2F700000),
+    'High_RAM1': (0x8B0000000, 0x08F00000),
+    'High_RAM2': (0x8C0000000, 0x140000000),
+    'High_RAM3': (0xA00000000, 0x200000000),
+}
+
 # The UEFI's own DDR layout, in the order the map declares it. Anything else
 # inside the DRAM window has to be explained by a reservation.
 UEFI_REGIONS = (
     'FD Reserved', 'UEFI FD', 'UEFI FD Reserved', 'CPU_Vectors', 'Info Blk', 'MMU PageTables',
     'Log Buffer', 'UEFI Stack', 'SEC Heap', 'Sched Heap', 'FV Region',
-    'UEFI RESV', 'Kernel', 'DXE Heap', 'High_RAM',
+    'UEFI RESV', 'Kernel', 'DXE Heap', *HIGH_RAM,
 )
 
 # Matches one `gMemoryDescriptor[]` entry. The fields after the length are
@@ -75,6 +83,11 @@ class Region:
         """True when this is a DDR descriptor rather than a register region."""
         return self.resource != MMIO
 
+    @property
+    def empty_demura(self) -> bool:
+        return (self.source == 'dtb' and self.address == 0 and self.length == 0
+                and self.name in ('demura_region_0', 'demura_region_1'))
+
     def covers(self, other: 'Region') -> bool:
         return self.address <= other.address and other.end <= self.end
 
@@ -94,7 +107,8 @@ def map_regions(path: Path) -> list[Region]:
     if not path.is_file():
         fail(f'{path} not found')
     regions = []
-    for match in DESCRIPTOR.finditer(path.read_text(encoding='utf-8')):
+    source = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', path.read_text(encoding='utf-8'), flags=re.S)
+    for match in DESCRIPTOR.finditer(source):
         regions.append(Region(match.group('name'),
                               int(match.group('address'), 0),
                               int(match.group('length'), 0),
@@ -159,16 +173,21 @@ def audit(descriptors: list[Region], reservations: list[Region],
     """
     problems: list[str] = []
 
-    # The register regions are MMIO and deliberately live outside DRAM. Every
-    # DDR descriptor, on the other hand, has to sit inside the DRAM window: one
-    # reaching past it would reserve or allocate where the board has no RAM.
+    for name, (address, length) in HIGH_RAM.items():
+        banks = [region for region in descriptors if region.name == name]
+        if len(banks) != 1:
+            problems.append(f'expected exactly one {name} descriptor, found {len(banks)}')
+        for bank in banks:
+            if (bank.address, bank.length, bank.resource) != (address, length, 'SYS_MEM'):
+                problems.append(f'{bank} must be SYS_MEM at 0x{address:x} + 0x{length:x}')
+    for region in descriptors:
+        if region.name.startswith('High_RAM') and region.name not in HIGH_RAM:
+            problems.append(f'unexpected high RAM descriptor: {region}')
+
+    # Only the four measured banks can extend beyond the low DRAM window.
     in_dram = [region for region in descriptors if region.dram]
     for region in in_dram:
-        if region.name == 'High_RAM':
-            if (region.address, region.length) != (0x8c0000000, 0x100000000):
-                problems.append(f'{region} differs from the measured High_RAM bank')
-            continue
-        if not dram.covers(region):
+        if region.name not in HIGH_RAM and not dram.covers(region):
             problems.append(f'{region} is not inside the DRAM window '
                             f'0x{dram.address:x}..0x{dram.end:x}')
 
@@ -177,7 +196,14 @@ def audit(descriptors: list[Region], reservations: list[Region],
             if first.overlaps(second):
                 problems.append(f'descriptors overlap: {first} and {second}')
 
+    reservations = [region for region in reservations if not region.empty_demura]
     for reservation in sorted(reservations, key=lambda region: region.address):
+        if reservation.length == 0:
+            problems.append(f'unexpected empty reservation: {reservation}')
+            continue
+        for bank in in_dram:
+            if bank.name in HIGH_RAM and bank.overlaps(reservation):
+                problems.append(f'{reservation} overlaps allocatable bank {bank.name}')
         owners = [region for region in in_dram if region.covers(reservation)]
         if not owners:
             problems.append(f'reservation not covered by the map: {reservation}')
@@ -233,8 +259,11 @@ def main() -> int:
         for band in free:
             print(f'    0x{band.address:08x} + 0x{band.length:x} ({band.length // 0x100000} MiB)')
 
+    placeholders = [region for region in reservations if region.empty_demura]
+    for region in placeholders:
+        print(f'  empty FDT placeholder: {region}')
     print(f'check-memory-map: {len(descriptors)} descriptors, '
-          f'{len(reservations)} fixed reservations, '
+          f'{len(reservations) - len(placeholders)} fixed reservations, '
           f'{len(claimed)} covering one, {len(unexplained)} unexplained')
     for problem in problems:
         print(f'  {problem}')
