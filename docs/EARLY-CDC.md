@@ -1,5 +1,18 @@
 # Early USB diagnostics on NX769J
 
+## RAM64, December 15, 2026
+
+The complete RAM63 backup matched `03b4ba0f4e1c650bcf702f67af3b9954f3405b1db295c9a7eba4474cac40d3fb`.
+The full boot_a readback matched `5e17427836b4f94cfd42f2c94ffc120081c280ac150611f23d27412ccbc8c1fe`.
+CDC SHA256 `34dd1d0e2bc664f265e967b8cc515665cf49439886bdb0c152921c66d4996767`
+covered 4,186,038 bytes and 116 ACKs. No panic or UI restart loop was detected.
+BCL recorded 6,822 valid samples, no invalid samples and a minimum of 4,135 mV.
+TSENS peaked at 64.8 C. Six complete CRC frames show lock digits at 290.099 s
+and home at 330.134 s with app icons and blank widget areas. Frame 7 stopped
+at row 2396 of 2480. No Preferences launch was observed. CDC-EDL GO preceded
+fresh COM10 05c6:9008 on USB 1-2.2 by 0.439 s. See `out/ios27/ram64/hw.log`,
+`observed.txt`, `milestone.txt` and `ram64-timeline.png` in the same run directory.
+
 The 24A446 normal boot image starts the USB console after `ExitBootServices`
 and before CPU0 branches to XNU. The first data a host can receive includes
 DarwinBoot's kernel and video addresses, entry words, EL1 registers, boot
@@ -422,8 +435,14 @@ if XNU is progressing.
 The kernel reported missing nonce data, `/chosen/asmb`, the interrupt
 controller, CPU debug interface, panic region and manifest information.
 AMFI reported a VM and skipped the PMGRAON latch on the AVP path. Policy
-loading alone does not qualify these services or hardware PMGR. No 24A446
-root mount, launchd, iOS display, input, SMP or GPU result was observed.
+loading alone does not qualify these services or hardware PMGR. These captures
+ended before a root mount or launchd and contain no display, input, SMP or GPU
+checkpoint. Later 24A446 observations are recorded in
+[`docs/HOST-VERIFY.md`](HOST-VERIFY.md) and `porting.toml`.
+
+The PMGR shim and `patches/xnu/nx769j-pmgr.patch` have since been removed from
+the active target. This section remains a record of the earlier strict-fileset
+run.
 
 | Artifact | SHA-256 |
 | --- | --- |
@@ -1448,3 +1467,524 @@ were interleaved with other logs. The host SID7 parser also skipped
 `cb814699466466002bc708f8e9df34472170935639273113b54d0f41222a3058`.
 The host received 48 watchdog ACKs, observed no panic and exited 0. COM10
 returned on USB `1-2.2` 0.463 seconds after the commanded CDC-EDL GO.
+
+## D94AP RAM runs 42 and 43
+
+On December 15, 2026 (Shanghai), RAM42 reported seven available CPUs.
+Logical CPUs 1 through 6 reached step 7 with the expected MPIDRs and zero
+PSCI errors. The shared secondary count stayed at five. ArmCpu `7620b651`
+increments this diagnostic with a load, add and store. The old observer
+suppressed TSENS. The host stopped after 35 seconds without a reading.
+`hw-ram42/boot.cdc` has SHA-256
+`4651c5e4c8153a8797839aceb81a3444e360631579ec5d62b1e968692166f8b6`.
+COM10 returned on USB `1-2.2` 0.495 seconds after CDC-EDL GO.
+
+RAM43 keeps read-only temperature sampling on a verified topology. A
+positive undercount requires timer and IPI progress on every logical CPU
+before control. Host tests cover the mismatch. RAM43 itself reported six
+secondaries. Of 64 unprefixed SMP reports, 57 had all three masks at `0x7f`.
+The 62 thermal reports peaked at 61.4 C. BCL windows covered 5935 ticks,
+zero invalid pairs and a minimum of 4285 mV. The final DVFS vote counts
+were 808, 391 and 998 with no failure.
+
+Strict prelink, 149 host tests, 265 branch targets, 11 QEMU image cases
+and both menu paths passed. The guest, a second transfer, the FAT payload
+and the unpacked boot image agreed on kernel SHA-256
+`41d1cb5c9683cdca6ef69f4b3a6b67200de1f0159e91b872f44e40a944cd9d31`.
+The first standalone copy later differed by two bytes. Its cause is unknown.
+Keep `ram43/kernel.macho.discrepancy` and `out/ios27/ram43/guest-recheck.log`.
+After a full backup, only `boot_a` changed. The 96 MiB readback matched
+`e211f731b4d56809b3728477497953b6a3e347f1394f8d18698eeb0eec9e2bbd`.
+
+DarwinBoot handed off to XNU. OS and SystemOS verified. D94OS,
+SystemCryptex and RAM OwnerData mounted. The log records launchd PID 1,
+SpringBoard PID 30 and backboardd PID 61. Goodix reported 533 frames,
+498 contact samples and 11 downs in 70000 polls without errors or resets.
+HID accepted 384 reports and refused none. The key worker saw no events
+or faults in 7500 polls. Physical keys remain unverified. GPU CX returned
+zero after three writes. The SMMU scan found no active mapping. The GMU
+scratch pages were released. ADSP still reported `items=0xe ready=0`.
+Fan APID 566 returned status 4. None of this demonstrates GPU rendering,
+audio or fan control.
+
+GOP reported 1008 swaps, 1007 copies, 1008 retirements, one blank and no
+refusals or errors. At copy 960 the average copy was 5916 us and the maximum
+was 9056 us. Of 959 inter-copy gaps, 181 exceeded 100 ms. Copy time alone
+does not measure responsiveness. The five CRC-checked CPU-side previews in
+`hw-ram43/panel` show the logo at 132.047 s, its fade at 246.822 s, lock
+screen at 249.695 s, Home at 260.031 s and a white opening surface at
+294.591 s. The Weather and Calendar widgets were white. More app icons
+appeared later. These previews do not verify physical scanout.
+
+Preferences PID 488 logged 45076 wakeups over about 13 seconds at 296.034 s.
+At 315.355 s XNU reported a crash and a full corpse queue. Neither message
+identifies the exit reason. The early PID filter skipped this application.
+`hw-ram43/boot.cdc` contains 3318254 bytes with SHA-256
+`852f15c09d8d594288bc13af68299651687ffc4995bbbb8fd4d26576863b7481`.
+The host received 101 watchdog ACKs, saw no kernel panic and exited 0.
+COM10 returned on USB `1-2.2` 0.430 seconds after commanded CDC-EDL GO.
+
+## D94AP RAM run 44 (host only)
+
+RAM44 added a read-only log of stable LPG fields when decoding fails. It
+passed strict prelink, 150 host tests and the QEMU checks. Image SHA-256
+`5cd17a2527161eaf7b03c0fd6342392347559477f38d77d0cbccc8b9409b4f7c`
+was not installed. RAM43 remained the baseline for RAM45.
+
+## D94AP RAM runs 45 to 50
+
+The local evidence root is `D:/UniXNU-NX769J/24A446`. Each run uses
+`hw-ramN/boot.cdc` and `hw-ramN/after/boot_a.img` (96 MiB). The second
+RAM45 capture used the installed image. Return times measure CDC-EDL GO
+to a fresh `05c6:9008` on USB `1-2.2`, not a watchdog timeout.
+
+| Run | Readback SHA-256 | CDC SHA-256 | Bytes | ACKs | Return (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| 45 | `29e18553fa0771481da67e5da5371e4e2b4f5f801e2e98ea4f0cd6fab766ed66` | `4f876c3cdc9ca3fec805e5d24e8305997c2747ed3062015e239144b3c302e750` | 1942079 | 117 | 0.421 |
+| 45-settings | `same RAM45` | `b2220882ee9e890e5a5228cd608d1235116d397d3b6224ea4961ff4cd303e968` | 1306710 | 162 | 0.454 |
+| 46 | `0fe249c66b345bb19da4de0ea345d27ce855fbd932f68e541554654a3d5cebf1` | `a45fd14eaa1816707c1b4228dd859255fcad402d09ae24e9ca812e87fd93b6f1` | 1536073 | 149 | 0.489 |
+| 47 | `61ac186ad601aab8d817c0dc95c60ddc1267ec4d1bdb75f89e66ae8d2cd7caa6` | `a76987cc9368cca7c56895666ef3ef5e39be4514050a6e457734629ed54d1fbe` | 1705218 | 150 | 0.438 |
+| 48 | `91aec2bdb46c87165f700768916054b751d52082bdaea3b46f3629f1592a122b` | `824d065fc7f54e26b5671ed540fe81a4c7296af1fc66d664a6b5df252fe37fd0` | 1258992 | 116 | 0.447 |
+| 49 | `5a44218485e38123ae0b59ee84d5a585be830fd71e4d70835d953c0f81893f76` | `837abe501eefd96c4fb35540d50ed1380c9e252fef6a9c0d26f5dcc9647adcdd` | 1306310 | 116 | 0.439 |
+| 50 | `3040c0f5787ce9d9278625134d5e6e89efb4a70ebd3b15b9022fef0d9ffae7c5` | `3550f022e7d64b139ea893c558c78cb4a28bb776262edc8b22a707eaa9e604a6` | 1329856 | 116 | 0.439 |
+
+RAM45 captured Preferences PID 559 activation at 352.311404 s, a wakeup
+report (45015 over about 17 s) and exit at 376.988193 s with status `0x9`
+and reason `10/0x8badf00d`. This identifies the application watchdog, not
+the blocking operation. Retain the 16 frames in the second capture. Track
+white Weather and Calendar widgets independently from slow application
+launch. The user reports that application icons are present.
+
+RAM46 logged 184205266 us for 1966080 UFS reads. RAM47 added a bounded
+fast poll before the paced wait and logged 171776757 us. RAM48 and RAM49
+logged 177057439 and 172706150 us at the same read count. Block counts
+differ. These observations do not establish an application speedup.
+
+RAM48 through RAM50 found no active GPU mapping. The SMR sample was zero,
+but CB2 through CB21 retained nonzero SCTLR state (`all=2102 any=3fffe71e`).
+Do not reclaim these contexts. RAM49 and RAM50 repeated the same PCIe0 GCC
+snapshot (`off=3f`). RAM50 saw UART14 SE6 `80004000`, `off=1` and matched
+eight WCN command DB keys. Only timestamped copies survived for BT and WCN.
+Replay `scripts/nx769j-milestone.py` on the raw capture. These rows do not
+establish voltage, PCIe link, UART activity or radio firmware readiness.
+
+The two stock trees in `out/ios27/ram50/handoff.log` agree on DWC3, MPSS
+and IPA routing. Native USB remains off while early CDC owns the controller.
+Reading the modem FAT volume does not start MPSS. DTC still reports missing
+`reg` or `ranges` on `/soc/hwlock` and `/soc/display`. Resolve those from
+provider bindings rather than adding guessed registers.
+
+RAM50 verified OS and SystemOS and mounted volatile Data. Of 71 plain SMP
+reports, 64 had all three masks at `0x7f`. The peak was 62.5 C. All 6824
+BCL pairs were valid, minimum 4285 mV. Goodix recorded no contacts in 77500
+polls. The key worker recorded no events or faults in 8625 polls. Six
+CRC-checked previews in `hw-ram50/timeline.png` show the logo at 127.779 s
+and the lock screen from 309.448 to 386.371 s. GOP retired 2400 copies
+without a blank or error. These are CPU images, not physical scanout or
+GPU evidence. ADSP completed the proxy exercise with `submitted=0` and
+ended at `items=0xe ready=0`. No audio or charging service is established.
+
+## D94AP RAM runs 51 to 54
+
+All four runs used volatile Data. The evidence root and return-time definition
+are the same as for runs 45 to 50. Each `hw-ramN` directory contains the full
+before and after images, `verified.json`, `boot.cdc`, `milestone.txt`, the
+CRC-checked previews in `panel` and the contact sheet `timeline.png`.
+
+| Run | Readback SHA-256 | CDC SHA-256 | Bytes | ACKs | Return (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| 51 | `8b4f160eb9f44edec4fb3f18a7847849d3dc524e51c8ec1fd9e0e12ee73ce744` | `00bd3d1ab6b9b490d7ef8d120cd5cec8f8729dd62ba04ee2f50532a7a593bbb3` | 1258459 | 116 | 0.443 |
+| 52 | `24747f61ba528f5912ae155b96190ffb3701b4a1665cc01f9435b24dd6fb0e0d` | `cfc7d6decd2ad79729c8c03516d0d04caf94e7a98e7f285e439a915c5e952150` | 1429025 | 116 | 0.438 |
+| 53 | `749a34db951b08694f6d4a2f9dd2394579aeb8a87904b25a46bd304937482422` | `8ff6322e25a9ec1045f354178113d6840b7eb1e75d6c274b2a82dfeba804eeda` | 1142940 | 116 | 0.455 |
+| 54 | `e71db126b73a255c803e8ac70407c0ebec4e90a4fc75e8bceb0a27fadbf57989` | `15262dfb01a50b7a4cdbce5a0209256ac4093f929d977f3af8bfb6ee531953c5` | 1136180 | 116 | 0.438 |
+
+| Run | SMP full / plain | Peak C | Valid BCL pairs | Minimum mV | Frames | First captured lock screen (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 51 | 67/74 | 64.8 | 6824 | 4285 | 6 | 300.062 |
+| 52 | 65/71 | 64.8 | 6924 | 4285 | 7 | 278.227 |
+| 53 | 64/71 | 63.7 | 6726 | 4285 | 5 | 335.916 |
+| 54 | 64/70 | 65.2 | 6725 | 4235 | 5 | 338.480 |
+
+Full means ready, timer and IPI were all `0x7f`. BCL minima use the window
+records, not the less frequent serial voltage lines. No invalid pairs or
+kernel panics were observed. Frame times are samples, not transition times.
+RAM53 logged a blank after copy 11 at 331.847879 s. RAM54 logged two after
+copy 13 at 326.130049 and 326.135929 s, with no transfer errors. These do
+not identify the cause of white widgets. RAM54 recorded 77500 Goodix polls
+and 8625 key polls without contacts, events, resets or key faults. Both HID
+interfaces registered. No unattended capture tests a physical gesture.
+
+The [DRV2 control](official-adsp-rails.md#board-result-and-production-limit)
+failed. RAM54 still reported `items=0xe ready=0`. The GPU survey found no
+active SMR and retained nonzero CB2 through CB21 state. Neither an ADSP
+launch nor GPU rendering is established.
+
+Run `python3 scripts/nx769j_audio.py` with the ABL and live Android DTBs.
+`out/ios27/ram52/audio.log` records both hashes and the GPR, GENI/AW882XX
+and WCD939X checks. The [GPR fixture](../package/tests/gpr_host.c) tests
+an owner-assigned port, token, connection generation, timeout, retry and
+malformed replies. It has no GLINK endpoint. Require DSP power, PAS, Ready
+and crash handling before testing SPF, graph creation, routes and DMA.
+
+The last RAM54 shadow record covers 2523136 physical reads, 4464919 blocks
+and 223571882 us in the transport. Of the requests, 2373310 were single blocks
+(94.06%). A 4096-tag direct map found 303416 full requests (12.03%) and
+306580 matching blocks (6.87%). No reads were skipped. Do not equate this
+with launch latency. The read-only RAM53 voltage refresh before RAM54 is in
+`hw-ram53-supply-1445`, separate from the main capture.
+
+## RAM55 verified root cache
+
+The full 96 MiB backup matched RAM54. The strict fileset had complete
+mappings and no missing or stubbed symbols. QEMU read all 1000 argument
+bytes and the firmware suffix. The Android menu check passed.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `57bed0967f63c75dc7953fde2d071057f4ef677d9d9b96798368beb711c06f37` |
+| Kernel | `5036328e318789e3216d46e0eda646d46401b8fbf4113159238ec8629ba33255` |
+| Payload | `6c203866715622e9193532c58c19b15fba1621c03ec27e0c45bc1bc37a75cd85` |
+| Candidate and full boot_a readback | `be2c7ed9adb6395d4e28bce09a7db397a44e22e4254734fa11a9563fe03f4837` |
+| hw-ram55/boot.cdc | `4cc309fa3b85f4a50c3bb9b6eda83d4b784b5e4990887e70a43c5ad0917d59ba` |
+
+Both root policies passed. The [read cache](IOS-ROOT-STORAGE.md#verified-ram-data-read-cache)
+allocated 16777216 bytes. The last sample recorded 2359296 physical commands,
+4352750 blocks and 210238421 us of transport time. Of 2700557 logical reads,
+341261 hit (12.64%). The single-block rate was 341261/2544162 (13.41%).
+No rejects or root read failures appeared. RAM54 and RAM55 handled different
+workloads. Neither capture measures application launch latency.
+
+The 1308164-byte capture contained 116 ACKs and no detected panic. All 6821
+BCL pairs were valid. The minimum was 4235 mV and TSENS peaked at 63.3 C.
+The complete SMP masks appeared in 64 of 70 plain rows. Six CRC-checked
+frames showed the logo at 123.997 s, a dim logo at 297.801 s and the lock
+screen at 301.244, 311.264, 341.278 and 366.296 s. One blank and zero errors
+appeared in the last GOP totals. No contacts or key presses were recorded.
+The settings watchdog, slow launches and white widgets remain separate open
+issues. The user confirmed the application icons are present.
+
+GPU CB2 through CB21 retained state. The GMU release reported `mapped=0`.
+L14B again returned three zeros and the ADSP worker kept submission inhibited.
+CDC-EDL GO preceded fresh COM10 `05c6:9008` on USB `1-2.2` by 0.438 s.
+
+## RAM56 radio pin handoff
+
+The 96 MiB backup matched RAM55. Strict prelink, the 1000-byte QEMU argument
+check, the Android menu check and the full boot_a readback passed.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `86801ddfd564b0ec34ee8b5064d250fa21214b068ee43392e89df8f47dd7e43b` |
+| Kernel | `0b52d8ffcc0fc7453c0ade268fb89844cc5df85852577f3693fb416a5a067ac8` |
+| Payload | `a09180fe2427d4ef7531862a11f5feeeaab099c53c843cd23b858a6640570e32` |
+| Candidate and full boot_a readback | `032e4ab411e3f370af3e26fa6ac2e214333043eddbc05d60114ec6fc7609cab3` |
+| hw-ram56/boot.cdc | `e04f716a5584585d6a87c90e7cd4261b5378819119f73172148be08dd37e7b8f` |
+
+The 1428138-byte capture contained 116 ACKs and no detected panic. All 6824
+BCL samples were valid. The minimum was 4235 mV and TSENS peaked at 62.9 C.
+The three complete SMP masks appeared in 64 of 70 samples. Both root policies
+passed. The last cache sample counted 2424832 physical reads, 4450024 blocks
+and 217104744 us in transport. Hits covered 352095 of 2776927 logical reads
+(12.68%) and 352095 of 2612488 single reads (13.48%). No hit was rejected.
+
+Seven CRC frames showed the logo at 121.486 s, a dim logo at 281.366 s and
+the lock screen at 285.522, 295.539, 325.555, 350.562 and 380.583 s. The
+last GOP totals showed 3911 copies, one blank and zero errors. Goodix and key
+polls saw no contacts or presses. The lock screen clock and low battery icon
+remain unverified against the host time and BCL samples. No application was
+launched from the lock screen.
+
+The paired GCC snapshots showed CLK_OFF masks `3f` and `1`. Command DB
+resolved eight distinct providers in 2848 reads. The seven TLMM pins matched
+on both passes (`reads=28 mux=0 oe=0 in=60 latch=0 writes=0`). Only GPIO95
+and GPIO96 read high. No clock, enable, reset or rail was changed by this
+probe. GPU CB2 through CB21 retained state. The L14B control still returned
+three zeros. DSP submission remained inhibited. CDC-EDL GO preceded fresh
+COM10 `05c6:9008` on USB `1-2.2` by 0.431 s.
+
+## RAM57 early panic and RAM56 recovery
+
+Do not boot RAM57 again. Prelink, QEMU and the full boot_a readback passed.
+UFS reported slot 106 and bank 70. GCC, rail and pin snapshots completed.
+The observer then reported `NX769J EARLY panic` without a WCN stream result
+or a backtrace. The failing instruction is unknown. Treat the early marker
+as a failure even when the console has no panic string. The capture ended
+with two ACKs including a fresh post-fault ACK. CDC-EDL returned in 0.431 s.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| RAM57 source archive | `8552d3b8386f0c8dffad628cac4eda3ea3edd63ab5aa54ef90ddcd915ea6afc4` |
+| Failed boot_a and saved readback | `147e49c396660d5e523efc9aca32ea6110d4b49fffdc882645cf2a66c4ac77d9` |
+| hw-ram57/boot.cdc | `45e23a70fb9a07d428738f1c60a41e24901dbe1930f230dfdcf3ab006a45704e` |
+| Restored boot_a and full readback | `032e4ab411e3f370af3e26fa6ac2e214333043eddbc05d60114ec6fc7609cab3` |
+| hw-ram56-recovery-after-57/boot.cdc | `7793f5324feec3a3af0513968c78bddfb6e29d80ce3eefe2d8a48bed1d28b5e0` |
+
+After restoring the 96 MiB backup, both root policies passed. The capture
+contained 1366579 bytes, 115 ACKs and no detected panic. All 6821 BCL samples
+were valid. Minimum supply was 4235 mV and peak temperature was 62.1 C.
+The three SMP masks were complete in 64 of 70 samples. The cache had 344340
+hits and zero rejections at 2375680 physical reads. Seven CRC frames showed
+two logo states and five lock screens from 290.888 to 387.707 s. GOP counted
+3617 copies and zero errors. No physical input occurred. GPU CB2 through CB21
+retained state and L14B still returned zeros. CDC-EDL returned in 0.444 s.
+Independent enumeration confirmed COM10 `05c6:9008` on USB `1-2.2`.
+
+## RAM58 passive radio survey
+
+The full 96 MiB backup matched RAM56. The 24A446 RAM build passed strict
+prelink and 14 QEMU checks including Android entry restoration. The signed
+OS and SystemOS windows passed. The last UFS sample counted 2392064 physical
+reads, 4403697 blocks and 213911523 us in transport. Of 2738702 logical
+reads, 346638 hit the cache. There were zero rejections.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `e2d992e5bd43452c68f2cb954d0bbfaddafb7453d1d0647dac9232948ef4d6ff` |
+| boot_a and full readback | `22ab16cd65830bd4b23d1f36fc7810c8cace9094805f1fad0f4f17814c1a4873` |
+| hw-ram58/boot.cdc | `8ac9d85ac2220fe3a3eaf1b0e5da78f88032e6b04396a3e9c5d4a757e3eb68c3` |
+
+The 1342891-byte capture had 116 watchdog ACKs and no detected panic. All
+6726 BCL samples were valid. Supply reached a minimum of 4185 mV and TSENS
+peaked at 63.7 C. The three SMP masks were complete in 65 of 71 samples.
+GOP reported 2795 copies, zero blanks and zero errors. Six CRC frames showed
+the logo at 120.098 s, a dim logo at 308.444 s and the lock screen from
+310.641 to 375.670 s. No physical input or Settings launch occurred.
+
+ShengUfs observed 107 groups, two valid entries and no match for the three
+WCN streams. The UFS owner selected slot 106 and bank 70 without reuse. USB
+and IPA were outside this survey. GPU CB2 through CB21 retained state. L14B
+returned zeros and DSP submission stayed inhibited. CDC-EDL GO preceded
+fresh COM10 `05c6:9008` on USB `1-2.2` by 0.432 s.
+
+Keep the user reports separate. App icons are present. Apps launch slowly.
+Weather and Calendar widgets show white blocks. Settings responds late,
+shows a white screen and closes. RAM45 confirmed a Preferences watchdog
+exit with `0x8badf00d`. The blocking operation and any link between chronod
+and the widgets remain unknown. Revisit with process and UI evidence after
+hardware bring-up. The lock screen clock, battery icon and fan subtype `b`
+also remain open.
+
+## RAM59 USB and IPA stream survey
+
+The signed 24A446 OS and SystemOS windows passed after strict prelink, 14
+QEMU checks, a complete RAM58 backup and a matching 96 MiB boot_a readback.
+The separate RAM58 supply refresh had 198 valid samples, 4285 mV minimum,
+50.9 C peak and 13 ACKs. No partition was programmed during that refresh.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `288d8faf5d680cf964a17de6351619881066572886a275a9442952b451529cd6` |
+| Kernel | `5a047fa72ce51a12d2e23d19168ec79dc8a620422a58102b29e4c86742b11c3c` |
+| Payload | `f32df66c8ba72bdbd3531fded4f50a8a13db63ad2e497687f7d9ce3704e49cdd` |
+| boot_a and full readback | `60d90432ded62d70dfda0d6ade1693c440f1a223a9dadde745dab6152305f7ba` |
+| hw-ram59/boot.cdc | `93d34774cbdffba754e4bc86a985b650127c019ecfd1d6bf52a9e539ae0da97e` |
+
+The 1295345-byte capture had 116 ACKs and no detected panic. All 6823 BCL
+samples were valid, with a 4185 mV minimum and 61.0 C peak. The three SMP
+masks were complete in 66 of 72 plain samples. No contacts or key presses
+occurred in 77500 Goodix and 8625 key polls. Six CRC frames showed logos at
+122.562 and 308.993 s, then the lock screen at 312.603 through 377.619 s.
+GOP recorded one blank after copy 11 at 309.139 s, 2851 copies and zero
+errors. One chronod PID had corpse records. No Preferences launch was tested.
+
+The [USB and IPA walk](official-usb-network.md) found USB slot 0, bank 0,
+no IPA or WCN matches, and UFS slot 106, bank 70 without reuse. GPU CB2
+through CB21 retained state. GMU memory was released unmapped. L14B returned
+three zeros, so no DSP image was submitted. The final cache sample showed
+341595 hits in 2700891 requests, 2540829 verified singles, zero rejects,
+2359296 physical reads, 4364452 blocks and 212169963 us in transport. This
+is not an app launch measurement. COM20 detached after CDC-EDL GO. Fresh
+COM10 `05c6:9008` appeared on `1-2.2` 0.447 s after GO. Independent host
+enumeration saw the same port and no CDC device.
+
+## RAM60 verified sequential UFS reads
+
+The D94AP 24A446 RAM configuration used `nrc=2`. The 623 checked inputs
+matched the build archive. All 185 host tests and 14 QEMU checks passed.
+The full RAM59 backup and RAM60 readback matched their boot images. The
+separate RAM59 supply boot peaked at 43.6 C and returned to the same port.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `59ea09a0115b9efe7f63aff6fdd3edbc3988d754f0e9a3fd3152df38159d8c21` |
+| Kernel | `75f59dbb3cb6c231ccfc21680776c0cdac218a9dfd170c37a5382e1934e4b944` |
+| Payload | `2d29f9939bf75323dce9690acbdc8f7a7914c1af6beea70053cc2171ee66f80a` |
+| boot_a and full readback | `35feb08ed5be3ef61b92a9371a4bbf6d6a089e31d4b369318542d81eaddda5e9` |
+| hw-ram60/boot.cdc | `c01c1e67cee9593094377cbe712e2d1a56084dfcc0d5eb9f5921352db8368095` |
+
+Both root policies verified. APFS mounted D94OS, D94SystemCryptex and
+volatile OwnerData. See the [read comparison](IOS-ROOT-STORAGE.md#ram60-read-comparison).
+The capture had 1243699 bytes and 116 ACKs. No panic or UI loop was detected.
+All 6822 BCL samples were valid. The minimum was 4185 mV and the peak
+sensor reading was 62.5 C. The three SMP masks were complete in 64 of 70
+plain reports. CDC-EDL GO was followed by CDC loss and a fresh COM10 on USB
+`1-2.2` after 0.416 s. Independent enumeration confirmed only 9008 there.
+
+Six CRC frames show two logos and four lock screens. The first sampled
+lock screen was copy 15 at 307.351 s. GOP retired 2815 swaps with one blank
+and zero errors. In 80000 polls Goodix saw 298 frames, 280 contact samples,
+five downs, zero bad checksums and zero resets. The last sampled HID report
+showed 256 accepted and zero refused. The origin of these contacts is unknown.
+No bottom-edge summary, physical key event or Preferences activation was
+observed. The capture cannot establish release delivery or app latency.
+
+## RAM61 HID delivery and GPU contexts
+
+The full 96 MiB backup matched RAM60. The strict D94AP build passed both
+POST seals, 187 host tests and 14 QEMU checks. The diagnostic replay passed
+188 tests. The 1000 argument bytes included `nrc=2`. Both root policies
+verified. D94OS, D94SystemCryptex and RAM OwnerData mounted.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `9b187ff402cd83e63b9d1cb3b6d5eac4adbb2efe2e03530615cbbe9b1b219baa` |
+| Kernel | `bb70af14f0295415c489eba9532aceb571ecb417a4d3a50bb5801ff8164e9d42` |
+| Payload | `355f316cae195b96ea7acc21a96bb0d00836d5150322fb1b99d79f918ad2b9ff` |
+| boot_a and full readback | `b1ba56bbdde5b8db632ffc26da0f62696ed7aec6de965aab97a126df3219482f` |
+| hw-ram61/boot.cdc | `73ec8a158533c487417bd710bfbd47162122aa71e8c6bb6313eeb2765fc6b9d1` |
+
+The capture had 2129801 bytes and 116 ACKs. No panic or UI restart loop
+was detected. The minimum of 6922 valid BCL samples was 4185 mV with zero
+invalid samples. TSENS peaked at 63.7 C. All three SMP masks were complete
+in 64 of 70 plain samples. CDC detached and COM10 returned on `1-2.2`
+0.408 s after GO. Separate enumeration confirmed 9008.
+
+Six CRC frames show two logos, the lock screen at 311.484 s, a transition,
+home at 351.535 s and a white foreground view at 376.635 s. GOP retired 986
+swaps with one blank and no errors. The home frame has app icons and blank
+Weather and Calendar widgets. A chronod process had a corpse record. The
+relationship to the widgets is unknown. App load latency remains open.
+Preferences PID 584 activated at 353.021579 s and exited at 378.413580 s
+with status 9 and reason `10/0x8badf00d`. The SpringBoard watchdog interval
+was 25.392001 s. The capture includes 16 frames and slide `0x618000`.
+The exit reason alone does not establish the cause of the stall.
+
+Goodix recorded 1112 frames and 1091 contacts in 80000 polls with no bad
+checksums or resets. HID accepted six presses and six lifts. No contacts
+were active or pending at the last sample. No refusals, retries or physical
+key events were recorded. The source of the touches is unknown. No gesture
+was injected. Two copies of the cache row at physical count 901120 were
+interleaved with other output. Neither was a complete standalone row.
+The read-ahead history remains partial even with zero reported rejections.
+
+Across 140 GPU ownership reads, all 20 disabled candidate banks had nonzero
+controls with 18 distinct values. No route was active. Private GMU storage
+was released unmapped. The same RAM61 image booted for a supply check
+before RAM62. CB2, CB5 and CB18 changed by XOR `8200`, `40000` and `80000`
+respectively. The supply run peaked at 52.9 C and returned 0.456 s after GO.
+Neither run granted a context lease. ADSP still reported three zero L14B
+responses and no submitted image. USB retained slot 0 bank 0. UFS used slot
+106 bank 70. No IPA or WCN stream matched.
+
+## RAM62 interleaved root reads
+
+The D94AP RAM build passed 189 host tests, strict prelink, both POST seals
+and 14 QEMU checks. The 1000 argument bytes included `nrc=3`. The saved
+96 MiB `boot_a` matched RAM61. Only `boot_a` was programmed. Both root
+policies verified and D94OS, D94SystemCryptex and RAM OwnerData mounted.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `911dd4817b1185cee60df7765e8478d1946aa8ed20bf66bd7a1e4aaf0abbe1f8` |
+| Kernel | `ccd38288025b787546cfe57367587bb43c0077d79d77a7a1a8009d4b0f17ee09` |
+| Payload | `abf5f6e7654c6db53740c4f6638f2d37dba643abac6522b1e9b6d9fb3dd0adb9` |
+| boot_a and full readback | `bfb45e85be2f859ac1f91dec269bc432cf1762da24c10f67c75c69cd320544c0` |
+| hw-ram62/boot.cdc | `0fc0715b7044ba2442f50bf2a8fd2cb08acfc8f01caacf6e9b72938565a38cc2` |
+
+The 1445188-byte capture has 116 ACKs, no detected panic or UI restart loop,
+6823 valid BCL samples, zero invalid samples, a 4185 mV minimum and a
+64.1 C peak. All SMP masks were complete in 66 of 71 plain samples.
+COM20 detached and COM10 returned on USB `1-2.2` 0.450 s after CDC-EDL GO.
+
+GOP retired all 3344 copies without blanks or errors. Six frames passed CRC.
+The third shows the lock screen at 286.609 s. Goodix saw no contacts in
+77500 polls. Keys reported no events or faults in 8625 polls. No Preferences
+activation was captured. SpringBoard and chronod exceeded wake limits.
+chronod PID 262 recorded 45005 wakes in about 253 s and a corpse record.
+Keep widget rendering, wake sources and the RAM61 launch timeout open.
+
+USB retained slot 0 bank 0 and UFS used slot 106 bank 70. No WCN or IPA
+route matched. GPU controls were retained in all 20 candidate banks.
+The GMU buffer was released unmapped. L14B returned three zeros with rc=5
+and ADSP submitted no image. See [storage results](IOS-ROOT-STORAGE.md#ram62-interleaved-reads).
+
+## RAM63 local link measurement
+
+RAM63 passed 190 tests, strict prelink, both POST seals, all 14 QEMU checks
+and the 624-file input replay. The saved 96 MiB matched RAM62. Only `boot_a`
+was programmed. The full readback matched the QEMU candidate.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source archive | `24623f95ece4e04431b986c2a8c820513030529e4605c242268e6a5d04d62227` |
+| Kernel | `a132da60d08559ade847f4874cce284e15fb977c2330f629c74ee7df98805506` |
+| Payload | `246b17641011aa71b2c6189402c52fa414db2c7c2ebbca600ac809bdebed18c2` |
+| boot_a and full readback | `03b4ba0f4e1c650bcf702f67af3b9954f3405b1db295c9a7eba4474cac40d3fb` |
+| hw-ram63/boot.cdc | `e18a79f3aa3d84e0bf3c98f81ec888573d19376d4b414f7f7084467083046e4a` |
+
+All six UFS attributes matched Android. Both policies verified. The last
+cache pair covered 1818624 reads and 1430509 hits without rejections.
+The 5559167-byte capture recorded 116 ACKs, no panic or UI restart loop,
+6922 valid BCL samples with no invalid readings, 4135 mV minimum, 62.1 C
+peak and full SMP masks in 67 of 73 plain samples. COM10 returned on USB
+`1-2.2` 0.418 s after GO. A separate enumeration confirmed 9008.
+
+GOP retired 1012 copies without blanks or errors. Seven CRC frames show
+lock screen digits at 281.529 s and home at 324.420 s with app icons, white
+Weather and Calendar widgets and the Settings launch transition. The next
+home frame at 350.928 s shows both labels on black. Goodix recorded 1275
+contacts in 80000 polls, no bad frames or resets, five HID presses and
+five lifts with no pending work or retry. Their origin is unknown. No
+physical key event appeared in 8625 polls. No gesture was injected.
+
+Preferences PID 581 activated at 315.618068 s and exited at 345.572649 s
+with status 9 and reason `10/0x8badf00d`. The interval was 29.954581 s.
+The 16 recorded frames have slide `0x194c000`. The two launch failures
+have different sampled stacks. No single cause has been established.
+GPU bank controls remained nonzero, no stream was claimed, and private
+staging was released unmapped. USB and UFS retained slots 0 and 106.
+The L14B comparison failed again. ADSP remained unsubmitted.
+
+## 24A446 SM8650 shared-kernel loop and final boot, 2026-12-16
+
+The shared `UniXNU-sm8650-common` tree at commit
+`c385d9ce97b2ba3b72735e52c4622289f16c2572` was cross-built on the macOS
+container with `NX769J_GMU_IMAGE=.cache/gpu-firmware/gmu_gen70900.bin` and
+packed into the 96 MiB Android v4 `boot-24A446.img` candidate (SHA-256
+`d59615b105997452999b3195095d9b038efc6c1a89b0c7a4b7a54f0ea3c969e1`). The
+kernel used by the candidate has SHA-256
+`5e36f81f012d5006f4dffbb4e7a69e7eaac3def94f7676766521b015fc6f99ea`, and the
+128 MiB payload has SHA-256
+`6ba64e844db4277023519780816ffa96a1ab960ff18e9777fda4edf55e542c2e`.
+
+Two hardware rounds ran the full loop through the live GPT-selected `boot_a`:
+backup, write, full readback, reset, UEFI, UniXNU, CDC, host capture, CDC-EDL
+and fresh 9008. `out/sm8650-loop/hw-run1/summary.json` records `passed=true`.
+Round 1 backed up original `boot_a` (SHA-256
+`0ab7636153420dfecaefd0374eaf0497449104da7509e41b3622fec91d50e0c9`) and
+returned to COM10 at USB `1-2.2` 0.449 s after CDC-EDL GO; round 2 backed up
+the verified candidate and returned in 0.440 s. Both rounds logged handoff,
+XNU IRQ, SpringBoard, backboardd, 116 watchdog ACKs, and no fault or UI loop.
+Their finalized CDC captures are
+`hw-run1/round-01/cdc.raw` (1488474 bytes, SHA-256
+`30f41cf70ae220faed206a69bcd652f7be2ac7f1bc2975787a3965c9145e1340`) and
+`hw-run1/round-02/cdc.raw` (1443278 bytes, SHA-256
+`087a3751f219025648d65149258bbf78b4271841c09eeefbe3db3227f781ca69`).
+
+Both rounds recorded ADSP requests completing (`NX769J ADSP modem ok=1 step=6
+family=2 reads=18 calls=46`; `plan status=0 loads=55 bytes=24231064
+zero=43396913 config=56464`; `split status=0 image=0 program=0 files=58
+hashed=56 bytes=24299936 reads=6183 calls=1462`; `stage alloc=1 loads=56
+copied=24287528 zero=43396913 sealed=1 meta=1,1 submitted=0`) and GMU
+staging (`GMU plan=0 ext=77808 tcm=540 queues=17 first=60002350
+last=60012350 mapped=0`; `GMU clean=1 line=64 held=1`; `GPU CX status=0
+writes=3 wait_us=3 off=7000 value=1 mask=1f7f cx=f822f800 hw=80000202
+ahb=0 vote=1`).
+
+Final boot used the same verified candidate and was left running with a
+detached watchdog feeder. `out/sm8650-loop/hw-final3/final/final.json` records
+`handoff=true`, `xnu_irq=true`, `springboard=true`, `backboardd=true`,
+`fault=null`, `ui_loop=null`, `probe_alive=true` (PID 261292) and
+`cdc_edl_sent=false`. The device remained enumerated as CDC `1209:316d`
+(COM20) with serial `NX769J-24A446` after the run. See also
+`docs/SM8650-COMMON-EVIDENCE.md`.

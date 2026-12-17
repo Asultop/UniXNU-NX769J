@@ -1,8 +1,8 @@
 # NativeMetal user-space bring-up
 
 This investigation targets NX769J / SM8650 / Adreno 750, iOS 27.0.1
-`24A446`, D94AP and XNU `12377.121.6`. Runs 13 through 16 use separately
-identified kernels and images; run 16 is the current device checkpoint.
+`24A446`, D94AP and XNU `12377.121.6`. Runs 13 through 18 use separately
+identified kernels and images; run 18 is the current device checkpoint.
 All changes described here are uncommitted on base revision
 `2303ce7be3dee7a17016fcf041bd2b8b8fa89fca`.
 

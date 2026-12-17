@@ -7,6 +7,9 @@ open. The machine-readable part lives in [`board.toml`](../board.toml)
 `[firmware]`; the files to place in the Mu-Silicium checkout are staged under
 [`firmware/`](../firmware/).
 
+The active power-on and UniXNU build path documented here targets 24A446.
+Older profile-specific sections are retained as historical evidence.
+
 Read it alongside [UEFI firmware](https://unixnu.com/porting/uefi-firmware),
 which specifies the integration contract this design has to satisfy.
 
@@ -21,9 +24,7 @@ recovery. **Never flash the raw FAT, FD, kernel or generic boot image.**
 
 The menu selects UniXNU after eight seconds. Its second entry hands control
 back to the original Android kernel with the saved header, FDT and initrd.
-Recovery still uses the framed 64 MiB volume described below. The 20F66
-normal boot path takes its own 64 MiB input. Its generic 208 MiB payload
-setting does not apply to this path.
+Recovery still uses the framed 64 MiB volume described below.
 
 ### Capacity limits
 
@@ -268,7 +269,7 @@ that it moves back to UniXNU. To test power, select `shutdown` again and tap
 power once for the confirmation dialog. Release and tap power again to confirm.
 
 
-## Continuing the 20F66 kernel
+## Historical 20F66 kernel record
 
 On December 11, the owner confirmed working volume and power input in the menu
 with the `44faf81` FD. The two squares in the entry-hold image are its terminal
@@ -409,7 +410,7 @@ Accept live kernel output when Windows saves a marker emitted by XNU after
 `ExitBootServices` while the handset is still in that boot. The next checkpoint
 is the panic line and frames received before forcing the phone into EDL.
 
-### Verified CDC commits for iOS 16.5 (20F66)
+### Historical verified CDC commits for iOS 16.5 (20F66)
 
 Use `1851712938768fcd2252959e07d6a5eef6c3e043` for the revision 21 source tested on NX769J.
 Commit `4f55d07c6d81533219d4c88829dca11f536d1d63` records the matching image digest and USB transition in the [revision 21 handset record](#stock-edl-reset-from-the-panic-console-revision-21).
@@ -422,7 +423,7 @@ Commit `4f55d07c6d81533219d4c88829dca11f536d1d63` records the matching image dig
 | `882c2e0` | The Windows sender drains the final serial call trace before polling USB enumeration. |
 | `1851712` | The stock HyperOS4 reset sequence takes the handset from the XNU panic console to Qualcomm 9008. |
 
-### 20F66 CDC probe
+### Historical 20F66 CDC probe
 
 The single-port transport in `package/usb` derives from the MIT-licensed
 `usbcdc/usb` core at `nx789j-hakios-ios26` revision `f67420f` and the
@@ -1164,8 +1165,9 @@ Mu-Silicium SEC preserves the incoming FDT address as a `UINT64` in the
 entry-argument HOB `DAEE82E6-8090-4E72-BFB9-78C13CD4E359`. `UniXNURamDiskDxe`
 reads that handoff and publishes Block I/O; DiskIoDxe and FAT then expose
 `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`, which lets UniXNU read
-`\EFI\UniXNU\unixnu.toml` and list this board's entries from
-[`package/unixnu.toml`](../package/unixnu.toml).
+`\EFI\UniXNU\unixnu.toml`. The NX769J builders select the active menu from
+[`firmware/menu`](../firmware/menu/README.md) and bind its XNU entry to the
+values in `board.toml` `[payload]` and the selected build report.
 
 If the menu appears without the `xnu` entry, work through the five checks in
 [payload discovery](https://unixnu.com/porting/uefi-firmware#payload-discovery),
@@ -1362,11 +1364,12 @@ vendor DXE drivers — is described above with the command that closed it.
 | `PcdCPUCoresStackBase` | Inherited from `nx729jPkg`, and `MemoryMapLib` puts `UEFI Stack` at the same address. | Check it against the Lanai memory map and the splash reservation before the first boot. |
 | Silicium-ACPI tables | The SoC tables are Kailua's, which is SM8550: `APIC`, `GTDT` and `PPTT` describe Kailua's cores where this board has two A520, five A720 and one X4. Silicium-ACPI has no Lanai set. XNU reads the Apple device tree rather than ACPI, so this does not affect the XNU boot. | Build a Lanai table set, or drop the tables from the DSC if XNU is the only target. |
 | `early_security_init` | Unset. `extract-ipsw-pins.py` used to emit AMFI's kmod stub address, which is not what the hook calls. | Reversing task; see the packaging area of [`porting.toml`](../porting.toml). |
-| Boot on hardware | The handset reached DXE and the reduced firmware rendered the UniXNU menu error described above. | Follow [bring-up](https://unixnu.com/porting/bring-up) and [`docs/FLASHING.md`](FLASHING.md). |
+| Boot on hardware | The handset reached DXE and the reduced firmware rendered the UniXNU menu error described above. | Follow [bring-up](https://unixnu.com/porting/bring-up) and the current 24A446 records in [`README.md`](../README.md) and [`HOST-VERIFY.md`](HOST-VERIFY.md). |
 
 ## Related
 
-- [`docs/FLASHING.md`](FLASHING.md) — assembling and starting the boot image
+- [`docs/FLASHING.md`](FLASHING.md) — archived 20F66 build and flash procedure
+- [`README.md`](../README.md) — active 24A446 build overview
 - [`porting.toml`](../porting.toml) — the firmware area's scope, evidence and completion criteria
 - [`README.md`](../README.md) — board overview and the non-destructive install path
 
@@ -1449,7 +1452,7 @@ The ordinary power-on menu lists UniXNU first and Android second. An eight-secon
 
 The dd3a36a8 boot image uses the same Android entry, shim, board FD and Tango kernel as the Android-verified 4d657877 image. The FAT carries the 20F66 kernel that mounts both signed root windows and runs launchd. The latest handset run exercised the UniXNU timeout. The earlier handset run verified HyperOS boot.
 
-### 20F66 PMGR factory and the Sheng comparison
+### Historical 20F66 PMGR factory and the Sheng comparison
 
 The [official Sheng provider](https://github.com/UniXNU/UniXNU-sheng/blob/632d260efe314b07a481d260367b4d4984a2c4b2/package/ShengPlatformPower.cpp) has separate lifecycle and publication modes. Its release build requires `pmgr=2`. The [upstream checker](https://github.com/UniXNU/UniXNU-sheng/blob/632d260efe314b07a481d260367b4d4984a2c4b2/scripts/check-sheng-pmgr-observation.py) measures bounded QEMU execution, not this handset.
 
@@ -1459,7 +1462,7 @@ The phone profile pins the decompressed D22AP cache to `e6fa75598f47b5a9460a6091
 
 Only the 96 MiB dual-boot `boot_a` was programmed. Its full readback was `3bd029a22355bc4df5c545f1bc9c66864103dbd4f795b24ea38c7a8fe831714d`. The 185,360-byte `out/power-on/xnu-first/lockscreen/panel-observation/pmgr-native/hardware/cdc.bin` hashes to `456cb52d5198f57bd9d1cf9d5a3446f7312beff2362851768f846db577f73109`. CDC returned the handset to EDL. Android was not booted in this run. Data remained in RAM.
 
-### 20F66 RAM state provider
+### Historical 20F66 RAM state provider
 
 On December 13, 2026 the unmodified 20F66 PMGR and AMFI executables reached
 the lock screen with `nx769j-pmgr=4 data-persist=0`. This is an opt-in RAM

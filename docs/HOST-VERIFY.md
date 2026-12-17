@@ -1,13 +1,12 @@
-# Host verification
+# Host and device verification
 
-What has been run on a host, at which commit, with what result. UniXNU's
-[completion levels](https://unixnu.com/porting/records#completion-levels) call
-this the evidence a `host-verified` area needs: a command, the full source
-commit, the result, and a log that can be reached. This file is that log.
-
-These entries cover host builds and QEMU loader checks. Nothing here has been observed running
-on the NX769J; `device-verified` needs a device command and a device log, and no
-area claims one.
+This file records host builds, QEMU checks and NX769J device runs. Entries name
+their commands, source revisions, images and outputs where available.
+`porting.toml` owns each area's current status and evidence. Device observations
+apply only to the board, OS profile, image and checkpoints recorded for that run.
+The active target is 24A446. Older profile-specific entries are historical
+records, not current build instructions. A boot milestone or host test does not
+establish unrelated hardware behavior.
 
 ## Trust-cache handoff on QEMU virt
 
@@ -31,9 +30,9 @@ bundle from the two restore-image members in manifest order produced SHA-256
 The host FAT image with the corrected sidecar had SHA-256
 `64eb99eae72bd8c70f4e0f6780021a2032a4dde1704a7e9ce025157ddb61f1cc`.
 Readback matched the original kernel, ADT, menu and Data seed.
-See [the build commands](FLASHING.md#1-build-the-parts).
+See the [archived build commands](FLASHING.md#1-build-the-parts).
 
-## iOS 16.5 kernel on macOS QEMU, 2026-12-10
+## Historical iOS 16.5 kernel build on macOS QEMU, 2026-12-10
 
 The guest ran macOS 26.7.3 and Xcode 26.6 (17F113). The 221 tracked build
 inputs checked in its board snapshot matched `aeb964345e528044a43341f0a92e300365b0421a`.
@@ -41,18 +40,10 @@ UniXNU was at `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff`, with ArmCpu
 `7620b651`, SoftwareAES `e060206f` and XnuPrelink `34c80648`. The build used
 XNU 8796.101.5 and an empty VerifiedRoot policy table.
 
-Run from the UniXNU checkout. Set `DEVICE` to the board checkout, `OUT` to
-the output root, and `KERNELCACHE` to the decompressed iPhone10,3/6 20F66
-kernelcache with SHA-256 `e6fa75598f47b5a9460a60913e2ac8e4cd6cd60eb475bb31da65b68ffbcfdad5`.
-Install the contents of `os-profiles/ios-16.5-20F66/` in UniXNU's
-`profiles/os/ios-16.5-20F66/`. Supply the pinned Linux sources and GPU firmware
-in `$DEVICE/.cache/adreno-source` and `$DEVICE/.cache/gpu-firmware`.
-
-```sh
-./unixnu defconfig nx769j_defconfig -D "$DEVICE" --out "$OUT"
-./unixnu tree -D "$DEVICE" --out "$OUT"
-./unixnu build kernel -D "$DEVICE" --out "$OUT" --kernelcache "$KERNELCACHE" -j 8
-```
+This historical build used the decompressed iPhone10,3/6 20F66 kernelcache
+with SHA-256 `e6fa75598f47b5a9460a60913e2ac8e4cd6cd60eb475bb31da65b68ffbcfdad5`.
+Its profile, source pins and output paths are recorded below as provenance.
+Current build instructions target 24A446 and live in the repository README.
 
 The incremental kernel build exited **0** after final link and prelink. Its
 object tree held 856 `*.o.json` and 120 `*.cpo.json` compile records. The GPU
@@ -90,7 +81,7 @@ The inputs they read are pinned elsewhere and unchanged by this file:
 | XNU | `xnu-8796.101.5` at `aca3beaa3dfbd42498b42c5e5ce20a938e6554e5` |
 | Restore image | `iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw`, sha256 `c1091c40…7d52f2` |
 | OS member | `096-04088-077.dmg`, sha256 `64354ba3…a3f290` |
-| SoC source | `UniXNU-sm8550-common` at `23b2049fcd9e30356161def84231334fb55ecca9` |
+| SoC source | `UniXNU-sm8650-common` at `0ecf7ae0e65eae5f1771edf2c94d93b09b3cf0ef` |
 | Mu-Silicium | `UniXNU/uefi-sheng` branch `sheng`, `nx769jPkg` staged from [`firmware/`](../firmware) |
 | Vendor DXE drivers | 52 modules from `uefi.img`, sha256 `862c3c1a…900e804`, each pinned in [`proprietary-files.txt`](../proprietary-files.txt) |
 
@@ -148,7 +139,7 @@ header is the same every time.
 ## Payload (historical IM4P build)
 
 The commands and hashes below describe the earlier artifact that failed the
-QEMU loader check. Use the build commands in `FLASHING.md` for new images.
+QEMU loader check. Current 24A446 instructions are in the repository README.
 
 ```sh
 ./unixnu build payload -D ../UniXNU-NX769J --unique-chip-id $NX769J_CHIP_ID \
@@ -313,3 +304,108 @@ initialise, the copy loop called `Path.symlink` where the method is
 `symlink_to`, and finally the log redirect ran before `out/` existed so the
 script never started. The `::error::` reporting and the per-step `ERR` trap that
 named each of the last four are in the workflow and stay there.
+
+## SM8650 source migration, 2026-12-15
+
+- Host: macOS 26.7.3 container at 127.0.0.1:2222, Xcode clang, 8 jobs.
+- `./unixnu status --json` resolved 98 patches for the 24A446 RAM profile with
+  `UniXNU-sm8650-common` at commit `0ecf7ae0e65eae5f1771edf2c94d93b09b3cf0ef`.
+- `./unixnu build kernel -j 8` produced `nx769j_ios27_ram/kernel/kernel.macho`
+  with sha256 `89b601d0eeb96e57fd8b4e02d3c2261e794c5a31aa37b119c44a76c3d9f8b4b1`.
+  The build host normalized the Windows autocrlf CRLF copies of the SM8650 patch
+  files to the LF blobs stored in the pinned git index. The D94AP prelink __DATA
+  window required staging the ShengUfs `gScratch` buffer as a wired
+  `IOMallocData` allocation instead of a 128 KiB BSS array.
+- `dtc -I dts -O dtb -i <sm8650>/dts dts/nx769j.dts` completed with rc 0 and the
+  two existing `simple_bus_reg` warnings for `/soc/hwlock` and `/soc/display`.
+- Host checks: 162 tests OK (5 skipped), `scripts/check-gpr-host.py` PASS 37
+  checks, `scripts/nx769j-milestone.py --selftest` ok,
+  `scripts/check-repository.py` consistent, and `porting-record.py check`
+  reported 13 structured areas checked. The hardware validation below supersedes this migration-only status.
+
+## SM8650 shared kernel and NX769J device validation, 2026-12-16
+
+- Host: macOS 26.7.3 ARM container (Xcode clang, 8 jobs) at 127.0.0.1:2222.
+- The pinned `UniXNU-sm8650-common` commit
+  `c385d9ce97b2ba3b72735e52c4622289f16c2572` was built with
+  `NX769J_GMU_IMAGE=<device>/.cache/gpu-firmware/gmu_gen70900.bin` (SHA-256
+  `9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72`).
+  `kernel/kernel.macho`, 93913088 bytes, has SHA-256
+  `5e36f81f012d5006f4dffbb4e7a69e7eaac3def94f7676766521b015fc6f99ea`.
+  `kernel.json` reports `format=MH_FILESET`, `mapping_complete=true`,
+  `allow_missing=false`, `missing={}`, `stubbed={}`.
+- `payload/payload.img`, 134217728 bytes, has SHA-256
+  `6ba64e844db4277023519780816ffa96a1ab960ff18e9777fda4edf55e542c2e` and
+  pins the same kernel hash. The complete `boot-24A446.img` candidate,
+  100663296 bytes, has SHA-256
+  `d59615b105997452999b3195095d9b038efc6c1a89b0c7a4b7a54f0ea3c969e1` and is
+  an Android v4 image with AVB verification and the same payload.
+- Host checks: `scripts/test_power_on_capacity.py` 15 PASS;
+  `scripts/test_power_on_image.py` 11 PASS; `scripts/check-sm8650-platform.py`
+  in WSL passed all shared-platform checks; `scripts/nx769j-9008-loop.py
+  --selftest` ok.
+- Two hardware cycles (`out/sm8650-loop/hw-run1/summary.json`, `passed=true`)
+  backed up and verified the full 96 MiB active `boot_a`, reached handoff, XNU
+  IRQ, SpringBoard and backboardd, and returned via CDC-EDL to fresh `05c6:9008`
+  COM10 at `1-2.2` in 0.449 s and 0.440 s with 116 watchdog ACKs each.
+- Final boot (`out/sm8650-loop/hw-final3/final/final.json`): candidate readback
+  matched, `handoff=true`, `xnu_irq=true`, `springboard=true`, `backboardd=true`,
+  `fault=null`, `ui_loop=null`, `cdc_edl_sent=false`, detached probe PID 261292
+  alive; the device enumerated as CDC `1209:316d` (COM20) after the run.
+
+## Host suite gate, 2026-12-17
+
+`python scripts/check-host-suite.py --quiet` runs the aggregate repository
+selftests, the GPR and SM8650 platform checks, the partition checks and every
+`test_*.py` fixture that exercises a production path under `package/`. The
+Windows workspace completed 37 host commands with zero failures. The aggregate
+selftest reported 100 ok, 5 skipped and 0 failed. The package fixtures include
+the NX769J battery ABI and NativeMetal render-worker scheduler checks.
+
+The suite excludes `test_nx769j_power_menu.py`, `test_power_on_image.py` and
+the menu/FAT verifier because those require a newly built boot image, ABL FDT,
+QEMU or payload artifacts. Run them after image assembly. Run the host suite
+before a device build, and keep device boot, storage, display, input and GPU
+checkpoints separate from this host-only result.
+
+The `host-checks` job in `.github/workflows/build.yml` runs the same suite on
+Ubuntu with the SM8650 submodule and UniXNU shared kits present.
+
+
+## Integrated hardware-domain gate, 2026-12-18
+
+`python scripts/check-host-suite.py --selftest` validates the aggregate runner.
+`python scripts/check-host-suite.py --matrix` maps repository tests to storage,
+GPU, display, power, network, recovery and camera. `--strict-domains` is the
+acceptance gate and currently reports `test_nx769j_recovery_initrd.py` and
+`test_nx769j_camera.py` missing.
+
+`python scripts/check-partition-safety.py` separates writable OS targets from
+read-only recovery metadata. It reports `boot_a` and the validated active boot
+slot as write targets, and `PrimaryGPT` and `misc` as read-only control targets.
+`python scripts/test_partition_safety.py` passes seven cases, including rejected
+Android, unknown and control-partition writes and an accepted control-partition
+read. `python scripts/check-repository.py .` reports the repository structure
+consistent.
+
+A full `python scripts/check-host-suite.py` run reached 39 of 40 host commands.
+The only failure was `test_nx769j_storage_services.py`, whose implementation
+contract was still being changed by the storage work. Host success is therefore
+not yet an acceptance result.
+
+
+The later integrated run completed 46 host commands with zero failures. The
+storage service contract passed after its implementation was updated. This is
+still host-only evidence. The strict matrix remains open for
+`test_nx769j_recovery_initrd.py` and `test_nx769j_camera.py`, and QEMU,
+pre-flash, full readback and device checkpoints remain mandatory.
+
+
+The final explicit host-domain run completed 52 commands with zero failures.
+`python scripts/check-host-suite.py --strict-domains` reports `strict domain
+coverage ok`. The aggregate runner now explicitly includes
+`test_nx769j_camera.py` and `test_nx769j_recovery_initrd.py`; relying only on
+source-text discovery had omitted the camera test once. The six camera tests
+and Recovery initrd tests are therefore part of the 52-command result. This
+still does not replace QEMU, image readback, panel, storage, radio, charging or
+camera device checkpoints.

@@ -1,0 +1,76 @@
+{
+  "images": {
+    "hyperos4": {
+      "bytes": 4194304,
+      "sha256": "61aa30dbf187a6236f271c5769bd3c3cf736ab0ad9fbb27f5e754ee2addcc1af",
+      "roms": {
+        "10": {
+          "version": "BTFW.HAMILTON.1.0.0-00214-PATCH-1",
+          "files": {
+            "hmtbtfw10.tlv": {
+              "bytes": 91308,
+              "sha256": "9477c0c7a9214117e0f9a0bf958fc9452c9b9b583d1c8c13ce048d631d99f4c5"
+            },
+            "hmtnv10.bin": {
+              "bytes": 6255,
+              "sha256": "a30edb90ec64e4cab9c99ffa2340f3fa610ed72df98d5747df4525dea18d2e71"
+            }
+          },
+          "board_files": 1,
+          "boards_sha256": "346db9e44088a4d5a5e59aa74846ae002f493afca949c0f6323b706ef2bb5081"
+        },
+        "20": {
+          "version": "BTFW.HAMILTON.2.0.1-00257-PATCHZ-1.46586.4",
+          "files": {
+            "hmtbtfw20.tlv": {
+              "bytes": 274692,
+              "sha256": "79641895ba9f5b0c337cf38d9845945a35e35288faddd076dcba4c5ef621568d"
+            },
+            "hmtnv20.bin": {
+              "bytes": 9352,
+              "sha256": "ffe6921f681076cc2c2b7a771c75d39ce5f4ef49e2d0e219283209cda4edcdaa"
+            }
+          },
+          "board_files": 53,
+          "boards_sha256": "75ebf084a17c5e4c3191e12bc1b6b7bab9573cb7f6017cbaffaa292814d93210"
+        }
+      }
+    },
+    "official-9008": {
+      "bytes": 1388544,
+      "sha256": "a1fd4365b6e724931e088c73da3da95b77361b17bde92a80e94f1e3f343a977b",
+      "roms": {
+        "10": {
+          "version": "BTFW.HAMILTON.1.0.0-00214-PATCH-1",
+          "files": {
+            "hmtbtfw10.tlv": {
+              "bytes": 91308,
+              "sha256": "9477c0c7a9214117e0f9a0bf958fc9452c9b9b583d1c8c13ce048d631d99f4c5"
+            },
+            "hmtnv10.bin": {
+              "bytes": 6255,
+              "sha256": "a30edb90ec64e4cab9c99ffa2340f3fa610ed72df98d5747df4525dea18d2e71"
+            }
+          },
+          "board_files": 1,
+          "boards_sha256": "346db9e44088a4d5a5e59aa74846ae002f493afca949c0f6323b706ef2bb5081"
+        },
+        "20": {
+          "version": "BTFW.HAMILTON.2.0.1-00257-PATCHZ-1.46586.3",
+          "files": {
+            "hmtbtfw20.tlv": {
+              "bytes": 274444,
+              "sha256": "12017a393103565d1582a1ea6dcf1703ef8f45cf4ca4c218f6684e442de633d5"
+            },
+            "hmtnv20.bin": {
+              "bytes": 9272,
+              "sha256": "7d0c45fc45555c702ae5396e9afd32c5ae6e8911e38d1b163bce9a412849f29f"
+            }
+          },
+          "board_files": 53,
+          "boards_sha256": "1db958bc918d650fc55ccae53f1bcccaa98df8dd3b70398d44dba39f1e72dc13"
+        }
+      }
+    }
+  }
+}

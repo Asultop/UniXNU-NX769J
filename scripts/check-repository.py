@@ -118,7 +118,14 @@ def check_referenced_files(root: Path, board: dict, record: dict) -> None:
                 base = (root / rel).parent
                 for line in (root / rel).read_text(encoding='utf-8').splitlines():
                     line = line.strip()
-                    if line and not line.startswith('#') and not (base / line).is_file():
+                    if not line or line.startswith('#'):
+                        continue
+                    prefix, sep, rest = line.partition(':')
+                    if sep and prefix in ('arch', 'soc', 'os'):
+                        # External source entries are checked when unixnu resolves the tree.
+                        continue
+                    local = rest if sep and prefix == 'device' else line
+                    if not (base / local).is_file():
                         fail(f'patches/xnu/series: patch file missing: {line}')
 
     for area in record.get('area', []):

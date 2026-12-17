@@ -740,6 +740,20 @@ void nx769j_cdc_start(void)
     panic_edl = panic_edl == 1;
     PE_parse_boot_argn("nx769j-edl-request", &edl_request, sizeof(edl_request));
     edl_request = edl_request == 1 || panic_edl || wd == 1;
+    /* A recovery boot: the menu passes this so the board requests download mode
+     * through the SCM path this file already uses, rather than firmware trying an
+     * SMC the secure monitor does not answer from DXE. Quiet: the controller is
+     * not up yet, so nothing may touch it. */
+    {
+        unsigned edl_now = 0;
+        PE_parse_boot_argn("nx769j-edl", &edl_now, sizeof(edl_now));
+        if (edl_now == 1) {
+            nx769j_cdc_stage = 0xe00;
+            const char *failure = reset_to_edl(edl_smc_quiet);
+            printf("NX769J EDL boot request: %s\n", failure);
+            nx769j_cdc_stage = 0xe01;
+        }
+    }
 #ifndef NX769J_CDC_EARLY
     PE_parse_boot_argn("nx769j-shot", &shot_enabled, sizeof(shot_enabled));
     PE_parse_boot_argn("nx769j-keyinject", &keyinject, sizeof(keyinject));

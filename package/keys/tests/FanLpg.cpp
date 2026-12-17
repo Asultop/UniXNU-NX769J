@@ -50,11 +50,43 @@ int main() {
                 regs[5] = type;
                 regs[0x41] = 0;
                 calls = 0;
-                assert(sample(read, s) == Result::Invalid && !s.config.bits);
+                Raw raw{};
+                assert(sample(read, s, &raw) == Result::Invalid && !s.config.bits);
+                assert(calls == 11 && raw.subtype == type && raw.regs.sizeClock == 0);
+                assert(raw.regs.control == r.control && raw.regs.frequency == r.frequency);
+                assert(raw.regs.high == r.high && raw.regs.low == r.low);
+                assert(!s.regs.control && !s.count);
+                for (unsigned failure : {1u, 6u, 11u, 0u}) {
+                    calls = 0;
+                    fault = failure;
+                    change = failure ? 0 : 11;
+                    raw = {type, r};
+                    assert(sample(read, s, &raw) == (failure ? Result::Transport : Result::Changed));
+                    assert(!raw.subtype && !raw.regs.control && !raw.regs.sizeClock);
+                }
+                calls = change = 0;
+                regs[5] = 0xff;
+                raw = {type, r};
+                assert(sample(read, s, &raw) == Result::Unsupported && !raw.subtype);
             }
         }
     }
     Snapshot s{};
+    Raw raw{};
+    // Both RAM45 captures: APID 566 selects no PWM clock.
+    auto ram45 = [](unsigned offset, uint8_t &v) {
+        v = offset == 5 ? PwmOnly : offset == 0x41 ? 0x04 : 0;
+        return true;
+    };
+    assert(sample(ram45, s, &raw) == Result::Invalid);
+    assert(raw.subtype == PwmOnly && raw.regs.sizeClock == 4 && !raw.regs.control);
+    assert(!s.config.hz && !s.regs.sizeClock && !s.count);
+    auto overflow = [](unsigned offset, uint8_t &v) {
+        v = offset == 5 ? PwmOnly : offset == 0x41 ? 3 : offset == 0x45 ? 1 : 0;
+        return true;
+    };
+    assert(sample(overflow, s, &raw) == Result::Invalid && raw.regs.high == 1);
+    assert(raw.regs.sizeClock == 3 && !s.count && !s.config.bits);
     assert(!decode(PwmOnly, {3,0,1,0,0}, s));
     assert(!decode(HighRes, {0x75,0,0,0,0}, s));
     Registers r{};

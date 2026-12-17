@@ -195,6 +195,53 @@ def stage_ram(source, work):
                     '  if (gate) { IOLockLock(gate); online = false; IOLockUnlock(gate); }\n')
     replace_between('  if (flushCall)', '  if(sparse.pages){', '  if (gate) IOLockFree(gate);\n')
     text = text.replace('      ram->attachStore();\n', '')
+    text = text.replace('#include "SparseDisk.h"', '''#include "SparseDisk.h"
+#include "Nx769jOwnerDisk.h"
+extern "C" bool nx_owner_open(uint8_t *, const uint8_t *);
+extern "C" bool nx_owner_io(uint64_t, uint32_t, void *, bool);
+struct NxOwnerTransfer {
+    bool read(uint64_t block, uint32_t n, void *dst) { return nx_owner_io(block, n, dst, false); }
+    bool write(uint64_t block, uint32_t n, void *src) { return nx_owner_io(block, n, src, true); }
+};''')
+    text = text.replace('  RamSparseDisk sparse = {};', '''  RamSparseDisk sparse = {};
+  uint8_t *ownerStage = nullptr;
+  bool ownerFailed = false;''')
+    text = text.replace('  online = true;', '''  uint32_t ownerMode = 0;
+  if (PE_parse_boot_argn("nx-data", &ownerMode, sizeof(ownerMode)) && ownerMode) {
+    if (ownerMode != 1 || logical != nx_owner::Page * nx_owner::Blocks) return false;
+    ownerStage = static_cast<uint8_t *>(IOMallocData(nx_owner::Chunk * nx_owner::Page));
+    if (!ownerStage || !nx_owner_open(ownerStage, sparse.pages[0])) return false;
+  }
+  online = true;''')
+    text = text.replace('    actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);', '''
+    if (ownerStage) {
+      NxOwnerTransfer disk;
+      actual = (write && ownerFailed) ? 0 :
+          nx_owner::transfer(disk, ops, write, block * 512, bytes, ownerStage);
+      if (actual != bytes && !ownerFailed) {
+        ownerFailed = true;
+        printf("NX769J OwnerData I/O failed write=%u block=%llu count=%llu\\n",
+               unsigned(write), (unsigned long long)block, (unsigned long long)count);
+      }
+      if (write && !native_ram_block_writes && actual == bytes)
+        printf("NX769J OwnerData first durable write bytes=%llu\\n", (unsigned long long)actual);
+    } else {
+      actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
+    }''')
+    text = text.replace('    if (!online) return kIOReturnNotReady;', '''    if (!gate) return kIOReturnNotReady;
+    IOLockLock(gate);
+    bool ready = online && !ownerFailed;
+    IOLockUnlock(gate);
+    if (!ready) return kIOReturnNotReady;''')
+    text = text.replace('  if (gate) IOLockFree(gate);', '''  if (ownerStage) IOFreeData(ownerStage, nx_owner::Page * nx_owner::Chunk);
+  if (gate) IOLockFree(gate);''')
+    text = text.replace('const_cast<char *>("Owned RAM block storage")',
+                        'const_cast<char *>(ownerStage ? "NX769J UFS Data" : "Owned RAM block storage")')
+    text = text.replace('const_cast<char *>("volatile storage; no persistent trust claim")',
+                        'const_cast<char *>(ownerStage ? "unixnu OwnerData" : "volatile storage")')
+    for token in ('!nx_owner_open(', 'nx_owner::transfer(', 'if (ownerStage) IOFreeData(', 'online && !ownerFailed'):
+        if text.count(token) != 1:
+            raise ValueError('Missing direct Data hook ' + token)
     (work / 'SparseDisk.h').write_text(inputs['SparseDisk.h'])
     cpp = work / 'NativeRamBlock.cpp'
     cpp.write_text(text)
@@ -288,6 +335,9 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     late_sources = [base, cpp]
     firmware = []
     if os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1':
+        includes.extend(['-iquote', str(adapter.parent)])
+        with cpp.open('a') as out:
+            out.write('\n#include "Nx769jOwnerUfs.inc"\n')
         if os.environ.get('XNU_OWNER_DATA_MOUNT') != '1':
             raise ValueError('The D94AP RAM disk requires owner Data mounting')
         # The catalog adapter uses the same public IOBlockStorageDevice base.

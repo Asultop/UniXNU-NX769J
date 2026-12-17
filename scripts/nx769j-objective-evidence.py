@@ -59,8 +59,10 @@ def captures(root):
     """[(path, text)] for every stored console log under root."""
     found = []
     for path in sorted(root.rglob('*')):
-        if not path.is_file() or path.suffix not in SUFFIXES or 'fixture' in path.name:
+        if path.suffix not in SUFFIXES or 'fixture' in path.name:
             continue
+        # is_file() can raise WinError 1920 for an unavailable Windows reparse
+        # point. is_text() treats that inaccessible path as non-evidence.
         if not is_text(path):
             continue
         try:
@@ -104,6 +106,11 @@ def selftest():
         root = Path(tmp)
         console = root / 'boot.cdc'
         console.write_bytes(b'[ 10.000000]: NX769J CDC\nNX769J SHOT1 00000001\n')
+        try:
+            (root / 'unavailable.log').symlink_to(root / 'missing-target')
+        except OSError:
+            # Link creation can require Developer Mode on Windows.
+            pass
         (root / 'frame-01.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'\x00' * 8 + b'\0\0\4\x5c\0\0\t\xb0')
         module = milestone()
         graded = list(grades(root, module))

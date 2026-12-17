@@ -92,6 +92,11 @@ evidence for the offset, not for the value.
 | `0x0360ac` | INTF_FRAME_COUNT | must advance across the window | PadDpuScanout.inc:1044, 1719, 2061; named at `3rds/nx789j-hakios-ios26/.../hakios_dada_dpu.c:91` |
 | `0x0360b0` | INTF_LINE_COUNT, low 16 | below `vTotal`, both samples | PadDpuScanout.inc:2068-2074; [panel transport](../../../docs/official-panel-transport.md):80 |
 
+`CTL_FETCH` and `CTL_FLUSH` do not use the same encoding. The fetch bitmap uses
+bits `16+i`; the firmware flush mask uses VIG bits 0, 1, 2 and 18. The gate now
+keeps `Expect::fetchPipes` and `Expect::flushPipes` separate and the host fixture
+proves that a fetch bit in `CTL_FLUSH` is refused.
+
 The latch evidence is the pair: the flush word has to read zero and the frame
 counter has to advance across the same window. PadDpuScanout.inc:1719-1722
 accepts a latch only when both hold, and 2061 treats a stationary counter as a
@@ -167,9 +172,18 @@ None of these can be settled on the host.
    bit 16 are set, plus a refusal control with the scanout still dark. Do not
    derive the expected words from the NX769J device's nominal regulator names.
 
+## Refresh switching
+
+`Nx769jPanelRefresh.h` sends the complete stateful Magic9 60/90/120 Hz switch
+arrays and measures `INTF_FRAME_COUNT`. It is host tested with a register model,
+including command-engine busy checks and rollback to the 60 Hz set. It does not
+make the physical panel rate a verified fact until a device run reports the
+expected frame delta and visible output.
+
 ## Not covered
 
 The boot buffer mapping identity (912-913), the SMMU stage-1 tables, DSI PHY
-bring-up, the DSI packet path, panel commands and backlight. The power gate
-proves only that the display bus and core domain were live at sample time. It
-does not prove every MDSS branch clock, the DSI PHY or the panel supply is live.
+bring-up and backlight. The refresh unit owns the DSI command-DMA packet path
+for these switch arrays, but the physical panel response and every MDSS branch
+clock remain device evidence. The power gate proves only that the display bus
+and core domain were live at sample time.

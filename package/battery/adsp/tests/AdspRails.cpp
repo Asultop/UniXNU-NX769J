@@ -37,6 +37,8 @@ struct Bus {
     unsigned flipAt = 0;
     unsigned dropAt = 0, addIrqAt = 0, badAt = 0;
     uint32_t badStatus = 0;
+    unsigned touch = 0x41600;
+    unsigned touchAddress() const { assert(owned()); return touch; }
     Rails *reenter = nullptr;
     std::vector<Transfer> history;
     uint32_t &operator[](unsigned off) { assert(off % 4 == 0 && off < sizeof(reg)); return reg[off / 4]; }
@@ -82,10 +84,15 @@ struct Bus {
         auto &r = *this;
         assert(!history.empty() && r[Ctl] == trigger && r[En] == 1);
         const Transfer &t = history.back();
-        if ((t.addr >> 16) == 5) {
+        if ((t.addr >> 16) == 4) {
+            constexpr uint32_t expected[] = {3200, 1, 7};
+            assert(readOnly && t.msg == readMsg && t.addr == touch + 4 * (history.size() - 1));
+            assert(history.size() <= 3);
+            r[Resp] = expected[history.size() - 1] ^ unsigned(flipAt == history.size());
+        } else if ((t.addr >> 16) == 5) {
             assert(t.msg == readMsg && readOnly);
             r[Resp] = (0x60000000u | t.addr) ^ unsigned(flipAt == history.size());
-        } else if (t.msg == readMsg) r[Resp] = value(t.addr);
+        } else if (t.msg == readMsg) r[Resp] = value(t.addr) ^ unsigned(flipAt == history.size());
         else value(t.addr) = t.value;
         r[Idle] = 1;
         r[Status] = history.size() == badAt ? badStatus : (history.size() % 2 ? 0x10100 : 0x10101);
@@ -134,7 +141,8 @@ struct Bus {
         }
         if (off != Clear) r[off] = v;
         if (off == Ctl && v == trigger) {
-            assert(r[Idle] == 1 && !(r[Irq] & 7) && (r[IrqEn] & 2) && r[En] == 1 && r[Wait] == 1);
+            assert(r[Idle] == 1 && !(r[Irq] & 7) && (r[IrqEn] & 2) && r[En] == 1);
+            assert(r[Wait] == ((r[Addr] >> 16) == 4 ? 0u : 1u));
             assert(r[Msg] == readMsg || (!readOnly && r[Msg] == writeMsg));
             history.push_back({r[Msg], r[Addr], r[Data]});
             r[Idle] = 0;
@@ -159,6 +167,105 @@ struct Bus {
         check(i + 2, readMsg, xo);
     }
 };
+
+void touchReadback() {
+    // A missed wait-mask change may not submit even the first read.
+    {
+        Bus b;
+        b.readOnly = true;
+        b.dropAt = 4; // Control, message, address, wait
+        Rails rails(b);
+        Rails::TouchCheck c{};
+        assert(rails.touchControl(c) == Result::VerifyFailed && !rails.held());
+        assert(!c.completed && !c.matches && b.history.empty());
+        b.restored();
+    }
+    for (unsigned address : {0u, 0x41604u, 0x41600u}) for (unsigned flip = 0; flip <= 3; ++flip) {
+        Bus b;
+        b.readOnly = true;
+        b.touch = address;
+        b.flipAt = flip;
+        Rails rails(b);
+        Rails::TouchCheck c{};
+        const auto rc = rails.touchControl(c);
+        assert(!rails.held() && b.releases == 1);
+        if (address != 0x41600) assert(rc == Result::Unknown && !c.completed && !b.writes);
+        else {
+            assert(c.completed == 3 && b.responses == 3);
+            assert(c.matches == (flip ? 7u ^ (1u << (flip - 1)) : 7u));
+            assert(rc == (flip ? Result::VerifyFailed : Result::Ok));
+        }
+        b.restored();
+    }
+    Bus b;
+    b.stall = 2;
+    b.readOnly = true;
+    Rails rails(b);
+    Rails::TouchCheck c{};
+    assert(rails.touchControl(c) == Result::TimedOut && rails.held());
+    assert(c.completed == 1 && c.matches == 1 && c.raw[1] == ~0u);
+    b.complete();
+    assert(rails.rollback() == Result::Ok && !rails.held() && b.history.size() == 2);
+    b.restored();
+}
+
+void measuredCycle() {
+    for (unsigned flip : {0u, 7u, 8u, 9u, 13u, 14u, 15u}) {
+        Bus b;
+        Rails rails(b);
+        b.reenter = &rails;
+        b.flipAt = flip;
+        Rails::Audit a{};
+        const auto rc = rails.exercise(cx, mx, xo, a);
+        assert((rc == Result::Ok) == !flip);
+        assert(same(a.before, base) && same(b.live, base));
+        assert(b.acquires == 1 && b.releases == 1 && !rails.held());
+        assert((a.release == Result::Ok) == (flip < 13));
+        if (!flip) {
+            assert(same(a.active, full) && same(a.after, base));
+            b.checkReads(); b.checkReads(6); b.checkReads(12);
+            assert(b.history.size() == 15 && b.responses == 9);
+        }
+        b.restored();
+    }
+    Bus model;
+    Rails ref(model);
+    Rails::Audit reference{};
+    assert(ref.exercise(cx, mx, xo, reference) == Result::Ok);
+    for (unsigned i = 1; i <= model.reads + model.writes; ++i) {
+        Bus b;
+        if (i <= model.reads) b.loseRead = i;
+        else b.loseAt = i - model.reads;
+        Rails rails(b);
+        Rails::Audit a{};
+        assert(rails.exercise(cx, mx, xo, a) == Result::Lost && rails.held() && !b.releases);
+        const unsigned activity = b.reads + b.writes;
+        b.lost = false;
+        assert(rails.rollback() == Result::Lost && b.reads + b.writes == activity);
+    }
+    for (unsigned stall : {7u, 8u, 9u, 13u, 14u, 15u}) {
+        Bus b;
+        Rails rails(b);
+        b.stall = stall;
+        Rails::Audit a{};
+        assert(rails.exercise(cx, mx, xo, a) != Result::Ok && rails.held());
+        assert(b.history.size() == stall && !b.releases && same(a.after, {}));
+        b.complete();
+        assert(rails.rollback() == Result::Ok && !rails.held() && same(b.live, base));
+        assert(b.history.size() == stall + (stall < 10 ? 3 : 0));
+        b.restored();
+    }
+    Bus b;
+    Rails rails(b);
+    Rails::Audit a{};
+    assert(rails.activate(cx, mx, xo) == Result::Ok);
+    assert(rails.exercise(cx, mx, xo, a) == Result::Busy && rails.held() && same(b.live, full));
+    assert(rails.rollback() == Result::Ok);
+    b.denyAt = b.approvals + 2;
+    assert(rails.exercise(cx, mx, xo, a) == Result::SupplyLost && !rails.held());
+    assert(same(b.live, base) && same(a.active, {}) && same(a.after, {}));
+    b.restored();
+}
 
 void supplyLoss() {
     for (unsigned refused = 1; refused <= 3; ++refused) {
@@ -511,6 +618,8 @@ void ownershipLoss() {
 } // namespace
 
 int main() {
+    touchReadback();
+    measuredCycle();
     allPriors();
     supplyLoss();
     snapshotAndRefresh();

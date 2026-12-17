@@ -76,6 +76,28 @@ def same_as_tool(ident, tool):
             '%s vs %s' % (ident['sha256'][:16], tool['sha256'][:16]))
 
 
+def live(port):
+    """Whether the enumerated port can be queried at all.
+
+    An enumerated 9008 name is not a device: after the phone leaves EDL, Windows keeps the entry and
+    every operation on it fails. Asking the driver how many bytes wait is a query, not a read, so it
+    cannot consume the one HELLO the device sends."""
+    try:
+        from serial import Serial
+        link = Serial(port, 115200, timeout=0.2)
+    except Exception as problem:
+        return False, 'the port will not open: %s' % str(problem)[:60]
+    try:
+        waiting = link.in_waiting
+        return True, '%d byte(s) waiting' % waiting
+    except Exception as problem:
+        return False, 'the port answers nothing: %s' % str(problem)[:60]
+    finally:
+        try:
+            link.close()
+        except Exception:
+            pass
+
 def judge(found, known, ident, port=PORT, tool=None):
     """Each fact on its own line, because they fail for different reasons."""
     rows = []

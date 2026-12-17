@@ -99,7 +99,7 @@ struct Bus {
 void success(unsigned version, unsigned slot, bool enabled)
 {
 	Bus b(version, slot, enabled), expected = b;
-	assert(b.run() && b.lock.owned(Drv2::Free));
+	assert(b.run() && b.lock.owned(Drv2::Free) && b.lock.touchAddress == L14B);
 	assert(b.triggers == 1 && b.acks == 1 && b.delays == 3);
 	expected[IrqEn] |= 0x100;
 	expected[b.cmd(0) + 12] = 0x10100;
@@ -116,7 +116,7 @@ void uncertain(Fault fault, unsigned bad = 0)
 	Bus b;
 	b.fault = fault;
 	b.bad = bad;
-	assert(!b.run());
+	assert(!b.run() && !b.lock.touchAddress);
 	if (fault == Lost) assert(b.lock.owned(Drv2::Adsp));
 	else assert(b.lock.owned(Drv2::Touch) && !b.lock.acquire(Drv2::Adsp));
 	if (fault == Stale || fault == DropSetup) assert(!b.triggers && !b.acks);

@@ -16,6 +16,11 @@ import uuid
 DEVICE = Path(__file__).resolve().parents[1]
 PROFILE = 'ios-27.0.1-24A446'
 NAMES = ('OS', 'SystemOS')
+# A writable APFS Data window lives in the same partition but not in the root
+# manifest: the manifest is a signed description of read-only windows, and a
+# window that is written on every boot cannot carry a build-time digest.
+DATA = 'Data'
+DATA_MINIMUM = 8 << 30
 MIB = 1 << 20
 HEADER = 544
 
@@ -25,15 +30,69 @@ def require(ok, why):
         raise ValueError(why)
 
 
+USERLAND_PREFERENCES = (
+    "com.apple.migration",
+    "com.apple.purplebuddy",
+    "com.apple.purplebuddy.notbackedup",
+    "com.apple.springboard",
+)
+USERLAND_WALLPAPER_SHA256 = "3e662ecec5ed67910a479a16a27d79ae7691631d070efab9a904ae2e153ed0eb"
+
+
+def check_userland_report(report):
+    """Require the 24A446 Data seed to contain first-run UI and wallpaper assets."""
+    require(isinstance(report, dict), "missing userland report")
+    require(report.get("build") == "24A446", "wrong userland build")
+    preferences = set(report.get("preferences", ()))
+    require(set(USERLAND_PREFERENCES) <= preferences, "incomplete first-run preferences")
+    wallpaper = report.get("wallpaper")
+    require(isinstance(wallpaper, dict), "missing wallpaper report")
+    require(wallpaper.get("source_sha256") == USERLAND_WALLPAPER_SHA256,
+            "wrong wallpaper source")
+    require(wallpaper.get("files") == 100 and wallpaper.get("unique") == 34,
+            "incomplete D94AP wallpaper inventory")
+    require(isinstance(wallpaper.get("bytes"), int) and wallpaper.get("bytes") > 0,
+            "wallpaper payload is empty")
+    return {
+        "build": report["build"],
+        "preferences": sorted(preferences),
+        "wallpaper": {
+            "source_sha256": wallpaper["source_sha256"],
+            "files": wallpaper["files"],
+            "unique": wallpaper["unique"],
+            "bytes": wallpaper["bytes"],
+        },
+    }
+
+
 def geometry(device=DEVICE):
     spec = tomllib.loads((device / 'board.toml').read_text(encoding='utf-8'))['userdata']
-    require([w['name'] for w in spec['windows']] == list(NAMES), 'unexpected windows')
+    require([w['name'] for w in spec['windows']] == [*NAMES, DATA], 'unexpected windows')
     require((spec['first_lba'], spec['last_lba'], spec['lba_bytes']) == (115613440, 124002047, 4096),
             'review the measured unixnu extent')
-    return (spec['last_lba'] - spec['first_lba'] + 1) * spec['lba_bytes']
+    capacity = (spec['last_lba'] - spec['first_lba'] + 1) * spec['lba_bytes']
+    require(data_window(spec, capacity) >= DATA_MINIMUM, 'the Data window is below 8 GiB')
+    return capacity
 
 
-def layout(volumes, capacity):
+def data_window(spec, capacity):
+    """Bytes reserved at the end of unixnu for the writable Data volume."""
+    size = spec.get('data_bytes', 0)
+    if not size:
+        return 0
+    require(size % MIB == 0, 'the Data window is not MiB aligned')
+    require(size <= capacity // 2, 'the Data window takes more than half the partition')
+    require((capacity - size) % (1 << 30) == 0,
+            'the Data window must leave a 1 GiB-aligned manifest region')
+    return int(size)
+
+
+def layout(volumes, capacity, data_bytes=0):
+    """Lay out the manifested windows and return the manifest total.
+
+    The returned total is where the manifest ends: it excludes the trailing Data
+    window, which the root manifest never describes.
+    """
     cursor, rows = MIB, []
     for name in (*NAMES, *(n + '.vroot' for n in NAMES)):
         volume = volumes[name.split('.')[0]]
@@ -46,7 +105,7 @@ def layout(volumes, capacity):
         require(len(bytes.fromhex(digest)) == 32, 'bad digest')
         rows.append(dict(name=name, offset=cursor, size=size, sha256=digest))
         cursor += (size + MIB - 1) // MIB * MIB
-    require(cursor <= capacity, 'image exceeds unixnu')
+    require(cursor <= capacity - data_bytes, 'the OS windows do not leave the Data window')
     return cursor, rows
 
 
@@ -62,8 +121,8 @@ def manifest(total, rows):
     return data
 
 
-def verify_image(path, total, rows):
-    require(path.stat().st_size == total, 'wrong image size')
+def verify_image(path, total, rows, image_bytes=0):
+    require(path.stat().st_size == (image_bytes or total), 'wrong image size')
     whole = hashlib.sha256()
     with path.open('rb') as f:
         header = f.read(4096)
@@ -82,8 +141,34 @@ def verify_image(path, total, rows):
                 remaining -= len(data)
             if row['size']:
                 require(digest.hexdigest() == row['sha256'], 'digest mismatch for ' + row['name'])
-        require(not f.read(1), 'trailing bytes')
+        # A Data window leaves the file longer than the manifest; the padding
+        # between them must be zero and is checked by verify_data().
+        require(f.tell() == total, 'manifest region mismatch')
+        require(image_bytes or not f.read(1), 'trailing bytes')
     return whole.hexdigest()
+
+
+def verify_data(path, total, data_offset, data_bytes, digest=None):
+    """Check the padding and the writable window that follow the manifest."""
+    require(data_bytes and data_offset == path.stat().st_size - data_bytes, 'Data window is not the tail')
+    require(data_offset >= total, 'the Data window overlaps the manifest')
+    with path.open('rb') as f:
+        f.seek(total)
+        gap = data_offset - total
+        while gap:
+            chunk = f.read(min(gap, 4 << 20))
+            require(chunk, 'short read before the Data window')
+            require(not any(chunk), 'nonzero padding before the Data window')
+            gap -= len(chunk)
+        remaining, seen = data_bytes, hashlib.sha256()
+        while remaining:
+            chunk = f.read(min(remaining, 4 << 20))
+            require(chunk, 'short read inside the Data window')
+            seen.update(chunk)
+            remaining -= len(chunk)
+    if digest is not None:
+        require(seen.hexdigest() == digest, 'Data window digest mismatch')
+    return seen.hexdigest()
 
 
 def sign(name, raw, pins, cache, kit, library, work, policies):
@@ -122,7 +207,18 @@ def build(args):
     policies = cache / 'policies' / PROFILE
     target = args.output.resolve()
     require(not policies.exists() and not target.exists(), 'preserve existing policies and output')
+    spec = tomllib.loads((DEVICE / 'board.toml').read_text(encoding='utf-8'))['userdata']
     capacity = geometry()
+    data_bytes = data_window(spec, capacity)
+    userland = None
+    if data_bytes:
+        require(args.data and args.data.is_file(),
+                'the Data window needs --data: an APFS container built at ' + str(data_bytes) + ' bytes')
+        require(args.data.stat().st_size == data_bytes, 'the Data container is not the window size')
+        require(args.userland_report and args.userland_report.is_file(),
+                'the writable Data window needs --userland-report')
+        userland = check_userland_report(
+            json.loads(args.userland_report.read_text(encoding='utf-8')))
     inputs = {'OS': args.os, 'SystemOS': args.systemos}
     target.parent.mkdir(parents=True, exist_ok=True)
     policies.parent.mkdir(parents=True, exist_ok=True)
@@ -136,7 +232,7 @@ def build(args):
             obj = name + '.vroot'
             inputs[obj] = result / obj
             (work / name / 'hashes.bin').rename(inputs[obj])
-        total, rows = layout(volumes, capacity)
+        total, rows = layout(volumes, capacity, data_bytes)
         image = result / 'unixnu.img'
         header = manifest(total, rows)
         with image.open('xb') as out:
@@ -147,10 +243,26 @@ def build(args):
                     shutil.copyfileobj(source, out, 4 * MIB)
                 require(out.tell() == row['offset'] + row['size'], 'input size changed')
             out.truncate(total)
-        digest = verify_image(image, total, rows)
-        report = dict(profile=PROFILE, target_partition='unixnu', partition_bytes=capacity, image_bytes=total,
+            if data_bytes:
+                # The writable window is the tail of the partition. It stays
+                # outside the signed manifest because every boot writes to it.
+                out.seek(capacity - data_bytes)
+                with args.data.open('rb') as source:
+                    shutil.copyfileobj(source, out, 4 * MIB)
+                require(out.tell() == capacity, 'the Data container did not fill its window')
+                out.truncate(capacity)
+        digest = verify_image(image, total, rows, capacity if data_bytes else 0)
+        data_digest = verify_data(image, total, capacity - data_bytes, data_bytes) if data_bytes else None
+        report = dict(profile=PROFILE, target_partition='unixnu', partition_bytes=capacity,
+                      image_bytes=capacity, manifest_bytes=total,
                       image_sha256=digest, manifest_sha256=hashlib.sha256(header).hexdigest(),
                       windows=rows[:2], objects=rows[2:], volumes=volumes, hardware_tested=False)
+        if data_bytes:
+            report['data'] = dict(name=DATA, offset=capacity - data_bytes, size=data_bytes,
+                                  sha256=data_digest, writable=True, manifested=False,
+                                  first_lba=115613440 + (capacity - data_bytes) // 4096,
+                                  last_lba=124002047,
+                                  userland=userland)
         (result / 'unixnu.json').write_text(json.dumps(report, indent=2) + '\n')
         (bundle / 'unixnu.json').write_bytes((result / 'unixnu.json').read_bytes())
         result.rename(target)
@@ -162,4 +274,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('os', 'systemos', 'kit', 'library', 'output'):
         parser.add_argument('--' + option, required=True, type=Path)
+    parser.add_argument('--data', type=Path, help='APFS Data container built at the window size')
+    parser.add_argument('--userland-report', type=Path,
+                        help='JSON emitted with the Data container wallpaper/preferences checks')
     build(parser.parse_args())

@@ -13,6 +13,12 @@ SCENARIOS = (
     'fetch_blend_order',
 )
 
+GPU_JOB_OWNERS = (
+    'backboardd', 'SpringBoard', 'Preferences', 'WidgetRenderer_Default',
+    'WidgetRenderer_Home', 'Weather', 'WeatherWidget', 'CalendarWidget',
+    'Poster', 'unknown', 'vktest', 'mtltest',
+)
+
 
 def analyze(text):
     def maximum(pattern):
@@ -89,8 +95,7 @@ def analyze(text):
             ('submitted', 'retired', 'dropped'),
             (max(row[i] for row in rows) for i in range(3)))) if rows else None
     result['gpu_jobs'] = {}
-    for owner in ('backboardd', 'SpringBoard', 'Preferences', 'WidgetRenderer_Default',
-                  'WidgetRenderer_Home', 'Weather', 'WeatherWidget', 'CalendarWidget', 'vktest', 'mtltest'):
+    for owner in GPU_JOB_OWNERS:
         pattern = r'NX769J GPU jobs ' + re.escape(owner) + r' submit (\d+) last \S+ retire (\d+) last \S+ drop (\d+)'
         rows = [tuple(map(int, row)) for row in re.findall(pattern, text)]
         result['gpu_jobs'][owner] = dict(zip(('submitted', 'retired', 'dropped'),

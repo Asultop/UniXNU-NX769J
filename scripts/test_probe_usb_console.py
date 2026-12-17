@@ -330,6 +330,59 @@ class BootProgressTest(unittest.TestCase):
             stream.console(b'Early boot complete. Continuing system boot.\n')
             self.assertEqual(stream.progress.last, 'launchd early boot complete')
 
+    def test_settings_milestone_separates_activation_warning_and_failure(self):
+        verdicts = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['verdicts']
+
+        def rows(log):
+            return [(state, detail) for name, state, detail in verdicts(BOOT_LEASE + log) if name == 'Settings']
+
+        activation = b'[  280.000001]: NX769J Preferences activation pid=488\n'
+        warning = b'[  296.033849]: process Preferences[488] caught waking the CPU 45076 times over ~13 seconds.\n'
+        crash = b'[  315.354955]: Process[488] crashed: Preferences. Too many corpses being created.\n'
+        exit_row = b'[  315.400001]: NX769J exit pid=488 name=Preferences status=0x9 reason=15/0x1\n'
+        self.assertFalse(rows(b'/Library/Preferences\n' + activation.replace(b'488', b'1025')))
+        self.assertEqual(rows(activation + warning)[0][0], 'PARTIAL')
+        self.assertEqual(rows(warning + crash + crash), [('FAIL', 'PID 488: wakeups, crash')])
+        self.assertEqual(rows(activation + warning + crash + exit_row), [
+            ('FAIL', 'PID 488: activation, wakeups, crash, exit status=0x9 reason=15/0x1; activation to exit 35400000 us')])
+        self.assertEqual(rows(activation + exit_row.replace(b'488', b'489')), [
+            ('PARTIAL', 'PID 488: activation'), ('FAIL', 'PID 489: exit status=0x9 reason=15/0x1')])
+        self.assertEqual(rows(activation + exit_row.replace(b'0x9 reason=15/0x1', b'0x0 reason=0/0x0'))[0][0], 'PARTIAL')
+        self.assertNotIn(' us', rows(activation + exit_row.replace(b'315.', b'270.'))[0][1])
+        self.assertNotIn(' us', rows(activation + exit_row.replace(b'315.400001', b'315.1000011'))[0][1])
+
+    def test_settings_springboard_timeout_recovers_timestamped_duplicates(self):
+        verdicts = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['verdicts']
+        activation = b'NX769J Preferences activation pid=559\n'
+        exited = b'NX769J exit pid=559 name=Preferences status=0x9 reason=10/0x8badf00d\n'
+        raw = (BOOT_LEASE + activation + b'[  352.311404]: ' + activation + exited +
+               b'[  376.988193]: ' + exited + b'[  377.988193]: ' + exited)
+        rows = [r for r in verdicts(raw) if r[0] == 'Settings']
+        self.assertEqual(rows, [('Settings', 'FAIL', 'PID 559: activation, exit status=0x9 reason=10/0x8badf00d'
+                                 ' (SpringBoard watchdog); activation to exit 24676789 us')])
+        for other in (b'15/0x8badf00d', b'10/0x1'):
+            self.assertNotIn('SpringBoard watchdog', str(verdicts(raw.replace(b'10/0x8badf00d', other))))
+
+    def test_settings_exit_does_not_trigger_ui_recovery(self):
+        rows = [b'NX769J Preferences activation pid=488',
+                b'process Preferences[488] caught waking the CPU 45076 times over ~13 seconds, averaging 3309 wakes / second and violating a limit of 45000 wakes over 300 seconds.',
+                b'Process[488] crashed: Preferences. Too many corpses being created.',
+                b'NX769J exit pid=488 name=Preferences status=0x9 reason=15/0x1',
+                b'NX769J Preferences frame 0 pc=0x1234']
+        for size in (1, 37, 4096):
+            stream = ObserverText()
+            data = b''.join(b'[  315.354955]: ' + row + b'\r\n' + row + b'\n' for row in rows)
+            data = data.replace(b'Prefer', b'Pre\r\nNX769J WD ACK 12341234\r\nfer')
+            for i in range(0, len(data), size):
+                stream.console(data[i:i+size])
+            self.assertEqual(list(stream.progress.events.values()), [r.decode() for r in rows])
+            for pid in (489, 490, 491, 1024, 1025):
+                stream.console(rows[3].replace(b'488', str(pid).encode()) + b'\n')
+            self.assertEqual(len(stream.progress.events), len(rows) + 4)
+            self.assertIsNone(stream.progress.ui_loop)
+            self.assertFalse(stream.progress.ui_pids)
+            self.assertIsNone(stream.failure)
+
     def test_ui_exits_require_distinct_pids_and_matching_service_status_and_reason(self):
         def exited(pid, name='SpringBoard', status=5, reason='2/0x5'):
             return f'NX769J exit pid={pid} name={name} status=0x{status:x} reason={reason}\n'.encode()
@@ -351,6 +404,131 @@ class BootProgressTest(unittest.TestCase):
             self.assertEqual(stream.progress.ui_loop, 'SpringBoard exited three times with status=0x5 reason=2/0x5')
             self.assertIsNone(stream.failure)  # A user process failure is not a CPU fault.
             self.assertEqual(sum('exited three times' in line for line in messages), 1)
+
+    def test_local_link_requires_six_attributes_and_one_consistent_result(self):
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_ufs_link']
+        row = 'NX769J UFS RO link rc=0 count=6 code=0 lanes=2,2 gear=5,5 series=2 mode=11\n'
+        self.assertEqual(list(parse('old capture')), [])
+        self.assertEqual(list(parse(row + '[  1.234]: ' + row)),
+                         [('UFS link', 'INFO', 'TX G5 x2, RX G5 x2, Rate B, PA_PWRMode 0x11')])
+        for bad in (row.replace('count=6', 'count=5'), row.replace('code=0', 'code=1'), row.replace('gear=5', 'gear=0'),
+                    row.replace('mode=11', 'mode=ff'), row + row.replace('series=2', 'series=1')):
+            self.assertEqual(list(parse(bad))[0][1], 'PARTIAL')
+        for rc in (3, 4, 5):
+            self.assertEqual(list(parse(row.replace('rc=0', f'rc={rc}')))[0][1], 'FAIL')
+
+    def test_root_read_samples_are_cumulative_not_mount_or_wakeup_proof(self):
+        verdicts = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['verdicts']
+        media = (b'NX769J UFS RO medium SystemOS solid-state=1\n'
+                 b'NX769J UFS RO medium OS solid-state=1\n')
+        first = b'NX769J UFS RO reads=16384 blocks=454519 read_us=1519440 pauses=43942\n'
+        last = b'NX769J UFS RO reads=32768 blocks=921973 read_us=3050444 pauses=88832\n'
+        raw = BOOT_LEASE + media * 2 + first * 2 + last + first
+        rows = [(state, text) for name, state, text in verdicts(raw) if name == 'UFS reads']
+        self.assertEqual(rows, [('INFO', '32768 reads, 921973 blocks, 3050444 us, 88832 poll pauses; '
+                                '93.1 us/read, 2.71 pauses/read')])
+        stream = ObserverText()
+        stream.console(raw)
+        self.assertEqual(sum('UFS RO medium' in e for e in stream.progress.events.values()), 2)
+        fast = first.rstrip() + b' spins=43000\n'
+        self.assertIn('43000 yields, 942 paced', str(verdicts(BOOT_LEASE + fast)))
+        for bad in (first.rstrip() + b' spins=43943\n', b'garbage ' + first, first.replace(b'454519', b'524289'), first.replace(b'16384', b'0')):
+            self.assertNotIn('UFS reads', [name for name, _, _ in verdicts(BOOT_LEASE + bad)])
+
+    def test_root_shadow_validates_deltas_and_ignores_stale_echoes(self):
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_ufs_reuse']
+        prefix = 'NX769J UFS RO shadow slots=4096 '
+        a = prefix + 'reads=16384 blocks=24576 full=4096 hits=8192 singles=8192\r\n'
+        b = prefix + 'reads=32768 blocks=49152 full=8192 hits=16384 singles=16384\n'
+        want = [('UFS shadow', 'INFO', '4096 tags; full 8192/32768 (25.00%), blocks 16384/49152 (33.33%), '
+                 'single 16384/32768 (50.00%); no reads skipped')]
+        self.assertEqual(list(parse(a + a + '[  41.53]: ' + b + a)), want)
+        for bad in ('garbage ' + b, b.replace('4096', '4095'), b.replace('32768', '32767'),
+                    b.replace('49152', '49151'), b.replace('49152', '18446744073709551616'),
+                    b.replace('full=8192', 'full=32769'), b.replace('hits=16384', 'hits=8191'),
+                    b.replace('hits=16384', 'hits=24577'), b.replace('singles=16384', 'singles=32768')):
+            self.assertEqual(list(parse(bad)), [], bad)
+        for bad in (b.replace('hits=16384', 'hits=8192'), b.replace('full=8192', 'full=4095'),
+                    b.replace('49152', '40960')):
+            self.assertEqual(list(parse(a + bad)), list(parse(a)))
+
+    def test_root_cache_reports_verified_single_block_hits(self):
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_ufs_cache']
+        prefix = 'NX769J UFS RO cache '
+        size = prefix + 'bytes=16777216\n'
+        a = prefix + 'slots=4096 physical=16384 singles=18000 hits=2000 rejected=0\n'
+        b = prefix + 'slots=4096 physical=32768 singles=36500 hits=4500 rejected=0\n'
+        want = [('UFS cache', 'INFO', '16 MiB; physical 32768, hits 4500/37268 (12.07%), '
+                 'verified singles 4500/36500 (12.33%), rejected 0')]
+        self.assertEqual(list(parse(size + size + a + '[  41.53]: ' + b + a + b)), want)
+        self.assertEqual(list(parse(prefix + 'bytes=0\n')),
+                         [('UFS cache', 'INFO', 'allocation unavailable; physical-read fallback')])
+        self.assertEqual(list(parse('')), [])
+        for bad in (size, b, size + prefix + 'bytes=0\n', prefix + 'bytes=0\n' + b):
+            self.assertEqual(list(parse(bad))[-1][1], 'PARTIAL', bad)
+        for bad in (b.replace('physical=32768', 'physical=32769'), b.replace('hits=4500', 'hits=1999'),
+                    b.replace('hits=4500', 'hits=36501'), b.replace('singles=36500', 'singles=37000'),
+                    b.replace('singles=36500', 'singles=20000'), b.replace('slots=4096', 'slots=2048'),
+                    b.replace('hits=4500', 'hits=18446744073709551616')):
+            self.assertEqual(list(parse(size + a + bad))[-1][1], 'PARTIAL', bad)
+        self.assertEqual(list(parse(size + a + b.replace('rejected=0', 'rejected=1')))[-1][1], 'FAIL')
+        err = 'NX769J UFS RO failure OS read=123 status=9\n'
+        failures = list(parse(size + a + err + '[  53.0]: ' + err))
+        self.assertEqual([state for _, state, _ in failures], ['FAIL', 'FAIL'])
+
+    def test_root_read_ahead_pairs_and_bounds(self):
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_ufs_ahead']
+        prefix = 'NX769J UFS RO '
+        a = prefix + 'cache slots=4096 physical=16384 singles=16000 hits=200 rejected=0\n'
+        b = prefix + 'ahead physical=16384 bursts=100 fetched=270 consumed=180\n'
+        c = prefix + 'cache slots=4096 physical=32768 singles=32100 hits=400 rejected=0\n'
+        d = prefix + 'ahead physical=32768 bursts=110 fetched=300 consumed=280\n'
+        self.assertFalse(list(parse(a)))
+        self.assertEqual(list(parse(c + d + a + b + '[  12.7]: ' + b)),
+                         [('UFS read-ahead', 'INFO', 'physical 32768, bursts 110, consumed 280/300 extra blocks')])
+        for bad in (b, a + b + c, a + b + b.replace('180', '170'), a + b.replace('270', '301'),
+                    a + b.replace('180', '201'), a + b + c + d.replace('280', '310'),
+                    a + b + c + d.replace('300', '299').replace('110', '105'), a + b.replace('180', '')):
+            self.assertEqual(list(parse(bad))[0][1], 'PARTIAL', bad)
+
+    def test_interleaved_bursts_require_consistent_deltas(self):
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_ufs_ahead']
+        def sample(i, extra):
+            return (f'NX769J UFS RO cache slots=4096 physical={i*16384} singles={i*16000} hits={i*200} rejected=0\n'
+                    f'NX769J UFS RO ahead physical={i*16384} bursts={i*100} fetched={i*270} consumed={i*180}{extra}\n')
+        a, b = sample(1, ' resumed=5'), sample(2, ' resumed=15')
+        row, = parse(b + a + a)
+        self.assertEqual(row[1], 'INFO')
+        self.assertIn('resumed 15', row[2])
+        for suffix in ('', ' resumed=4', ' resumed=106', ' resumed=oops'):
+            self.assertEqual(list(parse(a + sample(2, suffix)))[0][1], 'PARTIAL')
+
+    def test_touch_delivery_needs_balanced_accepted_transitions(self):
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_touch_delivery']
+        up = 'NX769J TOUCH delivery presses=2 lifts=2 active=0 pending=0 refused=0 retries=0\n'
+        down = up.replace('lifts=2 active=0', 'lifts=1 active=1')
+        self.assertEqual(list(parse(down + '[  99.7]: ' + up + up))[0][1], 'PASS')
+        self.assertEqual(list(parse(up.replace('=2', '=0')))[0][1], 'INFO')
+        for text in (down, up + down, up.replace('pending=0', 'pending=1'), up.replace('lifts=2', 'lifts=3'),
+                     up.replace('refused=0 retries=0', 'refused=1 retries=1'), up.replace('active=0', 'active=?')):
+            self.assertEqual(list(parse(text))[0][1], 'PARTIAL', text)
+
+    def test_read_ahead_requires_matching_cache_history(self):
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_ufs_ahead']
+        prefix = 'NX769J UFS RO '
+        def pair(n):
+            return (prefix + f'cache slots=4096 physical={16384*n} singles={100*n} hits={10*n} rejected=0\n',
+                    prefix + f'ahead physical={16384*n} bursts={5*n} fetched={10*n} consumed={8*n}\n')
+        a, b = pair(1)
+        c, d = pair(2)
+        e, f = pair(3)
+        for bad in (a + b + c + e + f, a + b + e + f, a + b + c + d + c.replace('hits=20', 'hits=8'),
+                    a + b + c + d + 'NX769J UFS RO cache slots=4096 physi\n'):
+            self.assertEqual(list(parse(bad))[0][1], 'PARTIAL', bad)
+        for failed in (a.replace('rejected=0', 'rejected=1') + b,
+                       a + b + 'NX769J UFS RO failure OS read=123 status=9\n'):
+            self.assertEqual(list(parse(failed))[0][1], 'FAIL', failed)
+        self.assertEqual(list(parse(e + f + a + b + c + d + a + b))[0][1], 'INFO')
 
     def test_apfs_mount_and_binding_do_not_imply_launch(self):
         first = 'apfs_log_op_with_proc:3279: disk3s1 mount-complete volume Rave24A446.D94OS, requested by: kernel_task'
@@ -451,6 +629,8 @@ class BootProgressTest(unittest.TestCase):
                          ('PARTIAL', 'BSD root disk3s1, no user space confirmed'))
         self.assertEqual(first(log + b'\r\nNX769J EARLY early exception ESR=1\r\n'),
                          ('FAIL', 'early exception ESR=1'))
+        self.assertEqual(first(log + b'\r\nNX769J EARLY panic\r\nNX769J WCN pins status=0\n'),
+                         ('FAIL', 'panic'))
         state, error = first(log + b'panic(c\r\nNX769J EARLY panic\r\npu 0 caller 0x1): fault\n')
         self.assertEqual(state, 'FAIL')
         self.assertIn('panic(cpu 0 caller 0x1): fault', error)

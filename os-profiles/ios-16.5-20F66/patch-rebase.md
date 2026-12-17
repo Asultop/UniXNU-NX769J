@@ -85,7 +85,7 @@ The shared series own most of these patches:
 | Series | Owner | Patches |
 | --- | --- | --- |
 | `arch:patches/xnu/series` | UniXNU ARM64 profile | the ARM64 set |
-| `soc:patches/xnu/series` | UniXNU-sm8550-common | `native-smp-secondary`, `sheng-platform-power` |
+| `soc:patches/xnu/series` | UniXNU-sm8650-common | `native-smp-secondary`, `sm8650-platform-power` |
 | `os:patches/xnu/series` | this OS profile | `zzz-boot-progress` |
 | `component:XnuPrelink/patches/` | XnuPrelink | `security-init`, `sparse-index` |
 

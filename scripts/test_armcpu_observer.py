@@ -115,6 +115,11 @@ class SmpScheduleTests(unittest.TestCase):
         gpu = [line for line in raw.decode().splitlines() if line.startswith('NX769J GPU ')]
         return gpu, list(probe.progress.events.values())
 
+    def test_ram42_racing_start_count_preserves_thermal_and_requires_full_progress(self):
+        gpu, events = self.capture('ram42')
+        self.assertIn('NX769J SMP count running=5 verified=6', events)
+        self.assertIn('NX769J GPU dispatch mode=cx reports=1 poll=0', gpu)
+
     def test_deferred_reason_changes_and_final_gate_survives_cdc_deduplication(self):
         gpu, events = self.capture('ram32')
         waits = [line for line in gpu if 'CX deferred' in line]

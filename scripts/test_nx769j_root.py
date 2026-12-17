@@ -95,5 +95,99 @@ class RootImageTest(unittest.TestCase):
             path.write_bytes(original)
 
 
+class DataWindowTest(unittest.TestCase):
+    """The writable Data window is the tail of unixnu and stays out of the manifest."""
+
+    def volumes(self, size=4096 * 128):
+        volumes = {}
+        for i, name in enumerate(('OS', 'SystemOS'), 1):
+            raw = bytes([i]) * size
+            table = hashlib.sha256(raw[:4096]).digest() * (size // 4096)
+            volumes[name] = dict(image_bytes=size, image_sha256=hashlib.sha256(raw).hexdigest(),
+                                 hash_table_sha256=hashlib.sha256(table).hexdigest())
+        return volumes
+
+    def test_layout_reserves_the_tail(self):
+        capacity, data = 32 << 30, 12 << 30
+        total, rows = ROOT['layout'](self.volumes(), capacity, data)
+        self.assertEqual([row['name'] for row in rows], ['OS', 'SystemOS', 'OS.vroot', 'SystemOS.vroot'])
+        self.assertLessEqual(total, capacity - data)
+        self.assertEqual((capacity - data) % (1 << 30), 0)
+
+    def test_os_windows_must_leave_the_data_window(self):
+        # 20 MiB of windows against a 16 MiB capacity leaves nothing for Data.
+        with self.assertRaises(ValueError):
+            ROOT['layout'](self.volumes(), 16 << 20, 12 << 30)
+
+    def test_padding_is_zero_and_the_digest_covers_the_window(self):
+        capacity, data = 8 << 20, 2 << 20
+        total, rows = ROOT['layout'](self.volumes(), capacity, data)
+        payload = bytes(range(256)) * (data // 256)
+        with tempfile.TemporaryDirectory() as name:
+            image = Path(name) / 'unixnu.img'
+            with image.open('wb') as out:
+                out.write(ROOT['manifest'](total, rows))
+                for row in rows:
+                    out.seek(row['offset'])
+                    out.write(bytes([row['offset'] % 251]) * row['size'])
+                out.truncate(capacity)
+                out.seek(capacity - data)
+                out.write(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            self.assertEqual(ROOT['verify_data'](image, total, capacity - data, data, digest), digest)
+            with self.assertRaises(ValueError):
+                ROOT['verify_data'](image, total, capacity - data, data, '0' * 64)
+            with image.open('r+b') as out:
+                out.seek(total)
+                out.write(b'\x01')
+            with self.assertRaises(ValueError):
+                ROOT['verify_data'](image, total, capacity - data, data, digest)
+
+
+class UserlandReportTest(unittest.TestCase):
+    """The persistent Data image must carry the first-run UI and full wallpaper set."""
+
+    def report(self):
+        return {
+            "build": "24A446",
+            "preferences": [
+                "com.apple.migration",
+                "com.apple.purplebuddy",
+                "com.apple.purplebuddy.notbackedup",
+                "com.apple.springboard",
+            ],
+            "wallpaper": {
+                "source_sha256": ROOT["USERLAND_WALLPAPER_SHA256"],
+                "files": 100,
+                "unique": 34,
+                "bytes": 123456,
+            },
+        }
+
+    def test_accepts_the_complete_d94ap_userland(self):
+        checked = ROOT["check_userland_report"](self.report())
+        self.assertEqual(checked["build"], "24A446")
+        self.assertEqual(checked["wallpaper"]["files"], 100)
+        self.assertEqual(checked["wallpaper"]["unique"], 34)
+
+    def test_rejects_missing_first_run_preferences(self):
+        report = self.report()
+        report["preferences"].remove("com.apple.springboard")
+        with self.assertRaisesRegex(ValueError, "preferences"):
+            ROOT["check_userland_report"](report)
+
+    def test_rejects_partial_or_wrong_wallpaper(self):
+        for key, value, message in (
+            ("source_sha256", "0" * 64, "source"),
+            ("files", 99, "inventory"),
+            ("unique", 33, "inventory"),
+            ("bytes", 0, "empty"),
+        ):
+            report = self.report()
+            report["wallpaper"][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
+                ROOT["check_userland_report"](report)
+
+
 if __name__ == '__main__':
     unittest.main()

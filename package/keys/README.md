@@ -48,6 +48,12 @@ No log, sleep or HID callback runs under that lock.
 | `nx769j-keyinject=2` | Send a single volume-up press and release once a HID client has opened and no physical key is held |
 | `nx769j-keys=1` | Sample every 40 ms, debounce each key and report state every five seconds |
 
+On D94AP, `nx769j-fan-ro=1` uses the existing QBG observer before key polling.
+A stable but undecodable PM8550 LPG tuple reports `FAN unavailable` with
+`status=4`, the subtype and the hex bytes at offsets 41, 42, 45, 44 and 46.
+A failed read, unsupported subtype or changing tuple returns no register data.
+Neither result measures fan speed. The probe never routes a pin or changes PWM.
+
 ## Behaviour
 
 Each sample reads two bytes. An edge is forwarded as

@@ -4,34 +4,55 @@ normal daemon callback when it does arrive. The selection is boot-local.
 
 --- a/iokit/Kernel/IOStartIOKit.cpp
 +++ b/iokit/Kernel/IOStartIOKit.cpp
-@@ -48,2 +48,3 @@
+@@ -47,6 +47,7 @@
+ #include <IOKit/IOInterruptAccountingPrivate.h>
  #include <IOKit/assert.h>
  #include <sys/conf.h>
 +#include <pexpert/pexpert.h>
-@@ -187,2 +188,7 @@
+ 
+ #include "IOKitKernelInternal.h"
+ 
+@@ -185,7 +186,15 @@
+ 	}
+ 
  #if !NO_KEXTD
 -	if (OSKext::iokitDaemonAvailable()) {
 +	int staticDrivers = 0;
-+	const bool staticBoot = PE_parse_boot_argn("nx769j-static", &staticDrivers, sizeof(staticDrivers)) && staticDrivers == 1;
++	const bool configured = PE_parse_boot_argn("nx769j-static", &staticDrivers,
++	                                           sizeof(staticDrivers));
++	const bool staticBoot = !configured || staticDrivers == 1;
 +	if (staticBoot) {
-+		printf("NX769J IOKit static drivers root_busy=%u\n", IOService::getServiceRoot()->getBusyState());
++		printf("NX769J IOKit static drivers root_busy=%u\n",
++		       IOService::getServiceRoot()->getBusyState());
 +	}
 +	if (OSKext::iokitDaemonAvailable() && !staticBoot) {
+ 		/* Add a busy count to keep the registry busy until the IOKit daemon has
+ 		 * completely finished launching. This is decremented when the IOKit daemon
+ 		 * messages the kernel after the in-kernel linker has been
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
-@@ -1235,5 +1235,11 @@
--	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
-+	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
--	startDeferredMatches();
-+	startDeferredMatches();
+@@ -62,6 +62,7 @@
+ #include <mach/sync_policy.h>
+ #include <mach/thread_info.h>
+ #include <machine/atomic.h>
++#include <pexpert/pexpert.h>
+ #include <IOKit/assert.h>
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+@@ -1234,7 +1235,15 @@
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
 -	getServiceRoot()->adjustBusy(-1);
-+	// Pair the boot-time reference only. Driver-owned busy counts stay intact.
 +	int staticDrivers = 0;
-+	if (!PE_parse_boot_argn("nx769j-static", &staticDrivers, sizeof(staticDrivers)) || staticDrivers != 1) {
++	const bool configured = PE_parse_boot_argn("nx769j-static", &staticDrivers,
++	                                           sizeof(staticDrivers));
++	const bool staticBoot = !configured || staticDrivers == 1;
++	if (!staticBoot) {
 +		getServiceRoot()->adjustBusy(-1);
 +	} else {
 +		printf("NX769J IOKit daemon arrived after static matching\n");
 +	}
--	IOService::publishUserResource(gIOResourceIOKitKey);
-+	IOService::publishUserResource(gIOResourceIOKitKey);
+ 	IOService::publishUserResource(gIOResourceIOKitKey);
  #endif /* !NO_KEXTD */
+ }

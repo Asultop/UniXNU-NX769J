@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE, check_object  # noqa: E402
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
-SOURCES = (DEVICE / 'package/battery/Nx769jBattery.cpp',)
+SOURCES = (DEVICE / 'package/battery/Nx769jBattery.cpp', DEVICE / 'package/battery/adsp/Survey.cpp')
 OUT = ROOT / 'build/nx769j-battery'
 RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 

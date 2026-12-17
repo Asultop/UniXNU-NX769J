@@ -123,6 +123,8 @@ class AdspTests(unittest.TestCase):
                b'NX769J ADSP bcm id=7 name=ACV address=50068 path=3 raw=1,2 paired=1\n'
                b'NX769J ADSP support api=0,1 dtb=0,1 dsp=0,1 submitted=0\n'
                b'NX769J ADSP load on=1 rc=0 phase=2 polls=2 kicks=1 pending=0\n'
+               b'NX769J ADSP rail-check before=0,0,0 active=0,0,0 after=0,0,0 rc=5 release=0 held=0\n'
+               b'NX769J ADSP L14B rc=0 complete=3 raw=c80,1,7 match=7 held=0\n'
                b'NX769J ADSP rails deferred supply=0\n'
                b'NX769J ADSP load on=0 rc=0 phase=4 polls=2 kicks=2 pending=0\n'
                b'NX769J SCPQ input n=1 icl_max_ma=500 icl_final_ma=500 batif_rt=0 missing=0\n'

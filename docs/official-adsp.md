@@ -98,9 +98,10 @@ the exact command, direction, byte count and LBA before ringing the doorbell.
    does not copy segments into DSP memory, authenticate or start the DSP.
 4. Check the [split firmware geometry](official-adsp-plan.md) in the ADSP
    plan line. This uses the same three files and adds no UFS reads.
-5. The RAM profile also selects `nx769j-split-ro=1`. Check the additional
+5. The RAM profile selects `nx769j-adsp-stage=1`, which also enables the
    [streaming pass](official-adsp-plan.md#split-audit) against the selected
-   family. Omit both modem and split flags for a LUN 0 only build.
+   family (the legacy `nx769j-split-ro=1` selects the streaming pass alone).
+   Omit the modem and stage/split flags for a LUN 0 only build.
 
 The FAT, GPT and read-command helpers use houji-lonzzi `99beb10` under
 `kernel/overlay/iokit/Kernel/houji-ufs-root/battery`. The FAT reader also
@@ -115,8 +116,12 @@ returns. The test also checks changed commands and overlapping partitions.
 
 `Battmgr.h` serializes 24-byte battery and USB GET requests. It uses the
 [stock property numbers](official-vendor-drivers.md), not houji's temperature
-or charge IDs. A required timeout after two seconds retires the connection.
-An optional timeout suppresses that field until a new generation opens.
-No sample is usable after 15 seconds. Readings remain in the wire units.
-The protocol is host tested. There is no live GLINK client or published
-power source in this build.
+or charge IDs. The first cycle reads four required battery state fields and
+25 optional battery, charger and Type-C fields. `Sample::charger()` produces
+the iOS-facing external, charging, adapter and input-limit view only after a
+fresh required sample. `Nx769jBatteryTransport.h` copies that view into the
+existing board power-source ABI. Neither layer writes a charger register. A required
+timeout after two seconds retires the connection. An optional timeout
+suppresses that field until a new generation opens. No sample is usable after
+15 seconds. Readings remain in the wire units. The protocol is host tested.
+There is no live GLINK client or published power source in this build.

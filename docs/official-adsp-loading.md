@@ -41,9 +41,10 @@ comes from both `uefipil.cfg` files. `PILDxe` and its proxy are distinct.
 
 ## Private loading
 
-`nx769j-adsp-stage=1` requires `nx769j-split-ro=1` and its supervised RAM
-profile. Remove the stage flag to keep the streaming audit alone. The
-[ShengUfs adapter](../package/storage/Nx769jRootMedia.h) allocates a temporary
+`nx769j-adsp-stage=1` runs the streaming audit and the private load together
+on the supervised RAM profile; `nx769j-split-ro=1` alone keeps the streaming
+audit without the load window. Remove the stage flag to keep the streaming audit
+alone. The [ShengUfs adapter](../package/storage/Nx769jRootMedia.h) allocates a temporary
 65 MiB XNU window using `KMA_NOPAGEWAIT`. Allocation failure leaves the
 streaming verification available and reports `alloc=0`.
 

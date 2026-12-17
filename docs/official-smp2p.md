@@ -105,7 +105,7 @@ The [host fixture](../package/battery/transport/tests/Smp2pEdge.h) reconstructs
 [endpoint tests](../package/battery/transport/tests/Smp2pEndpoint.cpp) compare
 whole windows, check exact fit, corruption, lock failure, lease changes,
 late 443, restart and stop cleanup. The [Houji peer](../package/battery/transport/tests/Houji.cpp)
-finds 429 with its own parser, adds 443 and late 480, completes 88 GETs in
+finds 429 with its own parser, adds 443 and late 480, completes 232 GETs in
 eight cycles and reads both stop edges. Hardware lock acquisition, IPCC
 delivery and DSP startup remain unverified on NX769J.
 

@@ -16,7 +16,7 @@ volatile uint32_t armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8];
 volatile int32_t armcpu_smp_psci_rc[8];
 volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
 
-static unsigned adsp, scans, reporting;
+static unsigned adsp, scans, reporting, thermal;
 static unsigned gpu_ro, gpu_cx = 1, fail_preflight, control = 1;
 static int PE_parse_boot_argn(const char *key, unsigned *value, unsigned size)
 {
@@ -49,7 +49,11 @@ void nx769j_gpu_release_private(void)
     held = 0;
     puts("NX769J GPU GMU released private=1 mapped=0");
 }
-void nx769j_opp_report(unsigned ready, unsigned active) { if (ready && active) mapped = 1; }
+void nx769j_opp_report(unsigned ready, unsigned active)
+{
+    if (ready) ++thermal;
+    if (ready && active) mapped = 1;
+}
 void nx769j_opp_tick(unsigned ready) { ticked = ready; }
 unsigned nx769j_opp_cx_ready(void)
 {
@@ -87,7 +91,30 @@ int main(int argc, char **argv)
         armcpu_smp_mpidr[i] = (i + 1) << 8;
         armcpu_smp_seen_mpidr[i] = 0x81000000 | armcpu_smp_mpidr[i];
     }
-    if (!strcmp(argv[1], "ram32")) {
+    if (!strcmp(argv[1], "ram42")) {
+        armcpu_smp_running = 5;
+        allowed = adsp = 1;
+        sample(1, 0, 0);
+        assert(thermal == 1 && !mapped && !preflights && !scans);
+        sample(1, 0x7f, 0x3f);
+        assert(thermal == 2 && !mapped && !preflights && !scans);
+        // A mismatched MPIDR clears previous activity, even between reports.
+        armcpu_smp_seen_mpidr[6] = 0x81000100;
+        sample(0, 0, 0);
+        assert(!ticked);
+        armcpu_smp_seen_mpidr[6] = 0x81000700;
+        sample(1, 0, 0x40);
+        assert(thermal == 3 && !mapped && !preflights && !scans);
+        sample(1, 0x7f, 0x3f);
+        assert(thermal == 4 && mapped && ticked && surveys == 1 && scans == 1);
+        armcpu_smp_psci_rc[3] = -1;
+        sample(1, 0x7f, 0x7f);
+        assert(thermal == 4 && !ticked && scans == 1);
+        armcpu_smp_psci_rc[3] = 0;
+        armcpu_smp_step[4] = 6;
+        sample(1, 0x7f, 0x7f);
+        assert(thermal == 4 && !ticked && scans == 1);
+    } else if (!strcmp(argv[1], "ram32")) {
         /* First two masks from RAM32. Model a governor that stays closed. */
         sample(1, 0x0f, 0x7e);
         // Even if progress arrives early, only a report can map EPSS.

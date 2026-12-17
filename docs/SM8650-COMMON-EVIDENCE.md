@@ -46,6 +46,12 @@ SHA-256 `f336a7d70c72b8d4ac9c02c843b58bb49111903da154b012f8ff3c26dc7d38c7`).
 | `/soc/qcom,qupv3_2_geni_se@8c0000` | compatible `qcom,geni-se-qup`; reg `0x8c0000/0x2000`; `iommus = <&apps_smmu 0x423 0>`; status `okay` |
 | `/soc/qcom,qupv3_2_geni_se@8c0000/qcom,qup_uart@898000` | compatible `qcom,msm-geni-serial-hs`; reg `0x898000/0x4000`; `interrupts-extended` includes GIC SPI 461 (`0x1cd`); wakeup byte `0xfd` |
 | `/soc/qcom,qupv3_2_geni_se@8c0000/qcom,qup_uart@89c000` | compatible `qcom,geni-debug-uart`; reg `0x89c000/0x4000`; GIC SPI 462 (`0x1ce`) |
+| `/soc/rsc@17a00000` | Three 64 KiB DRVs at `0x17a00000`, `0x17a10000` and `0x17a20000`; GIC SPIs 3-5; DRV2 TCS offset `0xd00` |
+| `/soc/rsc@17a00000/drv@2` | HLOS `qcom,bcm-voter`, Pineapple RPMh clock controller, DCVS MC4/SH5 and active TCS configuration |
+| `/soc/qcom,spmi@c42d000` | Version-7 arbiter windows `cnfg/core/chnls/obsrvr/intr`; GIC SPI 1; channel and execution environment 0 |
+| `/soc/qcom,spmi-debug@10b14000` | PMK8550, PM8550, four PM8550VS, PM8550B, PM8550VE, PMR735D and two PM8010 instances on SIDs 0-13 |
+| `/soc/qcom,cpufreq-hw` | Four EPSS domains at `0x17d91000` through `0x17d94000`; CPU domains 0,0,3,3,3,1,1,2 |
+| `/soc/tsens0@c228000` to `tsens2@c22a000` | Paired TM/SROT windows with 15, 16 and 13 channels |
 
 The vendor node name for UART14 is `qcom,qup_uart@898000`; Linux uses
 `serial@898000` and `qcom,geni-uart` with the same register and SPI 461.
@@ -121,8 +127,15 @@ PASS: sm8650 shared platform host checks
 ```
 
 `dtc -I dts -O dtb -i dts -i 3rds/UniXNU-sm8650-common/dts dts/nx769j.dts`
-compiles with only the pre-existing `simple_bus_reg` warnings for
-`/soc/hwlock` and `/soc/display`.
+compiles with warnings only for the intentional unitless `hwlock` and virtual
+`display` nodes and for the vendor-shaped unit addresses `drv@2` and
+`channel@0`, which have no register property of their own.
+
+`scripts/check-nx769j-power-dts.py` compares the compiled board DTB with the
+Hash-pinned HyperOS4 vendor DTB. It checks TCSR, IPCC, AOSS, the RSC interrupt
+map and DRV2 TCS layout, the SPMI arbiter windows and interrupt route, and all
+eleven PMIC SIDs. `package/cpu/tests/check_tsens_dtb.py` independently checks
+the EPSS domains, CPU affinities and three TSENS banks.
 
 ## Open items
 
@@ -132,8 +145,9 @@ compiles with only the pre-existing `simple_bus_reg` warnings for
 - QUP DMA, UART14 and VideoCc remain host-verified operations until a board
   driver calls them on hardware; the NX769J boot path keeps its existing
   storage, display, GPU and CDC drivers.
-- The full applications-SMMU interrupt list and board power domains remain
-  board firmware data, not shared SM8650 DTSI properties.
+- The full applications-SMMU interrupt list and PMIC population remain board
+  firmware data. The shared DTSI describes the RSC and SPMI controllers while
+  each board supplies the PMIC children and regulator consumers.
 
 ## Hardware validation on NX769J
 

@@ -19,6 +19,16 @@ class QbgTests(unittest.TestCase):
         self.assertEqual(list(stream.progress.events.values()), rows)
         self.assertIsNone(stream.progress.supply_min)
 
+    def test_invalid_fan_keeps_the_stable_tuple(self):
+        stream = ObserverText()
+        row = ('NX769J FAN unavailable apid=566 status=4 subtype=c '
+               'size_clk=00 freq=00 high=00 low=00 ctrl=00')
+        raw = f'[   39.110010]: {row}\r\n{row}\n'.encode()
+        for i in range(0, len(raw), 13):
+            stream.console(raw[i:i+13])
+        self.assertEqual(list(stream.progress.events.values()), [row])
+        self.assertIsNone(stream.progress.supply_min)
+
     def test_paired_registers(self):
         self.compile_reader('Qbg')
 

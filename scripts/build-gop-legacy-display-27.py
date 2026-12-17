@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
+from nx769j_legacy_direct import patch as patch_direct_scanout
 
 if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') != '1':
     print('Skipping the D94AP GOP provider for the non-display configuration')
@@ -56,6 +57,22 @@ def require(v, why):
 
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def replace_function(text, signature, replacement):
+    """Replace one complete C++ function body using balanced braces."""
+    require(text.count(signature) == 1, f'Expected one function: {signature}')
+    start = text.index(signature)
+    brace = text.index('{', start)
+    depth = 0
+    for index in range(brace, len(text)):
+        if text[index] == '{':
+            depth += 1
+        elif text[index] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[:start] + replacement + text[index + 1:]
+    raise SystemExit(f'Unterminated function: {signature}')
 
 
 def discriminator(name):
@@ -219,6 +236,29 @@ def compile_cpp(src, dst, extra=()):
     check_object(dst.read_bytes(), src.stem)
 
 
+def compile_c(src, dst, extra=(), recipe='osfmk/DEVELOPMENT/startup.o.json'):
+    """A C board core with the flags of one kernel C file (same record as sheng's builder)."""
+    rc = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837' / recipe).read_text().strip().rstrip(','))
+    cmd, args, i = [], rc['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == rc['file']:
+            cmd.append(str(src))
+        elif value in ('-o', '-MF', '-MT', '-MJ'):
+            if value == '-o':
+                cmd += ['-o', str(dst)]
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/nx769j'), *extra]
+    run(cmd, cwd=rc['directory'])
+    check_object(dst.read_bytes(), src.stem)
+
+
 # Stage only the audited CPU-copy callback. Keep the shared driver immutable.
 gop = ROOT / 'drivers/GopFramebuffer'
 original = gop / 'NativeLegacyDisplay.cpp'
@@ -226,14 +266,30 @@ require(sha(original) == '59b4473102808d2ccf8e946d35e813e251f94c0de42fba6de97859
         'Review the D94AP source map lifetime before changing the GOP revision')
 declaration = 'extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);'
 callback = 'native_legacy_copy_timing_observed(copyEnd-copyStart,stored);'
+half_callback = 'native_legacy_copy_timing_observed(copyEnd-copyStart,length);'
 text = original.read_text()
-require(text.count(declaration) == text.count(callback) == 1, 'Expected one complete BGRA copy')
+require(text.count(declaration) == 1 and text.count(callback) == 1 and text.count(half_callback) == 1,
+        'Expected one complete BGRA copy and one completed half-float copy')
+half_signature = '''static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                            uint32_t width,uint32_t height)'''
+half_replacement = half_signature + ''' {
+    const uint8_t *table=halfTable();
+    if(!table)return false;
+    return nx769j_half_copy_convert(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,table);
+}'''
+text = replace_function(text, half_signature, half_replacement)
+text = text.replace(declaration, declaration + '\nextern "C" bool nx769j_half_copy_convert('
+                    'volatile void *,uint64_t,uint64_t,const void *,uint64_t,uint64_t,uint32_t,uint32_t,const uint8_t *);'
+                    '\nextern "C" void nx769j_half_copy_observed(uint64_t,uint64_t);')
+text = text.replace(half_callback, 'nx769j_half_copy_observed(copyEnd-copyStart,length);')
+text = patch_direct_scanout(text)
 staged = OUT / original.name
-staged.write_text(text.replace(declaration, declaration + '\nextern "C" void nx769j_bgra_copy_observed('
-                               'uint64_t,uint64_t,const uint32_t *,uint64_t,uint64_t,uint64_t,uint64_t,uint32_t,uint32_t);')
-                  .replace(callback, 'nx769j_bgra_copy_observed(copyEnd-copyStart,stored,'
-                           'reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),source->getLength(),'
-                           'sourceStride,width,height,format,planes);'))
+text = text.replace(declaration, declaration + '\nextern "C" void nx769j_bgra_copy_observed('
+                    'uint64_t,uint64_t,const uint32_t *,uint64_t,uint64_t,uint64_t,uint64_t,uint32_t,uint32_t);')
+text = text.replace(callback, 'nx769j_bgra_copy_observed(copyEnd-copyStart,stored,'
+                    'reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),source->getLength(),'
+                    'sourceStride,width,height,format,planes);')
+staged.write_text(text)
 compile_cpp(staged, OUT / 'NativeLegacyDisplay.o', extra=('-I', str(gop)))
 
 
@@ -357,7 +413,61 @@ compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
 dpu = source.parent / 'dpu/DpuQualifyProbe.cpp'
 platform_headers = Path(os.environ['UNIXNU_DEVICE']) / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'
 compile_cpp(dpu, OUT / 'DpuQualifyProbe.o', extra=('-I', str(platform_headers)))
-support = ROOT / 'kits/nx769j/display/LegacyDisplaySupport27.cpp'
+# The support source is generated, not checked in (UniXNU-sheng 639d6a0
+# flow): same ABI surface and boot-progress stubs, with NX769J GOP messages.
+support = OUT / 'LegacyDisplaySupport27.cpp'
+support.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated by build-gop-legacy-display-27.py. The iPadOS 27 IOSurface has no allocation-size getter: bound the copy by the
+// surface's memory descriptor instead. Board probes not yet built for iPadOS 27 start nothing.
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
+extern "C" OSObject *native_legacy_surface_create(OSObject *,void *,OSDictionary *);
+extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
+extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *);
+extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
+    if(!root || !width || !height || width>16384 || height>16384)return nullptr;
+    const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
+    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    OSDictionary *properties=OSDictionary::withCapacity(6);
+    if(!properties)return nullptr;
+    const char *keys[]={"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
+                        "IOSurfaceBytesPerElement","IOSurfacePixelFormat","IOSurfaceAllocSize"};
+    const uint64_t values[]={width,height,stride,4,0x42475241,bytes};
+    bool valid=true;
+    for(unsigned i=0;i<6 && valid;++i) {
+        OSNumber *number=OSNumber::withNumber(values[i],64);
+        valid=number && properties->setObject(keys[i],number);
+        if(number)number->release();
+    }
+    OSObject *surface=valid?native_legacy_surface_create(root,nullptr,properties):nullptr;
+    properties->release();
+    if(!surface){printf("NX769J GOP default surface factory failed\\n");return nullptr;}
+    IOReturn status=native_legacy_surface_allocate(surface);
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+    valid=status==kIOReturnSuccess && memory && memory->getLength()>=bytes &&
+          native_legacy_surface_width(surface)==width && native_legacy_surface_height(surface)==height &&
+          native_legacy_surface_stride(surface)==stride && native_legacy_surface_format(surface)==0x42475241 &&
+          native_legacy_surface_planes(surface)==0;
+    printf("NX769J GOP default surface %p status 0x%x valid %u %ux%u stride %llu bytes %llu\\n",
+           surface,status,valid,width,height,stride,bytes);
+    if(!valid){surface->release();return nullptr;}
+    return surface;
+}
+extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);return memory?memory->getLength():0;
+}
+// The board diagnostic page is not drawn on iPadOS 27: the keystore service's extension rows go nowhere.
+extern "C" {char boot_progress_ext[8][48];}
+// No boot progress animation runs on iPadOS 27: the scanout is always free and no pulse anchors to the framebuffer.
+extern "C" int boot_progress_prepare_scanout(void) {return 1;}
+extern "C" void boot_progress_cancel_scanout(void) {}
+extern "C" void boot_progress_stage(const char *) {}
+extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 preview = source.with_name('GopPreview.cpp')
 compile_cpp(preview, OUT / 'GopPreview.o')
@@ -370,6 +480,11 @@ compile_cpp(adsp / 'Survey.cpp', OUT / 'AdspSurvey.o')
 # The ADSP owner must still authorize a cold channel before the first poll.
 peer = adsp.parent / 'transport' / 'PeerService.cpp'
 compile_cpp(peer, OUT / 'PeerService.o')
+wifi = ROOT / 'kits/nx769j/WifiProbe.cpp'
+compile_cpp(wifi, OUT / 'WifiProbe.o')
+# QcomRpmh.c is verified C11 source used by the read-only cmd-db survey.
+compile_c(wifi.with_name('QcomRpmh.c'), OUT / 'QcomRpmh.o')
+
 gpu = ROOT / 'kits/nx769j/gpu/observer'
 # The GMU staging path has no dependency on the A740 or Metal drivers.
 # Put the bytes in __TEXT. D94AP has no spare page in __DATA_CONST.
@@ -450,13 +565,20 @@ print(f'NX769J HID: {len(hid_slots)} IOHIDDevice slots, {len(hid_bindings)} orig
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
-     OUT / 'LegacyDisplayProbe.o', OUT / 'DpuQualifyProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
-     OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'PeerService.o', OUT / 'GpuSurvey.o',
-     OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
+     OUT / 'LegacyDisplayProbe.o', OUT / 'Nx769jPanelRefresh.o', OUT / 'DpuQualifyProbe.o',
+     OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
+     OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'PeerService.o', OUT / 'GpuSurvey.o', OUT / 'WifiProbe.o',
+     OUT / 'QcomRpmh.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
-sources = [gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')), Path(__file__).with_name('nx769j_gpu_firmware.py'),
+sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
+           wifi.with_name('Nx769jWifiBoard.h'), wifi.with_name('QcomRpmh.h'), wifi.with_name('QcomRpmh.c'),
+           wifi.with_name('WcnPower.h'), wifi.with_name('BootResetCore.h'), wifi.with_name('SmmuBypass.h'),
+           gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')), Path(__file__).with_name('nx769j_gpu_firmware.py'),
            adsp / 'Survey.cpp', peer, *sorted(adsp.glob('*.h')), *sorted((adsp.parent / 'transport').glob('*.h')),
-           original, staged, *sorted(gop.glob('Native*.h')), source, source.with_name('Nx769jHalfCopy.h'), support, preview, ABI_PATH,
+           original, staged, *sorted(gop.glob('Native*.h')), source, source.with_name('Nx769jHalfCopy.h'),
+           source.with_name('Nx769jVmReport.h'), panel_refresh,
+           panel_refresh.with_name('Nx769jPanelRefresh.h'),
+           panel_refresh.with_name('Nx769jPanelModes.h'), support, preview, ABI_PATH,
            dpu, dpu.with_name('DpuQualify.h'), platform_headers / 'Sm8650Mdss.h',
            opp, opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]

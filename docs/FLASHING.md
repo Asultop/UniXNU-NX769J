@@ -1,10 +1,13 @@
-# Package the image and flash it
+# Historical package and flash record
 
-How to turn this repository's build outputs into a bootable `boot.img` and start
-it on the NX769J, following [UniXNU's boot procedure](https://unixnu.com/guide/boot).
+This file preserves the earlier iOS 16.5 build and flash procedure for
+provenance. The active target is 24A446. Use the current build overview in
+[`README.md`](../README.md), the [normal boot volume procedure](UEFI-FIRMWARE.md#normal-boot-volume)
+and the [verification record](HOST-VERIFY.md#sm8650-shared-kernel-and-nx769j-device-validation-2026-12-16)
+for current work.
 
-Section 3 records the result of a RAM boot attempt on the NX769J. Section 4
-describes operations that write to storage.
+The commands and write procedures below belong to the historical profile and
+its dated handset experiments.
 
 ## What has to exist first
 

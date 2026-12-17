@@ -73,7 +73,63 @@ public:
         return release(out.changed ? Result::Unknown : Result::Ok);
     }
 
-    Result activate(const Resource &cx, const Resource &mx, const Resource &xo) {
+    // Compare the retained Goodix request without issuing another VRM vote.
+    // Goodix resolved ldob14 through cmd-db and retired all three commands.
+    struct TouchCheck {
+        uint32_t raw[3] = {~0u, ~0u, ~0u};
+        unsigned completed = 0, matches = 0;
+    };
+    Result touchControl(TouchCheck &out) {
+        out = {};
+        if (running || reserved) return Result::Busy;
+        Guard guard(running);
+        AdspVotes unused{};
+        if (!bus.acquire(unused)) return Result::Busy;
+        reserved = true;
+        if (!owner()) return Result::Lost;
+        constexpr unsigned base = 0x41600;
+        if (bus.touchAddress() != base) return release(Result::Unknown);
+        if (read(0) != DrvId) return release(Result::Invalid);
+        constexpr uint32_t expected[] = {3200, 1, 7}; // mV, enable, mode
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto rc = issue({Op::TouchRead, base + i * 4, 0});
+            if (rc != Result::Ok) return abortAttempt(rc);
+            out.raw[i] = response;
+            ++out.completed;
+            if (response == expected[i]) out.matches |= 1u << i;
+        }
+        return release(out.matches == 7 ? Result::Ok : Result::VerifyFailed);
+    }
+
+    // Host replay only. RAM51 could not confirm the live ARC request.
+    struct Audit {
+        AdspVotes before{}, active{}, after{};
+        Result release = Result::Unknown;
+    };
+
+    // A completed write does not prove the HLOS request changed. Sample all
+    // three ARC responses while holding the same lease, including after the
+    // last withdrawal. Never turn a readback mismatch into another raise.
+    Result exercise(const Resource &cx, const Resource &mx, const Resource &xo, Audit &a) {
+        a = {};
+        if (running || reserved) return Result::Busy;
+        const Result start = activate(cx, mx, xo, &a.before);
+        if (start != Result::Ok) {
+            a.release = rollback();
+            return start;
+        }
+        Guard guard(running);
+        // matches() pins the three ARC tables and their highest indices.
+        const Result active = compare({7, 4, 3}, a.active, true);
+        a.release = restore();
+        if (a.release == Result::Ok) {
+            a.release = compare(a.before, a.after, false);
+            if (phase == Phase::Clean) a.release = release(a.release);
+        }
+        return active == Result::Ok ? a.release : active;
+    }
+
+    Result activate(const Resource &cx, const Resource &mx, const Resource &xo, AdspVotes *baseline = nullptr) {
         if (running || reserved) return Result::Busy;
         Guard guard(running);
         ProxyPlan plan{};
@@ -81,6 +137,8 @@ public:
         AdspVotes prior{};
         const Result start = begin(prior, false);
         if (start != Result::Ok) return start;
+
+        if (baseline) *baseline = prior;
 
         // PAS prepares the parent clock before the DT regulator list.
         const Vote requests[] = {{Xo, prior.xo, 3}, {Cx, prior.cx, plan.cxIndex}, {Mx, prior.mx, plan.mxIndex}};
@@ -117,11 +175,14 @@ private:
         explicit Guard(bool &f) : flag(f) { flag = true; }
         ~Guard() { flag = false; }
     };
-    enum class Op { Read, Raise, Restore };
+    enum class Op { Read, TouchRead, Raise, Restore };
     struct Command {
         Op op;
         uint32_t address, data;
-        bool reading() const { return op == Op::Read; }
+        bool reading() const { return op == Op::Read || op == Op::TouchRead; }
+        // Isolate the per-slot wait mask from the MSGID response request.
+        // Keep the IRQ, idle and CMD_STATUS checks on every transfer.
+        uint32_t waitMask() const { return op == Op::TouchRead ? 0u : 1u; }
         uint32_t message() const { return reading() ? ReadRequest : WriteRequest; }
     };
     struct Vote { uint32_t address, prior, target; };
@@ -204,7 +265,7 @@ private:
     }
     bool programmed() {
         const uint32_t irq = read(IrqEnable);
-        return irq != ~0u && (irq & IrqBit) && read(Enable) == 1 && read(Wait) == 1 &&
+        return irq != ~0u && (irq & IrqBit) && read(Enable) == 1 && read(Wait) == current.waitMask() &&
                read(Message) == current.message() && read(Address) == current.address &&
                (current.reading() || read(Data) == current.data);
     }
@@ -220,7 +281,7 @@ private:
         phase = Phase::Setup;
         // The trigger is already clear. Drop AMC enable before rearming it.
         if (!set(Control, 0) || !set(Message, command.message()) || !set(Address, command.address) ||
-            (!command.reading() && !set(Data, command.data)) || !set(Wait, 1) || !set(Enable, 1) ||
+            (!command.reading() && !set(Data, command.data)) || !set(Wait, command.waitMask()) || !set(Enable, 1) ||
             !interrupt(true) || !set(Control, Mode) || !programmed() || !available(1) ||
             read(Control) != Mode || read(0) != DrvId || !owner()) return error();
 
@@ -264,7 +325,7 @@ private:
         const uint32_t msg = read(Message), addr = read(Address), wait = read(Wait);
         if ((msg != current.message() && (done || msg != saved.message)) ||
             (addr != current.address && (done || addr != saved.address)) ||
-            (wait > 1 && (done || wait != saved.wait))) return false;
+            (wait && wait != current.waitMask() && (done || wait != saved.wait))) return false;
         if (current.reading()) return true;
         const uint32_t data = read(Data);
         return data == current.data || (!done && data == saved.data);
@@ -303,7 +364,26 @@ private:
         const Result cleanup = unwind();
         return cleanup == Result::Ok ? rc : cleanup;
     }
+    Result compare(AdspVotes expected, AdspVotes &observed, bool active) {
+        AdspVotes values{};
+        struct Request { uint32_t address, *value; };
+        const Request reads[] = {{Cx, &values.cx}, {Mx, &values.mx}, {Xo, &values.xo}};
+        for (const auto &r : reads) {
+            if (!owner()) return Result::Lost;
+            if (active && !bus.canRaise()) return Result::SupplyLost;
+            const Result rc = issue({Op::Read, r.address, 0});
+            if (rc != Result::Ok) return rc;
+            *r.value = response;
+        }
+        observed = values;
+        return values.cx == expected.cx && values.mx == expected.mx && values.xo == expected.xo
+            ? Result::Ok : Result::VerifyFailed;
+    }
     Result unwind() {
+        const Result rc = restore();
+        return rc == Result::Ok ? release(rc) : rc;
+    }
+    Result restore() {
         if (!owner()) return Result::Lost;
         if (phase != Phase::Clean) {
             const Result rc = finish();
@@ -321,7 +401,7 @@ private:
             }
             if (depth != remaining - 1) return error();
         }
-        return release(Result::Ok);
+        return Result::Ok;
     }
 };
 } // namespace nx769j_power

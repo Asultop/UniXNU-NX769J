@@ -58,6 +58,72 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return storageParent;
 }
 
+// SpaceAttribution only sizes media that publish an internal interconnect
+// identity. Add the stock iPhone identity before IOStorageFamily clients can
+// observe a newly published block-storage device. Existing values are never
+// replaced, and nx769j-storage-internal=0 leaves control images unchanged.
+static IONotifier *nxStorageTraitsNotifier;
+static volatile uint32_t nxStorageTraitsMarked;
+
+static bool nxStorageTraitsPublished(void *, void *, IOService *device, IONotifier *)
+{
+    if (!device) return true;
+    OSDictionary *protocol = OSDynamicCast(OSDictionary, device->getProperty("Protocol Characteristics"));
+    const bool hadProtocol = protocol != nullptr;
+    OSDictionary *owned = nullptr;
+    if (!protocol) {
+        owned = OSDictionary::withCapacity(2);
+        protocol = owned;
+    }
+    if (!protocol) return true;
+    bool changed = false;
+    if (!protocol->getObject("Physical Interconnect")) {
+        OSString *interconnect = OSString::withCString("Apple Fabric");
+        changed = interconnect && protocol->setObject("Physical Interconnect", interconnect);
+        OSSafeReleaseNULL(interconnect);
+    }
+    if (!protocol->getObject("Physical Interconnect Location")) {
+        OSString *location = OSString::withCString("Internal");
+        changed = (location && protocol->setObject("Physical Interconnect Location", location)) || changed;
+        OSSafeReleaseNULL(location);
+    }
+    if (!protocol->getObject("Physical Interconnect") ||
+        !protocol->getObject("Physical Interconnect Location")) {
+        OSSafeReleaseNULL(owned);
+        return true;
+    }
+    if (owned) {
+        const bool published = device->setProperty("Protocol Characteristics", owned);
+        OSSafeReleaseNULL(owned);
+        if (!published) return true;
+    } else if (!changed) {
+        return true;
+    }
+    const uint32_t marked = __atomic_add_fetch(&nxStorageTraitsMarked, 1, __ATOMIC_RELAXED);
+    printf("NX769J storage traits marked=%u had=%u\n", marked, unsigned(hadProtocol));
+    return true;
+}
+
+static void nxStorageTraitsInstall()
+{
+    uint32_t enabled = 1;
+    if (PE_parse_boot_argn("nx769j-storage-internal", &enabled, sizeof(enabled)) && enabled == 0) {
+        printf("NX769J storage traits internal=0\n");
+        return;
+    }
+    if (nxStorageTraitsNotifier) return;
+    OSDictionary *matching = IOService::serviceMatching("IOBlockStorageDevice");
+    if (!matching) {
+        printf("NX769J storage traits matching failed\n");
+        return;
+    }
+    nxStorageTraitsNotifier = IOService::addMatchingNotification(
+        gIOPublishNotification, matching, nxStorageTraitsPublished, nullptr, nullptr, 0);
+    matching->release();
+    printf("NX769J storage traits installed internal=1 marked=%u\n",
+           __atomic_load_n(&nxStorageTraitsMarked, __ATOMIC_RELAXED));
+}
+
 #ifdef NX769J_RAM_DATA
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "Nx769jAdspSplit.h"
@@ -284,6 +350,7 @@ static void nxStartRootMedia()
     OSDictionary *matching = IOService::serviceMatching("IOPlatformExpertDevice");
     IOService *provider = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
     if (!provider) panic("SourceStorage: platform root unavailable");
+    nxStorageTraitsInstall();
     printf("SourceStorage: startup ufs-start\n");
     IOService *storageDriver = native_ufs_source_create();
     if (!storageDriver) panic("SourceStorage: cannot allocate UFS service");

@@ -6,6 +6,7 @@ those under llvm- prefixes and can target arm64-apple-ios. This maps one name to
 than pretending the Apple download is the only way to satisfy the recipe.
 """
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -37,8 +38,8 @@ def wsl(script, timeout=120):
     scratch = Path(__file__).resolve().parent.parent / 'out' / 'clt-probe.sh'
     scratch.parent.mkdir(parents=True, exist_ok=True)
     scratch.write_text(script + '\n', encoding='utf-8', newline='\n')
-    done = subprocess.run([WSL, '--', 'bash', to_wsl(scratch)], capture_output=True, text=True,
-                          timeout=timeout)
+    command = [WSL, '--', 'bash', to_wsl(scratch)] if os.name == 'nt' else ['bash', str(scratch)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
     return (done.stdout or '') + (done.stderr or '')
 
 

@@ -12,6 +12,11 @@ struct Config {
 struct Registers {
     uint8_t sizeClock, frequency, high, low, control;
 };
+// Stable transport data is not necessarily a configured PWM.
+struct Raw {
+    unsigned subtype;
+    Registers regs;
+};
 struct Snapshot {
     Config config;
     Registers regs;
@@ -58,8 +63,9 @@ inline bool decode(unsigned type, const Registers &r, Snapshot &out) {
 }
 
 // Check the entire tuple twice. Never infer fan motion or GPIO state from it.
-template<class Read> Result sample(Read read, Snapshot &out) {
+template<class Read> Result sample(Read read, Snapshot &out, Raw *raw = nullptr) {
     out = {};
+    if (raw) *raw = {};
     uint8_t type;
     if (!read(5, type)) return Result::Transport;
     if (type != HighRes && type != PwmOnly) return Result::Unsupported;
@@ -71,6 +77,7 @@ template<class Read> Result sample(Read read, Snapshot &out) {
     if (!fetch(a) || !fetch(b)) return Result::Transport;
     if (a.control != b.control || a.sizeClock != b.sizeClock || a.frequency != b.frequency ||
         a.high != b.high || a.low != b.low) return Result::Changed;
+    if (raw) *raw = {type, a};
     if (!decode(type, a, out)) return Result::Invalid;
     return Result::Ok;
 }

@@ -17,6 +17,14 @@ Report 3 has ten six-byte slots (tip/confidence, ID, little-endian X/Y) and
 a count. A lift retains the last position and clears tip. An empty frame
 releases all previous contacts once.
 
+`DigitizerDelivery` tracks the contacts that HID accepted. A refused lift
+keeps the last accepted coordinates. The polling worker retries the lift
+up to three times between sensor reports. A reused ID must finish the old
+lift first. Rejected presses and moves are never replayed. Check `TOUCH
+delivery` for accepted presses, lifts, active count, pending ID mask,
+refused reports and retry attempts. At rest, require equal press and lift
+counts with no active or pending contacts.
+
 On USB check `TOUCH chip`, `ic info`, `running` and advancing `polls` first.
 Then wait for `HID touch interface=1 driver=1 registered=1 active=1`. With
 a real finger, check `downs`, `contacts` and `HID report=3` status. A clean

@@ -4,8 +4,7 @@
 
 The diagnostic RAM image selects `nx769j-fb=1`. This sends screen content
 to the connected host. Omit this argument and rebuild the payload to disable
-it. Keep captures private. Do not open a second serial connection or issue
-the 20F66 screenshot command. Use the normal [watchdog capture](EARLY-CDC.md)
+it. Keep captures private. Use the normal [watchdog capture](EARLY-CDC.md)
 and extract PNGs offline with Python and Pillow:
 
 ```sh
@@ -113,7 +112,11 @@ code, all three GOP previews showed an intact white logo, with identical
 RGB565 bytes across three independent copies. This does not establish that
 the lock screen appeared or that the hardware display engine scanned out.
 
-## 20F66 full-frame capture
+The following 20F66 sections preserve the earlier full-frame screenshot
+implementation and handset captures. Current 24A446 preview instructions are
+above.
+
+## Historical 20F66 full-frame capture
 
 The panel path is verified end to end on the 20F66 build. Boot image `c3cc4266` (boot_a readback matched the written image) boots the diagnostic kernel through the Apple logo into the iOS lock screen, and three capture runs returned 26 frames of 8,303,040 validated bytes each. The frames show the kernel console, the Apple logo on black and the lock-screen wallpaper, so the panel, the display copy workloop and the CDC transfer are all confirmed on hardware. Lock-screen input and GPU composition are still separate work.
 
@@ -134,22 +137,20 @@ Local evidence is under `out/deepseek-device-20261212-183830/`. Images and conso
 | `panel-followup.png` (Settings) | `6beb4dc32925aa204c9b12f9fe8a5d278cb59fb98d4775981f2478123f2e5de0` |
 | `followup.cdc` | `39ac5b22f3a5d932ada508ba81bcf64464fd2990f09cd803da3d967dcb52a029` |
 
-## Use the original 20F66 PMGR nub on RAM boots
+## Historical 20F66 PMGR nub test on RAM boots
 
-Use the prelinked kernel as built. Set `nx769j-pmgr=4 data-persist=0` on the
-development XNU entry. Do not apply the historical AMFI binary patch. Mode 3
-releases private objects and cannot satisfy a service lookup. See the
+The RAM image used the prelinked kernel with `nx769j-pmgr=4 data-persist=0` on
+the development XNU entry. Mode 3 released private objects and could not satisfy
+a service lookup. See the
 [PMGR checks](UEFI-FIRMWARE.md#20f66-ram-state-provider) for the ABI and limits.
 
-On December 13 the first 115-second CDC session returned the Apple logo.
-The second session used the same image after a fresh readback, without a
-second write. It captured SpringBoard and the lock screen. Allow at least
-245 seconds after CDC enumeration for the later screenshot on this image.
-Keep feeding the host watchdog during both log collection and SHOT1.
-The screenshot receiver consumes its own frames. If the raw console log
-contains no SHOT1 records, check the receiver's CRC result and the saved PNG.
+On December 13, the first 115-second CDC session returned the Apple logo. The
+second used the same image after a fresh readback and captured SpringBoard and
+the lock screen. The later screenshot appeared at least 245 seconds after CDC
+enumeration. The receiver consumed its own frames while the raw log retained
+the console capture.
 
-## Use
+## Historical 20F66 capture procedure
 
 1. Keep the successful image. Build both the board display and CDC archives into a separate diagnostic kernel. Add `nx769j-shot=1` alongside `nx769j-cdc=1` **only to its XNU entry**. Stock menus leave capture disabled. This command cannot be added to a running kernel from the PC. That kernel arms capture only when the panel geometry, row stride and scanout extent match, and allocates the 8,303,040-byte RGB buffer on the first request: an allocation of that size at display start returned NULL on the handset, so the first request pays for it. A boot whose panel does not match arms nothing and answers every request with `NOTREADY`.
 2. Boot that diagnostic kernel when ready and leave a recognizable, non-sensitive screen visible. Close any serial monitor that owns the CDC port. Use a trusted USB host: the boot flag grants the connected host access to visible pixels for this boot. The request token identifies the transfer; it does not authenticate the host.

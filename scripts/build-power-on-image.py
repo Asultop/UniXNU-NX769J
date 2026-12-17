@@ -21,6 +21,7 @@ from pyfatfs.PyFatFS import PyFatFS
 import fdt
 import nx769j_adsp
 import nx769j_stock_fdt
+import nx769j_wifi
 
 ROOT = Path(__file__).resolve().parents[1]
 REC = runpy.run_path(str(ROOT / 'scripts/build-recovery-menu-image.py'))
@@ -430,6 +431,13 @@ def check_gpu_handoff(blob):
 def check_desktop_services(kernel, arguments):
     def values(name):
         return [a for a in arguments if a.partition('=')[0] == name]
+    if values('nx-data'):
+        require(values('nx-data') == ['nx-data=1'] and values('native-ufs-root') == ['native-ufs-root=1']
+                and values('data-persist') == ['data-persist=0']
+                and values('sheng-data-persist') == ['sheng-data-persist=0']
+                and b'NX769J OwnerData UFS first=120856320 blocks=1048576 fua=1' in kernel
+                and b'NX769J OwnerData first durable write' in kernel,
+                'Direct Data requires its dedicated window and disabled generic overlays')
     if values('nx769j-static'):
         require(values('nx769j-static') == ['nx769j-static=1'] and
                 b'NX769J IOKit static drivers root_busy=' in kernel and b'NX769J media pass=' in kernel,
@@ -465,6 +473,26 @@ def check_early_console(kernel, loader, arguments, root=None):
     qbg = [a for a in arguments if a.partition('=')[0] == 'nx769j-qbg-ro']
     scpq = [a for a in arguments if a.partition('=')[0] == 'nx769j-scpq-ro']
     fan = [a for a in arguments if a.partition('=')[0] == 'nx769j-fan-ro']
+    wifi = [a for a in arguments if a.partition('=')[0] in ('nx769j-wifi-ro', 'wifi')]
+    if any(a.partition('=')[0] == 'nx769j-wifi-ro' for a in wifi):
+        required = ('nx769j-root=1', 'nx769j-ufs-ro=1', 'native-ufs-root=1', 'nx769j-bcl=1', 'nx769j-cdc-wd=1',
+                    'nx769j-cdc-early=1', 'data-persist=0', 'sheng-data-persist=0')
+        require(wifi == ['nx769j-wifi-ro=1'] and
+                all([a for a in arguments if a.partition('=')[0] == flag.partition('=')[0]] == [flag]
+                    for flag in required) and
+                all(marker in kernel for marker in (b'nx769j-wifi-ro\0', b'NX769J WIFI gcc status=')),
+                'Wi-Fi GCC survey requires supervised RAM and no active Wi-Fi driver')
+    bt = [a for a in arguments if a.partition('=')[0] in ('nx769j-bt-ro', 'bluetooth')]
+    if any(a.partition('=')[0] == 'nx769j-bt-ro' for a in bt):
+        require(bt == ['nx769j-bt-ro=1'] and wifi == ['nx769j-wifi-ro=1'] and
+                # The verified SourceStorage runtime replaced the old passive
+                # Nx769jUfsProbe path, so the WCN/IO SMMU scan markers no longer
+                # exist. Require the remaining radio-bound inventory markers.
+                all(marker in kernel for marker in (b'nx769j-bt-ro\0', b'NX769J BT gcc status=', b'NX769J WCN rails valid=',
+                                                   b'NX769J WCN pins status=')),
+                'Bluetooth inventory requires the supervised Wi-Fi survey and no active Bluetooth driver')
+    require(not any(a.partition('=')[0] in ('usb', 'usb-host', 'usb-back') for a in arguments),
+            'The early CDC observer owns USB. Do not start another controller or switch roles')
     if fan:
         require(fan == ['nx769j-fan-ro=1'] and qbg == ['nx769j-qbg-ro=1'] and
                 all(marker in kernel for marker in (b'nx769j-fan-ro\0', b'NX769J FAN lpg', b'NX769J FAN unavailable')),
@@ -489,7 +517,7 @@ def check_early_console(kernel, loader, arguments, root=None):
                 b'NX769J GPU GMU plan=' in kernel and b'nx769j-gmu-plan\0' in kernel,
                 'GMU staging requires the pinned RAM kernel, BCL and a single GPU mode')
         if cx_inventory:
-            require(all(marker in kernel for marker in (b'NX769J GPU GMU tcm=', b'NX769J GPU SMMU scan=',
+            require(all(marker in kernel for marker in (b'NX769J GPU GMU tcm=', b'NX769J GPU SMMU scan=', b'NX769J GPU SMMU controls first=',
                                                         b'NX769J GPU CX deferred', b'NX769J GPU GMU clean=',
                                                         b'NX769J GPU GMU released', b'NX769J GPU PERF plan=',
                                                         b'NX769J GPU DCVS plan=', b'NX769J GPU BW plan=1', b'NX769J GPU HFI plan=1', b'NX769J GPU ACD plan=1',
@@ -509,6 +537,13 @@ def check_early_console(kernel, loader, arguments, root=None):
     aop = [a for a in arguments if a.partition('=')[0] == 'nx769j-aop-link']
     smp2p = [a for a in arguments if a.partition('=')[0] == 'nx769j-smp2p']
     proxy = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-proxy']
+    battery = [a for a in arguments if a.partition('=')[0] == 'nx769j-batt']
+    if battery:
+        require(battery == ['nx769j-batt=2'] and smp2p == ['nx769j-smp2p=1'] and
+                aop == ['nx769j-aop-link=1'] and
+                all(marker in kernel for marker in (b'nx769j-batt\0', b'NX769J BATT adsp start gen=',
+                                                     b'NX769J BATT adsp reset reason=')),
+                'Battery publication requires the authenticated PMIC GLINK owner and its result markers')
     bcm = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcm-ro']
     if bcm:
         require(bcm == ['nx769j-bcm-ro=1'] and proxy == ['nx769j-adsp-proxy=1'] and
@@ -520,7 +555,8 @@ def check_early_console(kernel, loader, arguments, root=None):
                 all(marker in kernel for marker in (b'nx769j-adsp-proxy\0', b'NX769J ADSP grant valid=',
                                                      b'NX769J ADSP grant revoked=', b'NX769J ADSP grant accepted=',
                                                      b'NX769J ADSP votes rc=', b'NX769J ADSP support api=',
-                                                     b'NX769J ADSP load on=', b'NX769J ADSP rails ')),
+                                                     b'NX769J ADSP L14B rc=', b'NX769J ADSP rails inhibited=arc-unverified')) and
+                b'NX769J ADSP load on=' not in kernel and b'NX769J ADSP rail-check before=' not in kernel,
                 'ADSP proxy requires BCL, the AP endpoint and the supervised single memory window')
     if smp2p:
         require(smp2p == ['nx769j-smp2p=1'] and aop == ['nx769j-aop-link=1'] and
@@ -545,6 +581,7 @@ def check_early_console(kernel, loader, arguments, root=None):
     if modem:
         require(modem == ['nx769j-modem-ro=1'] and survey == ['nx769j-adsp-ro=1'] and
                 [a for a in arguments if a.partition('=')[0] == 'nx769j-root'] == ['nx769j-root=1'] and
+                [a for a in arguments if a.partition('=')[0] == 'native-ufs-root'] == ['native-ufs-root=1'] and
                 all(marker in kernel for marker in (b'NX769J ADSP modem ok=', b'image/battmgr.jsn',
                                                      b'image/adsp_dtb.mdt', b'image/adsp.mdt')),
                 'Modem survey requires supervised RAM, verified root and the read-only metadata reader')
@@ -553,6 +590,7 @@ def check_early_console(kernel, loader, arguments, root=None):
         if cx:
             require(control == ['nx769j-epss=1'] and bcl == ['nx769j-bcl=1'] and
                     [a for a in arguments if a.partition('=')[0] == 'nx769j-root'] == ['nx769j-root=1'] and
+                    [a for a in arguments if a.partition('=')[0] == 'native-ufs-root'] == ['native-ufs-root=1'] and
                     b'NX769J GPU CX status=' in kernel and b'nx769j-gpu-cx' in kernel,
                     'GPU CX requires BCL, the supervised governor, verified root and guarded CX driver')
         require((cx or gpu == ['nx769j-gpu-ro=1']) and survey == ['nx769j-adsp-ro=1'] and
@@ -648,12 +686,16 @@ def check_early_console(kernel, loader, arguments, root=None):
 
 
 def check_ram_data(blob, kernel, arguments):
-    """Validate the sparse disk before handing it to the volatile RamBlock path."""
+    """Validate the seed used for RAM boot or identification of direct Data."""
     for arg in ('data-persist=0', 'sheng-data-persist=0'):
         require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
                 'RAM Data requires exactly one ' + arg)
     require(len(blob) >= 32, 'Short DBRDISK1 header')
     magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', blob)
+    if 'nx-data=1' in arguments:
+        require(logical == 4 << 30 and hashlib.sha256(blob).hexdigest() ==
+                '308b245a0d31d120b14c167a55fc6e132442bdaaea5392a5409bf75b4086cbdd',
+                'Unexpected APFS Data role or seed for the NX769J direct window')
     require((magic, version, page) == (b'DBRDISK1', 1, 4096) and 0 < logical <= 4 << 30 and
             logical % page == 0 and 0 < count <= 65536 and 32 + count * 16 <= len(blob),
             'Expected a packed Data volume up to 4 GiB')
@@ -681,13 +723,15 @@ def check_ram_data(blob, kernel, arguments):
     print(f'RAM Data: {logical} bytes, {len(blob)} packed, UUID {str(volume).upper()}')
 
 
-def power_menu(first, timeout, *, edl_test=False):
+def power_menu(first, timeout, *, edl_test=False, recovery=True):
     """Build the final FAT menu. Keep the verified kernel arguments unchanged."""
     default = 'edl' if edl_test else 'xnu'
     return (f'version = 1\n[boot]\ndefault = "{default}"\ntimeout = {timeout}\nfallback_timeout = {timeout}\n'
             '[ui]\ntheme = "oc-like"\n[kits]\nautoload = false\n[[entry]]\n' +
             ''.join(f'{key} = {json.dumps(value)}\n' for key, value in first.items()) +
             '[[entry]]\nid = "android"\ntitle = "Android"\ntype = "action"\naction = "boot-android"\n'
+            + ('[[entry]]\nid = "twrp"\ntitle = "TWRP (Recovery)"\ntype = "action"\naction = "boot-recovery"\n'
+               if recovery else '') +
             '[[entry]]\nid = "edl"\ntitle = "EDL (9008)"\ntype = "action"\naction = "edl"\n')
 
 
@@ -746,6 +790,10 @@ def large_fat(args, dest, loader):
         check_early_console(kernel, loader, spec['kernel_args'], root)
         if 'nx769j-bcl=1' in spec['kernel_args']:
             check_bcl_handoff(args.abl_fdt.read_bytes())
+        if 'nx769j-wifi-ro=1' in spec['kernel_args']:
+            require(has_data, 'Wi-Fi GCC survey needs a RAM Data seed')
+            check = nx769j_wifi.check_radio if 'nx769j-bt-ro=1' in spec['kernel_args'] else nx769j_wifi.check_handoff
+            check(nx769j_stock_fdt.tree(args.abl_fdt.read_bytes()))
         if 'nx769j-fan-ro=1' in spec['kernel_args']:
             nx769j_stock_fdt.fan_route(nx769j_stock_fdt.tree(args.abl_fdt.read_bytes()))
         if 'nx769j-adsp-ro=1' in spec['kernel_args']:
@@ -768,7 +816,8 @@ def large_fat(args, dest, loader):
             expected['initrd'] = 'Payloads/scratch-data.img'
         expected['args'] = report['kernel_args']
         require(first == expected, 'Unexpected XNU entry')
-        menu_bytes = power_menu(expected, spec['timeout'], edl_test=args.edl_menu_test).encode()
+        menu_bytes = power_menu(expected, spec['timeout'], edl_test=args.edl_menu_test,
+                                recovery=True).encode()
         # pyfatfs truncates multi-cluster files by freeing the tail without
         # terminating the first cluster. Recreate the menu on this copy.
         volume.remove(menu)
@@ -873,6 +922,12 @@ def build(args, work):
         require(b'action: nx769j-edl smccc-v1' in drivers['UniXNU'] and
                 b'MODE RESTORE READBACK' in drivers['UniXNU'],
                 'The 24A446 menu needs the checked NX769J EDL action')
+        require(b'action: nx769j-twrp recovery request verified' in drivers['UniXNU'] and
+                b'action: boot-recovery: ramdisk ' in drivers['UniXNU'] and
+                b'action: boot-recovery: request ' in drivers['UniXNU'] and
+                b'NX769J: booting TWRP from ABL recovery ramdisk' not in drivers['UniXNU'] and
+                uuid.UUID('6aab42ac-6a28-438b-9b62-61bc4a58e81e').bytes_le in drivers['Nx769jPowerOnFatDxe'],
+                'The 24A446 menu needs paired user-selected TWRP recovery protocols')
         fat = large_fat(args, work / 'menu.fat', drivers['DarwinBoot'])
     elif data_profile:
         fat = lockscreen_fat(args, work / 'menu.fat')

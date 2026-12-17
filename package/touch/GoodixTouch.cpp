@@ -134,6 +134,13 @@ uint32_t read_touch_addr()
 }
 
 #ifdef NX769J_HID_27
+DigitizerDelivery delivery;
+
+bool send_report(const DigitizerReport &report)
+{
+	return nx769j_hid_touch(report.bytes, sizeof(report.bytes));
+}
+
 void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = false)
 {
 	static EdgeContact edges[kMaxContacts];
@@ -151,8 +158,8 @@ void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = f
 		}
 	});
 	if (!report.count()) return;
-	bool accepted = nx769j_hid_touch(report.bytes, sizeof(report.bytes));
-	if (accepted && !reset && contacts.touching()) nx769j_opp_touch(now);
+	bool accepted = delivery.submit(frame, send_report);
+	if (accepted && !reset && delivery.delivered.count) nx769j_opp_touch(now);
 	for (unsigned i = 0; i < report.count(); ++i) {
 		const auto *finger = report.bytes + 1 + 6 * i;
 		EdgeContact &edge = edges[finger[1]];
@@ -238,7 +245,13 @@ void worker(void *, wait_result_t)
 	for (;;) {
 		gPolls = gPolls + 1;
 #ifdef NX769J_HID_27
-		if (gPolls % 2500 == 0) nx769j_touch_report();
+		delivery.retry(send_report);
+		if (gPolls % 2500 == 0) {
+			nx769j_touch_report();
+			printf("NX769J TOUCH delivery presses=%u lifts=%u active=%u pending=%x refused=%u retries=%u\n",
+			    delivery.presses, delivery.lifts, delivery.delivered.count, unsigned(delivery.pending),
+			    delivery.refused, delivery.retries);
+		}
 #endif
 		if (irq_pending()) {
 			handle_event(contacts);

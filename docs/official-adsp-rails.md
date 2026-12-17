@@ -1,5 +1,24 @@
 # NX769J ADSP proxy rails and DRV2 readback
 
+## Board result and production limit
+
+RAM51 completed three sets of ARC reads. Before, active and restored
+responses all read `0,0,0` instead of reaching `7,4,3`. `rc=5` with
+`release=0 held=0` is a failed comparison, not a confirmed zero baseline.
+
+RAM52 compared the already completed Goodix L14B request against three
+DRV2 reads. Addresses `0x41600`, `0x41604` and `0x41608` should report the
+3200 mV, enabled and HPM requests (`c80,1,7`). All three commands completed
+but returned zero. RAM53 cleared only the command wait mask for this control.
+RAM53 and RAM54 still reported `rc=5 complete=3 raw=0,0,0 match=0 held=0
+wait=0`. The response bit, interrupt, idle and restoration checks remained.
+
+Do not infer rail voltage, a safe rollback value or DSP ownership from
+these responses. The [survey](../package/battery/adsp/Survey.cpp) inhibits
+ARC raises, AOP load-state and PAS submission. Staging and CPU-side checks
+are not a DSP launch. Require an independent known-good readback and a
+verified restoration before exercising the activation contract below.
+
 ## What the AP can read
 
 Use three synchronous RPMh reads under one AP owner. Qualcomm's
@@ -149,7 +168,8 @@ void delay(unsigned microseconds);
 
 Each command requires idle, disabled active slots, clear active IRQs and an
 untriggered TCS1. The adapter saves disabled slot fields, programs CMD0,
-sets wait and enable bit 0 and preserves unrelated IRQ enables. It polls at
+sets enable bit 0 and preserves unrelated IRQ enables. The L14B read
+control clears the wait mask. It polls at
 most 10,000 times with 10 us between polls. A fresh bit 1 IRQ, idle status 1,
 matching command and `0x10100` or `0x10101` are required. Other status bits
 remain unverified on this board. Timeout or incomplete status leaves the

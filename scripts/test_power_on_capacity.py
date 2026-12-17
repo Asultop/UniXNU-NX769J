@@ -33,8 +33,19 @@ payload = tomllib.loads((HERE.parent / 'board.toml').read_text(encoding='utf-8')
 
 
 class CapacityTests(unittest.TestCase):
+    def test_direct_data_requires_a_single_board_window(self):
+        image = (b'NX769J OwnerData UFS first=120856320 blocks=1048576 fua=1\0'
+                 b'NX769J OwnerData first durable write')
+        args = ['native-ufs-root=1', 'data-persist=0', 'sheng-data-persist=0', 'nx-data=1']
+        boot.check_desktop_services(image, args)
+        for bad in (args[1:], args + ['nx-data=1'], args + ['data-persist=2'], args[:-1] + ['nx-data=2']):
+            with self.assertRaises(ValueError):
+                boot.check_desktop_services(image, bad)
+        with self.assertRaises(ValueError):
+            boot.check_desktop_services(image.replace(b'120856320', b'120856321'), args)
+
     def test_combined_desktop_services(self):
-        args = payload['kernel_args']
+        args = [a for a in payload['kernel_args'] if not a.startswith('nx-data=')] + ['nx769j-static=1']
         image = (b'NX769J IOKit static drivers root_busy=\0NX769J media pass=\0nx769j-power-ro\0'
                  b'NX769J QBG n=\0NX769J SCPQ routes\0NX769J SCPQ n=\0'
                  b'NX769J SCPQ input n=\0NX769J SCPQ usbin n=')
@@ -339,12 +350,12 @@ class DiagnosticTests(unittest.TestCase):
                     [a for a in bcl if a != 'nx769j-epss=1']):
             with self.assertRaisesRegex(ValueError, 'BCL'):
                 boot.check_early_console(monitored, paired, bad, root)
-        cx = survey + ['nx769j-root=1', 'nx769j-gpu-cx=1']
+        cx = survey + ['nx769j-root=1', 'native-ufs-root=1', 'nx769j-gpu-cx=1']
         guarded = observed + b'NX769J GPU CX status=\0nx769j-gpu-cx\0'
         with self.assertRaisesRegex(ValueError, 'GPU CX'):
             boot.check_early_console(guarded, paired, cx, root)
         inventory = cx + plan + ['nx769j-keys=1', 'nx769j-bcl=1']
-        stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU CX deferred',
+        stages = (b'NX769J GPU SMMU scan=', b'NX769J GPU SMMU controls first=', b'NX769J GPU CX deferred',
                   b'NX769J GPU GMU tcm=', b'NX769J GPU GMU tables=',
                   b'NX769J GPU PERF plan=', b'NX769J GPU DCVS plan=', b'NX769J GPU BW plan=1', b'NX769J GPU HFI plan=1', b'NX769J GPU ACD plan=1',
                   b'NX769J GPU CTRL plan=1',
@@ -354,6 +365,27 @@ class DiagnosticTests(unittest.TestCase):
         qbg = ['nx769j-qbg-ro=1']
         gauge = kernel + b'NX769J QBG n=\0NX769J QBG unavailable\0nx769j-qbg-ro\0ibat_raw='
         boot.check_early_console(gauge, paired, inventory + qbg, root)
+        wifi = ['nx769j-wifi-ro=1']
+        handoff = gauge + b'\0nx769j-wifi-ro\0NX769J WIFI gcc status='
+        boot.check_early_console(handoff, paired, inventory + qbg + wifi, root)
+        for img, invalid in ((gauge, inventory + qbg + wifi), (handoff, inventory + wifi * 2),
+                             (handoff, inventory + ['nx769j-wifi-ro=0']), (handoff, survey + wifi),
+                             (handoff, inventory + wifi + ['wifi=2'])):
+            with self.assertRaisesRegex(ValueError, 'Wi-Fi'):
+                boot.check_early_console(img, paired, invalid, root)
+        bt = ['nx769j-bt-ro=1']
+        radio = handoff + b'\0nx769j-bt-ro\0NX769J BT gcc status=\0NX769J WCN rails valid='
+        with self.assertRaisesRegex(ValueError, 'Bluetooth'):
+            boot.check_early_console(radio, paired, inventory + wifi + bt, root)
+        radio += b'\0NX769J WCN pins status='
+        boot.check_early_console(radio, paired, inventory + wifi + bt, root)
+        for img, radio_flags in ((handoff, wifi + bt), (radio, bt), (radio, wifi + bt * 2),
+                           (radio, wifi + bt + ['bluetooth=1']), (radio, wifi + ['nx769j-bt-ro=0'])):
+            with self.assertRaisesRegex(ValueError, 'Bluetooth'):
+                boot.check_early_console(img, paired, inventory + radio_flags, root)
+        for switch in ['usb=1', 'usb-host=10', 'usb-back=20']:
+            with self.assertRaisesRegex(ValueError, 'USB'):
+                boot.check_early_console(image, paired, smp + [switch], root)
         fan = ['nx769j-fan-ro=1']
         lpg = gauge + b'\0nx769j-fan-ro\0NX769J FAN lpg\0NX769J FAN unavailable'
         boot.check_early_console(lpg, paired, inventory + qbg + fan, root)
@@ -389,7 +421,7 @@ class DiagnosticTests(unittest.TestCase):
                 boot.check_early_console(guarded, paired, bad, root)
         with self.assertRaisesRegex(ValueError, 'GPU CX'):
             boot.check_early_console(observed, paired, cx, root)
-        modem = gpu + ['nx769j-root=1', 'nx769j-modem-ro=1']
+        modem = gpu + ['nx769j-root=1', 'native-ufs-root=1', 'nx769j-modem-ro=1']
         reader = observed + b'NX769J ADSP modem ok=\0image/adsp.mdt\0image/adsp_dtb.mdt\0image/battmgr.jsn\0'
         boot.check_early_console(reader, paired, modem, root)
         split = modem + ['nx769j-split-ro=1']
@@ -408,7 +440,11 @@ class DiagnosticTests(unittest.TestCase):
         proxy = ['nx769j-adsp-proxy=1']
         ready = (smem + monitored + b'nx769j-adsp-proxy\0NX769J ADSP grant valid=\0NX769J ADSP votes rc=\0'
                  b'NX769J ADSP grant revoked=\0NX769J ADSP grant accepted=\0'
-                 b'NX769J ADSP support api=\0NX769J ADSP load on=\0NX769J ADSP rails ')
+                 b'NX769J ADSP support api=\0NX769J ADSP L14B rc=\0NX769J ADSP rails inhibited=arc-unverified')
+        for unsafe in (ready + b'NX769J ADSP load on=', ready + b'NX769J ADSP rail-check before=',
+                       ready.replace(b'NX769J ADSP L14B rc=', b'')):
+            with self.assertRaisesRegex(ValueError, 'ADSP proxy'):
+                boot.check_early_console(unsafe, paired, power_chain + proxy, root)
         boot.check_early_console(ready, paired, power_chain + proxy, root)
         bcm = ['nx769j-bcm-ro=1']
         routed = ready + b'nx769j-bcm-ro\0NX769J ADSP bcm rc=\0NX769J ADSP bcm id=\0'

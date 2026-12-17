@@ -71,8 +71,10 @@ def analyse(text):
             if line not in answered and not re.search(
                     r'NX769J BATT id ppid %s r %s' % (line.split()[3], line.split()[4]), text):
                 out.append('  no reply to ' + line)
-    if 'NX769J BATT published' in text:
-        out.append('publish: the battery service echoed its properties')
+    if 'AppleSmartBattery published after the first complete reading' in text:
+        out.append('publish: AppleSmartBattery registered after a complete reading')
+    elif 'NX769J BATT published' in text:
+        out.append('publish: the legacy battery probe echoed its properties')
     elif PUBLISH in text:
         out.append('publish: the request is in the transcript but no echo followed')
     else:
@@ -122,12 +124,14 @@ def selftest():
     assert 'gauge candidate: ppid 0060 r a0' in joined, joined
     assert 'identify: 1 candidate(s), 0 of 1 answered' in joined, joined
     assert 'no reply to NX769J BATT id 0060 a0' in joined, joined
-    assert 'publish: the battery service echoed its properties' in joined, joined
+    assert 'publish: the legacy battery probe echoed its properties' in joined, joined
     # With the reply present the same transcript counts as answered.
     replied = TRANSCRIPT + 'NX769J BATT id ppid 0060 r a0 raw 4000 copy 4000 direct 1999994 uV sram 4000006 uV\n'
     again = '\n'.join(analyse(replied))
     assert 'identify: 1 candidate(s), 1 of 1 answered' in again, again
     assert 'no reply to' not in again, again
+    registered = TRANSCRIPT + 'Nx769jBattery: AppleSmartBattery published after the first complete reading\n'
+    assert 'publish: AppleSmartBattery registered after a complete reading' in '\n'.join(analyse(registered))
     # A capture the scan cannot rank must not invent an address to read.
     empty = TRANSCRIPT.replace('NX769J SPMI p 0060 r a0: 00 40 00 00 00 00 00 40\n', '')
     quiet = '\n'.join(analyse(empty))

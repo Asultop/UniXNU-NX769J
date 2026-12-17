@@ -46,4 +46,64 @@ struct DigitizerReport {
     unsigned count() const { return bytes[sizeof(bytes) - 1]; }
 };
 static_assert(sizeof(DigitizerReport) == 62, "D94AP digitizer layout");
+
+// The sensor advances even when IOHIDDevice rejects a report. Remember only
+// contacts HID accepted. A lost lift must precede reuse of the same ID.
+struct DigitizerDelivery {
+    ContactFrame delivered{};
+    uint16_t pending = 0;
+    unsigned budget = 0, stalled = 0, presses = 0, lifts = 0, refused = 0, retries = 0;
+
+    template<class Send>
+    bool submit(const ContactFrame &frame, const Send &send) {
+        DigitizerReport report;
+        ContactFrame next;
+        unsigned started = 0, ended = 0;
+        for (unsigned i = 0; i < frame.count; ++i) {
+            const Contact &point = frame.points[i];
+            const uint16_t bit = uint16_t(1u << point.id);
+            if (pending & bit) continue; // send the previous lift first
+            report.append(point, true);
+            next.points[next.count++] = point;
+            next.mask |= bit;
+            if (!(delivered.mask & bit)) ++started;
+        }
+        for (unsigned i = 0; i < delivered.count; ++i) {
+            const Contact &point = delivered.points[i];
+            if (next.mask & (1u << point.id)) continue;
+            report.append(point, false);
+            ++ended;
+        }
+        if (!report.count()) return false;
+        if (!send(report)) {
+            ++refused;
+            const uint16_t missing = delivered.mask & ~next.mask;
+            if (missing & ~pending) budget = 3;
+            pending |= missing;
+            return false;
+        }
+        presses += started;
+        lifts += ended;
+        delivered = next;
+        budget = pending = stalled = 0;
+        return true;
+    }
+
+    // Preserve accepted survivors at their last coordinates. Never replay
+    // a rejected press or movement. The polling worker owns all state.
+    template<class Send>
+    void retry(const Send &send) {
+        if (!pending) return;
+        if (!budget) {
+            // A transient HID refusal must not strand a lift forever. Probe a
+            // bounded number of polling intervals, then reopen the retry budget.
+            if (++stalled < 256) return;
+            budget = 3;
+            stalled = 0;
+        }
+        --budget;
+        ++retries;
+        submit(delivered, send);
+    }
+};
 } // namespace nx769j_touch

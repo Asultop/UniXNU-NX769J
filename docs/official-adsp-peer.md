@@ -69,7 +69,7 @@ releases resources held by the startup owner.
 | --- | --- |
 | Waiting for `slave-kernel` | Survey stable metadata and item 443. Require uncached 429. Bind with a unique SMP2P layout, valid 478/479 and four zero cursors. A first high ready or handover fails closed. |
 | Low baseline | Require a ready rise in the same slot within 5000 ms of `begin`. Handover alone cannot start GLINK. Fatal takes priority over ready. |
-| Ready | Allow 2000 ms total for late RX 480, GLINK negotiation, the peer's `PMIC_RTR_ADSP_APPS` open and all 11 GETs. Check the deadline before processing input. |
+| Ready | Allow 2000 ms total for late RX 480, GLINK negotiation, the peer's `PMIC_RTR_ADSP_APPS` open and all 29 GETs. Check the deadline before processing input. |
 | Service | Poll at 1 ms intervals. Each call runs at most eight adapter steps. Idle, blocked and partial input return control immediately. The 7000th poll times out even with a frozen clock. |
 | Done | Recheck the grant and link through `fresh`, copy the sample once, then disconnect. Every other `poll` result clears its output. |
 
@@ -87,7 +87,12 @@ valid item mask, `peer` event and `fifo` geometry, and whether the channel
 ever came up (`up`). The item bits in order are 443, 429, 478, 479 and 480.
 `Sample` requires valid capacity, presence, status and USB online. A completed
 cycle missing any required field returns `InvalidSample`. Check `sample.has`
-for optional readings. Preserve the capacity reply time and raw units. The
+for optional readings. `Sample::charger()` derives external power, charge
+state, adapter type, Type-C state and measured input limits from one fresh
+sample without issuing a charger write. The header-only
+`Nx769jBatteryTransport.h` copies that sample into the existing
+`nx769j_battery_state` layout for the IOPMPowerSource publisher. Preserve the
+capacity reply time and raw units. The
 [stock driver analysis](official-vendor-drivers.md#battery-properties-and-units)
 leaves voltage scaling and current polarity open.
 
@@ -108,7 +113,7 @@ the board root with a C++17 compiler. No firmware or device is needed.
 python -B -m unittest scripts.test_nx769j_transport.TransportTests.test_peer_service -v
 ```
 
-The synthetic edge exercises late items, four cycles of 11 exact GETs,
+The synthetic edge exercises late items, four cycles of 29 exact GETs,
 required and optional failures, loss of ownership through the final sample
 check, malformed cursors, fatal, restart and both time and work limits.
 These tests establish no handset reading or live IPCC delivery.

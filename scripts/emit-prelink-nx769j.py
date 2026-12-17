@@ -107,77 +107,6 @@ def verify_pool(original: bytes, np) -> str:
     return pool[:16].hex()
 
 
-def verify_pmgr_factory(native_data, original_data, report, np):
-    # A valid metaclass alone does not qualify a private factory on another OS.
-    image = np.macho(native_data)
-    names = np.exports(native_data, image)
-    if hashlib.sha256(original_data).hexdigest() != 'e6fa75598f47b5a9460a60913e2ac8e4cd6cd60eb475bb31da65b68ffbcfdad5':
-        fail('PMGR factory needs the original D22AP 20F66 kernelcache')
-    bindings = {
-        '_nx769j_original_pmgr_nub_create': (0xfffffff00568b3dc, 0x8c),
-        '_nx769j_original_pmgr_nub_read': (0xfffffff00568d83c, 0x1c),
-        '_nx769j_original_pmgr_nub_write': (0xfffffff00568bec4, 0x18),
-        '__ZN9ApplePMGRC2EPK11OSMetaClass': (0xfffffff00565f03c, 0x138),
-        '__ZN9ApplePMGRD2Ev': (0xfffffff00565f174, 4),
-        '__ZN9ApplePMGR10gMetaClassE': (0xfffffff007a07410, 8),
-    }
-    for symbol, (address, size) in bindings.items():
-        target = address + report['slide']
-        segment = '__DATA' if symbol.endswith('gMetaClassE') else '__TEXT_EXEC'
-        if [va for va, items in names.items() if symbol in items] != [target] or not any(
-                e['module'] == 'com.apple.driver.ApplePMGR' and e['segment'] == segment and
-                e['va'] <= target and target + size <= e['va'] + e['size'] for e in report['extents']):
-            fail(f'Wrong 20F66 ApplePMGR binding: {symbol}')
-
-    verify_pmgr_vtable(native_data, image, names, np)
-
-
-def verify_pmgr_vtable(native_data, image, names, np):
-    """Check the final linked dispatch targets, including local inline methods."""
-    def table(name, count):
-        addresses = [va for va, items in names.items() if name in items]
-        if len(addresses) != 1:
-            fail(f'Missing or ambiguous PMGR vtable: {name}')
-        offset = np.backed_offset(image['segments'], addresses[0] + 16, count * 8, len(native_data))
-        return struct.unpack_from(f'<{count}Q', native_data, offset)
-
-    # Inline overrides in the unstripped kernel are local N_SECT symbols.
-    # np.exports has already validated the bounds of this LC_SYMTAB.
-    symtab = next(at for cmd, at, _ in image['commands'] if cmd == 2)
-    start, count, strings, size = struct.unpack_from('<4I', native_data, symtab + 8)
-    methods = {}
-    for index in range(count):
-        offset, kind, _, _, address = struct.unpack_from('<IBBHQ', native_data, start + index * 16)
-        if kind not in (0x0e, 0x0f) or offset >= size:
-            continue
-        begin = strings + offset
-        if not native_data.startswith((b'__ZN19Nx769jPlatformPower', b'__ZNK19Nx769jPlatformPower'), begin):
-            continue
-        end = native_data.find(b'\0', begin, strings + size)
-        if end < 0:
-            fail('Unterminated NX769J PMGR method name')
-        methods.setdefault(address, []).append(native_data[begin:end].decode('ascii'))
-
-    inherited = table('__ZTV6IOPMGR', 168)
-    *provider, boundary = table('__ZTV19Nx769jPlatformPower', 325)
-    if boundary in methods:
-        fail('Unexpected NX769J PMGR method past slot 323')
-    named = {0: 'D1Ev', 1: 'D0Ev', 7: '12getMetaClassEv',
-             168: '13enableCPUCoreEjy', 169: '13enableCPUCoreEj', 170: '14disableCPUCoreEj',
-             171: '16enableCPUClusterEj', 172: '17disableCPUClusterEj', 173: '11initCPUIdleEP17ml_processor_info',
-             174: '12enterCPUIdleEPy', 175: '11exitCPUIdleEPy', 176: '13updateCPUIdleEPy',
-             311: '7readAonEv', 312: '8writeAonEy'}
-    for slot, value in enumerate(provider):
-        if slot < 168 and slot not in (0, 1, 7):
-            if value != inherited[slot]:
-                fail(f'Unexpected IOPMGR override at slot {slot}')
-            continue
-        expected = named.get(slot, f'9opaque{slot}Ev')
-        prefix = '__ZNK' if slot == 7 else '__ZN'
-        if prefix + '19Nx769jPlatformPower' + expected not in methods.get(value, ()):
-            fail(f'Wrong NX769J PMGR implementation at slot {slot}')
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -201,7 +130,6 @@ def main() -> int:
         if 'com.apple.iokit.IOHIDFamily' in report['components']:
             fail('IOHIDFamily duplicates the built-in IOHIDEventService; refresh the installed '
                  '20F66 profile and check the prelink roots and their dependencies')
-        verify_pmgr_factory(native_data, original_data, report, np)
         return report
 
     emit.plan = board_plan

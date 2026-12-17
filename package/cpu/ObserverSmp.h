@@ -113,17 +113,25 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
              armcpu_smp_mpidr[i] == ((i + 1) << 8) &&
              (armcpu_smp_seen_mpidr[i] & 0xffff) == armcpu_smp_mpidr[i])) ready |= 1u << i;
     }
-    const unsigned complete = ready == 0x7f && processor_count == 7 && processor_avail_count == 7 && armcpu_smp_running == 6;
+    // ArmCpu 7620b651 increments this diagnostic with a shared load/add/store.
+    // Concurrent secondaries can lose an increment. Keep the raw value visible.
+    const unsigned running = armcpu_smp_running;
+    const unsigned complete = ready == 0x7f && processor_count == 7 && processor_avail_count == 7;
     if (complete) {
         seen_timers |= timer_mask;
         seen_ipis |= ipi_mask;
     } else {
         seen_timers = seen_ipis = timer_mask = ipi_mask = 0;
-        adsp_remaining = 0;
     }
+    const unsigned active = seen_timers == 0x7f && seen_ipis == 0x7f;
+    // Read TSENS on a verified topology. On a count mismatch, require independent
+    // progress on every logical CPU before admitting the other board operations.
+    const unsigned admitted = complete && (running == 6 || (running && running < 6 && active));
     if (report) {
+        if (complete && running != 6)
+            printf("NX769J SMP count running=%u verified=6\n", running);
         printf("NX769J SMP cpus=%u avail=%u running=%u ready=0x%x timer=0x%x ipi=0x%x cdc_busy=%u\n",
-               processor_count, processor_avail_count, armcpu_smp_running, ready, timer_mask, ipi_mask, lost);
+               processor_count, processor_avail_count, running, ready, timer_mask, ipi_mask, lost);
         if (!reported || last_state != ready || ready != 0x7f) {
             printf("NX769J SMP cpu=0 boot=0x%x observer=0x100\n", armcpu_boot_mpidr);
             for (unsigned i = 1; i < 7; ++i)
@@ -134,13 +142,14 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
             reported = 1;
         }
         // Allow idle CPUs to demonstrate progress in different intervals.
-        nx769j_opp_report(complete, seen_timers == 0x7f && seen_ipis == 0x7f);
+        nx769j_opp_report(complete, admitted && active);
         timer_mask = ipi_mask = 0;
     }
-    if (control) nx769j_opp_tick(complete);
+    if (control) nx769j_opp_tick(admitted);
     // Arm once on the first complete report. Losing topology on any tick
     // cancels the remaining scans, even if the next report looks healthy.
-    if (report && complete && !adsp_checked) {
+    if (!admitted) adsp_remaining = 0;
+    if (report && admitted && !adsp_checked) {
         adsp_checked = 1;
         unsigned opt = 0;
         if (PE_parse_boot_argn("nx769j-adsp-ro", &opt, sizeof(opt)) && opt == 1)
@@ -150,5 +159,5 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
         --adsp_remaining;
         nx769j_adsp_survey();
     }
-    nx_observer_gpu_sample(report, control, complete, ready, seen_timers, seen_ipis);
+    nx_observer_gpu_sample(report, control, admitted, ready, seen_timers, seen_ipis);
 }

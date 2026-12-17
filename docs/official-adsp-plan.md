@@ -93,9 +93,9 @@ relocates the firmware or writes to either region.
 
 ## Split audit
 
-`nx769j-split-ro=1` enables [one streaming pass](../package/storage/Nx769jAdspSplit.h)
-after the three metadata files match one family. Omit the argument to keep
-just the metadata pass. Each pass uses one 64 KiB scratch buffer and the
+`nx769j-split-ro=1` or `nx769j-adsp-stage=1` enables [one streaming pass](../package/storage/Nx769jAdspSplit.h)
+after the three metadata files match one family. The stage flag also opens the
+private load window. Omit both arguments to keep just the metadata pass. Each pass uses one 64 KiB scratch buffer and the
 existing UFS slot. Only the streaming phase permits runs of up to 16 sectors.
 The metadata phase still permits one sector per FAT command. The total budget
 is 7168 FAT sectors and 8192 callbacks. Each command releases the shared lock

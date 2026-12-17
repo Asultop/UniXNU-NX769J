@@ -2,7 +2,7 @@
 
 This report preserves the run 3 hardware baseline. The later
 [user-space record](NATIVEMETAL-IOS27-USERLAND.md) supersedes its runtime
-status and records runs 10 through 16.
+status and records runs 10 through 18.
 
 ## Later hardware deltas
 

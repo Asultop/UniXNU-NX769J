@@ -130,8 +130,12 @@ The supervised RAM image selects `nx769j-epss=1`. Replace it with
 `nx769j-opp-ro=1` for observation only. Omit both to disable EPSS and TM.
 The image checker rejects conflicting governors. This path uses the D94AP
 logical CPU map and keeps the eight-core 20F66 driver separate.
-The first temperature sample requires seven available CPUs, six running
-secondaries and verified MPIDRs. The timer and IPI masks can stay partial
+Temperature reports require seven registered and available CPUs, the expected
+MPIDRs and six step-7 secondaries with zero PSCI and failure codes. ArmCpu
+7620b651 uses a non-atomic startup count. RAM42 reported `running=5` with
+all six secondaries online. `SMP count` preserves that discrepancy. A positive
+undercount requires full timer and IPI coverage before EPSS control or GPU
+and ADSP surveys. Zero and excessive counts cannot authorize control. The timer and IPI masks can stay partial
 when a core idles. Only the initial EPSS mapping waits for both masks to
 have each covered `0x7f` across intervals with stable topology. OPP may start after THERM. Compare matching
 sequence numbers. Loss of topology resets load baselines and suspends both

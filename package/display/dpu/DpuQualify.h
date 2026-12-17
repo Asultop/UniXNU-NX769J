@@ -116,6 +116,7 @@ struct Layout {
     uint32_t ctlIntfOff; // CTL interface bitmap (named at PadDpuVblank.inc:286, 292)
     uint32_t ctlFetchOff;// CTL fetch-pipe bitmap (same format string, "fp")
     uint32_t ctlDscOff;  // CTL DSC bitmap (same format string, "dsc"), reported only
+    uint32_t ctlFlushBit[4]; // CTL_FLUSH latch bit for each fetch pipe
     uint32_t vigSzOff;   // pipe size ("sz", PadDpuVblank.inc:277)
     uint32_t vigSxyOff;  // source x/y ("sxy")
     uint32_t vigAdrOff;  // source address ("adr")
@@ -164,6 +165,7 @@ struct Expect {
     uint32_t sliceWidth; // hActive per fetch pipe
     uint32_t vigSz;      // pipe size word
     uint32_t fetchPipes; // CTL fetch bitmap
+    uint32_t flushPipes; // CTL_FLUSH latch bitmap
     uint32_t intfMask;   // CTL interface bitmap
     uint32_t intfTotal;  // hTotal * vTotal
 };
@@ -193,6 +195,8 @@ inline Expect expect(const Layout &layout, const Panel &panel)
     want.sliceWidth = panel.hActive / panel.pipes;
     want.vigSz = (panel.vActive << 16) | want.sliceWidth;
     want.fetchPipes = ((1u << panel.pipes) - 1u) << 16;
+    for (uint32_t i = 0; i < panel.pipes; ++i) want.flushPipes |= layout.ctlFlushBit[i];
+    if (!want.flushPipes) return Expect{};
     for (uint32_t i = panel.firstIntf; i < panel.firstIntf + panel.links; ++i)
         want.intfMask |= layout.intfBit[i];
     if (!want.intfMask) return Expect{};
@@ -319,7 +323,7 @@ Verdict qualify(Read &read, Settle &settle, const Layout &layout, const Panel &p
     report.ctlFlush = mdss(layout.ctl, layout.ctlStride, 0, layout.ctlFlushOff);
     if (outside) return Verdict::NoWindow;
     if (dead) return Verdict::Unmapped;
-    if (report.ctlFlush & want.fetchPipes) return Verdict::CtlFlushPipe;
+    if (report.ctlFlush & want.flushPipes) return Verdict::CtlFlushPipe;
     if (report.ctlFlush) return Verdict::CtlFlushOther;
 
     report.ctlIntf = mdss(layout.ctl, layout.ctlStride, 0, layout.ctlIntfOff);
@@ -384,7 +388,7 @@ Verdict qualify(Read &read, Settle &settle, const Layout &layout, const Panel &p
     report.line[1] = mdss(layout.intf, layout.intfStride, panel.firstIntf, layout.intfLineOff) & 0xffffu;
     if (outside) return Verdict::NoWindow;
     if (dead) return Verdict::Unmapped;
-    if (report.ctlFlush2 & want.fetchPipes) return Verdict::CtlFlushPipe;
+    if (report.ctlFlush2 & want.flushPipes) return Verdict::CtlFlushPipe;
     if (report.ctlFlush2) return Verdict::CtlFlushOther;
     if (report.line[1] >= panel.vTotal) return Verdict::LineCount;
 
@@ -430,6 +434,7 @@ inline Layout sm8650()
     layout.ctlIntfOff = shared.ctl_intf;
     layout.ctlFetchOff = shared.ctl_fetch;
     layout.ctlDscOff = shared.ctl_dsc;
+    for (uint32_t index = 0; index < 4; ++index) layout.ctlFlushBit[index] = shared.ctl_flush_bit[index];
     layout.vigSzOff = shared.vig_sz;
     layout.vigSxyOff = shared.vig_sxy;
     layout.vigAdrOff = shared.vig_adr;

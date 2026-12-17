@@ -36,6 +36,22 @@ class GpuObserverTests(unittest.TestCase):
                     self.assertEqual((key.rstrip(b'\0'), addr, length), (name, address, 8))
                     self.assertEqual(struct.unpack_from('<IHBB', image, 0x1eba0 + aux), (unit, width, vcd, 0))
 
+    def test_inactive_gpu_context_snapshot(self):
+        import runpy
+        parse = runpy.run_path(str(Path(__file__).with_name('nx769j-milestone.py')))['observer_gpu_controls']
+        prefix = 'NX769J GPU SMMU '
+        scan = prefix + 'scan=4 reads=140 last=35000 valid=0 nonfault=0 sid5=0 active=0 slot=255 cb=255 mapped=0\n'
+        summary = prefix + 'retained smr=0 all=0 any=0 cb=3ffffc all=2 any=6 mapped=0\n'
+        groups = [prefix + f'controls first={i} values=2,6,2,2 mapped=0\n' for i in range(2, 22, 4)]
+        good = scan + summary + ''.join(reversed(groups))
+        self.assertEqual(list(parse(scan + summary)), [])
+        self.assertEqual(list(parse(good + '[ 39.1]: ' + groups[1]))[0][1], 'INFO')
+        for bad in (good.replace('any=6', 'any=2'), good.replace('reads=140', 'reads=70'),
+                    good.replace(groups[2], ''), good + groups[2].replace('2,6', '6,6'),
+                    good.replace('first=18', 'first=19'), good + scan.replace('scan=4', 'scan=0')):
+            self.assertEqual(list(parse(bad))[0][1], 'PARTIAL')
+        self.assertEqual(list(parse(good.replace('2,6', '2,7')))[0][1], 'FAIL')
+
     def test_console(self):
         probe = ObserverText()
         data = (b'NX769J GPU ARC match=1 reads=1091 cx=10 mx=10 gfx=15\n'
@@ -54,7 +70,11 @@ class GpuObserverTests(unittest.TestCase):
                 b'NX769J GPU CX deferred supply or thermal state\n'
                 b'NX769J GPU CX status=0 writes=3 wait_us=3 off=7000 value=1 mask=1f7f cx=f822f800 hw=a800010a ahb=0 vote=1\n'
                 b'NX769J GPU GR0 scr0=2f0406 id=4c017e18,40000016,5511 gfsr=0\n'
-                b'NX769J GPU SMMU scan=0 reads=140 last=35000 valid=0 nonfault=0 sid5=0 active=0 slot=0 cb=2 mapped=0\n')
+                b'NX769J GPU SMMU scan=4 reads=140 last=35000 valid=0 nonfault=0 sid5=0 active=0 slot=255 cb=255 mapped=0\n'
+                b'NX769J GPU SMMU retained smr=0 all=0 any=0 cb=3ffffc all=2 any=2 mapped=0\n'
+                b'NX769J GPU SMMU controls first=2 values=2,2,2,2 mapped=0\n'
+                b'NX769J GPU SMMU controls first=18 values=2,2,2,2 mapped=0\n'
+                b'NX769J TOUCH delivery presses=2 lifts=2 active=0 pending=0 refused=0 retries=0\n')
         for i in range(0, len(data), 5):
             probe.console(data[i:i+5])
         self.assertEqual(list(probe.progress.events.values()), data.decode().splitlines())

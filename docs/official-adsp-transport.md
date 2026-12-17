@@ -95,7 +95,13 @@ field until reconnect because replies have no transaction ID.
 After `Done`, use `fresh(stamp)` and copy the borrowed sample before the
 next call. It requires capacity, presence, status and USB online, and expires
 after 15 seconds from the capacity reply. Read only fields marked valid.
-`refresh(generation)` starts another cycle. Values retain their wire units.
+The optional charger group carries USB voltage/current limits, USB and
+adapter types, real type, Type-C compliance/orientation and suspend/present
+state. `Sample::charger()` combines those raw values with battery status and
+current into one fresh view. `Nx769jBatteryTransport.h` then copies that view
+into the existing `nx769j_battery_state` ABI without inventing a second unit
+conversion. It performs no charger SET. `refresh(generation)` starts another
+cycle. Values retain their wire units.
 
 ## Host verification
 
@@ -112,7 +118,7 @@ The [runner](../scripts/test_nx769j_transport.py) checks cursor boundaries,
 SMP2P continuity, wrapped and partial frames, malformed input, backpressure,
 credit reuse, timeouts and reconnects. The optional [Houji peer](../package/battery/transport/tests/Houji.cpp)
 compiles the hash-checked C codecs from the local reference checkout and
-checks 88 exact GETs over eight complete cycles in RAM. The optional stock
+checks 232 exact GETs over eight complete cycles in RAM. The optional stock
 check uses `pyfatfs` for the modem volume and the ADSP helpers for the
 board data. Omit the environment variable to skip the stock check. These
 tests cannot establish live DSP readiness, handset readings, voltage scale

@@ -1,5 +1,7 @@
-# Menu and entry definitions for the payload FAT volume. package/ appears as
-# kits/nx769j in the assembled build tree.
+# Historical board menu sketch for payload-schema review. The current NX769J
+# image builders generate EFI/UniXNU/unixnu.toml from firmware/menu/*.toml and
+# board.toml [payload]. Recovery and EDL actions live in that generated menu.
+# Editing this file does not change a built image. See firmware/menu/README.md.
 version = 1
 
 [boot]

@@ -9,6 +9,8 @@
 
 #include "Nx769jBattery.h"
 
+/* Explicit diagnostic override only. The complete later capture disproved this
+ * window as a live gauge; nx769j-batt=2 uses PMIC GLINK Battmgr instead. */
 #define NX769J_GAUGE_PPID       0x0060u
 #define NX769J_GAUGE_REGISTER   0xa0u
 #define NX769J_GAUGE_SHADOW      6u

@@ -1,6 +1,186 @@
 # iOS root storage on UniXNU devices
 
-## NX769J 24A446 root wait
+## Partition contract: Android data is never a write target
+
+The handset is the 16 GiB / 512 GiB NX769J with a dedicated `unixnu` partition.
+Two storage locations hold every OS artefact, and no others:
+
+| Location | Contents | Size |
+| --- | --- | --- |
+| `boot_a` / `boot_b` | the complete Android v4 boot image, one active slot at a time | 96 MiB each |
+| `unixnu` | the read-only OS root, `Cryptex1,SystemOS`, and the writable Data volume | 32 GiB |
+
+### Windows inside unixnu
+
+| Window | Kind | Bytes | Where |
+| --- | --- | --- | --- |
+| `OS` | read-only APFS, signed owner policy | from the IPSW | first, after the manifest |
+| `SystemOS` | read-only `Cryptex1,SystemOS` | from the IPSW | after `OS` |
+| `OS.vroot`, `SystemOS.vroot` | block-hash object per window | 32 bytes per 4096 (1/128 of the window) | after `SystemOS` |
+| `Data` | **writable** APFS, no manifest entry | 12884901888 (12 GiB) | the tail of the partition |
+
+The first three are described by the root manifest at LBA 115613440, which the
+kernel hashes against a value compiled into the image. `Data` is deliberately
+outside that manifest: every boot writes to it, so a build-time digest cannot
+apply. `scripts/build-nx769j-root.py` reserves the last 12 GiB
+(`[userdata].data_bytes`), leaves 20 GiB for the OS windows and their objects,
+fills the padding with zeros, copies the APFS container built at exactly that
+size with `--data`, and reports the window geometry in `unixnu.json` under
+`data`. The build refuses a layout that does not fit rather than growing the
+window.
+
+This is what makes the data persistent while Android stays untouched: Android
+reformats its own `userdata`, and the Data volume does not live there.
+
+`unixnu` is LBA 115613440 through 124002047 at 4096 bytes per LBA, which is
+8388608 blocks and exactly 32 GiB. The backup GPT sits at LBA 124002303, the
+last sector of LUN 0. `board.toml` records the same pair under `[userdata]`
+because that is the key UniXNU's image builder reads; the values are the
+`unixnu` bounds.
+
+Android's `userdata`, `super`, `metadata` and the other dynamic partitions are
+read-only for this port. `scripts/nx769j-9008-loop.py` writes one
+`boot` slot after a full backup and a verified readback, and refuses a boot
+extent that overlaps any other GPT entry.
+
+```sh
+python3 scripts/check-partition-safety.py
+python -B -m unittest scripts.test_partition_safety
+```
+
+The check fails when the recorded span is not 32 GiB, when the documented
+geometry and `board.toml` disagree, when an EDL builder names an Android
+partition, or when the loop loses its no-`userdata` promise. It reads no device,
+so it runs before every flash.
+
+### Memory
+
+The board has 16 GiB of LPDDR5X. Android reports `MemTotal` 15705424 KiB, so
+the firmware and the hypervisor keep 1.25 GiB that no OS can own; asking for
+16 GiB would describe memory that does not exist.
+
+The handoff window is bounded by the firmware, not by the SKU. MemoryMapLib.c
+declares one high range, `High_RAM` at 0x8C0000000 for 0x100000000 (4 GiB), and
+DarwinBoot's large path accepts an address only inside 0x8C0000000..0x9C0000000;
+it allocates the declared window at that fixed address with `AllocateAddress`.
+A payload that declares a window at the DRAM base therefore reaches the menu and
+returns **"UniXnu iOS 27.0.1 (Kernel Diagnostics) returned: Out of Resources"**:
+0x3B0000000 (the whole measured range) and 0x300000000 (12 GiB) both failed that
+way, because no free run of that size exists at 0x80000000.
+
+The payload now hands XNU `dram_size = owned_memory_size = 0x100000000` based at
+0x8C0000000, exactly the High_RAM range the firmware offers. `kern.maxvnodes`
+follows the formula the earlier 2 GiB handoff used, `owned_bytes / 65536 + 1024`,
+so 66560. Going above 4 GiB needs a larger `High_RAM` in MemoryMapLib.c plus
+proof that the physical range exists; Android's `MemTotal` of about 15.0 GiB is
+only the ceiling. The board device tree's memory node carries the same
+span, and `scripts/check-memory-window.py` fails unless the payload, the ADT,
+the device tree and the vnode sizing agree, the window stays inside the
+installed RAM, and every `reserved-memory` node that overlaps it is `no-map`.
+
+The reservations inside the span (gunyah hypervisor, SMEM, the ADSP firmware and
+its DTB, the contiguous splash) are unchanged and stay `no-map`.
+
+```sh
+python3 scripts/check-memory-window.py
+```
+
+Booting this window is what the next device run has to confirm: the firmware
+memory map must list the same free range, and the first boot has to print the
+owned size before any driver claims memory.
+
+## Current 24A446 verified ShengUfs source runtime
+
+The arm64e 24A446 media build now uses the locked ShengUfs `8f7ea0f` source
+transport (`NativeUfs.cpp` and all `Root*.h`) through the sheng
+`SourceStorage.cpp` start order. `scripts/build-nx769j-sheng-ufs.py`
+checks every locked input SHA-256, stages `NativeUfs.cpp` and the Root headers,
+and makes only the auditable board GPT rewrites: the selector and messages use `unixnu`, the entry array is LBA 2
+with 32 entries, and the partition bounds are LBA 115613440 through 124002047
+with backup LBA 124002303. The hand-written `NativeUfs` / `NativeUfsBlock`
+classes, read queue, block cache and the `NX769J UFS RO` probe are removed.
+`Nx769jRootBinding.h` uses the sheng `native_ufs_block_authenticates`
+provider walk, and `Nx769jRootPolicy.h` authenticates the two compiled-in
+owner policy headers before class registration.
+
+The media build defines `NATIVE_UFS_SOURCE_API=1`,
+`NATIVE_VERIFIED_BLOCK=1` and `NATIVE_VERIFIED_BLOCK_MULTI_POLICY=1`.
+`board.toml` passes `nx769j-ufs-ro=1`, `nx769j-root=1` and
+`native-ufs-root=1`; the verified `NativeUfs::start` path recognizes the
+last one. `nx769j-adsp-stage=1` implies split verification so the payload
+stays under the boot-argument budget. The `nrc` argument and its cache,
+ahead and shadow diagnostics are superseded by the verified driver's
+`native-vroot-cache` (MiB, default 8) and `native-ufs-diagnostics=1`;
+the historical measurements below remain as records of the removed shim.
+
+Host checks: `python scripts/test_nx769j_ufs.py`. Set `SHENG_UFS_SOURCE`
+to the resolved ShengUfs checkout to exercise the full staging hashes and the
+staged GPT/manifest parser; the default run covers the link sampler, the
+board rewrite helper and the adapter structure checks.
+
+## RAM64 table reads, December 15, 2026
+
+24A446 used the locked ShengUfs issue and await routines with eight separate
+DMA slots on LUN 0. OS retired 610 of 610 commands in 35,191 us and SystemOS
+retired 359 of 359 in 20,875 us. Both reported peak 8, pending 0, ok 1 and
+`vr_open` status 0. Peak counts software submissions not yet retired. It is
+not a measurement of parallel execution or normal root queue depth. The last
+paired data checkpoint had 1,802,240 physical reads, 1,411,503 hits and no
+rejections. Data was volatile. See [CDC evidence](EARLY-CDC.md).
+
+## Removed hand-written RAM read cache (historical)
+
+The removed hand-written driver accepted `nrc=1` in the D94AP RAM configuration to allocate 16 MiB
+before publishing the two root windows. The allocation uses kernel data memory
+with `KMA_NOPAGEWAIT`. The cache lasts for this boot. A zero allocation report
+keeps physical reads and the tag-only shadow. Streaming transfers bypass the
+cache. The firmware, partition tables, manifest and signed policy inputs use
+separate paths.
+
+The window lock covers lookup, transfer, verification and copy. Each of the
+4096 slots holds one 4 KiB snapshot with an absolute LUN 0 LBA tag. A miss
+fills the slot only after verification. A hit copies to the private bounce
+buffer and calls `vr_verify_block` again on the full block, including bytes
+outside a partial request. Failure invalidates the matching entry and fails
+the request. A poisoned controller or active firmware request blocks lookup.
+
+Replay a complete capture with `python3 scripts/nx769j-milestone.py boot.cdc`.
+Each checkpoint covers 16384 more successful physical commands. `singles`
+counts verified single-block requests, including `hits`. Divide `hits` by
+`physical + hits` for the share of transport operations avoided and by
+`singles` for the single-block hit rate. Check `rejected` and `UFS RO failure`
+separately. The last checkpoint can precede capture end. A shadow hit never
+skips a transfer. See the [RAM55 measurements](EARLY-CDC.md#ram55-verified-root-cache).
+
+### Bounded sequential reads
+
+`nrc=2` retains the same verified cache and allocation fallback. After a
+verified single-block request, the next contiguous single-block miss can
+extend its existing READ(10) to at most four blocks. The transfer stops
+before a cached block, a partial tail, the signed window end or the LUN
+policy bound. Multi-block requests bypass the cache. Firmware and policy
+reads never arm the predictor. No new DMA allocation or slot is required.
+
+The driver checks all returned blocks with the current window's signed
+hash table before inserting any of them. A failed check fails the request
+without copying it or retrying. Only the original requested range is copied.
+The `ahead` row pairs with `cache` by physical command count. `bursts` counts
+extended commands. `fetched` counts verified extra blocks. `consumed` counts
+the first verified cache hit per extra block, not repeated hits. Compare
+like workloads and capture lengths with `nrc=1`. Check both root policies,
+read failures, rejects, physical reads, transport time and CRC frames.
+
+### Interleaved reads
+
+`nrc=3` remembers the next absolute LBA for each of the last two verified
+single-block demands. This handles two alternating runs. A failed transfer,
+failed check or multi-block request drops both hints. No hint can extend a
+read from the first block of a signed window. The cache, verification, DMA
+slot and four-block maximum are unchanged. `resumed` counts successful
+extended reads that required the older hint. Its delta must be between zero
+and the burst delta. A mixed format or missing checkpoint is partial.
+
+## NX769J 24A446 root wait (historical shim)
 
 The [strict fileset](EARLY-CDC.md#strict-fileset-on-nx769j) reached APFS
 registration and waited for `IOMedia` with the OS UUID below. No BSD root
@@ -40,7 +220,10 @@ The read sampled the partition. Preserve and verify a full 34,359,738,368-byte
 backup before replacing it. The 8,423,211,008-byte 20F66 image covers only
 its declared windows and tables. Keep Android `userdata` outside every range.
 
-### ARM64e read-only UFS on NX769J
+### ARM64e read-only UFS on NX769J (historical probe)
+
+This section records the removed hand-written probe. The current build uses
+the verified ShengUfs source runtime described above.
 
 `ufs01` runs `nx769j-ufs-ro=1` after `vfsinit()` on DEVELOPMENT kernels.
 It uses one polled DMA slot and checks every UPIU before submission. It
@@ -94,7 +277,7 @@ The C verifier checked both RSA signatures and all 3,966,464 blocks. The
 image contains two APFS disks and their two SHA-256 tables. The build host
 needs only the six public files in
 `.cache/verified-root/policies/ios-27.0.1-24A446/`. Keep both persistence
-flags off. Pass `nx769j-ufs-ro=1 nx769j-root=1` to the media build.
+flags off. Pass `nx769j-ufs-ro=1 nx769j-root=1 native-ufs-root=1` to the media build.
 The driver checks GPT and the exact manifest, validates both signed policies,
 protects the hash tables and verifies each 4 KiB block before copying data.
 Only a single sector is allowed for either GPT read and the manifest. Other
@@ -149,10 +332,18 @@ to 9008 in 15.460 s after the last ACK.
 ### Volatile OwnerData on 24A446
 
 Use `nx769j_ios27_ram_defconfig` with the same read-only root policies as
-`ufs03`. The staged RamBlock source accepts a packed sparse disk up to 2 GiB.
-The builder checks the two input file hashes and rejects store and loader
-reclamation symbols. No overlay persists across boots. The 20F66 adapter
-is unchanged.
+`ufs03`. The staged RamBlock source accepts packed sparse disks through 2 GiB
+and the explicit 4 GiB desktop image. The builder checks the two input file
+hashes and rejects store and loader reclamation symbols. No overlay persists
+across boots. The 20F66 adapter is unchanged.
+
+With `owner-dataprotect=1`, the desktop kernel stores protection classes in the
+`com.unixnu.dataprotect-class` extended attribute on the verified writable RAM
+mount and reports class D when no stronger class is stored. This satisfies
+class-aware callers on the unencrypted test volume. It is not hardware Data
+Protection. The staged driver also emits one-shot I/O latency and gate counters
+at 1024 and 65536 requests so a capture can distinguish RAM I/O delay from
+scheduler or display stalls.
 
 Create a roleless APFS volume on the build host and copy the 24A446
 `private/var` tree with its numeric owners, modes and symlink, excluding
@@ -201,6 +392,29 @@ matched `d1c3b67b4961d51decdef526a87187e66de2ad3efb6b0771c1a97e0877b0c4c1`.
 `3be0504c8326fd2e30a16ff870892939daac30fad4cfe00741681c75de851055`.
 See [CDC recovery](EARLY-CDC.md#capture-through-a-kernel-fault).
 
+## Userland storage-capacity services
+
+The 24A446 tests can mount APFS correctly and still show **Zero KB of Zero KB** in Settings. Two service-side conditions are independent of the UFS read path.
+
+The local caihong checkout boots macOS and has no equivalent iOS launchd or SpaceAttribution path. The NX769J changes keep its storage startup order, then take the userland service fix from the documented 24A446 device implementation.
+
+
+SpaceAttribution sizes a volume only when the block storage device below it reports **Protocol Characteristics** with **Physical Interconnect Location** set to **Internal**. NX769J root windows and the RAM Data device did not publish that dictionary. **Nx769jRootMedia.h** now installs an IOBlockStorageDevice publish notification after the original storage classes register and before UFS starts. It adds **Physical Interconnect = Apple Fabric** and **Physical Interconnect Location = Internal** only to devices that lack the dictionary. The boot argument **nx769j-storage-internal=0** disables the policy for control runs.
+
+The active `nx-data=1` image uses the first 4 GiB of this tail as the direct
+UFS Data window, LBA 120856320 through 121904895. Its packed seed
+`out/ufs-r20/r22/data.dbr` has SHA-256
+`308b245a0d31d120b14c167a55fc6e132442bdaaea5392a5409bf75b4086cbdd`,
+logical size 4 GiB, and all seven APFS superblock copies carry role
+`APFS_VOL_ROLE_DATA` (0x40). The remaining tail is reserved for the future
+12 GiB Data image and is not claimed by the direct window.
+
+The stock D94AP launchd cache also gates **com.apple.spaceattributiond** with an **_LimitLoadToDeviceTree** requirement of **filesystems:e-apfs**. The board record lists that job in **launchd_job_device_tree**, with the generic runtime disabled because this image still uses the board archive scripts. **unixnu-patches/0004-runtime-launchd-device-tree.patch** removes that one job key from the merged cache and preserves every other cache entry. Do not set the root **/filesystems e-apfs** property merely to satisfy the gate. The APFS kext uses the same property to enable Enhanced APFS, and the current RAM Data seed does not claim that format.
+
+**scripts/patch-launchd-device-tree.py** applies the same narrow operation to an existing cache for inspection or recovery. The modified cache needs the caller's normal signing step before it can replace a sealed image copy.
+
+Host checks cover the exact job selection, preservation of other launchd entries, absence of the root device-tree property, and publication ordering. Device acceptance still requires launchd.log to omit the old error 138 record, a live spaceattributiond, nonzero Settings capacity, and a statfs total/free value from the mounted volume. Those device observations have not been recorded for this change.
+
 ## Other device reports
 
 The following comparisons use maintainer-reported panel observations and serial captures from the UniXNU device directory. [Chinese device directory](https://unixnu.com/zh/devices/)
@@ -211,7 +425,7 @@ On the same SoC as NX769J, Axiang-dev reports that `rd=md0` mounted the iPadOS 1
 
 **Delivery still used Android `userdata`.** Firmware read the `CAIHONGESP` FAT32 payload from UFS. The documented run writes `payload.img` to `userdata` and uses `fastboot boot` for the firmware image. Mounting `md0` therefore demonstrates a RAM-backed recovery root. Delivery with `userdata` intact remains unverified. [Verified payload path](https://github.com/Axiang-dev/UniXNU-caihong/blob/b57b7656b09133979975d74679e1d37e2b6c5d37/README.md#L132-L143) · [Image placement](https://github.com/Axiang-dev/UniXNU-caihong/blob/b57b7656b09133979975d74679e1d37e2b6c5d37/README.md#L248-L255)
 
-## RedMagic NX769J — iOS 16.5 lock screen on internal UFS
+## Historical reference run — iOS 16.5 lock screen on internal UFS
 
 In xwsjjctz's reference port, `vendor_boot` supplied the FAT boot payload. Native UFS served the read-only OS and SystemOS windows from Android `userdata`. The November 3 `policy` run mounted the 20F66 APFS OS volume but failed root authentication. The later `cache` run accepted the root and mounted the SystemOS cryptex. [Directory entry](https://unixnu.com/zh/devices/nx769j-xwsjjctz) · [Payload](https://github.com/xwsjjctz/UniXNU-NX769J/blob/841a86ace1caa36c0528fbf6133df36acc41b516/docs/DEVICE-EVIDENCE.md#L12-L20) · [UFS layout](https://github.com/xwsjjctz/UniXNU-NX769J/blob/841a86ace1caa36c0528fbf6133df36acc41b516/board.toml#L142-L163) · [Mount observations](https://github.com/xwsjjctz/UniXNU-NX769J/blob/841a86ace1caa36c0528fbf6133df36acc41b516/docs/DEVICE-EVIDENCE.md#L132-L139)
 
@@ -253,7 +467,11 @@ With signed media binding enabled, the 20F66 kernel looks up the mounted OS devi
 
 The next build mounted the authenticated SystemOS volume as a read-only union on `/` before running PID 1. Firehose verified the full `boot_a` image `dd3a36a8e0fd5c35823583007ad353caa297c1a536bd2006eeae711ac3d97d81`. COM7 recorded the OS mount on `disk3s1`, `SydneyF20F66.D22D221SystemCryptex` on `disk1s1`, `launchd` running boot tasks and `FIPSPOST_USER` reporting all tests passed. The iOS `keybagd` process (PID 11) failed to load its system bag, logged `Could not save value:e00002c7` and requested recovery. The log ends during OS unmount. The capture contains 48,830 bytes with SHA-256 `d6a91acc76534578d0aed3e84b4bcae02331064cff482937edfaead949324e2b`. A dedicated writable iOS Data volume, successful keybag initialization and the SpringBoard lock screen are still open checkpoints. Android `userdata` was outside every programmed extent.
 
-## Writable Data candidate for the dedicated partition
+## Historical writable Data candidate for the dedicated partition
+
+The following candidate records an earlier 20F66 experiment. Current storage
+implementation and verification target 24A446, as recorded in the sections
+above and in `porting.toml`.
 
 The reference checkout at `841a86a` records a 20F66 lock screen on November 4 and Goodix input on the lock and home screens on November 5. Its earlier `aks`, `data` and `persist` runs distinguish a responding keystore, a writable `/private/var`, and sufficient space for SpringBoard. Its `display` run also reports a watchdog restart despite the launchd override. On this handset the last CDC capture still ends after `keybagd` requests recovery. [Reference panel observations](https://github.com/xwsjjctz/UniXNU-NX769J/blob/841a86ace1caa36c0528fbf6133df36acc41b516/docs/DEVICE-EVIDENCE.md#L143-L162)
 
@@ -281,7 +499,7 @@ The FAT contains the seed at `EFI/UniXNU/Payloads/scratch-data.img`. The menu su
 
 The QEMU fixture used a copy of the candidate FAT with its EFI test drivers. The selector chose UniXNU after eight seconds and DarwinBoot reached `inputs validated; exiting boot services`. The device deployment boundary is earlier. Inspection of the FD inside the `dd3a36a8` handset readback found `Nx769jPowerOnFatDxe`, `DiskIoDxe` and `Fat`. The block driver publishes the in-memory FAT from the A-slot boot bundle. The FD has no UFS or GPT partition driver. The installed menu loads its kernel from this embedded volume. A supported way to deliver the candidate through RAM or the dedicated partition is still required for a handset trial under the Android partition constraint. Device acceptance requires a read-write mount of the measured Data UUID, keybag initialization, backboardd frame swaps and an observed SpringBoard lock screen.
 
-## Power-on candidate for the 20F66 lock screen
+## Historical 20F66 power-on candidate
 
 The power-on bundle carries a 64 MiB FAT with the 4 GiB OwnerData seed, the 20F66 kernel, its original trust cache and the handset ADT. `firmware/menu/lockscreen.toml` selects UniXNU after eight seconds and offers Android as its second entry. ArmCpu in this build reads `smp=1 armcpu-spi-ipi=1`. The display hands the framebuffer to userspace at the first swap with `sweetfb_noconsole=1`. Goodix uses `nx769j-touch=1`. The reference lock screen uses CPU composition.
 
@@ -378,3 +596,76 @@ On the handset, `-apfs_shared_datavolume` lets the stock userland finish initial
 | 1 GiB, shared argument, RAM copy of the owner-corrected setup seed | `54576e0249d1a17cc4b4ee358aa37c1900d22ca2846f490f993b24c148830482` | 185,386 / `0c8622ba35f5696429275e3c246a5ae59a62109e0a4a865b78ee5d23eb33e196` | Same completed tasks and AppleCLCD queries, no `ENOSPC` in the capture. |
 
 Both shared-Data runs ended with `AMFI: No PMGR?` at `ConfigurationSettings.cpp:152`, with the same four frames and no first user frame recorded. Loading `com.apple.driver.ApplePMGR` returned zero, but the three sampled classes had zero instances and no matching publication appeared. Increasing Data space alone did not fix this panic. The Android entry was retained but not retested. Only `boot_a` was programmed. Neither run used the persistent overlay or Android userdata. Captures are under `out/power-on/xnu-first/lockscreen/panel-observation/{small-ram,shared-ram,shared-1g}/hardware/cdc.bin`.
+
+### RAM60 read comparison
+
+The last complete checkpoints in the two 415-second trials cover slightly
+different workloads. Both used two signed read-only windows and RAM Data.
+
+| Capture | Logical commands | Physical commands | Cache hits | Transport time | First sampled lock screen |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RAM59 `nrc=1` | 2700891 | 2359296 | 341595 | 212.170 s | 312.603 s |
+| RAM60 `nrc=2` | 2700384 | 2195456 | 504928 | 208.826 s | 307.351 s |
+
+RAM60 extended 65100 commands. Of 193489 additional blocks, 167820 (86.73%)
+were consumed at least once. The two runs had zero reported rejections.
+A single pair cannot establish a launch improvement. The official same-LBA
+Linux comparison and persistent Data reset test remain open. The check for
+`ahead` now reports lost intermediate pairs and flags a root read failure or
+rejected verification even if later counters look normal.
+
+### RAM62 interleaved reads
+
+With `nrc=3`, a verified single-block read can continue either of the last
+two streams. Each miss can fetch at most four blocks in one slot. All blocks
+must pass the same window policy before publication. Recheck hits on demand.
+
+| Checkpoint | Logical commands | Physical commands | Hits | Transport time | First sampled lock screen |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RAM60 `nrc=2` | 2700384 | 2195456 | 504928 | 208.826 s | 307.351 s |
+| RAM62 `nrc=3` | 2709726 | 1507328 | 1202398 | 154.233 s | 286.609 s |
+
+Near 2.7 million requests the physical count fell 31.34% and cumulative
+transport time fell 26.14%. The workload and LBAs differed. Neither app
+latency nor the official three-run same-LBA comparison was measured.
+At the last complete RAM62 checkpoint, 3360563 requests included 1884160
+physical reads and 1476403 hits. Of 433558 extended commands, 361581
+resumed a stream. The client used 1060813 of 1284178 extra blocks (82.61%).
+No rejection was reported. RAM61 has two interleaved copies of the 901120
+cache checkpoint and no complete standalone copy. Its history stays partial.
+
+### RAM63 local link measurement
+
+The RAM adapter follows `native_ufs_dme_get` in ShengUfs and the six
+link attributes in `UniXNU-sheng` `639d6a0` `package/SourceStorage.cpp`.
+After GPT and manifest validation, the sole queue owner issues one allowed
+manifest read before each local DME_GET. It clears only UCCS and keeps
+interrupts masked. Stop on refusal or busy. Fence the transport on read
+failure, timeout or a controller fault. There is no DME_SET or peer access.
+
+The `UFS RO link` line reports `rc` 0 complete, 1 refused, 2 busy, 3 read
+failure, 4 timeout or 5 fault. RAM63 recorded count 6, code 0, active lanes
+2/2, gears 5/5, HS series 2 and PA_PWRMode `0x11` at 34.564841 s. This
+matches the [Android survey](NX769J-ANDROID-HARDWARE-REFERENCE.md#ufs-and-partitions).
+The official matched Linux throughput tests remain open.
+
+### Pre-publication table batches
+
+The RAM build uses the existing ShengUfs `hostSlotGeometryRegionA`,
+`hostScsiIssue` and `hostScsiAwait` interfaces. Eight slots use entries
+0, 2, 4, 6, 8, 10, 12 and 14 on separate cache lines. Check capability,
+contiguity, address width and SMMU coverage of the complete allocation.
+Keep one slot if the controller lacks entries or allocation fails.
+Do not change the locked source revision. The reviewed GitHub checkout
+`c0da442d4ff7fe8c10075dc9b9f802ec8eaf99f9` also contains a coherent path
+and a broad identity map. Neither is qualified on NX769J.
+
+Only the current signed table may use the additional slots. Each command
+must match the expected LUN, tag, LBA, count, direction and transfer length.
+Wait for every issued command before copying any part of a batch. Pin failed
+DMA allocations and stop publication on failure. Keep the envelope read-only
+and authenticate the complete table before publishing either window. Ordinary
+reads and LUN 4 retain slot zero. Check the two `UFS RO batch` rows for equal
+issued and completed counts, zero pending bits, `ok=1` and both policy results.
+Peak counts software submissions awaiting retirement. It cannot establish
+simultaneous execution in the device or a QD8 throughput result.

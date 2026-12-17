@@ -27,8 +27,8 @@ SHOT_REQUEST = re.compile(r"NX769J SHOT1 [0-9a-f]{8}\b")
 SHOT_REFUSED = re.compile(r"NX769J SHOT \S+ (?:request refused|no frame)")
 POWERUP_COUNT = re.compile(r"pwrup list: (\d+) registers")
 RING_BASE = re.compile(r"cp ring: base ([0-9a-fA-F]{8})")
-GPU_OWNERS = ('backboardd', 'SpringBoard', 'vktest', 'mtltest')
-GPU_DISCOVERY = re.compile(r'NX769J GPU discovery (backboardd|SpringBoard) name (\d+) class (\d+)'
+GPU_OWNERS = ('backboardd', 'SpringBoard', 'Preferences', 'WidgetRenderer_Default', 'WidgetRenderer_Home', 'Weather', 'WeatherWidget', 'CalendarWidget', 'Poster', 'unknown', 'vktest', 'mtltest')
+GPU_DISCOVERY = re.compile(r'NX769J GPU discovery (' + '|'.join(GPU_OWNERS) + r') name (\d+) class (\d+)'
                            r' plugin (\d+) created (\d+) status ([0-9a-f]{8}) other (\d+) type ([0-9a-f]{8})\b')
 GPU_JOBS = re.compile(r'NX769J GPU jobs (' + '|'.join(GPU_OWNERS) + r')'
                       r' submit (\d+) last \d+/\d+ retire (\d+) last \d+/\d+ drop (\d+) last \d+/\d+')
@@ -147,7 +147,7 @@ def observer_frames(raw, text):
               (f' at {frame.us} us' if frame.us is not None else ' (untimed)') for frame in frames]
     # An entire image can be lost before the first row reaches the observer.
     metadata = {f.sequence: (f.copy, f.us) for f in frames}
-    announced = re.findall(r'NX769J GOP sample=([1-5]) copy=(\d{1,10}) us=(\d{1,20})\b', text)
+    announced = re.findall(r'NX769J GOP sample=([1-7]) copy=(\d{1,10}) us=(\d{1,20})\b', text)
     for seq, copy, us in dict.fromkeys(announced):
         if int(seq) not in metadata:
             partial.append(f'no complete image for sample {seq}')
@@ -254,15 +254,349 @@ def observer_spans(text):
         else:
             if runs:
                 yield f'GOP {name} spans', 'INFO', '; '.join(runs) + '; pixel samples only'
-    samples = dict.fromkeys(re.findall(prefix + r'sample=([1-5]) copy=(\d{1,10}) us=(\d{1,20}) '
+    samples = dict.fromkeys(re.findall(prefix + r'sample=([1-7]) copy=(\d{1,10}) us=(\d{1,20}) '
                                       r'capture_us=(\d{1,20})\r?$', text, re.M))
     if samples:
         details = ', '.join(f'#{n} {elapsed} us' for n, _, _, elapsed in samples)
         yield 'GOP sampling', 'INFO', f'post-copy work before enqueue: {details}; excludes USB'
 
 
+def observer_settings(progress):
+    """A completed Settings launch requires separate UI evidence."""
+    for pid, events in progress.settings_events.items():
+        detail = ', '.join(row[0] for row in events.values())
+        if 'activation' in events and 'exit' in events:
+            start, end = events['activation'][1], events['exit'][1]
+            if start is not None and end is not None and end >= start:
+                detail += f'; activation to exit {end - start} us'
+        failed = any(row[2] for row in events.values())
+        yield 'Settings', 'FAIL' if failed else 'PARTIAL', f'PID {pid}: {detail}'
+
+
+def io_routes_valid(match, walk):
+    """Cross-check only the successful legacy UFS walk, not live DMA ownership."""
+    if walk is None:
+        return False
+    groups, used, slot, bank, reuse = walk
+    banks = int(match[1])
+    if not (2 <= banks <= 128 and 0 < bank < banks):
+        return False
+    occupied = {}
+    for sid, raw in ((0x40, match[2]), (0x4a0, match[3])):
+        fields = raw.split(',')
+        hits, index, cb, kind = map(int, fields[:4])
+        mask = int(fields[4], 16)
+        if not hits:
+            if index or cb or kind or mask:
+                return False
+            continue
+        if (hits != 1 or index >= groups or index == slot or mask > 0x7fff or
+                not ((sid ^ 0x60) & ~mask) or (cb != 0 if kind else cb >= banks or cb == bank)):
+            return False
+        occupied[sid] = index, cb, kind, mask
+    if len({r[0] for r in occupied.values()}) + reuse > used:
+        return False
+    # A slot that covers both SIDs must appear identically in both tuples.
+    for sid, route in occupied.items():
+        peer = occupied.get(0x4a0 if sid == 0x40 else 0x40)
+        if not ((0x40 ^ 0x4a0) & ~route[3]):
+            if peer != route:
+                return False
+        elif peer and route[0] == peer[0]:
+            return False
+    return True
+
+
+def observer_inventory(text):
+    """One row per cold survey, whether or not the serial echo survived."""
+    walk = None
+    route = r'([0-9]{1,3},[0-9]{1,3},[0-9]{1,3},[0-2],[0-9a-f]{1,4})'
+    records = (
+        ('Wi-Fi GCC', 'WIFI gcc', r'status=0 reads=18 core=[0-9a-f]{1,8} phy=[0-9a-f]{1,8} '
+         r'off=[0-7]?[0-9a-f] writes=0', 'no PCIe link inferred'),
+        ('BT GCC', 'BT gcc', r'status=0 reads=10 se=[0-9a-f]{1,8} off=1?[0-9a-f] writes=0',
+         'no UART access inferred'),
+        ('WCN keys', 'WCN rails', r'valid=ff reads=([1-9][0-9]{0,3}) writes=0', 'lookup only'),
+        ('WCN pins', 'WCN pins', r'status=0 reads=28 mux=[0-9a-f]{1,7} oe=[0-7]?[0-9a-f] '
+         r'in=[0-7]?[0-9a-f] latch=[0-7]?[0-9a-f] writes=0', 'TLMM snapshot only'),
+        ('WCN streams', 'WCN smmu', r'source=ufs groups=([0-9]{1,3}) valid=([0-9]{1,3}) match=([0-7]) '
+         r'mask=([0-7]) multi=([0-7]) cb=([0-7]) bypass=([0-7]) fault=([0-7]) '
+         r'ufs=([0-9]{1,3}),([0-9]{1,3}) reuse=([01]) extra=0', 'legacy planner view only, no DMA grant'),
+        ('IO streams', 'IO smmu', r'source=ufs banks=([0-9]{1,3}) usb=' + route + ' ipa=' + route + ' extra=0',
+         'USB and IPA legacy matches only, no DMA grant'),
+        ('L14B control', 'ADSP L14B', r'rc=0 complete=3 raw=c80,1,7 match=7 held=0(?: wait=0)?',
+         'VRM comparison only, not ARC authorization'),
+        ('ADSP requests', 'ADSP rail-check', r'before=([0-7],[0-4],[0-3]) active=7,4,3 after=\1 '
+         r'rc=0 release=0 held=0', 'HLOS requests only, not DSP Ready'),
+    )
+    for label, key, pattern, limit in records:
+        # These are one-shot messages. Never let a later success hide a fault.
+        rows = re.finditer(r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J ' + re.escape(key) +
+                           r' ([^\r\n]*)\r?$', text, re.M)
+        first = next(rows, None)
+        if first is None:
+            continue
+        value = first[1]
+        if any(row[1] != value for row in rows):
+            yield label, 'PARTIAL', 'conflicting one-shot records'
+            continue
+        match = re.fullmatch(pattern, value)
+        valid = match and (key != 'WCN rails' or int(match[1]) <= 8192)
+        if match and key == 'WCN smmu':
+            groups, used, found, mask, multi, cb, bypass, fault, slot, bank, reuse = map(int, match.groups())
+            routes = set(re.findall(r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J UFS RO SMMU '
+                                    r'slot=([0-9]+) bank=([0-9]+) reuse=([01]) ', text, re.M))
+            valid = (1 <= groups <= 128 and used + (1 - reuse) <= groups and slot < groups and bank < 128 and
+                     used >= reuse + bool(found) + bool(multi) and (cb | bypass | fault) == found and
+                     not (mask | multi) & ~found and not ((cb & bypass) | (cb & fault) | (bypass & fault)) & ~multi and
+                     routes == {(str(slot), str(bank), str(reuse))})
+            if valid:
+                walk = groups, used, slot, bank, reuse
+        if match and key == 'IO smmu':
+            valid = io_routes_valid(match, walk)
+        yield label, 'INFO' if valid else 'PARTIAL', f'{value[:145]}; {limit}'
+
+
+def observer_ufs_link(text):
+    """Report a single local attribute sample, allowing an identical console echo."""
+    rows = set(re.findall(r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J UFS RO link ([^\r\n]*)\r?$', text, re.M))
+    if not rows:
+        return
+    pattern = (r'rc=([0-5]) count=([0-6]) code=([0-9a-f]{1,2}) lanes=([12]),([12]) '
+               r'gear=([1-5]),([1-5]) series=([12]) mode=([14][14])')
+    match = re.fullmatch(pattern, next(iter(rows))) if len(rows) == 1 else None
+    if not match or match.groups()[:3] != ('0', '6', '0'):
+        state = 'FAIL' if any(row.startswith(('rc=3 ', 'rc=4 ', 'rc=5 ')) for row in rows) else 'PARTIAL'
+        yield 'UFS link', state, next(iter(rows))[:150] if len(rows) == 1 else 'conflicting local samples'
+        return
+    tx, rx, tg, rg, series, mode = match.groups()[3:]
+    yield 'UFS link', 'INFO', (f'TX G{tg} x{tx}, RX G{rg} x{rx}, Rate {"AB"[int(series)-1]}, '
+                              f'PA_PWRMode 0x{mode}')
+
+
+def observer_ufs_reuse(text):
+    """The shadow stores tags only. These are potential hits, not avoided reads."""
+    latest = (0, 0, 0, 0, 0)
+    for row in re.finditer(r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J UFS RO shadow slots=4096 '
+                           r'reads=([0-9]{1,20}) blocks=([0-9]{1,20}) full=([0-9]{1,20}) '
+                           r'hits=([0-9]{1,20}) singles=([0-9]{1,20})\r?$', text, re.M):
+        current = tuple(map(int, row.groups()))
+        reads, blocks, full, hits, singles = (a - b for a, b in zip(current, latest))
+        # Print happens after unlocking. Drop duplicate and out-of-order echoes.
+        if reads <= 0 or reads % 16384 or max(current) >= 1 << 64:
+            continue
+        if not (0 <= singles <= reads and 0 <= full <= reads):
+            continue
+        # All non-singles have 2..32 blocks. Every miss needs a missing block.
+        if not 2 * reads - singles <= blocks <= singles + 32 * (reads - singles):
+            continue
+        if full + max(0, full - singles) <= hits <= blocks - (reads - full):
+            latest = current
+    reads, blocks, full, hits, singles = latest
+    if reads:
+        yield 'UFS shadow', 'INFO', (f'4096 tags; full {full}/{reads} ({full/reads:.2%}), '
+                                     f'blocks {hits}/{blocks} ({hits/blocks:.2%}), '
+                                     f'single {singles}/{reads} ({singles/reads:.2%}); no reads skipped')
+
+
+def observer_ufs_cache(text):
+    """The two windows share a cache; each physical checkpoint is unique."""
+    prefix = r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J UFS RO '
+    failure = re.search(prefix + r'failure ([^\r\n]+)', text, re.M)
+    if failure:
+        yield 'UFS failure', 'FAIL', failure[1][:144]
+    sizes = set(re.findall(prefix + r'cache bytes=([^\r\n]*)\r?$', text, re.M))
+    latest = (0, 0, 0, 0)
+    invalid = False
+    counters = re.compile(r'4096 physical=([0-9]{1,20}) singles=([0-9]{1,20}) '
+                          r'hits=([0-9]{1,20}) rejected=([0-9]{1,20})')
+    for row in re.finditer(prefix + r'cache slots=([^\r\n]*)\r?$', text, re.M):
+        match = counters.fullmatch(row[1])
+        if not match:
+            invalid = True
+            continue
+        current = tuple(map(int, match.groups()))
+        if current == latest or (current[0] < latest[0] and all(a <= b for a, b in zip(current, latest))):
+            continue  # Logging after unlock can reorder timestamped and plain echoes.
+        physical, singles, hits, rejected = (a - b for a, b in zip(current, latest))
+        # Every verified single-block miss needs one physical command. No hit
+        # limit per command: repeated reads of a hot block need no transport.
+        if (physical <= 0 or physical % 16384 or rejected < 0 or not 0 <= hits <= singles <= physical + hits
+                or max(current) >= 1 << 64 or current[0] + current[2] >= 1 << 64):
+            invalid = True
+            continue
+        latest = current
+    physical, singles, hits, rejected = latest
+    if not sizes and not physical and not invalid:
+        return
+    if sizes == {'0'} and not physical and not invalid:
+        yield 'UFS cache', 'INFO', 'allocation unavailable; physical-read fallback'
+    elif sizes != {'16777216'}:
+        yield 'UFS cache', 'PARTIAL', 'missing, invalid or conflicting allocation evidence'
+    elif not physical:
+        yield 'UFS cache', 'PARTIAL', '16 MiB allocated; no valid counter sample'
+    else:
+        logical = physical + hits
+        rate = f'{hits/singles:.2%}' if singles else 'n/a'
+        state = 'FAIL' if rejected or failure else 'PARTIAL' if invalid else 'INFO'
+        yield 'UFS cache', state, (f'16 MiB; physical {physical}, hits {hits}/{logical} ({hits/logical:.2%}), '
+                                   f'verified singles {hits}/{singles} ({rate}), rejected {rejected}' +
+                                   ('; inconsistent sample' if invalid else ''))
+
+
+def observer_ufs_ahead(text):
+    """Pair cumulative read-ahead counters with verified cache checkpoints."""
+    prefix = r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J UFS RO '
+    rows = re.findall(prefix + r'ahead ([^\r\n]*)\r?$', text, re.M)
+    if not rows:
+        return
+    cache = {}
+    invalid = False
+    failed = bool(re.search(prefix + r'failure ', text, re.M))
+    for row in re.findall(prefix + r'cache slots=([^\r\n]*)\r?$', text, re.M):
+        m = re.fullmatch(r'4096 physical=([0-9]{1,20}) singles=([0-9]{1,20}) '
+                         r'hits=([0-9]{1,20}) rejected=([0-9]{1,20})', row)
+        if not m:
+            invalid = True
+            continue
+        physical, singles, hits, rejected = map(int, m.groups())
+        if rejected >= 1 << 64:
+            invalid = True
+            continue
+        failed |= rejected != 0
+        if cache.setdefault(physical, (singles, hits)) != (singles, hits):
+            invalid = True
+    points = {}
+    formats = set()
+    for row in rows:
+        m = re.fullmatch(r'physical=([0-9]{1,20}) bursts=([0-9]{1,20}) fetched=([0-9]{1,20}) '
+                         r'consumed=([0-9]{1,20})(?: resumed=([0-9]{1,20}))?', row)
+        if not m:
+            invalid = True
+            continue
+        formats.add(m[5] is not None)
+        physical, *values = map(int, m.groups('0'))
+        if physical not in cache or points.setdefault(physical, values) != values:
+            invalid = True
+    # Both reports are emitted under one sample number, but their plain and
+    # timestamped echoes may arrive out of order. Do not bridge lost pairs.
+    invalid |= cache.keys() != points.keys()
+    invalid |= len(formats) != 1
+    last = (0,) * 7
+    for physical, (bursts, fetched, used, resumed) in sorted(points.items()):
+        singles, hits = cache[physical]
+        point = physical, singles, hits, bursts, fetched, used, resumed
+        commands, requests, cached, runs, blocks, first_hits, delayed = (a-b for a, b in zip(point, last))
+        if (max(point) >= 1 << 64 or physical + hits >= 1 << 64 or commands <= 0 or commands % 16384 or
+                not 0 <= delayed <= runs <= requests - cached <= commands or not runs <= blocks <= runs * 3 or
+                not 0 <= first_hits <= cached or used > fetched):
+            invalid = True
+            continue
+        invalid |= commands != 16384
+        last = point
+    physical, _, _, bursts, fetched, used, resumed = last
+    invalid |= physical != max(cache, default=0) or not physical
+    yield 'UFS read-ahead', 'FAIL' if failed else 'PARTIAL' if invalid else 'INFO', (
+        f'physical {physical}, bursts {bursts}, consumed {used}/{fetched} extra blocks' +
+        (f', resumed {resumed}' if formats == {True} else '') +
+        ('; root read failure or rejection' if failed else '') +
+        ('; inconsistent or missing checkpoint' if invalid else ''))
+
+
+def observer_gpu_controls(text):
+    """Cross-check the non-graphics SCTLR snapshot against the complete cold walk."""
+    prefix = r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J GPU SMMU '
+    def lines(name):
+        return set(re.findall(prefix + name + r' ([^\r\n]*)\r?$', text, re.M))
+
+    rows = lines('controls')
+    if not rows:
+        return
+    banks = {}
+    for row in rows:
+        match = re.fullmatch(r'first=(2|6|10|14|18) values=([0-9a-f]{1,8}(?:,[0-9a-f]{1,8}){3}) mapped=0', row)
+        if not match:
+            break
+        for offset, raw in enumerate(match[2].split(',')):
+            banks[int(match[1]) + offset] = int(raw, 16)
+    if len(rows) != 5 or len(banks) != 20:
+        yield 'GPU contexts', 'PARTIAL', 'missing, malformed or conflicting CB2..21 rows'
+        return
+    common, any_bits, retained = 0xffffffff, 0, 0
+    for index, value in banks.items():
+        common &= value
+        any_bits |= value
+        if value:
+            retained |= 1 << index
+    if any_bits & 1:
+        yield 'GPU contexts', 'FAIL', 'enabled context in an inactive snapshot'
+        return
+    scan = '4 reads=140 last=35000 valid=0 nonfault=0 sid5=0 active=0 slot=255 cb=255 mapped=0'
+    summary = f'smr=0 all=0 any=0 cb={retained:x} all={common:x} any={any_bits:x} mapped=0'
+    if set(re.findall(prefix + r'scan=([^\r\n]*)\r?$', text, re.M)) != {scan} or lines('retained') != {summary} or retained != 0x3ffffc:
+        yield 'GPU contexts', 'PARTIAL', 'incomplete or inconsistent busy survey'
+        return
+    yield 'GPU contexts', 'INFO', (f'CB2..21 disabled, {len(set(banks.values()))} distinct SCTLR values, '
+                                   f'common={common:x} union={any_bits:x}, no cold bank')
+
+
+def observer_touch_delivery(text):
+    """Count accepted tip transitions separately from sensor and report counts."""
+    prefix = r'^(?:\[ *[0-9]+\.[0-9]+\]: )?NX769J TOUCH delivery '
+    rows = re.findall(prefix + r'([^\r\n]*)\r?$', text, re.M)
+    if not rows:
+        return
+    last = (0,) * 6
+    invalid = False
+    for row in rows:
+        m = re.fullmatch(r'presses=([0-9]{1,10}) lifts=([0-9]{1,10}) active=([0-9]{1,2}) '
+                         r'pending=([0-9a-f]{1,3}) refused=([0-9]{1,10}) retries=([0-9]{1,10})', row)
+        if not m:
+            invalid = True
+            continue
+        current = tuple(int(x, 16 if i == 3 else 10) for i, x in enumerate(m.groups()))
+        presses, lifts, active, pending, refused, retries = current
+        if (presses - lifts != active or active > 10 or pending >= 1024 or pending.bit_count() > active
+                or max(current) >= 1 << 32 or retries > 3 * refused
+                or any(current[i] < last[i] for i in (0, 1, 4, 5))):
+            invalid = True
+            continue
+        last = current
+    presses, lifts, active, pending, refused, retries = last
+    state = 'PARTIAL' if invalid or pending or active or refused else 'PASS' if presses else 'INFO'
+    yield 'touch delivery', state, (f'{presses} presses, {lifts} lifts, {active} active, pending {pending:x}, '
+                                    f'{refused} refused, {retries} retries' + (' (inconsistent)' if invalid else ''))
+
+
 def observer_hardware(text):
     """Report the D94AP hardware stages independently. Never infer user-visible actions."""
+    # Each window shares the same cumulative, single-slot transport counters.
+    # Ignore stale echoes. One command covers between one and 32 4 KiB blocks.
+    latest = (0, 0, 0, 0)
+    spins = None
+    for row in re.findall(r'^(?:\[ *\d+\.\d+\]: )?NX769J UFS RO reads=(\d{1,20}) blocks=(\d{1,20}) '
+                          r'read_us=(\d{1,20}) pauses=(\d{1,20})(?: spins=(\d{1,20}))?\r?$', text, re.M):
+        current = tuple(map(int, row[:4]))
+        fast = int(row[4]) if row[4] else None
+        count, blocks, elapsed, pauses = (n - old for n, old in zip(current, latest))
+        if (count > 0 and count % 16384 == 0 and count <= blocks <= 32 * count and elapsed > 0 and
+                pauses >= 0 and max(current) < 1 << 64):
+            if fast is not None and not 0 <= fast - (spins or 0) <= min(64 * count, pauses):
+                continue
+            if latest[0] and (fast is None) != (spins is None):
+                continue
+            latest, spins = current, fast
+    count, blocks, elapsed, pauses = latest
+    if count:
+        mode = '' if spins is None else f'; {spins} yields, {pauses - spins} paced'
+        yield 'UFS reads', 'INFO', (f'{count} reads, {blocks} blocks, {elapsed} us, {pauses} poll pauses; '
+                                   f'{elapsed/count:.1f} us/read, {pauses/count:.2f} pauses/read{mode}')
+    yield from observer_ufs_link(text)
+    yield from observer_ufs_reuse(text)
+    yield from observer_ufs_cache(text)
+    yield from observer_ufs_ahead(text)
+    yield from observer_inventory(text)
+    yield from observer_gpu_controls(text)
     yield from observer_timing(text)
     yield from observer_bar(text)
     yield from observer_blanks(text)
@@ -328,6 +662,8 @@ def observer_hardware(text):
                   else 'no post-registration report 3 observed')
         yield 'touch reports', 'PASS' if ok else 'PARTIAL', detail
 
+    yield from observer_touch_delivery(text)
+
     # Neither probe is part of the CPU-only RAM build. Absence is not a failed sweep.
     for name, marker in (('power gauge', 'NX769J BATT '), ('GPU', 'NX769J GPU ')):
         detail = 'records present; inspect separately' if marker in text else 'not observed in this capture'
@@ -380,6 +716,7 @@ def verdicts(text, *, frame=None):
             out.append((name.decode(), 'INFO', f'{count} distinct PIDs with corpse records'))
         out.append(('cdc frames', *observer_frames(raw, text)))
         out.extend(observer_hardware(text))
+        out.extend(observer_settings(observer.progress))
         return out
     requests = len(SHOT_REQUEST.findall(text))
     refused = len(SHOT_REFUSED.findall(text))
@@ -554,6 +891,47 @@ FULL = ("NX769J SHOT1 00000010\n"
 
 
 def selftest():
+    radio = 'NX769J WIFI gcc status=0 reads=18 core=22f801 phy=222801 off=3f writes=0\n'
+    bt = 'NX769J BT gcc status=0 reads=10 se=80004000 off=1 writes=0\r\n'
+    wcn = 'NX769J WCN rails valid=ff reads=2848 writes=0\n'
+    rails = 'NX769J ADSP rail-check before=0,0,0 active=7,4,3 after=0,0,0 rc=0 release=0 held=0\n'
+    vrm = 'NX769J ADSP L14B rc=0 complete=3 raw=c80,1,7 match=7 held=0\n'
+    streams = ('NX769J UFS RO SMMU slot=106 bank=70 reuse=0 dma=0\n'
+               'NX769J WCN smmu source=ufs groups=128 valid=4 match=7 mask=3 '
+               'multi=2 cb=4 bypass=3 fault=2 ufs=106,70 reuse=0 extra=0\n')
+    assert list(observer_inventory(streams))[0][1] == 'INFO'
+    for old, new in [('groups=128', 'groups=129'), ('bank=70', 'bank=69'), ('cb=4', 'cb=0'), ('multi=2', 'multi=0'),
+                     ('mask=3', 'mask=b'), ('extra=0', 'extra=1'), ('valid=4', 'valid=1')]:
+        assert list(observer_inventory(streams.replace(old, new)))[0][1] == 'PARTIAL'
+    io = 'NX769J IO smmu source=ufs banks=71 usb=1,4,12,0,1f ipa=1,5,0,2,0 extra=0\n'
+    empty = 'NX769J IO smmu source=ufs banks=71 usb=0,0,0,0,0 ipa=0,0,0,0,0 extra=0\n'
+    def io_state(text):
+        rows = [state for name, state, _ in observer_inventory(text) if name == 'IO streams']
+        return rows
+    assert io_state(streams) == []
+    assert io_state(streams + io + '[  1.2]: ' + io) == ['INFO']
+    assert io_state(streams + empty) == ['INFO']
+    assert io_state(streams + io.replace('1,4,12,0,1f', '1,4,0,1,0')) == ['INFO']
+    for text in (io, streams + io + empty, streams + streams.replace('valid=4', 'valid=3') + io,
+                 streams.replace('bank=70', 'bank=69') + io, streams + empty.replace('usb=0,0', 'usb=0,1')):
+        assert io_state(text) == ['PARTIAL']
+    for old, new in [('banks=71', 'banks=70'), ('banks=71', 'banks=129'), ('usb=1', 'usb=2'),
+                     ('1,4,12', '1,106,12'), ('1,4,12', '1,128,12'), ('1,4,12', '1,4,70'),
+                     ('1,4,12', '1,4,71'), ('1f', '8000'), ('1f', '20'), ('1f', 'zz'),
+                     ('5,0,2', '5,1,2'), ('5,0,2', '4,0,2'), ('5,0,2', '5,0,3'), ('extra=0', 'extra=1')]:
+        assert io_state(streams + io.replace(old, new)) == ['PARTIAL'], (old, new)
+    assert list(observer_inventory(vrm))[0][1] == 'INFO'
+    assert list(observer_inventory(vrm.rstrip() + ' wait=0\n'))[0][1] == 'INFO'
+    assert list(observer_inventory(vrm.rstrip() + ' wait=1\n'))[0][1] == 'PARTIAL'
+    assert list(observer_inventory(vrm.replace('c80', '0')))[0][1] == 'PARTIAL'
+    stamp = '[   36.253332]: '
+    inventory = list(observer_inventory(stamp + radio + radio + stamp + bt + stamp + wcn + rails))
+    assert [name for name, state, _ in inventory if state == 'INFO'] == ['Wi-Fi GCC', 'BT GCC', 'WCN keys', 'ADSP requests']
+    assert not list(observer_inventory('unrelated ' + radio))
+    for bad in (radio.replace('off=3f', 'off=80'), bt + bt.replace('status=0', 'status=2'),
+                wcn.replace('2848', '8193'), wcn.replace('writes=0', 'writes=1'),
+                rails.replace('after=0', 'after=1'), rails.replace('rc=0', 'rc=5')):
+        assert list(observer_inventory(bad))[0][1] == 'PARTIAL'
 
     # A baseline decides nothing by itself, so its three states are separate rows:
     # relaxed is progress, pressed may mean a held key, and a field

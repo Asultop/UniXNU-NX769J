@@ -57,6 +57,7 @@ extern "C" void nx769j_keys_report(void);
 #ifdef NX769J_KEY_HID
 extern "C" void nx769j_hid_start(void);
 extern "C" int nx769j_hid_keys(uint32_t down);
+extern "C" void nx769j_hid_flush_keys(void);
 extern "C" void nx769j_hid_status(void);
 #endif
 
@@ -87,6 +88,7 @@ constexpr uint32_t kPonResin = 1u << 6;
 
 constexpr uint32_t kTickMs = 40;
 constexpr uint32_t kRetryMs = 1000;    /* backoff after a failed sample, as the UEFI driver does */
+constexpr uint32_t kGpioRetryTicks = kRetryMs / kTickMs;
 constexpr uint32_t kFaultBudget = 16;  /* consecutive faults before parking the sampler */
 constexpr uint32_t kStuckSamples = 3;  /* failed samples before a held key is released */
 constexpr uint32_t kReportMs = 5000;   /* state line cadence */
@@ -109,6 +111,8 @@ uint32_t fPolls;
 uint32_t fEvents;
 uint32_t fFaults;
 uint32_t fStreak;
+uint32_t fGpioStreak;
+uint32_t fGpioRetry;
 uint32_t fDownMask;
 uint32_t fWorstTickMs;
 uint8_t fPonState;
@@ -193,9 +197,17 @@ reportFan()
 	namespace lpg = nx769j_fan::lpg;
 	const int apid = findApid(lpg::Ppid);
 	lpg::Snapshot s{};
+	lpg::Raw raw{};
 	const auto status = lpg::sample([apid](unsigned offset, uint8_t &v) {
 		return apid >= 0 && read8(apid, offset, &v) == READ_OK;
-	}, s);
+	}, s, &raw);
+	if (status == lpg::Result::Invalid) {
+		const auto &r = raw.regs;
+		IOLog("NX769J FAN unavailable apid=%d status=%u subtype=%x size_clk=%02x freq=%02x high=%02x low=%02x ctrl=%02x\n",
+		    apid, unsigned(status), raw.subtype, unsigned(r.sizeClock), unsigned(r.frequency),
+		    unsigned(r.high), unsigned(r.low), unsigned(r.control));
+		return;
+	}
 	if (status != lpg::Result::Ok) {
 		IOLog("NX769J FAN unavailable apid=%d status=%u\n", apid, unsigned(status));
 		return;
@@ -310,29 +322,47 @@ sample(void)
 {
 	uint8_t pon = 0;
 	uint8_t gpio = 0;
+	if (fGpioApid < 0) {
+		if (fGpioRetry) {
+			--fGpioRetry;
+		} else {
+			fGpioApid = findApid(kPpidGpio6);
+			if (fGpioApid < 0) fGpioRetry = kGpioRetryTicks;
+		}
+	}
 	bool haveGpio = fGpioApid >= 0;
 	readStatus ponStatus = read8(fPonApid, kRegRtSts, &pon);
 	readStatus gpioStatus = haveGpio ? read8(fGpioApid, kRegRtSts, &gpio) : READ_OK;
 	bool okPon = ponStatus == READ_OK;
-	bool okGpio = gpioStatus == READ_OK;
+	bool okGpio = !haveGpio || gpioStatus == READ_OK;
 
-	if (!okPon || !okGpio) {
+	if (!okPon || (haveGpio && !okGpio)) {
 		fFaults++;
 		if (fStreak == 0) {
 			IOLog("NX769J KEYS fault pon %d/%d gpio %d/%d\n",
 			    (int)ponStatus, (int)fPonApid, (int)gpioStatus, (int)fGpioApid);
 		}
-		for (auto &key : fKeys) key.invalidate();
-		if (++fStreak == kStuckSamples) {
-			for (unsigned key = 0; key < kKeyCount; key++) {
-				if (fKeys[key].disarm() == nx769j_keys::Edge::Up) reportEdge(key, false, true);
+		if (!okPon) {
+			for (auto &key : fKeys) key.invalidate();
+			if (++fStreak == kStuckSamples) {
+				for (unsigned key = 0; key < kKeyCount; key++) {
+					if (fKeys[key].disarm() == nx769j_keys::Edge::Up) reportEdge(key, false, true);
+				}
 			}
+		}
+		if (haveGpio && !okGpio) {
+			fKeys[kKeyVolumeUp].invalidate();
+			if (++fGpioStreak == kStuckSamples &&
+			    fKeys[kKeyVolumeUp].disarm() == nx769j_keys::Edge::Up)
+				reportEdge(kKeyVolumeUp, false, true);
+			fGpioApid = -1;
+			fGpioRetry = kGpioRetryTicks;
 		}
 		if (fStreak >= kFaultBudget && !fParked) {
 			fParked = true;
 			IOLog("NX769J KEYS parked after %u faults\n", fFaults);
 		}
-		return;
+		if (!okPon) return;
 	}
 	if (fStreak) {
 		IOLog("NX769J KEYS recovered after %u faults\n", fStreak);
@@ -341,13 +371,14 @@ sample(void)
 	fPonState = pon;
 	if (haveGpio) {
 		fGpioState = gpio;
+		fGpioStreak = 0;
 	}
 	/* Log the raw boot state before debouncing. Each key arms independently. */
 	if (!fBaselined) {
 		fBaselined = true;
 		IOLog("NX769J KEYS baseline pon %02x gpio %02x -> power %d volume-down %d volume-up %d\n",
 		    pon, gpio, (pon & kPonKpdpwr) != 0, (pon & kPonResin) != 0,
-		    haveGpio ? (gpio & 1) == 0 : 0);
+		haveGpio ? (gpio & 1) == 0 : -1);
 	}
 	/* PON bits set mean pressed; the PM8550 GPIO is active low. */
 	edge(kKeyPower, (pon & kPonKpdpwr) != 0);
@@ -398,6 +429,9 @@ loop(void *, wait_result_t)
 			ready = pending && sweet_hid_buttons_ready();
 #endif
 		}
+#ifdef NX769J_KEY_HID
+		nx769j_hid_flush_keys();
+#endif
 		uint32_t period = fStreak ? kRetryMs : kTickMs;
 		IOSleep(period);
 		uint64_t now = mach_absolute_time();

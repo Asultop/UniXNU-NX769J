@@ -95,7 +95,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends build-essential clang
-          python3 -m pip install --disable-pip-version-check 'pyfatfs==1.1.0' 'fs==2.4.16'
+          python3 -m pip install --disable-pip-version-check 'setuptools<81' 'pyfatfs==1.1.0' 'fs==2.4.16'
 
       - name: Run the host suite
         env:

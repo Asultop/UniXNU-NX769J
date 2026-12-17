@@ -59,6 +59,39 @@ def main():
     for name in ('Nx769jEdl.h', 'Nx769jEdlSmc.h', 'Nx769jEdl.c'):
         shutil.copyfile(USB / name, LIB / name.replace('.c', '.inc'))
     extend('Internal.h', '  UniXNUActionExit,\n', '  UniXNUActionEdl,\n')
+    extend('Internal.h', '  UniXNUActionEdl,\n', '  UniXNUActionRecovery,\n')
+    extend('Config.c',
+           '      Entry->Action = UniXNUActionBootAndroid;\n',
+           '    } else if (AsciiStrCmp (Action, "boot-recovery") == 0) {\n'
+           '      Entry->Action = UniXNUActionRecovery;\n')
+    extend('Boot.c', '      return EFI_ERROR (Status) ? Status : Android->Boot (ImageHandle);\n    }\n',
+           '''    case UniXNUActionRecovery: {
+      EFI_GUID RamdiskGuid = NX_RECOVERY_RAMDISK_GUID;
+      EFI_GUID RequestGuid = NX_RECOVERY_BOOT_GUID;
+      NX_ANDROID_BOOT_PROTOCOL *Recovery = NULL;
+      EFI_STATUS Status = gBS->LocateProtocol (&RamdiskGuid, NULL, (VOID **)&Recovery);
+      UniXNULog ("action: boot-recovery: ramdisk %r", Status);
+      if (!EFI_ERROR (Status)) {
+        Status = Recovery->Boot (ImageHandle);
+        UniXNULog ("action: boot-recovery: ramdisk returned %r", Status);
+        return Status;
+      }
+      Status = gBS->LocateProtocol (&RequestGuid, NULL, (VOID **)&Recovery);
+      UniXNULog ("action: boot-recovery: request %r", Status);
+      if (EFI_ERROR (Status)) {
+        UniXNULog ("action: boot-recovery: %r", Status);
+        return Status;
+      }
+      Status = Recovery->Boot (ImageHandle);
+      if (!EFI_ERROR (Status)) {
+        UniXNULog ("action: nx769j-twrp recovery request verified");
+        gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+        return EFI_DEVICE_ERROR;
+      }
+      UniXNULog ("TWRP request failed: %r", Status);
+      return Status;
+    }
+''')
     extend('Config.c',
            '    } else if (AsciiStrCmp (Action, "exit") == 0) {\n'
            '      Entry->Action = UniXNUActionExit;\n',

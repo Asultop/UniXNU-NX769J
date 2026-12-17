@@ -115,3 +115,7 @@ Binaries/nx769j/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.efi | scripts/extract-
 Binaries/nx769j/QcomPkg/Drivers/VcsDxe/VcsDxe.efi | scripts/extract-uefi-drivers.py | 57657f5de2b79c1022f4093cf5604400e2718d2f3ee9fb5da6859a5af904c4e7 | firmware
 Binaries/nx769j/QcomPkg/Drivers/XhciDxe/XhciDxe.efi | scripts/extract-uefi-drivers.py | 2cab39247fb7a4df3a80e38900118d0d5ff67f144ae6f96deffeaddb7afbfc79 | firmware
 Binaries/nx769j/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.efi | scripts/extract-uefi-drivers.py | 4d6f28589de438aaf3ebb4d3c93b0368719c2e480617420fa70bca3d05a6fb43 | firmware
+
+# Optional NX769J Bluetooth input snapshots. Stage with scripts/nx769j_bluetooth.py.
+# HyperOS4/Firmware/Firmware/bluetooth.img sha256=61aa30dbf187a6236f271c5769bd3c3cf736ab0ad9fbb27f5e754ee2addcc1af
+# Official/9008/bluetooth.img sha256=a1fd4365b6e724931e088c73da3da95b77361b17bde92a80e94f1e3f343a977b

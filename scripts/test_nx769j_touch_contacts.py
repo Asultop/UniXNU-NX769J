@@ -71,6 +71,43 @@ int main()
     for (unsigned i = 0; i < 11; i++) maximum.append({i, 65535, 65535}, true);
     assert(maximum.count() == 10 && maximum.bytes[56] == 9 && contact_word(maximum.bytes + 59) == 32767);
 
+    DigitizerDelivery tx;
+    DigitizerReport last;
+    unsigned calls = 0;
+    bool ok = false;
+    auto sink = [&](const DigitizerReport &r) { ++calls; last = r; return ok; };
+    auto deliver = [&](std::initializer_list<Raw> points) {
+        auto raw = packet(points);
+        ContactFrame f;
+        assert(decode_contacts(raw.data(), raw.size(), unsigned(points.size()), f));
+        return tx.submit(f, sink);
+    };
+    assert(!deliver({{3, 0, 70, 80}})); // refused tip has no release to replay
+    tx.retry(sink);
+    assert(!deliver({}) && calls == 1 && !tx.pending);
+    ok = true;
+    assert(deliver({{2, 0, 400, 800}, {9, 0, 800, 900}}));
+    ok = false;
+    assert(!deliver({{9, 0, 1100, 1100}, {3, 0, 12, 34}}));
+    assert(tx.pending == 4 && tx.delivered.count == 2);
+    ok = true;
+    tx.retry(sink);
+    assert(last.count() == 2 && last.bytes[1] == 3 && last.bytes[2] == 9);
+    assert(contact_word(last.bytes + 3) == DigitizerReport::normalize(800, 17856));
+    assert(last.bytes[7] == 2 && last.bytes[8] == 2 && !tx.pending);
+    assert(tx.presses == 2 && tx.lifts == 1 && tx.retries == 1);
+    ok = false;
+    assert(!deliver({}));
+    for (unsigned i = 0; i < 20; ++i) tx.retry(sink);
+    assert(tx.retries == 4 && tx.pending == 512 && tx.refused == 6);
+    ok = true;
+    for (unsigned i = 0; i < 250; ++i) tx.retry(sink);
+    assert(last.count() == 1 && last.bytes[1] == 2 && !tx.pending);
+    assert(!tx.pending && !tx.delivered.count && tx.presses == tx.lifts);
+    assert(deliver({{9, 0, 900, 900}}) && last.bytes[1] == 3);
+    assert(deliver({}) && last.bytes[1] == 2 && tx.presses == 3 && tx.lifts == 3);
+    assert(!deliver({}));
+
     EdgeContact edge{};
     edge.observe({1, 160, 2300 * 16}, true, 1);
     assert(!edge.active);

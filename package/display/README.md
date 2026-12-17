@@ -16,8 +16,19 @@ are present. It uses the existing `/arm-io/disp0` service, not an additional
 `display-subsystem` child. The expected firmware scanout is 1116 by 2480
 at `0xe3940000`, stride 4464, depth 32, no rotation. The default IOSurface
 can have a larger stride. The CPU path copies the visible rectangle only.
-The 60 Hz timer is software vsync, not a measured panel refresh rate.
-Direct DPU scanout and GPU handoff are off.
+Refresh selection now runs before the provider starts. `Nx769jPanelRefresh.cpp`
+sends the complete Magic9 timing-switch packet set, measures the interface
+frame counter and falls back to the complete 60 Hz set if 90 or 120 Hz cannot
+be confirmed. `nx769j-panel-hz=0` disables switching; 60, 90 and 120 select a
+mode explicitly. The generated arrays in `Nx769jPanelModes.h` come from the
+authenticated ABL and dtbo timing nodes. This path is host tested and still
+requires a device run.
+
+The GopFramebuffer direct path is enabled by default only when the display SMMU
+provider publishes `native_ufs_dpu_map` and its ready state. It targets the
+SM8650 single VIG and falls back to the CPU copy without that mapping. iPadOS
+27 RGhA defaults to the encoded interpretation (`fb-half=2`), matching the
+reference hardware result; `fb-half=1` remains available for a linear source.
 
 Use the 24A446 CDC observer to check mapping, registration, client opens,
 swap validation, CPU copies and retirement separately. None of these counters

@@ -29,15 +29,22 @@ def prepare(image, fat, fixture, report, diagnostic):
         header = stream.read(4096)
         length = struct.unpack_from('<I', header, 8)[0]
         raw = zlib.decompress(stream.read(length), 31)
-    require(len(raw) == 0x2b21000 + (128 << 20), 'wrong bundle size')
+    end = 0x2b21000 + (128 << 20)
+    require(len(raw) == end, 'wrong bundle size')
+    recovery = True
     # The board's pinned 192-byte BootShim precedes the 3 MiB FD.
     start = 0x2820000 + 192
     fd = raw[start:start + 0x300000]
     drivers = {f['name']: f['payload'] for f in ffs['flatten'](ffs['collect'](fd))}
     require(b'action: nx769j-edl smccc-v1' in drivers['UniXNU'], 'missing recovery action')
+    require(b'action: nx769j-twrp recovery request verified' in drivers['UniXNU'], 'missing TWRP request')
+    require(b'action: boot-recovery: ramdisk ' in drivers['UniXNU'], 'missing direct recovery route')
+    require(b'action: boot-recovery: request ' in drivers['UniXNU'], 'missing recovery request route')
+    require(b'NX769J: booting TWRP from ABL recovery ramdisk' not in drivers['UniXNU'],
+            'automatic TWRP dispatch bypasses the menu')
     test = fixture.read_bytes()
     require(hashlib.sha256(test).hexdigest() == FIXTURE, 'unexpected FAT/Android test driver')
-    fat.write_bytes(raw[0x2b21000:])
+    fat.write_bytes(raw[0x2b21000:end])
     del raw
     menu = '/EFI/UniXNU/unixnu.toml'
     with PyFatFS(str(fat)) as vol:
@@ -46,8 +53,11 @@ def prepare(image, fat, fixture, report, diagnostic):
         default = 'edl' if diagnostic else 'xnu'
         require(spec['boot']['default'] == default and spec['boot']['timeout'] == 8, 'wrong default')
         entries = spec['entry']
-        require([e['id'] for e in entries] == ['xnu', 'android', 'edl'] and
-                [e['action'] for e in entries[1:]] == ['boot-android', 'edl'], 'wrong actions')
+        require([e['id'] for e in entries] == ['xnu', 'android'] + (['twrp'] if recovery else []) + ['edl'] and
+                [e['action'] for e in entries[1:]] == ['boot-android'] + (['boot-recovery'] if recovery else []) + ['edl'],
+                'wrong actions')
+        if recovery:
+            require(entries[2]['title'] == 'TWRP (Recovery)', 'wrong TWRP label')
         require(entries[0]['args'] == report['kernel_args'], 'XNU arguments changed')
         vol.makedirs('/EFI/BOOT', recreate=True)
         vol.writebytes('/EFI/BOOT/BOOTAA64.EFI', drivers['UniXNU'])
@@ -56,7 +66,7 @@ def prepare(image, fat, fixture, report, diagnostic):
             config += f'\n[[driver]]\npath="Payloads/{name}.efi"\n'.encode()
         vol.remove(menu)
         vol.writebytes(menu, config)
-    return {name: hashlib.sha256(drivers[name]).hexdigest() for name in ('DarwinBoot', 'UniXNU')}
+    return {name: hashlib.sha256(drivers[name]).hexdigest() for name in ('DarwinBoot', 'UniXNU')}, recovery
 
 
 def exercise(args, fat, work, mode, command):
@@ -67,10 +77,16 @@ def exercise(args, fat, work, mode, command):
         cmd[cmd.index('-m') + 1] = f'{max(8, args.gib + 3)}G'
     cmd += ['-display', 'none', '-serial', f'file:{log}', '-monitor', 'stdio',
             '-semihosting-config', 'enable=on,target=native']
-    start = b"menu: shown 3 entries, default " + (b"2 'edl'" if args.edl_menu_test else b"0 'xnu'")
+    count = 4 if args.recovery else 3
+    start = (f"menu: shown {count} entries, default " +
+             (f"{count-1} 'edl'" if args.edl_menu_test else "0 'xnu'")).encode()
     keys = []
     if mode == 'android':
         keys = [(start, 'up' if args.edl_menu_test else 'down'), (b'menu: focus android', 'ret')]
+        if args.edl_menu_test and args.recovery:
+            keys.insert(1, (b'menu: focus twrp', 'up'))
+    if mode == 'twrp':
+        keys = [(start, 'down'), (b'menu: focus android', 'down'), (b'menu: focus twrp', 'ret')]
     if mode == 'edl':
         keys = [(start, 'up'), (b'menu: focus edl', 'ret')]
     with err.open('wb') as sink, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -89,7 +105,16 @@ def exercise(args, fat, work, mode, command):
                                 b'action: boot-android: Success' in data, 'Android handoff failed')
                         return
                     edl = (b'action: nx769j-edl smccc-v1' in data and
-                           b'menu: entry 2 returned Unsupported' in data)
+                           f'menu: entry {count-1} returned Unsupported'.encode() in data)
+                    if mode == 'twrp' and b'action: boot-recovery: Not Found' in data:
+                        # The stock QEMU fixture provides neither recovery protocol.
+                        require(b'action: boot-recovery: ramdisk Not Found' in data and
+                                b'action: boot-recovery: request Not Found' in data,
+                                'recovery route selection failed')
+                        require(b'action: boot-android:' not in data, 'unexpected Android dispatch')
+                        require(b'NX769J: booting TWRP from ABL recovery ramdisk' not in data,
+                                'TWRP started before the menu')
+                        return
                     if mode == 'edl' and edl:
                         return
                     if mode == 'xnu' and b'inputs validated; exiting boot services' in data:
@@ -132,13 +157,13 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         work = Path(tmp).resolve()
         fat = work / 'test.fat'
-        pins = prepare(args.boot, fat, args.fixture, json.loads(args.report.read_bytes()), args.edl_menu_test)
-        for mode in (['android', 'xnu'] if args.edl_menu_test else ['android', 'edl', 'xnu']):
+        pins, args.recovery = prepare(args.boot, fat, args.fixture, json.loads(args.report.read_bytes()), args.edl_menu_test)
+        for mode in (['android', 'xnu'] if args.edl_menu_test else ['android'] + (['twrp'] if args.recovery else []) + ['edl', 'xnu']):
             exercise(args, fat, work, mode, command)
             print('PASS QEMU', mode, flush=True)
     require(before == hashlib.sha256(args.boot.read_bytes()).hexdigest(), 'image changed during QEMU')
     (args.out / 'verified.json').write_text(json.dumps(dict(boot_sha256=before, drivers=pins,
-        edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE), indent=2))
+        edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE, recovery=args.recovery), indent=2))
 
 
 if __name__ == '__main__':

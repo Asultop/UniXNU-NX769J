@@ -16,6 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CHECKS = [
+    ('dpu qualify', ['test_nx769j_dpu_qualify.py']),
     ('capture report', ['nx769j-capture-report.py', '--selftest']),
     ('gpu registers', ['nx769j-gpu-regs.py', '--selftest']),
     ('bus scan', ['nx769j-spmi-scan.py', '--selftest']),
@@ -54,6 +55,8 @@ CHECKS = [
     ('objective evidence', ['nx769j-objective-evidence.py', '--selftest']),
     ('pmic diff', ['nx769j-pmic-diff.py', '--selftest']),
     ('battery keys', ['nx769j-battery-keys.py', '--selftest']),
+    ('battery ui', ['test_nx769j_battery_ui.py']),
+    ('battery model', ['test_nx769j_battery.py']),
     ('hid events', ['nx769j-hid-events.py', '--selftest']),
     ('gpu constants', ['nx769j-gpu-const.py']),
     ('iogpu measure', ['nx769j-iogpu-measure.py', '--selftest']),

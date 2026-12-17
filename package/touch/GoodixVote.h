@@ -161,7 +161,7 @@ public:
 		bus.write(IrqClear, bit);
 		return available(0) && program(saved) && set(wait, priorWait) && set(control, ctl) &&
 		       interrupt(irq & bit) && matches(saved) && read(wait) == priorWait && read(control) == ctl &&
-		       available(0) && owned() && lock.release(Drv2::Touch);
+		       available(0) && owned() && lock.finishTouch(res);
 	}
 };
 

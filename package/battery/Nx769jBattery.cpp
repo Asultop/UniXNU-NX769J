@@ -36,6 +36,10 @@ extern "C" void thread_deallocate(thread_t);
  * the keys driver is not in the kernel. */
 extern "C" uint32_t nx769j_spmi_window(uint32_t ppid, uint32_t first, uint8_t *out,
     uint32_t count) __attribute__((weak));
+/* PMIC GLINK/Battmgr is the qualified live source. The legacy SPMI voltage
+ * window remains available only through an explicit NX769J BATT auto command. */
+extern "C" bool nx769j_adsp_battery_sample(void *state, unsigned size,
+    uint64_t now_ms) __attribute__((weak));
 
 /* ---- Pure Wave 21 adapter-change dark-notify detector (host-testable, FP_ARITH=0) ---- */
 struct nx769j_battery_adapter_notify_state {
@@ -788,7 +792,8 @@ scan(const char * args)
  * gauge reads as "N reject(s)" instead of a stale number. The charger fields keep
  * whatever the last typed reading set, because charger detection is a separate
  * input this path does not own. */
-static const uint32_t kAutoPeriodMs = 2000;
+static const uint32_t kAutoPeriodMs = 100;
+static const uint32_t kGaugePeriodMs = 2000;
 static volatile uint32_t gAutoPpid, gAutoReg;
 static volatile bool gAutoRunning;
 static volatile uint32_t gAutoReports, gAutoRejects;
@@ -845,14 +850,44 @@ autoPublish(int32_t uv)
 	Nx769jBatteryReport(&b, sizeof(b));
 }
 
+static uint64_t
+autoNowMs(void)
+{
+	AbsoluteTime now;
+	uint64_t nanoseconds = 0;
+
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now, &nanoseconds);
+	return nanoseconds / 1000000ULL;
+}
+
 static void
 autoWorker(void * parameter, wait_result_t result)
 {
 	(void) parameter;
 	(void) result;
 	for (;;) {
-		IOSleep(kAutoPeriodMs);
+		IOSleep(gAutoPpid != 0 ? kGaugePeriodMs : kAutoPeriodMs);
 		if (!gAutoRunning) {
+			continue;
+		}
+		struct nx769j_battery_state remote = {};
+		if (nx769j_adsp_battery_sample != nullptr &&
+		    nx769j_adsp_battery_sample(&remote, sizeof(remote), autoNowMs())) {
+			gAutoReports++;
+			if (gAutoReports == 1 || gAutoReports % 15 == 0) {
+				IOLog("NX769J BATT adsp: %d%%, %d mV, external %d, status %d, %u report(s)\n",
+				    nx769j_clamp_percent(remote.percent_hundredths),
+				    remote.voltage_uv / 1000, remote.external, remote.status, gAutoReports);
+			}
+			Nx769jBatteryReport(&remote, sizeof(remote));
+			continue;
+		}
+		if (gAutoPpid == 0) {
+			if (++gAutoRejects % 15 == 0) {
+				IOLog("NX769J BATT adsp: %u reject(s), waiting for the authenticated PMIC channel\n",
+				    gAutoRejects);
+			}
 			continue;
 		}
 		int32_t uv;
@@ -906,7 +941,9 @@ Nx769jBatteryBoot(void)
 		return;
 	}
 	if (!gAutoRunning) {
-		autoArm(NX769J_GAUGE_PPID, NX769J_GAUGE_REGISTER);
+		/* The old 0060:a0 window is diagnostic-only. Prefer the authenticated
+		 * Battmgr channel and keep a manual auto command as the fallback. */
+		autoArm(0, 0);
 	}
 }
 

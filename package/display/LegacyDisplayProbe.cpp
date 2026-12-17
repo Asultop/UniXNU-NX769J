@@ -28,6 +28,7 @@ int nx769j_keystore_publish(void);
 void nx769j_keys_start(void);
 void nx769j_wifi_survey(void) __attribute__((weak));
 void nx769j_dpu_qualify_probe(void) __attribute__((weak));
+void nx769j_panel_refresh_start(void);
 void nx769j_preview_start(void);
 void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *);
 void native_ufs_stats_text(char *, size_t);
@@ -185,6 +186,7 @@ void native_legacy_display_late_probe(void) {
     IOService *root = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
     printf("NX769J GOP IOSurface=0x%x root=%u\n", status, root != nullptr);
     IORegistryEntry *entry = root ? IORegistryEntry::fromPath("/arm-io/disp0", gIODTPlane) : nullptr;
+    nx769j_panel_refresh_start();
     const bool started = root && startDisplay(display, OSDynamicCast(IOService, entry));
     if (!started) display->release();
     OSSafeReleaseNULL(entry);

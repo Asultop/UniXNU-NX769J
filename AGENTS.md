@@ -1,8 +1,8 @@
 # Agent instructions
 
 This repository owns the NX769J board configuration: hardware description,
-component selection, firmware and partition policy, and packaging. Shared SM8550
-resources and operations belong to `UniXNU-sm8550-common`. The documentation
+component selection, firmware and partition policy, and packaging. Shared SM8650
+resources and operations belong to `UniXNU-sm8650-common`. The documentation
 site, component catalog and common build tools belong to `UniXNU`.
 
 Read the following before editing:
@@ -10,7 +10,7 @@ Read the following before editing:
 | Task | Required reading |
 | --- | --- |
 | Every port | [Porting](https://unixnu.com/porting/), [repository format](https://unixnu.com/porting/device-repository), [component catalog](https://unixnu.com/reference/components) |
-| Hardware | [Device trees](https://unixnu.com/porting/device-tree), [matching](https://unixnu.com/drivers/device-tree-matching), the pinned SoC README and `sm8550.dtsi` |
+| Hardware | [Device trees](https://unixnu.com/porting/device-tree), [matching](https://unixnu.com/drivers/device-tree-matching), the pinned SoC README and `sm8650.dtsi` |
 | Components | Selected component README, catalog metadata, build interface and relevant source |
 | Kernel | Selected OS profile, XNU source, [patch reference](https://unixnu.com/xnu/source-and-patches), ordered patch series |
 | Images | [Prelink](https://unixnu.com/concepts/prelink), [payload](https://unixnu.com/concepts/payload), [UEFI firmware](https://unixnu.com/porting/uefi-firmware) |
@@ -26,14 +26,20 @@ IDs, plugin filenames, symbols and protocol IDs.
 Use `dts/nx769j.dts` for board hardware and include the selected SoC DTSI.
 Inspect `local.toml` and CLI overrides before changing source pins.
 
-Run from the UniXNU checkout:
+Run from the UniXNU checkout after installing
+`os-profiles/ios-27.0.1-24A446/` under
+`profiles/os/ios-27.0.1-24A446/`:
 
 ```sh
-./unixnu defconfig nx769j_defconfig --device ../UniXNU-NX769J
+./unixnu defconfig nx769j_ios27_defconfig --device ../UniXNU-NX769J
 ./unixnu status --device ../UniXNU-NX769J --json
 ./unixnu tree --device ../UniXNU-NX769J
 ./unixnu build kernel --device ../UniXNU-NX769J
 ```
+
+The standalone `nx769j_ios27_native_defconfig` build omits `--os` so the CLI
+keeps that defconfig selected. Use a separate output directory for every
+24A446 build configuration.
 
 Use the README for firmware and payload inputs. Run existing checks relevant to
 the change. Report commands, outputs, missing inputs and hardware observations
@@ -44,33 +50,33 @@ statements and ordinary punctuation.
 
 ## Board facts that are easy to get wrong
 
-- The target is **iOS 16.5 (build 20F66, Darwin 22.5.0, XNU 8796)** with an
-  iPhone X identity, not the iPadOS 17.7.11 profile UniXNU ships. The profile
-  is `os-profiles/ios-16.5-20F66/` and has to land in `UniXNU/profiles/os/`
-  before a build resolves. Its prelink ABI was read out of the 16.5 kernelcache
-  by `scripts/extract-ipsw-pins.py`; never copy those values from another
-  profile, they are version bound.
-- The shared arch, soc and os series still target `xnu-10063.141.1`. This port
-  carries the whole rebased order in `patches/xnu/series` (85 entries) and
-  selects `device:patches/xnu/series` alone. Referencing the shared series
-  would make `unixnu status` abort with `patch missing`; restore the four-series
-  form only after those series are rebased.
-- The SoC source is `UniXNU-sm8550-common`. Its register map matches SM8650 for
-  every resource this port drives, but its CPU core names and Adreno generation
-  do not. Keep the per-node overrides in `dts/nx769j.dts` and
-  `configs/nx769j_defconfig` in place until an `UniXNU-sm8650-common` exists.
+- The target is **iOS 27.0.1 (build 24A446, Darwin 25.5.0,
+  XNU 12377.121.6)** with the `iPhone17,2` / D94AP identity. Its profile is
+  `os-profiles/ios-27.0.1-24A446/`. Install that profile in
+  `UniXNU/profiles/os/` before resolving a build. Keep prelink values and
+  runtime evidence bound to this profile.
+- `board.toml` selects four ordered series for 24A446: the shared arch series,
+  the SM8650 `xnu-12377` series, the shared OS series and the device
+  `xnu-12377` series. Preserve this order.
+- The SoC source is `UniXNU-sm8650-common`. Its `sm8650.dtsi` supplies the
+  SM8650 CPU compatibles and the GIC, UFS, GPU, GMU and GPU SMMU nodes. The
+  board keeps the GPU, GMU and GPU SMMU overrides in `dts/nx769j.dts` (chip ID,
+  GPU model, rscc and cx_misc regs, gmu_ao_blk_dec0 window, GMU OPP table and
+  qcom,qsmmu-v500). Preserve these board overrides.
 - SM8650 CPU clusters are 2x Cortex-A520 (E) then 5x Cortex-A720 and 1x
-  Cortex-X4 (P). SM8550 is 3x A510 then A715, A710 and X3. The MPIDR layout is
-  unchanged at 0x100 spacing; only `compatible` differs.
-- `soc:configs/sm8550.config` sets `CONFIG_XNU_NATIVE_ADRENO=y`. The device
-  defconfig is applied last and turns it off. Do not drop that line.
-- The vendor boot chain is header version 4, but `bootimg` packs version 0:
-  `bootimg.verify()` reads the v0/v1/v2 header offsets and rejects a v4 round
-  trip, and the tool's defaults are v0. The sibling nx729j port packs v0 and
-  `fastboot boot`s it on hardware. If this ABL refuses a v0 image, extend the
-  verifier rather than changing the value in `board.toml`.
-- Nothing in this port is device verified. Do not raise an area's status without
-  the evidence its level requires.
+  Cortex-X4 (P), with the MPIDR affinities 0x100 apart. `sm8650.dtsi` supplies
+  the CPU compatibles; the board CPU nodes set only `qcom,freq-domain`.
+- `soc:configs/sm8650.config` enables `CONFIG_XNU_NATIVE_ADRENO`. The 24A446
+  board config disables it in `configs/nx769j_ios27.config`.
+- Keep the two boot image formats distinct. `board.toml` sets header version 0
+  for the intermediate image produced by `unixnu bootimg`, whose verifier
+  handles v0/v1/v2 headers. `scripts/build-power-on-image.py` builds the
+  complete 96 MiB normal Android v4 image and validates its v4 header. Preserve
+  the matching verifier and hardware-tested path for each format.
+- This port has device evidence for 24A446, but its areas have different
+  completion levels. Check `porting.toml` and the referenced run artifacts for
+  the current status. Tie each result to its OS profile, source revision and
+  image. Host checks and QEMU runs do not establish device behavior.
 
 ## Porting record
 

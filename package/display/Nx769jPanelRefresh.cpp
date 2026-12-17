@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Opt-in Magic9 refresh switching with measured rollback to 60 Hz.
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
+#include <stdio.h>
+
+#include "Nx769jPanelRefresh.h"
+
+namespace {
+
+IOMemoryMap *mapWindow(uint64_t base, uint64_t length)
+{
+    IODeviceMemory *memory = IODeviceMemory::withRange(base, length);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    return map;
+}
+
+IOMemoryMap *gDsi;
+IOMemoryMap *gMdss;
+uint32_t gHz = 60;
+
+uint32_t read32(uint64_t address)
+{
+    const uint64_t base = address >= nx769j_panel::kDsiBase &&
+        address < nx769j_panel::kDsiBase + 0x1000 ? nx769j_panel::kDsiBase : nx769j_panel::kMdssBase;
+    IOMemoryMap *map = base == nx769j_panel::kDsiBase ? gDsi : gMdss;
+    if (!map || address < base || address - base > map->getLength() - sizeof(uint32_t))
+        return 0xffffffffu;
+    const volatile uint32_t *words = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
+    return words[(address - base) / sizeof(uint32_t)];
+}
+
+void write32(uint64_t address, uint32_t value)
+{
+    const uint64_t base = address >= nx769j_panel::kDsiBase &&
+        address < nx769j_panel::kDsiBase + 0x1000 ? nx769j_panel::kDsiBase : nx769j_panel::kMdssBase;
+    IOMemoryMap *map = base == nx769j_panel::kDsiBase ? gDsi : gMdss;
+    if (!map || address < base || address - base > map->getLength() - sizeof(uint32_t)) return;
+    volatile uint32_t *words = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    words[(address - base) / sizeof(uint32_t)] = value;
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+void delayUs(uint32_t us)
+{
+    IODelay(us);
+}
+
+} // namespace
+
+extern "C" unsigned native_legacy_refresh_hz(void)
+{
+    return __atomic_load_n(&gHz, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void nx769j_panel_refresh_start(void)
+{
+    uint32_t target = 120;
+    PE_parse_boot_argn("nx769j-panel-hz", &target, sizeof(target));
+    if (!target) {
+        __atomic_store_n(&gHz, 60, __ATOMIC_RELEASE);
+        return;
+    }
+    if (target != 60 && target != 90 && target != 120) target = 120;
+
+    gDsi = mapWindow(nx769j_panel::kDsiBase, 0x1000);
+    gMdss = mapWindow(nx769j_panel::kMdssBase, 0x84000);
+    if (!gDsi || !gMdss) {
+        OSSafeReleaseNULL(gDsi);
+        OSSafeReleaseNULL(gMdss);
+        __atomic_store_n(&gHz, 60, __ATOMIC_RELEASE);
+        printf("NX769J PANEL refresh target=%u result=map-failed\n", target);
+        return;
+    }
+
+    nx769j_panel::Switcher<decltype(read32), decltype(write32), decltype(delayUs)> switcher{
+        read32, write32, delayUs
+    };
+    const uint32_t measured = switcher.run(target);
+    __atomic_store_n(&gHz, measured ? measured : 60, __ATOMIC_RELEASE);
+    printf("NX769J PANEL refresh target=%u result=%s measured=%u frames=%u packets=%u\n",
+           target, nx769j_panel::name(switcher.result), measured, switcher.frames, switcher.packets);
+
+    OSSafeReleaseNULL(gDsi);
+    OSSafeReleaseNULL(gMdss);
+}

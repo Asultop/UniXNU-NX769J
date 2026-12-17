@@ -121,7 +121,27 @@ Failed:
   return Status;
 }
 
+#include "RecoveryInitrd.h"
+
+STATIC EFI_STATUS EFIAPI RequestRecovery(EFI_HANDLE ImageHandle)
+{
+  UINT64 Midr;
+  __asm__ volatile ("mrs %0, midr_el1" : "=r" (Midr));
+  Midr &= 0xff00fff0ULL;
+  if (CurrentEl() != 4 ||
+      (Midr != 0x4100d800 && Midr != 0x4100d810 && Midr != 0x4100d820))
+    return EFI_UNSUPPORTED;
+  if (!NxRecoveryReason((volatile UINT32 *)(UINTN)0xc400000,
+                        (volatile UINT32 *)(UINTN)0xc42d000,
+                        (volatile UINT32 *)(UINTN)0xc440000,
+                        (volatile UINT32 *)(UINTN)0xc500000)) return EFI_DEVICE_ERROR;
+  return EFI_SUCCESS;
+}
+
 STATIC NX_ANDROID_BOOT_PROTOCOL mAndroid = { BootAndroid };
+STATIC NX_ANDROID_BOOT_PROTOCOL mRequest = { RequestRecovery };
+STATIC EFI_GUID mRecoveryGuid = NX_RECOVERY_BOOT_GUID;
+STATIC EFI_GUID mRamdiskGuid = NX_RECOVERY_RAMDISK_GUID;
 
 EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 **Fat, UINTN *FatBytes)
 {
@@ -138,5 +158,10 @@ EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 
       CompareMem(mInfo->linux_header + 56, "ARM\x64", 4)) return EFI_COMPROMISED_DATA;
   *Fat = Volume;
   *FatBytes = Packed - NX_FAT;
-  return gBS->InstallProtocolInterface(Handle, &mBootGuid, EFI_NATIVE_INTERFACE, &mAndroid);
+  if (NxRecoveryPresent((CONST UINT8 *)(UINTN)mInfo->initrd, mInfo->initrd_size)) {
+    return gBS->InstallMultipleProtocolInterfaces(Handle, &mBootGuid, &mAndroid,
+              &mRamdiskGuid, &mAndroid, NULL);
+  }
+  return gBS->InstallMultipleProtocolInterfaces(Handle, &mBootGuid, &mAndroid,
+            &mRecoveryGuid, &mRequest, NULL);
 }

@@ -105,9 +105,15 @@ gap, the short walk, the coverage and the foreign owner.
 The service that powerd reads does not depend on where the numbers come from.
 `NX769J BATT pub <percent> <millivolts> <milliamps> <external> <status>` fills
 the reading struct with typed values and hands it to
-`Nx769jBatteryReport()`, which creates the `IOPMPowerSource` on first use. A
-capacitor-sized reading typed once is enough to see the status bar, so the
-publisher can be proven on its own and the later work is only the decode.
+`Nx769jBatteryReport()`. Start attaches an `AppleSmartBattery`
+`IOPMPowerSource`, but publication is delayed until the first complete reading.
+Registering the empty object first leaves iOS with a cached 0% status-bar icon.
+The first reading sets `CurrentCapacity`, `MaxCapacity`, `IsCharging`,
+`ExternalConnected`, `ExternalChargeCapable`, voltage, current, `BatteryData`
+and `MaximumCapacityPercent`, then registers the service and sends the status
+change. A typed reading can prove that path before the physical gauge decode is
+complete. It does not prove that the panel shows the requested percentage or
+charging symbol.
 
 `scripts/nx769j-power-gate.py` runs the six checks that do not need the
 handset and prints one line each: the capture report, the bus scan, the decoder,
@@ -135,8 +141,11 @@ NX769J BATT scan: 1 candidate(s) from 4 window(s)
 
 The rule is the one the host scripts already use: the shadow pair in the window
 must agree with the value, and exactly one of the two decoders must land inside
-the 3.0-4.5 V cell window. An absent peripheral answers zeros, and zeros fail
-both decoders, so "no candidate" and "not there" are the same observation — which
+the 3.0-4.5 V cell window. The 0060 result shown above is retained as a
+diagnostic transcript only; the later complete capture found no live pair and
+the default publisher uses PMIC GLINK instead. An absent peripheral answers
+zeros, and zeros fail both decoders, so "no candidate" and "not there" are the
+same observation — which
 is why the milestone verdict separates a scan that ran from a scan that found
 something.
 
@@ -165,7 +174,7 @@ did not:
 
     cdc frames   PASS    1 frame(s), no refusal
     side keys    PARTIAL the boot self test was delivered and nothing was pressed
-    power gauge  PASS    ppid 0060 r a0, sram decoder
+    power gauge  FAIL    ppid 0060 r a0, later full capture found no live pair
     gpu stream   FAIL    lost alignment: [6] word deadbeef: ...
 
 A sweep that covered the bus but ranks nothing is a different verdict from a sweep
@@ -318,13 +327,15 @@ that would have them is not part of the checkout.
 toothless: a capture reporting a different peripheral read as progress even though the
 pair had been identified on this board by a live scan and nothing else.
 
-The milestone now carries the identified pair, ppid 0060 and register a0, and fails a
-capture that reports another one, naming both. That is a regression guard rather than an
-authority: the identification transcript is not in the tree, so if a future capture says
-0034 the honest reading is that the two disagree, not that either is right.
+The older milestone carried ppid 0060 and register a0, but the later complete
+capture recorded all zero at that window and no consistent voltage pair across
+180 mapped peripherals. `docs/official-battery-sources.md` therefore treats
+0060:a0 as a disproved diagnostic candidate, not a live gauge identity. The
+current publisher does not arm it by default.
 
-No stored capture carries the sweep that identified the pair. That is the gap this row
-cannot close on its own - the next boot should keep the sweep, not just the verdict.
+The gap is now explicit: local SPMI voltage is suitable for a supervised sweep
+and decoder exercise only. Live battery capacity and charger state come from
+the authenticated PMIC GLINK `Battmgr` GET path.
 
 **The addresses and the senses come from the UEFI driver.** A capture can confirm a press,
 but it cannot confirm an address: if the sampler reads the wrong peripheral, nothing is
@@ -381,24 +392,37 @@ The PASS reason is selected by name rather than by position, since the section n
 opens with the baseline. The selftest pins both the state and the reason, which is
 what caught the first line being reported as a press.
 
-## The gauge, armed from boot
+## The live battery source, armed from boot
 
-Identification settled the pair on this board: ppid 0060, register a0, the shadow pair
-agreeing and the SRAM rule decoding the read as 78%. That answer was only reachable
-through `NX769J BATT auto 0060 a0`, so a boot with no console traffic left the
-published service at whatever the last typed reading set.
+`Nx769jBatteryBoot()` attaches `AppleSmartBattery` without registering an empty
+service. Mode 2 of `nx769j-batt` starts the worker and waits for one complete,
+fresh PMIC GLINK sample from `Battmgr`. That sample supplies capacity, voltage,
+signed battery current, temperature when present, charge counters, charger
+status, USB type and input limits. Only then does the service register for
+powerd.
 
-`Nx769jBatteryBoot()` closes that. The CDC component calls it, weakly, as soon as it
-has printed its marker: the service starts and the periodic path arms the identified
-pair. A read that finds the SPMI window absent yet counts as a reject and retries on the
-next period, so a boot where the keys component registers later loses one period instead
-of the reading. `NX769J BATT auto off` and `NX769J BATT auto <ppid> <register>` still
-override the pair.
+The AP endpoint is created through the same guarded SMP2P owner used by the
+ADSP transport. `nx769j-smp2p=1` and `nx769j-aop-link=1` establish item 429
+and the AOP channel; the battery adapter consumes the authenticated PMIC GLINK
+FIFO and rings IPCC client 3 signal 0. Every GET cycle rechecks the owner and
+drops a sample on a generation, layout, cursor or lease change.
 
-The first capture after this change is expected to show the arming line with no typed
-command before it, then readings every two seconds. A capture that shows the arming line
-and a growing reject count means the pair is right and the window is not - which is a
-different failure from the pair being wrong.
+The former `NX769J BATT auto 0060 a0` voltage path remains an explicit
+diagnostic override only. It cannot prove charger presence or direction and is
+not used by mode 2. `NX769J BATT pub` remains available for controlled UI
+fixtures. Unchanged battery and adapter fields throttle `updateStatus()` to
+once per 60 seconds; a percentage, external-power, charging, status,
+temperature or 50 mV voltage change notifies immediately.
+
+Each external-power edge also calls the root domain's private AC notification
+with `kIOPMSetACAdaptorConnected` and `kIOPMSetValue`. The explicit notification
+lets the status bar clear on unplug without waiting for an unrelated power
+event.
+
+A qualifying capture must show the ADSP owner publication, `NX769J BATT adsp
+start gen=1`, a growing sample count and matching UI power transitions. A
+reset line names the failed transport step. No zero-capacity service is
+registered from an absent or partial sample.
 
 ## The gauge window
 

@@ -170,7 +170,8 @@ int main()
     // The derived words, checked against the sources they come from.
     const dpu::Expect want = dpu::expect(layout, panel);
     assert(want.sliceWidth == 1116 && want.vigSz == 0x09b0045cu);
-    assert(want.fetchPipes == 0x00010000u && want.intfMask == 0x2u);
+    assert(want.fetchPipes == 0x00010000u && want.flushPipes == 0x00000001u &&
+           want.intfMask == 0x2u);
     assert(want.intfTotal == 0x004282a0u); // 1708 * 2552
 
     // Reference reproduction: the same arithmetic applied to the tablet the gate
@@ -179,6 +180,7 @@ int main()
     const dpu::Expect ref = dpu::expect(layout, tablet);
     assert(ref.sliceWidth == 750 && ref.vigSz == 0x084802eeu); // PadDpuScanout.inc:930
     assert(ref.fetchPipes == 0x000f0000u);                     // PadDpuScanout.inc:921
+    assert(ref.flushPipes == 0x00040007u);                     // PadDpuScanout.inc:7, 1485
     assert(ref.intfMask == 6u);                                // PadDpuScanout.inc:920, named at 1003
     assert(ref.intfTotal == 2356u * 738u);                     // PadDpuScanout.inc:1048
     dpu::Panel slow = tablet;
@@ -288,24 +290,25 @@ int main()
         line("stuck frame counter", dpu::Verdict::FrameStuck, counters);
     }
 
-    // 7. A missing CTL flush bit: the flush word is nonzero but does not carry the
-    //    fetch pipe's bit, so the commit that programs the pipe never landed.
+    // 7. A fetch bitmap bit in CTL_FLUSH is not a pipe latch bit. The words have
+    //    different encodings and must not be conflated.
     {
         Model model = state(layout, panel);
-        model.patch(block(layout, layout.ctl, layout.ctlStride, 0, layout.ctlFlushOff), 1u << 12);
+        model.patch(block(layout, layout.ctl, layout.ctlStride, 0, layout.ctlFlushOff), want.fetchPipes);
         dpu::Counters counters;
         assert(run(layout, panel, model, kFrameDelta, counters) == dpu::Verdict::CtlFlushOther);
-        assert(counters.ctlFlush == (1u << 12) && (counters.ctlFlush & want.fetchPipes) == 0);
-        line("missing ctl flush bit", dpu::Verdict::CtlFlushOther, counters);
+        assert(counters.ctlFlush == want.fetchPipes && (counters.ctlFlush & want.flushPipes) == 0);
+        line("fetch bit in flush", dpu::Verdict::CtlFlushOther, counters);
     }
 
-    // 8. The same word holding the fetch pipe's own bit is a different refusal:
-    //    the commit has not completed yet (PadDpuScanout.inc:922, 1042).
+    // 8. The active VIG latch bit is a different refusal: the commit has not
+    //    completed yet (PadDpuScanout.inc:922, 1042).
     {
         Model model = state(layout, panel);
-        model.patch(block(layout, layout.ctl, layout.ctlStride, 0, layout.ctlFlushOff), 1u << 16);
+        model.patch(block(layout, layout.ctl, layout.ctlStride, 0, layout.ctlFlushOff), want.flushPipes);
         dpu::Counters counters;
         assert(run(layout, panel, model, kFrameDelta, counters) == dpu::Verdict::CtlFlushPipe);
+        assert(counters.ctlFlush == want.flushPipes);
         line("ctl flush pipe bit", dpu::Verdict::CtlFlushPipe, counters);
     }
 
@@ -314,9 +317,9 @@ int main()
         Model model = state(layout, panel);
         dpu::Counters counters;
         const uint64_t flush = block(layout, layout.ctl, layout.ctlStride, 0, layout.ctlFlushOff);
-        auto settle = [&](uint32_t) { model.patch(flush, 1u << 16); };
+        auto settle = [&](uint32_t) { model.patch(flush, want.flushPipes); };
         assert(dpu::qualify(model, settle, layout, panel, kWindowNs, counters) == dpu::Verdict::CtlFlushPipe);
-        assert(counters.ctlFlush == 0 && counters.ctlFlush2 == (1u << 16));
+        assert(counters.ctlFlush == 0 && counters.ctlFlush2 == want.flushPipes);
         line("late ctl flush bit", dpu::Verdict::CtlFlushPipe, counters);
     }
 

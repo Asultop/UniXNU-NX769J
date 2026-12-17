@@ -184,9 +184,16 @@ RamBlock = "build-nx769j-ram-block.py"
 first_lba = 115613440
 last_lba = 124002047
 lba_bytes = 4096
+# 12 GiB of the 32 GiB partition is the writable APFS Data volume. It is the
+# tail of the partition and stays outside the signed root manifest, because the
+# manifest describes read-only windows and Data changes on every boot. The
+# remaining 20 GiB has to hold the OS and SystemOS windows and their block-hash
+# objects; scripts/build-nx769j-root.py refuses a layout that does not fit.
+data_bytes = 12884901888
 windows = [
   { name = "OS", component = "OS" },
   { name = "SystemOS", component = "Cryptex1,SystemOS" },
+  { name = "Data", writable = true },
 ]
 
 # payload.adt.root_match_volume_uuid is read out of the OS window of the built
@@ -311,14 +318,25 @@ kernel_args = [
   "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1", "nx769j-cdc=1",
   "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
   "nx769j-ufs-ro=1", "nx769j-root=1", "native-ufs-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
-  "nx769j-fb=1", "nx769j-epss=1", "nx769j-adsp-ro=1", "nx769j-modem-ro=1", "nx769j-adsp-stage=1", "nx769j-power-ro=1",
+  "nx769j-fb=1", "nx769j-epss=1", "nx769j-adsp-stage=1", "nx769j-power-ro=1",
+  # Publish the authenticated PMIC GLINK battery sample and create the AP
+  # endpoint that carries it. The legacy 0060:a0 voltage window is diagnostic-only.
+  "nx769j-smp2p=1", "nx769j-aop-link=1", "nx769j-batt=2",
   # The 16 GiB desktop keeps both authenticated hash tables in wired memory.
-  "native-vroot-cache=0", "nx769j-kick=1", "nx769j-wallpaper=1", "nx769j-static=1",
-  "nx769j-gpu=11", "sheng-gpu-addon=1", "nx769j-gpu-diag=1",
+  "native-vroot-cache=0", "nx769j-kick=1", "nx769j-wallpaper=1", "nx-data=1",
+  "nx769j-gpu=11", "sheng-gpu-addon=1",
   "validation_disables=0x10040", "owner-staged-apps=1", "owner-dataprotect=1", "offline-key-events=1", "sheng-aks=1", "offline-mobile-graphics-load=1",
   "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1", "vsync=60",
 ]
+
+[payload.runtime]
+# Keep the generic runtime off for this board archive build. The accompanying
+# Unixnu patch removes only this job gate when a runtime cache is assembled.
+enabled = false
+# SpaceAttribution is stock-gated by filesystems:e-apfs. Remove only that job
+# gate in the merged launchd cache; do not publish the APFS Enhanced APFS flag.
+launchd_job_device_tree = ["com.apple.spaceattributiond"]
 
 [payload.adt]
 chip_id = "0x8140"

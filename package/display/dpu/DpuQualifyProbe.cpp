@@ -7,6 +7,8 @@
 
 #include "DpuQualify.h"
 
+extern "C" unsigned native_legacy_refresh_hz(void) __attribute__((weak));
+
 namespace {
 
 struct Region {
@@ -61,15 +63,17 @@ extern "C" void nx769j_dpu_qualify_probe(void)
         IOSleep((nanoseconds + 999999u) / 1000000u);
     };
 
-    const nx769j_dpu::Panel panel{1116, 2480, 1708, 2552, 4464, 0xe3940000ull, 1, 1, 0};
+    const unsigned hz = native_legacy_refresh_hz ? native_legacy_refresh_hz() : 0;
+    const uint32_t hTotal = hz == 120 ? 1226 : 1708;
+    const nx769j_dpu::Panel panel{1116, 2480, hTotal, 2552, 4464, 0xe3940000ull, 1, 1, 0};
     nx769j_dpu::Counters counters{};
     const nx769j_dpu::Verdict verdict = nx769j_dpu::qualify(read, settle, layout, panel, 50000000u, counters);
     printf("NX769J DPU qualify=%s reads=%u ahb=0x%x gdscr=0x%x mdss=0x%x ctl=0x%x/0x%x pipes=0x%x "
-           "vig=0x%x/%x/%x/%x dsi=0x%x intf=%u total=%u frame=%u..%u line=%u..%u delta=%u rate=%u\n",
+           "vig=0x%x/%x/%x/%x dsi=0x%x intf=%u total=%u frame=%u..%u line=%u..%u delta=%u rate=%u mode=%u htotal=%u\n",
            nx769j_dpu::name(verdict), counters.reads, counters.displayAhb, counters.displayCore, counters.mdssId,
            counters.ctlIntf, counters.ctlFlush2, counters.ctlFetch, counters.vigSz, counters.vigSxy, counters.vigAdr,
            counters.vigStr, counters.dsiCtrl, counters.intfEnable, counters.intfTotal, counters.frame[0], counters.frame[1],
-           counters.line[0], counters.line[1], counters.frames, counters.milliHz);
+           counters.line[0], counters.line[1], counters.frames, counters.milliHz, hz, hTotal);
 
     for (Region &region : regions) OSSafeReleaseNULL(region.map);
 }

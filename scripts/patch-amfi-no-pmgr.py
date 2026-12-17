@@ -69,6 +69,9 @@ def main():
             # Zero sites is the state this script leaves behind: the message and the name
             # are present, and the first instruction of the lookup already branches past
             # it. Reporting that as a failed expectation reads like a broken patch.
+            # Write the identical copy so a repeated run still produces its output.
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(data)
             print('%s: the ApplePMGRNub lookup is already skipped' % output_path)
             return 0
         raise SystemExit(f'Expected at most one lookup of the AMFI service name, found {len(sites)}')

@@ -5,6 +5,8 @@
 #include <pexpert/pexpert.h>
 #include "ProxyBus.h"
 #include "../transport/Smp2pBoot.h"
+#include "../transport/GlinkAdapter.h"
+#include "../Nx769jBatteryTransport.h"
 #include <kern/cpu_data.h>
 #include <mach/mach_time.h>
 #include <kern/clock.h>
@@ -43,14 +45,6 @@ struct AopBus {
         __asm__ volatile("dsb sy" ::: "memory");
         ipcc[AopLink::Send / 4] = message;
         __asm__ volatile("dsb sy" ::: "memory");
-    }
-    void writeBox(unsigned at, uint32_t value) const {
-        ram[at / 4] = value;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    void messageKick() {
-        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
-        ring(AopLink::AopQmp);
     }
     void kick() {
         clock_interval_to_deadline(100, kMillisecondScale, &deadline);
@@ -91,6 +85,93 @@ using Q6 = Smp2pBoot<AopBus>;
 // BootGrant transfers this exact owner to UFS, never an inherited item.
 constexpr uint64_t Generation = 1;
 Q6 *binding;
+
+/* One qualified PMIC GLINK GET cycle for AppleSmartBattery. The underlying
+ * AP endpoint remains the single Smp2pBoot owner; this adapter only consumes
+ * its authenticated, empty FIFO after the owner has published item 429. */
+static GlinkAdapter batteryLink;
+static bool batteryBound;
+static bool batteryRefresh;
+static unsigned batteryPolls, batterySamples, batteryRejects;
+
+static bool
+batteryOwns(void *, uint64_t generation)
+{
+    return generation == Generation && binding != nullptr &&
+        binding->recheck(Generation) == Q6::Result::Ok;
+}
+
+static bool
+batteryDoorbell(void *, uint32_t client, uint32_t signal)
+{
+    if (client != 3 || signal != 0 || binding == nullptr || bus.ipcc == nullptr) return false;
+    bus.ring((client << 16) | signal);
+    return true;
+}
+
+static void
+batteryReset(const char *reason)
+{
+    if (batteryBound) batteryLink.disconnect(Generation);
+    batteryBound = false;
+    batteryRefresh = false;
+    if (reason != nullptr)
+        printf("NX769J BATT adsp reset reason=%s polls=%u samples=%u rejects=%u\n",
+            reason, batteryPolls, batterySamples, batteryRejects);
+}
+
+static bool
+batteryTryBind()
+{
+    if (batteryBound) return true;
+    if (binding == nullptr || base == nullptr) return false;
+    GlinkAdapter::Owner owner{base, SmemSize, nullptr, batteryOwns, batteryDoorbell};
+    if (!batteryLink.bind(Generation, owner)) {
+        ++batteryRejects;
+        return false;
+    }
+    batteryBound = true;
+    batteryRefresh = false;
+    printf("NX769J BATT adsp start gen=%llu\n", (unsigned long long) Generation);
+    return true;
+}
+
+extern "C" bool
+nx769j_adsp_battery_sample(void *state, unsigned size, uint64_t nowMs)
+{
+    using namespace nx769j_power;
+    auto *out = static_cast<nx769j_battery_state *>(state);
+    if (out == nullptr || size != sizeof(*out) || binding == nullptr || base == nullptr)
+        return false;
+    if (!batteryTryBind()) return false;
+    if (batteryRefresh && !batteryLink.refresh(Generation)) {
+        batteryReset("refresh");
+        return false;
+    }
+    batteryRefresh = false;
+    for (unsigned i = 0; i != 16; ++i) {
+        Battmgr::Result event;
+        const auto step = batteryLink.service({Generation, nowMs}, event);
+        ++batteryPolls;
+        if (event == Battmgr::Result::Done) {
+            const auto *sample = batteryLink.fresh({Generation, nowMs});
+            if (sample == nullptr || !batteryStateFromSample(*sample, nowMs, *out)) {
+                batteryReset("sample");
+                return false;
+            }
+            ++batterySamples;
+            batteryRefresh = true;
+            return true;
+        }
+        if (step == GlinkAdapter::Step::Reconnect || step == GlinkAdapter::Step::Corrupt ||
+            step == GlinkAdapter::Step::Stale) {
+            batteryReset("step");
+            return false;
+        }
+        if (step != GlinkAdapter::Step::Progress) break;
+    }
+    return false;
+}
 static bool preStart(void *, uint64_t gen, Q6::Action action) {
     return gen == Generation && action == Q6::Action::Prepare &&
            __atomic_load_n(&pairVerified, __ATOMIC_ACQUIRE);
@@ -112,12 +193,6 @@ static bool requestedProxy() {
     return PE_parse_boot_argn("nx769j-adsp-proxy", &opt, sizeof(opt)) && opt == 1 &&
            PE_parse_boot_argn("nx769j-smp2p", &opt, sizeof(opt)) && opt == 1 &&
            PE_parse_boot_argn("nx769j-bcl", &opt, sizeof(opt)) && opt == 1;
-}
-static bool loadMessage(AdspLoadState &load, bool on) {
-    const auto result = load.send(bus, on);
-    printf("NX769J ADSP load on=%u rc=%u phase=%u polls=%u kicks=%u pending=%u\n",
-           unsigned(on), unsigned(result), unsigned(load.phase), load.polls, load.kicks, load.pending);
-    return result == AdspLoadState::Ack;
 }
 static void proxyPass() {
     if (!bound(1)) {
@@ -152,20 +227,15 @@ static void proxyPass() {
         if (rc != AdspRailResult::Ok || rails.held() || !bound(4)) return;
     }
     if (!probePas() || !bound(5)) return;
-    AdspLoadState load{};
-    if (!loadMessage(load, true)) return;
-    if (!bound(6)) return;
-    // A matched on/off transaction does not launch a processor. Only
-    // exercise active votes if the independent EPSS worker grants power.
-    const unsigned clear = nx769j_adsp_power_ready();
-    if (clear) {
-        const auto rc = rails.activate(cx, mx, xo);
-        const auto release = rails.rollback();
-        printf("NX769J ADSP rails rc=%u release=%u held=%u cmds=%u\n",
-               unsigned(rc), unsigned(release), unsigned(rails.held()), rsc.triggers);
-        if (rails.held() || release != AdspRailResult::Ok) return;
-    } else printf("NX769J ADSP rails deferred supply=0\n");
-    if (bound(7) && loadMessage(load, false)) bound(8);
+    // RAM51 reported zero throughout a completed ARC raise and withdrawal.
+    // Do not infer the previous votes or send load_state on this evidence.
+    AdspRails<RailBus>::TouchCheck control{};
+    const auto rc = rails.touchControl(control);
+    printf("NX769J ADSP L14B rc=%u complete=%u raw=%x,%x,%x match=%x held=%u wait=0\n",
+           unsigned(rc), control.completed, control.raw[0], control.raw[1], control.raw[2],
+           control.matches, unsigned(rails.held()));
+    printf("NX769J ADSP rails inhibited=arc-unverified load=0 submitted=0\n");
+    if (!rails.held()) bound(8);
 }
 } // namespace
 
@@ -288,7 +358,13 @@ extern "C" void nx769j_adsp_survey(void) {
         const auto rcMaster = owner.prepare(Generation, {nullptr, preStart, nowMs,
             [](void *, unsigned ms) { IOSleep(ms); }, nullptr});
         published = rcMaster == Q6::Result::Ok && owner.notified;
-        if (published) binding = &owner;
+        if (published) {
+            binding = &owner;
+            // Bind before the peer can raise Ready. The adapter refuses an
+            // inherited ready edge by design, so waiting for the battery worker
+            // would turn a successful publication into a permanent reject.
+            batteryTryBind();
+        }
         printf("NX769J ADSP master rc=%u lock=%x,%x,%x bell=%u expected=0x%x\n",
                unsigned(rcMaster), owner.before, owner.claim, owner.after, unsigned(owner.notified), owner.Offset);
         return;

@@ -90,7 +90,7 @@ def selftest():
     assert fragment['gpu stream'] == 'PASS' and fragment['gpu Vulkan'] == 'PARTIAL', fragment
     rows = rows_of(CAPTURE + probe)
     # Console text alone proves neither a binary frame nor compositor presentation.
-    partial = {'cdc frames', 'gpu system compositor'}
+    partial = {'cdc frames', 'gpu system compositor', 'side keys'}
     assert partial <= rows.keys()
     for name, state in rows.items():
         assert state == ('PARTIAL' if name in partial else 'PASS'), (name, state, rows)
@@ -99,7 +99,7 @@ def selftest():
     refused = CAPTURE.replace("pwrup list: 17 registers", "cp init: refused e00002bc")
     rows = rows_of(refused)
     assert rows["gpu stream"] == "FAIL", rows
-    assert rows["cdc frames"] == "PARTIAL" and rows["side keys"] == "PASS", rows
+    assert rows["cdc frames"] == "PARTIAL" and rows["side keys"] == "PARTIAL", rows
     assert rows["power gauge"] == "PASS", rows
 
     # A short power-up list has to fail on its own milestone, not on the stream.

@@ -29,8 +29,13 @@ class MetalReplayTests(unittest.TestCase):
         self.assertFalse(MODULE.analyze(report)['system_gpu_verified'])
         report += ('[ 10.0]: NX769J GPU jobs backboardd submit 1 last 61/3 retire 1 last 61/3 drop 0 last 0/0\n'
                    '[ 20.0]: NX769J GPU jobs backboardd submit 2 last 61/4 retire 2 last 61/4 drop 0 last 0/0\n'
-                   '[ 45.0]: NX769J GPU jobs backboardd submit 3 last 61/5 retire 3 last 61/5 drop 0 last 0/0\n')
-        self.assertTrue(MODULE.analyze(report)['system_gpu_verified'])
+                   '[ 45.0]: NX769J GPU jobs backboardd submit 3 last 61/5 retire 3 last 61/5 drop 0 last 0/0\n'
+                   '[ 45.0]: NX769J GPU jobs Poster submit 2 last 70/6 retire 1 last 70/5 drop 1 last 70/6\n'
+                   '[ 45.0]: NX769J GPU jobs unknown submit 4 last 80/7 retire 1 last 80/4 drop 3 last 80/7\n')
+        analyzed = MODULE.analyze(report)
+        self.assertTrue(analyzed['system_gpu_verified'])
+        self.assertEqual(analyzed['gpu_jobs']['Poster']['submitted'], 2)
+        self.assertEqual(analyzed['gpu_jobs']['unknown']['dropped'], 3)
         self.assertFalse(MODULE.analyze(report.replace('[ 45.0]', '[ 25.0]'))['system_gpu_verified'])
         self.assertTrue(MODULE.analyze(report.replace('timeouts 0', 'timeouts 7'))['system_gpu_verified'])
         for bad in (report.replace('expired 0', 'expired 1'),
