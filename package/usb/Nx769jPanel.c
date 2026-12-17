@@ -9,6 +9,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "Nx769jEarlyConsole.h"
+#include "Nx769jCdcWatchdog.h"
 #include "Nx769jBootLog.h"
 #include "../cpu/ObserverSmp.h"
 
@@ -144,10 +145,28 @@ static int flag(const char *arg)
     return PE_parse_boot_argn(arg, &value, sizeof(value)) && value == 1;
 }
 
+/* The SMP sampler is the sole writer. CPU1 reads this cache line with the
+ * MMU off, even when DWC3 has no host. A thermal trip stays latched. */
+static unsigned kernel_watchdog;
+void nx769j_kernel_heartbeat(unsigned trip);
+void nx769j_kernel_heartbeat(unsigned trip)
+{
+    if (!kernel_watchdog) return;
+    uint32_t *beat = &nx769j_cdc_mailbox.heartbeat;
+    if (*beat == NX_WD_TRIP) return;
+    uint32_t next = *beat + 1;
+    if (next == NX_WD_TRIP) next = 1;
+    *beat = trip ? NX_WD_TRIP : next;
+    __asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(beat) : "memory");
+    if (trip || next == 1 || next % 100 == 0)
+        printf("NX769J WD kernel beat=%u trip=%u limit_dC=850\n", *beat, trip);
+}
+
 // Keep policy sampling independent of boot text painting and GOP ownership.
 static void smp_worker(void *unused, wait_result_t result)
 {
     unsigned control = flag("nx769j-epss") && !flag("nx769j-opp-ro");
+    kernel_watchdog = control && flag("nx769j-kick");
     unsigned interval = control ? 50 : 250;
     unsigned next = 1000;
     unsigned elapsed = 0;

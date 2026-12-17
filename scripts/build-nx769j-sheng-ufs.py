@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Build ShengUfs for the NX769J dedicated GPT root partition."""
+"""Build ShengUfs for the NX769J 24A446 verified source runtime."""
 import argparse
 import hashlib
 import json
 import os
 import runpy
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,66 +13,102 @@ from pathlib import Path
 TREE = Path(__file__).resolve().parents[1]
 
 
-def stage_layout(source, work):
+# ShengUfs 8f7ea0f, resolved by the format-2 catalog. NativeUfs.cpp and all
+# Root*.h are staged from this exact snapshot; the other headers are checked
+# and read from the locked source checkout. The only edits are the board GPT
+# selector and geometry, plus the wired scratch allocation rewrite below.
+SHENGUFS_INPUTS = {
+    'NativeUfs.cpp': '67115dd4d1526138f042844ac1659758091bfde40fd36d92e6518030f34173f6',
+    'GccUfs.h': '1ef7030533184ecb7efebb8ad3a6fa8e155a8b5b9eea19a6a2af758027d483c3',
+    'CompletionWait.h': 'd676a7f442f377712326b752489658364dbc4dc9f2e6f2360fac79ce8b7829bb',
+    'SmmuTakeover.h': '54868bf0745ee6093627e73ba8cec9ac3c574446955c359463507d0f122f90a8',
+    'TransferPoll.h': '742df51cdce6d06df6bf93294176f01305c9d1359c8ffdfb99daff7b76a1ece3',
+    'RootCommands.h': 'b472cde44b80c389a176cc80b4675f6d553bfaf39f7d4987bae19ba1c0144b2e',
+    'RootDiagnostics.h': '0ad96da909e87d161b17694e32768a9d84500da96f975dcc6913535c413fde29',
+    'RootLayout.h': 'a188e7886917d5b8e02f6e7dbab648f5b6ca798584557f1216f5abfcdde67ea9',
+    'RootPublication.h': '3c289b44f4d7c082b3f214eda2d4225f53860dd007f4a89402bdc910f268aeda',
+    'RootQueue.h': 'b211e1291532e520766567d6bf1b31853c0a0edadc4e8dedc88cf5844f189fcd',
+    'RootTransportLayout.h': '5f52df07f7db0c47feccd9234ddc2cfad0057c3ce54cc4e2746a01fb05f44d5c',
+    'RootWindowRead.h': 'e8d98556290cf540204227f863b043eb09996bb87d38e1d6894b83b351c8d112',
+    'VerifiedTableCache.h': '32a81773eb0a2d20d290e7c9abb8042b41784f9aa8044f3b748d0e339c39c0d8',
+}
+STAGED = ('NativeUfs.cpp', 'RootCommands.h', 'RootDiagnostics.h', 'RootLayout.h', 'RootPublication.h',
+          'RootQueue.h', 'RootTransportLayout.h', 'RootWindowRead.h')
+
+
+def rewrite_layout(layout):
     # The lock and catalog revisions share this exact GPT selector. Keep the
     # component's CRC, overlap, duplicate-name and manifest checks intact.
-    layout = (source / 'RootLayout.h').read_text()
     selector = 'static const char wanted[] = "userdata";'
     if layout.count(selector) != 1:
         raise ValueError('Unrecognized ShengUfs GPT selector in RootLayout.h')
     layout = layout.replace(selector, 'static const char wanted[] = "unixnu";')
     for message in ('duplicate userdata partition', 'no userdata partition', 'userdata first block read'):
         layout = layout.replace(message, message.replace('userdata', 'unixnu'))
-    (work / 'RootLayout.h').write_text(layout)
-
-
-def stage_source(source, work):
-    stage_layout(source, work)
-    implementation = source / 'NativeUfs.cpp'
-    if implementation.read_text().count('#include "RootLayout.h"') != 1:
-        raise ValueError('ShengUfs no longer includes the expected GPT parser')
-    return Path(shutil.copyfile(implementation, work / implementation.name))
-
-
-# ShengUfs 8f7ea0f, resolved by the format-2 catalog. The command split and
-# the scope of the SMMU writes need review when these headers change.
-PROBE_HEADERS = ('GccUfs.h', 'RootCommands.h', 'RootDiagnostics.h', 'RootLayout.h',
-                 'RootQueue.h', 'RootTransportLayout.h', 'SmmuTakeover.h', 'TransferPoll.h')
-PROBE_SHA256 = 'b4bdfcf6973e8a1f6bf94f3d4223533175a38f8e1c1d3b1a44b557650e484b00'
-
-
-def stage_probe(source, work):
-    headers = {name: (source / name).read_text(encoding='utf-8') for name in PROBE_HEADERS}
-    if hashlib.sha256(''.join(headers.values()).encode()).hexdigest() != PROBE_SHA256:
-        raise ValueError('Review the changed ShengUfs transport before probing the handset')
-    # Keep only single-slot NOP, read query and SCSI. Enforce the board's
-    # allowlist at the common submission point before touching the doorbell.
-    commands = headers['RootCommands.h'].split('// ---- Command slots ', 1)[0]
-    commands = commands.replace('  *ocs = 15;', '''  *ocs = 15;
-  if (prds || buffer || slot.index || !nxUfsPermitted (slot.ucd, direction, dataBytes))
-    return kIOReturnBadArgument;''')
-    if commands.count('nxUfsPermitted') != 1 or 'static IOReturn hostWrite4k' in commands:
-        raise ValueError('Invalid read-only ShengUfs command subset')
-    headers['RootCommands.h'] = commands
-    for name, text in headers.items():
-        (work / name).write_text(text)
-    stage_layout(work, work)
-    layout = work / 'RootLayout.h'
+    # Board GPT has a single 4 KiB entry array: 32 entries at LBA 2.
+    geometry = 'entriesLba < 2 || entriesLba > 64 || !count || count > 128'
+    if layout.count(geometry) != 1:
+        raise ValueError('Unrecognized ShengUfs GPT geometry check in RootLayout.h')
+    layout = layout.replace(geometry, 'entriesLba != 2 || count != 32')
     marker = '  gRootDiagnostic.first = layout->userdataFirst;'
-    # Only one GPT sector or manifest block is read at a time. The shared
-    # 128 KiB scratch array would overlap retained kext data in D94AP.
-    text = layout.read_text().replace('gScratch[kDataMax]', 'gScratch[4096]')
-    # Reject multi-sector entry arrays before handing the parser its 4 KiB buffer.
-    text = text.replace('entriesLba < 2 || entriesLba > 64 || !count || count > 128',
-                        'entriesLba != 2 || count != 32')
-    if text.count(marker) != 1:
+    if layout.count(marker) != 1:
         raise ValueError('Unrecognized layout read boundary')
-    layout.write_text(text.replace(marker, """  if (layout->userdataFirst != kNxFirst || layout->userdataLast != kNxLast ||
-      backup != kNxLastLba || entriesLba != 2 || count != 32) {
+    return layout.replace(marker, """  // NX769J unixnu partition: board GPT first/last/backup LBA.
+  if (layout->userdataFirst != 115613440ULL || layout->userdataLast != 124002047ULL ||
+      backup != 124002303ULL || entriesLba != 2 || count != 32) {
     *why = "unexpected unixnu geometry";
     return false;
   }
-""" + marker))
+""" + marker)
+
+
+def rewrite_scratch_layout(layout):
+    # The 128 KiB scratch buffer is a wired kernel allocation, not BSS. The
+    # D94AP prelink keeps native __DATA in the original kernel window, and the
+    # static array pushed it 64 KiB into a retained kext segment.
+    old = 'static uint8_t gScratch[kDataMax];'
+    if layout.count(old) != 1:
+        raise ValueError('Unrecognized ShengUfs scratch buffer in RootLayout.h')
+    layout = layout.replace(old, '''#ifdef NX_UFS_LAYOUT
+static uint8_t gScratch[kDataMax];
+static bool rootScratchAlloc (void) { return true; }
+#else
+static uint8_t *gScratch;
+static bool rootScratchAlloc (void)
+{
+  if (!gScratch) gScratch = static_cast<uint8_t *> (IOMallocData (kDataMax));
+  return gScratch != nullptr;
+}
+#endif''')
+    find = 'static bool findRootLayout (RootLayout *layout, const char **why)\n{\n'
+    if layout.count(find) != 1:
+        raise ValueError('Unrecognized ShengUfs findRootLayout in RootLayout.h')
+    return layout.replace(find, find + '  if (!rootScratchAlloc ()) {\n    *why = "scratch allocation";\n    return false;\n  }\n')
+
+
+def rewrite_scratch_native(text):
+    read = 'static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableBytes)\n{\n'
+    if text.count(read) != 1:
+        raise ValueError('Unrecognized ShengUfs readPolicyTable in NativeUfs.cpp')
+    text = text.replace(read, read + '  if (!rootScratchAlloc ()) return false;\n')
+    digest = '  uint8_t digest[32];\n  if (!hashPolicyTable (lba, hashBytes, gScratch, pageHashes, nullptr, digest)) return false;'
+    if text.count(digest) != 1:
+        raise ValueError('Unrecognized ShengUfs policy table read in NativeUfs.cpp')
+    return text.replace(digest, '  if (!rootScratchAlloc ()) return false;\n' + digest)
+
+
+def stage_source(source, work):
+    inputs = {name: (source / name).read_text(encoding='utf-8') for name in SHENGUFS_INPUTS}
+    for name, digest in SHENGUFS_INPUTS.items():
+        if hashlib.sha256(inputs[name].encode()).hexdigest() != digest:
+            raise ValueError('Review changed ShengUfs ' + name)
+    if inputs['NativeUfs.cpp'].count('#include "RootLayout.h"') != 1:
+        raise ValueError('ShengUfs no longer includes the expected GPT parser')
+    inputs['RootLayout.h'] = rewrite_scratch_layout(rewrite_layout(inputs['RootLayout.h']))
+    inputs['NativeUfs.cpp'] = rewrite_scratch_native(inputs['NativeUfs.cpp'])
+    for name in STAGED:
+        (work / name).write_text(inputs[name], encoding='utf-8')
+    return work / 'NativeUfs.cpp'
 
 
 # RamBlock 00a6e5d has optional weak store imports. arm64e.kernel resolves
@@ -91,6 +126,9 @@ def stage_ram(source, work):
         if hashlib.sha256(inputs[name].encode()).hexdigest() != digest:
             raise ValueError('Review changed RamBlock ' + name)
     text = inputs['NativeRamBlock.cpp']
+    text = text.replace('#include <IOKit/storage/IOBlockStorageDevice.h>',
+                        '#include <IOKit/storage/IOBlockStorageDevice.h>\n'
+                        '#include <IOKit/storage/IOStorageProtocolCharacteristics.h>')
 
     def replace_between(start, end, replacement=''):
         nonlocal text
@@ -117,7 +155,8 @@ def stage_ram(source, work):
     text = text.replace(' || (!packedInput && (bytes & 4095))', '')
     replace_between('  if (!memory || !(gate', '  memcpy(native_ram_block_seed_sha256', """  if (!memory || !(gate = IOLockAlloc())) return false;
   uint64_t logical = 0;
-  if (!ramPackedLayout(memory, bytes, &logical) || logical > (2ULL << 30)) return false;
+  if (!ramPackedLayout(memory, bytes, &logical) ||
+      (logical > (2ULL << 30) && logical != (4ULL << 30))) return false;
   struct ImportOps { uint8_t *allocate() { return static_cast<uint8_t *>(IOMallocZero(4096)); } } ops;
   sparse.bytes = logical;
   sparse.pages = static_cast<uint8_t **>(IOMallocZero((logical / 4096) * sizeof(uint8_t *)));
@@ -131,8 +170,22 @@ def stage_ram(source, work):
     SHA256_Update(&context, sparse.pages[i] ? sparse.pages[i] : zero, 4096);
   SHA256_Final(seedHash, &context);
 """)
-    replace_between('  native_ram_block_sparse=', '  OSDictionary *characteristics',
-                    '  native_ram_block_sparse = 1;\n  native_ram_block_resident_bytes = sparse.resident;\n')
+    replace_between('  native_ram_block_sparse=', '  OSDictionary *characteristics', """
+  native_ram_block_sparse = 1;
+  native_ram_block_resident_bytes = sparse.resident;
+  // Match the internal virtual storage identity of the verified system volumes.
+  OSDictionary *protocol = OSDictionary::withCapacity(2);
+  OSString *location = OSString::withCString(kIOPropertyInternalKey);
+  OSString *kind = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+  bool identified = protocol && location && kind &&
+      protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location) &&
+      protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, kind) &&
+      setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
+  OSSafeReleaseNULL(kind);
+  OSSafeReleaseNULL(location);
+  OSSafeReleaseNULL(protocol);
+  if (!identified) return false;
+""")
     replace_between('  if (direct) {', '    struct Operations {', '  uint64_t actual; bool noMemory = false;\n  {\n')
     replace_between('    if(!direct && write', '    if(write)__atomic_fetch_add')
     replace_between('    native_ram_block_resident_bytes=isBig', '  IOReturn status = actual',
@@ -190,7 +243,8 @@ def root_inputs(directory, env):
         raise ValueError('Invalid root manifest or duplicate identity')
     def array(data):
         return '{' + ','.join(map(str, data)) + '}'
-    return ('static const uint8_t nxRootManifest[32] = ' + array(manifest) + ';\n'
+    return ('#pragma once\n'
+            'static const uint8_t nxRootManifest[32] = ' + array(manifest) + ';\n'
             'static const uint8_t nxRootUuid[2][16] = {' + ','.join(array(u.bytes) for u in identities) + '};\n'
             'static const char *const nxRootUuidString[2] = {' +
             ','.join(json.dumps(str(u).upper()) for u in identities) + '};\n')
@@ -203,12 +257,6 @@ def build_media(tree, source, work, cpp, recipe, policies):
     crypto = runpy.run_path(str(tree / 'scripts/build-verified-root.py'))
     storage = tree / 'refer/IOStorageFamily'
     headers['prepare'](storage, '7edb88fbae296fb7c8ce2f64e115e116e566d51c', work / 'headers')
-    for name, digest in [('RootWindowRead.h', 'e8d98556290cf540204227f863b043eb09996bb87d38e1d6894b83b351c8d112'),
-                         ('RootPublication.h', '3c289b44f4d7c082b3f214eda2d4225f53860dd007f4a89402bdc910f268aeda')]:
-        body = (source / name).read_text()
-        if hashlib.sha256(body.encode()).hexdigest() != digest:
-            raise ValueError(f'Review changed ShengUfs {name}')
-        (work / name).write_text(body)
     (work / 'NxRootIdentity.h').write_text(root_inputs(policies, os.environ))
     code, count = crypto['policy_source'](policies)
     if count != 2:
@@ -229,11 +277,14 @@ OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
 OSDefineOperatorMethods(IOBlockStorageDevice)
 '''))
     kit = tree / 'kits/VerifiedRoot'
-    includes = ['-iquote', str(work), '-I', str(work / 'headers/include'), '-I', str(kit / 'include'),
-                '-I', str(tree / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk')]
+    adapter = tree / 'kits/nx769j/storage/Nx769jSourceStorage.cpp'
+    includes = ['-iquote', str(work), '-iquote', str(source), '-I', str(work / 'headers/include'),
+                '-I', str(kit / 'include'), '-I', str(tree / 'drivers/VirtioMmioBlock'),
+                '-I', str(tree / '.cache/xnu-work/osfmk')]
     c_record = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
     c = json.loads(c_record.read_text().strip().rstrip(','))
-    flags = ['-DNX769J_VERIFIED_ROOT=1']
+    flags = ['-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1',
+             '-DNATIVE_UFS_SOURCE_API=1']
     late_sources = [base, cpp]
     firmware = []
     if os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1':
@@ -245,7 +296,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         flags.append('-DNX769J_RAM_DATA=1')
         firmware.append(tree / 'kits/nx769j/battery/adsp/FatVolume.c')
     objects = []
-    for src in (*late_sources, *firmware, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
+    for src in (*late_sources, adapter, *firmware, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
         record = c if src.suffix == '.c' else recipe
         obj = work / (src.stem + '.o')
         cmd = build['compile_command'](record, src, obj, includes, flags)
@@ -277,37 +328,32 @@ def main():
     tree = args.tree.resolve()
     sys.path.insert(0, str(tree / 'scripts'))
     from kernel_target import ARCH, check_object
-    probe = ARCH == 'arm64e'
-    if probe and os.environ.get('UNIXNU_IPSW_BUILD') != '24A446':
-        raise SystemExit('The arm64e UFS probe requires the 24A446 target')
+    arm64e = ARCH == 'arm64e'
+    if arm64e and os.environ.get('UNIXNU_IPSW_BUILD') != '24A446':
+        raise SystemExit('The arm64e ShengUfs source runtime requires the 24A446 target')
     compile_command = runpy.run_path(str(tree / 'scripts/build-nx769j-probes.py'))['compile_command']
     record = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
     recipe = json.loads(record.read_text().strip().rstrip(','))
     source = tree / 'drivers/ShengUfs'
     device = Path(os.environ.get('UNIXNU_DEVICE', tree))
     policies = device / '.cache/verified-root/policies/ios-27.0.1-24A446'
-    media = probe and (os.environ.get('XNU_SOURCE_STORAGE') == '1' or os.environ.get('NX769J_VERIFIED_ROOT') == '1')
+    media = arm64e and os.environ.get('XNU_SOURCE_STORAGE') == '1'
     archive = args.output or tree / 'build/sheng-ufs/libShengUfs.a'
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
         work = Path(temp).resolve()
-        if probe:
-            stage_probe(source, work)
-            cpp = tree / 'kits/nx769j/storage/Nx769jUfsProbe.cpp'
-        else:
-            cpp = stage_source(source, work)
+        cpp = stage_source(source, work)
         if media:
             objects = build_media(tree, source, work, cpp, recipe, policies)
         else:
             obj = work / 'NativeUfs.o'
             command = compile_command(recipe, obj, cpp)
             command.append('-mgeneral-regs-only')
-            if probe:
-                command += ['-iquote', str(work)]
-            else:
-                command += ['-iquote', str(source), '-I', str(tree / 'build/storage-abi/include'),
-                            '-I', str(tree / 'kits/VerifiedRoot/include'), '-I', str(tree / 'drivers/VirtioMmioBlock'),
-                            '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1']
+            command += ['-iquote', str(work), '-iquote', str(source),
+                        '-I', str(tree / 'build/storage-abi/include'),
+                        '-I', str(tree / 'kits/VerifiedRoot/include'),
+                        '-I', str(tree / 'drivers/VirtioMmioBlock'),
+                        '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1']
             subprocess.run(command, cwd=recipe['directory'], check=True)
             check_object(obj.read_bytes(), 'NativeUfs')
             objects = [obj]

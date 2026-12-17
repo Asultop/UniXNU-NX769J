@@ -248,14 +248,14 @@ def check_adt(blob, profile, spec, has_addon, has_data=False):
     return root
 
 
-def startup_adt(blob, profile, spec):
+def startup_adt(blob, profile, spec, *, has_addon=False):
     """Provide a local startup identity for MobileGestalt, not a Wi-Fi driver.
 
     As in giulia and houji, add a single six-byte property to the development
     RAM image only. Never replace a supplied address. Preserve the original
     flags, padding and order of every property, including the random seed.
     """
-    tree = check_adt(blob, profile, spec, False, True)
+    tree = check_adt(blob, profile, spec, has_addon, True)
     chosen = next(n for n in tree['children'] if n['name'] == 'chosen')
     key = 'mac-address-wifi0'
     if key in chosen['props']:
@@ -284,8 +284,27 @@ def startup_adt(blob, profile, spec):
     prop = struct.pack('<32sI6s2x', key.encode(), 6, addr)
     changed = (blob[:start] + struct.pack('<I', len(chosen['props']) + 1) + blob[start+4:at] + prop + blob[at:])
     chosen['props'][key] = bytes(addr)
-    require(check_adt(changed, profile, spec, False, True) == tree, 'Unexpected startup ADT changes')
+    require(check_adt(changed, profile, spec, has_addon, True) == tree, 'Unexpected startup ADT changes')
     return changed
+
+
+def check_ufs_handoff(root):
+    """Check the D94AP UFS route before handing the ADT to XNU."""
+    buses = [node for node in root['children'] if node['name'] == 'arm-io']
+    require(len(buses) == 1, 'Expected one arm-io bus for UFS')
+    children = buses[0]['children']
+    hosts = [node['props'] for node in children if node['name'] == 'ufshc']
+    providers = [node['props'] for node in children if node['name'] == 'apps-smmu']
+    require(len(hosts) == len(providers) == 1, 'Expected one UFS host and one apps SMMU')
+    host, smmu = hosts[0], providers[0]
+    # IODTGetICellCounts dereferences the parent found by AAPL,phandle.
+    # The format 2 exporter emits phandle. ArmCpu attaches INTID 297 itself.
+    require('interrupts' not in host and 'interrupt-parent' not in host,
+            'UFS completion belongs to ArmCpu. Keep interrupts-extended in the FDT')
+    handle = smmu.get('phandle', b'')
+    require(len(handle) == 4 and any(handle) and smmu.get('#iommu-cells') == struct.pack('<I', 2)
+            and host.get('iommus') == handle + struct.pack('<II', 0x60, 0),
+            'Unexpected UFS apps-SMMU stream')
 
 
 def check_gop_display(root, record, arguments):
@@ -408,8 +427,34 @@ def check_gpu_handoff(blob):
             'Unexpected NX769J KGSL chip ID')
 
 
+def check_desktop_services(kernel, arguments):
+    def values(name):
+        return [a for a in arguments if a.partition('=')[0] == name]
+    if values('nx769j-static'):
+        require(values('nx769j-static') == ['nx769j-static=1'] and
+                b'NX769J IOKit static drivers root_busy=' in kernel and b'NX769J media pass=' in kernel,
+                'Static matching needs the paired registry and media observers')
+    if values('nx769j-power-ro'):
+        required = ('nx769j-power-ro', 'nx769j-kick', 'nx769j-epss', 'nx769j-keys',
+                    'nx769j-cdc-early', 'nx769j-cdc-wd', 'nx769j-ufs-ro', 'native-ufs-root')
+        require(all(values(name) == [name + '=1'] for name in required) and
+                not any(values(name) for name in ('nx769j-qbg-ro', 'nx769j-scpq-ro')) and
+                all(marker in kernel for marker in (b'nx769j-power-ro\0', b'NX769J QBG n=',
+                                                    b'NX769J SCPQ routes', b'NX769J SCPQ n=',
+                                                    b'NX769J SCPQ input n=', b'NX769J SCPQ usbin n=')),
+                'Desktop power survey needs paired read-only charger and gauge observers')
+
+
 def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
+    check_desktop_services(kernel, arguments)
+    kick = [a for a in arguments if a.partition('=')[0] == 'nx769j-kick']
+    if kick:
+        require(kick == ['nx769j-kick=1'] and 'nx769j-cdc-early=1' in arguments
+                and 'nx769j-epss=1' in arguments and 'nx769j-fb=1' in arguments
+                and b'NX769J WD owner=XNU' in loader and b'nx769j-kick=1\0' in loader
+                and b'NX769J WD kernel beat=' in kernel and b'limit_dC=850' in kernel,
+                'Kernel watchdog requires its paired observer and the D94AP thermal sampler')
     probe = [a for a in arguments if a.partition('=')[0] == 'nx769j-opp-ro']
     control = [a for a in arguments if a.partition('=')[0] == 'nx769j-epss']
     survey = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-ro']
@@ -488,7 +533,7 @@ def check_early_console(kernel, loader, arguments, root=None):
                                                      b'NX769J ADSP qmp blocked')),
                 'AOP channel requires the verified ADSP stage and the bounded channel owner')
     if stage:
-        require(stage == ['nx769j-adsp-stage=1'] and split == ['nx769j-split-ro=1'] and
+        require(stage == ['nx769j-adsp-stage=1'] and split in ([], ['nx769j-split-ro=1']) and
                 all(marker in kernel for marker in (b'nx769j-adsp-stage\0', b'NX769J ADSP stage alloc=',
                                                      b'NX769J ADSP proxy ', b'NX769J ADSP aoss ')),
                 'ADSP staging requires split verification and the read-only power survey')
@@ -609,9 +654,12 @@ def check_ram_data(blob, kernel, arguments):
                 'RAM Data requires exactly one ' + arg)
     require(len(blob) >= 32, 'Short DBRDISK1 header')
     magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', blob)
-    require((magic, version, page) == (b'DBRDISK1', 1, 4096) and 0 < logical <= 2 << 30 and
+    require((magic, version, page) == (b'DBRDISK1', 1, 4096) and 0 < logical <= 4 << 30 and
             logical % page == 0 and 0 < count <= 65536 and 32 + count * 16 <= len(blob),
-            'Expected a packed Data volume up to 2 GiB')
+            'Expected a packed Data volume up to 4 GiB')
+    if logical > 2 << 30:
+        require(logical == 4 << 30 and b'NX769J RAM Data max_gib=4' in kernel,
+                '4 GiB Data requires matching sparse RamBlock support')
     cursor = 32 + count * 16
     end = 0
     identities = set()
@@ -684,8 +732,8 @@ def large_fat(args, dest, loader):
         adt_path = prefix + '.adt'
         blob = volume.readbytes(adt_path)
         require(hashlib.sha256(blob).hexdigest() == pins[adt_path], 'Unexpected source ADT digest')
-        if has_data and not report['gpu_addon_sha256'] and 'owner-staged-apps=1' in spec['kernel_args']:
-            updated = startup_adt(blob, profile, spec)
+        if has_data and 'owner-staged-apps=1' in spec['kernel_args']:
+            updated = startup_adt(blob, profile, spec, has_addon=bool(report['gpu_addon_sha256']))
             if updated != blob:
                 volume.remove(adt_path)
                 volume.writebytes(adt_path, updated)
@@ -710,6 +758,8 @@ def large_fat(args, dest, loader):
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])
             require(b'NX769J RAM events status=' in kernel, 'Missing D94AP RAM notification provider')
             check_gop_display(root, record, spec['kernel_args'])
+        if 'native-ufs-root=1' in spec['kernel_args']:
+            check_ufs_handoff(root)
         # Replace the generic reset and shutdown actions on the packaged copy.
         config = tomllib.loads(volume.readtext(menu))
         first = config['entry'][0]

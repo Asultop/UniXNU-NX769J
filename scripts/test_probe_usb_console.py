@@ -62,6 +62,23 @@ class HeartbeatTest(unittest.TestCase):
 
 
 class BootProgressTest(unittest.TestCase):
+    def test_kernel_feed_preserves_handoff_and_filters_interleaved_copies(self):
+        messages = []
+        stream = ObserverText(messages.append)
+        owner = b'NX769J WD owner=XNU'
+        sample = b'NX769J WD kernel beat=100 trip=0 limit_dC=850'
+        io = b'NX769J UFS direct=10 staged=0 busy=0 win=8/1M/0ms vtc=0/123968'
+        rows = (owner, b'DARWINBOOT: kernel va 0xABCD', b'video base 0x1234', b'args -v',
+                b'[   11.325600]: ' + sample, sample, io, b'[   11.325601]: ' + io,
+                sample[:-9], b'NX769J UFS direct=8 staged=0 busy=0 [other cpu]', owner)
+        for byte in BOOT_LEASE + b'\r\n'.join(rows) + b'\r\n':
+            stream.console(bytes([byte]))
+        self.assertTrue(stream.progress.kernel_watchdog)
+        self.assertEqual(messages, ['DarwinBoot: ' + owner.decode(), 'DarwinBoot: kernel va 0xABCD',
+                                    'DarwinBoot: video base 0x1234', 'XNU: ' + sample.decode(),
+                                    'XNU: ' + io.decode()])
+        self.assertIsNone(stream.progress.last)
+
     def test_handoff_registers_are_visible_without_counting_as_kernel_progress(self):
         fields = ['kernel va 0xFFFFFFF007004000 pa 0x8C0004000 entry pa 0x8C3D85488 args pa 0x8C5958000 window 0x80000000',
                   'video base 0xE3940000 1116x2480 row 4464 bytes 32 bpp',

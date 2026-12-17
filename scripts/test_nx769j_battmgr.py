@@ -19,6 +19,17 @@ class BattmgrTests(unittest.TestCase):
                             '-fno-rtti', str(source), '-o', str(binary)], check=True)
             subprocess.run([binary], check=True, timeout=5)
 
+    def test_battery_interface(self):
+        cc = shutil.which('cc') or shutil.which('clang') or shutil.which('gcc')
+        if not cc:
+            self.skipTest('C compiler required')
+        source = Path(__file__).resolve().parents[1] / 'package/battery/tests/BatteryInterface.c'
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / 'battery-interface.exe'
+            subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)],
+                           check=True)
+            subprocess.run([binary], check=True, timeout=5)
+
 
 if __name__ == '__main__':
     unittest.main()

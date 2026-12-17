@@ -98,26 +98,36 @@ struct Peer {
     }
 };
 
+static const struct { uint8_t op, id; int32_t value; } readings[] = {
+    {0x30, 4, 6825}, {0x30, 2, 1}, {0x30, 0, 2}, {0x32, 0, 1},
+    {0x30, 7, 8075000}, {0x30, 12, -125}, {0x30, 9, -644000},
+    {0x30, 14, 31000}, {0x30, 17, 4400000}, {0x30, 16, 4500000},
+    {0x30, 15, 99}, {0x30, 3, 2}, {0x30, 8, 9000000}, {0x30, 1, 1},
+    {0x30, 19, 7200}, {0x30, 20, 0}, {0x32, 1, 9000000}, {0x32, 3, 1500000},
+    {0x32, 2, 9000000}, {0x32, 4, 3000000}, {0x32, 5, 2000000},
+    {0x32, 6, 6}, {0x32, 7, 6}, {0x32, 10, 3100}, {0x32, 11, 8},
+    {0x32, 12, 1}, {0x32, 14, 0}, {0x32, 15, 1}, {0x30, 29, 1},
+};
+static_assert(sizeof(readings) / sizeof(*readings) == Battmgr::Fields);
+static constexpr uint32_t AllValid = (uint32_t(1) << Battmgr::Fields) - 1;
+
 static void cycle() {
     Peer p;
     p.open();
     p.offer();
-    const unsigned ids[] = {4, 2, 0, 0, 7, 12, 9, 14, 17, 16, 15};
-    const int32_t values[] = {6825, 1, 2, 0, 8075000, -125, -644000, 31000, 4400000, 4500000, 99};
-    for (unsigned i = 0; i < 11; ++i) {
-        const unsigned op = i == 3 ? 0x32 : 0x30;
-        p.request(op, ids[i]);
+    for (unsigned i = 0; i < Battmgr::Fields; ++i) {
+        p.request(readings[i].op, readings[i].id);
         assert(p.command(Peer::DSP | 14, 73) == Step::Progress);
         assert(!p.t.fresh(p.time));
         ++p.time.ms;
-        p.answer(op, ids[i], values[i]);
+        p.answer(readings[i].op, readings[i].id, readings[i].value);
         assert(p.input(40) == Step::Progress && p.out.consumed == 40);
         assert(p.out.bytes == 8 && get(p.out.tx) == (Peer::AP | 14) && get(p.out.tx + 4) == 1);
-        assert(p.out.event == (i == 10 ? Result::Done : Result::Next));
+        assert(p.out.event == (i + 1 == Battmgr::Fields ? Result::Done : Result::Next));
     }
     const auto *s = p.t.fresh(p.time);
-    assert(s && s->valid == 2047 && s->sampledMs == 101);
-    for (unsigned i = 0; i < 11; ++i) assert(s->value[i] == values[i]);
+    assert(s && s->valid == AllValid && s->sampledMs == 101);
+    for (unsigned i = 0; i < Battmgr::Fields; ++i) assert(s->value[i] == readings[i].value);
     assert(p.t.fresh({1, 15101}) && !p.t.fresh({1, 15102}));
 }
 
@@ -325,26 +335,24 @@ static void optionalTimeout() {
     Peer p;
     p.open();
     p.offer();
-    const unsigned ids[] = {4, 2, 0, 0, 7, 12, 9, 14, 17, 16, 15};
     for (unsigned cycle = 0; cycle < 2; ++cycle) {
-        for (unsigned i = 0; i < 11; ++i) {
-            if (i == 4 && cycle) continue;
-            const unsigned op = i == 3 ? 0x32 : 0x30;
-            p.request(op, ids[i]);
+        for (unsigned i = 0; i < Battmgr::Fields; ++i) {
+            if (i == Battmgr::Voltage && cycle) continue;
+            p.request(readings[i].op, readings[i].id);
             assert(p.command(Peer::DSP | 14, 73) == Step::Progress);
-            if (i == 4) {
+            if (i == Battmgr::Voltage) {
                 p.time.ms += 2000;
                 assert(p.t.poll(p.time, 0, p.out) == Step::Progress && p.out.event == Result::Next);
                 assert(!p.out.bytes && p.t.up());
-                p.answer(op, ids[i], 7900000);
+                p.answer(readings[i].op, readings[i].id, 7900000);
                 assert(p.input(40) == Step::Progress && p.out.event == Result::Ignored);
                 continue;
             }
-            p.answer(op, ids[i], 1);
+            p.answer(readings[i].op, readings[i].id, 1);
             assert(p.input(40) == Step::Progress);
         }
         const auto *s = p.t.fresh(p.time);
-        assert(s && s->valid == 2031 && !s->has(Battmgr::Voltage));
+        assert(s && s->valid == (AllValid & ~(1u << Battmgr::Voltage)) && !s->has(Battmgr::Voltage));
         assert(!p.t.refresh(2) && p.t.refresh(1) && !p.t.refresh(1));
     }
     p.request(0x30, 4);

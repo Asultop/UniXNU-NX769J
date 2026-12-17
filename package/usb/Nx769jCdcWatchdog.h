@@ -11,6 +11,21 @@
 #define NX_WD_EXPIRED UINT64_MAX
 #define NX_WD_PREFIX "NX769J WD FEED "
 #define NX_WD_TOKEN 8u
+#define NX_WD_TRIP UINT32_MAX
+
+/* CPU1 owns the deadline. Only a new XNU sample may renew it. */
+static inline int nx_wd_kernel_step(uint64_t *deadline, uint32_t *seen, uint32_t beat,
+                                    uint64_t now, uint64_t hz, int fault)
+{
+    if (now >= *deadline || fault || !beat || beat == *seen) return 0;
+    if (beat == NX_WD_TRIP) {
+        *deadline = now;
+        return 0;
+    }
+    *seen = beat;
+    *deadline = now + NX_WD_FEED_SECONDS * hz;
+    return 1;
+}
 
 struct nx_wd {
     uint64_t deadline;

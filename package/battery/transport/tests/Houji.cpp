@@ -11,6 +11,16 @@
 using namespace nx769j_power;
 using Step = BatteryTransport::Step;
 
+static constexpr struct { uint8_t op, id; } readings[] = {
+    {0x30, 4}, {0x30, 2}, {0x30, 0}, {0x32, 0}, {0x30, 7}, {0x30, 12},
+    {0x30, 9}, {0x30, 14}, {0x30, 17}, {0x30, 16}, {0x30, 15}, {0x30, 3},
+    {0x30, 8}, {0x30, 1}, {0x30, 19}, {0x30, 20}, {0x32, 1}, {0x32, 3},
+    {0x32, 2}, {0x32, 4}, {0x32, 5}, {0x32, 6}, {0x32, 7}, {0x32, 10},
+    {0x32, 11}, {0x32, 12}, {0x32, 14}, {0x32, 15}, {0x30, 29},
+};
+static_assert(sizeof(readings) / sizeof(*readings) == Battmgr::Fields);
+static constexpr uint32_t AllValid = (uint32_t(1) << Battmgr::Fields) - 1;
+
 struct Adsp {
     static constexpr unsigned Size = 256;
     uint32_t txTail = 0, txHead = 0, rxTail = 0, rxHead = 0;
@@ -27,13 +37,13 @@ struct Adsp {
     static void receive(void *ctx, QcomGlinkChannel *, const uint8_t *p, uint32_t size) {
         auto &a = *static_cast<Adsp *>(ctx);
         assert(!a.pending && size == 24);
-        const uint8_t ids[] = {4, 2, 0, 0, 7, 12, 9, 14, 17, 16, 15};
-        const uint8_t i = a.gets++ % 11;
-        const uint8_t op = i == 3 ? 0x32 : 0x30;
-        const uint8_t get[24] = {10, 128, 0, 0, 1, 0, 0, 0, op, 0, 0, 0, 0, 0, 0, 0, ids[i]};
+        const uint8_t i = a.gets++ % Battmgr::Fields;
+        const uint8_t op = readings[i].op;
+        const uint8_t get[24] = {10, 128, 0, 0, 1, 0, 0, 0, op, 0, 0, 0, 0, 0, 0, 0,
+                                 readings[i].id};
         assert(!std::memcmp(get, p, 24));
         std::memcpy(a.answer, get, 24);
-        a.answer[12] = ids[i];
+        a.answer[12] = readings[i].id;
         a.answer[16] = i == 0 ? 75 : 1;
         a.pending = true;
     }
@@ -104,14 +114,14 @@ static void mappedPeer(bool fatal) {
             assert(rc == Step::Progress);
             if (event == Battmgr::Result::Done) {
                 const auto *s = a.fresh(time);
-                assert(a.up() && s && s->valid == 2047 && s->value[0] == 75);
+                assert(a.up() && s && s->valid == AllValid && s->value[0] == 75);
                 assert(!a.refresh(6));
                 if (++cycles < 8) assert(a.refresh(7));
             }
         }
         adsp.pump();
     }
-    assert(cycles == 8 && adsp.gets == 88 && adsp.link.rx_data == 88 && m.kicks >= 88);
+    assert(cycles == 8 && adsp.gets == 8 * Battmgr::Fields && adsp.link.rx_data == 8 * Battmgr::Fields && m.kicks >= 8 * Battmgr::Fields);
     if (fatal) assert(qcom_smp2p_update(&peer, 0, Smp2p::Fatal, Smp2p::Fatal));
     else a.disconnect(7);
     assert(!a.fresh({7, 600}) && !a.up() && !a.bound());
@@ -163,13 +173,13 @@ int main() {
             adsp.accept(out);
             if (out.event == Battmgr::Result::Done) {
                 const auto *s = t.fresh(time);
-                assert(s && s->valid == 2047 && s->value[0] == 75);
+                assert(s && s->valid == AllValid && s->value[0] == 75);
                 if (++cycles < 8) assert(t.refresh(1));
             }
         }
         adsp.pump();
     }
-    assert(cycles == 8 && adsp.gets == 88 && adsp.link.rx_data == 88);
+    assert(cycles == 8 && adsp.gets == 8 * Battmgr::Fields && adsp.link.rx_data == 8 * Battmgr::Fields);
     assert(qcom_smp2p_update(&peer, 1, 1, 1));
     assert(!t.smp2p(snapshot, sizeof(words)).ready && !t.up() && !t.fresh({1, 600}));
 }

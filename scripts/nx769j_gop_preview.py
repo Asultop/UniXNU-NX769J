@@ -15,7 +15,7 @@ ROW = re.compile(rb'NX769J FB ([1-5]) ([1-9]\d{0,9}) (0|[1-9]\d{0,2}) ([0-9a-f]{
 V2_WIDTH, V2_HEIGHT = 558, 1240
 V3_WIDTH, V3_HEIGHT = 1116, 2480
 GEOMETRY = {1: (WIDTH, HEIGHT), 2: (V2_WIDTH, V2_HEIGHT), 3: (V3_WIDTH, V3_HEIGHT)}
-TIMED_ROW = re.compile(rb'NX769J FB V[23] ([1-5]) ([1-9]\d{0,9}) (0|[1-9]\d{0,19}) '
+TIMED_ROW = re.compile(rb'NX769J FB V[23] ([1-7]) ([1-9]\d{0,9}) (0|[1-9]\d{0,19}) '
                        rb'(0|[1-9]\d{0,3}) ([1-9]\d{0,3}) ([0-9a-f]{8}) ([0-9a-f]{8,4464})\r?')
 
 
@@ -64,6 +64,8 @@ def captures(raw, *, on_incomplete=print):
         if not match:
             raise ValueError('Malformed preview row')
         sequence, copy = map(int, match.group(1, 2))
+        if version == 2 and sequence > 5:
+            raise ValueError('V2 preview sequence out of range')
         if copy > 0xffffffff:
             raise ValueError('Preview copy out of range')
         if version >= 2:

@@ -50,7 +50,7 @@ diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
 +    job->owner=owner;
 +    if(native_adreno_diag && owner>0) {
 +        using nx769j_gpu::GpuJobOwners;
-+        char name[20]{};
++        char name[GpuJobOwners::ProcessNameBytes]{};
 +        proc_selfname(name, sizeof name);
 +        job->nx_owner=GpuJobOwners::classify(name);
 +        nx769j_gpu::gJobOwners.note(job->nx_owner, GpuJobOwners::Submitted, owner, value);

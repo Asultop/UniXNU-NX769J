@@ -5,6 +5,12 @@ contains the active hardware results. The sections below also preserve earlier
 bring-up modes. Run 13 executes real backboardd GPU jobs and presents Home Screen
 frames. Full application and widget behavior remains in progress.
 
+With `nx769j-gpu-diag=1`, job counters read process names through a 64-byte
+buffer. Exact names remain separate, poster-family processes aggregate as
+`Poster`, and non-empty unmatched processes aggregate as `unknown`. Empty
+names remain unclassified. This keeps `WidgetRenderer_Default` observable and
+distinguishes wallpaper work from other unclassified clients.
+
 ## 24A446 inherited clocks
 
 `nx769j-gpu-ro=1` selects a single read-only survey after all seven XNU

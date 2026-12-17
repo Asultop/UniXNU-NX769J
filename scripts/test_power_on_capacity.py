@@ -33,6 +33,20 @@ payload = tomllib.loads((HERE.parent / 'board.toml').read_text(encoding='utf-8')
 
 
 class CapacityTests(unittest.TestCase):
+    def test_combined_desktop_services(self):
+        args = payload['kernel_args']
+        image = (b'NX769J IOKit static drivers root_busy=\0NX769J media pass=\0nx769j-power-ro\0'
+                 b'NX769J QBG n=\0NX769J SCPQ routes\0NX769J SCPQ n=\0'
+                 b'NX769J SCPQ input n=\0NX769J SCPQ usbin n=')
+        boot.check_desktop_services(image, args)
+        for bad in (args + ['nx769j-static=1'], args + ['nx769j-qbg-ro=1'],
+                    [a for a in args if a != 'nx769j-keys=1'], args + ['nx769j-power-ro=0']):
+            with self.assertRaises(ValueError):
+                boot.check_desktop_services(image, bad)
+        for marker in image.split(b'\0'):
+            with self.assertRaises(ValueError):
+                boot.check_desktop_services(image.replace(marker, b''), args)
+
     def test_payload_and_darwinboot_argument_budgets(self):
         arguments = ' '.join(payload['kernel_args']).encode('ascii')
         self.assertLessEqual(len(arguments), 1000)
@@ -207,6 +221,20 @@ def node(props, *children):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_ufs_adt_uses_armcpu_irq_and_exported_smmu(self):
+        handle = struct.pack('<I', 3)
+        stream = handle + struct.pack('<II', 0x60, 0)
+        host = {'name': 'ufshc', 'props': {'iommus': stream}}
+        smmu = {'name': 'apps-smmu', 'props': {'phandle': handle, '#iommu-cells': struct.pack('<I', 2)}}
+        root = {'children': [{'name': 'arm-io', 'children': [host, smmu]}]}
+        boot.check_ufs_handoff(root)
+        for props in ({'interrupts': struct.pack('<4I', 0, 265, 4, 0), 'interrupt-parent': struct.pack('<I', 1)},
+                      {'interrupt-parent': handle}, {'iommus': bytes(12)}, {'iommus': stream[:-4]}):
+            with self.subTest(props=props), patch.dict(host['props'], props), self.assertRaises(ValueError):
+                boot.check_ufs_handoff(root)
+        with patch.dict(smmu['props'], {'phandle': bytes(4)}), self.assertRaises(ValueError):
+            boot.check_ufs_handoff(root)
+
     def test_native_record(self):
         kernel, report = sample_kernel(2)
         report.update(mode='native-only', format='MH_EXECUTE', prelink_skipped=True,
@@ -242,10 +270,12 @@ class DiagnosticTests(unittest.TestCase):
             exe = Path(tmp) / 'loader.exe'
             src.write_text(source, encoding='ascii')
             subprocess.run([shutil.which('g++') or shutil.which('clang++'), '-std=c++17', src, '-o', exe], check=True)
-            for args in [flags + 'cpus=1', smp, '-v\t' + smp + ' nx769j-fw=0x11 ']:
+            for args in [flags + 'cpus=1', smp, smp + ' nx769j-kick=1', '-v\t' + smp + ' nx769j-fw=0x11 ']:
                 self.assertEqual(subprocess.run([exe, args]).returncode, 0)
             for args in [flags, flags + 'cpus=7', flags + 'cpus=1 smp=1', smp.replace('0xfd', '0xff'),
-                         smp + ' cpus=1', smp + ' smp=1', smp + ' cpumask', smp + ' nx769j-cdc-wd=0']:
+                         smp + ' cpus=1', smp + ' smp=1', smp + ' cpumask', smp + ' nx769j-cdc-wd=0',
+                         flags + 'cpus=1 nx769j-kick=1', smp + ' nx769j-kick=1 nx769j-kick=1',
+                         smp + ' nx769j-kick=0']:
                 self.assertEqual(subprocess.run([exe, args]).returncode, 1)
 
     def test_early_console_requires_standalone_fixups_and_a_paired_loader(self):
@@ -275,6 +305,14 @@ class DiagnosticTests(unittest.TestCase):
         governor = smp + flags[1:] + ['nx769j-epss=1', 'data-persist=0', 'sheng-data-persist=0', 'nx769j-ufs-ro=1']
         bounded = probe + b'NX769J DVFS n=\0NX769J DVFS stop\0'
         boot.check_early_console(bounded, paired, governor, root)
+        kick = governor + ['nx769j-kick=1']
+        live = bounded + b'NX769J WD kernel beat=%u trip=%u limit_dC=850\0'
+        observer = paired + b'NX769J WD owner=XNU\0nx769j-kick=1\0'
+        boot.check_early_console(live, observer, kick, root)
+        for image_arg, loader_arg, args_arg in [(bounded, observer, kick), (live, paired, kick),
+                                                 (live, observer, kick + ['nx769j-kick=1'])]:
+            with self.assertRaisesRegex(ValueError, 'Kernel watchdog'):
+                boot.check_early_console(image_arg, loader_arg, args_arg, root)
         survey = governor + ['nx769j-adsp-ro=1']
         power = bounded + b'NX769J ADSP smem rc=\0NX769J ADSP cmd-db ok=\0'
         boot.check_early_console(power, paired, survey, root)
@@ -392,7 +430,9 @@ class DiagnosticTests(unittest.TestCase):
         for img, invalid in ((staged, split + stage + link), (owner, split + link), (owner, split + stage + link * 2)):
             with self.assertRaisesRegex(ValueError, 'AOP channel'):
                 boot.check_early_console(img, paired, invalid, root)
-        for img, invalid in ((staged, modem + stage), (staged, split + stage * 2), (audited, split + stage),
+        # The stage flag alone enables split verification and staging.
+        boot.check_early_console(staged, paired, modem + stage, root)
+        for img, invalid in ((staged, split + stage * 2), (audited, split + stage),
                           (staged, split + ['nx769j-adsp-stage=0'])):
             with self.assertRaisesRegex(ValueError, 'ADSP staging'):
                 boot.check_early_console(img, paired, invalid, root)
@@ -483,6 +523,16 @@ class DiagnosticTests(unittest.TestCase):
         head = struct.pack('<8sIIQQQQQQ', b'DBRDISK1', 1, 4096, 1 << 30, 2, 0, 4096, 16384, 8192)
         blob = head + disk
         boot.check_ram_data(blob, kernel, args)
+        grown = bytearray(blob)
+        struct.pack_into('<Q', grown, 16, 4 << 30)
+        struct.pack_into('<Q', grown, len(head) + 40, 1 << 20)
+        with self.assertRaisesRegex(ValueError, '4 GiB'):
+            boot.check_ram_data(bytes(grown), kernel, args)
+        boot.check_ram_data(bytes(grown), kernel + b'NX769J RAM Data max_gib=4', args)
+        struct.pack_into('<Q', grown, 16, 5 << 30)
+        struct.pack_into('<Q', grown, len(head) + 40, 5 << 18)
+        with self.assertRaises(ValueError):
+            boot.check_ram_data(bytes(grown), kernel + b'NX769J RAM Data max_gib=4', args)
         for damaged in (blob[:30], blob[:-1], blob + b'x', blob[:16] + struct.pack('<Q', 4 << 30) + blob[24:],
                         blob[:48] + bytes(8) + blob[56:], blob.replace(b'NXSB', b'XXXX'),
                         blob.replace(uid.bytes, bytes(16), 1)):
@@ -583,6 +633,10 @@ class DiagnosticTests(unittest.TestCase):
                 boot.check_adt(blob, profile, payload, False, expected)
         addon = tree(dict(memory, GpuAddon=bytes(16)))
         boot.check_adt(addon, profile, payload, True)
+        combined = tree(dict(ram, GpuAddon=bytes(16)))
+        updated = boot.startup_adt(combined, profile, payload, has_addon=True)
+        boot.check_adt(updated, profile, payload, True, True)
+        self.assertEqual(boot.startup_adt(updated, profile, payload, has_addon=True), updated)
         wrong = node({'name': b'defaults\0', 'kern.maxvnodes': struct.pack('<I', 1024)})
         for bad in [data[:-1], data + b'\0', addon, tree(dict(memory, RAMDisk=bytes(16))),
                     node(root, defaults, node(dict(chosen, **{'dram-size': struct.pack('<Q', owned)}), node(memory))),

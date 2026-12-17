@@ -78,7 +78,7 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES);
 namespace {
 unsigned callerIndex()
 {
-	char name[64]{};
+	char name[nx769j_gpu::GpuJobOwners::ProcessNameBytes]{};
 	proc_selfname(name, sizeof(name));
 	return nx769j_gpu::GpuJobOwners::classify(name);
 }
@@ -125,6 +125,12 @@ AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, 
 
 namespace nx769j_gpu {
 GpuJobOwners gJobOwners;
+
+extern "C" uint32_t nx769j_compositor_submits(void);
+extern "C" uint32_t nx769j_compositor_submits(void)
+{
+	return gJobOwners.read(GpuJobOwners::Backboardd, GpuJobOwners::Submitted).count;
+}
 
 namespace {
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

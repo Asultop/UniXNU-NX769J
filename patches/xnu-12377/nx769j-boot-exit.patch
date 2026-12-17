@@ -1,8 +1,8 @@
-Report early task status and bounded init and UI task stacks before critical exit.
+Report early tasks, Settings image activation and bounded exit stacks on the D94AP console.
 
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1961,6 +1961,53 @@
+@@ -1961,6 +1961,55 @@
  #endif /* (DEVELOPMENT || DEBUG) && CONFIG_COREDUMP */
  }
  
@@ -17,7 +17,8 @@ Report early task status and bounded init and UI task stacks before critical exi
 +	    !PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) || early != 1) {
 +		return;
 +	}
-+	unsigned ui = !strcmp(p->p_name, "SpringBoard") ? 1u : !strcmp(p->p_name, "backboardd") ? 2u : 0u;
++	unsigned ui = !strcmp(p->p_name, "SpringBoard") ? 1u :
++	    !strcmp(p->p_name, "backboardd") ? 2u : !strcmp(p->p_name, "Preferences") ? 4u : 0u;
 +	if (pid > 64 && !ui) {
 +		return;
 +	}
@@ -34,7 +35,8 @@ Report early task status and bounded init and UI task stacks before critical exi
 +	if (ui && (rv == 0 || (os_atomic_or_orig(&captured, ui, relaxed) & ui))) {
 +		return;
 +	}
-+	const char *label = ui == 1 ? "SpringBoard" : ui == 2 ? "backboardd" : "init";
++	const char *label = ui == 1 ? "SpringBoard" : ui == 2 ? "backboardd" :
++	    ui == 4 ? "Preferences" : "init";
 +	uintptr_t frames[16];
 +	struct backtrace_user_info bt = BTUINFO_INIT;
 +	unsigned count = backtrace_user(frames, 16, NULL, &bt);
@@ -56,7 +58,7 @@ Report early task status and bounded init and UI task stacks before critical exi
  static void
  proc_handle_critical_exit(proc_t p, int rv)
  {
-@@ -2047,6 +2094,9 @@
+@@ -2047,6 +2096,9 @@
  	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
  	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
  
@@ -66,3 +68,18 @@ Report early task status and bounded init and UI task stacks before critical exi
  	if (p->p_crash_behavior != 0 || p == initproc) {
  		proc_handle_critical_exit(p, rv);
  	}
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -974,2 +974,11 @@ set_proc_name(struct image_params *imgp, proc_t p)
+-	set_crash_behavior_from_bootarg(p);
++	set_crash_behavior_from_bootarg(p);
++#if DEVELOPMENT || DEBUG
++	/* Image activation precedes the first user frame. It does not prove a launch. */
++	if (!strcmp(p->p_name, "Preferences") && proc_getpid(p) <= 1024) {
++		int early = 0;
++		if (PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) && early == 1) {
++			printf("NX769J Preferences activation pid=%d\n", proc_getpid(p));
++		}
++	}
++#endif
+ }

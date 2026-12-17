@@ -6,6 +6,7 @@ from pathlib import Path
 
 py = Path("scripts/nx769j-batt-decode.py").read_text(encoding="utf-8")
 c = Path("package/battery/Nx769jBattery.cpp").read_text(encoding="utf-8")
+h = Path("package/battery/Nx769jBatteryPolicy.h").read_text(encoding="utf-8")
 
 
 def value(text, pattern, group=1):
@@ -23,7 +24,7 @@ names = ["direct scale", "sram scale", "low window", "high window"]
 
 failed = 0
 for name, a, b in zip(names, host, kernel):
-    present = a == b and str(b) in c
+    present = a == b and str(b) in h
     failed += not present
     print("%-12s host %-8d kernel %-8d %s" % (name, a, b, "ok" if present else "MISMATCH"))
 

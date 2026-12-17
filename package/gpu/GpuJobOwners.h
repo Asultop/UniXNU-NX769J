@@ -8,9 +8,10 @@ namespace nx769j_gpu {
 // Keep repeated probe invocations from displacing the compositor counters.
 class GpuJobOwners {
 public:
+    static constexpr unsigned ProcessNameBytes = 64;
     enum : uint8_t {
         Backboardd, SpringBoard, Preferences, WidgetDefault, WidgetHome, Weather, WeatherWidget,
-        CalendarWidget, VkTest, MtlTest, Count
+        CalendarWidget, Poster, Unknown, VkTest, MtlTest, Count
     };
     enum Stage { Submitted, Retired, Dropped, StageCount };
     struct Sample { uint32_t count, pid, fence; };
@@ -19,20 +20,30 @@ public:
     {
         static constexpr const char *names[] = {
             "backboardd", "SpringBoard", "Preferences", "WidgetRenderer_Default",
-            "WidgetRenderer_Home", "Weather", "WeatherWidget", "CalendarWidget", "vktest", "mtltest"
+            "WidgetRenderer_Home", "Weather", "WeatherWidget", "CalendarWidget", "Poster", "unknown",
+            "vktest", "mtltest"
         };
         return owner < Count ? names[owner] : "unknown";
     }
 
     static uint8_t classify(const char *process)
     {
+        if (!process || !*process) return Count;
         for (uint8_t i = 0; i < Count; ++i) {
             const char *candidate = name(i);
             const char *p = process;
             while (*p && *p == *candidate) { ++p; ++candidate; }
             if (*p == *candidate) return i;
         }
-        return Count;
+        // PosterBoard hosts several poster extensions whose names all carry "Poster".
+        for (const char *start = process; *start; ++start) {
+            static constexpr char word[] = "Poster";
+            const char *a = start;
+            const char *b = word;
+            while (*a && *b && *a == *b) { ++a; ++b; }
+            if (!*b) return Poster;
+        }
+        return Unknown;
     }
 
     // The driver returns a client before IOKit completes IOServiceOpen.

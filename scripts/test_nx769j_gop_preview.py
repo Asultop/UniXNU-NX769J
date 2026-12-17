@@ -28,6 +28,18 @@ def timed(seq=1, copy=9, us=5_000_000_002, y=0, repeat=V2_HEIGHT, encoded=None):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_late_native_samples_keep_legacy_bounds(self):
+        def packet(seq):
+            encoded = struct.pack('<HH', V3_WIDTH, 0x1234)
+            header = struct.pack('<IIQIIII', seq, 100 + seq, 500 + seq, 0, V3_HEIGHT, V3_WIDTH, V3_HEIGHT)
+            crc = zlib.crc32(header + encoded)
+            return f'NX769J FB V3 {seq} {100+seq} {500+seq} 0 {V3_HEIGHT} {crc:08x} {encoded.hex()}\n'.encode()
+        raw = BOOT_LEASE + packet(6) + packet(7)
+        self.assertEqual([f.sequence for f in captures(raw)], [6, 7])
+        for invalid in (packet(8), timed(seq=6), line(seq=6)):
+            with self.assertRaises(ValueError):
+                list(captures(BOOT_LEASE + invalid))
+
     def test_native_rows_bind_resolution_and_reject_mixed_versions(self):
         def packet(encoded, y, repeat):
             header = struct.pack('<IIQIIII', 1, 10, 517, y, repeat, V3_WIDTH, V3_HEIGHT)

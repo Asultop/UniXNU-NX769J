@@ -128,14 +128,14 @@ def sqe_content(_work):
 
 
 def keys_baseline(_work):
-    """A relaxed baseline must become a failure when one line reads pressed."""
+    """A held key must be reported separately from a relaxed baseline."""
     clean = 'NX769J KEYS baseline pon 00 gpio 01 -> power 0 volume-down 0 volume-up 0'
     pressed = 'NX769J KEYS baseline pon 80 gpio 01 -> power 1 volume-down 0 volume-up 0'
     code, before = capture_case([clean], 'nx769j-milestone.py')
     if 'read relaxed at boot' not in before:
         return False, before
     code, after = capture_case([pressed], 'nx769j-milestone.py')
-    return 'reads pressed at boot' in after, after
+    return 'read pressed at boot' in after and 'read relaxed at boot' not in after, after
 
 
 CASES = (

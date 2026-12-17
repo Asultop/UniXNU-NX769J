@@ -13,7 +13,15 @@ class Battmgr {
 public:
     enum Field : unsigned {
         Capacity, Present, Status, UsbOnline, Voltage, Temperature, Current,
-        Charge, Full, Design, Cycles, Fields
+        Charge, Full, Design, Cycles,
+        // Charger state is optional. The first four fields establish whether
+        // a fresh sample may be published at all; these preserve the adapter
+        // details iOS uses after that decision.
+        ChargeType, BatteryMaxVoltage, Health, TimeToFull, TimeToEmpty,
+        UsbVoltage, UsbCurrent, UsbVoltageMax, UsbCurrentMax,
+        UsbInputCurrentLimit, UsbType, UsbAdapterType, UsbTemperature,
+        UsbRealType, UsbTypeCCompliant, UsbSuspend, UsbPresent,
+        TypeCOrientation, Fields
     };
     // Next permits one GET. Done closes the cycle. Check fresh() for a usable sample.
     enum class Result { Ignored, Next, Done, Reconnect, Notification };
@@ -57,6 +65,60 @@ public:
                 else out.value[i] = v;
                 out.valid |= 1u << i;
             }
+            return true;
+        }
+
+        // A single power-source view. The firmware owns charger control; this
+        // only separates a fresh measurement from a retained or partial read.
+        // Missing optional fields become zero and remain distinguishable
+        // through valid, so the publisher never invents an adapter contract.
+        struct Charger {
+            uint32_t valid;
+            bool external_known, external_connected;
+            bool status_known, charging, fully_charged, suspended;
+            int32_t status;
+            int32_t effective_type;
+            int32_t usb_type, adapter_type, real_type;
+            int32_t battery_ma;
+            int32_t input_mv, input_ma, input_max_mv, input_max_ma, input_limit_ma;
+            int32_t input_temperature;
+            int32_t typec_compliant, typec_orientation;
+        };
+
+        bool charger(uint64_t nowMs, Charger &out) const {
+            out = {};
+            if (nowMs < sampledMs || nowMs - sampledMs > FreshMs ||
+                !has(Status) || !has(UsbOnline))
+                return false;
+            const int32_t usb_online = value[UsbOnline];
+            const int32_t usb_present = has(UsbPresent) ? value[UsbPresent] : -1;
+            out.status_known = true;
+            out.status = value[Status];
+            out.external_known = true;
+            out.external_connected = usb_online != 0 && usb_present != 0;
+            out.charging = out.external_connected && out.status == 1;
+            out.fully_charged = out.external_connected &&
+                (out.status == 4 || (has(Capacity) && value[Capacity] >= 10000));
+            out.battery_ma = has(Current) ? value[Current] / 1000 : 0;
+            if (out.external_connected) {
+                out.suspended = has(UsbSuspend) && value[UsbSuspend] != 0;
+                out.usb_type = has(UsbType) ? value[UsbType] : 0;
+                out.adapter_type = has(UsbAdapterType) ? value[UsbAdapterType] : 0;
+                out.real_type = has(UsbRealType) ? value[UsbRealType] : 0;
+                out.effective_type = out.real_type > 0 ? out.real_type :
+                    (out.adapter_type > 0 ? out.adapter_type : out.usb_type);
+                out.input_mv = has(UsbVoltage) ? value[UsbVoltage] / 1000 : 0;
+                out.input_ma = has(UsbCurrent) ? value[UsbCurrent] / 1000 : 0;
+                out.input_max_mv = has(UsbVoltageMax) ? value[UsbVoltageMax] / 1000 : 0;
+                out.input_max_ma = has(UsbCurrentMax) ? value[UsbCurrentMax] / 1000 : 0;
+                out.input_limit_ma = has(UsbInputCurrentLimit) ?
+                    value[UsbInputCurrentLimit] / 1000 : 0;
+                out.input_temperature = has(UsbTemperature) ?
+                    (value[UsbTemperature] + (value[UsbTemperature] > 0 ? 5 : -5)) / 10 : 0;
+                out.typec_compliant = has(UsbTypeCCompliant) ? value[UsbTypeCCompliant] : 0;
+                out.typec_orientation = has(TypeCOrientation) ? value[TypeCOrientation] : 0;
+            }
+            out.valid = valid;
             return true;
         }
     };
@@ -150,7 +212,8 @@ private:
         int32_t minimum, maximum;
     };
     // Only battery and USB GET. Keep raw units and current polarity. The
-    // board's 12 V ceiling allows pack readings without assuming a 2S scale.
+    // board's 12 V battery ceiling and USB-PD 48 V port ceiling bound reads
+    // without assuming a 2S scale or limiting the attached adapter.
     static constexpr Property properties[Fields] = {
         {0x30,  4,         0,    10000}, // Capacity, 0.01 percent
         {0x30,  2,         0,        1}, // Present
@@ -163,6 +226,24 @@ private:
         {0x30, 17,         1, 20000000}, // Full, uAh
         {0x30, 16,         1, 20000000}, // Design, uAh
         {0x30, 15,         0,    10000}, // Cycles
+        {0x30,  3,         0,    0xffff}, // Charge type
+        {0x30,  8,         1, 12000000}, // Maximum battery voltage, uV
+        {0x30,  1,         0,      0xff}, // Battery health code
+        {0x30, 19,         0, 0x7fffffff}, // Time to full, seconds
+        {0x30, 20,         0, 0x7fffffff}, // Time to empty, seconds
+        {0x32,  1,         0, 48000000}, // USB voltage now, uV
+        {0x32,  3, -20000000, 20000000}, // USB current now, uA
+        {0x32,  2,         0, 48000000}, // USB maximum voltage, uV
+        {0x32,  4,         0, 20000000}, // USB maximum current, uA
+        {0x32,  5,         0, 20000000}, // USB input current limit, uA
+        {0x32,  6,         0,    0xffff}, // USB type
+        {0x32,  7,         0,    0xffff}, // USB adapter type
+        {0x32, 10,     -4000,    12500}, // USB temperature, 0.01 C
+        {0x32, 11,         0,      0x82}, // USB real type
+        {0x32, 12,         0,         1}, // USB Type-C compliant
+        {0x32, 14,         0,         1}, // USB input suspended
+        {0x32, 15,         0,         1}, // USB present
+        {0x30, 29,         0,    0xffff}, // Type-C CC orientation
     };
 
     static void put(uint8_t *p, uint32_t v) {

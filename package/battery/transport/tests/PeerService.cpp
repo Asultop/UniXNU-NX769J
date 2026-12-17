@@ -7,6 +7,18 @@
 using namespace nx769j_power;
 using Result = PeerService::Result;
 static uint32_t before[SmemSize / 4];
+static constexpr struct { uint8_t op, id; int32_t value; } readings[] = {
+    {0x30, 4, 6825}, {0x30, 2, 1}, {0x30, 0, 2}, {0x32, 0, 1},
+    {0x30, 7, 8075000}, {0x30, 12, -125}, {0x30, 9, -644000},
+    {0x30, 14, 31000}, {0x30, 17, 4400000}, {0x30, 16, 4500000},
+    {0x30, 15, 99}, {0x30, 3, 2}, {0x30, 8, 9000000}, {0x30, 1, 1},
+    {0x30, 19, 7200}, {0x30, 20, 0}, {0x32, 1, 9000000}, {0x32, 3, 1500000},
+    {0x32, 2, 9000000}, {0x32, 4, 3000000}, {0x32, 5, 2000000},
+    {0x32, 6, 6}, {0x32, 7, 6}, {0x32, 10, 3100}, {0x32, 11, 8},
+    {0x32, 12, 1}, {0x32, 14, 0}, {0x32, 15, 1}, {0x30, 29, 1},
+};
+static_assert(sizeof(readings) / sizeof(*readings) == Battmgr::Fields);
+static constexpr uint32_t AllValid = (uint32_t(1) << Battmgr::Fields) - 1;
 
 struct Board : Smp2pEdge {
     static constexpr uint32_t AP = 1u << 16, DSP = 7u << 16;
@@ -104,19 +116,19 @@ static void cycle(Battmgr::Field failed = Battmgr::Fields, bool revoke = false) 
     assert(m.tick() == Result::Waiting && s.report().items == 0x1f && s.report().fifo && m.kicks == 1);
     m.channel();
 
-    const unsigned ids[] = {4, 2, 0, 0, 7, 12, 9, 14, 17, 16, 15};
-    const int32_t values[] = {6825, 1, 2, 0, 8075000, -125, -644000, 31000, 4400000, 4500000, 99};
     const auto capacityMs = m.now.ms + 1;
     const bool required = Battmgr::Required & (1u << failed);
     const auto end = revoke ? Result::LinkLost : required ? Result::InvalidSample : Result::Sample;
     for (unsigned i = 0; i < Battmgr::Fields; ++i) {
-        const uint32_t op = i == Battmgr::UsbOnline ? 0x32 : 0x30;
-        const uint32_t get[] = {m.AP | glink::Data, 73, 24, 0, 0x800a, 1, op, 0, ids[i], 0};
+        const uint32_t op = readings[i].op;
+        const uint32_t get[] = {m.AP | glink::Data, 73, 24, 0, 0x800a, 1, op, 0,
+                                readings[i].id, 0};
         const auto head = m.d[1];
         assert(!std::memcmp(m.tx + (head - sizeof(get)) / 4, get, sizeof(get)));
         m.d[0] = head;
         m.push({m.DSP | glink::DoneReuse, 73, m.DSP | glink::Data, 1, 24, 0,
-                0x800a, 1, op, ids[i], uint32_t(values[i]), unsigned(i == failed)});
+                0x800a, 1, op, readings[i].id, uint32_t(readings[i].value),
+                unsigned(i == failed)});
         const bool last = i + 1 == Battmgr::Fields;
         m.revokeOnBell = last && revoke; // Loss after the last RX ACK, before fresh().
         assert(m.tick() == (last ? end : Result::Waiting));
@@ -125,9 +137,9 @@ static void cycle(Battmgr::Field failed = Battmgr::Fields, bool revoke = false) 
     }
     assert(!m.ap[9] && !m.ap[4] && m.bells == 1);
     if (end != Result::Sample) return m.stopped(end);
-    assert(m.sample.sampledMs == capacityMs && m.sample.valid == (0x7ffu & ~(1u << failed)));
+    assert(m.sample.sampledMs == capacityMs && m.sample.valid == (AllValid & ~(1u << failed)));
     for (unsigned i = 0; i < Battmgr::Fields; ++i)
-        if (i != failed) assert(m.sample.value[i] == values[i]);
+        if (i != failed) assert(m.sample.value[i] == readings[i].value);
     assert(m.supply.valid == m.sample.valid);
     assert(m.supply.value[Battmgr::Capacity] == 68 && m.supply.value[Battmgr::Temperature] == -13);
     assert(m.supply.value[Battmgr::Current] == -644000);

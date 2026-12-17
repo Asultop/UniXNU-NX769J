@@ -27,7 +27,13 @@ kern_return_t OSKextLoadKextWithIdentifier(const char *);
 int nx769j_keystore_publish(void);
 void nx769j_keys_start(void);
 void nx769j_wifi_survey(void) __attribute__((weak));
+void nx769j_dpu_qualify_probe(void) __attribute__((weak));
 void nx769j_preview_start(void);
+void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *);
+void native_ufs_stats_text(char *, size_t);
+extern volatile uint32_t native_ufs_blocks_published, native_ufs_irq_mode, native_ufs_list_mode;
+extern volatile uint64_t native_ufs_block_failures, native_ufs_read_ticks, native_ufs_verify_ticks;
+extern volatile uint32_t native_ufs_integrity_failures;
 void nx769j_preview_blank(uint32_t, uint32_t);
 uint64_t native_legacy_surface_stride(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
@@ -179,10 +185,12 @@ void native_legacy_display_late_probe(void) {
     IOService *root = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
     printf("NX769J GOP IOSurface=0x%x root=%u\n", status, root != nullptr);
     IORegistryEntry *entry = root ? IORegistryEntry::fromPath("/arm-io/disp0", gIODTPlane) : nullptr;
-    if (!root || !startDisplay(display, OSDynamicCast(IOService, entry))) display->release();
+    const bool started = root && startDisplay(display, OSDynamicCast(IOService, entry));
+    if (!started) display->release();
     OSSafeReleaseNULL(entry);
     OSSafeReleaseNULL(root);
     OSSafeReleaseNULL(match);
+    if (started && nx769j_dpu_qualify_probe) nx769j_dpu_qualify_probe();
 }
 
 bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, uint32_t width, uint32_t height) {
@@ -237,6 +245,21 @@ void nx769j_preview_status(void) {
     };
     char vmLine[384];
     if (Nx769jVmReport::format(vmLine, sizeof(vmLine), vm) > 0) printf("%s\n", vmLine);
+    // The preview worker samples counters outside the copy and I/O callbacks.
+    if (__atomic_load_n(&native_ufs_blocks_published, __ATOMIC_ACQUIRE) < 2) return;
+    uint32_t slots, peak;
+    uint64_t waits;
+    native_ufs_slot_stats(&slots, &peak, &waits);
+    char stats[1024];
+    native_ufs_stats_text(stats, sizeof(stats));
+    printf("NX769J UFS sample_us=%llu copies=%u slots=%u peak=%u waits=%llu irq=%u list=%u "
+           "read_us=%llu verify_us=%llu failures=%llu integrity=%u\n",
+           vm.sampleUs, count(copies), slots, peak, waits, native_ufs_irq_mode, native_ufs_list_mode,
+           elapsedUs(__atomic_load_n(&native_ufs_read_ticks, __ATOMIC_RELAXED)),
+           elapsedUs(__atomic_load_n(&native_ufs_verify_ticks, __ATOMIC_RELAXED)),
+           __atomic_load_n(&native_ufs_block_failures, __ATOMIC_RELAXED),
+           __atomic_load_n(&native_ufs_integrity_failures, __ATOMIC_RELAXED));
+    printf("NX769J %s\n", stats);
 }
 void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t format, uint32_t planes,
                                     uint64_t stride, uint64_t allocation, uint64_t length) {
@@ -354,10 +377,13 @@ __attribute__((weak)) void nx769j_wifi_survey(void) {}
 // The 24A446 CPU-only display object still calls the optional UFS/GPU direct
 // scanout hooks. Provide local no-op definitions so the native kernel has no
 // chained imports; GPU-enabled configurations link their real providers.
-volatile uint32_t native_ufs_dpu_state = 0;
-uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+// Weak as well: the ShengUfs archive defines both for real, and a strong
+// fallback here collided with it at link time on the 24A446 RAM build.
+__attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
+__attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 // Weak so the GPU archive's strong definitions win when both are linked.
 __attribute__((weak)) int native_gpu_trace_enabled(void) { return 0; }
+__attribute__((weak)) uint32_t nx769j_compositor_submits(void) { return 0; }
 __attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 __attribute__((weak)) bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
 __attribute__((weak)) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }

@@ -268,8 +268,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--uefi', type=Path, default=None,
                         help='the Mu-Silicium checkout; or UNIXNU_UEFI, or found beside either checkout')
-    parser.add_argument('--device', type=Path, default=None,
-                        help='this device repository; found beside either checkout if omitted')
+    parser.add_argument('--device', type=Path, default=os.environ.get('UNIXNU_DEVICE'),
+                        help='device repository from the CLI, UNIXNU_DEVICE or a sibling checkout')
     parser.add_argument('--require-vendors', action='store_true',
                         help='fail when a vendor DXE driver is missing')
     args = parser.parse_args()

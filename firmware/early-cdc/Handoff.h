@@ -7,5 +7,6 @@ struct nx_diag_handoff {
     unsigned long long mailbox;
     volatile unsigned int ready;
     volatile unsigned int stage;
+    unsigned int kernel_watchdog;
     char log[3072];
 };

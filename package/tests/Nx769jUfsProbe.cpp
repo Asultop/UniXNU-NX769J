@@ -1,101 +1,73 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host checks for the kept NX769J UFS link sampler and, with NX_UFS_LAYOUT,
+// for the staged ShengUfs GPT/manifest parser. The verified NativeUfs driver
+// and root binding remain kernel-side code in the ShengUfs snapshot.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cassert>
-#include "Nx769jUfsReadOnly.h"
+#include <initializer_list>
+#include "Nx769jUfsLink.h"
 
-static void testCommands()
+static void testLink()
 {
-    uint8_t q[32] = {};
-    assert(nxUfsPermitted(q, 0, 0));
-    q[0] = 0x16;
-    q[5] = 1;
-    q[12] = 3;
-    q[13] = 2;
-    assert(nxUfsPermitted(q, 0, 0));
-    q[12] = 4;
-    assert(!nxUfsPermitted(q, 0, 0));
-    memset(q, 0, sizeof(q));
-    q[0] = 1;
-    assert(nxUfsPermitted(q, 0, 0));
-    q[2] = 0xd0;
-    q[16] = 0x1b;
-    q[20] = 0x10;
-    assert(nxUfsPermitted(q, 0, 0));
-    q[20] = 0;
-    assert(!nxUfsPermitted(q, 0, 0));
-    q[2] = 0;
-    q[1] = 0x40;
-    q[16] = 0x25;
-    assert(nxUfsPermitted(q, 2, 8));
-    q[16] = 0x28;
-    q[24] = 1;
-    auto read = [&](uint32_t lba) {
-        for (unsigned i = 0; i < 4; ++i) q[18 + i] = uint8_t(lba >> (24 - 8 * i));
-        return nxUfsPermitted(q, 2, 4096);
-    };
-    assert(read(1) && read(2) && read(kNxFirst) && read(kNxLast));
-    assert(!read(0) && !read(3) && !read(3302184) && !read(kNxFirst - 1) && !read(kNxLast + 1));
-    assert(!read(UINT32_MAX));
-    q[24] = 2;
-    assert(!read(kNxLast));
-    assert(!nxUfsPermitted(q, 2, 8192));
-    assert(!nxUfsReadRange(1, 2) && !nxUfsReadRange(2, 2) && !nxUfsReadRange(kNxFirst, 2));
-    assert(!nxUfsReadRange(kNxLast - 30, 32) && nxUfsReadRange(kNxLast - 31, 32));
-    assert(!nxUfsReadRange(kNxFirst + 1, 0) && !nxUfsReadRange(kNxFirst + 1, 33));
-    q[24] = 32;
-    assert(!read(kNxFirst + 256) && nxUfsPermitted(q, 2, 131072));
-    q[24] = 1;
-    for (unsigned lun = 1; lun < 256; ++lun) {
-        q[2] = uint8_t(lun);
-        assert(!read(kNxFirst));
-    }
-    q[2] = 0;
-    for (unsigned op = 0; op < 256; ++op) {
-        q[16] = uint8_t(op);
-        assert(!nxUfsPermitted(q, 1, 4096));
-        assert(nxUfsPermitted(q, 2, 4096) == (op == 0x28));
-        q[1] = 0x20;
-        assert(!nxUfsPermitted(q, 1, 4096));
-        q[1] = 0x40;
+    struct Bus {
+        unsigned wakes = 0, commands = 0, phase = 0, block = 0;
+        uint32_t irq = 0x401;
+        bool wake() { ++wakes; return block != 1; }
+        uint32_t read(unsigned reg) {
+            if (reg == 0x20) return irq;
+            if (reg == 0x98) return block == 6 && commands == 3 ? 0x105 : 0x100;
+            if (reg == 0x9c) return commands;
+            assert(reg == 0x24 || reg == 0x58 || reg == 0x78);
+            return block == reg;
+        }
+        bool wait(unsigned reg, uint32_t mask) {
+            if (reg == 0x30) { assert(mask == 8); return block != 2; }
+            assert(reg == 0x20 && mask == 1024);
+            if (block == 3) return false;
+            irq |= block == 4 ? 0x480 : 0x400;
+            return true;
+        }
+        void write(unsigned reg, uint32_t v) {
+            static constexpr unsigned sequence[] = {0x20,0x94,0x98,0x9c,0x90,0x20};
+            static constexpr unsigned attrs[] = {0x1560,0x1580,0x1568,0x1583,0x156a,0x1571};
+            assert(reg == sequence[phase++ % 6]);
+            if (reg == 0x20) { assert(v == 1024); if (block != 5) irq &= ~v; }
+            else if (reg == 0x94) { assert(commands < 6 && v == attrs[commands] << 16); }
+            else if (reg == 0x90) { assert(v == 1); ++commands; }
+            else assert(!v);
+        }
+    } bus;
+    NxUfsLink link{};
+    assert(link.sample(bus, 0x71880) == NxUfsLink::Complete);
+    assert(link.count == 6 && !link.code && bus.wakes == 6 && bus.phase == 36 && bus.irq == 1);
+    for (unsigned i = 0; i < 6; ++i) assert(link.values[i] == i + 1);
+    for (unsigned block : {1, 2, 3, 4, 5, 6, 0x24, 0x58, 0x78}) {
+        bus = {}; bus.block = block;
+        auto result = link.sample(bus, 0x71880);
+        assert(bus.irq & 1);
+        if (block == 6) {
+            assert(result == NxUfsLink::Refused && link.code == 5 && link.count == 2);
+            assert(!link.values[2] && bus.commands == 3 && bus.irq == 1);
+        } else {
+            assert(!link.count && !link.code && !link.values[0]);
+            assert(bus.wakes == 1 && bus.commands == (block == 3 || block == 4));
+            assert(result == (block == 1 ? NxUfsLink::ReadFailed : block == 3 ? NxUfsLink::Timeout :
+                              block == 4 || block == 5 ? NxUfsLink::Fault : NxUfsLink::Busy));
+        }
     }
 }
 
 #ifdef NX_UFS_LAYOUT
-#include "SmmuTakeover.h"
-static void testSmmu()
-{
-    static uint32_t regs[0xd0000 / 4];
-    auto read = [](unsigned off) { assert(off < sizeof(regs)); return regs[off / 4]; };
-    regs[0x20/4] = 0x4c017e6b;
-    regs[0x24/4] = 0x60000047;
-    regs[0x28/4] = 0x5111;
-    // USB holds the last group and top bank on this fixture.
-    regs[0x800/4 + 106] = 0x80000040;
-    regs[0xc00/4 + 106] = 70;
-    regs[(128 + 70) * 1024] = 1;
-    auto plan = planUfsSmmu(0x60, 0x8c0000000ULL, 139264, read);
-    assert(!plan.error && plan.slot == 105 && plan.bank == 69);
-    auto write = [](unsigned off, uint32_t value) {
-        assert(off == (128 + 69) * 4096 || off == 0x1800 + 4 * 69 || off == 0x1000 + 4 * 69 ||
-               off == 0xc00 + 4 * 105 || off == 0x800 + 4 * 105);
-        regs[off / 4] = value;
-    };
-    assert(!configureUfsSmmu(plan, 0x60, read, write));
-    assert(read(0x800 + 106 * 4) == 0x80000040 && read(0xc00 + 106 * 4) == 70);
-    regs[0x800/4 + 106] |= 0x00200000; // a masked group covering both SIDs
-    assert(planUfsSmmu(0x60, 0x8c0000000ULL, 139264, read).error);
-}
-
 #include "RootDiagnostics.h"
 static UfsRootDiagnostics gRootDiagnostic;
 constexpr unsigned kDataMax = 131072, kIOReturnSuccess = 0;
 static unsigned reads;
 static int hostRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
-    constexpr uint32_t wanted[] = {1, 2, kNxFirst};
-    assert(!lun && nxUfsReadRange(lba, blocks) && reads < 3 && wanted[reads] == lba);
+    constexpr uint32_t wanted[] = {1, 2, 115613440};
+    assert(!lun && blocks == 1 && reads < 3 && wanted[reads] == lba);
     ++reads;
     return fread(dst, 4096, 1, stdin) == 1 ? 0 : -1;
 }
@@ -114,9 +86,8 @@ static void SHA256_Final(uint8_t *digest, SHA256_CTX *ctx) { assert(ctx->updated
 
 int main()
 {
-    testCommands();
+    testLink();
 #ifdef NX_UFS_LAYOUT
-    testSmmu();
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
 #endif

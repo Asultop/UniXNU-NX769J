@@ -10,7 +10,7 @@ extern "C" void nx769j_preview_status(void);
 extern "C" int nx769j_cdc_preview_row(const char *, unsigned);
 
 namespace {
-constexpr unsigned width = 1116, height = 2480, limit = 5;
+constexpr unsigned width = 1116, height = 2480, limit = 7;
 struct Preview {
     uint64_t us;
     uint32_t copy;
@@ -271,7 +271,8 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
     }
     // Reserve a sample for the transition and a short follow-up. Intervals
     // are between capture instants, independent of CDC arrival time.
-    constexpr uint64_t spacing[limit] = {0, 0, 2, 10, 30};
+    // RAM45 exhausted five samples before Settings activated. Keep two later views.
+    constexpr uint64_t spacing[limit] = {0, 0, 2, 10, 30, 25, 30};
     if (index < limit && (!index || !logo) && us >= nextAttempt &&
         us - last >= spacing[index] * 1000000ULL && index - __atomic_load_n(&consumed, __ATOMIC_ACQUIRE) < 2) {
         Preview &frame = queue->frames[index & 1];

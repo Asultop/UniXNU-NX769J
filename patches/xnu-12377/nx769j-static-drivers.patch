@@ -1,0 +1,37 @@
+Use the prelinked driver set without waiting for an optional user-space
+daemon to release the registry root. Retain all driver matching and the
+normal daemon callback when it does arrive. The selection is boot-local.
+
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -48,2 +48,3 @@
+ #include <IOKit/assert.h>
+ #include <sys/conf.h>
++#include <pexpert/pexpert.h>
+@@ -187,2 +188,7 @@
+ #if !NO_KEXTD
+-	if (OSKext::iokitDaemonAvailable()) {
++	int staticDrivers = 0;
++	const bool staticBoot = PE_parse_boot_argn("nx769j-static", &staticDrivers, sizeof(staticDrivers)) && staticDrivers == 1;
++	if (staticBoot) {
++		printf("NX769J IOKit static drivers root_busy=%u\n", IOService::getServiceRoot()->getBusyState());
++	}
++	if (OSKext::iokitDaemonAvailable() && !staticBoot) {
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1235,5 +1235,11 @@
+-	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
++	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+-	startDeferredMatches();
++	startDeferredMatches();
+-	getServiceRoot()->adjustBusy(-1);
++	// Pair the boot-time reference only. Driver-owned busy counts stay intact.
++	int staticDrivers = 0;
++	if (!PE_parse_boot_argn("nx769j-static", &staticDrivers, sizeof(staticDrivers)) || staticDrivers != 1) {
++		getServiceRoot()->adjustBusy(-1);
++	} else {
++		printf("NX769J IOKit daemon arrived after static matching\n");
++	}
+-	IOService::publishUserResource(gIOResourceIOKitKey);
++	IOService::publishUserResource(gIOResourceIOKitKey);
+ #endif /* !NO_KEXTD */

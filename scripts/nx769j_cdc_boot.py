@@ -35,13 +35,19 @@ class KernelProgress:
     # Launch.h sends this block immediately after the observer banner. Keep
     # loader state separate from CPU0 milestones and the full raw command line.
     header = (b'DARWINBOOT: kernel va 0x', b'video base 0x', b'entry words ', b'CurrentEL ', b'observer 0x')
+    periodic = re.compile(
+        rb'(?:\[ *\d{1,10}\.\d{6}\]: )?NX769J (?:'
+        rb'(?P<beat>WD kernel beat=\d+ trip=[01] limit_dC=850)|'
+        rb'(?P<sample>UFS sample_us=\d+ copies=\d+ slots=\d+ peak=\d+ waits=\d+ irq=\d+ list=\d+ '
+        rb'read_us=\d+ verify_us=\d+ failures=\d+ integrity=\d+)|'
+        rb'(?P<io>UFS direct=\d+ staged=\d+ busy=\d+ [a-zA-Z0-9= /_.+-]{1,840} vtc=\d+/\d+))\r?')
     request = re.compile(
         rb'Waiting on <dict[^>]*><key>IOProviderClass</key><string[^>]*>IOMedia</string>'
         rb'<key>IOPropertyMatch</key><dict[^>]*><key>UUID</key><string[^>]*>(' + UUID + rb')</string>')
     startup = re.compile(
         rb'SourceStorage: startup (storage-family|root-policies|apfs-family|storage-classes|'
         rb'platform-provider|ufs-start|data-start|log-start|log-check|storage-benchmark|storage-return)\s*$')
-    probe = re.compile(rb'NX769J UFS RO (begin|HC|SMMU|LUN0|unixnu|manifest|SHNGROOT|OS|SystemOS|complete|failure)'
+    probe = re.compile(rb'NX769J UFS RO (begin|HC|SMMU|LUN0|unixnu|manifest|SHNGROOT|OS|SystemOS|medium (?:SystemOS|OS)|complete|failure)'
                        rb'(?: [ -~]{1,200})?\r?$')
     integrity = re.compile(rb'NX769J UFS RO (policy|verified) (OS|SystemOS) ([ -~]{1,128})\r?$')
     mount = re.compile(rb'apfs_log_op_with_proc:\d+: (disk\d+(?:s\d+)*) mount-complete volume ([^,\r\n]{1,100}),')
@@ -86,7 +92,7 @@ class KernelProgress:
         rb'NX769J (GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
-        rb'sample=[1-5]|incomplete|source|pm=[1-4]|'
+        rb'sample=[1-7]|incomplete|source|pm=[1-4]|'
         rb'swap valid=[01]|vsync event=[0-5]|cpu-copy|transfer failure)|'
         rb'ADSP (?:survey|smem|sizes|cmd-db|modem|plan|split|stage|proxy|aoss|qmp|smp2p|master|binding step=[1-8]|grant (?:valid|accepted|revoked|expired)|votes|bcm id=[0-7]|bcm|support|calls|load on=[01]|rails|fifo|link n=(?:1[0-2]|[1-9]))|GPU (?:ARC|DCVS plan|PERF plan|BW plan|ACD plan|HFI plan|CTRL plan|gates|clocks|dispatch|skipped|RO skipped|CX deferred reason=(?:smp|control|opp)|CX deferred|CX skipped|CX blocked|CX|GR0|GMU plan|GMU tcm|GMU tables|GMU clean|GMU released|SMMU scan)|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
@@ -115,9 +121,14 @@ class KernelProgress:
     # Never trigger EDL from a helper crash or from service diagnostics.
     ui_helper = re.compile(rb'(liveactivitiesd|chronod)\[([1-9]\d{0,5})\] Corpse (?:allowed|failure)\b')
     ui_services = (b'SpringBoard', b'backboardd')
+    # A Settings exit is diagnostic only. Never count it toward UI-loop recovery.
+    settings = re.compile(
+        rb'(NX769J Preferences activation pid=([1-9]\d{0,3})|'
+        rb'process Preferences\[([1-9]\d{0,3})\] caught waking the CPU [ -~]{1,160}|'
+        rb'Process\[([1-9]\d{0,3})\] crashed: Preferences\.[ -~]{0,96})\r?$')
     boot_exit = re.compile(rb'NX769J exit pid=([1-9]\d{0,3}) name=([\w.+-]{1,31}) '
                            rb'status=0x([0-9a-f]{1,8}) reason=(\d{1,10}/0x[0-9a-f]{1,16})\r?$')
-    task_trace = re.compile(rb'NX769J (init|SpringBoard|backboardd) (images|frame (?:1[0-5]|\d)) '
+    task_trace = re.compile(rb'NX769J (init|SpringBoard|backboardd|Preferences) (images|frame (?:1[0-5]|\d)) '
                             rb'([ -~]{1,180})\r?$')
     milestones = (
         (rb'NX769J RAM events status=(0x[0-9a-f]{1,8})\b', 'RAM event provider status '),
@@ -149,11 +160,14 @@ class KernelProgress:
     def __init__(self, report=None):
         self.tail = b''
         self.events = {}
+        self.last_periodic = {}
+        self.kernel_watchdog = False
         self.handoff = []
         self.in_header = False
         self.requested_uuid = None
         self.ready = {}
         self.helper_pids = {}
+        self.settings_events = {}
         self.gop_clients = set()
         self.gop_counts = {}
         self.ui_failures = {}
@@ -266,13 +280,24 @@ class KernelProgress:
                 seen.add(pid)
                 if len(seen) in (1, 3):
                     self._record(('helper', name, len(seen)), f'{name.decode()} corpse PIDs: {len(seen)}')
+        if match := self.settings.search(line):
+            pid = match[2] or match[3] or match[4]
+            if int(pid) <= 1024:
+                stage = 'activation' if match[2] else 'wakeups' if match[3] else 'crash'
+                self._settings_event(pid, line, match, stage, stage, stage == 'crash')
+                self._record(('settings', stage, pid), match[1].decode('ascii'))
         if match := self.boot_exit.search(line):
             pid, name, status, reason = match.groups()
-            if int(pid) > (1024 if name in self.ui_services else 64):
+            if int(pid) > (1024 if name in self.ui_services or name == b'Preferences' else 64):
                 return
             # Older builds reported exec shadow teardown under the same PID.
             if (pid, name, status, reason) == (b'1', b'init', b'0', b'0/0x0'):
                 return
+            if name == b'Preferences':
+                detail = f'exit status=0x{status.decode()} reason={reason.decode()}'
+                if int(status, 16) == 9 and reason == b'10/0x8badf00d':
+                    detail += ' (SpringBoard watchdog)'
+                self._settings_event(pid, line, match, 'exit', detail, bool(int(status, 16)))
             self._record(('exit', pid), match[0].rstrip().decode('ascii'))
             # Only explicit, repeated failures qualify. Kernel messages can be
             # duplicated and a new process name in the log is not an exit.
@@ -287,6 +312,16 @@ class KernelProgress:
                     self._record('ui-loop', self.ui_loop)
         if match := self.task_trace.search(line):
             self._record(('trace', match[1], match[2]), match[0].rstrip().decode('ascii'))
+
+    def _settings_event(self, pid, line, match, stage, detail, failed=False):
+        # Only trust the kernel timestamp directly adjacent to this record.
+        prefix = re.fullmatch(rb'\[ *(\d{1,10})\.(\d{6})\]: ', line[:match.start()])
+        us = int(prefix[1]) * 1_000_000 + int(prefix[2]) if prefix else None
+        events = self.settings_events.setdefault(int(pid), {})
+        # The raw and timestamped console copies can arrive in either order.
+        prior = events.get(stage)
+        if prior is None or (prior[0] == detail and prior[1] is None and us is not None):
+            events[stage] = (detail, us, failed)
 
     def _supply(self, line):
         if match := self.bcl_low.fullmatch(line):
@@ -331,6 +366,19 @@ class KernelProgress:
         for line in lines:
             if line == BOOT_LEASE[:-1]:
                 self.in_header = not self.handoff
+                continue
+            if line.rstrip(b'\r') == b'NX769J WD owner=XNU':
+                if not self.kernel_watchdog and self.report:
+                    self.report('DarwinBoot: NX769J WD owner=XNU')
+                self.kernel_watchdog = True
+                continue
+            if match := self.periodic.fullmatch(line):
+                # Keep one sample per family. XNU also prints an untimed echo.
+                key, sample = match.lastgroup, match[match.lastgroup]
+                if self.last_periodic.get(key) != sample:
+                    self.last_periodic[key] = sample
+                    if self.report:
+                        self.report('XNU: NX769J ' + sample.decode('ascii'))
                 continue
             if self.in_header:
                 field = line.rstrip(b'\r')

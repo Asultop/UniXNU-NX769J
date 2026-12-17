@@ -149,12 +149,12 @@ static void report(volatile struct nx_early_console *m)
 static uint64_t deadline, offered;
 static struct nx_wd_line feed;
 static struct nx_edl_input edl;
-static unsigned pending;
+static unsigned pending, kernel_watchdog;
 static void input(uint8_t byte)
 {
     uint64_t now = counter_ticks();
     if (edl.challenge && now - offered >= 15 * counter_hz) edl.challenge = 0;
-    if (nx_wd_byte(&feed, byte) && !edl.challenge && now < deadline &&
+    if (!kernel_watchdog && nx_wd_byte(&feed, byte) && !edl.challenge && now < deadline &&
         DWC3_TX_BYTES - dwc3_queued(dev) >= 128) {
         deadline = now + NX_WD_FEED_SECONDS * counter_hz;
         emit("\r\nNX769J WD ACK ");
@@ -190,6 +190,8 @@ void observer(struct nx_diag_handoff *h)
     volatile struct nx_early_console *m = (void *)(uintptr_t)h->mailbox;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(counter_hz));
     if (!counter_hz || counter_hz > UINT32_MAX || m->magic != NX_EARLY_MAGIC) return;
+    kernel_watchdog = h->kernel_watchdog;
+    uint32_t heartbeat = 0;
     deadline = counter_ticks() + NX_WD_BOOT_SECONDS * counter_hz;
     h->stage = 0x100;
     barrier(NULL);
@@ -204,6 +206,9 @@ void observer(struct nx_diag_handoff *h)
     uint64_t overflow = 0, retry = 0;
     for (;;) {
         uint64_t now = counter_ticks();
+        if (kernel_watchdog)
+            nx_wd_kernel_step(&deadline, &heartbeat, m->heartbeat, now, counter_hz,
+                              m->reached[30] || m->reached[31]);
         if (now >= deadline && now >= retry) {
             retry = now + 5 * counter_hz;
             const char *failure = nx_edl_reset(edl_smc_quiet);
@@ -225,6 +230,7 @@ void observer(struct nx_diag_handoff *h)
         } else {
             if (!connected && DWC3_TX_BYTES - dwc3_queued(dev) >= sizeof(h->log) + 128) {
                 emit("\r\nNX769J DARWINBOOT 24A446 ExitBootServices OK cpu=1 WD armed boot=45 feed=15\r\n");
+                if (kernel_watchdog) emit("NX769J WD owner=XNU\r\n");
                 emit(h->log);
                 connected = 1;
                 seen = 0;

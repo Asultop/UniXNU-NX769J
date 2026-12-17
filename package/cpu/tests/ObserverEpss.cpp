@@ -11,7 +11,14 @@ static uint64_t clockNs = 1000000000;
 static uint64_t mach_absolute_time() { return clockNs; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static unsigned copies;
+static unsigned beats, trips;
+extern "C" void nx769j_kernel_heartbeat(unsigned trip) {
+    if (trip) ++trips;
+    else ++beats;
+}
 extern "C" uint32_t nx769j_gop_copy_number(void) { return copies; }
+static unsigned gpuSubmits;
+extern "C" uint32_t nx769j_compositor_submits(void) { return gpuSubmits; }
 static bool control, bcl;
 static unsigned badSid, polls[8];
 static uint8_t bclRegs[8][256];
@@ -282,6 +289,7 @@ static void checkGovernor() {
         return;
     }
     tick(0);
+    assert(beats == 1 && !trips);
     // EPSS alone can govern the CPU but cannot grant GPU or ADSP power.
     assert(!nx769j_opp_cx_ready() && !nx769j_adsp_power_ready());
     const int gpu = temperature[4];
@@ -307,8 +315,19 @@ static void checkGovernor() {
     assert(touchStart == burst && policies[2].hints && !policies[1].hints);
     ++copies; tick(1u << 3); ++copies; tick(0);
     assert(policies[3].hints && !policies[1].hints);
+    for (int i = 0; i < 12; ++i) tick(0);
+    const unsigned hints = policies[3].hints;
+    ++gpuSubmits;
+    tick(1u << 3);
+    assert(lastSubmitAt == clockNs && policies[3].hints == hints + 1 && !policies[1].hints);
+    for (int i = 0; i < 6; ++i) tick(0);
+    const unsigned expired = policies[3].hints;
+    tick(1u << 3);
+    assert(policies[3].hints == expired);
     sensors[1024 + 0xa0/4 + 2] = 0;
+    const unsigned before = beats;
     tick(0xff); tick(0xff);
+    assert(beats == before && !trips);
     assert(!nx769j_opp_cx_ready());
     for (unsigned d = 1; d < 4; ++d) assert(policies[d].current == 0);
     sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 420;
@@ -318,6 +337,12 @@ static void checkGovernor() {
     domains[2048 + 0x320/4] = 8;
     tick(0xff);
     assert(policies[1].failed && policies[2].failed && !policies[3].failed);
+    sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 849;
+    tick(0xff); tick(0xff);
+    assert(!trips && beats > before);
+    sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 850;
+    tick(0xff); tick(0xff);
+    assert(trips == 1);
     nx769j_opp_tick(0);
     assert(policies[3].failed && domains[0x320/4] == 18 && domains[2048 + 0x320/4] == 8);
 }

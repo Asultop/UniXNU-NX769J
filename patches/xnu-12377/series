@@ -8,6 +8,7 @@ nx769j-dyld-pager.patch
 nx769j-fileset-interfaces.patch
 nx769j-cdc.patch
 nx769j-storage.patch
+nx769j-static-drivers.patch
 nx769j-boot-exit.patch
 nx769j-lockdown-state.patch
 nx769j-spawn-attributes.patch

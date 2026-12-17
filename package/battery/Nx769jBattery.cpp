@@ -1,121 +1,41 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX769J battery service: the phone's battery as iOS looks for it, an IOPMPowerSource.
+// NX769J battery service: the phone's battery as iOS looks for it, an
+// AppleSmartBattery IOPMPowerSource.
 //
 // Ported from the RedwoodBattery implementation in
 // 3rds/nx789j-hakios-ios26/patches/xnu-12377/added/iokit/Kernel/RedwoodBattery.cpp,
 // which publishes the same class for the sibling port. Only the identity differs:
 // the readings come from this board's PMIC gauge rather than an audio DSP, so
 // Nx769jBatteryReport() takes the decoded state and nothing here talks to the
-// bus. Gated on nx769j-batt=2, because a published service with no readings is a
-// battery powerd reads as empty.
+// bus. The class is attached at start, but it is not registered until the first
+// complete reading. Registering an empty service makes the status bar retain 0%.
 //
 
 
 #include <IOKit/IOLib.h>
+#include "Nx769jBattery.h"
+#include "Nx769jBatteryPolicy.h"
+#include "Nx769jBatteryUi.h"
 #include <kern/thread.h>
 extern "C" kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern "C" void thread_deallocate(thread_t);
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
 
 /* The register reader lives in the keys archive, which owns the APID table. A weak
  * reference, so the battery service still links and publishes typed readings when
  * the keys driver is not in the kernel. */
 extern "C" uint32_t nx769j_spmi_window(uint32_t ppid, uint32_t first, uint8_t *out,
     uint32_t count) __attribute__((weak));
-
-/* The same as struct nx769j_battery_state in bsd/sys/nx769j_input.h, which is not seen from here. */
-struct nx769j_battery_state {
-	uint32_t size;
-	int32_t percent_hundredths;
-	int32_t voltage_uv;
-	int32_t current_ua;             /* more than 0 while the battery takes charge */
-	int32_t temperature_hundredths;
-	int32_t present, external, status;
-	int32_t charge_uah, full_uah, design_uah, cycles;
-	int32_t usb_type;
-	int32_t usb_voltage_uv, usb_current_ua;
-	int32_t usb_volt_max_uv;
-	int32_t usb_curr_max_ua;
-	int32_t usb_icl_ua;
-	int32_t usb_adap_type;
-	int32_t usb_real_type;
-	int32_t usb_temp_deci_c;
-	int32_t usb_typec_compliant;
-	int32_t usb_scope;
-	int32_t typec_cc_orient;
-};
-
-extern "C" void Nx769jBatteryReport(const void * state, unsigned size);
-extern "C" bool Nx769jBatteryStart(void);
-
-/* ---- Pure v23 Nx769jBattery dark-idle notify throttle (host-testable, FP_ARITH=0) ---- */
-#define NX769J_BATT_DARK_NOTIFY_MIN_MS     60000ULL
-#define NX769J_BATT_DARK_TEMP_DELTA        100     /* 1.00 C in hundredths */
-#define NX769J_BATT_DARK_VOLT_DELTA_MV     50      /* 50 mV */
-
-struct nx769j_battery_notify_state {
-	bool valid;
-	int percent;
-	int external;
-	bool charging;
-	bool fully_charged;
-	int32_t status;
-	int32_t temp_hundredths;
-	int32_t volt_mv;
-	uint64_t last_notify_ms;
-};
-
-static inline bool
-nx769j_battery_should_notify(struct nx769j_battery_notify_state * st,
-    bool panel_dark, int percent, int external, bool charging, bool fully_charged,
-    int32_t status, int32_t temp_hundredths, int32_t volt_mv, uint64_t now_ms)
-{
-	bool notify = false;
-
-	if (st == NULL || !st->valid || !panel_dark) {
-		notify = true;
-	} else {
-		int64_t dtemp = (int64_t)temp_hundredths - (int64_t)st->temp_hundredths;
-		int64_t dvolt = (int64_t)volt_mv - (int64_t)st->volt_mv;
-		if (dtemp < 0) {
-			dtemp = -dtemp;
-		}
-		if (dvolt < 0) {
-			dvolt = -dvolt;
-		}
-		if (percent != st->percent ||
-		    external != st->external ||
-		    charging != st->charging ||
-		    fully_charged != st->fully_charged ||
-		    status != st->status ||
-		    dtemp >= (int64_t)NX769J_BATT_DARK_TEMP_DELTA ||
-		    dvolt >= (int64_t)NX769J_BATT_DARK_VOLT_DELTA_MV ||
-		    now_ms < st->last_notify_ms ||
-		    (now_ms - st->last_notify_ms) >= NX769J_BATT_DARK_NOTIFY_MIN_MS) {
-			notify = true;
-		}
-	}
-	if (notify && st != NULL) {
-		st->valid = true;
-		st->percent = percent;
-		st->external = external;
-		st->charging = charging;
-		st->fully_charged = fully_charged;
-		st->status = status;
-		st->temp_hundredths = temp_hundredths;
-		st->volt_mv = volt_mv;
-		st->last_notify_ms = now_ms;
-	}
-	return notify;
-}
-/* ---- End pure v23 Nx769jBattery dark-idle notify throttle ---- */
 
 /* ---- Pure Wave 21 adapter-change dark-notify detector (host-testable, FP_ARITH=0) ---- */
 struct nx769j_battery_adapter_notify_state {
@@ -168,27 +88,33 @@ nx769j_clamp_percent(int32_t percent_hundredths)
 }
 /* ---- End pure Wave 21 adapter-change dark-notify detector ---- */
 
-class Nx769jBattery : public IOPMPowerSource
+class AppleSmartBattery : public IOPMPowerSource
 {
-	OSDeclareDefaultStructors(Nx769jBattery);
+	OSDeclareDefaultStructors(AppleSmartBattery);
 
 public:
 	void report(const struct nx769j_battery_state * b);
 	void placeholders(void);
 
 private:
+	void registerForUI(void);
 	void number(const char * key, long long value);
 	void number64(const char * key, long long value);
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
-	void dicts(int32_t cycles, long long chg_mv, long long chg_ma, long long vac_limit_mv);
+	void dicts(const struct nx769j_battery_state * b, int32_t cycles,
+	    long long chg_mv, long long chg_ma, long long vac_limit_mv);
+	bool ui_registered;
 	struct nx769j_battery_notify_state notify_state;
 	struct nx769j_battery_adapter_notify_state adapter_notify_state;
 };
 
-OSDefineMetaClassAndStructors(Nx769jBattery, IOPMPowerSource);
+using Nx769jBattery = AppleSmartBattery;
+OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource);
 
 static Nx769jBattery * battery;
+static bool root_ac_known;
+static bool root_ac_connected;
 
 void
 Nx769jBattery::number(const char * key, long long value)
@@ -323,7 +249,33 @@ adapter_description(int usb_type)
 }
 
 void
-Nx769jBattery::dicts(int32_t cycles, long long chg_mv, long long chg_ma, long long vac_limit_mv)
+Nx769jBattery::registerForUI(void)
+{
+	const OSSymbol * serialKey;
+	OSString * serial;
+
+	if (ui_registered) {
+		return;
+	}
+	/* powerd keeps health and charge history by serial. The battmgr protocol on
+	 * this board does not expose the cell's factory serial, so use one stable
+	 * board identity rather than a random or synthetic per-boot value. */
+	serialKey = OSSymbol::withCString("Serial");
+	serial = OSString::withCString("NX769J-BM2S");
+	if (serialKey != NULL && serial != NULL) {
+		setPSProperty(serialKey, serial);
+	}
+	OSSafeReleaseNULL(serial);
+	OSSafeReleaseNULL(serialKey);
+	number("BatteryPackCount", 1);
+	registerService();
+	ui_registered = true;
+	IOLog("Nx769jBattery: AppleSmartBattery published after the first complete reading\n");
+}
+
+void
+Nx769jBattery::dicts(const struct nx769j_battery_state * b, int32_t cycles,
+    long long chg_mv, long long chg_ma, long long vac_limit_mv)
 {
 	OSDictionary * battData = OSDictionary::withCapacity(4);
 	OSDictionary * lifetime = OSDictionary::withCapacity(3);
@@ -332,6 +284,18 @@ Nx769jBattery::dicts(int32_t cycles, long long chg_mv, long long chg_ma, long lo
 		if (cycles > 0) {
 			dict_set_u32(battData, "CycleCount", (long long) cycles);
 		}
+		dict_set_u32(battData, "DesignCapacity",
+		    nx769j_battery_capacity_mah(b->design_uah));
+		dict_set_u32(battData, "AppleRawMaxCapacity",
+		    nx769j_battery_capacity_mah(b->full_uah));
+		dict_set_u32(battData, "NominalChargeCapacity",
+		    nx769j_battery_capacity_mah(b->full_uah));
+		dict_set_u32(battData, "RemainingCapacity",
+		    nx769j_battery_capacity_mah(b->charge_uah));
+		dict_set_u32(battData, "StateOfCharge",
+		    b->percent_hundredths > 0 ? nx769j_clamp_percent(b->percent_hundredths) : 0);
+		dict_set_u32(battData, "Voltage",
+		    b->voltage_uv > 0 ? b->voltage_uv / 1000 : 0);
 		battData->setObject("LifetimeData", lifetime);
 		dict_set_u32(chargerData, "ChargingVoltage", chg_mv > 0 ? chg_mv : 0LL);
 		dict_set_u32(chargerData, "ChargingCurrent", chg_ma > 0 ? chg_ma : 0LL);
@@ -347,7 +311,7 @@ Nx769jBattery::dicts(int32_t cycles, long long chg_mv, long long chg_ma, long lo
 void
 Nx769jBattery::placeholders(void)
 {
-	dicts(0, 0LL, 0LL, 0LL);
+	ui_registered = false;
 }
 
 struct nx769j_adapter_rating {
@@ -378,8 +342,6 @@ struct nx769j_adapter_rating {
 #define NX769J_BATT_MAX_MV              12000LL   /* Safe 1S/2S pack ceiling (12 V) */
 #define NX769J_BATT_MIN_MA              -30000LL
 #define NX769J_BATT_MAX_MA              30000LL
-#define NX769J_BATT_MIN_TEMP_HUNDREDTHS -4000LL   /* -40.00 C */
-#define NX769J_BATT_MAX_TEMP_HUNDREDTHS 12500LL   /* +125.00 C */
 #define NX769J_BATT_MAX_MAH             50000LL
 #define NX769J_BATT_MAX_CYCLES          50000LL
 
@@ -500,7 +462,8 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 	long long current_ma = nx769j_clamp_ll((long long) (b->current_ua / 1000),
 	    NX769J_BATT_MIN_MA, NX769J_BATT_MAX_MA);
 	long long temp_hundredths = nx769j_clamp_ll((long long) b->temperature_hundredths,
-	    NX769J_BATT_MIN_TEMP_HUNDREDTHS, NX769J_BATT_MAX_TEMP_HUNDREDTHS);
+	    NX769J_BATTERY_MIN_TEMP_HUNDREDTHS, NX769J_BATTERY_MAX_TEMP_HUNDREDTHS);
+	uint32_t temp_deci_kelvin = 0, maximum_capacity_percent;
 	int32_t clamped_cycles = b->cycles > 0 ?
 	    (int32_t) nx769j_clamp_ll((long long) b->cycles, 0LL, NX769J_BATT_MAX_CYCLES) : 0;
 
@@ -508,23 +471,36 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 	bool charging = ar.external_connected && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
 	bool fully_charged = ar.external_connected && (b->status == 4 || percent == 100);    /* POWER_SUPPLY_STATUS_FULL */
 
+	/* IOPMPowerSource notifications alone do not update the root domain's AC
+	 * state, which starts attached. Push each presence edge through the same
+	 * private notification Apple uses for the system power-source owner. */
+	if (!root_ac_known || root_ac_connected != ar.external_connected) {
+		IOPMrootDomain * root = IOService::getPMRootDomain();
+		if (root != NULL) {
+			root->receivePowerNotification(kIOPMSetACAdaptorConnected |
+			    (ar.external_connected ? kIOPMSetValue : 0));
+			root_ac_known = true;
+			root_ac_connected = ar.external_connected;
+		}
+	}
+
 	setBatteryInstalled(b->present != 0);
 	setExternalConnected(ar.external_connected);
 	setExternalChargeCapable(ar.charge_capable);
 	setIsCharging(charging);
+	setAtCriticalLevel(!ar.external_connected && percent <= 10);
 	flag("FullyCharged", fully_charged);
 	flag("AppleRawExternalConnected", ar.external_connected);
 	setCurrentCapacity((unsigned) percent);
 	setMaxCapacity(100);
 	setVoltage((unsigned) batt_mv);
+	setAmperage((int) current_ma);
 	/* Use 64-bit OSNumber so signed discharge current (e.g. -124 mA) sign-extends cleanly on arm64e. */
 	number64(kIOPMPSAmperageKey, current_ma);
 	number64("InstantAmperage", current_ma);
-	if (b->temperature_hundredths >= NX769J_BATT_MIN_TEMP_HUNDREDTHS &&
-	    b->temperature_hundredths <= NX769J_BATT_MAX_TEMP_HUNDREDTHS) {
-		number64("Temperature", (long long) b->temperature_hundredths);
-	} else {
-		number64("Temperature", temp_hundredths);
+	if (nx769j_battery_temperature_deci_kelvin(b->temperature_hundredths,
+	    &temp_deci_kelvin)) {
+		number64("Temperature", (long long) temp_deci_kelvin);
 	}
 	if (b->charge_uah > 0) {
 		number("AppleRawCurrentCapacity",
@@ -539,10 +515,15 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 		number("DesignCapacity",
 		    nx769j_clamp_ll((long long) b->design_uah / 1000LL, 0LL, NX769J_BATT_MAX_MAH));
 	}
+	maximum_capacity_percent = nx769j_battery_maximum_capacity_percent(
+	    b->full_uah, b->design_uah);
+	if (maximum_capacity_percent > 0) {
+		number("MaximumCapacityPercent", maximum_capacity_percent);
+	}
 	if (clamped_cycles > 0) {
 		setCycleCount((unsigned) clamped_cycles);
 	}
-	dicts(clamped_cycles,
+	dicts(b, clamped_cycles,
 	    ar.external_connected ? ar.live_mv : 0LL,
 	    ar.external_connected ? ar.live_ma : 0LL,
 	    ar.external_connected ? ar.rated_mv : 0LL);
@@ -583,19 +564,20 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 			none->release();
 		}
 	}
+	registerForUI();
 	{
 		AbsoluteTime now_ab;
 		uint64_t now_ns = 0;
-		/* The dark-idle throttle exists to keep powerd quiet while the panel is
-		 * off. This port has no panel-off query to ask, so every update counts as
-		 * "panel lit" and the throttle never suppresses a notification; the
-		 * threshold logic stays here for when the display reports its state. */
-		bool panel_dark = false;
+		/* There is no panel-state query in this port. Treat an unknown state as
+		 * throttled: a changed battery or adapter still notifies immediately,
+		 * while an unchanged two-second gauge sample waits for the sixty-second
+		 * deadline instead of waking powerd on every read. */
+		bool throttle_notifications = true;
 
 		clock_get_uptime(&now_ab);
 		absolutetime_to_nanoseconds(now_ab, &now_ns);
 		uint64_t now_ms = now_ns / 1000000ULL;
-		bool should_notify = nx769j_battery_should_notify(&notify_state, panel_dark, percent,
+		bool should_notify = nx769j_battery_should_notify(&notify_state, throttle_notifications, percent,
 		    ar.external_connected ? 1 : 0, charging, fully_charged, b->status,
 		    (int32_t) temp_hundredths, (int32_t) batt_mv, now_ms);
 		bool adapter_changed = nx769j_battery_adapter_changed(&adapter_notify_state,
@@ -613,7 +595,7 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 static Nx769jBattery *
 make_service(void)
 {
-	Nx769jBattery * made = OSTypeAlloc(Nx769jBattery);
+	AppleSmartBattery * made = OSTypeAlloc(AppleSmartBattery);
 	IOService * platform = IOService::getPlatform();
 
 	if (platform == NULL || made == NULL || !made->init()) {
@@ -625,13 +607,12 @@ make_service(void)
 		made->release();
 		return NULL;
 	}
-	made->setName("Nx769jBattery");
+	made->setName("AppleSmartBattery");
 	if (!made->start(platform)) {
 		made->detach(platform);
 		made->release();
 		return NULL;
 	}
-	made->registerService();
 	return made;
 }
 
@@ -671,37 +652,6 @@ decimal(const char ** cursor)
  * register pair; 244.141 uV is the same counts read through the SRAM shadow,
  * which is why one value can read as 2 V or 4 V (scripts/nx769j-batt-decode.py
  * carries the identical constants and the same 3.0-4.5 V plausibility window). */
-static int32_t
-microvolts_from(uint16_t count, int sram)
-{
-	return (int32_t) ((int64_t) count * (sram ? 244141 : 122070) / 1000);
-}
-
-static bool
-plausible_cell(int32_t uv)
-{
-	return uv >= 3000000 && uv <= 4500000;
-}
-
-/* A coarse open-circuit curve, only for the case where the gauge publishes
- * voltage but no percentage. The published capacity is marked as derived in the
- * log line so a wrong curve cannot look like a gauge reading. */
-static int
-percent_from_voltage(int32_t uv)
-{
-	static const int32_t table[][2] = {
-		{ 4350000, 100 }, { 4150000, 95 }, { 4050000, 85 }, { 3950000, 70 },
-		{ 3870000, 55 }, { 3800000, 40 }, { 3740000, 30 }, { 3680000, 20 },
-		{ 3550000, 10 }, { 3400000, 3 }, { 3300000, 0 },
-	};
-	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
-		if (uv >= table[i][0]) {
-			return (int) table[i][1];
-		}
-	}
-	return 0;
-}
-
 static int
 hexadecimal(const char ** cursor)
 {
@@ -757,8 +707,10 @@ identify(const char * args)
 	}
 	uint16_t value = (uint16_t) (window[0] | window[1] << 8);
 	uint16_t copy = (uint16_t) (window[6] | window[7] << 8);
-	int32_t direct = microvolts_from(value, 0), sram = microvolts_from(value, 1);
-	bool ok_direct = plausible_cell(direct), ok_sram = plausible_cell(sram);
+	int32_t direct = nx769j_battery_microvolts_from(value, false);
+	int32_t sram = nx769j_battery_microvolts_from(value, true);
+	bool ok_direct = nx769j_battery_plausible_cell(direct);
+	bool ok_sram = nx769j_battery_plausible_cell(sram);
 	IOLog("NX769J BATT id ppid %04x r %02x raw %04x copy %04x direct %d uV sram %d uV\n",
 	    (unsigned) ppid, (unsigned) first, value, copy, direct, sram);
 	if (value != copy) {
@@ -771,7 +723,7 @@ identify(const char * args)
 		return;
 	}
 	int32_t uv = ok_direct ? direct : sram;
-	int percent = percent_from_voltage(uv);
+	int percent = nx769j_battery_percent_from_voltage(uv);
 	IOLog("NX769J BATT id: gauge at ppid %04x r %02x, %s decoder, %d uV, %d%% from voltage\n",
 	    (unsigned) ppid, (unsigned) first, ok_direct ? "direct" : "sram", uv, percent);
 }
@@ -811,8 +763,10 @@ scan(const char * args)
 			windows++;
 			uint16_t value = (uint16_t) (window[0] | window[1] << 8);
 			uint16_t copy = (uint16_t) (window[6] | window[7] << 8);
-			int32_t direct = microvolts_from(value, 0), sram = microvolts_from(value, 1);
-			bool ok_direct = plausible_cell(direct), ok_sram = plausible_cell(sram);
+			int32_t direct = nx769j_battery_microvolts_from(value, false);
+			int32_t sram = nx769j_battery_microvolts_from(value, true);
+			bool ok_direct = nx769j_battery_plausible_cell(direct);
+			bool ok_sram = nx769j_battery_plausible_cell(sram);
 
 			if (value != copy || ok_direct == ok_sram) {
 				continue;
@@ -820,7 +774,8 @@ scan(const char * args)
 			hits++;
 			IOLog("NX769J BATT scan: candidate ppid %04x r %02x raw %04x %s decoder %d uV %d%%\n",
 			    (unsigned) ppid, (unsigned) bases[k], value, ok_direct ? "direct" : "sram",
-			    ok_direct ? direct : sram, percent_from_voltage(ok_direct ? direct : sram));
+			    ok_direct ? direct : sram,
+			    nx769j_battery_percent_from_voltage(ok_direct ? direct : sram));
 		}
 	}
 	IOLog("NX769J BATT scan: %u candidate(s) from %u window(s)\n", hits, windows);
@@ -833,15 +788,12 @@ scan(const char * args)
  * gauge reads as "N reject(s)" instead of a stale number. The charger fields keep
  * whatever the last typed reading set, because charger detection is a separate
  * input this path does not own. */
-/* The gauge this board answers at, from docs/PMIC-ARBITER.md: ppid 0060 r a0, the
- * shadow pair agreed and the SRAM rule decoded the read as 78%. */
-#define NX769J_GAUGE_PPID     0x0060u
-#define NX769J_GAUGE_REGISTER 0xa0u
 static const uint32_t kAutoPeriodMs = 2000;
 static volatile uint32_t gAutoPpid, gAutoReg;
 static volatile bool gAutoRunning;
 static volatile uint32_t gAutoReports, gAutoRejects;
-static int gAutoExternal = 1, gAutoStatus, gAutoMilliamps;
+static struct nx769j_battery_state gAutoChargerState;
+static volatile bool gAutoChargerKnown;
 
 static bool
 autoRead(int32_t * uv)
@@ -855,17 +807,13 @@ autoRead(int32_t * uv)
 	if (n < 8) {
 		return false;
 	}
-	uint16_t value = (uint16_t) (window[0] | window[1] << 8);
-	uint16_t copy = (uint16_t) (window[6] | window[7] << 8);
-	if (value != copy) {
+	bool sram = false;
+	int32_t decoded;
+	if (nx769j_battery_decode_gauge(window, n, &sram, &decoded) != NX769J_BATTERY_GAUGE_VALID) {
 		return false;
 	}
-	int32_t direct = microvolts_from(value, 0), sram = microvolts_from(value, 1);
-	bool ok_direct = plausible_cell(direct), ok_sram = plausible_cell(sram);
-	if (ok_direct == ok_sram) {
-		return false;
-	}
-	*uv = ok_direct ? direct : sram;
+	(void) sram;
+	*uv = decoded;
 	return true;
 }
 
@@ -873,30 +821,22 @@ static void
 autoPublish(int32_t uv)
 {
 	struct nx769j_battery_state b = {};
-	int percent = percent_from_voltage(uv);
+	int percent = nx769j_battery_percent_from_voltage(uv);
+	bool charger_known = __atomic_load_n(&gAutoChargerKnown, __ATOMIC_ACQUIRE);
 
+	if (charger_known) {
+		b = gAutoChargerState;
+	}
 	b.size = sizeof(b);
 	b.percent_hundredths = percent * 100;
 	b.voltage_uv = uv;
-	b.current_ua = gAutoMilliamps * 1000;
-	/* No temperature field: this path reads a voltage, not a sensor, and a plausible
-	 * 25.00 C would be published as a measurement iOS can act on. An omitted key
-	 * reads as "not reported", which is what this path knows. */
+	if (!charger_known || !nx769j_battery_temperature_valid(b.temperature_hundredths)) {
+		b.temperature_hundredths = NX769J_BATT_TEMP_INVALID;
+	}
 	b.present = 1;
-	b.external = gAutoExternal;
-	b.status = gAutoStatus;
 	b.charge_uah = (int32_t) (5000000LL * percent / 100);
 	b.full_uah = 5000000;
 	b.design_uah = 5000000;
-	b.usb_type = gAutoExternal ? 1 : 0;
-	b.usb_voltage_uv = gAutoExternal ? 5000000 : 0;
-	b.usb_current_ua = b.current_ua > 0 ? b.current_ua : 0;
-	b.usb_volt_max_uv = gAutoExternal ? 5000000 : 0;
-	b.usb_curr_max_ua = gAutoExternal ? 3000000 : 0;
-	b.usb_icl_ua = b.usb_curr_max_ua;
-	b.usb_adap_type = gAutoExternal ? 1 : 0;
-	b.usb_real_type = b.usb_adap_type;
-	b.usb_typec_compliant = 1;
 	gAutoReports++;
 	if (gAutoReports == 1 || gAutoReports % 15 == 0) {
 		IOLog("NX769J BATT auto: %d%% %d mV, %u report(s), %u reject(s)\n",
@@ -956,6 +896,12 @@ autoArm(uint32_t ppid, uint32_t reg)
 extern "C" void
 Nx769jBatteryBoot(void)
 {
+	unsigned mode = 0;
+
+	if (!PE_parse_boot_argn("nx769j-batt", &mode, sizeof(mode)) ||
+	    !nx769j_battery_boot_publish(mode)) {
+		return;
+	}
 	if (!Nx769jBatteryStart()) {
 		return;
 	}
@@ -1037,9 +983,8 @@ Nx769jBatteryCommand(const char * args)
 	b.typec_cc_orient = 0;
 	IOLog("Nx769jBattery: typed reading %d%%, %d mV, %d mA, external %d, status %d\n",
 	    percent, millivolts, milliamps, b.external, b.status);
-	gAutoExternal = external ? 1 : 0;
-	gAutoStatus = b.status;
-	gAutoMilliamps = milliamps;
+	gAutoChargerState = b;
+	__atomic_store_n(&gAutoChargerKnown, true, __ATOMIC_RELEASE);
 	Nx769jBatteryReport(&b, sizeof(b));
 }
 

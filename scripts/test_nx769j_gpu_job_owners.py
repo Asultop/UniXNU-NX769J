@@ -6,7 +6,9 @@ import tempfile
 import unittest
 
 
-INCLUDE = Path(__file__).resolve().parents[1] / 'package/gpu'
+ROOT = Path(__file__).resolve().parents[1]
+INCLUDE = ROOT / 'package/gpu'
+JOB_PATCH = ROOT / 'patches/drivers/Adreno740/nx769j-job-owners.patch'
 CXX = next((path for cmd in ('c++', 'g++', 'clang++') if (path := shutil.which(cmd))), None)
 FIXTURE = r'''
 #include "GpuJobOwners.h"
@@ -18,12 +20,29 @@ int main()
     GpuJobOwners owners;
     const auto springboard = GpuJobOwners::classify("SpringBoard");
     const auto backboardd = GpuJobOwners::classify("backboardd");
+    const auto preferences = GpuJobOwners::classify("Preferences");
+    const auto widgetDefault = GpuJobOwners::classify("WidgetRenderer_Default");
+    const auto widgetHome = GpuJobOwners::classify("WidgetRenderer_Home");
+    const auto weather = GpuJobOwners::classify("Weather");
+    const auto weatherWidget = GpuJobOwners::classify("WeatherWidget");
+    const auto calendarWidget = GpuJobOwners::classify("CalendarWidget");
+    const auto posterBoard = GpuJobOwners::classify("PosterBoard");
+    const auto posterExtension = GpuJobOwners::classify("CollectionsPoster");
+    const auto posterProvider = GpuJobOwners::classify("AmbientPhotoFramePosterProvider");
     const auto vktest = GpuJobOwners::classify("vktest");
     const auto mtltest = GpuJobOwners::classify("mtltest");
+    const auto unknown = GpuJobOwners::classify("backboardd-debug");
     assert(springboard == GpuJobOwners::SpringBoard && backboardd == GpuJobOwners::Backboardd);
+    assert(preferences == GpuJobOwners::Preferences && widgetDefault == GpuJobOwners::WidgetDefault);
+    assert(widgetHome == GpuJobOwners::WidgetHome && weather == GpuJobOwners::Weather);
+    assert(weatherWidget == GpuJobOwners::WeatherWidget && calendarWidget == GpuJobOwners::CalendarWidget);
+    assert(posterBoard == GpuJobOwners::Poster && posterExtension == GpuJobOwners::Poster);
+    assert(posterProvider == GpuJobOwners::Poster && unknown == GpuJobOwners::Unknown);
     assert(vktest == GpuJobOwners::VkTest && mtltest == GpuJobOwners::MtlTest);
-    for (const char *unknown : {"", "backboard", "backboardd-debug", "unknown"})
-        assert(GpuJobOwners::classify(unknown) == GpuJobOwners::Count);
+    assert(GpuJobOwners::classify("") == GpuJobOwners::Count);
+    for (const char *unmatched : {"backboard", "unknown", "com.apple.example"})
+        assert(GpuJobOwners::classify(unmatched) == GpuJobOwners::Unknown);
+    static_assert(GpuJobOwners::ProcessNameBytes > 22, "long process names must remain observable");
 
     owners.property(backboardd, false);
     owners.property(backboardd, true);
@@ -33,11 +52,13 @@ int main()
     owners.driverReturn(backboardd, 0x4147, 0xe00002d5, false);
     owners.driverReturn(mtltest, 0x4147, 0, true);
     owners.driverReturn(GpuJobOwners::Count, 0x4147, 0, true);
+    owners.driverReturn(GpuJobOwners::Unknown, 0x4147, 0, true);
     const auto client = owners.discovery(backboardd);
     assert(client.nameReads == 1 && client.classReads == 1);
     assert(client.pluginRequests == 2 && !client.pluginCreated && client.lastPluginStatus == 0xe00002d5);
     assert(client.otherRequests == 1 && client.lastOtherType == 1);
     assert(owners.discovery(mtltest).pluginCreated == 1);
+    assert(owners.discovery(GpuJobOwners::Unknown).pluginCreated == 1);
     assert(!owners.discovery(springboard).pluginRequests);
     assert(!owners.read(mtltest, GpuJobOwners::Submitted).count);
 
@@ -51,6 +72,13 @@ int main()
     owners.note(springboard, GpuJobOwners::Dropped, 71, 23);
     owners.note(mtltest, GpuJobOwners::Submitted, 81, 24);
     owners.note(mtltest, GpuJobOwners::Retired, 81, 24);
+    owners.note(preferences, GpuJobOwners::Submitted, 91, 30);
+    owners.note(preferences, GpuJobOwners::Retired, 91, 30);
+    owners.note(widgetDefault, GpuJobOwners::Submitted, 92, 31);
+    owners.note(widgetDefault, GpuJobOwners::Retired, 92, 31);
+    owners.note(posterBoard, GpuJobOwners::Submitted, 93, 32);
+    owners.note(posterBoard, GpuJobOwners::Retired, 93, 32);
+    owners.note(unknown, GpuJobOwners::Submitted, 94, 33);
     for (unsigned i = 0; i < 64; ++i) {
         owners.note(vktest, GpuJobOwners::Submitted, 100+i, 25+i);
         owners.note(vktest, GpuJobOwners::Retired, 100+i, 25+i);
@@ -59,6 +87,10 @@ int main()
     assert(dropped.count == 1 && dropped.pid == 71 && dropped.fence == 23);
     assert(owners.read(springboard, GpuJobOwners::Retired).count == 0);
     assert(owners.read(mtltest, GpuJobOwners::Retired).count == 1);
+    assert(owners.read(preferences, GpuJobOwners::Retired).count == 1);
+    assert(owners.read(widgetDefault, GpuJobOwners::Retired).count == 1);
+    assert(owners.read(posterBoard, GpuJobOwners::Retired).count == 1);
+    assert(owners.read(unknown, GpuJobOwners::Submitted).count == 1);
     const auto last = owners.read(vktest, GpuJobOwners::Retired);
     assert(last.count == 64 && last.pid == 163 && last.fence == 88);
 }
@@ -75,6 +107,11 @@ class JobOwners(unittest.TestCase):
             subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(INCLUDE),
                             str(source), '-o', str(exe)], check=True, timeout=30)
             subprocess.run([str(exe)], check=True, timeout=10)
+
+    def test_driver_uses_full_process_name_buffer(self):
+        patch = JOB_PATCH.read_text(encoding='utf-8')
+        self.assertIn('char name[GpuJobOwners::ProcessNameBytes]{};', patch)
+        self.assertNotIn('char name[20]{};', patch)
 
 
 if __name__ == '__main__':

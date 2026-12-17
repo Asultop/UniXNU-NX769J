@@ -22,7 +22,7 @@ commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
 commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 
 [source."ShengUfs"]
-commit = "e2b32cc429e8cf1501161c1d8c517f8994ceb9b2"
+commit = "8f7ea0f20edef952a62233275c2e1ac659f281e2"
 
 [source."SoftwareAES"]
 commit = "4a45326da5c2cd6fe6813d79ee43db20805628af"
@@ -52,7 +52,7 @@ commit = "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
 commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
 
 [source."sm8650"]
-commit = "9e6fc5d706fc4d9f971bf56c23f42ce4b3b12f55"
+commit = "6883ccc6901ed3eab8ff3c8635e368e2f9666722"
 
 [source."xnu"]
 commit = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"

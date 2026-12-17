@@ -9,6 +9,7 @@
 #define _PACKAGE_BATTERY_NX769JBATTERY_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,9 +36,9 @@ struct nx769j_battery_state {
 	int32_t typec_cc_orient;
 };
 
-/* Publishes the reading, creating the service on the first call. */
+/* Publishes the reading and registers AppleSmartBattery on the first valid call. */
 void Nx769jBatteryReport(const void * state, unsigned size);
-/* Creates the service without a reading; false when the class is unavailable. */
+/* Attaches the service without registering an empty reading. */
 bool Nx769jBatteryStart(void);
 
 #ifdef __cplusplus

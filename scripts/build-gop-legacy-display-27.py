@@ -354,6 +354,9 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 state = ROOT / 'kits/nx769j/KeyStoreBoard.cpp'
 compile_cpp(state, OUT / 'KeyStoreBoard.o', extra=('-DNX769J_D94AP_RAM_EVENTS=1',))
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
+dpu = source.parent / 'dpu/DpuQualifyProbe.cpp'
+platform_headers = Path(os.environ['UNIXNU_DEVICE']) / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'
+compile_cpp(dpu, OUT / 'DpuQualifyProbe.o', extra=('-I', str(platform_headers)))
 support = ROOT / 'kits/nx769j/display/LegacyDisplaySupport27.cpp'
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 preview = source.with_name('GopPreview.cpp')
@@ -447,13 +450,14 @@ print(f'NX769J HID: {len(hid_slots)} IOHIDDevice slots, {len(hid_bindings)} orig
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
-     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
+     OUT / 'LegacyDisplayProbe.o', OUT / 'DpuQualifyProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
      OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'PeerService.o', OUT / 'GpuSurvey.o',
      OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
 sources = [gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')), Path(__file__).with_name('nx769j_gpu_firmware.py'),
            adsp / 'Survey.cpp', peer, *sorted(adsp.glob('*.h')), *sorted((adsp.parent / 'transport').glob('*.h')),
-           original, staged, *sorted(gop.glob('Native*.h')), source, support, preview, ABI_PATH,
+           original, staged, *sorted(gop.glob('Native*.h')), source, source.with_name('Nx769jHalfCopy.h'), support, preview, ABI_PATH,
+           dpu, dpu.with_name('DpuQualify.h'), platform_headers / 'Sm8650Mdss.h',
            opp, opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 

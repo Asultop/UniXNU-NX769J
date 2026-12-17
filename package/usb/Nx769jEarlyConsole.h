@@ -15,12 +15,14 @@ struct nx_early_console {
     uint64_t esr, elr, far;
     uint64_t lr, x0, x1;
     uint32_t reached[32];
-    uint8_t pad[64];
+    uint32_t heartbeat;
+    uint8_t pad[60];
     uint8_t text[NX_EARLY_BYTES];
 };
 _Static_assert(offsetof(struct nx_early_console, reached) == 64, "start.s marks");
 _Static_assert(offsetof(struct nx_early_console, esr) == 16, "start.s exception");
 _Static_assert(offsetof(struct nx_early_console, lr) == 40, "start.s exception context");
+_Static_assert(offsetof(struct nx_early_console, heartbeat) == 192, "XNU watchdog cache line");
 _Static_assert(offsetof(struct nx_early_console, text) == 256, "DarwinBoot console");
 _Static_assert(sizeof(struct nx_early_console) == 0x10100, "DarwinBoot extent");
 #endif

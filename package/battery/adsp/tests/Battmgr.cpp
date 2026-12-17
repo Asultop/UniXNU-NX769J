@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../Battmgr.h"
+#include "../../Nx769jBatteryTransport.h"
 #include <cassert>
 #include <cstring>
 
@@ -23,6 +24,24 @@ static constexpr struct {
     {Battmgr::Full,        0x30, 17, 4900000},
     {Battmgr::Design,      0x30, 16, 5000000},
     {Battmgr::Cycles,      0x30, 15,     597},
+    {Battmgr::ChargeType,  0x30,  3,       2},
+    {Battmgr::BatteryMaxVoltage, 0x30, 8, 9000000},
+    {Battmgr::Health,      0x30,  1,       1},
+    {Battmgr::TimeToFull,  0x30, 19,    7200},
+    {Battmgr::TimeToEmpty, 0x30, 20,       0},
+    {Battmgr::UsbVoltage,  0x32,  1, 9000000},
+    {Battmgr::UsbCurrent,  0x32,  3, 1500000},
+    {Battmgr::UsbVoltageMax, 0x32, 2, 9000000},
+    {Battmgr::UsbCurrentMax, 0x32, 4, 3000000},
+    {Battmgr::UsbInputCurrentLimit, 0x32, 5, 2000000},
+    {Battmgr::UsbType,     0x32,  6,       6},
+    {Battmgr::UsbAdapterType, 0x32, 7,     6},
+    {Battmgr::UsbTemperature, 0x32, 10, 3100},
+    {Battmgr::UsbRealType, 0x32, 11,       8},
+    {Battmgr::UsbTypeCCompliant, 0x32, 12, 1},
+    {Battmgr::UsbSuspend,  0x32, 14,       0},
+    {Battmgr::UsbPresent,  0x32, 15,       1},
+    {Battmgr::TypeCOrientation, 0x30, 29,  1},
 };
 static_assert(sizeof(readings) / sizeof(*readings) == Battmgr::Fields);
 
@@ -64,11 +83,11 @@ static void completeCycle() {
         request(b, i, i);
         assert(reply(b, i, i) == (i + 1 == Battmgr::Fields ? Result::Done : Result::Next));
     }
-    const auto *s = b.fresh(1, 20);
+    const auto *s = b.fresh(1, 100);
     assert(s && s->sampledMs == 0);
     for (const auto &r : readings)
         assert(s->has(r.field) && s->value[r.field] == r.value);
-    assert(!b.fresh(1, 9) && !b.fresh(2, 20));
+    assert(!b.fresh(1, 9) && !b.fresh(2, 100));
     assert(b.fresh(1, 15000) && !b.fresh(1, 15001));
 }
 
@@ -107,7 +126,11 @@ static void linkChanges() {
 }
 
 static void rejectedReadings() {
-    const int32_t invalid[] = {10001, 2, 0, -1, 0, -4001, INT32_MIN, -1, 0, 0, 10001};
+    const int32_t invalid[] = {
+        10001, 2, 0, -1, 0, -4001, INT32_MIN, -1, 0, 0, 10001,
+        -1, 0, 0x100, -1, -1, -1, INT32_MIN, -1, -1, -1, 0x10000,
+        0x10000, -4001, 0x83, 2, 2, 2, 0x10000
+    };
     static_assert(sizeof(invalid) / sizeof(*invalid) == Battmgr::Fields);
     for (unsigned i = 0; i < Battmgr::Fields; ++i) {
         for (unsigned error = 0; error <= 1; ++error) {
@@ -187,7 +210,8 @@ static void optionalTimeout() {
     assert(reply(b, Battmgr::Temperature, 2002) == Result::Next);
     exchange(b, Battmgr::Current, Battmgr::Cycles, 2002);
     request(b, Battmgr::Cycles, 2002);
-    assert(reply(b, Battmgr::Cycles, 4003) == Result::Done);
+    assert(b.timeout(1, 4002) == Result::Next);
+    exchange(b, Battmgr::ChargeType, Battmgr::Fields, 4003);
     const auto *s = b.fresh(1, 4003);
     assert(s && s->sampledMs == 0 && !s->has(Battmgr::Voltage) && !s->has(Battmgr::Cycles));
     assert(b.begin(1));
@@ -195,8 +219,9 @@ static void optionalTimeout() {
     assert(reply(b, Battmgr::Voltage, 5000) == Result::Ignored);
     exchange(b, Battmgr::Temperature, Battmgr::Design, 5000);
     request(b, Battmgr::Design, 5000);
-    assert(reply(b, Battmgr::Design, 5000) == Result::Done);
-    assert(b.fresh(1, 5000) && !b.fresh(1, 5000)->has(Battmgr::Voltage));
+    assert(b.timeout(1, 7000) == Result::Next);
+    exchange(b, Battmgr::ChargeType, Battmgr::Fields, 7000);
+    assert(b.fresh(1, 7000) && !b.fresh(1, 7000)->has(Battmgr::Voltage));
     assert(b.connect(2) && b.begin(2));
     exchange(b, 0, Battmgr::Fields, 6000, 2); // Both properties return on reconnect.
 }
@@ -233,19 +258,21 @@ static void requiredOnly() {
     Battmgr b;
     assert(b.connect(1) && b.begin(1));
     exchange(b, 0, Battmgr::Voltage, 0);
+    uint64_t now = 0;
     for (unsigned i = Battmgr::Voltage; i < Battmgr::Fields; ++i) {
-        const uint64_t now = 2000 * (i - Battmgr::Voltage);
         request(b, i, now);
         assert(b.timeout(1, now + 2000) == (i + 1 == Battmgr::Fields ? Result::Done : Result::Next));
+        now += 2000;
     }
-    const auto *s = b.fresh(1, 14000);
-    assert(s && s->valid == Battmgr::Required && s->sampledMs == 0);
+    // The first cycle cannot publish a sample that aged out while optional
+    // fields were timing out. The failed fields are disabled for this channel.
+    assert(!b.fresh(1, now));
     assert(b.begin(1));
-    exchange(b, 0, Battmgr::UsbOnline, 15000);
-    request(b, Battmgr::UsbOnline, 15000);
-    assert(reply(b, Battmgr::UsbOnline, 15001) == Result::Done);
-    s = b.fresh(1, 15001);
-    assert(s && s->valid == Battmgr::Required && s->sampledMs == 15000);
+    exchange(b, 0, Battmgr::UsbOnline, now + 1);
+    request(b, Battmgr::UsbOnline, now + 1);
+    assert(reply(b, Battmgr::UsbOnline, now + 1) == Result::Done);
+    const auto *s = b.fresh(1, now + 1);
+    assert(s && s->valid == Battmgr::Required && s->sampledMs == now + 1);
 }
 
 static void notifications() {
@@ -269,6 +296,79 @@ static void notifications() {
     assert(b.receive(1, 2000, note, 16) == Result::Notification);
     assert(b.timeout(1, 2001) == Result::Reconnect); // No advance or deadline extension.
     assert(b.receive(1, 2002, note, 16) == Result::Ignored);
+}
+
+static void chargerView() {
+    Battmgr::Sample s{};
+    s.sampledMs = 42;
+    for (const auto &r : readings) {
+        s.valid |= 1u << r.field;
+        s.value[r.field] = r.value;
+    }
+    s.value[Battmgr::UsbOnline] = 1;
+    s.value[Battmgr::Status] = 1;
+    Battmgr::Sample::Charger out{};
+    assert(s.charger(42, out));
+    assert(out.valid == s.valid && out.external_known && out.external_connected);
+    assert(out.status_known && out.charging && !out.fully_charged && !out.suspended);
+    assert(out.status == 1 && out.usb_type == 6 && out.adapter_type == 6);
+    assert(out.real_type == 8 && out.effective_type == 8);
+    assert(out.battery_ma == -643 && out.input_mv == 9000 && out.input_ma == 1500);
+    assert(out.input_max_mv == 9000 && out.input_max_ma == 3000 && out.input_limit_ma == 2000);
+    assert(out.input_temperature == 310 && out.typec_compliant == 1 && out.typec_orientation == 1);
+
+    s.value[Battmgr::Status] = 1;
+    assert(s.charger(42, out) && out.charging);
+    s.value[Battmgr::Status] = 4;
+    assert(s.charger(42, out) && out.fully_charged && !out.charging);
+    s.value[Battmgr::Status] = 3;
+    s.value[Battmgr::Capacity] = 10000;
+    assert(s.charger(42, out) && out.fully_charged);
+    s.value[Battmgr::UsbPresent] = 0;
+    assert(s.charger(42, out) && !out.external_connected && !out.charging && !out.fully_charged);
+    assert(!out.effective_type && !out.input_mv && !out.input_ma && !out.input_limit_ma);
+
+    s.value[Battmgr::UsbPresent] = 1;
+    s.valid &= ~(1u << Battmgr::UsbRealType);
+    s.valid &= ~(1u << Battmgr::UsbAdapterType);
+    assert(s.charger(42, out) && out.effective_type == s.value[Battmgr::UsbType]);
+    assert(!s.charger(Battmgr::FreshMs + 43, out));
+    s.sampledMs = 43;
+    assert(!s.charger(42, out));
+    s.sampledMs = 42;
+    s.valid &= ~(1u << Battmgr::UsbOnline);
+    assert(!s.charger(42, out) && !out.valid);
+}
+
+static void transportState() {
+    Battmgr::Sample sample{};
+    sample.sampledMs = 42;
+    for (const auto &r : readings) {
+        sample.valid |= 1u << r.field;
+        sample.value[r.field] = r.value;
+    }
+    sample.value[Battmgr::Capacity] = 6825;
+    sample.value[Battmgr::UsbOnline] = 1;
+    sample.value[Battmgr::Status] = 1;
+    nx769j_battery_state state{};
+    assert(nx769j_power::batteryStateFromSample(sample, 42, state));
+    assert(state.size == sizeof(state) && state.percent_hundredths == 6825);
+    assert(state.voltage_uv == 4045000 && state.current_ua == -643000);
+    assert(state.temperature_hundredths == -125 && state.present == 1);
+    assert(state.external == 1 && state.status == 1);
+    assert(state.charge_uah == 30000 && state.full_uah == 4900000 && state.design_uah == 5000000);
+    assert(state.cycles == 597 && state.usb_type == 6 && state.usb_adap_type == 6);
+    assert(state.usb_real_type == 8 && state.usb_voltage_uv == 9000000);
+    assert(state.usb_current_ua == 1500000 && state.usb_volt_max_uv == 9000000);
+    assert(state.usb_curr_max_ua == 3000000 && state.usb_icl_ua == 2000000);
+    assert(state.usb_temp_deci_c == 310 && state.usb_typec_compliant == 1);
+    assert(state.typec_cc_orient == 1);
+    sample.value[Battmgr::UsbPresent] = 0;
+    assert(nx769j_power::batteryStateFromSample(sample, 42, state));
+    assert(!state.external && !state.usb_type && !state.usb_voltage_uv && !state.usb_icl_ua);
+    sample.value[Battmgr::UsbOnline] = 1;
+    sample.value[Battmgr::UsbPresent] = 1;
+    assert(!nx769j_power::batteryStateFromSample(sample, Battmgr::FreshMs + 43, state));
 }
 
 static void androidUnits() {
@@ -301,6 +401,8 @@ static void androidUnits() {
 }
 
 int main() {
+    chargerView();
+    transportState();
     androidUnits();
     completeCycle();
     slowCycle();

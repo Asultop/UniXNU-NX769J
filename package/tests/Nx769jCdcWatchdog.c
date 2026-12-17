@@ -13,6 +13,21 @@ static int parse(struct nx_wd_line *line, const char *text)
 
 int main(void)
 {
+    uint64_t deadline = 450;
+    uint32_t seen = 0;
+    assert(!nx_wd_kernel_step(&deadline, &seen, 0, 100, 10, 0));
+    assert(deadline == 450);
+    assert(nx_wd_kernel_step(&deadline, &seen, 1, 120, 10, 0));
+    assert(deadline == 270 && seen == 1);
+    assert(!nx_wd_kernel_step(&deadline, &seen, 1, 250, 10, 0));
+    assert(!nx_wd_kernel_step(&deadline, &seen, 2, 270, 10, 0));
+    assert(deadline == 270);
+    assert(!nx_wd_kernel_step(&deadline, &seen, 2, 265, 10, 1));
+    assert(nx_wd_kernel_step(&deadline, &seen, 2, 266, 10, 0));
+    assert(!nx_wd_kernel_step(&deadline, &seen, NX_WD_TRIP, 270, 10, 0));
+    assert(deadline == 270);
+    assert(!nx_wd_kernel_step(&deadline, &seen, 3, 271, 10, 0));
+
     struct nx_wd w = {0};
     struct nx_wd_line line = {0};
     struct nx_tx_watch tx = {0};

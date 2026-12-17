@@ -10,7 +10,8 @@ NxObserverCpuArgs (CONST CHAR8 *Line)
 {
   STATIC CONST CHAR8 *CONST Args[] = {
     "nx769j-cdc=1", "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "cpus=1",
-    "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1"
+    "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1",
+    "nx769j-kick=1"
   };
   UINTN Seen = 0;
   while (*Line != 0) {
@@ -30,7 +31,7 @@ NxObserverCpuArgs (CONST CHAR8 *Line)
     }
   }
   // The first three switches are mandatory. Select exactly one topology.
-  return (Seen == 0x0f) || (Seen == 0x1f7);
+  return (Seen == 0x0f) || (Seen == 0x1f7) || (Seen == 0x3f7);
 }
 
 STATIC CONST UINT8 NxObserverCode[] = {
@@ -87,6 +88,7 @@ NxPrepareObserver (CONST KERNEL *Kernel, DARWIN_BOOT_ARGS *Args, EFI_PHYSICAL_AD
   H = (VOID *)(UINTN)Base;
   ZeroMem (H, EFI_PAGES_TO_SIZE (NX_DIAG_PAGES));
   H->mailbox = Mailbox;
+  H->kernel_watchdog = DarwinBootArgDisabled (Args->CommandLine, "nx769j-kick=1");
   CopyMem ((VOID *)(UINTN)(Base + NX_DIAG_HEADER), NxObserverCode, sizeof (NxObserverCode));
   AsciiSPrint (H->log, sizeof (H->log),
     "DARWINBOOT: kernel va 0x%lx pa 0x%lx entry pa 0x%lx args pa 0x%lx window 0x%lx\r\n"

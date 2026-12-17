@@ -110,7 +110,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	    sizeof(device_path), &base, &size, native_owner_data_seed_sha256)) { error = ENOENT; goto done; }
  	/* The typed provider's disk may be far larger than 2 GiB (a persistent Data disk keeps only its seed's nonzero pages). */
  	if (!size || size > UINT64_C(0x10000000000) || (size & 4095)) goto done;
-+	desktop = size == (1ULL << 30) && !strcmp(XNU_OWNER_DATA_VOLUME_UUID, "8B08A137-2902-40D5-8DC1-44B8F570ABB8") &&
++	desktop = (size == (1ULL << 30) || size == (4ULL << 30)) && !strcmp(XNU_OWNER_DATA_VOLUME_UUID, "8B08A137-2902-40D5-8DC1-44B8F570ABB8") &&
 +	    nx769j_desktop_arg("nx769j-ufs-ro", 1) && nx769j_desktop_arg("nx769j-root", 1) &&
 +	    nx769j_desktop_arg("data-persist", 0) &&
 +	    nx769j_desktop_arg("sheng-data-persist", 0);

@@ -1,75 +1,80 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Mounted-device checks for the two signed 24A446 windows. See sheng's
-// SourceRootBinding.cpp and the shared owner-root and SystemOS hooks.
+// Bind a mounted BSD device to an owner-verified UFS root window.
+//
+// Adapted from sheng's SourceRootBinding.cpp. The owner-root kernel patches
+// ask these queries after mounting: the device must be the BSD node of
+// exactly one IOMedia whose provider chain reaches a NativeUfs window that
+// verified the media's volume UUID. NX769J keeps the 24A446 order: the OS
+// window is authorized first, and the SystemOS window only once the boot
+// path has selected it through native_verified_block_volume_device().
 #pragma once
-#include <sys/param.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOBSD.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/libkern.h>
+#include <sys/types.h>
+#include <sys/param.h>
+#include <string.h>
+#include "NxRootIdentity.h"
 
-extern "C" int native_verified_block_root_authorized(dev_t device);
-extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
-extern "C" int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]);
-
-// Both queries must return the same unique IOMedia. Keep the iterator alive
-// while using its result. Reject registry changes during parent traversal.
-static OSIterator *nxMediaQuery(const char *uuid, dev_t device)
-{
-    OSDictionary *match = IOService::serviceMatching("IOMedia");
-    OSDictionary *props = OSDictionary::withCapacity(2);
-    OSString *volume = uuid ? OSString::withCString(uuid) : nullptr;
-    OSNumber *unit = uuid ? nullptr : OSNumber::withNumber(unsigned(major(uint32_t(device))), 32);
-    OSNumber *part = uuid ? nullptr : OSNumber::withNumber(unsigned(minor(uint32_t(device))), 32);
-    bool ok = match && props && (uuid ? (volume && props->setObject("UUID", volume)) :
-        (device != NODEV && unit && part && props->setObject(kIOBSDMajorKey, unit) &&
-         props->setObject(kIOBSDMinorKey, part))) && match->setObject("IOPropertyMatch", props);
-    OSIterator *iter = ok ? IOService::getMatchingServices(match) : nullptr;
-    OSSafeReleaseNULL(volume);
-    OSSafeReleaseNULL(unit);
-    OSSafeReleaseNULL(part);
-    OSSafeReleaseNULL(props);
-    OSSafeReleaseNULL(match);
-    return iter;
+extern "C" {
+int native_ufs_block_authenticates(IOService *provider, const char *uuid, uint8_t *digest);
+int native_verified_block_root_authorized(dev_t device);
+int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]);
+int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size);
 }
 
-static IOService *nxUniqueMedia(OSIterator *iter)
+static constexpr size_t kDigestBytes = 48;
+
+static const char *nxRootWindowName(unsigned index)
 {
-    if (!iter) return nullptr;
-    IOService *media = OSDynamicCast(IOService, iter->getNextObject());
-    return media && !iter->getNextObject() && iter->isValid() ? media : nullptr;
+    return index ? "SystemOS" : "OS";
 }
 
-static bool nxBoundMedia(unsigned index, dev_t expected, dev_t *found, char *path, size_t size, uint8_t *digest)
+// 1 when `device` is the only IOMedia with that BSD number and a UFS window
+// below it authenticates the media UUID (and `expectedUUID`, when given).
+static int nxVerifiedVolumeQuery(dev_t device, const char *expectedUUID, uint8_t *manifestDigest)
 {
-    auto *block = nxPublished[index];
-    if (!block) return false;
-    const char *uuid = nxRootUuidString[index];
-    OSIterator *byUuid = nxMediaQuery(uuid, NODEV);
-    IOService *media = nxUniqueMedia(byUuid);
-    OSString *name = media ? OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey)) : nullptr;
-    OSString *identity = media ? OSDynamicCast(OSString, media->getProperty("UUID")) : nullptr;
-    OSNumber *unit = media ? OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey)) : nullptr;
-    OSNumber *part = media ? OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey)) : nullptr;
-    bool valid = name && identity && unit && part && identity->getLength() == 36 &&
-        !strcmp(identity->getCStringNoCopy(), uuid) && unit->unsigned64BitValue() <= 255 &&
-        part->unsigned64BitValue() <= 0xffffff;
-    dev_t candidate = valid ? dev_t(makedev(unit->unsigned32BitValue(), part->unsigned32BitValue())) : NODEV;
-    valid = valid && candidate != NODEV && (expected == NODEV || expected == candidate);
-    OSIterator *byDevice = valid ? nxMediaQuery(nullptr, candidate) : nullptr;
-    valid = valid && nxUniqueMedia(byDevice) == media;
-    IORegistryIterator *parents = valid ? IORegistryIterator::iterateOver(media, gIOServicePlane,
-        kIORegistryIterateRecursively | kIORegistryIterateParents) : nullptr;
-    valid = parents && ufsMediaHasAncestor(*parents, block) && byUuid->isValid() && byDevice->isValid() &&
-            block->authenticates(index, digest);
-    if (valid && path) {
-        const char *bsd = name->getCStringNoCopy();
-        valid = bsd && name->getLength() && name->getLength() < size - 5 && !strchr(bsd, '/') &&
-                !strncmp(bsd, "disk", 4);
-        if (valid) snprintf(path, size, "/dev/%s", bsd);
+    OSDictionary *matching = IOService::serviceMatching("IOMedia");
+    OSDictionary *properties = OSDictionary::withCapacity(2);
+    OSNumber *mjr = OSNumber::withNumber(static_cast<unsigned>(major(static_cast<uint32_t>(device))), 32);
+    OSNumber *mnr = OSNumber::withNumber(static_cast<unsigned>(minor(static_cast<uint32_t>(device))), 32);
+    bool ready = matching && properties && mjr && mnr &&
+                 properties->setObject(kIOBSDMajorKey, mjr) && properties->setObject(kIOBSDMinorKey, mnr) &&
+                 matching->setObject("IOPropertyMatch", properties);
+    OSSafeReleaseNULL(mnr);
+    OSSafeReleaseNULL(mjr);
+    OSSafeReleaseNULL(properties);
+    OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+    if (!iterator) return 0;
+    bool authenticated = false;
+    unsigned matches = 0;
+    while (OSObject *object = iterator->getNextObject()) {
+        IOService *media = OSDynamicCast(IOService, object);
+        if (!media) continue;
+        if (++matches != 1) { authenticated = false; break; }
+        OSString *uuid = OSDynamicCast(OSString, media->getProperty("UUID"));
+        if (!uuid || uuid->getLength() != 36 ||
+            (expectedUUID && strcmp(expectedUUID, uuid->getCStringNoCopy()))) continue;
+        unsigned depth = 0;
+        for (IOService *provider = media; provider && depth < 64; provider = provider->getProvider(), ++depth) {
+            const int ufs = native_ufs_block_authenticates(provider, uuid->getCStringNoCopy(), manifestDigest);
+            if (ufs >= 0) {
+                authenticated = ufs == 1;
+                break;
+            }
+        }
     }
-    if (valid && found) *found = candidate;
-    OSSafeReleaseNULL(parents);
-    OSSafeReleaseNULL(byDevice);
-    OSSafeReleaseNULL(byUuid);
-    return valid;
+    iterator->release();
+    if (!authenticated || matches != 1) {
+        if (manifestDigest) bzero(manifestDigest, kDigestBytes);
+        return 0;
+    }
+    return 1;
 }
 
 // The boot path checks OS before it requests the SystemOS mount. Do not let
@@ -79,34 +84,73 @@ static dev_t nxSystemDevice = NODEV;
 extern "C" int native_verified_block_root_authorized(dev_t device)
 {
     unsigned index = device == nxSystemDevice ? 1 : 0;
-    bool valid = device != NODEV && nxBoundMedia(index, device, nullptr, nullptr, 0, nullptr);
-    printf("NX769J root binding %s dev=%x valid=%u\n", layout.window[index].name, unsigned(device), unsigned(valid));
+    bool valid = device != NODEV && nxVerifiedVolumeQuery(device, nxRootUuidString[index], nullptr);
+    printf("NX769J root binding %s dev=%x valid=%u\n", nxRootWindowName(index), unsigned(device), unsigned(valid));
     return valid;
 }
 
 extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size)
 {
-    if (!device || !path || size < 6) return 0;
+    if (!uuid || !device || !path || size < 6 || strlen(uuid) != 36) return 0;
     *device = NODEV;
     path[0] = 0;
-    if (!uuid) return 0;
-    for (unsigned i = 0; i < 2; ++i) {
-        if (strcmp(uuid, nxRootUuidString[i])) continue;
-        if (!nxBoundMedia(i, NODEV, device, path, size, nullptr)) return 0;
-        if (i == 1) nxSystemDevice = *device;
-        printf("NX769J root device %s %s\n", layout.window[i].name, path);
-        return 1;
+    unsigned index = 2;
+    for (unsigned i = 0; i != 2; ++i) {
+        if (!strcmp(uuid, nxRootUuidString[i])) {
+            index = i;
+            break;
+        }
     }
-    return 0;
+    if (index == 2) return 0;
+    OSDictionary *matching = IOService::serviceMatching("IOMedia");
+    OSDictionary *properties = OSDictionary::withCapacity(1);
+    OSString *wanted = OSString::withCString(uuid);
+    bool ready = matching && properties && wanted && properties->setObject("UUID", wanted) &&
+                 matching->setObject("IOPropertyMatch", properties);
+    OSSafeReleaseNULL(wanted);
+    OSSafeReleaseNULL(properties);
+    OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+    if (!iterator) return 0;
+    unsigned matches = 0;
+    bool authenticated = false;
+    dev_t candidate = NODEV;
+    char candidatePath[64] = {};
+    while (OSObject *object = iterator->getNextObject()) {
+        IOService *media = OSDynamicCast(IOService, object);
+        if (!media) continue;
+        if (++matches != 1) { authenticated = false; break; }
+        OSString *identity = OSDynamicCast(OSString, media->getProperty("UUID"));
+        OSString *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+        OSNumber *mjr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+        OSNumber *mnr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+        if (!identity || strcmp(identity->getCStringNoCopy(), uuid) || !name || !mjr || !mnr ||
+            !name->getLength() || name->getLength() >= sizeof(candidatePath) - 6 || name->getLength() >= size - 6 ||
+            mjr->unsigned64BitValue() > 255 || mnr->unsigned64BitValue() > 0xffffff) continue;
+        const char *bsd = name->getCStringNoCopy();
+        if (!bsd || strncmp(bsd, "disk", 4) || strchr(bsd, '/')) continue;
+        candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
+        if (!nxVerifiedVolumeQuery(candidate, uuid, nullptr)) continue;
+        snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", bsd);
+        authenticated = true;
+    }
+    iterator->release();
+    if (!authenticated || matches != 1) return 0;
+    *device = candidate;
+    strlcpy(path, candidatePath, size);
+    if (index == 1) nxSystemDevice = candidate;
+    printf("NX769J root device %s %s\n", nxRootWindowName(index), path);
+    return 1;
 }
 
 extern "C" int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48])
 {
     if (!digest) return 0;
-    bzero(digest, 48);
+    bzero(digest, kDigestBytes);
     if (device == NODEV || !uuid) return 0;
     unsigned index = device == nxSystemDevice ? 1 : 0;
-    bool valid = !strcmp(uuid, nxRootUuidString[index]) && nxBoundMedia(index, device, nullptr, nullptr, 0, digest);
-    printf("NX769J root manifest %s valid=%u\n", layout.window[index].name, unsigned(valid));
+    bool valid = strlen(uuid) == 36 && !strcmp(uuid, nxRootUuidString[index]) &&
+                 nxVerifiedVolumeQuery(device, uuid, digest);
+    printf("NX769J root manifest %s valid=%u\n", nxRootWindowName(index), unsigned(valid));
     return valid;
 }

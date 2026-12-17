@@ -68,6 +68,40 @@ jobs:
       - name: Porting record
         run: python3 tools/scripts/porting-record.py check --device device
 
+  host-checks:
+    name: Run package and host checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Check out UniXNU shared kits
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential clang
+          python3 -m pip install --disable-pip-version-check 'pyfatfs==1.1.0' 'fs==2.4.16'
+
+      - name: Run the host suite
+        env:
+          UNIXNU_TREE: ${{ github.workspace }}/tools
+        run: python3 device/scripts/check-host-suite.py --quiet
+
   device-tree:
     name: Compile the board device tree
     runs-on: ubuntu-latest
@@ -76,20 +110,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: device
-
-      - name: Check out the pinned SoC source
-        uses: actions/checkout@v4
-        with:
-          repository: UniXNU/UniXNU-sm8550-common
-          ref: 2dc650ca76ae38715cd0712e60a44b14fe251745
-          path: soc
+          submodules: true
 
       - name: Install dtc
         run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
 
       - name: Compile dts/nx769j.dts
         run: |
-          dtc -I dts -O dtb -i soc/dts -o nx769j.dtb device/dts/nx769j.dts
+          dtc -I dts -O dtb -i device/drivers/Unixnu-sm8650-common/dts -o nx769j.dtb device/dts/nx769j.dts
           echo "device tree bytes: $(wc -c < nx769j.dtb)"
 
       - name: Inspect the compiled tree
@@ -99,19 +127,31 @@ jobs:
           grep -E '^\s+(model|compatible) = ' nx769j.roundtrip.dts | head
           echo "-- CPUs --"
           grep -E 'compatible = "(arm,cortex|qcom,adreno)' nx769j.roundtrip.dts | sort | uniq -c
-          echo "-- cluster types --"
-          grep -c 'unixnu,cluster-type' nx769j.roundtrip.dts
           echo "-- memory --"
           grep -A2 'device_type = "memory"' nx769j.roundtrip.dts
           echo "-- enabled peripherals --"
-          grep -B6 'status = "okay"' nx769j.roundtrip.dts | grep -E '^\s+[a-z_]+:' | sort -u
+          grep -c 'status = "okay"' nx769j.roundtrip.dts
 
       - name: Check the CPU topology
         run: |
           test "$(grep -c 'compatible = "arm,cortex-a520"' nx769j.roundtrip.dts)" = "2"
           test "$(grep -c 'compatible = "arm,cortex-a720"' nx769j.roundtrip.dts)" = "5"
           test "$(grep -c 'compatible = "arm,cortex-x4"' nx769j.roundtrip.dts)" = "1"
-          test "$(grep -c 'unixnu,cluster-type' nx769j.roundtrip.dts)" = "8"
+          test "$(grep -c 'qcom,freq-domain =' nx769j.roundtrip.dts)" = "8"
+
+      - name: Check the SM8650 UFS handoff
+        run: |
+          host=/soc/ufshc@1d84000
+          smmu=/soc/apps-smmu@15000000
+          phy=/soc/phy@1d80000
+          gic=/soc/interrupt-controller@17100000
+          for node in "$host" "$smmu" "$phy"; do
+            test "$(fdtget nx769j.dtb "$node" status)" = okay
+          done
+          test "$(fdtget -t u nx769j.dtb "$host" interrupts-extended)" = "$(fdtget -t u nx769j.dtb "$gic" phandle) 0 265 4 0"
+          test "$(fdtget -t u nx769j.dtb "$host" iommus)" = "$(fdtget -t u nx769j.dtb "$smmu" phandle) 96 0"
+          test "$(fdtget -t u nx769j.dtb "$host" phys)" = "$(fdtget -t u nx769j.dtb "$phy" phandle)"
+          test "$(fdtget -t u nx769j.dtb "$host" lanes-per-direction)" = 2
 
   resolve:
     name: Resolve the build tree

@@ -18,11 +18,13 @@ extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 extern "C" nx769j_bcl::Current nx769j_bcl_current(uint8_t *out);
 extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *out);
 extern "C" uint32_t nx769j_gop_copy_number(void);
+extern "C" uint32_t nx769j_compositor_submits(void);
 extern "C" unsigned nx769j_opp_cx_ready(void);
 extern "C" unsigned nx769j_adsp_power_ready(void);
 extern "C" void nx769j_opp_touch(uint64_t now);
 extern "C" void nx769j_opp_tick(unsigned ready);
 extern "C" void nx769j_opp_report(unsigned ready, unsigned active);
+extern "C" void nx769j_kernel_heartbeat(unsigned trip);
 
 namespace {
 namespace ts = nx769j_tsens;
@@ -178,6 +180,8 @@ struct IdleLoad {
 IdleLoad fastLoads[kCpus];
 uint64_t touchStart, lastTouch, lastFrame, lastSample, lastThermal, lastSupplyReport;
 unsigned lastCopy, frameHistory;
+unsigned lastSubmits;
+uint64_t lastSubmitAt;
 int temperature[ts::Groups];
 
 uint64_t nsSince(uint64_t now, uint64_t then) {
@@ -283,17 +287,30 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
         lastThermal = now;
         for (unsigned i = 0; i < ts::Groups; ++i)
             temperature[i] = ts::hottest(i, [](unsigned off) { return readReg(tm, off); }, retries);
+        bool valid = true, hot = false;
+        for (int t : temperature) {
+            valid &= t != ts::Missing;
+            hot |= t >= 850;
+        }
+        if (hot || supply.tripped()) nx769j_kernel_heartbeat(1);
+        else if (valid && !late) nx769j_kernel_heartbeat(0);
         // An incomplete sample can hide a hot spot anywhere on the die.
-        for (int t : temperature) if (t == ts::Missing || t >= 850 || late) {
+        if (!valid || hot || late) {
             for (auto &v : temperature) v = ts::Missing;
-            break;
         }
     }
     const auto copy = nx769j_gop_copy_number();
     frameHistory = late ? 0 : ((frameHistory << 1) | unsigned(copy != lastCopy)) & 15;
     lastCopy = copy;
     if (frameHistory & (frameHistory - 1)) lastFrame = now;
-    const bool frames = nsSince(now, lastFrame) < 200000000;
+    // Follow caihong's 300 ms GPU window. Backboardd can submit before
+    // GOP finishes its first copy. Keep the existing per-domain limits.
+    const unsigned submits = nx769j_compositor_submits();
+    if (late) lastSubmitAt = 0;
+    else if (submits != lastSubmits) lastSubmitAt = now;
+    lastSubmits = submits;
+    const bool frames = nsSince(now, lastFrame) < 200000000 ||
+                        (lastSubmitAt && nsSince(now, lastSubmitAt) < 300000000);
     const bool touch = nsSince(now, __atomic_load_n(&touchStart, __ATOMIC_ACQUIRE)) < 240000000;
     int busy[kDomains] = {-1, -1, -1, -1};
     for (unsigned i = 1; i < kCpus; ++i) {

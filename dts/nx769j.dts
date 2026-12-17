@@ -74,69 +74,8 @@
     // same number of framebuffer services. AppleCLCD binds this board node and
     // publishes the GOP-backed iPhone X canvas.
     soc {
-        // ADSP proxy resources from the pineapple vendor DT and ABL handoff.
-        // The AOP channel uses client 0, signal 0. DRV2 status stays read-only.
-        tcsr_smem: syscon@1f40000 {
-            compatible = "syscon";
-            reg = <0 0x1f40000 0 0x20000>;
-        };
-        smem_mutex: hwlock {
-            compatible = "qcom,tcsr-mutex";
-            syscon = <&tcsr_smem 0 0x1000>;
-            #hwlock-cells = <1>;
-        };
-        ipcc: mailbox@406000 {
-            compatible = "qcom,ipcc";
-            reg = <0 0x406000 0 0x1000>;
-            #mbox-cells = <2>;
-        };
-        aoss: power-controller@c300000 {
-            compatible = "qcom,aoss-qmp";
-            reg = <0 0xc300000 0 0x400>;
-            mboxes = <&ipcc 0 0>;
-        };
-        rsc: rsc@17a00000 {
-            compatible = "qcom,rpmh-rsc";
-            reg = <0 0x17a00000 0 0x10000>, <0 0x17a10000 0 0x10000>,
-                  <0 0x17a20000 0 0x10000>;
-            reg-names = "drv-0", "drv-1", "drv-2";
-            qcom,drv-count = <3>;
-        };
-
-        // Measured on NX769J vendor_boot and the live Android tree. The
-        // board monitor reads only the four EPSS domains, not the L3 vote.
-        epss: cpufreq@17d91000 {
-            compatible = "qcom,cpufreq-epss";
-            reg = <0 0x17d91000 0 0x1000>, <0 0x17d92000 0 0x1000>,
-                  <0 0x17d93000 0 0x1000>, <0 0x17d94000 0 0x1000>;
-            reg-names = "freq-domain0", "freq-domain1", "freq-domain2", "freq-domain3";
-            #freq-domain-cells = <1>;
-        };
-
-        // The board probe reads TM status only. No IOKit provider or interrupt.
-        thermal-sensor@c228000 {
-            compatible = "qcom,sm8650-tsens", "qcom,tsens-v2";
-            reg = <0 0x0c228000 0 0x1000>, <0 0x0c222000 0 0x1000>;
-            reg-names = "tm", "srot";
-            #qcom,sensors = <15>;
-            #thermal-sensor-cells = <1>;
-        };
-
-        thermal-sensor@c229000 {
-            compatible = "qcom,sm8650-tsens", "qcom,tsens-v2";
-            reg = <0 0x0c229000 0 0x1000>, <0 0x0c223000 0 0x1000>;
-            reg-names = "tm", "srot";
-            #qcom,sensors = <16>;
-            #thermal-sensor-cells = <1>;
-        };
-
-        thermal-sensor@c22a000 {
-            compatible = "qcom,sm8650-tsens", "qcom,tsens-v2";
-            reg = <0 0x0c22a000 0 0x1000>, <0 0x0c224000 0 0x1000>;
-            reg-names = "tm", "srot";
-            #qcom,sensors = <13>;
-            #thermal-sensor-cells = <1>;
-        };
+        // Shared SM8650 power, RPMh, CPU, thermal and SPMI resources are
+        // described by sm8650.dtsi. The board owns the PMIC population below.
 
         // Stock NX769J resources. The radio survey reads TLMM and the
         // command database; GCC, QUP2 and UART14 are shared sm8650.dtsi nodes.
@@ -172,6 +111,74 @@
     };
 };
 
+// The main SPMI arbiter carries the NX769J PMIC population. These nodes
+// describe identities and bus addresses only. Charger and gauge ownership
+// remains with the ADSP firmware until a separate driver proves otherwise.
+&spmi0 {
+    status = "okay";
+
+    pmk8550_0: qcom,pmk8550@0 {
+        compatible = "qcom,spmi-pmic";
+        reg = <0 0>;
+        #address-cells = <2>;
+        #size-cells = <0>;
+    };
+
+    pm8550_1: qcom,pm8550@1 {
+        compatible = "qcom,spmi-pmic";
+        reg = <1 0>;
+        #address-cells = <2>;
+        #size-cells = <0>;
+    };
+
+    pm8550vs_2: qcom,pm8550vs@2 {
+        compatible = "qcom,spmi-pmic";
+        reg = <2 0>;
+    };
+
+    pm8550vs_3: qcom,pm8550vs@3 {
+        compatible = "qcom,spmi-pmic";
+        reg = <3 0>;
+    };
+
+    pm8550vs_4: qcom,pm8550vs@4 {
+        compatible = "qcom,spmi-pmic";
+        reg = <4 0>;
+    };
+
+    pm8550vs_6: qcom,pm8550vs@6 {
+        compatible = "qcom,spmi-pmic";
+        reg = <6 0>;
+    };
+
+    pm8550b_7: qcom,pm8550b@7 {
+        compatible = "qcom,spmi-pmic";
+        reg = <7 0>;
+        #address-cells = <2>;
+        #size-cells = <0>;
+    };
+
+    pm8550ve_8: qcom,pm8550ve@8 {
+        compatible = "qcom,spmi-pmic";
+        reg = <8 0>;
+    };
+
+    pmr735d_a: qcom,pmr735d@a {
+        compatible = "qcom,spmi-pmic";
+        reg = <10 0>;
+    };
+
+    pm8010_c: qcom,pm8010@c {
+        compatible = "qcom,spmi-pmic";
+        reg = <12 0>;
+    };
+
+    pm8010_d: qcom,pm8010@d {
+        compatible = "qcom,spmi-pmic";
+        reg = <13 0>;
+    };
+};
+
 // SM8650 CPU clusters. sm8650.dtsi supplies the cpu0..cpu7 nodes, their
 // compatible strings (2x arm,cortex-a520, 5x arm,cortex-a720 and
 // 1x arm,cortex-x4) and the 0x100-spaced MPIDR affinities. The blocks below
@@ -189,9 +196,8 @@
 &cpu6 { qcom,freq-domain = <&epss 1>; };
 &cpu7 { qcom,freq-domain = <&epss 2>; };
 
-// UFS storage. ShengUfs drives the controller described by these nodes.
-// NX769J partitions userdata with f2fs (recovery.fstab: /data f2fs
-// /dev/block/bootdevice/by-name/userdata) on an A/B device.
+// Export the provider referenced by the UFS stream in the hardware ADT.
+&apps_smmu { status = "okay"; };
 &ufs { status = "okay"; };
 &ufsphy { status = "okay"; };
 

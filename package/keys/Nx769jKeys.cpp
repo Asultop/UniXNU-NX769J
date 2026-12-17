@@ -539,17 +539,19 @@ nx769j_keys_start(void)
 		fGpioApid = -1;
 	}
 #ifdef NX769J_KEY_MONITOR
-	if (bootArg("nx769j-bcl") == 1) {
+	const bool powerSurvey = bootArg("nx769j-power-ro") == 1 && bootArg("nx769j-kick") == 1 &&
+	    bootArg("nx769j-epss") == 1 && bootArg("native-ufs-root") == 1;
+	if (bootArg("nx769j-bcl") == 1 || powerSurvey) {
 		fBclApid[0] = findApid(0x147);
 		fBclApid[1] = findApid(0x747);
 		__atomic_store_n(&fBclReady, true, __ATOMIC_RELEASE);
 		IOLog("NX769J BCL routes sid1=%d sid7=%d\n", fBclApid[0], fBclApid[1]);
-		if (bootArg("nx769j-qbg-ro") == 1 && bootArg("nx769j-cdc-wd") == 1 &&
+		if ((powerSurvey || bootArg("nx769j-qbg-ro") == 1) && bootArg("nx769j-cdc-wd") == 1 &&
 		    bootArg("nx769j-cdc-early") == 1 && bootArg("nx769j-ufs-ro") == 1) {
 			if (bootArg("nx769j-fan-ro") == 1) reportFan();
 			fQbgApid = findApid(nx769j_qbg::Ppid);
 			if (fQbgApid < 0) IOLog("NX769J QBG unavailable no route\n");
-			if (bootArg("nx769j-scpq-ro") == 1) {
+			if (powerSurvey || bootArg("nx769j-scpq-ro") == 1) {
 				for (unsigned i = 0; i < nx769j_scpq::Count; ++i) {
 					unsigned j = 0;
 					while (j < i && nx769j_scpq::Registers[j].ppid != nx769j_scpq::Registers[i].ppid) ++j;
