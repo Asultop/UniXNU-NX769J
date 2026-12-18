@@ -244,11 +244,21 @@ class BootProgressTest(unittest.TestCase):
                  b'NX769J storage Data stat-error=45 clones=-1',
                  b'NX769J storage cache stage=6 status=0',
                  b'NX769J storage cache stage=0 status=22',
+                 b'NX769J storage path=/private/var status=0 same_data=1 clones=1',
+                 b'NX769J storage path=/private/var/mobile status=2 same_data=-1 clones=-1',
+                 b'NX769J storage addon files=16 failed=1 error=5 pair=3',
+                 b'NX769J storage cache stage=6 status=0 step=verified',
+                 b'NX769J storage cache stage=0 status=22 step=pair',
+                 b'NX769J storage cache stage=5 status=5 step=view-signature',
+                 b'NX769J storage exec pid=1840 name=spaceattributiond time=5400000000',
+                 b'NX769J storage exit pid=1840 name=spaceattributiond status=0x0 reason=0/0x0 time=6000000000',
                  b'NX769J OwnerData class D (unencrypted APFS)',
                  b'NX769J OwnerData first durable write bytes=16834560',
                  b'NX769J OwnerData I/O failed write=1 block=17 count=2']
         for line in lines:
             stream.console((line + b'\r\n') * 2)
+        stream.console(b'NX769J storage cache stage=6 status=0 step=unverified\r\n')
+        stream.console(b'NX769J storage path=/private/var/mobile2 status=0 same_data=1 clones=1\r\n')
         self.assertEqual(messages, ['XNU: ' + row.decode() for row in lines])
         self.assertFalse(stream.progress.ui_loop)
 

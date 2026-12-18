@@ -33,6 +33,15 @@ class CdcProgressTests(unittest.TestCase):
             ' net_uAh=-500 since_sample=1'))])
         self.assertIsNone(progress.supply_min)
 
+    def test_channel_and_first_request_keep_the_original_generation(self):
+        for gen in (7, 8):
+            rows = [self.bound, 'NX769J BATT PIL channel gen=7 open_ms=14999',
+                    f'NX769J BATT PIL first GET gen={gen} wait_ms=2100',
+                    self.sample(1, 18000, 900000), self.sample(2, 23000, 901000)]
+            _, events = self.replay(rows)
+            self.assertEqual(len(events), 5)
+            self.assertEqual('net_uAh=+1000' in events[-1], gen == 7)
+
     def test_no_net_counter_across_discontinuity(self):
         for gap in ('NX769J BATT PIL bound gen=8 version=1', 'NX769J BATT adsp start gen=7',
                     'NX769J BATT PIL retired gen=7 reason=link', 'NX769J BATT PIL incomplete cycles=1',

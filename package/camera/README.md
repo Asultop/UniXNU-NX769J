@@ -14,7 +14,8 @@ from the reference implementation so the IOUSBHost ABI remains stable.
 | `cam-sensor3` | rear aux | GC02M1 | CCI0 M0 | CSIPHY0 | MCLK0 | GPIO 13 |
 
 `PadCamera.cpp` provides rear and front stream entry points for the
-caihong UVC 1.1 path. The active 24A446 profile omits IOUSBHostFamily.
+caihong UVC 1.1 path. The base 24A446 kernel omits IOUSBHostFamily.
+The combined link adds it explicitly and verifies all USB branch targets.
 The additional two slots are retained in the inventory and
 generated table tooling for later multi-camera work.
 
@@ -153,6 +154,17 @@ the platform to have established the matching 0x800 and 0x820 routes.
 The R29b image has the worker but lacks a live platform grant.
 
 ## Runtime boundary
+
+R32 requires the VFE Lite88x RDI0 write master completion bit in group 1.
+The stream rejects a missing DMA page, an unchanged sequence and a slot
+that changed during conversion. A missing frame returns an error. There is
+no synthetic grey fallback. Each virtual port keeps its own frame, offset,
+timestamp and frame ID. The shared IFE can switch when a port needs its
+next capture. A short header or pixel write fails the request without
+advancing the port. Stage 96 means no devices were created.
+
+Run `python -B -m unittest scripts.test_nx769j_camera_stream scripts.test_nx769j_camera`.
+Test the sensor streams separately on hardware before alternating clients.
 
 The host tests execute the power and CCI program against simulated callbacks.
 They also compare the board routes with the captured Android FDT when present.

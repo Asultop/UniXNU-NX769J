@@ -88,7 +88,14 @@ static void cycle() {
     assert(b.tick() == Step::Idle && !b.d[2] && b.kicks == 1);
     b.in[9] = Smp2p::Ready | Smp2p::Handover;
     for (unsigned i = 0; i < 6; ++i) assert(b.tick() == Step::Progress);
-    assert(b.link.up() && b.d[1] == 160 && b.d[2] == b.d[3]);
+    assert(b.link.up() && !b.link.queriesStarted() && b.d[1] == 168 && b.d[2] == b.d[3]);
+    assert(b.tx[30] == (AP | glink::Data) && b.tx[32] == 28 && !b.tx[33]);
+    assert(b.tx[34] == 0x800a && b.tx[35] == 2 && b.tx[36] == 4);
+    for (unsigned i = 37; i < 42; ++i) assert(!b.tx[i]);
+    b.d[0] = b.d[1];
+    b.push({DSP | glink::DoneReuse, 73, DSP | glink::Data, 1, 12, 0, 0x800a, 2, 4, 0});
+    for (unsigned i = 0; i < 3; ++i) assert(b.tick() == Step::Progress);
+    assert(b.link.queriesStarted() && b.d[1] == 216);
     assert(b.tx[2] == (DSP | glink::OpenAck) && b.tx[4] == (AP | glink::Open));
     constexpr uint32_t values[] = {
         6734, 1, 1, 1, 4300000, 2750, 4500000, 3000000, 4900000, 5000000,
@@ -150,7 +157,7 @@ static void invalid() {
         case 2: b.in[9] |= Smp2p::StopAck; break;
         case 3: b.d[1] += 8; break;
         case 4: b.ap[9] = 1; break;
-        case 5: b.now.ms += 5000; break;
+        case 5: b.now.ms += Battmgr::FreshMs; break;
         case 6: b.in[1] = 1; break;
         case 7: b.addRx(); b.d[3] = b.RxSize; break;
         }

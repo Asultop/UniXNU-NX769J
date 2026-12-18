@@ -31,6 +31,7 @@ EXTRA_TESTS = (
     'test_nx769j_wcn_power.py',
     'test_nx769j_wifi_payload.py',
     'test_nx769j_wifi_icc.py',
+    'test_nx769j_wifi_crm.py',
     'test_nx769j_wifi_worker.py',
     'test_nx769j_wifi_net.py',
     'test_nx769j_wifi_platform.py',
@@ -44,6 +45,7 @@ EXTRA_TESTS = (
     'test_patch_linux_ptrauth.py',
     'test_nx769j_recovery_initrd.py',
     'test_nx769j_camera.py',
+    'test_nx769j_camera_stream.py',
 )
 
 DOMAIN_TESTS = {
@@ -97,6 +99,7 @@ DOMAIN_TESTS = {
         'test_nx769j_wifi.py',
         'test_nx769j_wifi_payload.py',
         'test_nx769j_wifi_icc.py',
+        'test_nx769j_wifi_crm.py',
         'test_nx769j_wifi_worker.py',
         'test_nx769j_wifi_net.py',
         'test_nx769j_wifi_platform.py',
@@ -109,6 +112,7 @@ DOMAIN_TESTS = {
     ),
     'camera': (
         'test_nx769j_camera.py',
+        'test_nx769j_camera_stream.py',
     ),
 }
 

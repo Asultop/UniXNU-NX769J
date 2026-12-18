@@ -42,20 +42,28 @@ static inline uint64_t load64(const void *source) {
     return value;
 }
 
-static inline uint64_t pair(uint64_t first, uint64_t second, const uint8_t *table, Stats &stats,
+// Expand the three half sign bits into disjoint 16-bit masks. Negative
+// channels map to index zero on both NativeHalfCodes tables. The original
+// scalar path handles nonstandard tables whose index zero is nonzero.
+static inline uint32_t packedPixel(uint64_t value, const uint8_t *table, bool zeroMapsBlack) {
+    if (!zeroMapsBlack) {
+        return 0xff000000u | uint32_t(code(uint16_t(value), table)) << 16 |
+            uint32_t(code(uint16_t(value >> 16), table)) << 8 | code(uint16_t(value >> 32), table);
+    }
+    const uint64_t signs = (value >> 15) & UINT64_C(0x000100010001);
+    value &= ~(signs * UINT64_C(0xffff));
+    return 0xff000000u | uint32_t(table[uint16_t(value)]) << 16 |
+        uint32_t(table[uint16_t(value >> 16)]) << 8 | table[uint16_t(value >> 32)];
+}
+
+static inline __attribute__((always_inline)) uint64_t pair(uint64_t first, uint64_t second, const uint8_t *table, Stats &stats,
                             bool zeroMapsBlack) {
-    if (zeroMapsBlack && rgbZero(first) && rgbZero(second)) {
+    const uint32_t left = packedPixel(first, table, zeroMapsBlack);
+    if (first == second || (zeroMapsBlack && rgbZero(first | second))) {
         ++stats.duplicatePairs;
-        return UINT64_C(0xff000000ff000000);
+        return uint64_t(left) | uint64_t(left) << 32;
     }
-    const uint32_t firstOut = pixel(first, table);
-    uint32_t secondOut = firstOut;
-    if (first != second) {
-        secondOut = pixel(second, table);
-    } else {
-        ++stats.duplicatePairs;
-    }
-    return uint64_t(firstOut) | uint64_t(secondOut) << 32;
+    return uint64_t(left) | uint64_t(packedPixel(second, table, zeroMapsBlack)) << 32;
 }
 
 static inline bool checkedEnd(uint64_t stride, uint32_t height, uint64_t rowBytes,
@@ -96,6 +104,9 @@ static inline bool convert(volatile void *destination, uint64_t destinationLengt
     const bool paired = !(reinterpret_cast<uintptr_t>(outBase) & 7) &&
         !(reinterpret_cast<uintptr_t>(inBase) & 7) &&
         !(destinationStride & 7) && !(sourceStride & 7);
+    // Per-call only. Every pixel is still read and every visible pair stored.
+    uint64_t previous = 0;
+    uint64_t repeated = UINT64_C(0xff000000ff000000) | uint64_t(table[0]) * UINT64_C(0x01010100010101);
     for (uint32_t y = 0; y < height; ++y) {
         auto *out = reinterpret_cast<volatile uint32_t *>(outBase + uint64_t(y) * destinationStride);
         const uint8_t *in = inBase + uint64_t(y) * sourceStride;
@@ -103,18 +114,17 @@ static inline bool convert(volatile void *destination, uint64_t destinationLengt
         if (paired) {
             const auto *in64 = reinterpret_cast<const uint64_t *>(in);
             auto *out64 = reinterpret_cast<volatile uint64_t *>(out);
-            for (; x + 3 < width; x += 4) {
+            for (; width - x >= 4; x += 4) {
                 const uint64_t p0 = in64[x], p1 = in64[x + 1];
                 const uint64_t p2 = in64[x + 2], p3 = in64[x + 3];
-                if (zeroMapsBlack && !((p0 | p1 | p2 | p3) & UINT64_C(0x0000ffffffffffff))) {
-                    out64[x / 2] = UINT64_C(0xff000000ff000000);
-                    out64[x / 2 + 1] = UINT64_C(0xff000000ff000000);
-                    counted.duplicatePairs += 2;
-                } else if (p0 == p1 && p1 == p2 && p2 == p3) {
-                    const uint32_t value = pixel(p0, table);
-                    const uint64_t pixels = uint64_t(value) | uint64_t(value) << 32;
-                    out64[x / 2] = pixels;
-                    out64[x / 2 + 1] = pixels;
+                if (!((p0 ^ p1) | (p2 ^ p3) | (p0 ^ p2))) {
+                    if (p0 != previous) {
+                        previous = p0;
+                        const uint32_t value = packedPixel(p0, table, zeroMapsBlack);
+                        repeated = uint64_t(value) | uint64_t(value) << 32;
+                    }
+                    out64[x / 2] = repeated;
+                    out64[x / 2 + 1] = repeated;
                     counted.duplicatePairs += 2;
                 } else {
                     out64[x / 2] = pair(p0, p1, table, counted, zeroMapsBlack);
@@ -122,7 +132,7 @@ static inline bool convert(volatile void *destination, uint64_t destinationLengt
                 }
                 counted.pairs += 2;
             }
-            for (; x + 1 < width; x += 2) {
+            for (; width - x >= 2; x += 2) {
                 out64[x / 2] = pair(in64[x], in64[x + 1], table, counted, zeroMapsBlack);
                 ++counted.pairs;
             }

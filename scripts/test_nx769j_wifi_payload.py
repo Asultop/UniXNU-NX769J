@@ -1,5 +1,6 @@
 """Check the packed kernel and read back the five pinned wireless files."""
 import hashlib
+import runpy
 from pathlib import Path
 import struct
 import sys
@@ -63,6 +64,33 @@ class WifiPayloadTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Wrong amss.bin'):
                 wifi.with_firmware(original, Path(tmp))
         self.assertEqual(hashlib.sha256(base.read_bytes()).hexdigest(), wifi.BASE)
+
+    def test_extension_kit_poster_policy(self):
+        base = HERE.parent / 'out/r25/signed/gpuaddon'
+        root = HERE.parent / 'out/r29-wifi/release' / wifi.PREFIX
+        if not base.is_file() or not root.is_dir():
+            self.skipTest('Private addon and WCN7850 staging directory required')
+        original = base.read_bytes()
+        changed = wifi.poster_clients(original)
+        tools = runpy.run_path(str(HERE / 'nx769j-metal-addon-manifest.py'))
+        header, files = tools['parse'](changed)
+        _, old = tools['parse'](original)
+        diff = [name for (name, *record), prior in zip(files, old) if (name, *record) != prior]
+        self.assertEqual(diff, ['addons/NativeAdrenoMetal.clients', 'addons/NativeAdrenoMetal.manifest'])
+        self.assertEqual(len(files), len(old))
+        for label, ok, detail in tools['judge'](header, files, require_compositor=True):
+            self.assertTrue(ok, (label, detail))
+        clients = next(data for name, _, _, data in files if name.endswith('.clients'))
+        self.assertEqual(tuple(clients.splitlines()[-5:]), wifi.POSTERS)
+        self.assertNotIn(b'*', clients)
+        data = wifi.with_firmware(original, root, posters=True)
+        self.assertTrue(wifi.verify_addon(data))
+        with self.assertRaises(ValueError):
+            wifi.verify_addon(data, posters=False)
+        corrupt = bytearray(data)
+        corrupt[corrupt.index(b'addons/NativeAdrenoMetal.clients')] ^= 1
+        with self.assertRaises(ValueError):
+            wifi.verify_addon(corrupt)
 
 
 if __name__ == '__main__':

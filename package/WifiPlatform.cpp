@@ -52,14 +52,9 @@ struct Window {
 
 // Once bound, the WCN controller retains DRV2 independently of PCIe.
 Window drv;
-bool bindRails() {
-    const auto &grant = providers.wcn;
-    reason = "wcn-grant-missing";
-    if (!grant.owned || !grant.ready || !grant.wlanQualified ||
-        !grant.owned(grant.context) || !grant.ready(grant.context, SHENG_WCN_WLAN)) return false;
-    reason = "wcn-map";
+uint32_t *readCommandDb() {
     Window db{};
-    if (!db.open(nx_radio::CmdDbBase, nx_radio::CmdDbSize, true)) return false;
+    if (!db.open(nx_radio::CmdDbBase, nx_radio::CmdDbSize, true)) return nullptr;
     auto *copy = static_cast<uint32_t *>(IOMallocData(nx_radio::CmdDbSize));
     if (copy) {
         auto *source = reinterpret_cast<const volatile uint32_t *>(db.va);
@@ -67,6 +62,16 @@ bool bindRails() {
         __asm__ volatile("dmb oshld" ::: "memory");
     }
     db.close();
+    return copy;
+}
+
+bool bindRails() {
+    const auto &grant = providers.wcn;
+    reason = "wcn-grant-missing";
+    if (!grant.owned || !grant.ready || !grant.wlanQualified ||
+        !grant.owned(grant.context) || !grant.ready(grant.context, SHENG_WCN_WLAN)) return false;
+    reason = "wcn-map";
+    auto *copy = readCommandDb();
     if (!copy) return false;
     bool bound = false;
     if (drv.open(AppsRsc::Base, AppsRsc::Size)) {
@@ -81,22 +86,25 @@ bool bindRails() {
 }
 
 struct Hardware {
-    Window windows[12];
+    Window windows[14];
     unsigned count;
     bool claimed, routed, unsafe;
     IOBufferMemoryDescriptor *arena, *tables, *sink;
     Port port;
+    crm::Lease bandwidth;
+    bool voted;
     Translation dma;
     transport::Resources firmware;
 
     bool owned() const {
         const auto &w = providers.wcn;
-        return claimed && providers.owned(providers.context) && w.owned(w.context);
+        return claimed && providers.owned(providers.context) && w.owned(w.context) &&
+               !bandwidth.quarantined() && (!voted || bandwidth.owned());
     }
 
-    bool map(uint32_t pa, unsigned size) {
+    bool map(uint32_t pa, unsigned size, bool ro = false) {
         if (!owned() || count == sizeof(windows) / sizeof(*windows) ||
-            !windows[count].open(pa, size)) return false;
+            !windows[count].open(pa, size, ro)) return false;
         ++count;
         return true;
     }
@@ -149,6 +157,34 @@ struct Hardware {
     }
 
     static void delay(unsigned us) { platform::delay(us); }
+
+    bool takeBandwidth() {
+        if (!owned() || voted || !map(crm::Base, crm::Size) ||
+            !map(crm::ClockBase, crm::ClockSize, true)) return false;
+        const crm::Io io{this,
+            [](void *ctx, unsigned off, uint32_t &word) {
+                return (off < crm::Size || off == crm::CurrentPerf) &&
+                    static_cast<Hardware *>(ctx)->load(crm::Base + off, 4, word);
+            },
+            [](void *ctx, unsigned off, uint32_t word) {
+                return off < crm::Size && static_cast<Hardware *>(ctx)->write(crm::Base + off, word);
+            },
+            [](void *, unsigned us) { platform::delay(us); }};
+        auto *copy = readCommandDb();
+        if (!copy) return false;
+        voted = bandwidth.claim(providers.interconnect, io, reinterpret_cast<const uint8_t *>(copy),
+                                nx_radio::CmdDbSize, iccMaster, iccSlave);
+        IOFreeData(copy, nx_radio::CmdDbSize);
+        return voted && owned();
+    }
+
+    bool enterD0() { return voted && owned() && bandwidth.d0(); }
+
+    bool dropBandwidth() {
+        if (!bandwidth.release()) return false;
+        voted = false;
+        return true;
+    }
 
     sm8650_apps_smmu_io bus() {
         return {this,
@@ -246,7 +282,8 @@ struct Hardware {
             sm8650_apps_smmu_unlock();
             if (!detached) return false;
         }
-        if (!port.restore(*this) || !providers.release(providers.context)) return false;
+        if (!bandwidth.leaveD0() || !port.restore(*this) || !providers.release(providers.context))
+            return false;
         claimed = false;
         if (sink) sink->release();
         if (arena) arena->release();
@@ -261,6 +298,7 @@ Hardware hw;
 bool install(const Providers &p) {
     if (attempted || providers.claim || !p.wcn.owned || !p.wcn.ready ||
         !p.wcn.wlanQualified || !p.claim || !p.owned || !p.release ||
+        !p.interconnect.owned || !p.interconnect.authenticate ||
         (p.polling ? (p.route || p.drain) : (!p.route || !p.drain)))
         return false;
     providers = p;

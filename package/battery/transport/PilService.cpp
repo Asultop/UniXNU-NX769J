@@ -18,7 +18,7 @@ using Action = GlinkHandoff::Action;
 using Step = GlinkHandoff::Step;
 
 enum Phase : unsigned { Unused, Starting, Online, Polling, Retired };
-constexpr unsigned Burst = 16, RefreshMs = 2000;
+constexpr unsigned Burst = 16, RefreshMs = 2000, ChangeMs = 1000;
 constexpr unsigned ApToken = 1, MutexIndex = 3;
 
 static void barrier() {
@@ -37,7 +37,7 @@ static volatile uint32_t *mapWindow(uint64_t address, uint32_t bytes) {
 struct Service {
     unsigned phase, rejected;
     uint64_t generation, lastMs, cycleMs, completedMs;
-    bool held, pendingRefresh;
+    bool held, pendingRefresh, changed, opened, querying;
     volatile uint32_t *smem, *mutex, *ipcc;
     GlinkHandoff link;
 
@@ -158,22 +158,41 @@ struct Service {
             (!pendingRefresh && nowMs - cycleMs > Battmgr::FreshMs))
             return retire("stale");
         lastMs = nowMs;
-        if (pendingRefresh && nowMs - completedMs >= RefreshMs) {
+        if (pendingRefresh && nowMs - completedMs >= (changed ? ChangeMs : RefreshMs)) {
             if (!link.refresh(generation)) return retire("refresh");
             cycleMs = nowMs;
-            pendingRefresh = false;
+            pendingRefresh = changed = false;
         }
         // Service RX and notifications between queries. Only Done can
         // publish a sample, even when the last one is still fresh.
         // Reserve a full response window plus scheduling slack. Slow optional
         // adapter queries must not exhaust the entire authenticated cycle.
         constexpr auto cutoff = Battmgr::FreshMs - Battmgr::TimeoutMs - 1000;
-        const GlinkHandoff::Stamp stamp{generation, nowMs, nowMs - cycleMs >= cutoff};
         for (unsigned i = 0; i < Burst; ++i) {
+            const GlinkHandoff::Stamp stamp{generation, nowMs, querying && nowMs - cycleMs >= cutoff};
             Battmgr::Result event;
             const Step step = link.service(stamp, event);
             if (step == Step::Stale || step == Step::Reconnect || step == Step::Corrupt)
                 return retire("link");
+            // The first channel negotiation, intent grant and notification
+            // exchange precede the first sample. Bound each phase separately.
+            if (!opened && link.up()) {
+                opened = true;
+                printf("NX769J BATT PIL channel gen=%llu open_ms=%llu\n",
+                       static_cast<unsigned long long>(generation),
+                       static_cast<unsigned long long>(nowMs - cycleMs));
+                cycleMs = nowMs;
+            }
+            if (!querying && link.queriesStarted()) {
+                querying = true;
+                printf("NX769J BATT PIL first GET gen=%llu wait_ms=%llu\n",
+                       static_cast<unsigned long long>(generation),
+                       static_cast<unsigned long long>(nowMs - cycleMs));
+                cycleMs = nowMs;
+            }
+            // Notifications are change hints only. Coalesce repeated hints
+            // and finish any outstanding request before another full cycle.
+            if (event == Battmgr::Result::Notification && querying) changed = true;
             if (event == Battmgr::Result::Done) {
                 const auto *sample = link.fresh(stamp);
                 nx769j_battery_state state{};

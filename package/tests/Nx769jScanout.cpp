@@ -28,12 +28,12 @@ struct Display {
                               kBootIova=0xe3940000;
     struct DirectSlot { Page *memory, *surface; uint32_t iova; } directSlots[4]{};
     struct Pin { int slot=-1; bool isPinnedSlot(int i) const { return slot==i; } } snapshotPin;
-    uint32_t regs[0x17000 / 4]{}, *mdp=regs;
+    uint32_t regs[0x37000 / 4]{}, *mdp=regs;
     uint32_t nx769j_display_dpu_state=0x80000001;
     Page *mdpMap=nullptr;
     uint64_t *directPages=nullptr;
     int shownSlot=-1, pendingSlot=-1, stagedSlot=-1;
-    unsigned unmaps=0, conversions=0, flips=0, flushes=0;
+    unsigned unmaps=0, conversions=0, flips=0, flushes=0, fills=0, blanks=0;
     bool unmapOk=true, directBoot=true, shadowValid=true, transferred=false;
     const OriginalLegacySwapRequest *latchRequest=nullptr, *stagedRequest=nullptr;
     unsigned native_legacy_direct[4]{};
@@ -55,9 +55,20 @@ struct Display {
         return true;
     }
     void flip(unsigned iova, unsigned stride) {
-        assert(stride==4464 && flushes==2 && conversions==1);
+        assert(stride==4464 && flushes==2*conversions+fills && conversions+fills==1);
         regs[(kVig[0]+0x14)/4]=iova;
+        nxArmLatch();
         ++flips;
+    }
+    bool native_legacy_fill_pixels(void *dst,unsigned bytes,unsigned stride,unsigned w,unsigned h,unsigned pixel) {
+        assert(dst==nxBuffers[1] && dst!=directSlots[shownSlot].memory && stride==4464 && bytes==stride*h);
+        assert(w==1116 && h==2480 && pixel==0xff000000u);
+        ++fills;
+        return true;
+    }
+    void native_legacy_frame_observed(unsigned kind,int,int,int,int,int) {
+        assert(kind==1 && transferred && flips==1);
+        ++blanks;
     }
     uint64_t mach_absolute_time() { return 1; }
     void nx769j_half_staged(uint64_t, uint64_t, const uint32_t *) {}
@@ -96,6 +107,9 @@ int main() {
     d.regs[(d.kVig[0]+0x14)/4]=0x10000000;
     assert(d.nxLatchPending(0,true) && !d.nxConfirmed);
     d.regs[(d.kVig[0]+0x14)/4]=0x12000000;
+    assert(d.nxLatchPending(0,true) && !d.nxConfirmed); // only the shadow address changed
+    d.regs[d.nxIntfFrame/4]=1;
+    assert(d.nxLatchPending(1,true));
     assert(!d.nxLatchPending(0,true) && d.nxConfirmed==1);
     assert(!d.nxPresentHalf(&request,&source,8960,1116,2480));
     assert(!d.nxReleaseSlot(0) && !d.nxReleaseSlot(1) && d.unmaps==0);
@@ -108,13 +122,46 @@ int main() {
     d.unmapOk=true;
     assert(d.nxReleaseSlot(0));
     assert(front.completed==1 && front.released==2 && !d.directSlots[0].memory);
+    d.nxArmLatch();
     d.nxBootPending=true;
     assert(!d.nxBootLatched() && d.shownSlot==1);
     d.regs[(d.kVig[0]+0x14)/4]=d.kBootIova;
     d.regs[d.kCtlFlush/4]=1;
     assert(!d.nxBootLatched() && d.shownSlot==1 && !d.nxIdle(0));
     d.regs[d.kCtlFlush/4]=0;
+    assert(!d.nxBootLatched() && !d.nxIdle(0));
+    d.regs[d.nxIntfFrame/4]=2;
     assert(d.nxBootLatched() && d.shownSlot==-1 && d.directBoot);
     d.nx769j_display_dpu_state=0;
     assert(!d.nxIdle(0));
+
+    Display blank;
+    blank.nxBuffers[0]=&front;
+    blank.nxBuffers[1]=&back;
+    blank.directSlots[0]={&front,&front,0x10000000};
+    blank.directSlots[1]={&back,&back,0x12000000};
+    blank.shownSlot=0;
+    blank.regs[(blank.kVig[0]+0x14)/4]=0x10000000;
+    blank.regs[blank.nxIntfFrame/4]=0xfffffffe;
+    blank.snapshotPin.slot=1;
+    assert(!blank.nxPresentBlank(&request,1116,2480) && !blank.fills);
+    blank.snapshotPin.slot=-1;
+    assert(!blank.nxPresentBlank(&request,1115,2480));
+    assert(blank.nxPresentBlank(&request,1116,2480));
+    assert(blank.blanks==1 && blank.fills==1 && blank.pendingSlot==1 && blank.flips==1);
+    assert(!blank.nxPresentBlank(&request,1116,2480));
+    assert(blank.nxLatchPending(0,false));
+    assert(!blank.nxRetryUs(120));
+    blank.regs[blank.nxIntfLine/4]=120;
+    assert(blank.nxRetryUs(120)==3200 && blank.nxRetryUs(60)==3200 && !blank.nxRetryUs(0));
+    blank.regs[blank.nxIntfLine/4]=2000;
+    assert(blank.nxRetryUs(120)==1002 && blank.nxRetryUs(90)==1603);
+    blank.regs[blank.nxIntfLine/4]=2552;
+    assert(!blank.nxRetryUs(120));
+    blank.regs[blank.nxIntfFrame/4]=UINT32_MAX;
+    assert(blank.nxLatchPending(0,false));
+    blank.regs[blank.nxIntfFrame/4]=0;
+    assert(!blank.nxLatchPending(0,false)); // natural wrap
+    blank.nxSubmitFrame=50;
+    assert(!blank.nxFrameAdvanced(49) && !blank.nxFrameAdvanced(50) && blank.nxFrameAdvanced(51));
 }

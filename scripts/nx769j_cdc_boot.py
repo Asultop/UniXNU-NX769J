@@ -95,7 +95,7 @@ class KernelProgress:
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
         rb'NX769J (PANEL refresh|DPU qualify|DPU latch (?:confirmed|slow)|DISPLAY SMMU (?:start|slot)|'
-        rb'camera: probe|BATT PIL (?:launch (?:valid|unavailable)|bound|retired|incomplete)|BATT adsp (?:start|reset)|'
+        rb'camera: probe|BATT PIL (?:launch (?:valid|unavailable)|bound|channel|first GET|retired|incomplete)|BATT adsp (?:start|reset)|'
         rb'BATT adsp: sample|BATT adsp:|GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
@@ -125,7 +125,13 @@ class KernelProgress:
         rb'OwnerData (?:class D \(unencrypted (?:RAM|APFS)\)|UFS first=\d{1,10} blocks=\d{1,10} fua=1 xid=\d{1,20}|'
         rb'first durable write bytes=\d{1,20}|I/O failed write=[01] block=\d{1,20} count=\d{1,20})|'
         rb'storage (?:Data (?:blocks=\d{1,20} size=\d{1,10} available=\d{1,20}|stat-error=\d{1,5}) '
-        rb'clones=(?:-1|[01])|cache stage=[0-6] status=-?\d{1,5})|'
+        rb'clones=(?:-1|[01])|cache stage=[0-6] status=-?\d{1,5}'
+        rb'(?: step=(?:addon|pair|stock|directory|metadata|cache|signature|mount|view-cache|view-signature|verified))?|'
+        rb'path=/private/var(?:/mobile)? status=-?\d{1,5} same_data=(?:-1|[01]) clones=(?:-1|[01])|'
+        rb'addon files=-?\d{1,5} failed=\d{1,5} error=-?\d{1,5} pair=[0-3]|'
+        rb'exec pid=[1-9]\d{0,8} name=spaceattributiond time=\d{1,20}|'
+        rb'exit pid=[1-9]\d{0,8} name=spaceattributiond status=0x[\da-fA-F]{1,8} '
+        rb'reason=\d{1,10}/0x[\da-fA-F]{1,16} time=\d{1,20})|'
         rb'UFS Data started bytes=\d{1,20} internal=1 fua=1|wallpaper (?:layers=0x[0-9a-f]+ expected=0x3ff|'
         rb'open=(?:caml|png)|\d{3}w-\d{3}h (?:Background|Floating) stage=\d+ status=-?\d+))\r?$')
     # These events explain stalled presentation, not a terminal UI fault.
@@ -223,6 +229,9 @@ class KernelProgress:
         trusted = re.fullmatch(rb'(?:\[ *\d{1,10}\.\d{6,7}\]: )?', prefix)
         if row.startswith((b'PIL ', b'adsp start', b'adsp reset')):
             if row == b'PIL launch valid=1 started=1':
+                return
+            phase = re.fullmatch(rb'PIL (?:channel gen=(\d+) open_ms|first GET gen=(\d+) wait_ms)=\d{1,20}', row)
+            if trusted and phase and self.battery_generation and (phase[1] or phase[2]) == self.battery_generation[0]:
                 return
             self.battery_previous = self.battery_base = None
             if not row.startswith(b'PIL incomplete'):

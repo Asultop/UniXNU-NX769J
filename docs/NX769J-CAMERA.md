@@ -111,9 +111,12 @@ python3 -B package/camera/tests/BindUvcArchive.py --tree "$TREE" --kernel "$KC"
 python3 -B package/camera/tests/TestUvcArchive.py -v
 ```
 
-The binding check requires the reviewed R24 audit and layout hashes.
-It records 215 branch stubs, three class data symbols and 268 USB
-relocations in `out/r25-camera-uvc/binding-audit.json`. The standalone
+The binding check requires the reviewed D94AP audit and layout hashes.
+It records 215 branch stubs, three class data symbols and 269 USB
+relocations in `$NX769J_CAMERA_WORKSPACE/r25-camera-uvc/binding-audit.json`.
+R32 adds one call to AppleUSBIORequest::setStatus. The regression checks
+the other 268 against the R31 symbol, relocation type, instruction and
+pointer authentication fields. The standalone
 archive includes RPMh. The board archive `libNX769JCamera.board.a` reuses
 five existing RPMh providers. It keeps `addresses.o` separate because
 merging absolute definitions with `ld -r` redirected branches to a local

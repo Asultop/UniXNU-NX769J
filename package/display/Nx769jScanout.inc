@@ -5,10 +5,37 @@
     bool nxSlowLatch=false;
     unsigned nxConfirmed=0;
     bool nxBootPending=false;
+    // DSI0 runs on INTF1. A readable VIG address may still be the shadow
+    // register. Sample the counter after posting FLUSH on every flip.
+    static constexpr unsigned nxIntfFrame=0x360ac, nxIntfLine=0x360b0;
+    uint32_t nxSubmitFrame=0;
+
+    void nxArmLatch() {
+        nxSubmitFrame=mdp[nxIntfFrame/4];
+        nxSlowLatch=false;
+    }
+
+    bool nxFrameAdvanced(uint32_t current) const {
+        const uint32_t delta=current-nxSubmitFrame;
+        return current!=UINT32_MAX && delta && delta<0x80000000u;
+    }
+
+    // Schedule one coarse check on a stationary frame. An invalid line
+    // counter falls back to the existing PLL and fine polling schedule.
+    unsigned nxRetryUs(unsigned hz) const {
+        if(!mdp || (hz!=60 && hz!=90 && hz!=120) ||
+           mdp[nxIntfFrame/4]!=nxSubmitFrame)return 0;
+        constexpr unsigned lines=2552;
+        const unsigned line=mdp[nxIntfLine/4]&0xffff;
+        if(!line || line>=lines || mdp[nxIntfFrame/4]!=nxSubmitFrame)return 0;
+        const unsigned left=(lines-line)*(1000000u/hz)/lines;
+        return left>4000?3200:left>1000?left-800:0;
+    }
 
     bool nxBootLatched() {
         if(!nxBootPending)return true;
-        if(!mdp || (mdp[kCtlFlush/4]&1u) || mdp[(kVig[0]+0x14)/4]!=kBootIova)
+        if(!mdp || !nxFrameAdvanced(mdp[nxIntfFrame/4]) ||
+           (mdp[kCtlFlush/4]&1u) || mdp[(kVig[0]+0x14)/4]!=kBootIova)
             return false;
         nxBootPending=false;
         directBoot=true;
@@ -17,19 +44,22 @@
     }
 
     bool nxLatchPending(uint32_t flush,bool late) {
+        const uint32_t frame=mdp[nxIntfFrame/4];
         const bool mismatch=pendingSlot<0 || pendingSlot>=int(kDirectSlots) ||
+            !directSlots[pendingSlot].iova ||
             mdp[(kVig[0]+0x14)/4]!=directSlots[pendingSlot].iova;
-        if((flush&1u) || mismatch) {
+        if((flush&1u) || mismatch || !nxFrameAdvanced(frame)) {
             if(late && !nxSlowLatch) {
                 nxSlowLatch=true;
                 native_legacy_direct[3]=native_legacy_direct[3]+1;
-                IOLog("NX769J DPU latch slow slot=%d flush=0x%x mismatch=%u\n",pendingSlot,flush,unsigned(mismatch));
+                IOLog("NX769J DPU latch slow slot=%d flush=0x%x mismatch=%u frame=%u..%u\n",
+                      pendingSlot,flush,unsigned(mismatch),nxSubmitFrame,frame);
             }
             return true;
         }
         nxSlowLatch=false;
         if(++nxConfirmed==1 || nxConfirmed%3600==0)
-            IOLog("NX769J DPU latch confirmed=%u slot=%d\n",nxConfirmed,pendingSlot);
+            IOLog("NX769J DPU latch confirmed=%u slot=%d frame=%u..%u\n",nxConfirmed,pendingSlot,nxSubmitFrame,frame);
         return false;
     }
 
@@ -67,19 +97,61 @@
         OSSafeReleaseNULL(mdpMap);
     }
 
+    IOBufferMemoryDescriptor *nxBackBuffer(unsigned bytes,int &slot) {
+        if(!nxReady() || latchRequest || stagedRequest || nxBootPending)return nullptr;
+        for(auto &page:nxBuffers) {
+            if(!page)page=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+                static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone),
+                (bytes+4095u)&~4095u,4096);
+            if(!page || page->getLength()<bytes || !page->getBytesNoCopy())continue;
+            slot=directSlot(page,page);
+            if(slot>=0 && nxIdle(unsigned(slot)))return page;
+        }
+        return nullptr;
+    }
+
+    void nxSubmit(const OriginalLegacySwapRequest *request,IOBufferMemoryDescriptor *page,int slot) {
+        noteScanTaken(request,page);
+        native_legacy_swap_stage(1);
+        flip(directSlots[slot].iova,kBootStride);
+        directBoot=false;
+        native_legacy_direct[0]=native_legacy_direct[0]+1;
+        stat(9);note(4,slot,request);noteFlipDelay(request);
+        shadowValid=false;
+        pendingSlot=slot;
+        latchRequest=request;
+        transferred=true;
+        latchStart=mach_absolute_time();
+        armLatchTimer(true);
+    }
+
+    // Clear an idle page first. Switching to GOP before filling it can
+    // briefly expose a stale image and then a partially cleared one.
+    bool nxPresentBlank(const OriginalLegacySwapRequest *request,unsigned width,unsigned height) {
+        if(width!=1116 || height!=2480)return false;
+        constexpr unsigned bytes=kBootStride*2480u;
+        int slot=-1;
+        auto *page=nxBackBuffer(bytes,slot);
+        if(!page)return false;
+        void *dst=page->getBytesNoCopy();
+        if(!native_legacy_fill_pixels(dst,bytes,kBootStride,width,height,0xff000000u) ||
+           !nxIdle(unsigned(slot)))return false;
+        flush_dcache64(reinterpret_cast<addr64_t>(dst),bytes,false);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        nxSubmit(request,page,slot);
+        native_legacy_frame_observed(1,0,0,0,0,0);
+        stat(8);note(8,slot,request);
+        return true;
+    }
+
     bool nxPresentHalf(const OriginalLegacySwapRequest *request,IOMemoryDescriptor *memory,
                        uint64_t srcStride,uint32_t width,uint32_t height) {
         if(width!=1116 || height!=2480 || !nxReady() || latchRequest || stagedRequest ||
            srcStride<8ull*width || srcStride>UINT32_MAX/height ||
            srcStride*(height-1)+8ull*width>memory->getLength())return false;
         constexpr unsigned bytes=kBootStride*2480u;
-        for(auto &page:nxBuffers) {
-            if(!page)page=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-                static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone),
-                (bytes+4095u)&~4095u,4096);
-            if(!page || !page->getBytesNoCopy())return false;
-            const int slot=directSlot(page,page);
-            if(slot<0 || !nxIdle(unsigned(slot)))continue;
+        int slot=-1;
+        if(auto *page=nxBackBuffer(bytes,slot)) {
             IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
             const unsigned span=unsigned(srcStride*(height-1)+8ull*width);
             if(!source || !source->getVirtualAddress() || source->getLength()<span) {
@@ -97,19 +169,8 @@
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             const uint64_t end=mach_absolute_time();
             nx769j_half_staged(end-begin,bytes,static_cast<const uint32_t *>(destination));
-            noteScanTaken(request,page);
-            native_legacy_swap_stage(1);
-            flip(directSlots[slot].iova,kBootStride);
-            directBoot=false;
-            native_legacy_direct[0]=native_legacy_direct[0]+1;
             countFormat(9);
-            stat(9);note(4,slot,request);noteFlipDelay(request);
-            shadowValid=false;
-            pendingSlot=slot;
-            latchRequest=request;
-            transferred=true;
-            latchStart=mach_absolute_time();
-            armLatchTimer(true);
+            nxSubmit(request,page,slot);
             return true;
         }
         return false;

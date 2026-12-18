@@ -6,6 +6,31 @@ consumer into XNU. Its normal FD has no launch provider and cannot yet
 supply a live reading. The [stock UFS exit callback](../../firmware/charger/owner/README.md)
 can submit new commands during exit. Keep the experimental FD offline.
 
+## R32 PMIC connection and event polling
+
+The authenticated PIL service allows 15 seconds for the PMIC channel
+to open, then up to 15 seconds for the first GET to leave the AP.
+The first sampling window starts with that GET. The channel and first
+GET log lines give the two elapsed times. The worker still retires a
+connection after a polling gap over 15 seconds, loss of ownership,
+loss of Ready or a timeout on a required GET.
+
+The NX769J Android 14 `qti_battery_charger.c` implementation of
+`battery_chg_notify_enable` sends seven little-endian words
+`[0x800a, 2, 4, 0, 0, 0, 0]`. Its probe can read properties before
+subscribing. The PIL path attempts that subscription once and waits
+up to two seconds for an opcode 4 reply. A 24-byte grant, a rejected
+intent request or a missing reply permits regular polling. After four
+seconds without a promised intent, the AP requests a GET-sized grant
+again. It never treats an acknowledgement as a free buffer.
+
+Battery, USB and generic change indications shorten the next refresh
+interval from two seconds to one. Only a complete set of required
+replies can update the power source. The code does not send caihong's
+board-specific gauge initialization or any charger property SET.
+Twenty simulated PIL boots exercise these paths, including a slow
+open, missing and late replies, small grants and cable removal.
+
 ## R31 sampling
 
 The UEFI and XNU unlock paths verify AP ownership before writing zero
@@ -88,7 +113,7 @@ property discards that cycle. A timeout on a required field retires the
 session because the wire format cannot distinguish a late reply. Charging
 requires a present battery, connected input, no reported suspension, a
 charging status and positive pack current. Android PPS readings can show
-zero USB current during charge. The driver only sends GET requests.
+zero USB current during charge. All property requests are GETs.
 
 ## Validation
 

@@ -20,6 +20,7 @@
 #include "PadCamera.h"
 #include "PadCameraTables.h"
 #include "Nx769jSensor.h"
+#include "Nx769jStream.h"
 
 static_assert(sizeof(kSc1320csMode1920x1080) == 772 * sizeof(CamRegWrite), "rear mode");
 static_assert(sizeof(kSc820csMode1632x1224) == 650 * sizeof(CamRegWrite), "front mode");
@@ -1433,6 +1434,8 @@ static void streamCaptureLoop(void *, wait_result_t)
         const uint32_t bdIrq  = rd(ife, 0x008cu);
         const uint32_t busIrq = rd(ife, 0x1228u);
 
+        if (rxIrq == UINT32_MAX || rdiIrq == UINT32_MAX ||
+            bdIrq == UINT32_MAX || busIrq == UINT32_MAX) break;
         if (rxIrq)  wr(ife, 0x00a4u, rxIrq);
         if (rdiIrq) wr(ife, 0x00f4u, rdiIrq);
         if (bdIrq)  wr(ife, 0x0094u, bdIrq);
@@ -1443,7 +1446,7 @@ static void streamCaptureLoop(void *, wait_result_t)
         if (rxIrq || rdiIrq || bdIrq)
             wr(ife, 0x0014u, 1u);
 
-        if ((rdiIrq & 0x08u) || bdIrq || (busIrq & 0x2u)) {
+        if (nx769j::rdi0Done(busIrq)) {
             // Frame completed into writeSlot -> publish as readySlot and flip to other slot
             __atomic_store_n(&gCam.streamReadySlot, writeSlot, __ATOMIC_RELEASE);
             __atomic_add_fetch(&gCam.streamSeq, 1u, __ATOMIC_RELEASE);
@@ -1686,22 +1689,18 @@ extern "C" int opd2404_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2
         IOSleep(2);
         seq = __atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE);
     }
-    if (outSeq) *outSeq = seq;
-
-    if (seq == 0u || !gCam.dmaVa[0] || !gCam.dmaVa[1]) {
-        // Warmup dark-neutral frame while sensor emits its first frame
-        for (size_t i = 0; i < kOpdCamOutYuy2Bytes; i += 2) {
-            dstYuy2[i] = 0x18u;
-            dstYuy2[i + 1] = 0x80u;
-        }
-        return 0;
-    }
-
-    const uint32_t slot = __atomic_load_n(&gCam.streamReadySlot, __ATOMIC_ACQUIRE) & 1u;
+    if (!gCam.dmaVa[0] || !gCam.dmaVa[1] ||
+        __atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) return EIO;
+    if (!seq || seq == wantPrev) return ETIMEDOUT;
+    const uint32_t slot = __atomic_load_n(&gCam.streamReadySlot, __ATOMIC_ACQUIRE);
+    if (!nx769j::freshFrame(seq, wantPrev, slot)) return EAGAIN;
     uint8_t *raw = gCam.dmaVa[slot];
     cacheInvalidate(raw, gCam.streamFrameBytes);
     // Front selfie camera is horizontally mirrored to match FaceTime/macOS convention
     debayerRaw10ToYuy2(raw, gCam.streamW, gCam.streamH, gCam.streamStride, camIdx == kOpdCamFront, dstYuy2);
+    // The next completion re-arms this slot for DMA. Discard a raced conversion.
+    if (__atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE) != seq) return EAGAIN;
+    if (outSeq) *outSeq = seq;
     return 0;
 }
 

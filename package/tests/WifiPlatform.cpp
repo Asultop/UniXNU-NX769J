@@ -11,6 +11,8 @@ struct Registers {
     std::map<uint32_t, uint32_t> reg;
     unsigned updates{}, fail{}, waited{};
     bool stuck{}, held{true};
+    bool bandwidth{}, d0{}, denyBandwidth{}, denyD0{}, denyDrop{};
+    unsigned drops{};
 
     Registers() {
         reg[gcc + 4] = 0x22f801;
@@ -23,6 +25,25 @@ struct Registers {
     }
 
     bool owned() const { return held; }
+    bool takeBandwidth() {
+        assert(!bandwidth && !d0 && (reg[gcc + 4] & high) && (reg[gcc + 0x1000] & high));
+        assert(!(reg[vote + 8] & 0x3f));
+        bandwidth = !denyBandwidth;
+        return bandwidth;
+    }
+    bool enterD0() {
+        assert(bandwidth && !d0 && (reg[vote + 8] & 0x3f) == 0x3f && (reg[ref] & 1));
+        d0 = !denyD0;
+        return d0;
+    }
+    bool dropBandwidth() {
+        assert((reg[gcc + 4] & high) && (reg[gcc + 0x1000] & high));
+        assert(!(reg[vote + 8] & 0x3f) && !(reg[ref] & 1));
+        if (denyDrop) return false;
+        ++drops;
+        bandwidth = d0 = false;
+        return true;
+    }
     uint32_t read(uint32_t pa) { return held ? reg[pa] : UINT32_MAX; }
     void delay(unsigned us) { waited += us; }
     bool write(uint32_t pa, uint32_t bits) {
@@ -54,6 +75,7 @@ void testPort() {
         const bool enabled = p.enable(io, reason);
         assert(enabled == (i == 0));
         if (enabled) {
+            assert(io.bandwidth && io.d0);
             successUpdates = io.updates;
             assert(io.waited == 144000);
             assert(io.read(wlan) == 0x3c3 && io.read(wlan + 4) == 2);
@@ -68,10 +90,27 @@ void testPort() {
         assert(p.quiesce(io));
         assert(!(io.read(perst + 4) & 2) && !(io.read(wlan + 4) & 2));
         assert(p.restore(io));
+        assert(!io.bandwidth && !io.d0 && io.drops <= 1);
         assert(io.read(vote) == 0x8123 && io.read(vote + 8) == 0xc00);
         assert(io.read(vote + 0x14c) == 0xffff && !io.read(ref) && p.cold(io));
     }
     assert(successUpdates >= 20);
+    for (unsigned denied=0; denied<3; ++denied) {
+        Port port{};
+        Registers model;
+        model.denyBandwidth = denied == 0;
+        model.denyD0 = denied == 1;
+        model.denyDrop = denied == 2;
+        assert(port.enable(model, reason) == model.denyDrop);
+        assert(port.quiesce(model));
+        if (model.denyDrop) {
+            assert(!port.restore(model) && model.bandwidth && model.d0);
+            assert(model.reg[gcc + 4] & high);
+            model.denyDrop = false;
+        }
+        assert(port.restore(model) && !model.bandwidth && !model.d0 && model.drops == 1);
+        assert(port.cold(model));
+    }
     Registers io;
     Port p{};
     io.reg[wlan + 0x1004] = 1;

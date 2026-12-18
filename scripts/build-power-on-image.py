@@ -911,7 +911,8 @@ def large_fat(args, dest, loader):
             require(getattr(args, 'adsp_providers', None) and pins.get(addon) == wifi.BASE and
                     b'NX769J WIFI worker ' in kernel and hashlib.sha256(kernel).hexdigest() == pins[prefix] and
                     bytes.fromhex(pins[prefix]) in loader, 'Wrong Wi-Fi kernel, loader or base addon')
-            enlarged = wifi.with_firmware(volume.readbytes(addon), wireless)
+            posters = getattr(args, 'metal_posters', False)
+            enlarged = wifi.with_firmware(volume.readbytes(addon), wireless, posters=posters)
             sparse = wifi.pack(kernel)
             for path, content in ((prefix, sparse), (addon, enlarged)):
                 volume.remove(path)
@@ -940,7 +941,7 @@ def large_fat(args, dest, loader):
             require(hashlib.sha256(volume.readbytes(name)).hexdigest() == digest, 'FAT readback failed for ' + name)
         if wireless:
             require(wifi.expand(volume.readbytes(prefix)) == kernel, 'Sparse kernel readback failed')
-            wifi.verify_addon(volume.readbytes(addon))
+            wifi.verify_addon(volume.readbytes(addon), posters=posters)
         fs = volume.fs
         clusters = (LARGE_SIZE // 512 - fs.first_data_sector) // fs.bpb_header['BPB_SecPerClus']
         free = fs.fat[2:2+clusters].count(0) * fs.bytes_per_cluster
@@ -1028,6 +1029,8 @@ def build(args, work):
     drivers = {e['name']: e['payload'] for e in extract['flatten'](extract['collect'](fd))}
     names = drivers.keys()
     providers = getattr(args, 'adsp_providers', None)
+    if getattr(args, 'metal_posters', False):
+        require(getattr(args, 'wifi_firmware', None), 'Poster clients require the verified extended addon')
     if getattr(args, 'wifi_firmware', None):
         require(large and providers, 'WCN7850 requires the full 24A446 payload and late providers')
     require(bool(providers) == (adsp_ram.PROVIDER_MARKER in drivers.get('DarwinBoot', b'')),
@@ -1103,6 +1106,7 @@ if __name__ == '__main__':
     cli.add_argument('--data-seed', type=Path, help='checked OwnerData DBRDISK1 image')
     cli.add_argument('--adsp-ram', type=Path, help='pinned HyperOS4 RAM media archive for DarwinBoot')
     cli.add_argument('--wifi-firmware', type=Path, help='pinned WCN7850 hw2.0 files for a matched sparse loader')
+    cli.add_argument('--metal-posters', action='store_true', help='enable the five 24A446 wallpaper extension clients')
     cli.add_argument('--adsp-providers', type=Path, help='pinned late-load provider archive for the normal XNU route')
     cli.add_argument('--payload-report', type=Path, help='24A446 payload.json for the 128 MiB normal volume')
     cli.add_argument('--kernel-report', type=Path, help='matching 24A446 kernel.json from UniXNU')

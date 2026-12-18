@@ -1,5 +1,14 @@
 # NX769J FULL_ADSP handoff
 
+## R32 combined image
+
+The R31 loader format remains unchanged. Supply the new fileset from
+`out/r32-cam/radio1/adapters.macho`. Build with a persistent Mu_Basecore
+checkout and keep `out/r24-uefi/wsl-path.txt` pointing to its parent.
+The R32 normal image also uses `--metal-posters`. Require the corresponding
+addon with `--require-posters` in the menu test. The loader's digest is
+specific to the new kernel. No vendor driver runs during the QEMU test.
+
 ## R31 wireless payload
 
 For the [wireless build](../../docs/NX769J-WIFI.md) add

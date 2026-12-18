@@ -430,6 +430,30 @@ logical size 4 GiB, and all seven APFS superblock copies carry role
 `APFS_VOL_ROLE_DATA` (0x40). The remaining tail is reserved for the future
 12 GiB Data image and is not claimed by the direct window.
 
+### R32 capacity diagnostics
+
+Keep the whole CDC log from the first Data mount through opening Settings.
+The following checks distinguish the inputs, overlay, daemon and UI.
+
+1. Compare `storage Data blocks` multiplied by the block size with the
+   mounted volume. Check `storage path` for both `/private/var` and
+   `/private/var/mobile`. A successful lookup should report the intended
+   Data mount. For `clones`, 1 means supported, 0 means absent and -1 means
+   unknown. R32 reports what the filesystem returned.
+2. In `storage addon`, bit 0 of `pair` means the cache was installed or
+   already identical. Bit 1 tracks the detached signature. Both must be
+   present. A failed unrelated entry no longer prevents validation. The
+   owner directory, original lower file, cache and signature still have
+   to pass their own checks.
+3. Require `storage cache stage=6 status=0 step=verified`. On failure,
+   `step` identifies the last attempted validation or mount operation.
+4. Match `storage exec` to `storage exit` for `spaceattributiond` by PID.
+   Each stream is capped at 64 events, including normal exits. Repeated
+   short lifetimes merit investigation even with zero exit status.
+5. Check the Settings values twice, then confirm that a file created on
+   Data survives reboot. A verified overlay alone cannot establish either
+   result. No R32 handset observation is available yet.
+
 ### Scratch Data and the APFS SEP gate
 
 The first 24A446 direct Data handset boot mounted the signed OS and SystemOS

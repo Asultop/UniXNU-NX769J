@@ -24,8 +24,23 @@ public:
     // Next permits one GET. Done closes the cycle. Check fresh() for a usable sample.
     enum class Result { Ignored, Next, Done, Reconnect, Notification };
     static constexpr size_t RequestBytes = 24;
+    static constexpr size_t NotifyBytes = 28;
     static constexpr uint64_t TimeoutMs = 2000;
     static constexpr uint64_t FreshMs = 15000;
+    // NX769J qti_battery_charger.c, battery_chg_notify_enable(). The
+    // subscription has no property ID, gauge command or current limit.
+    static void subscribe(uint8_t *out) {
+        put(out, Owner);
+        put(out + 4, 2);
+        put(out + 8, 4);
+        for (unsigned i = 12; i < NotifyBytes; i += 4) put(out + i, 0);
+    }
+
+    static bool subscriptionReply(const uint8_t *data, size_t size) {
+        if (!data || (size != 12 && size != 16) || get(data) != Owner) return false;
+        const auto type = get(data + 4);
+        return (type == 1 || type == 2) && get(data + 8) == 4;
+    }
     // The power-source ABI cannot distinguish missing V, T, I or charge
     // from a measured zero. Require the complete gauge group in one cycle.
     static constexpr uint32_t Required = (1u << Capacity) | (1u << Present) |

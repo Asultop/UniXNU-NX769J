@@ -1,5 +1,6 @@
 """Regression checks against the checked D94AP camera build outputs."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -34,7 +35,15 @@ class LinkChecks(unittest.TestCase):
         binding.verify_stubs(self.obj, self.functions)
         uses = binding.usb_relocations(self.obj, self.targets)
         self.assertEqual(uses, binding.usb_relocations(binding.BASE / "PadVirtualUvc.late.o", self.targets))
+        # The R32 stream has one more direct setStatus branch. Preserve
+        # every other use including authenticated pointer discriminators.
+        status = (2, "__ZN17AppleUSBIORequest9setStatusEi", bytes.fromhex("00000094"))
+        self.assertEqual(uses[status], 5)
+        uses[status] -= 1
         self.assertEqual(sum(uses.values()), 268)
+        entries = sorted((kind, name, value.hex(), count) for (kind, name, value), count in uses.items())
+        self.assertEqual(hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest(),
+                         "6186d899dc548e81e9854f90204fd8b6dc4f3b682c9f276af7e3ea995e6646f0")
 
     def test_branch_retargeted_to_local_symbol(self):
         labels, absolute, relocs = binding.inspect_object(self.obj)

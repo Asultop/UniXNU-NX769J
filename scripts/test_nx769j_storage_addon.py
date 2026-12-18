@@ -7,8 +7,11 @@ from pathlib import Path
 import plistlib
 import re
 import runpy
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -24,6 +27,7 @@ STOCK = Path(os.getenv('NX769J_LAUNCHD_CACHE',
                        'D:/UniXNU-NX769J/24A446/ram02/os/System/Library/xpc/launchd.plist'))
 CHECK = BOOT['check_storage_addon']
 PATCH = ROOT / 'patches/xnu-12377/nx769j-storage-service.patch'
+EXIT_PATCH = PATCH.with_name('nx769j-boot-exit.patch')
 ARGS = tomllib.loads((ROOT / 'board.toml').read_text('utf8'))['payload']['kernel_args']
 
 
@@ -58,6 +62,86 @@ def trust(*entries):
 
 
 class StorageAddonTests(unittest.TestCase):
+    def test_kernel_pair_and_capability_checks(self):
+        """Exercise the same C predicates that gate the overlay and decode clone support."""
+        compiler = shutil.which('cc') or shutil.which('clang') or shutil.which('gcc')
+        if not compiler:
+            self.skipTest('Requires a host C compiler')
+        added = '\n'.join(line[1:] for line in PATCH.read_text('utf8').splitlines()
+                          if line.startswith('+') and not line.startswith('+++'))
+        pair = added[added.index('#define NX_SA_PREFIX'):added.index('\n}', added.index('nx769j_storage_entry(')) + 2]
+        clones = added[added.index('static int\nnx769j_storage_clones'):added.index('/* Check both paths')]
+        source = r'''
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+#define VOL_CAPABILITIES_FORMAT 0
+#define VOL_CAP_FMT_CLONE_MAPPING 0x04000000
+#define VFSATTR_IS_SUPPORTED(attr, field) ((attr)->supported)
+struct vfs_attr {
+    int supported;
+    struct { unsigned valid[1], capabilities[1]; } f_capabilities;
+};
+''' + pair + clones + r'''
+int main(void) {
+    const char *cache = "nx769j-xpc-24A446/launchd.plist";
+    const char *sig = "nx769j-xpc-24A446/launchd.plist.sig";
+    nx769j_storage_entry(cache, -1);
+    nx769j_storage_entry("firmware/ath12k/WCN7850/hw2.0/amss.bin", ENOSPC);
+    nx769j_storage_entry("other/launchd.plist.sig", 0);
+    assert(nx769j_storage_pair == 1 && !nx769j_storage_error);
+    nx769j_storage_entry(sig, 0);
+    assert(nx769j_storage_pair == NX_SA_PAIR && !nx769j_storage_error);
+    nx769j_storage_entry(cache, 0);
+    assert(nx769j_storage_error == EEXIST);
+    nx769j_storage_pair = nx769j_storage_error = 0;
+    nx769j_storage_entry(sig, EIO);
+    nx769j_storage_entry(cache, 0);
+    assert(nx769j_storage_error == EIO && nx769j_storage_pair != NX_SA_PAIR);
+    nx769j_storage_entry(sig, -1);
+    assert(nx769j_storage_error == EIO);
+    struct vfs_attr attr = {0};
+    attr.f_capabilities.capabilities[0] = VOL_CAP_FMT_CLONE_MAPPING;
+    assert(nx769j_storage_clones(&attr) == -1);
+    attr.supported = 1;
+    assert(nx769j_storage_clones(&attr) == -1);
+    attr.f_capabilities.valid[0] = VOL_CAP_FMT_CLONE_MAPPING;
+    assert(nx769j_storage_clones(&attr) == 1);
+    attr.f_capabilities.capabilities[0] = 0;
+    assert(nx769j_storage_clones(&attr) == 0);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / 'storage-test.exe'
+            subprocess.run([compiler, '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', exe],
+                           input=source.encode(), check=True)
+            subprocess.run([exe], check=True)
+
+    def test_storage_handoff_and_lifecycle_markers(self):
+        source = PATCH.read_text('utf8')
+        self.assertIn('nx769j_storage_entry(name, error);', source)
+        self.assertIn('nx769j_storage_error || nx769j_storage_pair != NX_SA_PAIR', source)
+        self.assertNotIn('native_gpu_addon_failed ||', source)
+        for path in ('/private/var', '/private/var/mobile'):
+            self.assertIn(f'nx769j_storage_path("{path}", data_mount)', source)
+        self.assertIn('vfs_getattr(mp, &attr, ctx)', source)
+        self.assertIn('NX769J storage path=%s status=%d same_data=%d clones=%d', source)
+        self.assertEqual(re.findall(r'step = "([^"]+)"', source), [
+            'addon', 'pair', 'stock', 'directory', 'metadata', 'cache', 'signature',
+            'mount', 'view-cache', 'view-signature', 'verified'])
+        self.assertIn('VATTR_IS(&va, va_nchildren, 2)', source)
+        self.assertIn('VATTR_IS(&va, va_nlink, 1)', source)
+        self.assertIn('!vfs_isrdonly(vnode_mount(vp))', source)
+        lifecycle = EXIT_PATCH.read_text('utf8')
+        self.assertEqual(lifecycle.count('proc_knote(p, NOTE_EXEC);'), 2)
+        self.assertEqual(lifecycle.count('if (!error) nx769j_storage_exec(p);'), 2)
+        self.assertEqual(lifecycle.count('os_atomic_inc(&logged, relaxed) <= 64'), 2)
+        for event in ('exec', 'exit'):
+            self.assertIn(f'NX769J storage {event} pid=%d name=spaceattributiond', lifecycle)
+        self.assertIn('pid > 1024 && !storage', lifecycle)
+        self.assertIn('!strcmp(p->p_name, "spaceattributiond")', lifecycle)
+
     def test_patch_never_changes_other_jobs_or_other_constraints(self):
         job, gate = ADDON['JOB'], ADDON['GATE']
         source = {'LaunchDaemons': {job: {'Label': ADDON['LABEL'], gate: ['filesystems:e-apfs'],
@@ -121,6 +205,13 @@ class StorageAddonTests(unittest.TestCase):
         self.assertEqual((mode, sig_mode), (0o644, 0o644))
         self.assertEqual(hashlib.sha256(cache).hexdigest(), report['cache_sha256'])
         self.assertEqual(hashlib.sha256(signature).hexdigest(), report['signing']['detached_signature_sha256'])
+        source = PATCH.read_text('utf8')
+        for name, data, count in (('stock_hash', original, 1), ('cache_hash', cache, 2),
+                                  ('signature_hash', signature, 2)):
+            body = source.split(name + '[32] = {')[1].split('};')[0]
+            digest = bytes(int(v, 16) for v in re.findall(r'0x[0-9a-f]{2}', body))
+            self.assertEqual(digest, hashlib.sha256(data).digest())
+            self.assertEqual(source.count(f', {len(data)}, {name});'), count)
         self.assertEqual(plistlib.loads(cache), ADDON['patch_job'](plistlib.loads(original)))
         self.assertEqual(len(plistlib.loads(cache)['LaunchDaemons']), 729)
         bundle = (STAGED / 'owner-trust.bundle').read_bytes()

@@ -1,11 +1,10 @@
-Report early tasks, Settings image activation and bounded exit stacks on the D94AP console.
+Report early tasks, Settings activation, storage exec and exit, and bounded exit stacks.
 
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1961,6 +1961,55 @@
- #endif /* (DEVELOPMENT || DEBUG) && CONFIG_COREDUMP */
+@@ -1962,4 +1962,65 @@
  }
- 
+
 +#if DEVELOPMENT || DEBUG
 +/* Called before the normal coredump and panic, while this task can still fault. */
 +static void
@@ -13,8 +12,20 @@ Report early tasks, Settings image activation and bounded exit stacks on the D94
 +{
 +	pid_t pid = proc_getpid(p);
 +	int early = 0;
-+	if (pid < 1 || pid > 1024 || proc_is_shadow(p) ||
++	bool storage = !strcmp(p->p_name, "spaceattributiond");
++	if (pid < 1 || (pid > 1024 && !storage) || proc_is_shadow(p) ||
 +	    !PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) || early != 1) {
++		return;
++	}
++	if (storage) {
++		static unsigned logged;
++		os_reason_t reason = p->p_exit_reason;
++		if (os_atomic_inc(&logged, relaxed) <= 64) {
++			printf("NX769J storage exit pid=%d name=spaceattributiond status=0x%x reason=%u/0x%llx time=%llu\n",
++			    pid, rv, reason ? (unsigned)reason->osr_namespace : 0,
++			    reason ? (unsigned long long)reason->osr_code : 0ULL,
++			    (unsigned long long)mach_absolute_time());
++		}
 +		return;
 +	}
 +	unsigned ui = !strcmp(p->p_name, "SpringBoard") ? 1u :
@@ -57,22 +68,26 @@ Report early tasks, Settings image activation and bounded exit stacks on the D94
 +
  static void
  proc_handle_critical_exit(proc_t p, int rv)
- {
-@@ -2047,6 +2096,9 @@
- 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+@@ -2048,4 +2109,7 @@
  	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
- 
+
 +#if DEVELOPMENT || DEBUG
 +	nx769j_boot_exit(p, rv);
 +#endif
  	if (p->p_crash_behavior != 0 || p == initproc) {
  		proc_handle_critical_exit(p, rv);
- 	}
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -974,2 +974,11 @@ set_proc_name(struct image_params *imgp, proc_t p)
--	set_crash_behavior_from_bootarg(p);
-+	set_crash_behavior_from_bootarg(p);
+@@ -86,4 +86,5 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <kern/clock.h>
+ #include <sys/filedesc.h>
+ #include <sys/kernel.h>
+@@ -974,5 +975,30 @@
+ 	 */
+ 	set_crash_behavior_from_bootarg(p);
+-}
 +#if DEVELOPMENT || DEBUG
 +	/* Image activation precedes the first user frame. It does not prove a launch. */
 +	if (!strcmp(p->p_name, "Preferences") && proc_getpid(p) <= 1024) {
@@ -82,4 +97,38 @@ Report early tasks, Settings image activation and bounded exit stacks on the D94
 +		}
 +	}
 +#endif
- }
++}
++
++#if DEVELOPMENT || DEBUG
++/* NOTE_EXEC is later than set_proc_name, which also runs on failed execs. */
++static void
++nx769j_storage_exec(proc_t p)
++{
++	static unsigned logged;
++	int early = 0;
++	if (!strcmp(p->p_name, "spaceattributiond") &&
++	    PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) && early == 1 &&
++	    os_atomic_inc(&logged, relaxed) <= 64) {
++		printf("NX769J storage exec pid=%d name=spaceattributiond time=%llu\n",
++		    proc_getpid(p), (unsigned long long)mach_absolute_time());
++	}
++}
++#endif
+
+ #if __has_feature(ptrauth_calls)
+@@ -5565,4 +5591,7 @@
+ 	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+ 	if (!error && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
++#if DEVELOPMENT || DEBUG
++		if (!error) nx769j_storage_exec(p);
++#endif
+ 		proc_knote(p, NOTE_EXEC);
+ 	}
+@@ -6206,4 +6235,7 @@
+ 	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+ 	if (exec_done && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
++#if DEVELOPMENT || DEBUG
++		if (!error) nx769j_storage_exec(p);
++#endif
+ 		proc_knote(p, NOTE_EXEC);
+ 	}

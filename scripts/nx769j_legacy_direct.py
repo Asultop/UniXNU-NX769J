@@ -34,6 +34,7 @@ NEW_FLIP = """    void flip(uint32_t iova,uint32_t stride) {
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=1u;
         __asm__ volatile("dsb sy" ::: "memory");
+        nxArmLatch();
     }"""
 OLD_START = 'unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));'
 NEW_START = 'unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));'
@@ -79,7 +80,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = _replace_once(text, "(flush&0x3)!=0", "(flush&1u)!=0", "single pipe latch")
     text = _replace_once(text, "if(pending && !late){armLatchTimer(false);return;}",
                          """if(nxLatchPending(flush,late)) {
-            if(late)latchTimer->setTimeoutUS(1000);
+            if(late)latchTimer->setTimeoutUS(4000);
+            else if(unsigned delay=nxRetryUs(vsyncHz))latchTimer->setTimeoutUS(delay);
             else armLatchTimer(false);
             return;
         }""", "confirmed latch")
@@ -87,6 +89,9 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                          "", "account slow latches once")
     text = _replace_once(text, "flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;",
                          "flip(kBootIova,kBootStride);nxBootPending=true;", "wait for boot scanout")
+    blank = "            directToBoot();\n            noteScanTaken(request,&scanBlank);"
+    text = _replace_once(text, blank, """            if(directOn && nxPresentBlank(request,bw,bh))return;
+""" + blank, "stage blank on an idle page")
     # The work loop's existing retry timer re-enters kickOnce() with the
     # original queue head. No producer is retired while VIG0 owns its page.
     retry = "if(!nxBootLatched()){transferred=true;fenceTimer->setTimeoutUS(500);return;}"

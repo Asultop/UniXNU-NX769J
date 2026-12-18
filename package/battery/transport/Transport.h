@@ -29,7 +29,7 @@ public:
         return e;
     }
 
-    bool start(uint64_t generation, uint16_t localId = 1) {
+    bool start(uint64_t generation, uint16_t localId = 1, bool subscribe = false) {
         if (!smp_.ready() || phase_ != Phase::Down || generation <= generation_) return false;
         generation_ = generation;
         clock_ = 0;
@@ -37,6 +37,8 @@ public:
         phase_ = Phase::Start;
         features_ = glink::Reuse;
         wantGet_ = asked_ = waiting_ = false;
+        subscribe_ = subscribe;
+        subscribing_ = false;
         sequence_ = 0;
         for (auto &s : local_) {
             s.fill = s.left = 0;
@@ -53,6 +55,7 @@ public:
     }
 
     bool up() const { return phase_ == Phase::Up; }
+    bool queriesStarted() const { return sequence_ != 0; }
 
     // The first cycle starts at OPEN_ACK. Subsequent cycles are caller paced.
     bool refresh(uint64_t generation) {
@@ -71,6 +74,10 @@ public:
     Step timer(Stamp when, Output &out) {
         out = {};
         if (!current(when)) return Step::Stale;
+        // This opcode cannot satisfy a GET. If an older peer does not
+        // acknowledge the subscription, proceed with ordinary polling.
+        if (subscribing_ && when.ms - subscribeMs_ >= Battmgr::TimeoutMs)
+            subscribing_ = false;
         if (up() && waiting_) {
             const auto event = bm_.timeout(generation_, when.ms);
             if (event != Battmgr::Result::Ignored) return result(event, out);
@@ -105,15 +112,32 @@ public:
             }
             return Step::Progress;
         }
-        if (!wantGet_) return Step::Idle;
+        if (!wantGet_ || subscribing_) return Step::Idle;
         Remote *best = nullptr;
         for (auto &r : remote_)
             if (r.size && !r.busy && (!best || r.size < best->size)) best = &r;
         if (!best) {
-            if (asked_) return Step::Idle;
+            // A positive INTENT_ACK is only a promise. Ask again after a
+            // bounded wait, without reusing any outstanding DATA intent.
+            if (asked_ && when.ms - askedMs_ < 2 * Battmgr::TimeoutMs) return Step::Idle;
             if (room < 8) return Step::Blocked;
-            command(out, glink::IntentRequest, localId_, Battmgr::RequestBytes);
+            if (asked_) subscribe_ = false;
+            command(out, glink::IntentRequest, localId_,
+                    subscribe_ ? Battmgr::NotifyBytes : Battmgr::RequestBytes);
             asked_ = true;
+            askedMs_ = when.ms;
+            return Step::Progress;
+        }
+        if (subscribe_ && best->size >= Battmgr::NotifyBytes) {
+            // GLINK pads the 28-byte wire payload to an 8-byte boundary.
+            if (room < 48) return Step::Blocked;
+            command(out, glink::Data, localId_, best->id);
+            glink::put(out.tx + 8, Battmgr::NotifyBytes);
+            Battmgr::subscribe(out.tx + 16);
+            out.bytes = 48;
+            subscribeMs_ = when.ms;
+            best->busy = subscribing_ = true;
+            subscribe_ = asked_ = false;
             return Step::Progress;
         }
         // request() arms the timeout. Never call it while waiting for a credit or room.
@@ -124,7 +148,7 @@ public:
         glink::put(out.tx + 8, Battmgr::RequestBytes);
         out.bytes = 16 + Battmgr::RequestBytes;
         best->busy = waiting_ = true;
-        wantGet_ = asked_ = false;
+        wantGet_ = asked_ = subscribe_ = false;
         ++sequence_;
         return Step::Progress;
     }
@@ -235,7 +259,7 @@ private:
         if (f.param > RemoteCount) return retire(Step::Corrupt);
         for (unsigned i = 0; i < f.param; ++i) {
             const uint32_t size = f.word(8 + 8 * i), id = f.word(12 + 8 * i);
-            // All sends are exactly 24 bytes. Small offers cannot crowd out a grant.
+            // The smallest outgoing packet is a 24-byte GET.
             if (size < Battmgr::RequestBytes) continue;
             Remote *slot = nullptr;
             for (auto &r : remote_) {
@@ -272,6 +296,10 @@ private:
         command(out, s.advertised ? glink::DoneReuse : glink::Done, localId_, f.param);
         const uint32_t n = s.fill;
         s.fill = 0;
+        if (subscribing_ && Battmgr::subscriptionReply(s.data, n)) {
+            subscribing_ = false;
+            return Step::Progress;
+        }
         // A fragmented answer that started before this GET cannot answer it.
         if (n == Battmgr::RequestBytes && (!waiting_ || s.sequence != sequence_)) return Step::Progress;
         return result(bm_.receive(generation_, clock_, s.data, n), out);
@@ -323,7 +351,7 @@ private:
             command(out, IntentAck, localId_, 0);
             break;
         case IntentAck:
-            if (!f.param) asked_ = false;
+            if (!f.param && asked_) asked_ = subscribe_ = false;
             break;
         case Close:
             // Stop GET and revoke the sample even when both replies must wait.
@@ -345,6 +373,8 @@ private:
     uint16_t localId_ = 0, remoteId_ = 0;
     uint32_t features_ = 0;
     bool wantGet_ = false, waiting_ = false, asked_ = false;
+    bool subscribe_ = false, subscribing_ = false;
+    uint64_t subscribeMs_ = 0, askedMs_ = 0;
     Local local_[LocalCount] = {};
     Remote remote_[RemoteCount] = {};
 };

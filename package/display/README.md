@@ -37,10 +37,22 @@ the previous frame visible. If direct scanout is off, the GOP timer stops
 polling after 250 ms and leaves the pending swap for a retry or family
 cancellation. Global fences cover only work already submitted to the GPU.
 The provider can scan out BGRA directly
-and converts RGhA into one of two idle BGRA buffers. It checks the VIG0 address
-and CTL0 flush bit before retiring a flip or a return to GOP. Failed unmaps
+and converts RGhA into one of two idle BGRA buffers. R32 fills a blank
+frame on an idle page when available. It samples INTF1 after the CTL0
+flush write. Both a normal flip and a return to GOP require a forward
+frame delta, the expected VIG0 address and a cleared flush bit. A stationary
+counter and a valid line can delay the next check by up to 3.2 ms. The
+timer alone cannot establish completion. Failed unmaps
 keep their backing pages wired. The color conversion defaults to encoded
 RGhA. The observed output still needs a color check on the phone.
+
+The paired integer conversion clears negative half channels independently
+before table lookup. Consecutive uniform groups can reuse a converted
+pixel pair within one call. The scalar path handles unaligned input, odd
+tails and lookup tables with a nonzero black entry. Run
+`python -B scripts/test_nx769j_half_copy.py` and
+`python -B scripts/test_nx769j_legacy_direct.py`. Measure actual conversion,
+cache maintenance and panel cadence on the device.
 
 Use the 24A446 CDC observer to check mapping, registration, client opens,
 swap validation, CPU copies and retirement separately. None of these counters

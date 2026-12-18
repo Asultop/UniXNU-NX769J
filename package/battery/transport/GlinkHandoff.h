@@ -50,6 +50,7 @@ public:
 
     bool bound() const { return owner_.smem != nullptr; }
     bool up() const { return bound() && client_.up(); }
+    bool queriesStarted() const { return up() && client_.queriesStarted(); }
     bool refresh(uint64_t generation) {
         return up() && generation == generation_ && client_.refresh(generation);
     }
@@ -71,7 +72,7 @@ public:
         event = Battmgr::Result::Ignored;
         if (!current(when)) return Step::Stale;
         if (!versionSent_) since_ = when.ms;
-        if ((!up() && when.ms - since_ >= 5000) || !transaction(Action::Service, nullptr))
+        if ((!up() && when.ms - since_ >= Battmgr::FreshMs) || !transaction(Action::Service, nullptr))
             return retire(Step::Reconnect);
         BatteryTransport::Output out{};
         // ADSP may wait for VERSION before allocating item 480 or raising
@@ -89,7 +90,7 @@ public:
         if (!started_) {
             // Advance the shared codec through the exact VERSION already sent.
             // A change to that contract must never publish a second command.
-            if (!client_.start(generation_) || client_.poll(when, room, out) != Step::Progress ||
+            if (!client_.start(generation_, 1, true) || client_.poll(when, room, out) != Step::Progress ||
                 out.bytes != 8 || out.consumed || out.tx[0] || out.tx[1] || out.tx[2] != 1 ||
                 out.tx[3] || out.tx[4] != glink::Reuse || out.tx[5] || out.tx[6] || out.tx[7])
                 return retire(Step::Corrupt);

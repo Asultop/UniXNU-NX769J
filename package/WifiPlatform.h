@@ -2,6 +2,7 @@
 #pragma once
 #include "WifiPcieLink.h"
 #include "Nx769jWcnPower.h"
+#include "WifiCrm.h"
 
 namespace nx_wifi::platform {
 struct Vectors {
@@ -14,7 +15,8 @@ using Interrupt = void (*)(uint32_t device, uint32_t event);
 // the WCN baseline and DRV2 arbitration for the boot (see Nx769jWcnPower.h).
 // claim reserves a cold RC0, GPIO16 and GPIO94..96, excludes BT transitions,
 // pins both PCIe supply levels, the AOP/PDC setup, reference sources, Apps
-// SMMU access and the PCIe NoC -> MC path. A failed claim leaves no votes.
+// SMMU access and exclusive PCIe CRM client 0. A failed claim leaves no
+// votes. The platform installs and restores bandwidth and D0 itself.
 // owned must stay true until release, including during unwind. The provider
 // must not revoke access while DMA is active. No callback reenters the worker.
 // In interrupt mode route reserves 32 aligned events on the actual GIC ITS
@@ -30,6 +32,7 @@ struct Providers {
     bool (*route)(void *, uint32_t device, unsigned count, Interrupt, Vectors &);
     bool (*drain)(void *);
     bool polling = false;
+    crm::Grant interconnect;
 };
 
 bool install(const Providers &);

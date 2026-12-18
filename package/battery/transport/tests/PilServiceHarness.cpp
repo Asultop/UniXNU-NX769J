@@ -81,18 +81,73 @@ int main(int argc, char **argv) {
     if (mode != 8) m.addPeer();
     m.d[0] = 8;
     assert(!poll(200));
+    if (mode == 17) {
+        assert(!poll(15099) && service.phase == Online);
+        assert(!poll(15100) && service.phase == Retired && !service.link.bound());
+        return 0;
+    }
     m.in[9] = Smp2p::Ready;
     assert(!poll(300));
     m.addRx();
     push({AP | glink::VersionAck, glink::Reuse, DSP | glink::Open, 19, 0, 0, 0, 0, 0, 0});
     std::memcpy(m.rx + 4, BatteryTransport::Channel, sizeof(BatteryTransport::Channel));
-    push({AP | glink::OpenAck, 0, DSP | glink::Intent, 1, 256, 73});
-    assert(!poll(400) && m.d[1] == 160);
+    push({AP | glink::OpenAck, 0});
+    uint64_t now = mode == 11 ? 15099 : 400;
+    if (mode == 13 || mode == 14 || mode == 19) {
+        assert(!poll(now) && m.d[1] == 128);
+        assert(m.tx[30] == (AP | glink::IntentRequest) && m.tx[31] == 28);
+        push({DSP | glink::IntentAck, mode == 14 ? 0u : 1u});
+        if (mode == 19) {
+            assert(!poll(now + 15000) && service.phase == Online && !service.querying);
+            assert(!poll(now + 15001) && service.phase == Retired);
+            return 0;
+        }
+        if (mode == 13) {
+            assert(!poll(now + 3999) && m.d[1] == 128);
+            now += 4000;
+        }
+        assert(!poll(now) && m.d[1] == 136);
+        assert(m.tx[32] == (AP | glink::IntentRequest) && m.tx[33] == 24);
+    }
+    push({DSP | glink::Intent, 1, mode == 18 ? 24u : 256u, 73});
+    assert(!poll(now));
+    if (mode != 13 && mode != 14 && mode != 18) {
+        assert(m.d[1] == 168 && !service.querying && service.opened);
+        assert(m.tx[30] == (AP | glink::Data) && m.tx[31] == 73 && m.tx[32] == 28 && !m.tx[33]);
+        assert(m.tx[34] == 0x800a && m.tx[35] == 2 && m.tx[36] == 4);
+        for (unsigned i = 37; i < 42; ++i) assert(!m.tx[i]);
+        m.d[0] = m.d[1];
+        push({DSP | glink::DoneReuse, 73});
+        if (mode == 11 || mode == 12) {
+            // Wrong owner, wrong type and change hints cannot end the wait.
+            push({DSP | glink::Data, 1, 16, 0, 0x800b, 1, 4, 0,
+                  DSP | glink::Data, 1, 16, 0, 0x800a, 3, 4, 0,
+                  DSP | glink::Data, 1, 16, 0, 0x800a, 2, 7, 0x32});
+            assert(!poll(now + 1999) && !service.querying && !service.changed);
+            now += 2000;
+        } else {
+            push({DSP | glink::Data, 1, 16, 0, 0x800a, 1, 4, 0});
+            now += 100;
+        }
+        assert(!poll(now));
+    }
+    assert(service.querying && service.cycleMs == now && !out.size);
     if (mode == 6) {
-        assert(!poll(15401) && service.phase == Retired && !service.link.bound());
+        assert(!poll(now + 15001) && service.phase == Retired && !service.link.bound());
         return 0;
     }
-    uint64_t now = 400;
+    if (mode == 16) {
+        assert(!poll(now + 1999) && service.phase == Online);
+        assert(!poll(now + 2000) && service.phase == Retired);
+        assert(!poll(now + 2100) && !nx769j_pil_service_start(&proof));
+        return 0;
+    }
+    if (mode == 12) {
+        // A late notify reply cannot satisfy Capacity or arm a fresh GET.
+        unsigned at = m.d[1];
+        push({DSP | glink::Data, 1, 16, 0, 0x800a, 1, 4, 0});
+        assert(!poll(now) && m.d[1] == at + 8 && !service.changed);
+    }
     constexpr uint32_t values[] = {6734,    1,       1,       1,       4300000, 2750, 4500000, 3000000,
                                    4900000, 5000000, 80,      2,       4500000, 1,    3600,    0,
                                    9000000, 0,       9000000, 3000000, 2500000, 6,    6,       3100,
@@ -100,12 +155,14 @@ int main(int argc, char **argv) {
     for (unsigned cycle = 0; cycle < 2; ++cycle) {
         const bool complete = mode != 7 || cycle != 0;
         for (unsigned i = 0; i < Battmgr::Fields; ++i) {
-            auto *g = m.tx + (m.d[1] - 40) / 4;
+            auto *g = m.tx + (m.d[1] - 40 - (mode == 12 && !cycle && !i ? 8 : 0)) / 4;
             assert(g[0] == (AP | glink::Data) && g[4] == 0x800a && (g[6] == 0x30 || g[6] == 0x32));
             m.d[0] = m.d[1];
             const unsigned error = !complete && i == Battmgr::Temperature;
+            uint32_t value = values[i];
+            if (mode == 15 && cycle && i == Battmgr::UsbOnline) value = 0;
             push({DSP | glink::DoneReuse, 73, DSP | glink::Data, 1, 24, 0, 0x800a, 1, g[6], g[8],
-                  values[i], error});
+                  value, error});
             if (mode == 9 || mode == 10) {
                 now += mode == 9 ? 1500 : 1400;
                 const bool last = i == Battmgr::Charge;
@@ -126,15 +183,23 @@ int main(int argc, char **argv) {
             now += 100;
             assert(poll(now) == (complete && i + 1 == Battmgr::Fields));
         }
-        if (complete)
+        if (mode == 15 && cycle)
+            assert(out.size == sizeof(out) && !out.external && out.status == 3 && !out.usb_voltage_uv);
+        else if (complete)
             assert(out.size == sizeof(out) && out.current_ua == 4500000 && out.usb_current_ua == 0 &&
                    out.status == 1);
         else
             assert(!out.size && service.phase == Online && service.rejected == 1);
         out = {};
         unsigned at = m.d[1];
-        assert(!poll(now) && !poll(now + 1999) && !out.size && m.d[1] == at);
-        now += 2000;
+        const bool unplug = mode == 15 && !cycle;
+        if (unplug) {
+            push({DSP | glink::Data, 1, 16, 0, 0x800a, 2, 7, 0x32,
+                  DSP | glink::Data, 1, 16, 0, 0x800a, 2, 7, 0x80});
+            at += 16;
+        }
+        assert(!poll(now) && !poll(now + (unplug ? 999 : 1999)) && !out.size && m.d[1] == at);
+        now += unplug ? 1000 : 2000;
         assert(!poll(now) && m.d[1] == at + 40 && !out.size);
     }
     m.in[9] = Smp2p::Fatal;

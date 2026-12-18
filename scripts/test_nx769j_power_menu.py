@@ -51,12 +51,13 @@ def prepare(image, fat, fixture, report, diagnostic):
         with vol.openbin(KERNEL) as fp:
             sparse = fp.read(8) == b'DBRDISK1'
         require(sparse == (wifi.MARKER in drivers['DarwinBoot']), 'Sparse loader mismatch')
+        posters = False
         if sparse:
             kernel = wifi.expand(vol.readbytes(KERNEL))
             pin = hashlib.sha256(kernel).digest()
             require(pin.hex() == report['payload_kernel_sha256'] and pin in drivers['DarwinBoot'],
                     'Wrong expanded kernel or loader digest')
-            wifi.verify_addon(vol.readbytes(KERNEL + '.gpuaddon'))
+            posters = wifi.verify_addon(vol.readbytes(KERNEL + '.gpuaddon'))
             del kernel
         if vol.exists(adsp_ram.DEST):
             adsp_ram.verify(vol.readbytes(adsp_ram.DEST))
@@ -84,7 +85,7 @@ def prepare(image, fat, fixture, report, diagnostic):
         vol.remove(menu)
         vol.writebytes(menu, config)
     return {name: hashlib.sha256(drivers[name]).hexdigest()
-            for name in ('DarwinBoot', 'UniXNU', 'Nx769jPowerOnFatDxe')}, recovery
+            for name in ('DarwinBoot', 'UniXNU', 'Nx769jPowerOnFatDxe')}, recovery, posters
 
 
 def exercise(args, fat, work, mode, command):
@@ -212,6 +213,7 @@ def main():
     for name in ('boot', 'report', 'fixture', 'qemu', 'out'):
         cli.add_argument('--' + name, type=Path, required=True)
     cli.add_argument('--edl-menu-test', action='store_true')
+    cli.add_argument('--require-posters', action='store_true', help='require the exact Metal poster client list')
     cli.add_argument('--gib', type=int, default=2)
     args = cli.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
@@ -220,7 +222,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         work = Path(tmp).resolve()
         fat = work / 'test.fat'
-        pins, args.recovery = prepare(args.boot, fat, args.fixture, json.loads(args.report.read_bytes()), args.edl_menu_test)
+        pins, args.recovery, posters = prepare(args.boot, fat, args.fixture, json.loads(args.report.read_bytes()),
+                                              args.edl_menu_test)
+        require(posters or not args.require_posters, 'Missing Metal poster clients')
         for mode in (['android', 'xnu'] if args.edl_menu_test else ['android'] + (['twrp'] if args.recovery else []) + ['edl', 'xnu']):
             exercise(args, fat, work, mode, command)
             print('PASS QEMU', mode, flush=True)
@@ -255,7 +259,7 @@ def main():
     require(before == hashlib.sha256(args.boot.read_bytes()).hexdigest(), 'image changed during QEMU')
     (args.out / 'verified.json').write_text(json.dumps(dict(boot_sha256=before, drivers=pins,
         edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE, recovery=args.recovery,
-        sparse_kernel=sparse,
+        sparse_kernel=sparse, metal_posters=posters,
         adsp_ram_sha256=adsp_ram.PACKED_SHA if ram else None,
         providers_sha256=adsp_ram.PROVIDER_SHA if providers else None), indent=2))
 

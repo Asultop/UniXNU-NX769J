@@ -13,7 +13,7 @@ There is no independent live WCN and PCIe vote owner in this build. Expect
 firmware read. That refusal happens before radio MMIO. Do not use a saved
 Android vote snapshot as the current boot's grant.
 
-## R31 link
+## R32 link
 
 Use the Linux toolchain, LLVM object tools and the staged camera link
 described in [the camera guide](../package/camera/README.md). Set TREE to
@@ -24,8 +24,8 @@ name alone does not pin a moving FreeBSD release branch. The recipe checks
 these inputs before compiling. The pinned driver tree stays unchanged.
 
 ~~~sh
-export NX769J_CAMERA_WORKSPACE="$PWD/out/r31-cam"
-radio="$HOME/unixnu-out/nx769j-ath12k/R29/r31a"
+export NX769J_CAMERA_WORKSPACE="$PWD/out/r32-cam"
+radio="$HOME/unixnu-out/nx769j-ath12k/R29/r32a"
 python3 -B scripts/build-nx769j-wifi.py --tree "$TREE" --deps "$DEPS" \
     --kernel "$NX769J_CAMERA_WORKSPACE/adapters/adapters.native" \
     --dtb out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb --out "$radio"
@@ -52,7 +52,12 @@ owner trust cache. Pass the very same uncompressed fileset to the late
 [DarwinBoot build](../firmware/charger/README.md) with `--wifi-kernel`.
 Add `--wifi-firmware out/r29-wifi/release/firmware/ath12k/WCN7850/hw2.0`
 to the normal image command. On a private FAT copy the builder preserves
-the eleven signed-addon records and appends the four blobs and notice.
+the eleven original records and appends the four blobs and notice.
+For the R32 desktop pass `--metal-posters` as well. This changes only
+the client list and manifest outside the signed Metal bundle. The
+new list includes five ExtensionKit wallpaper providers. The camera,
+wireless and signed launchd cache payloads are independent of this list.
+Run the QEMU menu test with `--require-posters` for this variant.
 The kernel file uses DBRDISK1 zero-page elision. The RAM Data seed keeps
 its own encoding. The loader reconstructs the fileset and checks its
 digest before Mach-O parsing. These options must be used together.
@@ -68,6 +73,7 @@ python scripts/test_nx769j_wifi_net.py -v
 python scripts/test_nx769j_wifi_platform.py -v
 python scripts/test_nx769j_wifi_payload.py -v
 python scripts/test_nx769j_wifi_icc.py -v
+python scripts/test_nx769j_wifi_crm.py -v
 python scripts/test_nx769j_wifi_worker.py -v
 ```
 
@@ -101,7 +107,13 @@ PCIe CRM client 0 for the path from 5003 to 5512. The intermediate
 nodes are 5515, 5002, 5514 and 5001. Resolve the voter by the name
 `pcie_crm_hw_0` in each provider. Its index changes between providers.
 The route uses SN4, SH1, SH0, MC0 and ACV. The offline verifier identifies
-the path. A live bandwidth and power-state owner is still required.
+the path. R32 installs the bandwidth request after powering both GDSCs,
+then raises the D0 performance vote before reset. After DMA quiescence
+it restores D0, clocks, bandwidth and the GDSCs in that order. A lost
+owner or uncertain bank switch quarantines the reservation. Admission
+requires an independent current-boot baseline for both banks, clocks,
+the CESTA state machine and the command database. An uninitialized
+channel has no verified restore operation.
 
 ## Firmware and transport
 

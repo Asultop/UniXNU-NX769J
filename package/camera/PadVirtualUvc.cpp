@@ -22,13 +22,14 @@
 #include "OriginalUsbUvcABI.h"
 #include "PadCamera.h"
 #include "Nx769jUvc.h"
+#include "Nx769jStream.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
 namespace {
 
 constexpr uint32_t kUsbSpeedHigh = 2u; // kInternalUSBHostConnectionSpeedHigh (480 Mbps)
-constexpr uint32_t kUvcMaxPayload = 65536u;
+constexpr uint32_t kUvcMaxPayload = nx769j::maxPayload;
 constexpr uint32_t kUvcFrameBytes = kOpdCamOutYuy2Bytes; // 1280 * 720 * 2 = 1,843,200
 constexpr uint32_t kUvcFrameInterval = 333333u;          // 30 fps (100 ns units)
 constexpr uint32_t kUvcClockHz = 48000000u;
@@ -393,6 +394,7 @@ public:
 
     bool start(IOService *provider) override {
         if (!super::start(provider)) return false;
+        if (this->HC_CREATE_PORTS() != kIOReturnSuccess) return false;
         if (!ctrlThreadRunning) {
             ctrlThreadRunning = true;
             ctrlThreadStop = false;
@@ -401,10 +403,8 @@ public:
                 thread_deallocate(thr);
             } else {
                 ctrlThreadRunning = false;
+                return false;
             }
-        }
-        if (!portsCreatedFlag) {
-            if (this->HC_CREATE_PORTS() != kIOReturnSuccess) return false;
         }
         return true;
     }
@@ -412,7 +412,7 @@ public:
     void free() override {
         streamerStop = true;
         ctrlThreadStop = true;
-        if (yuy2Buf) { IOFreeData(yuy2Buf, kUvcFrameBytes); yuy2Buf = nullptr; }
+        if (yuy2Buf) { IOFreeData(yuy2Buf, kUvcFrameBytes * kOpdCamCount); yuy2Buf = nullptr; }
         if (qLock) { IOLockFree(qLock); qLock = nullptr; }
         super::free();
     }
@@ -458,7 +458,7 @@ public:
     }
 
     IOReturn HC_CREATE_PORTS() override {
-        if (portsCreatedFlag) return kIOReturnSuccess;
+        if (portsCreatedFlag) return gUvcStats.portsCreated ? kIOReturnSuccess : kIOReturnNoDevice;
         portsCreatedFlag = true;
         IOReturn rc = super::HC_CREATE_PORTS();
         if (rc != kIOReturnSuccess) return rc;
@@ -506,7 +506,7 @@ public:
             }
             pdict->release();
         }
-        return kIOReturnSuccess;
+        return gUvcStats.portsCreated ? kIOReturnSuccess : kIOReturnNoDevice;
     }
 
     IOService *HC_CREATE_DEVICE(uint32_t speed, uint32_t routeOrPort, uint32_t options) override {
@@ -638,9 +638,10 @@ public:
                 if (bReq == 0x01 && !isIn) {
                     // SET_CUR
                     UvcProbeCommit incoming = defaultProbeCommit();
-                    if (buf && ioLen >= 26) {
-                        const uint32_t n = ioLen < sizeof(UvcProbeCommit) ? ioLen : uint32_t(sizeof(UvcProbeCommit));
-                        buf->readBytes(0, &incoming, n);
+                    if (!buf || (ioLen != 26 && ioLen != sizeof(incoming)) ||
+                        buf->readBytes(0, &incoming, ioLen) != ioLen) {
+                        uvc_req_set_status(req, kIOReturnBadArgument);
+                        return kIOReturnBadArgument;
                     }
                     // Clamp to our single supported format (1280x720 YUY2 @ 30fps, 64 KiB Bulk payload)
                     st = defaultProbeCommit();
@@ -684,7 +685,10 @@ public:
         if (status == kIOReturnSuccess) {
             if (isIn) {
                 xfer = respLen < ioLen ? respLen : ioLen;
-                if (buf && xfer > 0) buf->writeBytes(0, resp, xfer);
+                if (xfer && (!buf || buf->writeBytes(0, resp, xfer) != xfer)) {
+                    status = kIOReturnUnderrun;
+                    xfer = 0;
+                }
             } else {
                 xfer = ioLen;
             }
@@ -746,19 +750,17 @@ public:
         if (needStartThread) {
             streamerRunning = true;
             streamerStop = false;
-        }
-        IOLockUnlock(qLock);
-
-        if (needStartThread) {
             thread_t thr = nullptr;
             if (kernel_thread_start(bulkStreamerEntry, this, &thr) == KERN_SUCCESS) {
                 thread_deallocate(thr);
             } else {
-                IOLockLock(qLock);
+                --qCount;
                 streamerRunning = false;
                 IOLockUnlock(qLock);
+                return kIOReturnNoResources;
             }
         }
+        IOLockUnlock(qLock);
         return kIOReturnSuccess;
     }
 
@@ -824,7 +826,7 @@ public:
         return kIOReturnSuccess;
     }
 
-    bool popBulkReq(QueuedReq &out) {
+    bool popBulkReq(QueuedReq &out, bool retire) {
         IOLockLock(qLock);
         for (size_t i = 0; i < qCount; ++i) {
             if (queue[i].isBulk) {
@@ -835,6 +837,7 @@ public:
                 return true;
             }
         }
+        if (retire) streamerRunning = false;
         IOLockUnlock(qLock);
         return false;
     }
@@ -845,88 +848,73 @@ public:
     }
 
     void bulkStreamerLoop() {
-        if (!yuy2Buf) yuy2Buf = static_cast<uint8_t *>(IOMallocData(kUvcFrameBytes));
+        if (!yuy2Buf) yuy2Buf = static_cast<uint8_t *>(IOMallocData(kUvcFrameBytes * kOpdCamCount));
         if (!yuy2Buf) {
             IOLockLock(qLock);
             streamerRunning = false;
             IOLockUnlock(qLock);
+            abortPipeReqs(nullptr, kIOReturnNoMemory);
             return;
         }
 
         uint32_t openCam = UINT32_MAX;
-        uint32_t frameOff = kUvcFrameBytes; // force grab on first Bulk request
         uint32_t lastSeq = 0;
-        uint8_t  fid = 0;
-        uint32_t framePts = 0;
+        nx769j::UvcFrame frames[kOpdCamCount]{};
         uint32_t idleTicks = 0;
 
         while (!streamerStop) {
             QueuedReq qr{};
-            if (!popBulkReq(qr)) {
-                if (++idleTicks > 250) { // 500 ms with no Bulk-IN requests -> power off camera hardware!
-                    break;
-                }
+            const bool retire = idleTicks >= 250;
+            if (retire && openCam < kOpdCamCount) {
+                opd2404_camera_stream_close(openCam);
+                gUvcStats.streamCloses++;
+                openCam = UINT32_MAX;
+            }
+            if (!popBulkReq(qr, retire)) {
+                if (retire) return;
+                ++idleTicks;
                 IOSleep(2);
                 continue;
             }
             idleTicks = 0;
 
-            if (openCam != qr.camIdx) {
-                if (openCam < kOpdCamCount) {
-                    opd2404_camera_stream_close(openCam);
-                    gUvcStats.streamCloses++;
-                }
-                if (opd2404_camera_stream_open(qr.camIdx) == 0) {
-                    openCam = qr.camIdx;
-                    gUvcStats.streamOpens++;
-                } else {
-                    openCam = UINT32_MAX;
-                }
-                frameOff = kUvcFrameBytes;
-                lastSeq = 0;
-            }
-
-            if (frameOff >= kUvcFrameBytes) {
-                // Grab next debayered 1280x720 YUY2 frame from SM8650 CamSS
-                if (openCam < kOpdCamCount) {
-                    (void)opd2404_camera_stream_grab_yuy2(openCam, yuy2Buf, &lastSeq);
-                } else {
-                    for (size_t i = 0; i < kUvcFrameBytes; i += 2) {
-                        yuy2Buf[i] = 0x20u; yuy2Buf[i + 1] = 0x80u;
-                    }
-                }
-                frameOff = 0;
-                fid ^= 1u;
-                uint64_t ns = 0;
-                absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-                framePts = uint32_t((ns / 1000ULL) * 48ULL); // 48 MHz UVC clock
-            }
-
             IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
             const uint32_t reqLen = uvc_req_get_io_length(qr.req);
-            const uint32_t maxChunk = (reqLen > 12u) ? (reqLen - 12u) : 0u;
-            const uint32_t rem = kUvcFrameBytes - frameOff;
-            const uint32_t payload = rem < maxChunk ? rem : maxChunk;
-            const bool isEof = (frameOff + payload >= kUvcFrameBytes);
-
-            uint8_t hdr[12]{};
-            hdr[0] = 12u;
-            hdr[1] = uint8_t((fid & 1u) | 0x80u | 0x04u | 0x08u | (isEof ? 0x02u : 0x00u));
-            memcpy(hdr + 2, &framePts, 4);
-            memcpy(hdr + 6, &framePts, 4);
-            const uint16_t sof = uint16_t((nowMicroframes() >> 3) & 0x7ffu);
-            memcpy(hdr + 10, &sof, 2);
-
-            uint32_t xfer = 0;
-            if (buf && reqLen >= 12u) {
-                buf->writeBytes(0, hdr, 12u);
-                if (payload > 0) buf->writeBytes(12u, yuy2Buf + frameOff, payload);
-                xfer = 12u + payload;
+            auto &frame = frames[qr.camIdx];
+            auto *pixels = yuy2Buf + qr.camIdx * kUvcFrameBytes;
+            IOReturn status = buf && reqLen > 12 ? kIOReturnSuccess : kIOReturnBadArgument;
+            // The shared IFE only switches at capture boundaries. Each port
+            // drains its previously captured frame independently.
+            if (status == kIOReturnSuccess && frame.empty()) {
+                if (openCam != qr.camIdx) {
+                    if (openCam < kOpdCamCount) {
+                        opd2404_camera_stream_close(openCam);
+                        gUvcStats.streamCloses++;
+                    }
+                    openCam = UINT32_MAX;
+                    lastSeq = 0;
+                    if (!opd2404_camera_stream_open(qr.camIdx)) {
+                        openCam = qr.camIdx;
+                        gUvcStats.streamOpens++;
+                    }
+                }
+                if (openCam != qr.camIdx ||
+                    opd2404_camera_stream_grab_yuy2(openCam, pixels, &lastSeq)) {
+                    status = kIOReturnNotResponding;
+                } else {
+                    uint64_t ns = 0;
+                    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+                    frame.begin(uint32_t((ns / 1000ULL) * 48ULL));
+                }
             }
-            frameOff += payload;
-            if (isEof) gUvcStats.bulkFramesSent++;
+            uint32_t xfer = 0;
+            if (status == kIOReturnSuccess) {
+                xfer = frame.send(buf, reqLen, pixels, uint16_t((nowMicroframes() >> 3) & 0x7ffu));
+                if (!xfer) status = kIOReturnUnderrun;
+                else if (frame.empty()) gUvcStats.bulkFramesSent++;
+            }
 
-            uvc_req_set_status(qr.req, kIOReturnSuccess);
+            uvc_req_set_status(qr.req, status);
             uvc_req_set_bytes_transferred(qr.req, xfer);
             uvc_req_set_timestamp(qr.req, mach_absolute_time());
             completeReqOnWorkLoop(qr.req);
@@ -1084,7 +1072,7 @@ extern "C" void opd2404_uvc_start(void)
         // Let this device's GET_DESCRIPTOR / SET_CONFIGURATION control transfers settle before next port
         IOSleep(80);
     }
-    gUvcStats.stage = 10;
+    gUvcStats.stage = gUvcStats.devicesCreated ? 10 : 96;
 }
 
 extern "C" size_t opd2404_uvc_report(char *dst, size_t cap)

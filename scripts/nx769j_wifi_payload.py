@@ -8,6 +8,11 @@ import zlib
 PAGE = 4096
 LIMIT = 256 << 20
 BASE = 'ede64c080d0b128d5202757d3f0520eb3c0f139f1474a1dfc3a63b9937e62fbb'
+POSTER_BASE = 'd22f00d124837c4d667f77c837fad459cf607204bb82b175dacabebf6720c37e'
+# System ExtensionKit processes observed on NX769J. @ios-apps covers the
+# PosterBoard application but not these top-level .appex executables.
+POSTERS = (b'CollectionsPoster', b'ClockPosterExtension', b'MercuryPosterExtension',
+           b'AmbientPhotoFramePosterProvider', b'PhotosPosterProvider')
 PREFIX = 'firmware/ath12k/WCN7850/hw2.0/'
 SIZES = {'amss.bin': 6365248, 'm3.bin': 299660, 'board.bin': 88704, 'regdb.bin': 24278, 'Notice.txt': 142991}
 SOURCE = runpy.run_path(str(Path(__file__).with_name('prepare-nx769j-wifi-inputs.py')))
@@ -77,12 +82,48 @@ def padded(data):
     return data + bytes(-len(data) % 8)
 
 
-def with_firmware(base, directory):
-    # The pinned original contains eleven entries. Preserve all compressed
-    # signed executables, metadata and paths byte for byte.
+def poster_clients(base):
+    """Extend only the two unsigned text records outside NativeAdrenoMetal.bundle."""
+    require(hashlib.sha256(base).hexdigest() == BASE, 'Wrong Metal input')
+    records = bytearray()
+    pos = 24
+    names = []
+    for _ in range(11):
+        start = pos
+        n, mode, size, packed = struct.unpack_from('<IIQQ', base, pos)
+        name = base[pos+24:pos+24+n]
+        body = pos + 24 + ((n + 7) & ~7)
+        pos = body + ((packed + 7) & ~7)
+        if name not in (b'addons/NativeAdrenoMetal.clients\0', b'addons/NativeAdrenoMetal.manifest\0'):
+            records.extend(base[start:pos])
+            continue
+        text = zlib.decompress(base[body:body+packed])
+        require(mode == 0o644 and len(text) == size and text.endswith(b'\n'), 'Invalid Metal metadata')
+        if name.endswith(b'.clients\0'):
+            names = text.splitlines()
+            updated = b'\n'.join([*names, *POSTERS]) + b'\n'
+            require(len(updated) <= 1024 and b'*' not in updated and
+                    len(set(updated.splitlines())) == len(names) + len(POSTERS), 'Invalid Metal clients')
+        else:
+            require(names and text.endswith(b'clients ' + b','.join(names) + b'\n'), 'Wrong Metal manifest')
+            updated = text[:-1] + b',' + b','.join(POSTERS) + b'\n'
+        encoded = zlib.compress(updated, 9)
+        records.extend(struct.pack('<IIQQ', n, mode, len(updated), len(encoded)))
+        records.extend(padded(name))
+        records.extend(padded(encoded))
+    result = struct.pack('<8sIIQ', b'NGPUADD2', 11, 0, 24 + len(records)) + records
+    require(pos == len(base) and hashlib.sha256(result).hexdigest() == POSTER_BASE,
+            'Unexpected Metal poster addon')
+    return result
+
+
+def with_firmware(base, directory, *, posters=False):
+    # Keep every compressed signed executable and the entire XPC pair intact.
     require(hashlib.sha256(base).hexdigest() == BASE, 'Expected signed 24A446 addon')
     require(struct.unpack_from('<8sIIQ', base) == (b'NGPUADD2', 11, 0, len(base)) and
             PREFIX.encode() not in base, 'Unexpected addon layout')
+    if posters:
+        base = poster_clients(base)
     extra = bytearray()
     for name, size in SIZES.items():
         source = directory / name
@@ -98,13 +139,19 @@ def with_firmware(base, directory):
     return struct.pack('<8sIIQ', b'NGPUADD2', 11 + len(SIZES), 0, len(base) + len(extra)) + base[24:] + extra
 
 
-def verify_addon(data):
+def verify_addon(data, *, posters=None):
     require(3900296 < len(data) <= 64 << 20, 'Invalid addon size')
     require(struct.unpack_from('<8sIIQ', data) == (b'NGPUADD2', 11 + len(SIZES), 0, len(data)),
             'Invalid extended addon')
-    pos = 3900296
-    base = struct.pack('<8sIIQ', b'NGPUADD2', 11, 0, pos) + data[24:pos]
-    require(hashlib.sha256(base).hexdigest() == BASE, 'Signed addon changed')
+    for enabled, pos, expected in ((False, 3900296, BASE), (True, 3900408, POSTER_BASE)):
+        if posters is not None and enabled != posters:
+            continue
+        base = struct.pack('<8sIIQ', b'NGPUADD2', 11, 0, pos) + data[24:pos]
+        if hashlib.sha256(base).hexdigest() == expected:
+            posters = enabled
+            break
+    else:
+        raise ValueError('Signed addon changed')
     for name, size in SIZES.items():
         path = (PREFIX + name).encode() + b'\0'
         require(pos + 24 <= len(data), 'Truncated firmware record')
@@ -122,3 +169,4 @@ def verify_addon(data):
         require(data[pos:pos+(-packed % 8)] == bytes(-packed % 8), 'Nonzero firmware padding')
         pos += -packed % 8
     require(pos == len(data), 'Unexpected extra firmware records')
+    return posters

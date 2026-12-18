@@ -65,6 +65,7 @@ struct Port {
     struct Saved { uint32_t pa, mask, value; };
     Saved undo[20];
     unsigned count;
+    unsigned bandwidthAt;
     bool powered;
 
     template<class IO>
@@ -124,6 +125,9 @@ struct Port {
         if (!change(io, vote + 0x14c, 9, 0) || !change(io, gcc + 4, 1, 0) ||
             !change(io, gcc + 0x1000, 1, 0) || !wait(io, gcc + 4, high | 1, high) ||
             !wait(io, gcc + 0x1000, high | 1, high)) return false;
+        reason = "pcie-bw";
+        bandwidthAt = count;
+        if (!io.takeBandwidth()) return false;
         reason = "pcie-clocks";
         // XO, GPLL0-even / 3, PIPE on XO. Preserve other GCC clients.
         constexpr uint32_t vote0 = (1u << 12) | (1u << 19) | (1u << 22);
@@ -135,6 +139,8 @@ struct Port {
         constexpr uint32_t branches[] = {0x110058, 0x110064, 0x110074, gcc + 0x20, gcc + 0x2c,
                                          gcc + 0x38, gcc + 0x3c, gcc + 0x1c, gcc + 0x54};
         for (uint32_t branch : branches) if (!wait(io, branch, high, 0)) return false;
+        reason = "pcie-d0";
+        if (!io.enterD0()) return false;
         reason = "pcie-reset";
         constexpr uint32_t resets[] = {gcc, gcc + 0x101c};
         for (uint32_t reset : resets) {
@@ -163,6 +169,12 @@ struct Port {
     template<class IO>
     bool restore(IO &io) {
         while (count) {
+            // Undo clock changes first. Drop the CRM votes before removing
+            // the GDSCs, including a partially successful bandwidth claim.
+            if (count == bandwidthAt) {
+                if (!io.dropBandwidth()) return false;
+                bandwidthAt = 0;
+            }
             const auto &s = undo[count - 1];
             if (!io.update(s.pa, s.mask, s.value)) return false;
             if ((s.pa == gcc + 0x78 || s.pa == gcc + 0x5c) && !latch(io, s.pa)) return false;

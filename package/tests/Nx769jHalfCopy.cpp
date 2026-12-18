@@ -82,6 +82,32 @@ void opaqueBlackPairs() {
             "opaque black pair statistics are wrong");
 }
 
+void independentSigns() {
+    const uint8_t savedZero = table[0];
+    table[0] = 0;
+    // Simultaneous opposite signs catch a mask borrowing from another
+    // channel. The highest input bit belongs to alpha, which is ignored.
+    for (uint64_t i = 0; i <= 0xffff; ++i) {
+        const uint64_t rgba = i | ((i ^ 0x8000) << 16) | ((65535 - i) << 32) | (i << 48);
+        require(Nx769jHalfCopy::packedPixel(rgba, table.data(), true) == pixel(rgba),
+                "channel sign masks differ from scalar conversion");
+    }
+    constexpr uint64_t grey = UINT64_C(0x3c00395539553955);
+    uint64_t src[16] = {grey, grey, grey, grey, 0, UINT64_C(1) << 48, 0, 0,
+                        grey, grey, grey, grey, 0, 0, 0, 0};
+    alignas(8) uint32_t dst[16]{};
+    for (unsigned zero : {0u, 37u}) {
+        table[0] = uint8_t(zero);
+        Stats stats{};
+        require(convert(dst, sizeof(dst), 32, src, sizeof(src), 64, 8, 2, table.data(), &stats),
+                "mixed repeated quads rejected");
+        for (unsigned j = 0; j < 16; ++j)
+            require(dst[j] == pixel(src[j]), "stale cached quad or incorrect alpha");
+        require(stats.duplicatePairs == (zero ? 7u : 8u), "duplicate accounting after a table change");
+    }
+    table[0] = savedZero;
+}
+
 void opaqueWhiteQuads() {
     constexpr uint32_t width = 1116, height = 64;
     constexpr uint64_t sourceStride = width * 8, destinationStride = width * 4;
@@ -190,6 +216,7 @@ void rejectedRanges() {
 int main() {
     for (uint32_t bits = 0; bits < table.size(); ++bits) table[bits] = uint8_t((bits * 37u + 11u) & 0xffu);
     allHalfCodes();
+    independentSigns();
     opaqueBlackPairs();
     opaqueWhiteQuads();
     realPanel();
