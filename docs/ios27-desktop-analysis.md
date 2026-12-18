@@ -90,3 +90,27 @@ or launch result for Weather or Safari. For wallpaper, correlate the selected
 poster and store result with both asset-open markers and a lock-screen frame
 from the same boot. A black frame after both opens would narrow the next check
 to image decoding and composition. No cache reset or trust change is indicated.
+
+## R37 framebuffer power transition
+
+R36f reached `GOP disp0 match=1 attach=1 start=1` and opened four clients,
+but did not invoke `setPowerState(1)`. The CDC log never contained `pm=3` or
+`pm=4`, and every frame counter stayed at zero. R37 adds one checked fallback
+in `LegacyDisplayProbe.cpp`. After the family starts, it reads the actual power
+state and calls `setPowerState(1, display)` only when that state is still zero.
+
+The hardware run used candidate SHA-256
+`31c66115d34f6fc65e1e9c49db8b4fbe26f4c777415dfa9ee8ef45323e79c2b3`.
+The full 96 MiB `boot_a` readback matched. The log then contained `pm=3` and
+`pm=4` with status `0x0`. The first accepted swap arrived at 71,374,493 us,
+the first complete copy at 71,411,107 us, and the first retire at 71,634,503 us.
+By 1,877,228 us the counters reported 713 swaps, 711 copies, 712 retires and
+zero refused or error events.
+
+The fifth RGB565 preview, copy 595, is a complete Settings frame with readable
+text and the Apple Account card. Its SHA-256 is
+`5f1d2628d0a8baaa65dffec050615f1ab5a798c3868e8e52042b5c3ff2cba950`.
+Several icon tiles and the battery glyph remain unrendered, and UFS timeouts
+still make updates slow. These are separate GPU and storage problems and do not
+change the R37 proof that the framebuffer power transition reaches visible
+scanout.

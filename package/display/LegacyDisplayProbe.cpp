@@ -144,6 +144,16 @@ bool startDisplay(IOService *display, IOService *nub) {
     if (attached) owner = display;
     bool started = attached && display->start(nub);
     printf("NX769J GOP disp0 match=%u attach=%u start=%u\n", match, attached, started);
+    // registerPowerDriver's initial target does not always reach setPowerState
+    // before userspace opens the framebuffer. Finish the transition while the
+    // boot thread still owns the live nub and only when the actual state is low.
+    unsigned long powerBefore = started ? display->getPowerState() : 0;
+    if (started && powerBefore < 1) {
+        IOReturn powerStatus = display->setPowerState(1, display);
+        unsigned long powerAfter = display->getPowerState();
+        printf("NX769J GOP power fallback before=%lu status=0x%x after=%lu\n",
+               powerBefore, powerStatus, powerAfter);
+    }
     if (!started) {
         if (attached) display->detach(nub);
         owner = nullptr;
