@@ -1,9 +1,9 @@
 # NX769J modem control
 
 This package targets iOS 27.0.1 (24A446), iPhone17,2 / D94AP.
-It contains the SM8650 resource description, a single-peer QRTR v1 router and
-the Redwood QMI client helpers. The board build does not start a modem or
-install a GLINK endpoint through this package.
+It provides private firmware staging, read-only SMEM observation, a single-peer
+QRTR v1 router and the Redwood QMI client helpers. The board build does not
+start a modem or install a GLINK endpoint through this package.
 
 ## Resource sources
 
@@ -18,6 +18,43 @@ The MPSS PAS, DTB PAS and SSCTL identifiers follow
 QRTR node 1 for AP and node 0 for MPSS are initial protocol assumptions.
 The router learns its peer from HELLO or a valid service announcement.
 Neither these defaults nor the stage order establish device progress.
+
+## Firmware and SMEM
+
+`Nx769jMpss.h` exposes two separate operations. The placement checks follow
+caihong's MDT loader at d176569. NX789J at 9432f60 provides the secondary
+reference for separating split image loading from the AP/MPSS SMEM survey.
+Addresses, program tables and digests come from NX769J.
+
+Pass a mounted read-only FAT16 volume, `fat_open`, `fat_read_run` and a
+SHA-384 callback to `nx769j_mpss_stage`. Allocate the workspace off stack.
+The destination must be private RAM of exactly 0x0f49a000 bytes. The loader
+checks that all three complete MDT hashes belong to one firmware release,
+compares split header and hash files, verifies each populated SHA-384 slot
+and clears BSS and gaps. It preserves the MDTs in the workspace. Consume
+the result only on `NxMpssOk`. No signature or rollback check occurs here.
+
+| FAT stem | Destination relative to private RAM | Reservation size | PT_LOAD count |
+| --- | --- | --- | --- |
+| modem | 0 | 0x0f400000 | 45 |
+| modem_dtb | 0x0f400000 | 0x80000 | 1 |
+| ipa_fws | 0x0f490000 | 0xa000 | 3 |
+
+The vendor IPA node links `ipa_fws` to `ipa_gsi_region@9b090000`. The
+64 KiB `ipa_fw_region@9b080000` remains a gap in this private layout.
+Never copy the whole span to physical memory. The existing ADSP read grant
+cannot cover this transfer. Hardware integration needs a separate bounded
+LUN 4 modem_a grant after GPT validation, private allocation, independent
+ownership checks for each reservation and a PAS owner with shutdown support.
+
+Call `nx769j_mpss_observe` with a zeroed sample and retain it across polls.
+The callback reads one aligned 32-bit SMEM word at a time. A successful poll
+means the AP/MPSS partition and slave state were readable. Only a clean
+low-to-high transition in item 435 sets `ready_edge`. A missing descriptor
+or FIFO leaves `rings_valid` clear. A complete pending IPCRTR OPEN at the
+RX tail sets `ipcrtr_open_pending`. The observer never acknowledges an
+interrupt, consumes a frame or publishes an endpoint. The owner must still
+negotiate GLINK channels and intents before attaching QRTR.
 
 ## Integration
 
@@ -56,6 +93,13 @@ The integration test supplies a scripted byte endpoint and links the C
 router, board contract and QMI helpers. It checks the DMS Get Operating
 Mode request against fixed bytes and injects independent reply frames.
 Its operating mode is synthetic. No modem firmware or device is needed.
+
+For both real firmware replays, install OpenSSL development headers on the
+host and set `NX769J_FIRMWARE` to the directory containing
+`Official/9008/modem.img` and `HyperOS4/Firmware/Firmware/modem.img`.
+The optional test compares the entire private buffer with independent
+SHA-256 values and injects five faults. The SMEM test uses a synthetic
+partition, including a wrapped IPCRTR OPEN and unstable cursor reads.
 
 ## Isolated XNU archive
 

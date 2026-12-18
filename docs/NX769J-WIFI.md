@@ -1,12 +1,19 @@
 # WCN7850 board adapter
 
-The R30 24A446 candidate links Ath12kWifi and the NX769J board runtime.
-Radio startup still uses the passive survey in `package/WifiProbe.cpp`.
-`package/WifiTransport.h` implements board callbacks against
-`drivers/Ath12kWifi/include/nw_abi.h` for an owner that has already established
-PCIe0, the Apps SMMU mapping and the ITS route. R30 has no live link owner.
+R31 adds a late XNU worker beside the passive survey in `package/WifiProbe.cpp`.
+It waits up to 90 seconds for Data, reads four firmware files through VFS
+and checks their exact sizes and SHA-256 digests. One worker owns start,
+step, station registration and teardown. The interface appears only after
+ath12k reports station readiness and a valid address. A synthetic fallback
+address prevents registration. The Apple80211 association record requires
+the 24A446 kernel event patch at the end of the board series.
 
-## R30 link
+There is no independent live WCN and PCIe vote owner in this build. Expect
+`files=4 error=0 result=3 stage=wcn-grant-missing` after a successful
+firmware read. That refusal happens before radio MMIO. Do not use a saved
+Android vote snapshot as the current boot's grant.
+
+## R31 link
 
 Use the Linux toolchain, LLVM object tools and the staged camera link
 described in [the camera guide](../package/camera/README.md). Set TREE to
@@ -17,30 +24,38 @@ name alone does not pin a moving FreeBSD release branch. The recipe checks
 these inputs before compiling. The pinned driver tree stays unchanged.
 
 ~~~sh
-export NX769J_CAMERA_WORKSPACE="$PWD/out/r29-camera"
-radio="$HOME/unixnu-out/nx769j-ath12k/R29/target3"
+export NX769J_CAMERA_WORKSPACE="$PWD/out/r31-cam"
+radio="$HOME/unixnu-out/nx769j-ath12k/R29/r31a"
 python3 -B scripts/build-nx769j-wifi.py --tree "$TREE" --deps "$DEPS" \
     --kernel "$NX769J_CAMERA_WORKSPACE/adapters/adapters.native" \
     --dtb out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb --out "$radio"
 python3 -B package/camera/tests/LinkUvcAdapters.py --tree "$TREE" --wifi "$radio" \
-    --out "$NX769J_CAMERA_WORKSPACE/radio2"
+    --out "$NX769J_CAMERA_WORKSPACE/radio1"
 python3 -B package/camera/tests/LinkUvcAdapters.py --tree "$TREE" --wifi "$radio" \
-    --out "$NX769J_CAMERA_WORKSPACE/radio2" --verify-only
+    --out "$NX769J_CAMERA_WORKSPACE/radio1" --verify-only
 ~~~
 
 Supply new output directories on a rebuild. The locked sheng recipe
 compiles 125 production objects. The board adds the WCN power controller,
-PCIe link and wireless worker. Both normalized archive builds matched.
-R30 used the initial archive before the two board debug paths were
-normalized. The 38 imports resolve against the camera native kernel.
+PCIe link, runtime, hardware adapter, network interface, worker and the
+shared Sm8650AppsSmmu object. The archive check allows exactly one override
+of the display archive's weak callback. The fileset check reads back both
+late callbacks and the network class initializer in `__mod_init_func`.
 
-Wireless strings and tables occupy 128 KiB in a read-only gap of the
-prelink text mapping. Mutable state occupies 16 KiB in a separate writable
-data gap. The placement keeps the original permissions. The verifier
-compares complete mapped bytes, 87 chained pointers and their authentication
-fields. Neither range is in disposable boot or loader memory. The normal
-boot image still needs the radio firmware files on Data and the worker's
-power, interrupt and link providers before station registration.
+Wireless constants occupy a read-only gap in the prelink text mapping.
+Mutable state uses a separate writable data gap. The verifier compares
+complete mapped bytes, chained pointers and their authentication fields.
+Neither range is in disposable boot or loader memory.
+
+Build the ordinary intermediate payload with the original R25 addon and
+owner trust cache. Pass the very same uncompressed fileset to the late
+[DarwinBoot build](../firmware/charger/README.md) with `--wifi-kernel`.
+Add `--wifi-firmware out/r29-wifi/release/firmware/ath12k/WCN7850/hw2.0`
+to the normal image command. On a private FAT copy the builder preserves
+the eleven signed-addon records and appends the four blobs and notice.
+The kernel file uses DBRDISK1 zero-page elision. The RAM Data seed keeps
+its own encoding. The loader reconstructs the fileset and checks its
+digest before Mach-O parsing. These options must be used together.
 
 ## Host checks
 
@@ -49,6 +64,11 @@ From the device checkout, choose a new output directory.
 ```sh
 python scripts/prepare-nx769j-wifi-inputs.py out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb --output out/wifi-24A446
 python scripts/test_nx769j_wifi.py -v
+python scripts/test_nx769j_wifi_net.py -v
+python scripts/test_nx769j_wifi_platform.py -v
+python scripts/test_nx769j_wifi_payload.py -v
+python scripts/test_nx769j_wifi_icc.py -v
+python scripts/test_nx769j_wifi_worker.py -v
 ```
 
 The transport test uses the saved Android tree above and the ABL tree at
@@ -76,6 +96,13 @@ the PCI memory range `0x60300000 + 0x03d00000`, endpoint RID `0x100`, stream ID
 The MSI mapping takes a 4 KiB page. The tree gives no assigned doorbell IOVA,
 event IDs, IRQ base, context bank or usable kernel virtual address.
 
+Nine captured trees and the Official and HyperOS4 qnoc modules select
+PCIe CRM client 0 for the path from 5003 to 5512. The intermediate
+nodes are 5515, 5002, 5514 and 5001. Resolve the voter by the name
+`pcie_crm_hw_0` in each provider. Its index changes between providers.
+The route uses SN4, SH1, SH0, MC0 and ACV. The offline verifier identifies
+the path. A live bandwidth and power-state owner is still required.
+
 ## Firmware and transport
 
 The optional `--firmware-manifest PATH` accepts a local JSON object mapping
@@ -97,8 +124,8 @@ python -B scripts/prepare-nx769j-wifi-inputs.py out/android-facts-20261217/nx769
 
 Add the generated directory and `drivers/Ath12kWifi/include` to the include
 path. On a single wireless worker, call `nx_wifi::transport::bind` with the
-owner's config callbacks, mapped BAR0, DMA arena, ITS allocation and immutable
-firmware buffers. Keep the buffers and mappings alive for the boot. The
+owner's config callbacks, mapped BAR0, DMA arena, MSI target and immutable
+firmware buffers. Keep them live until verified shutdown. The
 preflight expects memory decoding on and bus mastering off, a 2 MiB 64-bit
 BAR0, PCI Express and 32 MSI vectors. Binding performs only configuration reads.
 It installs PCI config, MSI target, DMA address translation and firmware
@@ -111,8 +138,8 @@ The active 17cb:1107 endpoint on bus 01 function 0 reported a 2 MiB
 The chain was PM at 0x40, MSI at 0x50 and PCIe at 0x70. Control was
 0x015b with MSI enabled. The low doorbell was 0xa0000040, event data
 was zero at 0x58 and the live mask at 0x5c was 0x04461000. Treat those
-as Android observations. Allocate fresh ITS events and an exclusive
-doorbell page for XNU. The board reads back the target before enabling,
+as Android observations. Reserve an exclusive doorbell page for XNU.
+The board reads back the target before enabling,
 never writes the mask or pending registers through the data API and
 refuses a dirty interrupt handoff.
 
@@ -121,11 +148,36 @@ that address for PCI I/O. The cold link model uses the aligned 0x60400000
 window within the advertised memory range. This requires a separate
 assignment by the XNU link owner.
 
-WifiPcieLink.cpp and WifiRuntime.cpp are compiled in isolation. The live
-image does not start the radio. The model covers 20 link cases, 17 worker
-cases, the local privileged control endpoint and both MSI widths.
+The default mode needs a real ITS reservation and drain operation.
+The caihong polling mode requires `Providers.polling = true` with neither
+callback installed. The endpoint writes MSI to a private uncached 4 KiB
+sink at IOVA 0xaffff000. Only the shim uses IRQ base 1000. The executor
+rejects external events and limits idle waits to one millisecond. Both
+modes require the same independent WCN and interconnect grants.
+
+## Android supply cross-check
+
+On 2026-12-18 the active Android CNSS device exposed eight regulator
+suppliers in sysfs. All showed enabled and each microvolts file reported
+the lower bound of the regulator range. The table uses millivolts.
+
+| Supply | Android readback | CNSS request | Android users |
+|---|---:|---:|---:|
+| ldob15 | 1800 | 1800 | 6 |
+| ldoc3 | 1200 | 1200 | 4 |
+| ldok6 | 1776 | 1800 | 2 |
+| smpc1 | 1224 | 1316 | 3 |
+| smpc3 | 904 | 916 | 5 |
+| smpc6 | 1856 | 1864 | 2 |
+| smpc2 | 500 | 976 | 1 |
+| smpi4 | 300 | 940 | 1 |
+
+The readbacks identify the consumers and their regulator constraints.
+They cannot establish physical voltage or the AP request at the next
+UEFI handoff. In particular, using the Android S1C value as a prior
+request would fail the shared UFS ownership check.
 
 Before enabling any traffic, qualify shared power and clock ownership, link
-training, BAR sizing, the DMA allocator and synchronization, ITS delivery,
+training, BAR sizing, the DMA allocator and synchronization, MSI handling,
 and firmware loading from verified storage. Then test MHI, QRTR, the network
 interface, scan, association, DHCP and sustained traffic separately.

@@ -14,7 +14,7 @@ class BatteryTransport {
 public:
     static constexpr unsigned IntentSize = 256, LocalCount = 8, RemoteCount = 48;
     static constexpr char Channel[] = "PMIC_RTR_ADSP_APPS";
-    struct Stamp { uint64_t generation, ms; };
+    struct Stamp { uint64_t generation, ms; bool finishOptional = false; };
     enum class Step { Idle, Progress, Partial, Blocked, Stale, Reconnect, Corrupt };
     struct Output {
         uint32_t consumed, bytes;
@@ -73,6 +73,10 @@ public:
         if (!current(when)) return Step::Stale;
         if (up() && waiting_) {
             const auto event = bm_.timeout(generation_, when.ms);
+            if (event != Battmgr::Result::Ignored) return result(event, out);
+        }
+        if (up() && wantGet_ && when.finishOptional) {
+            const auto event = bm_.finishOptional(generation_, when.ms);
             if (event != Battmgr::Result::Ignored) return result(event, out);
         }
         return Step::Idle;
@@ -180,7 +184,7 @@ private:
         out.event = event;
         switch (event) {
         case Battmgr::Result::Next: waiting_ = false; wantGet_ = true; break;
-        case Battmgr::Result::Done: waiting_ = false; break;
+        case Battmgr::Result::Done: waiting_ = wantGet_ = false; break;
         case Battmgr::Result::Reconnect: return retire(Step::Reconnect);
         default: break;
         }

@@ -25,7 +25,7 @@ def checked_replace(path, old, new):
     path.write_text(text.replace(old, new))
 
 
-def stage(core, mu, work, base, late):
+def stage(core, mu, work, base, late, wifi_kernel=None):
     component = core / 'drivers/DarwinBoot'
     head = subprocess.check_output(['git', '-C', component, 'rev-parse', 'HEAD'], text=True).strip()
     if head != '59fcf5d493a579d1a8a81b758a06686ff23f3910':
@@ -83,6 +83,16 @@ def stage(core, mu, work, base, late):
     checked_replace(driver / 'DarwinBoot.c', '#include "Launch.h"', '#include "Launch.h"\n#include "NxAdspRam.h"')
     anchor = '  Status = ReadBootVideo (Video);'
     source = driver / 'DarwinBoot.c'
+    if wifi_kernel:
+        raw = wifi_kernel.read_bytes()
+        if not 0 < len(raw) <= 256 << 20 or len(raw) % 4096 or b'NX769J WIFI worker ' not in raw:
+            raise ValueError('Expected a page-aligned NX769J wireless kernel')
+        pin = ','.join(f'0x{v:02x}' for v in hashlib.sha256(raw).digest())
+        block = (HERE / 'SparseKernel.inc').read_text().replace('@DIGEST@', pin).replace('@BYTES@', str(len(raw)))
+        checked_replace(source, '#include "PackedRamdisk.h"',
+                        '#include "PackedRamdisk.h"\n#include <Library/BaseCryptLib.h>')
+        parse = '  Status = ParseKernel (Image, ImageSize, &Kernel);'
+        checked_replace(source, parse, block + '\n' + parse)
     if late:
         checked_replace(source, '#include "NxAdspRam.h"',
                         '#include "NxAdspRam.h"\n#include "NxAdspBridge.h"')
@@ -158,9 +168,12 @@ if __name__ == '__main__':
         parser.add_argument('--' + option, required=True, type=Path)
     parser.add_argument('--stock', type=Path, help='HyperOS4 uefi.img for the late provider build')
     parser.add_argument('--donor', type=Path, help='matching donor for the Freeform config')
+    parser.add_argument('--wifi-kernel', type=Path, help='pin the uncompressed kernel for the sparse WCN7850 payload')
     args = parser.parse_args()
     if bool(args.donor) != bool(args.stock):
         parser.error('Specify both --stock and --donor for late provider support')
+    if args.wifi_kernel and not args.stock:
+        parser.error('The wireless payload requires the late provider build')
     base = args.base.read_bytes()
     if hashlib.sha256(base).hexdigest() != R24:
         parser.error('Expected the R24 normal FD')
@@ -168,5 +181,5 @@ if __name__ == '__main__':
     out.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='nx769j-ram-') as scratch:
         work = Path(scratch)
-        stage(core, mu, work, base, bool(args.stock))
+        stage(core, mu, work, base, bool(args.stock), args.wifi_kernel)
         repack(core, mu, base, build(core, mu, work, out), out, args.stock, args.donor)

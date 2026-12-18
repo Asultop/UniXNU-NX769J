@@ -1,5 +1,15 @@
 # NX769J FULL_ADSP handoff
 
+## R31 wireless payload
+
+For the [wireless build](../../docs/NX769J-WIFI.md) add
+`--wifi-kernel out/r31-cam/radio1/adapters.macho` to the loader command
+below and choose a fresh output directory. The generated loader pins the
+expanded byte count and SHA-256 digest. Use it only with the matched
+`--wifi-firmware` image. The QEMU menu harness flips an extent byte on a
+temporary copy and requires a security violation followed by menu return.
+The Android, recovery and EDL actions must never expand the kernel.
+
 ## R29 late providers
 
 This is a hardware candidate. The ARM64 provider drivers and DSP have

@@ -5,6 +5,12 @@
 #include "../adsp/AdspBoot.h"
 
 namespace nx769j_power {
+// Only after verifying AP ownership and storing zero with a barrier. A
+// remote processor may acquire mutex 3 before the AP's readback.
+constexpr bool smemMutexReleased(uint32_t after) {
+    return after != 1 && after != UINT32_MAX;
+}
+
 // This worker is the sole AP allocator in the supervised RAM kernel. Refuse an
 // existing token, including AP token 1. Other processors share TCSR mutex 3.
 template<class Bus>
@@ -112,7 +118,7 @@ private:
         }
         s.bus.leave();
         s.phase = Phase::Released;
-        return owned && s.after == 0;
+        return owned && smemMutexReleased(s.after);
     }
     static bool notify(void *ctx, uint32_t client, uint32_t signal) {
         auto &s = self(ctx);

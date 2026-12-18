@@ -903,6 +903,21 @@ def large_fat(args, dest, loader):
         # terminating the first cluster. Recreate the menu on this copy.
         volume.remove(menu)
         volume.writebytes(menu, menu_bytes)
+        import nx769j_wifi_payload as wifi
+        wireless = getattr(args, 'wifi_firmware', None)
+        require((wifi.MARKER in loader) == bool(wireless), 'Pair the sparse loader and --wifi-firmware')
+        if wireless:
+            addon = prefix + '.gpuaddon'
+            require(getattr(args, 'adsp_providers', None) and pins.get(addon) == wifi.BASE and
+                    b'NX769J WIFI worker ' in kernel and hashlib.sha256(kernel).hexdigest() == pins[prefix] and
+                    bytes.fromhex(pins[prefix]) in loader, 'Wrong Wi-Fi kernel, loader or base addon')
+            enlarged = wifi.with_firmware(volume.readbytes(addon), wireless)
+            sparse = wifi.pack(kernel)
+            for path, content in ((prefix, sparse), (addon, enlarged)):
+                volume.remove(path)
+                volume.writebytes(path, content)
+                pins[path] = hashlib.sha256(content).hexdigest()
+            print('WCN7850 sparse kernel', len(sparse), pins[prefix], 'addon', len(enlarged), pins[addon])
         if getattr(args, 'adsp_ram', None) is not None:
             require('nx769j-batt=2' in spec['kernel_args'] and b'NX9CHRG1' in kernel and
                     'NX769J ADSP RAM verified'.encode('utf-16le') in loader and
@@ -923,6 +938,9 @@ def large_fat(args, dest, loader):
         require(volume.readbytes(menu) == menu_bytes, 'FAT menu readback failed')
         for name, digest in pins.items():
             require(hashlib.sha256(volume.readbytes(name)).hexdigest() == digest, 'FAT readback failed for ' + name)
+        if wireless:
+            require(wifi.expand(volume.readbytes(prefix)) == kernel, 'Sparse kernel readback failed')
+            wifi.verify_addon(volume.readbytes(addon))
         fs = volume.fs
         clusters = (LARGE_SIZE // 512 - fs.first_data_sector) // fs.bpb_header['BPB_SecPerClus']
         free = fs.fat[2:2+clusters].count(0) * fs.bytes_per_cluster
@@ -1010,6 +1028,8 @@ def build(args, work):
     drivers = {e['name']: e['payload'] for e in extract['flatten'](extract['collect'](fd))}
     names = drivers.keys()
     providers = getattr(args, 'adsp_providers', None)
+    if getattr(args, 'wifi_firmware', None):
+        require(large and providers, 'WCN7850 requires the full 24A446 payload and late providers')
     require(bool(providers) == (adsp_ram.PROVIDER_MARKER in drivers.get('DarwinBoot', b'')),
             'Use the paired late loader and provider archive together')
     if providers:
@@ -1082,6 +1102,7 @@ if __name__ == '__main__':
     cli.add_argument('--lockscreen-kernel', type=Path, help='20F66 kernel built with persistent Data')
     cli.add_argument('--data-seed', type=Path, help='checked OwnerData DBRDISK1 image')
     cli.add_argument('--adsp-ram', type=Path, help='pinned HyperOS4 RAM media archive for DarwinBoot')
+    cli.add_argument('--wifi-firmware', type=Path, help='pinned WCN7850 hw2.0 files for a matched sparse loader')
     cli.add_argument('--adsp-providers', type=Path, help='pinned late-load provider archive for the normal XNU route')
     cli.add_argument('--payload-report', type=Path, help='24A446 payload.json for the 128 MiB normal volume')
     cli.add_argument('--kernel-report', type=Path, help='matching 24A446 kernel.json from UniXNU')

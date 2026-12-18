@@ -4,6 +4,7 @@
 #include <kern/thread.h>
 #include <kern/cpu_data.h>
 #include "WifiControl.h"
+#include "WifiNet.h"
 #endif
 #include "WifiRuntime.h"
 #include "WifiDma.h"
@@ -22,7 +23,7 @@ uint32_t irqRange, pending;
 uint64_t startedMs;
 
 void poll() {
-    nw_wifi_irq_mode(1);
+    nw_wifi_irq_mode(active.resources.polling ? 0 : 1);
     const uint32_t bits = __atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL);
     if (bits) nw_wifi_irq_pending(bits);
     nw_wifi_poll();
@@ -72,6 +73,9 @@ Result quarantine() {
 }
 
 Result unwind(Result result) {
+#ifdef KERNEL
+    net::detach();
+#endif
     if (opened) owner.closeControl();
     if (running) nw_wifi_stop(); // Failed nw_wifi_start already calls nw_wifi_stop.
     running = false;
@@ -141,8 +145,8 @@ Result start(const Owner &ops, const nw_wifi_events &events, const lx_platform &
     if (!owner.openControl()) return unwind(Result::Control);
     mastering = true;
     if (!master(true)) return unwind(Result::Master);
-    __atomic_store_n(&irqRange, 0x10000u | r.firstEvent, __ATOMIC_RELEASE);
-    nw_wifi_irq_mode(1);
+    __atomic_store_n(&irqRange, r.polling ? 0u : 0x10000u | r.firstEvent, __ATOMIC_RELEASE);
+    nw_wifi_irq_mode(r.polling ? 0 : 1);
     if (nw_wifi_start(&platform, &board)) return unwind(Result::Driver);
     running = true;
     startedMs = platform.now_ms();
@@ -163,7 +167,8 @@ Result step(unsigned &waitMs) {
     // driver call must still return before the executor can check its clock.
     if (!stationReady() && platform.now_ms() - startedMs >= 25000)
         return unwind(Result::Timeout);
-    if (!busy && !__atomic_load_n(&pending, __ATOMIC_ACQUIRE)) waitMs = nw_wifi_wait_ms(10);
+    if (!busy && !__atomic_load_n(&pending, __ATOMIC_ACQUIRE))
+        waitMs = nw_wifi_wait_ms(active.resources.polling ? 1 : 10);
     return Result::Ok;
 }
 
@@ -192,7 +197,10 @@ Result start(const Link &link, const nw_wifi_events &events) {
     native.now_ms = []() -> uint64_t { return platform.now_ns() / 1000000; };
     native.sleep_ms = [](unsigned ms) { IOSleep(ms); };
     native.busy_delay_us = [](unsigned us) { IODelay(us); };
-    native.log = [](int level, const char *line) { IOLog("NX769J ath12k[%d] %s\n", level, line); };
+    native.log = [](int level, const char *line) {
+        net::observeLog(line);
+        IOLog("NX769J ath12k[%d] %s\n", level, line);
+    };
     native.halt = []() { for (;;) IOSleep(1000); };
     native.alloc = [](size_t n) -> void * {
         if (!n || n > SIZE_MAX - 16) return nullptr;

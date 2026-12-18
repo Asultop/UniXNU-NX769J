@@ -1,4 +1,5 @@
 """Decode the NX769J 24A446 observer and XNU streams without opening a port."""
+from collections import deque
 import re
 
 EARLY_MARKER = b'NX769J DARWINBOOT 24A446 ExitBootServices OK'
@@ -86,6 +87,10 @@ class KernelProgress:
     gop_retired = re.compile(
         rb'NX769J GOP retired=(\d{1,10}) copies=(\d{1,10}) blanks=(\d{1,10}) errors=(\d{1,10})\r?$')
     gop_client = re.compile(rb'NX769J GOP client pid=(\d{1,10}) status=0x[\da-fA-F]{1,8} open=([01])\r?$')
+    battery_start = re.compile(rb'(?:PIL bound gen=([1-9]\d{0,19}) version=1|adsp start gen=([1-9]\d{0,19}))')
+    battery_sample = re.compile(
+        rb'adsp: sample=([1-9]\d{0,9}) ms=(\d{1,20}) pct=(\d{1,3}) uV=(\d{1,8}) '
+        rb'uA=(-?\d{1,8}) uAh=(\d{1,8}) external=([01]) status=([1-4]) charging=([01])')
     # Keep one example per hardware stage. Raw captures retain every sample.
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
@@ -96,7 +101,7 @@ class KernelProgress:
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-7]|incomplete|source|pm=[1-4]|'
         rb'swap valid=[01]|vsync event=[0-5]|cpu-copy|transfer failure)|'
-        rb'WIFI gcc|BT gcc|WCN (?:rails|pins|smmu)|ADSP (?:survey|smem|sizes|cmd-db|modem|plan|split|stage|proxy|aoss|qmp|smp2p|master|binding step=[1-8]|grant (?:valid|accepted|revoked|expired)|votes|bcm id=[0-7]|bcm|support|calls|load on=[01]|rail-check|L14B|rails|fifo|link n=(?:1[0-2]|[1-9]))|GPU (?:ARC|DCVS plan|PERF plan|BW plan|ACD plan|HFI plan|CTRL plan|gates|clocks|dispatch|skipped|RO skipped|CX deferred reason=(?:smp|control|opp)|CX deferred|CX skipped|CX blocked|CX|GR0|GMU plan|GMU tcm|GMU tables|GMU clean|GMU released|SMMU scan|SMMU retained|SMMU controls first=(?:10|14|18|2|6))|'
+        rb'WIFI (?:gcc|worker)|BT gcc|WCN (?:rails|pins|smmu)|ADSP (?:survey|smem|sizes|cmd-db|modem|plan|split|stage|proxy|aoss|qmp|smp2p|master|binding step=[1-8]|grant (?:valid|accepted|revoked|expired)|votes|bcm id=[0-7]|bcm|support|calls|load on=[01]|rail-check|L14B|rails|fifo|link n=(?:1[0-2]|[1-9]))|GPU (?:ARC|DCVS plan|PERF plan|BW plan|ACD plan|HFI plan|CTRL plan|gates|clocks|dispatch|skipped|RO skipped|CX deferred reason=(?:smp|control|opp)|CX deferred|CX skipped|CX blocked|CX|GR0|GMU plan|GMU tcm|GMU tables|GMU clean|GMU released|SMMU scan|SMMU retained|SMMU controls first=(?:10|14|18|2|6))|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
         rb'WebContentExtension\.appex/Info\.plist|LS (?:roots|hits|close)|D94 runtime skipped:|'
         rb'FAN (?:lpg|unavailable)|BAT boot|QBG (?:unavailable|n=(?:[1-9]|[1-3]\d|40))|SCPQ (?:routes|(?:input |usbin )?n=(?:[1-9]|[1-3]\d|40))|'
@@ -166,6 +171,9 @@ class KernelProgress:
     def __init__(self, report=None):
         self.tail = b''
         self.events = {}
+        self.battery_events = deque(maxlen=64)
+        self.wifi_events = deque(maxlen=16)
+        self.reset_battery()
         self.last_periodic = {}
         self.kernel_watchdog = False
         self.handoff = []
@@ -198,6 +206,65 @@ class KernelProgress:
         self.events[key] = message
         if self.report:
             self.report('XNU: ' + message)
+
+    def _recent(self, history, key, message):
+        if key in self.events:
+            return
+        if len(history) == history.maxlen:
+            del self.events[history.popleft()]
+        history.append(key)
+        self._record(key, message)
+
+    def reset_battery(self):
+        self.battery_generation = self.battery_previous = self.battery_base = None
+
+    def _battery(self, line):
+        prefix, _, row = line.rstrip(b'\r').partition(b'NX769J BATT ')
+        trusted = re.fullmatch(rb'(?:\[ *\d{1,10}\.\d{6,7}\]: )?', prefix)
+        if row.startswith((b'PIL ', b'adsp start', b'adsp reset')):
+            if row == b'PIL launch valid=1 started=1':
+                return
+            self.battery_previous = self.battery_base = None
+            if not row.startswith(b'PIL incomplete'):
+                self.battery_generation = None
+            start = self.battery_start.fullmatch(row)
+            if trusted and start and int(start[1] or start[2]) < 1 << 64:
+                self.battery_generation = start.groups()
+            return
+        if not row.startswith(b'adsp:'):
+            return
+        match = self.battery_sample.fullmatch(row)
+        if not trusted or not match:
+            self.battery_previous = self.battery_base = None
+            return
+        n, ms, pct, uv, ua, uah, external, status, charging = map(int, match.groups())
+        key = ('battery', self.battery_generation, n, ms)
+        message = 'NX769J BATT ' + row.decode('ascii')
+        if key in self.events:
+            if self.events[key].partition(' net_uAh=')[0] != message:
+                self.battery_previous = self.battery_base = None
+            return
+        valid = (self.battery_generation and n < 1 << 32 and 0 < ms < 1 << 64 and
+                 pct <= 100 and 0 < uv <= 12000000 and 0 < ua <= 20000000 and
+                 uah <= 20000000 and external == status == charging == 1)
+        if self.battery_previous:
+            prev, prev_ms = self.battery_previous
+            # Nx769jBattery.cpp prints 1, 2, 3 and every fifteenth sample.
+            expected = prev + 1 if prev < 3 else (prev // 15 + 1) * 15
+            if n != expected:
+                self.battery_base = None
+            if n <= prev or ms <= prev_ms:
+                valid = False
+        if not valid:
+            self.battery_base = None
+        else:
+            if self.battery_base:
+                first, counter = self.battery_base
+                message += f' net_uAh={uah - counter:+d} since_sample={first}'
+            else:
+                self.battery_base = (n, uah)
+            self.battery_previous = (n, ms)
+        self._recent(self.battery_events, key, message)
 
     def _gop(self, line):
         if match := self.gop_client.search(line):
@@ -371,6 +438,7 @@ class KernelProgress:
         self.tail = lines.pop()[-1024:]
         for line in lines:
             if line == BOOT_LEASE[:-1]:
+                self.reset_battery()
                 self.in_header = not self.handoff
                 continue
             if line.rstrip(b'\r') == b'NX769J WD owner=XNU':
@@ -425,8 +493,14 @@ class KernelProgress:
                 self._record(('desktop', detail), detail.decode('ascii'))
             if b'NX769J GOP ' in line:
                 self._gop(line)
+            if b'NX769J BATT ' in line:
+                self._battery(line)
             if match := self.hardware.search(line):
-                self._record(('hardware', match[1]), match[0].rstrip().decode('ascii'))
+                detail = match[0].rstrip().decode('ascii')
+                if match[1] == b'WIFI worker':
+                    self._recent(self.wifi_events, ('wifi-worker', detail), detail)
+                elif match[1] != b'BATT adsp: sample':
+                    self._record(('hardware', match[1]), detail)
             for pattern, label in self.milestones:
                 if pattern in self.events:
                     continue
@@ -463,8 +537,23 @@ class ObserverText:
     def console(self, data):
         # Keep ordinary XNU line breaks. Hold a possible split record for at
         # most one observer line. Only remove complete, framed records.
-        text = self.frame.sub(self._observer, self.pending + data)
+        data = self.pending + data
         self.pending = b''
+        if b'NX769J EARLY dropped=' in data:
+            parts = []
+            start = 0
+            for match in self.frame.finditer(data):
+                if match[1] and match[1].startswith(b'dropped='):
+                    part = self.frame.sub(self._observer, data[start:match.start()]) + self._observer(match)
+                    parts.append(part)
+                    self.progress.observe(part)
+                    self.progress.reset_battery()
+                    start = match.end()
+            return b''.join(parts) + self._console_chunk(data[start:])
+        return self._console_chunk(data)
+
+    def _console_chunk(self, data):
+        text = self.frame.sub(self._observer, data)
         pos = text.rfind(b'\r\n', max(0, len(text) - 280))
         if pos >= 0:
             last = text[pos:]

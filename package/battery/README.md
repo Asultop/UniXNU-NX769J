@@ -6,6 +6,23 @@ consumer into XNU. Its normal FD has no launch provider and cannot yet
 supply a live reading. The [stock UFS exit callback](../../firmware/charger/owner/README.md)
 can submit new commands during exit. Keep the experimental FD offline.
 
+## R31 sampling
+
+The UEFI and XNU unlock paths verify AP ownership before writing zero
+to TCSR mutex 3. A remote holder can acquire the mutex before readback.
+The AP rejects its own token and an invalid all-ones value on release.
+After 12 seconds of a 15-second cycle, the transport stops issuing new
+optional GETs. A pending request must complete or expire. A timed-out
+required property still retires the connection. A valid sample requires
+all eight gauge fields from the same cycle.
+
+The CDC observer keeps 64 distinct gauge observations. It reports the
+net change in microampere-hours across consecutive logged samples in
+one authenticated generation with positive battery current, external
+power and charging status. Check the current and charge counter together
+across cable transitions. Firmware controls charging. A USB attachment,
+a gauge reading or a QEMU pass alone cannot prove that the cell charges.
+
 ## R29 RAM launch
 
 The [late provider path](../../firmware/charger/README.md) passes a

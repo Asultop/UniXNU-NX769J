@@ -199,6 +199,16 @@ public:
         return onTimeout();
     }
 
+    // Only skip optional fields which have not gone onto the wire. A GET
+    // already sent must receive a reply or expire before its field is reused.
+    Result finishOptional(uint64_t generation, uint64_t nowMs) {
+        if (state_ != State::Ready || cursor_ <= Charge || !observe(generation, nowMs))
+            return Result::Ignored;
+        sample_ = pending_;
+        state_ = State::Idle;
+        return Result::Done;
+    }
+
     // Borrow until the next call. Only the first required reply dates a sample.
     const Sample *fresh(uint64_t generation, uint64_t nowMs) {
         if (!observe(generation, nowMs) || (sample_.valid & Required) != Required ||

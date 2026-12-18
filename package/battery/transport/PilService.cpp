@@ -90,7 +90,7 @@ struct Service {
             }
             enable_preemption();
             // Another AP holder violates the exclusive grant.
-            if (value == ApToken) return false;
+            if (value == ApToken || value == UINT32_MAX) return false;
             IODelay(10);
         }
         return false;
@@ -104,7 +104,7 @@ struct Service {
             barrier();
             *s.mutex = 0;
             barrier();
-            ok = s.token() == 0;
+            ok = smemMutexReleased(s.token());
         }
         s.held = false;
         enable_preemption();
@@ -165,7 +165,10 @@ struct Service {
         }
         // Service RX and notifications between queries. Only Done can
         // publish a sample, even when the last one is still fresh.
-        const GlinkHandoff::Stamp stamp{generation, nowMs};
+        // Reserve a full response window plus scheduling slack. Slow optional
+        // adapter queries must not exhaust the entire authenticated cycle.
+        constexpr auto cutoff = Battmgr::FreshMs - Battmgr::TimeoutMs - 1000;
+        const GlinkHandoff::Stamp stamp{generation, nowMs, nowMs - cycleMs >= cutoff};
         for (unsigned i = 0; i < Burst; ++i) {
             Battmgr::Result event;
             const Step step = link.service(stamp, event);

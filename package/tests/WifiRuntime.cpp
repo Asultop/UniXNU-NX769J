@@ -63,7 +63,7 @@ static bool acquire(transport::Resources &r) {
     cfg[1] = 0x100002;
     cfg[4] = 0x60400004;
     cfg[0x34 / 4] = 0x50;
-    cfg[0x50 / 4] = is("msi32") || is("masked32") ? 0x010a7005 : 0x008a7005;
+    cfg[0x50 / 4] = is("msi32") || is("masked32") || is("poll") ? 0x010a7005 : 0x008a7005;
     if (is("masked32")) cfg[0x5c / 4] = 0x04461000;
     cfg[0x70 / 4] = 0x00020010;
     bar[0x28 / 4] = is("bhi") ? 0x1ffff0 : is("no-rom") ? 0 : 0x100;
@@ -71,6 +71,11 @@ static bool acquire(transport::Resources &r) {
     transport::Blob f{image, sizeof(image)};
     r = {readCfg, writeCfg, bar, 0x60400000, sizeof(bar), dma, 0xa0001000, sizeof(dma),
          0x100, 0x1401, 0x1401, 0xaffff040, 32, 1000, f, f, f, f};
+    if (is("poll") || is("poll-alias")) {
+        r.polling = true;
+        r.firstEvent = 0;
+        r.doorbellIova = is("poll") ? 0xaffff000 : r.arenaIova;
+    }
     return !is("link");
 }
 static bool release() {
@@ -83,7 +88,7 @@ extern "C" {
 struct nw_wifi_stats nw_wifi_stats{};
 void nw_wifi_set_platform(const lx_platform *p) { platform = p; }
 void nw_wifi_set_events(const nw_wifi_events *e) { assert(e->scan_done); }
-void nw_wifi_irq_mode(int val) { assert(val == 1); }
+void nw_wifi_irq_mode(int val) { assert(val == !is("poll")); }
 void nw_wifi_irq_pending(uint32_t bits) { interrupts |= bits; }
 void nw_wifi_poll() { ++polls; }
 int nw_wifi_step() {
@@ -112,7 +117,7 @@ int nw_wifi_start(const lx_platform *p, const nw_board *b) {
     assert(allocated == 1);
 #else
     b->cfg_write(0x54, 4, lo);
-    if (is("msi32") || is("masked32")) {
+    if (is("msi32") || is("masked32") || is("poll")) {
         b->cfg_write(0x58, 4, data);
         b->cfg_write(0x50, 4, 0x015b7005);
     } else {
@@ -163,7 +168,7 @@ int main(int argc, char **argv) {
     bindSupply();
     auto result = start(owner, events, host);
     assert(start(owner, events, host) == Result::Busy);
-    if (is("link") || is("bhi") || is("rddm")) assert(result == Result::Link && !opened);
+    if (is("link") || is("bhi") || is("rddm") || is("poll-alias")) assert(result == Result::Link && !opened);
     else if (is("no-rom")) assert(result == Result::Link && ticks == 500 && !opened);
     else if (is("memory")) assert(result == Result::Memory && !opened);
     else if (is("control")) assert(result == Result::Control && closed);
@@ -178,14 +183,15 @@ int main(int argc, char **argv) {
     else {
         assert(result == Result::Ok && !stops && !stationReady());
         assert(!interrupt(0x1400, 32) && !interrupt(0x1401, 31) && !interrupt(0x1401, 64));
-        assert(interrupt(0x1401, 32) && interrupt(0x1401, 63) && interrupt(0x1401, 32));
+        if (is("poll")) assert(!interrupt(0x1401, 0) && !interrupt(0x1401, 32));
+        else assert(interrupt(0x1401, 32) && interrupt(0x1401, 63) && interrupt(0x1401, 32));
         unsigned wait;
         result = step(wait);
-        assert(interrupts == 0x80000001 && polls == 1);
+        assert(interrupts == (is("poll") ? 0u : 0x80000001u) && polls == 1);
         if (is("sync")) assert(result == Result::Fault);
         else if (is("timeout")) assert(result == Result::Timeout && !stationReady());
         else {
-            assert(result == Result::Ok && wait == 10 && stationReady());
+            assert(result == Result::Ok && wait == (is("poll") ? 1u : 10u) && stationReady());
             result = stop();
             if (is("stuck") || is("release")) {
                 assert(result == Result::Quarantined && rails == 8);

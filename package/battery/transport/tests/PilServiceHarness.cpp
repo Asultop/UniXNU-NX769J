@@ -106,6 +106,23 @@ int main(int argc, char **argv) {
             const unsigned error = !complete && i == Battmgr::Temperature;
             push({DSP | glink::DoneReuse, 73, DSP | glink::Data, 1, 24, 0, 0x800a, 1, g[6], g[8],
                   values[i], error});
+            if (mode == 9 || mode == 10) {
+                now += mode == 9 ? 1500 : 1400;
+                const bool last = i == Battmgr::Charge;
+                assert(poll(now) == (last && mode == 9));
+                if (!last) continue;
+                if (mode == 10) {
+                    // The first optional request already owns an intent.
+                    // Do not publish until it expires.
+                    assert(!poll(now + 1999));
+                    now += 2000;
+                    assert(poll(now));
+                }
+                assert(out.size == sizeof(out) && out.current_ua == 4500000 && out.status == 1);
+                assert(service.phase == Online && service.pendingRefresh && !hwlock);
+                assert(!poll(now + 2000) && service.phase == Online && !service.pendingRefresh);
+                return 0;
+            }
             now += 100;
             assert(poll(now) == (complete && i + 1 == Battmgr::Fields));
         }

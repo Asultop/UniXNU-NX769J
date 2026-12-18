@@ -7,7 +7,7 @@ using Result = Smp2pEndpoint::Result;
 struct Bus : Smp2pEdge {
     unsigned token = 0, writes = 0, calls = 0, bells = 0, enters = 0, exits = 0;
     bool mapped = true, entered = false, lose = false, contested = false, corrupt = false;
-    unsigned closeAt = 0;
+    unsigned closeAt = 0, nextHolder = 0;
     bool open() { return ++calls != closeAt; }
     bool mapMutex() const { return mapped; }
     void enter() { assert(!entered); entered = true; ++enters; }
@@ -20,11 +20,11 @@ struct Bus : Smp2pEdge {
     unsigned lockRead() const { assert(entered); return token; }
     void lockWrite(uint32_t value) {
         assert(entered && (value ? !token : token == 1));
-        token = value ? (contested ? 2 : 1) : (lose ? 3 : 0);
+        token = value ? (contested ? 2 : 1) : (lose ? 1 : nextHolder);
         ++writes;
     }
     void ring(uint32_t value) {
-        assert(!entered && !token && value == 0x30002 && !bells);
+        assert(!entered && token == nextHolder && value == 0x30002 && !bells);
         assert(ap[0] == 0x504d5324 && ap[1] == 257 && ap[3] == 0x10010 && !ap[9]);
         assert(!std::memcmp(ap + 5, "master-kernel", 14));
         ++bells;
@@ -76,6 +76,12 @@ static void publication() {
     Bus stolen;
     stolen.lose = true;
     assert(stolen.run() == Result::UnlockFailed && stolen.writes == 2 && !stolen.bells);
+    Bus invalid;
+    invalid.nextHolder = ~0u;
+    assert(invalid.run() == Result::UnlockFailed && invalid.writes == 2 && !invalid.bells);
+    Bus remote;
+    remote.nextHolder = 3;
+    assert(remote.run() == Result::Ok && remote.writes == 2 && remote.bells == 1 && remote.token == 3);
 }
 
 using Action = Smp2pEndpoint::Action;

@@ -1,0 +1,69 @@
+"""Check the packed kernel and read back the five pinned wireless files."""
+import hashlib
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import nx769j_wifi_payload as wifi
+
+
+class WifiPayloadTests(unittest.TestCase):
+    def setUp(self):
+        page = bytes(4096)
+        self.raw = page + b'a' * 8192 + page + b'b' * 4096 + page
+        self.sparse = wifi.pack(self.raw)
+
+    def test_round_trip(self):
+        self.assertEqual(wifi.expand(self.sparse), self.raw)
+        self.assertEqual(struct.unpack_from('<8sIIQQQQQQ', self.sparse),
+                         (b'DBRDISK1', 1, 4096, len(self.raw), 2, 4096, 8192, 16384, 4096))
+        for raw in (b'', b'a', bytes(4096), b'A' * 4096, self.raw + b'!'):
+            with self.assertRaises(ValueError):
+                wifi.pack(raw)
+
+    def test_invalid_extents(self):
+        for off, value in ((0, 0), (8, 1), (16, 4095), (16, 1 << 40), (24, 0), (24, 65537),
+                           (32, 1), (40, 0), (40, 1), (48, 8192), (48, len(self.raw)), (56, 1 << 63)):
+            data = bytearray(self.sparse)
+            struct.pack_into('<Q', data, off, value)
+            with self.subTest(off=off, value=value), self.assertRaises(ValueError):
+                wifi.expand(data)
+        for blob in (self.sparse[:17], self.sparse[:48], self.sparse[:-1], self.sparse + b'!'):
+            with self.assertRaises(ValueError):
+                wifi.expand(blob)
+
+    def test_reader_pins(self):
+        header = wifi.firmware_header()
+        self.assertEqual(header.count('&Resources::'), 4)
+        self.assertNotIn('Notice.txt', header)
+        for name in ('m3.bin', 'amss.bin', 'board.bin', 'regdb.bin'):
+            self.assertIn('/private/var/ngpu/' + wifi.PREFIX + name, header)
+            self.assertIn(','.join(f'0x{x:02x}' for x in bytes.fromhex(wifi.PINS[name])), header)
+
+    def test_release(self):
+        base = HERE.parent / 'out/r25/signed/gpuaddon'
+        root = HERE.parent / 'out/r29-wifi/release' / wifi.PREFIX
+        if not base.is_file() or not root.is_dir():
+            self.skipTest('Private addon and WCN7850 staging directory required')
+        original = base.read_bytes()
+        data = wifi.with_firmware(original, root)
+        self.assertEqual(data[24:len(original)], original[24:])
+        wifi.verify_addon(data)
+        for off in (8, 165, len(original), len(original) + 24, len(data) - 1):
+            changed = bytearray(data)
+            changed[off] ^= 1
+            with self.subTest(off=off), self.assertRaises((ValueError, wifi.zlib.error)):
+                wifi.verify_addon(changed)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'amss.bin').write_bytes(bytes(wifi.SIZES['amss.bin']))
+            with self.assertRaisesRegex(ValueError, 'Wrong amss.bin'):
+                wifi.with_firmware(original, Path(tmp))
+        self.assertEqual(hashlib.sha256(base.read_bytes()).hexdigest(), wifi.BASE)
+
+
+if __name__ == '__main__':
+    unittest.main()

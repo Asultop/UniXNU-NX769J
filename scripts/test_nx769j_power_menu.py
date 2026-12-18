@@ -15,6 +15,7 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = 'b29e5892488cc0924bcdcd8a7e65d6e29f9d850edc4fa3303c66b02b2c3f998e'
+KERNEL = '/EFI/UniXNU/Payloads/kernel.macho'
 
 
 def require(ok, message):
@@ -46,6 +47,17 @@ def prepare(image, fat, fixture, report, diagnostic):
     menu = '/EFI/UniXNU/unixnu.toml'
     with PyFatFS(str(fat)) as vol:
         import nx769j_adsp_ram as adsp_ram
+        import nx769j_wifi_payload as wifi
+        with vol.openbin(KERNEL) as fp:
+            sparse = fp.read(8) == b'DBRDISK1'
+        require(sparse == (wifi.MARKER in drivers['DarwinBoot']), 'Sparse loader mismatch')
+        if sparse:
+            kernel = wifi.expand(vol.readbytes(KERNEL))
+            pin = hashlib.sha256(kernel).digest()
+            require(pin.hex() == report['payload_kernel_sha256'] and pin in drivers['DarwinBoot'],
+                    'Wrong expanded kernel or loader digest')
+            wifi.verify_addon(vol.readbytes(KERNEL + '.gpuaddon'))
+            del kernel
         if vol.exists(adsp_ram.DEST):
             adsp_ram.verify(vol.readbytes(adsp_ram.DEST))
             require('NX769J ADSP RAM verified'.encode('utf-16le') in drivers['DarwinBoot'],
@@ -81,6 +93,8 @@ def exercise(args, fat, work, mode, command):
     with PyFatFS(str(fat), read_only=True) as volume:
         check_ram = volume.exists(adsp_ram.DEST)
         providers = volume.exists(adsp_ram.PROVIDERS)
+        with volume.openbin(KERNEL) as fp:
+            sparse = fp.read(8) == b'DBRDISK1'
     log = args.out / (mode + '.log')
     err = log.with_suffix('.stderr')
     cmd = command(fat, args.qemu, work / (mode + '.vars'))
@@ -108,6 +122,7 @@ def exercise(args, fat, work, mode, command):
                 data = log.read_bytes() if log.exists() else b''
                 if not mode.startswith('xnu'):
                     require(b'NX769J ADSP ' not in data, 'ADSP media accessed outside the XNU route')
+                    require(b'NX769J sparse kernel' not in data, 'Kernel loaded outside the XNU route')
                 require(b'NX769J ADSP FULL_ADSP' not in data and b'NX769J ADSP start ' not in data,
                         'Vendor execution attempted on the emulator')
                 if keys and keys[0][0] in data:
@@ -115,7 +130,7 @@ def exercise(args, fat, work, mode, command):
                     vm.stdin.flush()
                 ready = start in data and b'PASS NX769J FAT 128 MiB read-only LBA 262143' in data
                 if ready and not keys:
-                    if mode in ('xnu-reject', 'xnu-providers-reject'):
+                    if mode in ('xnu-reject', 'xnu-providers-reject', 'xnu-kernel-reject'):
                         require(b'NX769J ADSP RAM verified' not in data and
                                 b'inputs validated; exiting boot services' not in data,
                                 'Corrupt ADSP archive reached the handoff')
@@ -123,6 +138,9 @@ def exercise(args, fat, work, mode, command):
                         # after an XNU error. Stop at the redisplayed menu.
                         label = b'providers' if mode == 'xnu-providers-reject' else b'RAM'
                         rejection = b'NX769J ADSP ' + label + b' rejected Security Violation'
+                        if mode == 'xnu-kernel-reject':
+                            rejection = b'NX769J sparse kernel rejected Security Violation'
+                            require(b'NX769J sparse kernel verified' not in data, 'Corrupt kernel accepted')
                         if rejection in data:
                             after = data.split(rejection, 1)[1]
                             refused = b'menu: entry 0 returned Security Violation'
@@ -152,6 +170,9 @@ def exercise(args, fat, work, mode, command):
                     if mode == 'edl' and edl:
                         return
                     if mode == 'xnu' and b'inputs validated; exiting boot services' in data:
+                        if sparse:
+                            require(data.count(b'NX769J sparse kernel verified bytes=') == 1,
+                                    'Missing verified kernel expansion')
                         if check_ram:
                             require(data.count(b'NX769J ADSP RAM verified files=60 released=1 submitted=0') == 1,
                                     'DarwinBoot did not verify and disconnect the RAM disk')
@@ -210,25 +231,31 @@ def main():
         with PyFatFS(str(fat), read_only=True) as volume:
             ram = volume.exists(adsp_ram.DEST)
             providers = volume.exists(adsp_ram.PROVIDERS)
+            with volume.openbin(KERNEL) as fp:
+                sparse = fp.read(8) == b'DBRDISK1'
         for present, path, mode in ((ram, adsp_ram.DEST, 'xnu-reject'),
-                                    (providers, adsp_ram.PROVIDERS, 'xnu-providers-reject')):
+                                    (providers, adsp_ram.PROVIDERS, 'xnu-providers-reject'),
+                                    (sparse, KERNEL, 'xnu-kernel-reject')):
             if not present:
                 continue
             with PyFatFS(str(fat)) as volume:
                 with volume.openbin(path, 'r+') as blob:
-                    blob.seek(13)
+                    # Damage extent content rather than the sparse header.
+                    position = volume.getsize(path) - 1 if path == KERNEL else 13
+                    blob.seek(position)
                     value = blob.read(1)[0]
-                    blob.seek(13)
+                    blob.seek(position)
                     blob.write(bytes([value ^ 1]))
             exercise(args, fat, work, mode, command)
             print('PASS QEMU', mode, flush=True)
             with PyFatFS(str(fat)) as volume:
                 with volume.openbin(path, 'r+') as blob:
-                    blob.seek(13)
+                    blob.seek(position)
                     blob.write(bytes([value]))
     require(before == hashlib.sha256(args.boot.read_bytes()).hexdigest(), 'image changed during QEMU')
     (args.out / 'verified.json').write_text(json.dumps(dict(boot_sha256=before, drivers=pins,
         edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE, recovery=args.recovery,
+        sparse_kernel=sparse,
         adsp_ram_sha256=adsp_ram.PACKED_SHA if ram else None,
         providers_sha256=adsp_ram.PROVIDER_SHA if providers else None), indent=2))
 

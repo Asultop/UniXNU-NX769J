@@ -92,6 +92,24 @@ def check_output(tree, dest, audit, bindings):
         # Prove that the move preserved data, permissions, target addresses
         # and the complete pointer authentication fields in the emitted image.
         fixups = native.fixups()
+        slot, handler = symbols['_nx769j_wifi_late'], symbols['_nx769j_wifi_start']
+        require(fixups.get(slot) == (handler, 1, 0, 0, 0) and
+                after.get(placed_address(slot)) == (placed_address(handler), 1, 0, 0, 0),
+                'Missing, redirected or unauthenticated wireless callback')
+        print('Wi-Fi callback', hex(placed_address(slot)), '->', hex(placed_address(handler)))
+        # OSRuntimeInitializeCPP walks __mod_init_func in every native
+        # segment. Require the network classes to be registered exactly once.
+        table = subprocess.check_output(['llvm-nm', linked], text=True)
+        ctor, = (int(row.split()[0], 16) for row in table.splitlines()
+                 if row.endswith(' __GLOBAL__sub_I_WifiNet.cpp'))
+        entry, = (at for at, (target, *_) in fixups.items() if target == ctor)
+        for im, va in ((native, entry), (kernel, placed_address(entry))):
+            section, = (s for s in im.sections if s['name'] == '__mod_init_func'
+                        and s['va'] <= va and va + 8 <= s['va'] + s['size'])
+            require(not (va - section['va']) % 8, 'Misaligned network constructor')
+        require(after[placed_address(entry)] == (placed_address(ctor), *fixups[entry][1:]),
+                'Network class initializer changed in the fileset')
+        print('Network initializer', hex(placed_address(entry)), '->', hex(placed_address(ctor)))
         for name, container, prot in (('__NXWIFI_RO', '__PRELINK_TEXT', 1), ('__NXWIFI_RW', '__DATA', 3)):
             source, = (s for s in native.segments if s['name'] == name)
             placed, = (s for s in kernel.segments if s['name'] == name)
@@ -257,7 +275,10 @@ def main():
     if args.wifi:
         wifi = args.wifi.resolve() / 'libNX769JWifi.a'
         record = json.loads((wifi.parent / 'wifi-archive.json').read_text())
-        require(record['component_objects'] == 125 and len(record['members']) == 128 and
+        board = {'Nx769jWcnPower.o', 'WifiRuntime.o', 'WifiPcieLink.o', 'WifiPlatform.o',
+                 'WifiNet.o', 'WifiWorker.o', 'Sm8650AppsSmmu.o'}
+        require(record['component_objects'] == 125 and len(record['members']) == 125 + len(board) and
+                board <= record['members'].keys() and
                 digest(wifi) == record['archive_sha256'] and
                 record['kernel_sha256'] == digest(WORK / 'adapters/adapters.native'),
                 'Wi-Fi archive was not audited against the camera kernel')

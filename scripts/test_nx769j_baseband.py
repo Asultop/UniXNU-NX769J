@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host validation for the staged NX769J QMI and modem contract."""
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -54,12 +55,67 @@ class BasebandTests(unittest.TestCase):
         output = self.run_host_test('qrtr_qmi', 'redwood_qrtr.c', 'Nx769jBaseband.c')
         self.assertIn('PASS: QRTR v1, QMI DMS transaction', output)
 
+    def test_mpss_smem(self):
+        output = self.run_host_test('mpss_smem', 'Nx769jBaseband.c')
+        self.assertIn('PASS: MPSS SMP2P edge and GLINK IPCRTR observation', output)
+
+    @unittest.skipUnless(os.environ.get('NX769J_FIRMWARE'), 'local NX769J firmware fixtures')
+    def test_mpss_firmware(self):
+        root = Path(os.environ['NX769J_FIRMWARE']).resolve()
+        if os.name == 'nt' and shutil.which('wsl.exe'):
+            # Use the Linux target build host's OpenSSL development files.
+            # The Windows MinGW used for codec tests has no libcrypto.
+            def linux(path):
+                return subprocess.check_output(['wsl.exe', '-e', 'wslpath', '-u', str(path)],
+                                               text=True, timeout=30).strip()
+            subprocess.run(['wsl.exe', '-e', 'env', 'NX769J_FIRMWARE=' + linux(root),
+                            'python3', '-B', linux(Path(__file__).resolve()),
+                            'BasebandTests.test_mpss_firmware'], check=True, timeout=300)
+            return
+        cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('C compiler required')
+        stock = root / 'Official/9008/modem.img'
+        hyper = root / 'HyperOS4/Firmware/Firmware/modem.img'
+        # Independently reconstructed using pyfatfs and the ELF32 PT_LOADs.
+        cases = [
+            ([stock, hyper], (1, 49, 151953861, 83165775),
+             '2aa7271c8690b904a03de2553ab6e4ccabed33db99c630e5a7bb138c8d32670e'),
+            ([hyper], (2, 49, 152241614, 83185222),
+             '386d64b4adf66d835895bef59d0a1d60d240c720b74a67b689c7a300916f1007'),
+        ]
+        with TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'mpss_firmware'
+            subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I.', '-Iinclude',
+                            'tests/mpss_firmware.c', 'Nx769jBaseband.c', '../battery/adsp/FatVolume.c',
+                            '-lcrypto', '-o', exe], cwd=BASEBAND, check=True, timeout=30)
+            for inputs, expected, digest in cases:
+                with self.subTest(family=expected[0]):
+                    fields = subprocess.check_output([exe, *inputs], text=True, timeout=120).split()
+                    self.assertEqual(tuple(map(int, fields[:4])), expected)
+                    self.assertLessEqual(int(fields[4]), 10000)
+                    self.assertEqual(fields[5], digest)
+
     def test_stock_modem_contract(self):
         dtb = ROOT / 'out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb'
         if not dtb.is_file():
             self.skipTest('saved NX769J vendor DTB is not present')
         nodes = connectivity.tree(dtb.read_bytes())
         connectivity.check_modem(nodes)
+        hd = connectivity.Handoff(nodes)
+        slave = connectivity.SMP + '/slave-kernel'
+        hd.expect(slave, 'qcom,entry-name', b'slave-kernel\0')
+        hd.expect(connectivity.MSS, 'interrupt-names',
+                  b'wdog\0fatal\0handover\0ready\0stop-ack\0shutdown-ack\0')
+        links = nodes[connectivity.MSS]['interrupts-extended']
+        self.assertEqual(links[16:], b''.join(hd.ref(slave) + connectivity.cells(bit, 0)
+                                               for bit in (0, 2, 1, 3, 7)))
+        for name, start, size in [('ipa_fw', 0x9b080000, 0x10000), ('ipa_gsi', 0x9b090000, 0xa000)]:
+            node = f'/reserved-memory/{name}_region@{start:x}'
+            hd.expect(node, 'reg', connectivity.cells(0, start, 0, size))
+            hd.expect(node, 'no-map', b'')
+        hd.expect(connectivity.IPA, 'firmware-names', b'ipa_fws\0')
+        hd.expect(connectivity.IPA, 'memory-regions', hd.ref('/reserved-memory/ipa_gsi_region@9b090000'))
 
     def test_portable_qmi_boundary(self):
         source = (ROOT / 'package/baseband/redwood_qmi.c').read_text(encoding='utf8')

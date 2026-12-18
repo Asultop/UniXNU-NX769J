@@ -8,6 +8,79 @@ import unittest
 from nx769j_cdc_boot import ObserverText
 
 
+class CdcProgressTests(unittest.TestCase):
+    bound = 'NX769J BATT PIL bound gen=7 version=1'
+
+    @staticmethod
+    def sample(n, ms, uah, ua=4500000, external=1, status=1, charging=1):
+        return (f'NX769J BATT adsp: sample={n} ms={ms} pct=35 uV=7850000 uA={ua} uAh={uah} '
+                f'external={external} status={status} charging={charging}')
+
+    def replay(self, rows):
+        messages = []
+        stream = ObserverText(messages.append)
+        raw = ''.join(f'[   36.312189]: {s}\r\n{s}\n' for s in rows).encode()
+        self.assertEqual(b''.join(stream.console(raw[i:i+19]) for i in range(0, len(raw), 19)), raw)
+        return stream.progress, messages
+
+    def test_net_counter_uses_one_generation_and_retains_signed_delta(self):
+        rows = [self.bound, 'NX769J BATT PIL launch valid=1 started=1',
+                self.sample(1, 2000, 800000), self.sample(2, 7000, 801000),
+                self.sample(3, 12000, 802000), self.sample(15, 72000, 799500)]
+        progress, messages = self.replay(rows + rows[2:4])
+        self.assertEqual(messages, ['XNU: ' + row + suffix for row, suffix in zip(rows, (
+            '', '', '', ' net_uAh=+1000 since_sample=1', ' net_uAh=+2000 since_sample=1',
+            ' net_uAh=-500 since_sample=1'))])
+        self.assertIsNone(progress.supply_min)
+
+    def test_no_net_counter_across_discontinuity(self):
+        for gap in ('NX769J BATT PIL bound gen=8 version=1', 'NX769J BATT adsp start gen=7',
+                    'NX769J BATT PIL retired gen=7 reason=link', 'NX769J BATT PIL incomplete cycles=1',
+                    'NX769J BATT PIL launch unavailable state=0 vacant=1', 'NX769J BATT adsp reset reason=link',
+                    'NX769J BATT adsp: sample=broken', self.sample(1, 2000, 900001)):
+            with self.subTest(gap=gap):
+                _, messages = self.replay([self.bound, self.sample(1, 2000, 900000), gap,
+                                           self.sample(2, 7000, 902000)])
+                self.assertNotIn('net_uAh', ''.join(messages))
+        for bad in ({'ua': -1}, {'ua': 0}, {'ua': 20000001}, {'external': 0}, {'status': 2}, {'charging': 0}):
+            with self.subTest(bad=bad):
+                _, messages = self.replay([self.bound, self.sample(1, 2000, 1000),
+                                           self.sample(2, 4000, 2000, **bad), self.sample(3, 6000, 3000)])
+                self.assertNotIn('net_uAh', ''.join(messages))
+
+    def test_only_forward_samples_and_times_in_a_known_generation(self):
+        first = self.sample(1, 2000, 1000)
+        for rows in ([first, self.sample(2, 4000, 2000)], [self.bound, first, self.sample(1, 4000, 2000)],
+                     [self.bound, first, self.sample(2, 2000, 2000)], [self.bound, first, self.sample(2, 1000, 2000)],
+                     [self.bound, first, self.sample(3, 6000, 3000)]):
+            with self.subTest(rows=rows):
+                _, messages = self.replay(rows)
+                self.assertEqual(messages, ['XNU: ' + row for row in rows])
+
+    def test_console_gap_loses_generation_even_in_one_read(self):
+        raw = (self.bound + '\n' + self.sample(1, 2000, 1000) + '\n' + self.sample(2, 4000, 2000) +
+               '\n\r\nNX769J EARLY dropped=0x100\r\n' + self.sample(3, 6000, 3000) + '\n').encode()
+        for size in (1, 13, len(raw)):
+            messages = []
+            stream = ObserverText(messages.append)
+            result = b''.join(stream.console(raw[i:i+size]) for i in range(0, len(raw), size))
+            self.assertEqual(result, raw.replace(b'\r\nNX769J EARLY dropped=0x100\r\n', b'\n'))
+            self.assertEqual(sum('net_uAh=' in message for message in messages), 1)
+            self.assertNotIn('net_uAh=', messages[-1])
+
+    def test_distinct_worker_rows_and_bounded_history(self):
+        rows = ['NX769J WIFI worker files=4 error=0 result=1 stage=ready',
+                'NX769J WIFI worker station=1 attach=0', 'NX769J WIFI worker exit=2 attach=1 error=0']
+        _, messages = self.replay(rows)
+        self.assertEqual(messages, ['XNU: ' + row for row in rows])
+        samples = [self.sample(i * 15, i * 60000, 1000 + i) for i in range(1, 100)]
+        workers = [f'NX769J WIFI worker create={i}' for i in range(100)]
+        progress, messages = self.replay([self.bound, *samples, *workers])
+        self.assertEqual(len(messages), 200)
+        self.assertLessEqual(len(progress.events), 1 + 64 + 16)
+        self.assertIn('net_uAh=+98 since_sample=15', messages[99])
+
+
 class QbgTests(unittest.TestCase):
     def test_fan_lpg(self):
         self.compile_reader('FanLpg')

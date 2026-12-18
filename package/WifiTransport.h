@@ -21,6 +21,7 @@ struct Resources {
     uint32_t doorbellIova, firstEvent;
     int irqBase;
     Blob amss, m3, board, regdb;
+    bool polling = false; // MSI writes terminate in a private page instead of the ITS.
 };
 
 // nw_abi has no context parameter. Bind once per boot, before starting the
@@ -62,10 +63,11 @@ inline bool valid(const Resources &r) {
         !separate(r.arena, r.arenaBytes, r.bar, r.barBytes) ||
         r.irqBase <= 0 || r.irqBase > INT32_MAX - 31 || (r.firstEvent & 31) || r.firstEvent > 0xffe0 ||
         // The last 64 KiB of the geometry are Kiwi's smmu_iova_ipa.
-        // Require an exclusive page from the CNSS DMA pool for the ITS.
+        // Require an exclusive page from the CNSS DMA pool for MSI.
+        (r.polling && (r.firstEvent || r.irqBase != 1000 || (r.doorbellIova & (msi_bytes - 1)))) ||
         (r.doorbellIova & 3) || !contains(dma_base, dma_bytes, r.doorbellIova, 4))
         return false;
-    // The ITS owner supplies the translated address. Never place its page
+    // The link owner supplies the translated address. Never place its page
     // in the packet allocator, even if it falls within the DMA address pool.
     const uint32_t page = r.doorbellIova & ~(msi_bytes - 1);
     if (page < r.arenaIova + r.arenaBytes && page + msi_bytes > r.arenaIova) return false;

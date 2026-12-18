@@ -5,7 +5,8 @@
 namespace nx_wifi {
 // One worker owns WLAN for the boot. The link owner must train PCIe0 after
 // the WCN vote, pin the BAR, the SID 0x1401 uncached DMA arena and the
-// disjoint ITS page, install all 32 routes and supply verified firmware.
+// disjoint MSI page, install all 32 routes or select the private polling
+// sink, and supply verified firmware.
 // On any failure (also partial acquire), release must quiesce the endpoint
 // and drain IRQs before reclaiming resources. False pins the WCN vote.
 // Open the native control endpoint before cfg80211 startup. Close must drain

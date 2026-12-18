@@ -105,7 +105,7 @@ class WifiTests(unittest.TestCase):
                             '-I', tmp, '-I', driver / 'include', *flags, rpmh,
                             package / 'Nx769jWcnPower.cpp', package / 'WifiRuntime.cpp',
                             package / 'tests/WifiRuntime.cpp', '-o', runtime], check=True)
-            for scenario in ('normal', 'link', 'bhi', 'no-rom', 'rddm', 'memory', 'control',
+            for scenario in ('normal', 'poll', 'poll-alias', 'link', 'bhi', 'no-rom', 'rddm', 'memory', 'control',
                              'master', 'driver', 'msi', 'msi32', 'masked32', 'sync', 'double-free', 'timeout',
                              'stuck', 'release'):
                 with self.subTest(scenario=scenario):

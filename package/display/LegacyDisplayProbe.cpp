@@ -28,6 +28,7 @@ int nx769j_keystore_publish(void);
 void nx769j_keys_start(void);
 // The camera archive provides the callback only in the USB-capable link.
 __attribute__((weak)) void (*nx769j_camera_late)(void) = nullptr;
+__attribute__((weak)) void (*nx769j_wifi_late)(void) = nullptr;
 void nx769j_wifi_survey(void) __attribute__((weak));
 bool nx769j_dpu_qualify_probe(void);
 bool nx769j_panel_refresh_start(void);
@@ -181,6 +182,7 @@ void native_legacy_display_late_probe(void) {
     nx769j_keys_start();
     if (nx769j_camera_late) nx769j_camera_late();
     if (nx769j_wifi_survey) nx769j_wifi_survey();
+    if (nx769j_wifi_late) nx769j_wifi_late();
     printf("NX769J GOP graphics=0x%x pending=%d\n", (unsigned)native_mobile_graphics_load_status, pending != nullptr);
     if (!pending) return;
     IOService *display = pending;

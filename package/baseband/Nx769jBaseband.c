@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "Nx769jBaseband.h"
+#include "Nx769jMpss.h"
+#include "../battery/adsp/HoujiSmemSurvey.h"
 #include <stddef.h>
+#include <string.h>
 #include <sys/redwood_qrtr_router.h>
 
 _Static_assert(NX769J_BASEBAND_MAX_QMI_PACKET == REDWOOD_QRTR_MAX_PAYLOAD,
@@ -129,4 +131,260 @@ nx769j_baseband_contract_valid(const struct nx769j_baseband_contract *c)
         c->ipa_fw.base + c->ipa_fw.size == c->ipa_gsi_fw.base &&
         c->dsm1.base + c->dsm1.size == c->dsm2.base &&
         c->dsm2.base + c->dsm2.size == c->mpss.base;
+}
+
+// NX769J FAT16 split files. The relocatable IPA image uses offsets from zero.
+// The two MPSS images already use their vendor reservation bases.
+struct image_spec {
+    const char *path;
+    uint32_t size, count;
+    const char *sha384[2];
+};
+
+static const struct image_spec images[NxMpssCount] = {
+    {"image/ipa_fws.mdt", 4204, 5, {
+        "e7d26859c7e7c0d40f4a84ef078e8a83755be2d339b670e04f57969499f5ddc63587eb4de29f41c9fdf454dcc6af6c35",
+        "f064abfa684cccf67ef50d6539e5b5cc1bdba9c10f58379ca9bd51978344fb413bc7a7b7863ab663175a29e8f9c8a3d1"}},
+    {"image/modem_dtb.mdt", 4620, 3, {
+        "93535312c7012caa15d36a6d2a047dd9ed9c198f0626bc3d301315d949ac94d2e655847989d79fb29bab1699415ee663",
+        "91c7bb13a6934384810400119580ce5f47a757f3ef103a6d4a9ec221a228a7a2dbc37d11b825057854d11fb5c00c4586"}},
+    {"image/modem.mdt", 8140, 47, {
+        "d5cb15a0bb3c22f0c7c87c8efaca2177790cf555e9b6eb65cdb05a0b106bb1f907a1513253aa83eed5ecf1df2dca9f25",
+        "93850154451109542f5b7cb3a4c433a05221791915be1b1f312910fb34841429c297864c65c3f8e383715208059df9d2"}},
+};
+
+static uint32_t
+word(const uint8_t *p)
+{
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static bool
+pinned(const uint8_t digest[48], const char *hex)
+{
+    const char digits[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 48; i++) {
+        if (digits[digest[i] >> 4] != hex[i * 2] || digits[digest[i] & 15] != hex[i * 2 + 1])
+            return false;
+    }
+    return true;
+}
+
+static enum nx769j_mpss_result
+read_piece(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspace *w,
+    const char *path, uint8_t *dst, uint32_t bytes)
+{
+    FatFile file = {0};
+    int rc = s->open(s->fat, path, &file);
+    if (!bytes) return rc == FatNotFound ? NxMpssOk : NxMpssDirectory;
+    if (rc || file.directory || file.size != bytes) return NxMpssDirectory;
+    while (file.size) {
+        size_t used = 0;
+        uint32_t before = file.size;
+        if (++w->runs > 10000 || s->read_run(s->fat, &file, w->run, sizeof(w->run), &used) ||
+            !used || used > sizeof(w->run) || used > before || before - used != file.size)
+            return NxMpssRead;
+        if (dst) {
+            memcpy(dst, w->run, used);
+            dst += used;
+        } else if (used != bytes) {
+            return NxMpssRead; // Header and hash copies must each fit a single run.
+        }
+    }
+    return NxMpssOk;
+}
+
+static enum nx769j_mpss_result
+stage_image(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspace *w,
+    uint8_t *memory, struct nx769j_baseband_region region)
+{
+    const struct image_spec *spec = &images[w->image];
+    const uint8_t *mdt = w->mdt[w->image];
+    uint32_t prefix = 52 + spec->count * 32;
+    const uint8_t *tail = mdt + prefix;
+    uint32_t origin = w->image == NxMpssIpa ? 0 : (uint32_t)region.base;
+    uint64_t last = origin;
+    uint8_t digest[48];
+    if (memcmp(mdt, "\177ELF\1\1\1", 7) || word(mdt + 28) != 52 ||
+        word(mdt + 40) != (52 | 32u << 16) || (word(mdt + 44) & 0xffff) != spec->count ||
+        word(tail + 4) != 7 || word(tail + 20) != spec->count * 48 ||
+        prefix + 0x120 + spec->count * 48 > spec->size) return NxMpssFormat;
+
+    char name[sizeof("image/modem_dtb.b00")];
+    size_t n = strlen(spec->path);
+    memcpy(name, spec->path, n + 1);
+    name[n - 3] = 'b';
+    for (w->program = 0; w->program < spec->count; w->program++) {
+        uint32_t i = w->program;
+        const uint8_t *p = mdt + 52 + i * 32;
+        uint32_t kind = word(p), address = word(p + 12), bytes = word(p + 16);
+        uint32_t size = word(p + 20), flags = word(p + 24);
+        const uint8_t *expected = tail + 0x120 + i * 48;
+        const bool terminal = i == spec->count - 1;
+        uint8_t *dst = NULL;
+        name[n - 2] = (char)('0' + i / 10);
+        name[n - 1] = (char)('0' + i % 10);
+        if (!i || terminal) {
+            if (kind || bytes != (terminal ? spec->size - prefix : prefix) ||
+                flags != (terminal ? 0x02000000u : 0x07000000u)) return NxMpssFormat;
+        } else {
+            if (kind != 1 || !(flags & 0x08000000u) || !size || bytes > size ||
+                address < last || (i == 1 && address != origin) ||
+                (uint64_t)address + size > origin + region.size) return NxMpssLayout;
+            last = (uint64_t)address + size;
+            dst = memory + (region.base - nx769j_baseband_sm8650.mpss.base) + (address - origin);
+            w->loads++;
+            w->copied += bytes;
+            w->bss += size - bytes;
+        }
+        enum nx769j_mpss_result rc = read_piece(s, w, name, dst, bytes);
+        if (rc) return rc;
+        if (!dst && memcmp(w->run, terminal ? tail : mdt, bytes)) return NxMpssMetadata;
+        if (terminal || !bytes) {
+            static const uint8_t empty[48] = {0};
+            if (memcmp(expected, empty, sizeof(empty))) return NxMpssFormat;
+        } else if (!s->sha384(dst ? dst : w->run, bytes, digest) ||
+                   memcmp(digest, expected, sizeof(digest))) return NxMpssDigest;
+    }
+    return NxMpssOk;
+}
+
+enum nx769j_mpss_result
+nx769j_mpss_stage(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspace *w,
+    uint8_t *memory, size_t capacity)
+{
+    const struct nx769j_baseband_contract *c = &nx769j_baseband_sm8650;
+    // Android's IPA memory-regions phandle selects ipa_gsi_region, leaving
+    // the adjacent ipa_fw_region untouched by any PT_LOAD.
+    const struct nx769j_baseband_region regions[] = {c->ipa_gsi_fw, c->modem_dtb, c->mpss};
+    if (!w) return NxMpssInput;
+    memset(w, 0, sizeof(*w));
+    if (!s || !s->fat || s->fat->fat32 || s->fat->cluster_bytes != 16384 ||
+        s->fat->sector_bytes != 4096 || !s->open || !s->read_run || !s->sha384 ||
+        !memory || capacity != NX769J_MPSS_STAGE_BYTES || !nx769j_baseband_contract_valid(c) ||
+        c->ipa_gsi_fw.base + c->ipa_gsi_fw.size - c->mpss.base != capacity) return NxMpssInput;
+
+    // Pin the complete MDT set before modifying private staging memory.
+    uint32_t family = 3;
+    for (w->image = 0; w->image < NxMpssCount; w->image++) {
+        const struct image_spec *spec = &images[w->image];
+        uint8_t *mdt = w->mdt[w->image], digest[48];
+        enum nx769j_mpss_result rc = read_piece(s, w, spec->path, mdt, spec->size);
+        if (rc) return rc;
+        if (!s->sha384(mdt, spec->size, digest)) return NxMpssDigest;
+        family &= (pinned(digest, spec->sha384[0]) ? 1u : 0u) |
+                  (pinned(digest, spec->sha384[1]) ? 2u : 0u);
+        if (!family) return NxMpssFamily;
+        w->mdt_bytes[w->image] = spec->size;
+    }
+    // Includes pure BSS segments, end padding and gaps between PT_LOADs.
+    memset(memory, 0, capacity);
+    for (w->image = 0; w->image < NxMpssCount; w->image++) {
+        enum nx769j_mpss_result rc = stage_image(s, w, memory, regions[w->image]);
+        if (rc) {
+            memset(memory, 0, capacity);
+            return rc;
+        }
+    }
+    w->family = family;
+    return NxMpssOk;
+}
+
+// AP (0) and MPSS (1) have their own partition. The ADSP uses the same
+// GLINK item IDs in a different partition and must never satisfy this probe.
+static bool
+slave_state(HoujiSmemReader *r, const HoujiSmemPart *p, struct nx769j_mpss_sample *s)
+{
+    uint32_t size, magic, pids, counts;
+    if (houji_smem_item_ro(r, p, 435, &s->input, &size) || size < 340 ||
+        !houji_smem_read(r, s->input, &magic) || magic != 0x504d5324 ||
+        !houji_smem_read(r, s->input + 4, &s->features) || (s->features & 255) != 1 ||
+        !houji_smem_read(r, s->input + 8, &pids) || pids != 1 ||
+        !houji_smem_read(r, s->input + 12, &counts) ||
+        !houji_smem_read(r, s->input + 16, &s->flags)) return false;
+    uint32_t used = counts >> 16, total = counts & 0xffff;
+    if (total > 16 || used > total) return false;
+    s->partition = p->offset;
+    bool found = false;
+    for (unsigned i = 0; i < used; ++i) {
+        uint32_t entry = s->input + 20 + i * 20;
+        uint32_t name[4];
+        for (unsigned j = 0; j < 4; j++)
+            if (!houji_smem_read(r, entry + 4 * j, &name[j])) return false;
+        if (memcmp(name, "slave-kernel", sizeof("slave-kernel"))) continue;
+        if (found || !houji_smem_read(r, entry + 16, &s->slave)) return false;
+        s->slot = i;
+        found = true;
+    }
+    return found;
+}
+
+static bool
+fifo_pending(uint32_t size, uint32_t tail, uint32_t head, uint32_t *pending)
+{
+    if (size < 32 || ((size | tail | head) & 7) || tail >= size || head >= size) return false;
+    *pending = head >= tail ? head - tail : size - tail + head;
+    return true;
+}
+
+static bool
+observe_glink(HoujiSmemReader *r, const HoujiSmemPart *p, struct nx769j_mpss_sample *s)
+{
+    uint32_t desc, bytes, tx, tx_size, rx, rx_size, cursors[4];
+    int rc = houji_smem_item_ro(r, p, 478, &desc, &bytes);
+    if (rc == HoujiSmemMissing) return true;
+    if (rc || bytes != 32) return false;
+    rc = houji_smem_item_ro(r, p, 479, &tx, &tx_size);
+    if (rc == HoujiSmemMissing) return true;
+    if (rc) return false;
+    rc = houji_smem_item_ro(r, p, 480, &rx, &rx_size);
+    if (rc == HoujiSmemMissing) return true;
+    if (rc) return false;
+    for (unsigned i = 0; i < 4; i++)
+        if (!houji_smem_read(r, desc + 4 * i, &cursors[i])) return false;
+    if (!fifo_pending(tx_size, cursors[0], cursors[1], &s->tx_pending) ||
+        !fifo_pending(rx_size, cursors[2], cursors[3], &s->rx_pending)) return false;
+    if (s->rx_pending >= 16) {
+        uint32_t at = cursors[2], cmd, len;
+        if (!houji_smem_read(r, rx + at, &cmd) || !houji_smem_read(r, rx + at + 4, &len))
+            return false;
+        if ((cmd & 0xffff) == 2 && (len & 0xffff) == sizeof("IPCRTR")) {
+            uint32_t name[2];
+            at = (at + 8) % rx_size;
+            if (!houji_smem_read(r, rx + at, &name[0]) ||
+                !houji_smem_read(r, rx + at + 4, &name[1])) return false;
+            s->ipcrtr_open_pending = !memcmp(name, "IPCRTR", sizeof("IPCRTR"));
+        }
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t again;
+        if (!houji_smem_read(r, desc + i * 4, &again) || cursors[i] != again) return false;
+    }
+    s->rings_valid = true;
+    return true;
+}
+
+bool
+nx769j_mpss_observe(nx769j_smem_read32 read, void *context, struct nx769j_mpss_sample *state)
+{
+    if (!state) return false;
+    struct nx769j_mpss_sample old = *state, sample = {0}, again = {0};
+    *state = sample;
+    HoujiSmemReader r = {.read = read, .context = context,
+        .size = (uint32_t)nx769j_baseband_sm8650.smem.size, .limit = 16384};
+    HoujiSmemPart part;
+    if (houji_smem_partition_ro(&r, 0, 1, &part) || !slave_state(&r, &part, &sample) ||
+        !observe_glink(&r, &part, &sample) || !slave_state(&r, &part, &again) ||
+        houji_smem_same_header(&r, &part) || again.input != sample.input ||
+        again.slot != sample.slot || again.flags != sample.flags ||
+        again.features != sample.features || again.slave != sample.slave) return false;
+
+    // Android names the slave IRQs fatal, ready, handover, stop-ack and
+    // shutdown-ack at bits 0, 1, 2, 3 and 7. A high first sample is undated.
+    const uint32_t ready = 2, mask = 1 | ready | 8 | 128;
+    sample.ready_edge = old.partition == sample.partition && old.input == sample.input &&
+        old.slot == sample.slot && old.features == sample.features && old.flags == sample.flags &&
+        !(old.slave & mask) && (sample.slave & mask) == ready;
+    *state = sample;
+    return true;
 }

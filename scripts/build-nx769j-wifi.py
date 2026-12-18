@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from nx769j_network_port import SOURCE_PINS
+from nx769j_wifi_payload import firmware_header
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPE = ROOT / '3rds/UniXNU-sheng/scripts/build-ath12k-wifi.py'
@@ -50,6 +51,7 @@ def prepare(work, deps, dtb):
     tools = runpy.run_path(str(ROOT / 'scripts/prepare-nx769j-wifi-inputs.py'))
     profile, header = tools['build'](dtb)
     (work / 'Nx769jWifiProfile.inc').write_text(header)
+    (work / 'Nx769jWifiFiles.inc').write_text(firmware_header())
     staged = tools['stage_pci'](work)
     shutil.copyfile(staged, module / 'src/nw_pci.c')
     return module, profile
@@ -86,7 +88,7 @@ def compile_board(tree, work, module):
     helper = runpy.run_path(str(ROOT / 'scripts/build-nx769j-battery.py'))
     command = helper['compile_command']
     objects = []
-    for name in ('Nx769jWcnPower', 'WifiRuntime', 'WifiPcieLink'):
+    for name in ('Nx769jWcnPower', 'WifiRuntime', 'WifiPcieLink', 'WifiPlatform', 'WifiNet', 'WifiWorker'):
         source = ROOT / 'package' / (name + '.cpp')
         obj = work / (name + '.o')
         args = command(record, obj, source, tree) + ['-I', module / 'include', '-I', work,
@@ -94,6 +96,12 @@ def compile_board(tree, work, module):
                                                    f'-fmacro-prefix-map={work}=NX769J-WCN']
         subprocess.run(args, check=True, cwd=record['directory'])
         objects.append(obj)
+    c = runpy.run_path(str(ROOT / 'scripts/build-nx769j-camera.py'))
+    record = json.loads((tree / c['RECIPES'] / 'bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
+    source = ROOT / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform/Sm8650AppsSmmu.c'
+    obj = work / 'Sm8650AppsSmmu.o'
+    subprocess.run(c['compile_command'](record, source, obj, []), check=True, cwd=record['directory'])
+    objects.append(obj)
     return objects
 
 
@@ -139,7 +147,11 @@ def main():
     exported, _ = symbols([native])
     pending = imports - names.keys()
     require(not (pending - exported.keys()), f'Undefined board imports {sorted(pending - exported.keys())}')
-    require(not names.keys() & exported.keys() and max(names.values()) == 1, 'Duplicate definition')
+    weak = '_nx769j_wifi_late'
+    duplicates = names.keys() & exported.keys()
+    table = subprocess.check_output(['llvm-nm', '-m', native], text=True)
+    require(duplicates == {weak} and any(line.endswith('weak external ' + weak) for line in table.splitlines())
+            and max(names.values()) == 1, f'Unexpected duplicate definition {sorted(duplicates)}')
     archive = out / 'libNX769JWifi.a'
     subprocess.run(['llvm-ar', 'rcs', archive, *objects], check=True)
     members = subprocess.check_output(['llvm-ar', 't', archive], text=True).splitlines()
