@@ -14,6 +14,76 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(MODULE)
 REFERENCE = ROOT / "out/ufs-r20/r22/NativeLegacyDisplay.cpp"
 
+FENCE_MODEL = r"""
+#include <cassert>
+#include <cstdint>
+struct OriginalLegacySwapRequest {};
+struct DirectSlot { uint64_t physical, midPhysical, lastPhysical; };
+struct Timer {
+    unsigned polls = 0;
+    void setTimeoutUS(unsigned us) { assert(us == 200); ++polls; }
+    void cancelTimeout() {}
+};
+static uint32_t state, issued, done, native_legacy_direct[14];
+static uint64_t ticks = 1, native_legacy_last_display_wait, native_legacy_e1_stats[16];
+static uint64_t mach_absolute_time() { return ticks; }
+static void absolutetime_to_nanoseconds(uint64_t delta, uint64_t *ns) { *ns = delta; }
+static auto provider = +[](uint32_t *submitted, uint32_t *retired, uint32_t *detail) {
+    detail[2] = state;
+    if (state != 2) return false;
+    *submitted = issued;
+    *retired = done;
+    return true;
+};
+#define native_adreno_fences_detail (*provider)
+static bool (*legacy)(uint32_t *, uint32_t *);
+#define native_adreno_fences (*legacy)
+static bool (*surface)(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *);
+#define native_adreno_surface_fence (*surface)
+static void (*arm)(uint32_t, uint32_t, uint32_t, bool);
+#define native_adreno_arm_display_watch (*arm)
+enum { GpuTraceDisplayFence, kIOReturnNotReady };
+struct Display {
+    Timer timer, *fenceTimer = &timer;
+    bool directOn = false, fenceWakeSource = false, transferred = false;
+    uint32_t lastFenceWaitUs = 0, reads = 0, refused = 0;
+    void disarmFenceWatch() {}
+    uint64_t nowUs() { return ticks / 1000; }
+    int traceId(const OriginalLegacySwapRequest *) { return 0; }
+    void gpuTraceEvent(...) {}
+    void stat(unsigned) {}
+    void note(...) {}
+    void native_legacy_transfer_observed(...) { ++refused; }
+#include "fence.inc"
+    void present(const OriginalLegacySwapRequest *request) {
+        transferred = false;
+#include "guard.inc"
+        ++reads;
+    }
+};
+int main() {
+    Display d{};
+    OriginalLegacySwapRequest a, b;
+    d.present(&a); // No GPU published.
+    assert(d.reads == 1 && !d.fenceFor && !d.timer.polls);
+    state = 1; d.present(&a); // Busy lock.
+    assert(d.reads == 1 && d.transferred && !d.fenceCaptured);
+    state = 2; issued = 42; done = 41; d.present(&a);
+    assert(d.reads == 1 && d.fenceTarget == 42 && d.timer.polls == 2);
+    state = 0; d.present(&a); // Lost status cannot clear an existing wait.
+    assert(d.reads == 1 && d.fenceCaptured);
+    state = 3; ticks += 250000000; d.present(&a);
+    assert(d.reads == 1 && !d.transferred && d.refused == 1 && d.timer.polls == 3);
+    state = 2; issued = 48; done = 42; d.present(&a);
+    assert(d.reads == 2 && !d.fenceFor); // Target stays at the original 42.
+    d.fenceTimer = nullptr;
+    d.present(&b);
+    assert(d.reads == 2 && d.refused == 2 && !d.transferred);
+    done = issued; d.present(&b);
+    assert(d.reads == 3);
+}
+"""
+
 
 class LegacyDirectTests(unittest.TestCase):
     def test_pinned_reference_is_patched_once(self):
@@ -44,6 +114,37 @@ class LegacyDirectTests(unittest.TestCase):
         self.assertIn("const bool useE1Query=false;", patched)
         self.assertNotIn('PE_parse_boot_argn("vsync",', patched)
         self.assertIn("!&nx769j_display_dpu_map", patched)
+        self.assertNotIn("nx769j_compositor_submits", patched)
+        self.assertLess(patched.index("loop->addEventSource(fenceTimer)"), patched.index("if(mode<2"))
+        self.assertEqual(patched.count("loop->addEventSource(fenceTimer)"), 1)
+        self.assertEqual(patched.count("gpuWrote(request,"), 1)
+        head = patched[patched.index("    void kickOnce()"):]
+        self.assertLess(head.index("gpuWrote(request,"), head.index("descriptor->readBytes("))
+
+    def test_gop_fence_wait(self):
+        compiler = shutil.which("clang++") or shutil.which("g++")
+        if not compiler or not REFERENCE.is_file():
+            self.skipTest("C++ compiler and pinned GopFramebuffer source required")
+        text = MODULE.patch(REFERENCE.read_text(encoding="utf-8"))
+
+        def part(start, end):
+            at = text.index(start)
+            return text[at:text.index(end, at)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fence = part("    struct E1Snapshot {", "    const OriginalLegacySwapRequest *stagedRequest")
+            fence += part("    bool traceGpuComplete=false;", "    static void fenceFired(")
+            (root / "fence.inc").write_text(fence, encoding="utf-8")
+            guard = part("        if(!gpuWrote(request,", "        noteSurface(surface,memory);")
+            (root / "guard.inc").write_text(guard, encoding="utf-8")
+            source = root / "main.cpp"
+            info = part("struct NativeAdrenoSurfaceFenceInfo {", 'extern "C" bool native_adreno_fences(')
+            source.write_text("#include <cstdint>\n" + info + FENCE_MODEL, encoding="utf-8")
+            exe = root / "fence.exe"
+            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            str(source), "-o", str(exe)], check=True, timeout=120)
+            subprocess.run([str(exe)], check=True, timeout=15)
 
     def test_live_slot_is_never_recycled(self):
         compiler = shutil.which("clang++") or shutil.which("g++")

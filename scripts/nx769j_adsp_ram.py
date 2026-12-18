@@ -1,0 +1,113 @@
+"""Build a deterministic read-only ADSP FAT16 from the NX769J HyperOS4 release."""
+import argparse
+import hashlib
+import lzma
+from pathlib import Path
+import re
+import struct
+
+from nx769j_adsp import check_service, check_split, require
+
+MODEM = 'a3f18b690502a04df075116c495524714e40ea2dd3dbf74b725020d5783c149a'
+DEST = '/EFI/UniXNU/Payloads/adsp.lzm'
+SIZE = 24 << 20
+SECTOR = 512
+CLUSTER = 2048
+FAT_SECTORS = 48
+ROOT_SECTOR = 1 + 2 * FAT_SECTORS
+FIRST = (ROOT_SECTOR + 32) * SECTOR
+RAW_SHA = 'e49ffb5c4dc1ea14246ab066ebf55378dc2b625e4968ad3033203610a547fc0b'
+PACKED_SHA = 'b75bc8cc09e79bfcd84cd2e9beb80f4916f54df450fd7ecbc35c3486b32fb52e'
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_release(modem):
+    from pyfatfs.PyFatFS import PyFatFS
+
+    with modem.open('rb') as stream:
+        require(hashlib.file_digest(stream, 'sha256').hexdigest() == MODEM, 'Wrong modem firmware')
+    with PyFatFS(str(modem), read_only=True) as fs:
+        check_service(fs.readbytes('/image/battmgr.jsn'))
+        files = {}
+        for name in sorted(fs.listdir('/image')):
+            if re.fullmatch(r'adsp(_dtb)?\.(mdt|b\d\d)', name, re.I):
+                require(name.lower() not in files, 'Duplicate ADSP file')
+                files[name.lower()] = fs.readbytes('/image/' + name)
+    used = set()
+
+    def read(name, limit):
+        require(name in files and len(files[name]) <= limit, 'Missing or oversized ' + name)
+        used.add(name)
+        return files[name]
+
+    for stem in ('adsp_dtb', 'adsp'):
+        check_split(stem, read)
+    require(len(used) == 60 and used == files.keys(), 'Unexpected ADSP file set')
+    return files
+
+
+def directory_entry(image, offset, name, attr, cluster, length):
+    # Fixed 1980-01-01 date, no long-name aliases or per-machine timestamps.
+    struct.pack_into('<11sB10xHHHI', image, offset, name, attr, 0, 33, cluster, length)
+
+
+def make_volume(files):
+    image = bytearray(SIZE)
+    struct.pack_into('<3s8sHBHBHHBHHHII', image, 0, b'\xeb\x3c\x90', b'NX769J  ', SECTOR,
+                     CLUSTER // SECTOR, 1, 2, 512, SIZE // SECTOR, 0xf8, FAT_SECTORS, 32, 64, 0, 0)
+    struct.pack_into('<BBBI11s8s', image, 36, 0x80, 0, 0x29, 0x769ad501, b'NXADSP     ', b'FAT16   ')
+    image[510:512] = b'\x55\xaa'
+    table = bytearray(FAT_SECTORS * SECTOR)
+    struct.pack_into('<HHH', table, 0, 0xfff8, 0xffff, 0xffff)
+    directory_entry(image, ROOT_SECTOR * SECTOR, b'IMAGE      ', 0x10, 2, 0)
+    directory_entry(image, FIRST, b'.          ', 0x10, 2, 0)
+    directory_entry(image, FIRST + 32, b'..         ', 0x10, 0, 0)
+    next_cluster = 3
+    for i, (name, data) in enumerate(sorted(files.items()), 2):
+        stem, ext = name.upper().split('.')
+        require(i < CLUSTER // 32 and len(stem) <= 8 and len(ext) == 3 and data, 'Invalid 8.3 file')
+        offset = FIRST + (next_cluster - 2) * CLUSTER
+        count = (len(data) + CLUSTER - 1) // CLUSTER
+        require(offset + count * CLUSTER <= SIZE, 'ADSP exceeds RAM disk')
+        directory_entry(image, FIRST + i * 32, (stem.ljust(8) + ext).encode(), 0x21, next_cluster, len(data))
+        for n in range(count):
+            struct.pack_into('<H', table, 2 * next_cluster, 0xffff if n + 1 == count else next_cluster + 1)
+            next_cluster += 1
+        image[offset:offset + len(data)] = data
+    image[SECTOR:ROOT_SECTOR * SECTOR] = table * 2
+    return image
+
+
+def pack(image):
+    # EDK II consumes LZMA-Alone with a known 64-bit decoded size.
+    payload = lzma.compress(image, format=lzma.FORMAT_ALONE, preset=6)
+    return payload[:5] + struct.pack('<Q', len(image)) + payload[13:]
+
+
+def verify(payload):
+    require(digest(payload) == PACKED_SHA, 'Unrecognized ADSP archive')
+    require(payload[5:13] == struct.pack('<Q', SIZE), 'Incorrect decoded size')
+    # EDK II reads the decoded size separately. liblzma's Alone wrapper
+    # rejects the combination of a known size and the end-of-stream marker.
+    require(payload[:5] == bytes.fromhex('5d00008000'), 'Wrong LZMA properties')
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                   filters=[dict(id=lzma.FILTER_LZMA1, dict_size=8 << 20)])
+    image = decoder.decompress(payload[13:], max_length=SIZE + 1)
+    require(decoder.eof and not decoder.unused_data and len(image) == SIZE and digest(image) == RAW_SHA,
+            'Invalid ADSP FAT16')
+    return image
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--modem', required=True, type=Path)
+    parser.add_argument('--out', required=True, type=Path)
+    args = parser.parse_args()
+    archive = pack(make_volume(read_release(args.modem)))
+    verify(archive)
+    with args.out.open('xb') as out:
+        out.write(archive)
+    print(args.out, len(archive), digest(archive))

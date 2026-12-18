@@ -1,0 +1,478 @@
+[
+  {
+    "original": "0xfffffff00ad46f20",
+    "native_symbol": "_ml_static_ptovirt",
+    "sites": {
+      "0xfffffff0083bd078": "com.apple.driver.RTBuddy"
+    },
+    "evidence": "RTBuddy imports a one-argument translation returning zero on failure. Its helper at 0xfffffff00b3fd798 walks 24-byte ptov entries from physical +0 to virtual +8 with a page count at +16. Compare arm64/arm_vm_init.c phystokv and machine_routines.c ml_static_ptovirt.",
+    "original_size": 52,
+    "original_sha256": "b2ec62c554663ccc7d809367a97a4bf7fd04f9f603b3c79a6f2d8e47168791f4"
+  },
+  {
+    "original": "0xfffffff00ae27f5c",
+    "native_symbol": "_ifnet_dequeue_service_class",
+    "sites": {
+      "0xfffffff0082eb180": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Passes a service class, packet limit 1, 1 MiB byte limit and no tail to ifclassq_dequeue.",
+    "original_size": 708,
+    "original_sha256": "02d85c4f0ed6879f82406ac17f5903d942a97f948fcc6682427d6750b2b676d6"
+  },
+  {
+    "original": "0xfffffff00ae28220",
+    "native_symbol": "_ifnet_dequeue_multi",
+    "sites": {
+      "0xfffffff0082eb170": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Passes service class -1, caller packet limit and 1 MiB byte limit to ifclassq_dequeue.",
+    "original_size": 524,
+    "original_sha256": "a0dc433b6ce8f0b0c4bd26c1debfe5283819baf1a18c5db0f85d77e195833cc0"
+  },
+  {
+    "original": "0xfffffff00ae2842c",
+    "native_symbol": "_ifnet_dequeue_multi_bytes",
+    "sites": {
+      "0xfffffff0082eb178": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Passes service class -1, packet limit 2048 and caller byte limit to ifclassq_dequeue.",
+    "original_size": 524,
+    "original_sha256": "411999d3bcacc06fd1173f04dcd502301ee720819b54119a29cfa39e3be0503f"
+  },
+  {
+    "original": "0xfffffff00ae28638",
+    "native_symbol": "_ifnet_dequeue_service_class_multi",
+    "sites": {
+      "0xfffffff0082eb188": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Passes caller service class and packet limit plus 1 MiB and separate packet head and tail to ifclassq_dequeue.",
+    "original_size": 736,
+    "original_sha256": "ff81fd979f4ca7e17bd63de2164af84ad4de6b54ec63f59eed9bc7913ec905e0"
+  },
+  {
+    "original": "0xfffffff00ae37c80",
+    "native_symbol": "_ether_del_proto",
+    "sites": {
+      "0xfffffff0082eb598": "com.apple.iokit.IONetworkingFamily",
+      "0xfffffff008311b18": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Walks 16-byte Ethernet descriptors at ifp+0x348, deletes by protocol and calls kfree_ext. The Ethernet GOT also holds ether_add_proto and ether_demux.",
+    "original_size": 260,
+    "original_sha256": "1e2ca024addbfb300383ebd214ddc298303bfefac7132efffc46ad44a3db80ce"
+  },
+  {
+    "original": "0xfffffff00ae389e0",
+    "native_symbol": "_ether_frameout",
+    "sites": {
+      "0xfffffff0082eb5a8": "com.apple.iokit.IONetworkingFamily",
+      "0xfffffff008311b28": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Checks two 16-byte address buffers before tail calling the R22 ether_frameout_extended target.",
+    "original_size": 68,
+    "original_sha256": "1448d43eebcb1eb500943876c4da31276f3361e4001f807e8e9ab4e97684e4d4"
+  },
+  {
+    "original": "0xfffffff00ae38cac",
+    "native_symbol": "_ether_check_multi",
+    "sites": {
+      "0xfffffff0082eb590": "com.apple.iokit.IONetworkingFamily",
+      "0xfffffff008311b10": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Checks AF_UNSPEC and AF_LINK multicast address bit zero and returns EADDRNOTAVAIL or EAFNOSUPPORT.",
+    "original_size": 88,
+    "original_sha256": "07d0195009b7c5c67d87a42de46c668446d2d4dc8ddf860620da839dc8f87d3d"
+  },
+  {
+    "original": "0xfffffff00ae77d28",
+    "native_symbol": "_ifnet_set_mtu",
+    "sites": {
+      "0xfffffff0082eb270": "com.apple.iokit.IONetworkingFamily",
+      "0xfffffff0083114c0": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Stores w1 at ifp+0x100 or returns EINVAL. Paired MTU getter reads this word.",
+    "original_size": 32,
+    "original_sha256": "5ace3d711537746932f4ecd9ec5eda3ae446acd0527cfce1a6cabd65a7ba91e5"
+  },
+  {
+    "original": "0xfffffff00ae77d48",
+    "native_symbol": "_ifnet_mtu",
+    "sites": {
+      "0xfffffff0082eb1f8": "com.apple.iokit.IONetworkingFamily",
+      "0xfffffff008311450": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Reads the same 32-bit MTU field at ifp+0x100 between the ifnet_ioctl and ifnet_name imports.",
+    "original_size": 16,
+    "original_sha256": "ade3444a7be38deccecdce7a96ca330a5accf1dd4e4dedc9a6d48c678e49bc2e"
+  },
+  {
+    "original": "0xfffffff00ae77d68",
+    "native_symbol": "_ifnet_set_addrlen",
+    "sites": {
+      "0xfffffff0082eb228": "com.apple.iokit.IONetworkingFamily",
+      "0xfffffff008311470": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Stores a byte at ifp+0xfb, five bytes before MTU. The matching getter is between ifmaddr_address and ifnet_allocate_extended.",
+    "original_size": 32,
+    "original_sha256": "01853cd7659510177e4442c656dbdeab51e9e05376e1a9b5da17715198a988bc"
+  },
+  {
+    "original": "0xfffffff00ae77d88",
+    "native_symbol": "_ifnet_addrlen",
+    "sites": {
+      "0xfffffff0082eb150": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Loads the address length byte at ifp+0xfb. Relative layout matches the RELEASE address length, header length and MTU accessors.",
+    "original_size": 16,
+    "original_sha256": "e8bae2b9dcf2ea07f3c74639e96c7ee69c075a1925a7410dd1f2b754f0ffdd24"
+  },
+  {
+    "original": "0xfffffff00ae77d98",
+    "native_symbol": "_ifnet_set_hdrlen",
+    "sites": {
+      "0xfffffff0082eb258": "com.apple.iokit.IONetworkingFamily",
+      "0xfffffff008311498": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Stores a byte at ifp+0xfc, four bytes before MTU, between ifnet_set_flags and ifnet_set_link_quality imports.",
+    "original_size": 32,
+    "original_sha256": "27ea449f992ed634c6c6bffaf3ca1aca7fbf6973b2f3b0c2e02d4807eb73dac6"
+  },
+  {
+    "original": "0xfffffff00ae77db8",
+    "native_symbol": "_ifnet_hdrlen",
+    "sites": {
+      "0xfffffff0082eb1e0": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Loads the header length byte at ifp+0xfc between ifnet_get_wake_flags and ifnet_input_extended.",
+    "original_size": 16,
+    "original_sha256": "e37d5a15dee5750ce2254bf8715a2f7bc584f847db6999142d73c5171f60be41"
+  },
+  {
+    "original": "0xfffffff00ae77df8",
+    "native_symbol": "_ifnet_set_baudrate",
+    "sites": {
+      "0xfffffff0082eb238": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Updates four 64-bit bandwidth fields and saturates the legacy rate word at MTU+8 to UINT32_MAX.",
+    "original_size": 60,
+    "original_sha256": "998aff227462c3e96c29e37738dc8527ad91a0011808ebe3a7f430a757b2ecbd"
+  },
+  {
+    "original": "0xfffffff00ae788ec",
+    "native_symbol": "_ifnet_get_address_list",
+    "sites": {
+      "0xfffffff0083e6dc8": "com.apple.driver.mDNSOffloadUserClient-Embedded"
+    },
+    "evidence": "Calls ifnet_get_address_list_family_internal with local result and count pointers and family zero. The GOT contains the separate family API.",
+    "original_size": 152,
+    "original_sha256": "72572da5a06b65e18e2af66f6002ebf998dcb6fe2bb0f258f202ddd81e221c48"
+  },
+  {
+    "original": "0xfffffff00ae7bde8",
+    "native_symbol": "_ifnet_set_rx_flow_steering",
+    "sites": {
+      "0xfffffff0083114d8": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Atomically sets or clears the RX_FLOW_STEERING mask 0x200000 at ifp+0xd8 based on w1. Compare bsd/net/if_private.h.",
+    "original_size": 60,
+    "original_sha256": "beb8770c20048d4f29edcc610829980f4953e5cdb6096928b4e5b677636130f4"
+  },
+  {
+    "original": "0xfffffff00ae7be4c",
+    "native_symbol": "_ifnet_enable_cellular_thread_group",
+    "sites": {
+      "0xfffffff0083113c8": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Requires an unattached embryonic ifnet, then sets IFXF_REQUIRE_CELL_THREAD_GROUP 0x10000000. The following function uses a different mask.",
+    "original_size": 124,
+    "original_sha256": "006383043d61b3d31f23e23ab16e49c92ec2e0dab295f3237bafe489e41a1642"
+  },
+  {
+    "original": "0xfffffff00b1157d4",
+    "native_symbol": "_mbuf_data_to_physical",
+    "sites": {
+      "0xfffffff0080d5200": "com.apple.driver.AppleOnboardSerial",
+      "0xfffffff0082eb328": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Between mbuf_data and mbuf_datastart imports. Helper 0xfffffff00b41dce0 converts VA to PA via reverse ptov entries and AT S1E1R fallback at 0xfffffff00b3fd764.",
+    "original_size": 52,
+    "original_sha256": "737bc907804bce1eb7345f6faa0a34cb8864d573710166617347eda2ac310d25"
+  },
+  {
+    "original": "0xfffffff00b116ae8",
+    "native_symbol": "_mbuf_add_drvaux",
+    "sites": {
+      "0xfffffff0082eb300": "com.apple.iokit.IONetworkingFamily"
+    },
+    "evidence": "Checks driver auxiliary data size, finds the tag via m_tag_locate and allocates via m_tag_alloc. Adjacent to mbuf_find_drvaux.",
+    "original_size": 284,
+    "original_sha256": "e1ace11fb280320c1200ec99623fa33523949e3cd790465c0d2a057e0c7aa2c0"
+  },
+  {
+    "original": "0xfffffff00b1aed1c",
+    "native_symbol": "_kern_channel_slot_detach_packet",
+    "sites": {
+      "0xfffffff0083115e0": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Clears the packet attachment flag, back pointer and slot, then invalidates the slot index. The companion API attaches instead.",
+    "original_size": 128,
+    "original_sha256": "b872fa3199bacf85c60d942693ec77d30354ac5fed8ed960636c105b979d7974"
+  },
+  {
+    "original": "0xfffffff00b23f67c",
+    "native_symbol": "_kern_packet_get_token",
+    "sites": {
+      "0xfffffff008311750": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Checks token presence bit 35, compares the 16-bit token length to caller capacity and calls memcpy.",
+    "original_size": 144,
+    "original_sha256": "05891f78f9dfe1a644b8a6c6584e56f0a79d3efe5bc26c63936862c27f355828"
+  },
+  {
+    "original": "0xfffffff00b23ff10",
+    "native_symbol": "_kern_buflet_get_object_address",
+    "sites": {
+      "0xfffffff008311558": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Loads the object via the unaligned pointer at buflet+0x2a, then its address at +8. This is distinct from the direct data pointer.",
+    "original_size": 32,
+    "original_sha256": "838b956a9f0b892e8483c1b98d29a70b1735f9c5bc7df4fecd45f082a5f0f6d5"
+  },
+  {
+    "original": "0xfffffff00b23ff40",
+    "native_symbol": "_kern_buflet_get_data_address",
+    "sites": {
+      "0xfffffff008311540": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Loads the data address at buflet+8 and validates its end using the limit at +0x1c.",
+    "original_size": 40,
+    "original_sha256": "3b2ea2cb8203024eaa2116028925014179bddba1941d4e67c2c0988e979c3282"
+  },
+  {
+    "original": "0xfffffff00b2474f0",
+    "native_symbol": "_kern_pbufpool_free_buffer",
+    "sites": {
+      "0xfffffff0083118a8": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "BTI and a single tail branch to 0xfffffff00b246be4. The R22 name belongs to that internal implementation, whose public wrapper owns the only imported slot.",
+    "original_size": 8,
+    "original_sha256": "4fb71f898ab3c0c4b31d1eba289d60b3b39e3a265a08946d7fa1323a4c2c07f5"
+  },
+  {
+    "original": "0xfffffff00b2966c0",
+    "native_symbol": "_os_log_coprocessor",
+    "sites": {
+      "0xfffffff0083bd080": "com.apple.driver.RTBuddy"
+    },
+    "evidence": "Shifts x0 through x6 to x1 through x7 and inserts channel zero before tail calling 0xfffffff00b2966e8. The seven-argument API matches libkern/os/log.c. The alternate channel wrapper is excluded.",
+    "original_size": 40,
+    "original_sha256": "ddc5b5016724a895d315194b2111c852ec44a8495a2deeb0a0ad0c216b61e2c8"
+  },
+  {
+    "original": "0xfffffff00b30d7f8",
+    "native_symbol": "__ZN15IOPMPowerSource13setPSPropertyEPK8OSSymbolP8OSObject",
+    "sites": {
+      "0xfffffff007ef3220": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "Rejects null key and value, queries the dictionary at this+0x90 with the caller key, compares the object, sets the changed byte at +0x88 and stores the property.",
+    "original_size": 216,
+    "original_sha256": "7ecbfc933d6bb777810740442498634d8e8013a8c0e1f196d25d23118a560ea4"
+  },
+  {
+    "original": "0xfffffff00b30d8d0",
+    "native_symbol": "__ZN15IOPMPowerSource20setExternalConnectedEb",
+    "sites": {
+      "0xfffffff007ef3270": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource Boolean setter reads the property key at this+0x98, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 248,
+    "original_sha256": "7b8a5c7e72129f08d489d8678e4388674f32cd675d9a63524bc0298bfb49b2d7"
+  },
+  {
+    "original": "0xfffffff00b30d9c8",
+    "native_symbol": "__ZN15IOPMPowerSource24setExternalChargeCapableEb",
+    "sites": {
+      "0xfffffff007ef3280": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource Boolean setter reads the property key at this+0xa0, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 248,
+    "original_sha256": "5dca884b20fbd82ccabb613658911822a47e53560f94bd64b16a93659ba71c28"
+  },
+  {
+    "original": "0xfffffff00b30dac0",
+    "native_symbol": "__ZN15IOPMPowerSource19setBatteryInstalledEb",
+    "sites": {
+      "0xfffffff007ef3268": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource Boolean setter reads the property key at this+0xa8, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 248,
+    "original_sha256": "9f61bc4af600d619f15cfe08b2ca5c3513588806ce008504fe47cb17fa423503"
+  },
+  {
+    "original": "0xfffffff00b30dbb8",
+    "native_symbol": "__ZN15IOPMPowerSource13setIsChargingEb",
+    "sites": {
+      "0xfffffff007ef3218": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource Boolean setter reads the property key at this+0xb0, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 248,
+    "original_sha256": "b3341497a023db503387547306f2e1537dd6001171b2b62160635d6de2223c6f"
+  },
+  {
+    "original": "0xfffffff00b30dcb0",
+    "native_symbol": "__ZN15IOPMPowerSource14setAtWarnLevelEb",
+    "sites": {
+      "0xfffffff007ef3230": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource Boolean setter reads the property key at this+0xb8, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 248,
+    "original_sha256": "ee41a2ef40295e42a8205685044d987562fa1a0279f1464220b6e763f3011b71"
+  },
+  {
+    "original": "0xfffffff00b30dda8",
+    "native_symbol": "__ZN15IOPMPowerSource18setAtCriticalLevelEb",
+    "sites": {
+      "0xfffffff007ef3258": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource Boolean setter reads the property key at this+0xc0, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 248,
+    "original_sha256": "36dbce9c9509040842b3a5b5dc5139a9fa16d1cb09e2bf59598fde3985ec633f"
+  },
+  {
+    "original": "0xfffffff00b30dea0",
+    "native_symbol": "__ZN15IOPMPowerSource18setCurrentCapacityEj",
+    "sites": {
+      "0xfffffff007ef3260": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource number setter reads the property key at this+0xc8, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 332,
+    "original_sha256": "e976af559c3a1d464cee4632c497ae09f344546876dfe3a09e752c94ba2e5a6d"
+  },
+  {
+    "original": "0xfffffff00b30dfec",
+    "native_symbol": "__ZN15IOPMPowerSource14setMaxCapacityEj",
+    "sites": {
+      "0xfffffff007ef3238": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource number setter reads the property key at this+0xd0, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 332,
+    "original_sha256": "7abd0e72b80891d9f0c68fcf909b519b9f655f5b14c8a77a2d7a54473a0ab253"
+  },
+  {
+    "original": "0xfffffff00b30e138",
+    "native_symbol": "__ZN15IOPMPowerSource16setTimeRemainingEi",
+    "sites": {
+      "0xfffffff007ef3248": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource number setter reads the property key at this+0xd8, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 332,
+    "original_sha256": "642c0f640ae360b4db9aaba79d0135817cb03d5d027d67b12add60a57cddd067"
+  },
+  {
+    "original": "0xfffffff00b30e3d0",
+    "native_symbol": "__ZN15IOPMPowerSource10setVoltageEj",
+    "sites": {
+      "0xfffffff007ef31f8": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource number setter reads the property key at this+0xe8, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 332,
+    "original_sha256": "adc3e00e601093c4d0ab15768fd61b48bfca80d4ddf153ab3966517fefaad074"
+  },
+  {
+    "original": "0xfffffff00b30e51c",
+    "native_symbol": "__ZN15IOPMPowerSource13setCycleCountEj",
+    "sites": {
+      "0xfffffff007ef3210": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource number setter reads the property key at this+0xf0, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 332,
+    "original_sha256": "384a8dbcafd4f9369454f0541ef412ca2ffc62a0e3d9569b6c649dfc4780653e"
+  },
+  {
+    "original": "0xfffffff00b30e668",
+    "native_symbol": "__ZN15IOPMPowerSource14setAdapterInfoEi",
+    "sites": {
+      "0xfffffff007ef3228": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource number setter reads the property key at this+0xf8, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 332,
+    "original_sha256": "3cb78c66e1019e1c5699153264d566918d258f453384c75b2425aec69e2300c6"
+  },
+  {
+    "original": "0xfffffff00b30e7b4",
+    "native_symbol": "__ZN15IOPMPowerSource11setLocationEi",
+    "sites": {
+      "0xfffffff007ef3208": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource number setter reads the property key at this+0x100, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 332,
+    "original_sha256": "752001254e06545382dd20265ed5e05fd0950764e18ce8bdc666618ec4289594"
+  },
+  {
+    "original": "0xfffffff00b30e9dc",
+    "native_symbol": "__ZN15IOPMPowerSource15setManufacturerEP8OSSymbol",
+    "sites": {
+      "0xfffffff007ef3240": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource symbol setter reads the property key at this+0x110, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 220,
+    "original_sha256": "286c2153dd55de91c55437f94612778bec4c16e83e93fb9c27b17fd70aef3efe"
+  },
+  {
+    "original": "0xfffffff00b30eab8",
+    "native_symbol": "__ZN15IOPMPowerSource8setModelEP8OSSymbol",
+    "sites": {
+      "0xfffffff007ef3290": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource symbol setter reads the property key at this+0x118, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 220,
+    "original_sha256": "9ed1081844ab020b26090dcd51a9914ad6808739d25fa6a28676ef73f88c2e99"
+  },
+  {
+    "original": "0xfffffff00b30eb94",
+    "native_symbol": "__ZN15IOPMPowerSource9setSerialEP8OSSymbol",
+    "sites": {
+      "0xfffffff007ef3298": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource symbol setter reads the property key at this+0x120, matching the named native method. Uses the dictionary at +0x90.",
+    "original_size": 220,
+    "original_sha256": "915d7d34f3f2d87c03c087a75f6d18863c2a9781961562768bdc2529a05fff3d"
+  },
+  {
+    "original": "0xfffffff00b30f598",
+    "native_symbol": "__ZN15IOPMPowerSource11adapterInfoEv",
+    "sites": {
+      "0xfffffff007ef3200": "com.apple.driver.AppleARMPMU"
+    },
+    "evidence": "IOPMPowerSource getter reads dictionary +0x90 and key +0xf8, the key used by setAdapterInfo. The getter returns the numeric value.",
+    "original_size": 196,
+    "original_sha256": "7b417db791fdd2ff2fbe81297427ebaa3c8d8b8080748d659ae3f099c4fb28cc"
+  },
+  {
+    "original": "0xfffffff00b31d4fc",
+    "native_symbol": "__ZN24IOBufferMemoryDescriptor20inTaskWithGuardPagesEP4taskjy",
+    "sites": {
+      "0xfffffff008313420": "com.apple.driver.IOSlaveProcessor"
+    },
+    "evidence": "Allocates IOBufferMemoryDescriptor, writes the guard flag 0x20 at +0xe0 and rounds the requested length up to 16 KiB before the virtual init call.",
+    "original_size": 228,
+    "original_sha256": "e6525ae5f167a1d37633a5cd284d1773bdd3c7d9818d9091cae331c23a23c490"
+  },
+  {
+    "original": "0xfffffff00b3813f8",
+    "native_symbol": "__Z34IOInterruptDispatchSourceInterruptP8OSObjectPvP9IOServicei",
+    "sites": {
+      "0xfffffff008311030": "com.apple.iokit.IOSkywalkFamily"
+    },
+    "evidence": "Uses the second argument as interrupt context, locks at +0x18, increments the 64-bit count at +0x28 and writes the timestamp at +0x30. The named native callback performs the same updates.",
+    "original_size": 456,
+    "original_sha256": "f391a29ed8cf9d9356773667c51f8a1b8154a1d01c5cdeae88e3d0e68c3a1945"
+  },
+  {
+    "original": "0xfffffff00b7686d8",
+    "native_symbol": "_ecc_panic_physical_address",
+    "sites": {
+      "0xfffffff0081549b0": "com.apple.driver.AppleSMC"
+    },
+    "evidence": "AppleSMC loads this 64-bit global through GOT 0xfffffff0081549b0, skips zero, then logs AppleSMC recording ECC panic address 0x%llx. Compare kern/debug.h and vm/vm_resident.c."
+  }
+]

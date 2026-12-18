@@ -84,8 +84,8 @@ CheckSet (EFI_FILE_PROTOCOL *Root, CHAR16 *Name, UINTN Dot, CONST UINT32 *Sizes,
   return Sha256Final (Hash, Digest) && !CompareMem (Digest, Split, sizeof Digest);
 }
 
-STATIC BOOLEAN
-CheckFiles (EFI_FILE_PROTOCOL *Root)
+BOOLEAN
+Nx769jCheckAdspFiles (EFI_FILE_PROTOCOL *Root)
 {
   CHAR16 Dtb[] = L"\\image\\adsp_dtb.mdt";
   CHAR16 Image[] = L"\\image\\adsp.mdt";
@@ -149,7 +149,7 @@ UniqueSource (EFI_HANDLE Expected)
       break;
     }
     if (ModemA (Handles[I])) {
-      Ok = !Found && Handles[I] == Expected && CheckFiles (Root);
+      Ok = !Found && Handles[I] == Expected && Nx769jCheckAdspFiles (Root);
       Found = TRUE;
     } else {
       EFI_STATUS Status = Root->Open (Root, &Other, L"\\image", EFI_FILE_MODE_READ, 0);

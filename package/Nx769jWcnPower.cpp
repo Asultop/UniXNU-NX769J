@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Nx769jWcnPower.h"
 #include "QcomRpmh.h"
+#include "battery/adsp/Drv2.h"
+#include "battery/adsp/ProxyPower.h"
 #ifdef KERNEL
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOLib.h>
 #include <sys/errno.h>
 #else
 #include <cerrno>
@@ -50,6 +53,120 @@ unsigned owners, releasing;
 unsigned held, order[8], count;
 
 int checked(int error) { return error < 0 ? EIO : error; }
+int providerHealth() {
+    return provider.health ? checked(provider.health(provider.context)) : 0;
+}
+
+// NX769J DRV2 v3.2, active TCS1. Like GoodixVote, restore disabled
+// command words and keep the reservation on an uncertain transaction.
+struct Controller {
+    using Drv2 = nx769j_power::Drv2;
+    static constexpr unsigned tcs = nx769j_power::AppsRsc::Tcs, stride = 0x2a0;
+    static constexpr unsigned slot = 1, bit = 1u << slot, base = tcs + slot * stride;
+    static constexpr unsigned wait = base + 0x20, ctl = base + 0x24, idle = base + 0x28;
+    static constexpr unsigned enable = base + 0x2c, first = base + 0x34, next = first + 24;
+    static constexpr unsigned mode = 1u << 16, trigger = 1u << 24;
+    WcnGrant grant;
+    WcnRsc bus;
+    int fault;
+
+    int health() {
+        if (!fault && !grant.owned(grant.context)) fault = EIO;
+        return fault;
+    }
+    bool owned() {
+        if (!nx769j_power::appsDrv2.owned(Drv2::Wcn)) fault = EIO;
+        return !health();
+    }
+    uint32_t read(unsigned at) { return owned() ? bus.read(bus.context, at) : ~0u; }
+    bool set(unsigned at, uint32_t value) {
+        if (!owned()) return false;
+        bus.write(bus.context, at, value);
+        return read(at) == value && owned();
+    }
+    bool available(unsigned mask) {
+        if (read(0) != 0x30200 || (read(tcs + 4) & 7)) return false;
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned at = tcs + i * stride;
+            if (read(at + 0x28) != 1 || read(at + 0x2c) != (i == slot ? mask : 0)) return false;
+        }
+        return !(read(tcs + 4) & 7);
+    }
+    bool irq(unsigned value) {
+        uint32_t old = read(tcs);
+        return old != ~0u && set(tcs, (old & ~bit) | (value & bit));
+    }
+    struct Pair { uint32_t address, value; };
+    bool programmed(const Pair (&pair)[2]) {
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned at = i ? next : first;
+            if (read(at) != 0x10108 || read(at + 4) != pair[i].address ||
+                read(at + 8) != pair[i].value) return false;
+        }
+        const uint32_t mask = read(tcs);
+        return mask != ~0u && (mask & bit) && read(wait) == 3 && read(enable) == 3;
+    }
+    int release(int result) {
+        if (!owned() || !nx769j_power::appsDrv2.release(Drv2::Wcn)) return fault = EIO;
+        return result;
+    }
+    int issue(const Pair (&pair)[2]) {
+        if (health()) return fault;
+        if (!nx769j_power::appsDrv2.acquire(Drv2::Wcn)) return EBUSY;
+        if (!available(0)) return release(EBUSY);
+        constexpr unsigned fields[] = {ctl, wait, first, first + 4, first + 8, next, next + 4, next + 8};
+        uint32_t saved[8];
+        const uint32_t before = read(tcs);
+        if (before == ~0u) return release(EBUSY);
+        for (unsigned i = 0; i < 8; ++i) {
+            saved[i] = read(fields[i]);
+            if (saved[i] == ~0u) return release(EBUSY);
+        }
+        if ((saved[0] & ~mode) || saved[1] > 0xffff || !available(0)) return release(EBUSY);
+        for (unsigned i = 0; i < 8; ++i)
+            if (read(fields[i]) != saved[i]) return release(EBUSY);
+
+        // Never clear an inherited interrupt. Any failure from here on
+        // quarantines DRV2, including a timeout after a partial VRM change.
+        if (!set(ctl, 0)) return fault = EIO;
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned at = i ? next : first;
+            if (!set(at, 0x10108) || !set(at + 4, pair[i].address) ||
+                !set(at + 8, pair[i].value)) return fault = EIO;
+        }
+        if (!set(wait, 3) || !set(enable, 3) || !irq(bit) || !set(ctl, mode) ||
+            !programmed(pair) || !available(3) || read(ctl) != mode || !owned()) return fault = EIO;
+        bus.write(bus.context, ctl, mode | trigger);
+        for (unsigned poll = 0; ; ++poll) {
+            const uint32_t pending = read(tcs + 4);
+            if (read(0) != 0x30200 || (pending & (7u & ~bit))) return fault = EIO;
+            if ((pending & bit) && read(idle) == 1 && (read(first + 12) & ~1u) == 0x10100 &&
+                (read(next + 12) & ~1u) == 0x10100) break;
+            if (poll == 1999) return fault = ETIMEDOUT;
+            bus.delayUs(bus.context, 10);
+        }
+        if (!programmed(pair) || (read(ctl) & ~trigger) != mode || !set(ctl, mode) ||
+            !set(ctl, 0) || !set(enable, 0) || !set(wait, 0) || read(idle) != 1 ||
+            (read(tcs + 4) & 7) != bit || !owned()) return fault = EIO;
+        bus.write(bus.context, tcs + 8, bit);
+        if (!available(0)) return fault = EIO;
+        for (unsigned i = 8; i; --i)
+            if (!set(fields[i - 1], saved[i - 1])) return fault = EIO;
+        if (!irq(before) || !available(0)) return fault = EIO;
+        return release(0);
+    }
+    int change(const RadioSupply &rail, uint32_t address, bool on) {
+        if (health()) return fault;
+        const auto &prior = grant.prior[&rail - supplies];
+        if (address != prior.address) return EINVAL;
+        if (prior.enabled) return 0; // Includes every external consumer.
+        // Voltage first on take. Disable before restoring the exact idle
+        // request on release. No mode, sleep or wake writes.
+        if (on) return issue({{address, rail.microvolts / 1000}, {address + 4, 1}});
+        return issue({{address + 4, 0}, {address, prior.millivolts}});
+    }
+};
+Controller controller;
 
 // Undo only successful takes, in reverse acquisition order. A failed drop
 // keeps its prerequisites and its position for the next cleanup attempt.
@@ -68,7 +185,7 @@ int trim(unsigned keepOwners) {
 }
 } // namespace
 
-int nx_radio::bindWcnPower(const WcnProvider &candidate, const uint8_t *db, size_t bytes) {
+static int bindLocked(const WcnProvider &candidate, const uint8_t *db, size_t bytes) {
     if (!candidate.preflight || !candidate.take || !candidate.drop || !db || bytes != CmdDbSize)
         return EINVAL;
     if (candidate.wlan) {
@@ -78,8 +195,6 @@ int nx_radio::bindWcnPower(const WcnProvider &candidate, const uint8_t *db, size
             seen |= 1u << i;
         }
     }
-    Guard guard;
-    if (!guard) return ENOMEM;
     if (provider.take) return EBUSY;
     for (unsigned i = 0; i < 8; ++i) {
         QcomRpmhResource rail{};
@@ -97,12 +212,75 @@ int nx_radio::bindWcnPower(const WcnProvider &candidate, const uint8_t *db, size
     return 0;
 }
 
+int nx_radio::bindWcnPower(const WcnProvider &candidate, const uint8_t *db, size_t bytes) {
+    Guard guard;
+    return guard ? bindLocked(candidate, db, bytes) : ENOMEM;
+}
+
+int nx_radio::bindWcnDrv2(const WcnGrant &grant, const WcnRsc &bus, const uint32_t *db, size_t bytes) {
+    if (!grant.owned || !grant.ready || !bus.read || !bus.write || !bus.delayUs ||
+        !db || bytes != CmdDbSize || (uintptr_t(db) & 3)) return EINVAL;
+    Guard guard;
+    if (!guard) return ENOMEM;
+    if (provider.take) return EBUSY;
+    // Provider limits and CNSS order from pineapple-kiwi-cnss.dtsi and the
+    // two NX769J stock trees. Never import OPD2404/NX789J regulator names.
+    constexpr unsigned low[] = {1800, 1200, 1776, 1224, 904, 1856, 500, 300};
+    constexpr unsigned high[] = {1800, 1200, 1860, 1348, 1064, 2000, 1036, 1004};
+    for (unsigned i = 0; i < 8; ++i) {
+        const WcnVote &v = grant.prior[i];
+        nx769j_power::CmdDb copy{db, 0};
+        nx769j_power::Resource rail{};
+        if (!copy.find(supplies[i].key, 4, rail) || rail.address != v.address ||
+            v.address < 0x40000 || v.address > 0x4fff4) return ENXIO;
+        if (v.enabled > 1 || v.millivolts < low[i] || v.millivolts > high[i]) return EINVAL;
+        // L15B, L3C and S1C are owned by USB/audio and UFS. Require their
+        // existing AP owner to hold the exact CNSS value through withdrawal.
+        if ((!v.enabled && (i == 0 || i == 1 || i == 3)) ||
+            (v.enabled && v.millivolts * 1000 != supplies[i].microvolts)) return EBUSY;
+    }
+    WcnProvider ops{
+        &controller,
+        [](void *, unsigned radio, unsigned) {
+            return controller.grant.ready(controller.grant.context, radio) ? 0 : EBUSY;
+        },
+        [](void *, const RadioSupply &rail, uint32_t addr) { return controller.change(rail, addr, true); },
+        [](void *, const RadioSupply &rail, uint32_t addr) { return controller.change(rail, addr, false); },
+        grant.wlanQualified, {0, 1, 7, 6, 4, 5, 3, 2},
+        [](void *) { return controller.health(); }
+    };
+    controller = {grant, bus, 0};
+    return bindLocked(ops, reinterpret_cast<const uint8_t *>(db), bytes);
+}
+
+#ifdef KERNEL
+int nx_radio::bindWcnDrv2(const WcnGrant &grant, volatile uint32_t *drv2, size_t mappedBytes,
+                          const uint32_t *db, size_t bytes) {
+    if (!drv2 || (uintptr_t(drv2) & 3) || mappedBytes != nx769j_power::AppsRsc::Size) return EINVAL;
+    const WcnRsc bus{
+        const_cast<uint32_t *>(drv2),
+        [](void *ptr, unsigned off) {
+            uint32_t value = static_cast<volatile uint32_t *>(ptr)[off / 4];
+            __asm__ volatile("dmb oshld" ::: "memory");
+            return value;
+        },
+        [](void *ptr, unsigned off, uint32_t value) {
+            static_cast<volatile uint32_t *>(ptr)[off / 4] = value;
+            __asm__ volatile("dsb sy" ::: "memory");
+        },
+        [](void *, unsigned us) { IODelay(us); }
+    };
+    return bindWcnDrv2(grant, bus, db, bytes);
+}
+#endif
+
 extern "C" int sheng_wcn_power_get(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
     Guard guard;
     if (!guard) return ENOMEM;
     const unsigned bit = 1u << radio;
     if (!provider.take || (bit == wlanBit && !provider.wlan)) return ENXIO;
+    if (int error = providerHealth()) return error;
     if (releasing & bit) return EBUSY;
     if (owners & bit) return 0;
     if (releasing) return EBUSY;
@@ -130,6 +308,7 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
     Guard guard;
     if (!guard) return ENOMEM;
+    if (int error = providerHealth()) return error;
     const unsigned bit = 1u << radio;
     if (releasing && releasing != bit) return EBUSY;
     int error = trim(owners & ~bit);

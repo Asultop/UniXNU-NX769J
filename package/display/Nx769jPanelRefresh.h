@@ -48,6 +48,8 @@ constexpr uint32_t kIntfFrame = 0x0ac;
 constexpr uint32_t kIntfTearVsync = 0x288;
 constexpr uint32_t kIntfAutoRefresh = 0x2b4;
 constexpr uint32_t kMeasureUs = 120000;
+// The earliest change in the accepted floor/ceil pairs occurs at 11/90 s.
+constexpr uint32_t kMaxMeasureUs = 11000000u / 90u;
 // DSI_INT_CTRL pairs W1C status bits with mask bits. Preserve the masks
 // without acknowledging TE, frame, BTA, deskew or error interrupts.
 constexpr uint32_t kInterruptMasks = 0xa222aa02u;
@@ -57,6 +59,8 @@ struct Switcher {
     Read &read;
     Write &write;
     Delay &delay;
+    uint64_t (*clockUs)() = nullptr;
+    uint32_t elapsedUs = 0;
     Result result = Result::Unsupported;
     uint32_t measuredHz = 0;
     uint32_t previousHz = 0;
@@ -163,9 +167,15 @@ struct Switcher {
 
     uint32_t measure(uint32_t targetHz = 0)
     {
+        const uint64_t start = clockUs ? clockUs() : 0;
         const uint32_t first = read(kIntfBase + kIntfFrame);
         delay(kMeasureUs);
         frames = read(kIntfBase + kIntfFrame) - first;
+        const uint64_t elapsed = clockUs ? clockUs() - start : kMeasureUs;
+        elapsedUs = elapsed > UINT32_MAX ? UINT32_MAX : uint32_t(elapsed);
+        // A delayed 60 Hz sample can contain 14 or 15 frames too.
+        if (elapsed < kMeasureUs || elapsed > kMaxMeasureUs || frames > 30)
+            return measuredHz = 0;
         measuredHz = targetHz ? classify(frames, targetHz) : rawHz(frames);
         return measuredHz;
     }
@@ -189,7 +199,7 @@ struct Switcher {
         }
 
         previousHz = measure();
-        if (!commandIdle()) {
+        if (!previousHz || !commandIdle()) {
             result = Result::Busy;
             return measuredHz = 0;
         }
@@ -225,6 +235,10 @@ struct Switcher {
 
         result = sent ? Result::Measure : Result::SendFailed;
         const uint32_t failedHz = measuredHz;
+        // Measurement resumed automatic transfers. Pause them again before
+        // the rollback packets, just as for the initial command set.
+        if (sent && (auto1x & 0x80000000u))
+            write(kIntfBase + kIntfAutoRefresh, auto1x & ~0x80000000u);
         sent = sendSet(kNx769jSwitch60,
                        sizeof(kNx769jSwitch60) / sizeof(kNx769jSwitch60[0]));
         write(kIntfBase + kIntfTearVsync, savedVsync);

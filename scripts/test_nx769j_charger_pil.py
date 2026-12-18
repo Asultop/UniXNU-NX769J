@@ -20,6 +20,30 @@ WSL_PATH = ROOT / "out/r24-uefi/wsl-path.txt"
 @unittest.skipUnless(MODEM.is_file() and (os.getenv("NX769J_MU") or WSL_PATH.exists()),
                      "requires HyperOS4 modem.img and WSL Mu_Basecore")
 class ChargerPil(unittest.TestCase):
+    def test_ram_volume(self):
+        from pyfatfs.PyFatFS import PyFatFS
+        import nx769j_adsp_ram as ram
+
+        release = ram.read_release(MODEM)
+        raw = ram.make_volume(release)
+        self.assertEqual(ram.digest(raw), ram.RAW_SHA)
+        packed = ram.pack(raw)
+        self.assertEqual(ram.verify(packed), raw)
+        self.assertEqual(len(packed), 10058456)
+        for offset in (0, 5, 13, len(packed) - 1):
+            damaged = bytearray(packed)
+            damaged[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                ram.verify(damaged)
+        with tempfile.TemporaryDirectory(dir=ROOT / "out") as scratch:
+            volume = Path(scratch) / 'adsp.fat'
+            volume.write_bytes(raw)
+            with PyFatFS(str(volume), read_only=True) as fs:
+                self.assertEqual(fs.listdir('/'), ['IMAGE'])
+                self.assertEqual(sorted(fs.listdir('/IMAGE')), sorted(n.upper() for n in release))
+                for name, data in release.items():
+                    self.assertEqual(fs.readbytes('/IMAGE/' + name.upper()), data)
+
     def test_owner_transfer(self):
         mu = os.getenv("NX769J_MU") or WSL_PATH.read_text().strip() + "/Mu_Basecore"
         with tempfile.TemporaryDirectory(dir=ROOT / "out") as scratch:

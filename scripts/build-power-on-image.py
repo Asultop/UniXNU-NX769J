@@ -20,6 +20,7 @@ import zlib
 from pyfatfs.PyFatFS import PyFatFS
 import fdt
 import nx769j_adsp
+import nx769j_adsp_ram as adsp_ram
 import nx769j_stock_fdt
 import nx769j_wifi
 
@@ -902,6 +903,15 @@ def large_fat(args, dest, loader):
         # terminating the first cluster. Recreate the menu on this copy.
         volume.remove(menu)
         volume.writebytes(menu, menu_bytes)
+        if getattr(args, 'adsp_ram', None) is not None:
+            require('nx769j-batt=2' in spec['kernel_args'] and b'NX9CHRG1' in kernel and
+                    'NX769J ADSP RAM verified'.encode('utf-16le') in loader and
+                    bytes.fromhex(adsp_ram.PACKED_SHA) in loader and bytes.fromhex(adsp_ram.RAW_SHA) in loader,
+                    'ADSP volume needs the paired RAM loader and battery kernel')
+            archive = args.adsp_ram.read_bytes()
+            adsp_ram.verify(archive)
+            volume.writebytes(adsp_ram.DEST, archive)
+            pins[adsp_ram.DEST] = adsp_ram.PACKED_SHA
     with PyFatFS(str(dest), read_only=True) as volume:
         require(volume.readbytes(menu) == menu_bytes, 'FAT menu readback failed')
         for name, digest in pins.items():
@@ -992,6 +1002,9 @@ def build(args, work):
     extract = runpy.run_path(str(ROOT / 'scripts/extract-uefi-drivers.py'))
     drivers = {e['name']: e['payload'] for e in extract['flatten'](extract['collect'](fd))}
     names = drivers.keys()
+    if getattr(args, 'adsp_ram', None) is not None:
+        require(large and not {'UFSDxe', 'PartitionDxe', 'GLinkDxe', 'PILDxe', 'PILProxyDxe'} & names,
+                'RAM media qualification requires the 24A446 FD without vendor UFS, PIL or GLINK producers')
     require(len(fd) == 0x300000 and {'Nx769jPowerOnFatDxe', 'UniXNU', 'DarwinBoot'} <= names and
             not {'Nx769jRecoveryFatDxe', 'UniXNURamDiskDxe'} & names, 'Expected the normal-entry board FD')
     entry = args.entry.read_bytes()
@@ -1054,6 +1067,7 @@ if __name__ == '__main__':
                      help='pin the linked kernel containing the owner-signed root policies')
     cli.add_argument('--lockscreen-kernel', type=Path, help='20F66 kernel built with persistent Data')
     cli.add_argument('--data-seed', type=Path, help='checked OwnerData DBRDISK1 image')
+    cli.add_argument('--adsp-ram', type=Path, help='pinned HyperOS4 RAM media archive for DarwinBoot')
     cli.add_argument('--payload-report', type=Path, help='24A446 payload.json for the 128 MiB normal volume')
     cli.add_argument('--kernel-report', type=Path, help='matching 24A446 kernel.json from UniXNU')
     cli.add_argument('--fdt-address', type=lambda s: int(s, 0), required=True)

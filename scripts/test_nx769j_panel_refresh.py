@@ -7,6 +7,49 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+TIMING = r"""
+#define main panel_fixture
+#include "Nx769jPanelRefresh.cpp"
+#undef main
+
+using namespace nx769j_panel;
+static uint64_t now;
+static uint64_t clockUs() { return now; }
+
+static void check(unsigned lateWindow, uint32_t lateUs, Result expected, unsigned packets) {
+    Model model;
+    seed(model);
+    unsigned window = 0;
+    auto read = [&](uint64_t address) { return model.get(address); };
+    auto write = [&](uint64_t address, uint32_t value) {
+        if (address == kDsiBase + kDsiCmdTrigger)
+            assert(!(model.get(kIntfBase + kIntfAutoRefresh) & 0x80000000u));
+        model.put(address, value);
+    };
+    auto wait = [&](uint32_t us) {
+        if (us == kMeasureUs && ++window == lateWindow) us = lateUs;
+        now += us;
+        model.wait(us);
+    };
+    Switcher<decltype(read), decltype(write), decltype(wait)> sw{read, write, wait, clockUs};
+    const auto measured = sw.run(120);
+    assert(sw.result == expected && model.triggers == packets);
+    assert((expected == Result::Measure && measured == 60) || measured == 0);
+    assert(model.get(kIntfBase + kIntfAutoRefresh) == 0x80000002u);
+    assert(model.get(kIntfBase + kIntfTearVsync) == 100);
+}
+
+int main() {
+    // A delayed read of an unchanged 60 Hz display can look like 120 Hz.
+    check(1, 240000, Result::Busy, 0);
+    check(1, 119999, Result::Busy, 0);
+    check(2, 240000, Result::Measure, 74);
+    check(3, 240000, Result::RollbackFailed, 74);
+    check(1, kMaxMeasureUs, Result::Measure, 74);
+    std::puts("PASS NX769J real-time sampling and quiescent rollback");
+}
+"""
+
 
 def main() -> None:
     compiler = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")
@@ -20,6 +63,14 @@ def main() -> None:
             str(ROOT / "package/tests/Nx769jPanelRefresh.cpp"), "-o", str(binary),
         ], check=True, timeout=120)
         subprocess.run([str(binary)], check=True, timeout=30)
+        source = Path(tmp) / "timing.cpp"
+        source.write_text(TIMING, encoding="ascii")
+        timed = Path(tmp) / "timing"
+        subprocess.run([
+            compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-I", str(ROOT / "package/tests"), str(source), "-o", str(timed),
+        ], check=True, timeout=120)
+        subprocess.run([str(timed)], check=True, timeout=30)
     builder = (ROOT / "scripts/build-gop-legacy-display-27.py").read_text(encoding="utf-8")
     assert "Nx769jPanelRefresh.o" in builder
     assert "nx769j_panel_refresh_start" in (ROOT / "package/display/LegacyDisplayProbe.cpp").read_text(encoding="utf-8")
@@ -38,6 +89,8 @@ struct IODeviceMemory {
 #define OSSafeReleaseNULL(object) do { if (object) { (object)->release(); (object) = nullptr; } } while (0)
 """,
         "IOKit/IOLib.h": "#pragma once\nvoid IODelay(unsigned);\n",
+        "mach/mach_time.h": "#pragma once\n#include <stdint.h>\nuint64_t mach_absolute_time();\n"
+                            "void absolutetime_to_nanoseconds(uint64_t, uint64_t *);\n",
         "pexpert/pexpert.h": "#pragma once\nbool PE_parse_boot_argn(const char *, void *, unsigned);\n",
         "libkern/libkern.h": "#pragma once\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n",
     }

@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "package/camera"
 KC_HASH = "fa07057bf34f33af1ec26681ad0c87c13e5aaa548a300740eddb0e92876e5f95"
 REFERENCE = ROOT / "3rds/UniXNU-caihong-breezeczz/scripts"
+WORK = Path(os.environ.get("NX769J_CAMERA_WORKSPACE", ROOT / "out")).resolve()
+DRIVER = WORK / "r24-camera"
+LAYOUT = WORK / "r24-camera-uvc"
 TARGET = {
     "controller": (0xfffffff008369f08, 0xfffffff00a61f394, 0x600),
     "port": (0xfffffff00836b210, 0xfffffff00a639278, 0x3f0),
@@ -95,10 +98,10 @@ def main():
     sys.path[:0] = [str(tree / "kits/XnuPrelink"), str(tree / "scripts")]
     from kernel_target import TRIPLE, check_object
     require(TRIPLE == "arm64e-apple-ios27.0", "Set UNIXNU_XNU_ARCH=arm64e and UNIXNU_IOS_VERSION=27.0")
-    out = ROOT / "out/r24-camera-uvc"
+    out = LAYOUT
     out.mkdir(exist_ok=True)
     (out / "audit.json").unlink(missing_ok=True)
-    driver = ROOT / "out/r24-camera"
+    driver = DRIVER
     build = runpy.run_path(str(ROOT / "scripts/build-nx769j-camera.py"))
     metadata = json.loads((driver / "camera-build.json").read_text())
     require(metadata["tree"] == str(tree) and metadata["driver_only"], "Driver tree mismatch")

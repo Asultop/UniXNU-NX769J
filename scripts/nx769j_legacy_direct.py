@@ -69,7 +69,6 @@ def patch(text: str) -> str:
                          '#include <IOKit/IOLib.h>\n#include <IOKit/IOBufferMemoryDescriptor.h>\n#include <kern/task.h>',
                          "buffer support")
     text = _replace_once(text, OLD_REFRESH, '''extern "C" unsigned native_legacy_refresh_hz(void);
-extern "C" uint32_t nx769j_compositor_submits(void);
 extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "measured refresh")
     timing = 'unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;'
     if text.count(timing) != 2:
@@ -108,8 +107,53 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = _replace_once(text, "const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);",
                          "const bool useE1Query=false;", "global fences")
     text = _replace_once(text, "gopFenceIrq=(irqMode!=0);", "gopFenceIrq=false;", "poll progress")
-    text = _replace_once(text, "if(!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences)",
-                         "if(!nx769j_compositor_submits())", "software producer")
+    # Owner counts require nx769j-gpu-diag=1. The pinned Adreno740 provider
+    # reports state 0 before publication, 1 for busy, 2 for a valid snapshot
+    # and 3 for a failed query. The CPU-only board stub also reports 0.
+    text = _replace_once(text, "        if(known && !fenceCaptured) {",
+                         """        if(!known && !detail[2] && !fenceCaptured && !fenceSince) {
+            fenceFor=nullptr;
+            *outE1={};
+            gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,0);
+            return true;
+        }
+        if(known && !fenceCaptured) {""", "unpublished GPU")
+    # A rejected DPU handoff still leaves the CPU reading compositor surfaces.
+    # Keep the fence timer until stop() even when the latch timer cannot start.
+    text = _replace_once(text, NEW_START, """if(!primary)return;
+        IOWorkLoop *loop=getWorkLoop();
+        if(!loop)return;
+        fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
+        if(!fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess) {
+            OSSafeReleaseNULL(fenceTimer);
+            return;
+        }
+        """ + NEW_START, "GOP fence timer")
+    text = _replace_once(text, """        IOWorkLoop *loop=getWorkLoop();
+        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);""",
+                         """        latchTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired);
+        if(!mdpMap || !directPages || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);""", "independent latch timer")
+    # A busy provider must not be mistaken for a completed render. Bound timer
+    # retries on GOP and leave the head to the family's normal timeout handling.
+    text = _replace_once(text, "        const bool useIrq=gopFenceIrq && known",
+                         """        if(!fenceTimer || (!directOn && fenceSlow))return false;
+        const bool useIrq=gopFenceIrq && known""", "GOP retry bound")
+    # Global progress does not require a mapped DPU slot. Check once before
+    # even the diagnostic centre-pixel read, regardless of presentation mode.
+    surface = """        noteSurface(surface,memory);
+        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);"""
+    text = _replace_once(text, surface, """        if(!gpuWrote(request,nullptr,&pendingE1)) {
+            transferred=fenceTimer && (directOn || !fenceSlow);
+            if(!transferred)native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+            return;
+        }
+""" + surface, "fence before surface access")
+    text = _replace_once(text, "            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}\n",
+                         "", "single global fence")
     text = _replace_once(text, "    void startDirect() {", STAGING.read_text(encoding="utf-8") +
                          "\n    void startDirect() {", "staging buffers")
     text = _replace_once(text, "        ++directClock;", """        if(!surface || !memory || !memory->getLength() ||
@@ -126,7 +170,6 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                pa>UINT64_MAX-length || (length+4095u)/4096u>8192u-count){ok=false;break;}""", "page bounds")
     text = _replace_once(text, "        if(directOn && !half && !gpuBypass && latchRequest)stat(5);",
                          """        if(half && directOn && !gpuBypass && !latchRequest && nxReady()) {
-            if(!gpuWrote(request,nullptr,&pendingE1)){transferred=true;return;}
             if(nxPresentHalf(request,memory,sourceStride,width,height))return;
         }
         if(directOn && !half && !gpuBypass && latchRequest)stat(5);""", "half presentation")

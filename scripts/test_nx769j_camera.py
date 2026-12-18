@@ -45,14 +45,20 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("-Wno-missing-designated-field-initializers", cmd)
         self.assertFalse(any("old." in arg or arg.startswith("-M") for arg in cmd))
 
-    def test_sensor_cci(self):
+    def run_cpp(self, source):
         compiler = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
         self.assertTrue(compiler, "camera runtime tests need a C++17 compiler")
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / ("sensor.exe" if os.name == "nt" else "sensor")
+            exe = Path(tmp) / ("test.exe" if os.name == "nt" else "test")
             subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                            str(SOURCE.parent / "tests" / "SensorCci.cpp"), "-o", str(exe)], check=True)
+                            str(SOURCE.parent / "tests" / source), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
+
+    def test_sensor_cci(self):
+        self.run_cpp("SensorCci.cpp")
+
+    def test_uvc_ports_and_load_failures(self):
+        self.run_cpp("UvcPorts.cpp")
 
     @unittest.skipUnless(LIVE_DTB.is_file(), "captured NX769J Android FDT unavailable")
     def test_live_fdt_routes(self):

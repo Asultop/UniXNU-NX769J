@@ -4,6 +4,7 @@
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 
 #include "Nx769jPanelRefresh.h"
 
@@ -52,6 +53,13 @@ void delayUs(uint32_t us)
     IODelay(us);
 }
 
+uint64_t clockUs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000u;
+}
+
 } // namespace
 
 extern "C" unsigned native_legacy_refresh_hz(void)
@@ -81,14 +89,14 @@ extern "C" bool nx769j_panel_refresh_start(void)
     }
 
     nx769j_panel::Switcher<decltype(read32), decltype(write32), decltype(delayUs)> switcher{
-        read32, write32, delayUs
+        read32, write32, delayUs, clockUs
     };
     const uint32_t measured = switcher.run(target);
     const unsigned published = switcher.result == nx769j_panel::Result::Ok ? target : 60;
     __atomic_store_n(&gHz, published, __ATOMIC_RELEASE);
-    printf("NX769J PANEL refresh target=%u result=%s measured=%u frames=%u packets=%u before=%u published=%u\n",
+    printf("NX769J PANEL refresh target=%u result=%s measured=%u frames=%u packets=%u before=%u published=%u elapsed_us=%u\n",
            target, nx769j_panel::name(switcher.result), measured, switcher.frames, switcher.packets,
-           switcher.previousHz, published);
+           switcher.previousHz, published, switcher.elapsedUs);
 
     OSSafeReleaseNULL(gDsi);
     OSSafeReleaseNULL(gMdss);

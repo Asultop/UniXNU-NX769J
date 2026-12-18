@@ -20,9 +20,43 @@ struct WcnProvider {
     // until the board's WLAN sequence has been qualified.
     bool wlan;
     unsigned wlanOrder[8];
+    // An uncertain in-flight request blocks even idempotent get/put calls.
+    int (*health)(void *) = nullptr;
 };
 
 // Pass a read-only copy of the NX769J command database. The copy is only
 // needed during binding. Without a provider both get calls return ENXIO.
 int bindWcnPower(const WcnProvider &, const uint8_t *db, size_t bytes);
+
+// Independent, verified HLOS requests indexed by supplies[]. Initial DT
+// voltages and the RAM51-54 all-zero DRV2 responses are not valid baselines.
+struct WcnVote {
+    uint32_t address, millivolts, enabled;
+};
+struct WcnGrant {
+    WcnVote prior[8];
+    void *context;
+    // The owner pins the baseline, all other AP users of these supplies,
+    // reference clocks and DRV2 IRQ handling through the last put. Exclude
+    // uncoordinated DRV2 writers (including USB and camera). Check the same
+    // grant on every access. Neither callback may sleep or reenter.
+    bool (*owned)(void *);
+    bool (*ready)(void *, unsigned radio);
+    // Leave false until the NX769J Kiwi sequence is independently qualified.
+    bool wlanQualified;
+};
+
+// Boot-lifetime DRV2 mapping at 0x17a20000. Ordered callbacks use byte
+// offsets. Binding only inspects the cmd-db copy. No probe starts the radio.
+struct WcnRsc {
+    void *context;
+    uint32_t (*read)(void *, unsigned);
+    void (*write)(void *, unsigned, uint32_t);
+    void (*delayUs)(void *, unsigned);
+};
+int bindWcnDrv2(const WcnGrant &, const WcnRsc &, const uint32_t *db, size_t bytes);
+#ifdef KERNEL
+int bindWcnDrv2(const WcnGrant &, volatile uint32_t *drv2, size_t mappedBytes,
+                const uint32_t *db, size_t bytes);
+#endif
 } // namespace nx_radio

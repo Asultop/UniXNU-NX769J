@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NX769J Pure-Kernel Virtual UVC 1.1 Camera Host Controller
 //
-// Subclasses stock AppleUSBHostController & AppleUSBHostPort (macOS 27.3 IOUSBHostFamily)
+// Subclasses AppleUSBHostController and AppleUSBHostPort from 24A446 IOUSBHostFamily
 // to present NX769J physical SM8650 S5KGN5SP03 (rear) and OV16A1Q (front) cameras as
 // standard USB 2.0 High-Speed UVC 1.1 Bulk-IN cameras (1280x720 YUY2 @ 30fps).
-// Matched automatically by stock pre-signed Apple UVCAssistant.systemextension with zero
-// userspace hacks or system image modifications.
+// Matching the virtual interfaces to an iOS capture client requires device evidence.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
@@ -22,6 +21,7 @@
 #include <string.h>
 #include "OriginalUsbUvcABI.h"
 #include "PadCamera.h"
+#include "Nx769jUvc.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -69,7 +69,7 @@ struct __attribute__((packed)) UvcProbeCommit {
 };
 static_assert(sizeof(UvcProbeCommit) == 34, "UVC 1.1 Probe/Commit struct size");
 
-// Standard USB 2.0 Device Descriptor template (idProduct patched per camera: 0x2770 Rear, 0x2771 Front)
+// Standard USB 2.0 device descriptor. Rear PID is 0x2771, front PID is 0x2770.
 static const uint8_t kDeviceDescTemplate[18] = {
     18,         // bLength
     0x01,       // bDescriptorType = DEVICE
@@ -282,6 +282,7 @@ constexpr size_t kMaxQueue = 64;
 
 struct UvcStats {
     uint32_t stage = 0;
+    int32_t loadStatus = 0;
     uint32_t portsCreated = 0;
     uint32_t devicesCreated = 0;
     uint32_t pipesCreated = 0;
@@ -373,8 +374,7 @@ public:
     uint8_t          cfgVal[kOpdCamCount]{};
     IOService       *devByCam[kOpdCamCount]{};
     PadVirtualUvcPort *ports[kOpdCamCount]{};
-    uint32_t         portCamMap[kOpdCamCount + 1]{}; // portNum (1..2) -> camIdx
-    uint32_t         numPorts = 0;
+    nx769j::UvcPorts routes{};
     uint16_t         nextUsbAddr = 0;
     bool             portsCreatedFlag = false;
     bool             streamerRunning = false;
@@ -463,20 +463,11 @@ public:
         IOReturn rc = super::HC_CREATE_PORTS();
         if (rc != kIOReturnSuccess) return rc;
 
-        // Enumerate Rear FIRST (Port 1, PID 0x2771) and Front SECOND (Port 2, PID 0x2770) so Front
-        // is the most-recently-attached device (matching first in IOKit LIFO UVCAssistant discovery
-        // and winning macOS AVCaptureDevice.systemPreferredCamera by default on a desk/stand tablet).
-        uint32_t camsToExpose[kOpdCamCount];
-        uint32_t nCams = 0;
-        if (opd2404_camera_is_present(kOpdCamRear))  camsToExpose[nCams++] = kOpdCamRear;
-        if (opd2404_camera_is_present(kOpdCamFront)) camsToExpose[nCams++] = kOpdCamFront;
-        if (nCams == 0) camsToExpose[nCams++] = kOpdCamFront;
-        if (nCams > numPorts) nCams = numPorts;
-
-        for (uint32_t i = 0; i < nCams; ++i) {
+        // The rear port comes first when both sensors are present.
+        // A single detected sensor always occupies port one.
+        for (uint32_t i = 0; i < routes.count; ++i) {
             const uint32_t portNum = i + 1u;
-            const uint32_t camIdx = camsToExpose[i];
-            portCamMap[portNum] = camIdx;
+            const uint32_t camIdx = routes.camera[portNum];
 
             OSDictionary *pdict = OSDictionary::withCapacity(6);
             if (!pdict) continue;
@@ -527,7 +518,7 @@ public:
             // in routeOrPort, so map portIdx from either direct portNum (1..2) or top nibble of locationID.
             uint32_t portNum = routeOrPort;
             if (portNum > kOpdCamCount) portNum = (routeOrPort >> 20) & 0xfu;
-            const uint32_t camIdx = (portNum >= 1u && portNum <= kOpdCamCount) ? portCamMap[portNum] : portCamMap[1];
+            const uint32_t camIdx = routes.camera[(portNum >= 1u && portNum <= routes.count) ? portNum : 1u];
             if (camIdx < kOpdCamCount) devByCam[camIdx] = dev;
             gUvcStats.devicesCreated++;
         }
@@ -565,9 +556,9 @@ public:
             for (uint32_t i = 0; i < kOpdCamCount; ++i)
                 if (devByCam[i] == dev) return i;
             const uint16_t addr = uvc_dev_get_address(dev);
-            if (addr >= 1 && addr <= kOpdCamCount) return portCamMap[addr];
+            if (addr >= 1 && addr <= routes.count) return routes.camera[addr];
         }
-        return portCamMap[1];
+        return routes.camera[1];
     }
 
     IOReturn handleControl(void *req, uint32_t camIdx, const UsbSetupPacket *s) {
@@ -965,8 +956,10 @@ extern "C" void opd2404_uvc_start(void)
         return;
 
     gUvcStats.stage = 1;
-    (void)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBCommon");
-    (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
+    auto routes = nx769j::uvcPorts(opd2404_camera_is_present(kOpdCamRear),
+                                   opd2404_camera_is_present(kOpdCamFront));
+    const auto failure = nx769j::prepareUvc(routes, OSKextLoadKextWithIdentifier, gUvcStats.loadStatus);
+    if (failure) { gUvcStats.stage = failure; return; }
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) { gUvcStats.stage = 91; return; }
     pad_virtual_uvc_static_init();
@@ -1000,14 +993,9 @@ extern "C" void opd2404_uvc_start(void)
     auto *hc = new PadVirtualUvcController;
     if (!hc) { gUvcStats.stage = 5; return; }
 
-    uint32_t portCount = 0;
-    if (opd2404_camera_is_present(kOpdCamRear))  portCount++;
-    if (opd2404_camera_is_present(kOpdCamFront)) portCount++;
-    if (portCount == 0) portCount = 1;
-
     OSDictionary *props = OSDictionary::withCapacity(6);
     if (props) {
-        OSData *pc = OSData::withBytes(&portCount, sizeof(portCount));
+        OSData *pc = OSData::withBytes(&routes.count, sizeof(routes.count));
         OSNumber *loc = OSNumber::withNumber(0x05000000ULL, 32);
         if (pc)  { props->setObject("port-count", pc); pc->release(); }
         if (loc) { props->setObject("locationID", loc); loc->release(); }
@@ -1020,7 +1008,7 @@ extern "C" void opd2404_uvc_start(void)
         return;
     }
     OSSafeReleaseNULL(props);
-    hc->numPorts = portCount;
+    hc->routes = routes;
     hc->setName("PadVirtualUvcController");
 
     if (!hc->attach(nub)) {
@@ -1107,7 +1095,7 @@ extern "C" size_t opd2404_uvc_report(char *dst, size_t cap)
     int n = snprintf(dst, cap,
         "uvc: stage=%u pwr=%lu/%lu prc=0x%x/0x%x rrc=0x%x/0x%x drc=0x%x/0x%x ports=%u devs=%u pipes=%u "
         "ctrl=%u/%u probe=%u commit=%u bulk=%u frames=%u aborts=%u open=%u close=%u "
-        "c0=(0x%llx,%u->%u,0x%x) c1=(0x%llx,%u->%u,0x%x)\n",
+        "c0=(0x%llx,%u->%u,0x%x) c1=(0x%llx,%u->%u,0x%x) load=0x%x\n",
         gUvcStats.stage, hcPwr, p0Pwr,
         unsigned(gUvcStats.hcPwrRc), unsigned(gUvcStats.p0PwrRc),
         unsigned(gUvcStats.p0ResetRc), unsigned(gUvcStats.p1ResetRc),
@@ -1117,6 +1105,7 @@ extern "C" size_t opd2404_uvc_report(char *dst, size_t cap)
         gUvcStats.bulkReqs, gUvcStats.bulkFramesSent, gUvcStats.bulkAborts,
         gUvcStats.streamOpens, gUvcStats.streamCloses,
         (unsigned long long)gUvcStats.lastSetup[0], gUvcStats.lastIoLen[0], gUvcStats.lastXfer[0], unsigned(gUvcStats.lastSt[0]),
-        (unsigned long long)gUvcStats.lastSetup[1], gUvcStats.lastIoLen[1], gUvcStats.lastXfer[1], unsigned(gUvcStats.lastSt[1]));
+        (unsigned long long)gUvcStats.lastSetup[1], gUvcStats.lastIoLen[1], gUvcStats.lastXfer[1], unsigned(gUvcStats.lastSt[1]),
+        unsigned(gUvcStats.loadStatus));
     return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1) : 0;
 }

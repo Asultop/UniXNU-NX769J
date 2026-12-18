@@ -19,16 +19,24 @@ can have a larger stride. The CPU path copies the visible rectangle only.
 The provider validates the mapped GOP, the power domains and VIG0 before
 attempting a mode change. The active profile asks for 120 Hz. The DSI FIFO
 carries the Magic9 timing commands, including padding for odd word counts.
-The driver checks the frame counter over 120 ms. It publishes 120 Hz only for
-14 or 15 frames, and retries the complete 60 Hz switch on failure. An
+The driver measures elapsed time around each frame counter sample. It accepts
+14 or 15 frames for 120 Hz only in a 120000 to 122222 microsecond window.
+An invalid first window prevents a mode change. After a failed mode change,
+the driver pauses automatic transfers before sending the 60 Hz commands and
+restores the original tear timing and auto-refresh settings. An
 unconfirmed rollback leaves direct scanout disabled. The panel still needs
 hardware validation. See [DPU handoff checks](dpu/README.md).
 
 The single VIG and CTL0 offsets are relative to MDSS at `0x0ae00000`.
 The display owns the `0x1c00` stream only when its disabled stage-1 context
 passes the shared-bank and alias checks. The SM8650 lock serializes
-context setup. The page tables cover the firmware splash and scanout slots. The provider polls Adreno's global
-fences once the compositor has submitted work. It can scan out BGRA directly
+context setup. The page tables cover the firmware splash and scanout slots.
+Both direct scanout and GOP copies check Adreno's global fence before reading
+the surface. The check works with GPU diagnostics disabled. A busy query keeps
+the previous frame visible. If direct scanout is off, the GOP timer stops
+polling after 250 ms and leaves the pending swap for a retry or family
+cancellation. Global fences cover only work already submitted to the GPU.
+The provider can scan out BGRA directly
 and converts RGhA into one of two idle BGRA buffers. It checks the VIG0 address
 and CTL0 flush bit before retiring a flip or a return to GOP. Failed unmaps
 keep their backing pages wired. The color conversion defaults to encoded

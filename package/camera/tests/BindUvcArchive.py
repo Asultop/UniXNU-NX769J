@@ -11,10 +11,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from CheckUvcLayout import ROOT, KC_HASH, REFERENCE, digest, require
+from CheckUvcLayout import DRIVER, LAYOUT, WORK, KC_HASH, REFERENCE, digest, require
 
-BASE = ROOT / "out/r24-camera-uvc"
-OUT = ROOT / "out/r25-camera-uvc"
+BASE = LAYOUT
+OUT = WORK / "r25-camera-uvc"
 HOST = "com.apple.iokit.IOUSBHostFamily"
 
 
@@ -203,7 +203,7 @@ def nm(path, flags):
     return set(subprocess.check_output(["llvm-nm", flags, path], text=True).splitlines())
 
 
-def link_board(tree, inputs, stubs, constants, targets, data, remaining):
+def link_board(tree, inputs, stubs, constants, targets, data, remaining, pack):
     from kernel_target import check_object
     from kc_image import Image
     metadata = json.loads((tree.parent / "kernel/kernel.json").read_text())
@@ -227,8 +227,12 @@ def link_board(tree, inputs, stubs, constants, targets, data, remaining):
     # ld64 -r with absolute definitions can silently retarget branches to symbol
     # zero. Keep addresses.o separate through the final native kernel link.
     obj = OUT / "NX769JCamera.staged.o"
+    # Isolate these sections before the board link. The default data section
+    # otherwise crosses the next 16 KiB __percpu alignment boundary.
+    placement = ["-rename_section", "__DATA", "__data", "__DATA", "__cam_state",
+                 "-rename_section", "__TEXT", "__const", "__DATA_CONST", "__cam_tables"] if pack else []
     subprocess.run(["xcrun", "ld", "-r", "-arch", "arm64e", "-platform_version", "ios", "27.0", "27.0",
-                    "-o", obj, camera, uvc, stubs], check=True, env={**os.environ, "TMPDIR": str(OUT)})
+                    *placement, "-o", obj, camera, uvc, stubs], check=True, env={**os.environ, "TMPDIR": str(OUT)})
     check_object(obj.read_bytes(), obj.name)
     verify_stubs(obj, targets.keys() - data)
     require(usb_relocations(obj, targets) == usb_relocations(uvc, targets), "USB relocations changed")
@@ -245,13 +249,14 @@ def link_board(tree, inputs, stubs, constants, targets, data, remaining):
     return dict(native_sha256=metadata["inputs"]["native_sha256"], fileset_sha256=metadata["candidate_sha256"],
                 host_retained=host_present, public_imports=sorted(remaining & public),
                 private_externals=sorted(private), reused_rpmh=sorted(duplicate),
-                object_sha256=digest(obj), archive_sha256=digest(archive))
+                object_sha256=digest(obj), archive_sha256=digest(archive), packed=pack)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", required=True, type=Path)
     parser.add_argument("--tree", required=True, type=Path)
+    parser.add_argument("--pack", action="store_true", help="place camera sections for the isolated D94AP link")
     args = parser.parse_args()
     tree = args.tree.resolve()
     sys.path[:0] = [str(tree / "kits/XnuPrelink"), str(tree / "scripts")]
@@ -260,16 +265,21 @@ def main():
     OUT.mkdir(exist_ok=True)
     report = OUT / "binding-audit.json"
     report.unlink(missing_ok=True)
-    require(digest(BASE / "audit.json") == "5548613225871a14a9e8258bab074150480407d5b95a930861424297247be7de",
-            "Expected reviewed r24 archive audit")
     audit = json.loads((BASE / "audit.json").read_text())
+    # Rebuilding in a private directory changes object and archive hashes.
+    # Pin the reviewed ABI independently, then verify all local binaries.
+    abi = {k: v for k, v in audit.items() if k not in ("objects", "archive_sha256")}
+    require(hashlib.sha256(json.dumps(abi, sort_keys=True).encode()).hexdigest() ==
+            "d3893395f7646e0b539d726ffddc98f7b79d6d9decf6984e1acf0f9c1acd7ba8", "Changed D94AP camera ABI")
+    require(list(audit["objects"]) == ["QcomRpmh.c.o", "PadCamera.cpp.o", "PadVirtualUvc.late.o"] and
+            digest(BASE / "libNX769JCamera.a") == audit["archive_sha256"], "Changed unbound archive")
     require(digest(BASE / "uvc-layout.json") == "b6e1c4d43981e3d8d5597006898bc80f51ded520275bc3f63cb5e7ad98228ae5",
             "Expected reviewed D94AP layout")
     layout = json.loads((BASE / "uvc-layout.json").read_text())
     targets, data, evidence = checked_targets(args.kernel, audit, layout)
     inputs = []
     for member, sha in audit["objects"].items():
-        obj = (BASE if member == "PadVirtualUvc.late.o" else ROOT / "out/r24-camera") / member
+        obj = (BASE if member == "PadVirtualUvc.late.o" else DRIVER) / member
         require(digest(obj) == sha, f"Changed input {member}")
         check_object(obj.read_bytes(), member)
         inputs.append(obj)
@@ -302,7 +312,7 @@ def main():
     result = dict(kernelcache_sha256=KC_HASH, target=TRIPLE, archive_sha256=digest(archive),
                   targets={k: hex(v) for k, v in targets.items()}, evidence=evidence, relocation_types=dict(uses),
                   branch_stubs=len(functions), class_data=sorted(data), remaining=sorted(remaining), kernel_linked=False,
-                  board=link_board(tree, inputs, stubs, constants, targets, data, remaining))
+                  board=link_board(tree, inputs, stubs, constants, targets, data, remaining, args.pack))
     report.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(f"{len(targets)} bindings, {len(functions)} stubs, {sum(uses.values())} USB relocations, "
           f"{len(remaining)} external imports, SHA-256 {digest(archive)}")

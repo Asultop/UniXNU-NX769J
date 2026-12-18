@@ -1,6 +1,7 @@
 """Exercise the WCN lease manager without accessing hardware."""
 import os
 from pathlib import Path
+from struct import pack
 import subprocess
 import tempfile
 import unittest
@@ -26,8 +27,10 @@ class WcnPowerTests(unittest.TestCase):
             subprocess.run([os.getenv('CXX', 'c++'), '-std=c++17', '-pthread', *flags,
                             package / 'Nx769jWcnPower.cpp', package / 'tests/Nx769jWcnPower.cpp',
                             obj, '-o', exe], check=True)
-            subprocess.run([exe], check=True, timeout=30)
-            subprocess.run([exe, 'bt-only'], check=True, timeout=30)
+            for args in ([], ['bt-only'], ['drv2'], ['drv2-bt'], ['inherited'],
+                         ['timeout'], ['lost'], ['drop-timeout'], ['bad-irq'], ['stuck-irq']):
+                with self.subTest(scenario=args):
+                    subprocess.run([exe, *args], check=True, timeout=30)
 
     def test_stock_routes(self):
         paths = [ROOT / 'out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb',
@@ -37,7 +40,22 @@ class WcnPowerTests(unittest.TestCase):
         for path in paths:
             if path.is_file():
                 with self.subTest(tree=path.name):
-                    nx769j_wifi.check_radio(nx769j_stock_fdt.tree(path.read_bytes()))
+                    nodes = nx769j_stock_fdt.tree(path.read_bytes())
+                    nx769j_wifi.check_radio(nodes)
+                    handles = nx769j_stock_fdt.handles(nodes)
+                    drv = nx769j_wifi.DRV
+                    self.assertEqual(nodes[drv]['qcom,tcs-offset'], pack('>I', 0xd00))
+                    self.assertEqual(nodes[drv + '/channel@0']['qcom,tcs-config'],
+                                     pack('>10I', 2, 3, 0, 2, 1, 2, 3, 0, 4, 1))
+                    bounds = []
+                    for _, _, wlan, _ in nx769j_wifi.RAILS:
+                        supply = nodes[nx769j_wifi.RADIO][wlan + '-supply']
+                        output = nodes[handles[supply]]
+                        bounds.append(tuple(int.from_bytes(output[f'regulator-{side}-microvolt'], 'big')
+                                            for side in ('min', 'max')))
+                    self.assertEqual(bounds, [(low * 1000, high * 1000) for low, high in (
+                        (1800, 1800), (1200, 1200), (1776, 1860), (1224, 1348),
+                        (904, 1064), (1856, 2000), (500, 1036), (300, 1004))])
         self.assertEqual([bool(bt) for _, _, _, bt in nx769j_wifi.RAILS], [True]*6 + [False]*2)
 
 

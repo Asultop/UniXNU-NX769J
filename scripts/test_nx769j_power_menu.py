@@ -45,6 +45,11 @@ def prepare(image, fat, fixture, report, diagnostic):
     del raw
     menu = '/EFI/UniXNU/unixnu.toml'
     with PyFatFS(str(fat)) as vol:
+        import nx769j_adsp_ram as adsp_ram
+        if vol.exists(adsp_ram.DEST):
+            adsp_ram.verify(vol.readbytes(adsp_ram.DEST))
+            require('NX769J ADSP RAM verified'.encode('utf-16le') in drivers['DarwinBoot'],
+                    'unpaired RAM media loader')
         config = vol.readbytes(menu)
         spec = tomllib.loads(config.decode())
         default = 'edl' if diagnostic else 'xnu'
@@ -68,10 +73,14 @@ def prepare(image, fat, fixture, report, diagnostic):
 
 
 def exercise(args, fat, work, mode, command):
+    from pyfatfs.PyFatFS import PyFatFS
+    import nx769j_adsp_ram as adsp_ram
+    with PyFatFS(str(fat), read_only=True) as volume:
+        check_ram = volume.exists(adsp_ram.DEST)
     log = args.out / (mode + '.log')
     err = log.with_suffix('.stderr')
     cmd = command(fat, args.qemu, work / (mode + '.vars'))
-    if mode == 'xnu':
+    if mode in ('xnu', 'xnu-reject'):
         cmd[cmd.index('-m') + 1] = f'{max(8, args.gib + 3)}G'
     cmd += ['-display', 'none', '-serial', f'file:{log}', '-monitor', 'stdio',
             '-semihosting-config', 'enable=on,target=native']
@@ -93,11 +102,25 @@ def exercise(args, fat, work, mode, command):
             end = time.monotonic() + 90
             while time.monotonic() < end:
                 data = log.read_bytes() if log.exists() else b''
+                if mode not in ('xnu', 'xnu-reject'):
+                    require(b'NX769J ADSP RAM' not in data, 'ADSP media accessed outside the XNU route')
                 if keys and keys[0][0] in data:
                     vm.stdin.write(f'sendkey {keys.pop(0)[1]}\n'.encode())
                     vm.stdin.flush()
                 ready = start in data and b'PASS NX769J FAT 128 MiB read-only LBA 262143' in data
                 if ready and not keys:
+                    if mode == 'xnu-reject':
+                        require(b'NX769J ADSP RAM verified' not in data and
+                                b'inputs validated; exiting boot services' not in data,
+                                'Corrupt ADSP archive reached the handoff')
+                        # UniXNU changes the default to the configured fallback
+                        # after an XNU error. Stop at the redisplayed menu.
+                        rejection = b'NX769J ADSP RAM rejected Security Violation'
+                        if rejection in data:
+                            after = data.split(rejection, 1)[1]
+                            refused = b'menu: entry 0 returned Security Violation'
+                            if refused in after and b'menu: shown 4 entries,' in after.split(refused, 1)[1]:
+                                return
                     if mode == 'android' and vm.poll() is not None:
                         require(b'PASS restored header' in err.read_bytes() and
                                 b'action: boot-android: Success' in data, 'Android handoff failed')
@@ -122,6 +145,9 @@ def exercise(args, fat, work, mode, command):
                     if mode == 'edl' and edl:
                         return
                     if mode == 'xnu' and b'inputs validated; exiting boot services' in data:
+                        if check_ram:
+                            require(data.count(b'NX769J ADSP RAM verified files=60 released=1 submitted=0') == 1,
+                                    'DarwinBoot did not verify and disconnect the RAM disk')
                         if args.edl_menu_test:
                             require(edl, 'missing diagnostic EDL dispatch or A72 guard')
                         match = re.search(rb'ARM64 va=\S+ pa=\S+ args=(0x[0-9a-fA-F]+)', data)
@@ -165,9 +191,25 @@ def main():
         for mode in (['android', 'xnu'] if args.edl_menu_test else ['android'] + (['twrp'] if args.recovery else []) + ['edl', 'xnu']):
             exercise(args, fat, work, mode, command)
             print('PASS QEMU', mode, flush=True)
+        # Corrupt one byte in the disposable emulator copy after the positive
+        # routes. Force DarwinBoot itself to reject the archive before mounting.
+        from pyfatfs.PyFatFS import PyFatFS
+        import nx769j_adsp_ram as adsp_ram
+        with PyFatFS(str(fat)) as volume:
+            ram = volume.exists(adsp_ram.DEST)
+            if ram:
+                with volume.openbin(adsp_ram.DEST, 'r+') as blob:
+                    blob.seek(13)
+                    value = blob.read(1)[0]
+                    blob.seek(13)
+                    blob.write(bytes([value ^ 1]))
+        if ram:
+            exercise(args, fat, work, 'xnu-reject', command)
+            print('PASS QEMU xnu-reject', flush=True)
     require(before == hashlib.sha256(args.boot.read_bytes()).hexdigest(), 'image changed during QEMU')
     (args.out / 'verified.json').write_text(json.dumps(dict(boot_sha256=before, drivers=pins,
-        edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE, recovery=args.recovery), indent=2))
+        edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE, recovery=args.recovery,
+        adsp_ram_sha256=adsp_ram.PACKED_SHA if ram else None), indent=2))
 
 
 if __name__ == '__main__':

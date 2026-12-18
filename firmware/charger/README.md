@@ -1,7 +1,58 @@
 # NX769J FULL_ADSP handoff
 
-This standalone 24A446 library has no entry point or dispatcher. The active FD
-and boot path do not link it. The integrating application must declare the
+## R27 RAM media
+
+The 24A446 normal loader can open a private 24 MiB FAT16 volume after the
+user selects the XNU entry. It reads a 10058456-byte LZMA archive from the
+existing 128 MiB startup FAT. It verifies both digests before publishing a
+read-only logical partition, checks the 60 files through EFI Simple File
+System and disconnects the RAM volume before allocating the XNU window.
+The Android, TWRP and EDL actions do not call this loader.
+
+Use Windows Python with pyfatfs for the first command. Use WSL, Mu
+BaseTools and LLVM for the next two commands. Supply a new output directory
+and an existing matching R24 normal FD. Keep all vendor inputs and output
+images outside Git.
+
+~~~powershell
+New-Item -ItemType Directory -Force out/r27/charger
+python -B scripts/nx769j_adsp_ram.py --modem D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/modem.img --out out/r27/charger/adsp.lzm
+wsl -e bash -lc 'python3 -B firmware/charger/build-ram-loader.py --core "$HOME/unixnu/UniXNU" --mu "$(cat out/r24-uefi/wsl-path.txt)/Mu_Basecore" --base out/r24-uefi/normal.fd --out out/r27/loader1'
+wsl -e python3 -B firmware/charger/owner/test_ram_selector.py -v
+~~~
+
+Pass the new normal.fd to scripts/build-power-on-image.py with
+--adsp-ram out/r27/charger/adsp.lzm and the normal 24A446 inputs. The
+loader builder uses the Mu decoder and a private streaming SHA-256
+implementation. R27 preserves 41 unrelated FFS records. Its inner FV
+occupies 0x405000 bytes. The normal hardware FD runs a media check only.
+
+The pinned HyperOS4 PILDxe filter selects non-removable GPT media by type
+GUID. The simulated ARM64 mount and file-open paths at RVAs 0x7a9c and
+0x7cc4 both call the selector at 0x7624. The RAM disk has a vendor node,
+a hard drive node, its own partition identity and the requested type
+protocol. A second match, removable media and MBR media fail the replay.
+The QEMU menu test exercises the actual loader and emulated EFI filesystem
+separately. A modified archive must return Security Violation before exit.
+
+The RAM disk has no physical controller and cannot grant transport
+ownership. R27 has no vendor PIL or UFS producer. A future launch needs
+the original FV2 Freeform configuration, audited power and secure monitor
+providers, a current-boot AP grant, protected reservations and a distinct
+RAM source check. Never label this disk as the physical modem_a partition.
+
+The separate offline tools in owner/ test the next inputs. Run
+`test_ram_config.py` and `test_ram_providers.py` under WSL with the
+original vendor firmware. The former checks the stock Freeform file
+against the donor, verifies its UI and RAW sections and preserves the
+original SEC and APRIORI. The latter checks an inert archive of 18 exact
+PEs with their GUIDs and dependency expressions. Archive order does not
+specify dispatch order. Neither artifact is present in the R27 boot image.
+
+## Physical UFS library
+
+This standalone 24A446 library has no entry point or dispatcher. The RAM
+loader shares only its file checks. The integrating application must declare the
 library class in its package, map the INF and provide a working BaseCryptLib
 SHA-256 implementation. Never use the null crypto library.
 

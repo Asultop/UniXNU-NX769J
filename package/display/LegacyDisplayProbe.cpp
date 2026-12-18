@@ -399,7 +399,10 @@ __attribute__((weak)) int native_gpu_trace_enabled(void) { return 0; }
 __attribute__((weak)) uint32_t nx769j_compositor_submits(void) { return 0; }
 __attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 __attribute__((weak)) bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
-__attribute__((weak)) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
+__attribute__((weak)) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *detail) {
+    if (detail) detail[0] = detail[1] = detail[2] = 0; // No GPU published.
+    return false;
+}
 struct NativeAdrenoSurfaceFenceInfo;
 bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
 void native_adreno_register_display_wake(void (*)(void *), void *) {}

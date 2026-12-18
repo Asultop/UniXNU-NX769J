@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import BindUvcArchive as binding
+from CheckUvcKernel import check_branches
 
 
 class LinkChecks(unittest.TestCase):
@@ -16,6 +17,17 @@ class LinkChecks(unittest.TestCase):
         report = json.loads((binding.OUT / "binding-audit.json").read_text())
         cls.targets = report["targets"]
         cls.functions = cls.targets.keys() - set(report["class_data"])
+
+    def test_native_branch_identity(self):
+        bindings = {"targets": self.targets, "class_data": list(self.targets.keys() - self.functions)}
+        rows = [{"symbol": name, "owner": binding.HOST, "target": self.targets[name]}
+                for name in sorted(self.functions)]
+        report = {"native_original_branches": rows}
+        check_branches(report, bindings)
+        for change in ({"owner": "com.apple.kernel"}, {"target": "0x0"}, {"symbol": rows[1]["symbol"]}):
+            with self.subTest(change=change), patch.dict(rows[0], change):
+                with self.assertRaisesRegex(SystemExit, "Missing or misdirected"):
+                    check_branches(report, bindings)
 
     def test_staged_relocations(self):
         self.assertEqual(len(self.functions), 215)
