@@ -29,6 +29,7 @@ def compile_driver(tree, out):
             raise SystemExit(f'Run QcaBluetooth/tools/prepare-linux.py to stage {name}')
     out.mkdir(parents=True, exist_ok=True)
     sources = [PACKAGE / 'BluetoothRuntime.cpp', PACKAGE / 'BluetoothFirmware.c',
+               PACKAGE / 'Nx769jWcnPower.cpp', PACKAGE / 'QcomRpmh.c',
                KIT / 'Sm8650GeniUart.c', KIT / 'Sm8650Gcc.c',
                QBT / 'src/qbt_core.c', QBT / 'src/qbt_linux.c',
                QBT / 'src/qbt_transport.c', QBT / 'out/linux/btqca.c']
@@ -76,7 +77,20 @@ def compile_driver(tree, out):
             raise SystemExit(f'Compilation failed for {src.name}')
         check_object(obj.read_bytes(), src.stem)
         print('arm64e iOS 27.0 PASS', obj.name, flush=True)
-    print('Driver objects only. WCN power backend, kernel link and hardware remain unverified.')
+    def symbols(name, flag):
+        return set(subprocess.check_output(
+            [os.getenv('LLVM_NM', 'llvm-nm'), '-g', '-j', flag, out / (name + '.o')],
+            text=True).splitlines())
+
+    calls = {'_sheng_wcn_power_get', '_sheng_wcn_power_put'}
+    exports = calls | {'_sheng_wcn_power_owners'}
+    if (not calls <= symbols('BluetoothRuntime', '--undefined-only') or
+            not exports <= symbols('Nx769jWcnPower', '--defined-only') or
+            '_qcom_cmd_db_find' not in symbols('Nx769jWcnPower', '--undefined-only') or
+            '_qcom_cmd_db_find' not in symbols('QcomRpmh', '--defined-only')):
+        raise SystemExit('Missing WCN power or command database symbol')
+    print('WCN power and command database object symbols PASS')
+    print('Driver objects only. No hardware regulator provider, kernel link or device test.')
 
 
 def main():

@@ -240,6 +240,10 @@ class BootProgressTest(unittest.TestCase):
         stream = ObserverText(messages.append)
         lines = [b'NX769J OwnerData UFS first=120856320 blocks=1048576 fua=1 xid=9',
                  b'NX769J UFS Data started bytes=4294967296 internal=1 fua=1',
+                 b'NX769J storage Data blocks=1048576 size=4096 available=869271 clones=0',
+                 b'NX769J storage Data stat-error=45 clones=-1',
+                 b'NX769J storage cache stage=6 status=0',
+                 b'NX769J storage cache stage=0 status=22',
                  b'NX769J OwnerData class D (unencrypted APFS)',
                  b'NX769J OwnerData first durable write bytes=16834560',
                  b'NX769J OwnerData I/O failed write=1 block=17 count=2']

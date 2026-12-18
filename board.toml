@@ -323,7 +323,7 @@ kernel_args = [
   # endpoint that carries it. The legacy 0060:a0 voltage window is diagnostic-only.
   "nx769j-smp2p=1", "nx769j-aop-link=1", "nx769j-batt=2",
   # The 16 GiB desktop keeps both authenticated hash tables in wired memory.
-  "native-vroot-cache=0", "nx769j-kick=1", "nx769j-wallpaper=1", "nx-data=1",
+  "native-vroot-cache=0", "nx769j-kick=1", "nx769j-wallpaper=1", "nx-data=1", "nx-sa=1",
   "nx769j-gpu=11", "sheng-gpu-addon=1",
   "validation_disables=0x10040", "owner-staged-apps=1", "owner-dataprotect=1", "offline-key-events=1", "sheng-aks=1", "offline-mobile-graphics-load=1",
   "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
@@ -331,8 +331,8 @@ kernel_args = [
 ]
 
 [payload.runtime]
-# Keep the generic runtime off for this board archive build. The accompanying
-# Unixnu patch removes only this job gate when a runtime cache is assembled.
+# The board-owned addon carries the signed SpaceAttribution cache.
+# Keep the generic runtime off for this archive build.
 enabled = false
 # SpaceAttribution is stock-gated by filesystems:e-apfs. Remove only that job
 # gate in the merged launchd cache; do not publish the APFS Enhanced APFS flag.

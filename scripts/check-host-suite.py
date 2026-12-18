@@ -27,6 +27,9 @@ EXTRA_TESTS = (
     'test_nx769j_panel_modes.py',
     'test_nx769j_panel_refresh.py',
     'test_nx769j_storage_data_role.py',
+    'test_nx769j_storage_addon.py',
+    'test_nx769j_wcn_power.py',
+    'test_nx769j_charger_pil.py',
     'test_nx769j_data_adt.py',
     'test_nx769j_data_policy.py',
     'test_macho_object_edit.py',
@@ -44,6 +47,7 @@ DOMAIN_TESTS = {
         'test_nx769j_data_adt.py',
         'test_nx769j_data_policy.py',
         'test_nx769j_storage_services.py',
+        'test_nx769j_storage_addon.py',
         'test_nx769j_ufs.py',
     ),
     'gpu': (
@@ -69,6 +73,7 @@ DOMAIN_TESTS = {
         'test_nx769j_render_worker.py',
     ),
     'power': (
+        'test_nx769j_charger_pil.py',
         'test_armcpu_observer.py',
         'test_nx769j_battery.py',
         'test_nx769j_battery_ui.py',
@@ -84,6 +89,7 @@ DOMAIN_TESTS = {
         'test_nx769j_modem.py',
         'test_nx769j_transport.py',
         'test_nx769j_wifi.py',
+        'test_nx769j_wcn_power.py',
     ),
     'recovery': (
         'test_nx769j_edl_request.py',

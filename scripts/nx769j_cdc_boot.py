@@ -118,6 +118,8 @@ class KernelProgress:
         rb'prefs=\d+ phone=\d+ weather_id=\d+ photos_id=\d+ safari_id=\d+)|'
         rb'OwnerData (?:class D \(unencrypted (?:RAM|APFS)\)|UFS first=\d{1,10} blocks=\d{1,10} fua=1 xid=\d{1,20}|'
         rb'first durable write bytes=\d{1,20}|I/O failed write=[01] block=\d{1,20} count=\d{1,20})|'
+        rb'storage (?:Data (?:blocks=\d{1,20} size=\d{1,10} available=\d{1,20}|stat-error=\d{1,5}) '
+        rb'clones=(?:-1|[01])|cache stage=[0-6] status=-?\d{1,5})|'
         rb'UFS Data started bytes=\d{1,20} internal=1 fua=1|wallpaper (?:layers=0x[0-9a-f]+ expected=0x3ff|'
         rb'open=(?:caml|png)|\d{3}w-\d{3}h (?:Background|Floating) stage=\d+ status=-?\d+))\r?$')
     # These events explain stalled presentation, not a terminal UI fault.

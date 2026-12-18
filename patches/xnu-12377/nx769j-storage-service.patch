@@ -1,0 +1,141 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9619,6 +9619,127 @@
+ }
+ #endif /* NX769J_D94_RUNTIME */
+
++/* The stock D94AP job requires filesystems:e-apfs. Preserve the actual
++ * filesystem feature set. Only the owner-signed cache removes that one gate. */
++#define NX_SA_DIR "/private/var/ngpu/nx769j-xpc-24A446"
++#define NX_SA_VIEW "/System/Library/xpc"
++
++static int
++nx769j_storage_file(const char *path, mount_t expected, uint32_t size, const uint8_t digest[32])
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
++	if (error) return error;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	VATTR_WANTED(&va, va_nlink);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_mode);
++	error = vnode_getattr(vp, &va, ctx);
++	if (!error && (!vnode_isreg(vp) || !VATTR_IS(&va, va_data_size, size) ||
++	    !VATTR_IS(&va, va_uid, 0) || !VATTR_IS_SUPPORTED(&va, va_mode) || (va.va_mode & 022) ||
++	    (expected ? vnode_mount(vp) != expected || !VATTR_IS(&va, va_nlink, 1) :
++	    !vfs_isrdonly(vnode_mount(vp))))) error = EINVAL;
++	if (!error) {
++		const unsigned chunk = 16384;
++		uint8_t *buf = kalloc_data(chunk, Z_WAITOK);
++		if (!buf) {
++			error = ENOMEM;
++		} else {
++			SHA256_CTX context;
++			uint8_t actual[SHA256_DIGEST_LENGTH];
++			SHA256_Init(&context);
++			for (unsigned at = 0; at < size; at += chunk) {
++				int n = (int)MIN(size - at, chunk), resid = 0;
++				error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, n, (off_t)at, UIO_SYSSPACE,
++				    IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++				if (resid && !error) error = EIO;
++				if (error) break;
++				SHA256_Update(&context, buf, (unsigned)n);
++			}
++			SHA256_Final(actual, &context);
++			if (!error && memcmp(actual, digest, sizeof(actual))) error = EINVAL;
++			kfree_data(buf, chunk);
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++
++static void
++nx769j_storage_service(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	static const uint8_t cache_hash[32] = {
++	    0xac,0xe2,0xf9,0xda,0x4e,0x30,0x91,0x26,0xd7,0xc9,0xad,0x31,0xe4,0xd5,0x5d,0xf9,
++	    0x7b,0xb1,0x7c,0x7f,0x6d,0x89,0xce,0x63,0x52,0x79,0x94,0xbf,0x3f,0x4d,0xc1,0xb0
++	};
++	static const uint8_t signature_hash[32] = {
++	    0x76,0xdb,0x6b,0x58,0x5d,0x97,0x0a,0x41,0x2a,0x86,0x66,0x75,0xf1,0xb0,0x81,0x58,
++	    0x36,0x13,0x7e,0x94,0x11,0x1e,0x96,0xcf,0x5a,0xc4,0xcf,0xb7,0xb0,0xef,0x38,0xdc
++	};
++	static const uint8_t stock_hash[32] = {
++	    0x81,0x56,0x1b,0xec,0x7c,0x7c,0xaa,0x78,0xc9,0xbb,0x17,0x64,0x08,0x57,0x86,0xe2,
++	    0x98,0xdd,0x49,0xd5,0x49,0xec,0x46,0x5a,0x3a,0xf3,0x9e,0xc9,0x7f,0x24,0x88,0x0b
++	};
++	struct vfs_attr attr;
++	VFSATTR_INIT(&attr);
++	VFSATTR_WANTED(&attr, f_bsize);
++	VFSATTR_WANTED(&attr, f_blocks);
++	VFSATTR_WANTED(&attr, f_bavail);
++	VFSATTR_WANTED(&attr, f_capabilities);
++	int rc = vfs_getattr(data_mount, &attr, vfs_context_current());
++	int clones = -1;
++	if (!rc && VFSATTR_IS_SUPPORTED(&attr, f_capabilities) &&
++	    (attr.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_CLONE_MAPPING))
++		clones = (attr.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_CLONE_MAPPING) != 0;
++	if (!rc && VFSATTR_IS_SUPPORTED(&attr, f_blocks) && VFSATTR_IS_SUPPORTED(&attr, f_bsize) &&
++	    VFSATTR_IS_SUPPORTED(&attr, f_bavail)) {
++		printf("NX769J storage Data blocks=%llu size=%u available=%llu clones=%d\n",
++		    (unsigned long long)attr.f_blocks, attr.f_bsize, (unsigned long long)attr.f_bavail, clones);
++	} else {
++		printf("NX769J storage Data stat-error=%d clones=%d\n", rc ? rc : ENOTSUP, clones);
++	}
++
++	int stage = 0, status = EINVAL;
++	if (!nx769j_desktop_arg("sheng-gpu-addon", 1) || native_gpu_addon_failed ||
++	    native_gpu_addon_error || native_gpu_addon_files < 2) goto report;
++	status = nx769j_storage_file(NX_SA_VIEW "/launchd.plist", NULL, 2480485, stock_hash);
++	if (status) goto report;
++	vnode_t dir = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	status = vnode_lookup(NX_SA_DIR, VNODE_LOOKUP_NOFOLLOW_ANY, &dir, ctx);
++	if (status) goto report;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_nchildren);
++	status = vnode_getattr(dir, &va, ctx);
++	if (!status && (!vnode_isdir(dir) || vnode_mount(dir) != data_mount ||
++	    !VATTR_IS(&va, va_uid, 0) || !VATTR_IS(&va, va_nchildren, 2) ||
++	    !VATTR_IS_SUPPORTED(&va, va_mode) || (va.va_mode & 022))) status = EINVAL;
++	vnode_put(dir);
++	if (status) goto report;
++	status = nx769j_storage_file(NX_SA_DIR "/launchd.plist", data_mount, 1359985, cache_hash);
++	if (status) goto report;
++	status = nx769j_storage_file(NX_SA_DIR "/launchd.plist.sig", data_mount, 10890, signature_hash);
++	if (status) goto report;
++	native_gpu_addon_mount(p, scratch, 0x600, NX_SA_DIR, sizeof(NX_SA_DIR), NX_SA_VIEW, sizeof(NX_SA_VIEW),
++	    NX_SA_VIEW "/foreground_user_endpoints.plist", NX_SA_VIEW "/launchd.plist", &stage, &status);
++	if (!status && stage == 5) {
++		status = nx769j_storage_file(NX_SA_VIEW "/launchd.plist", NULL, 1359985, cache_hash);
++		if (!status) status = nx769j_storage_file(NX_SA_VIEW "/launchd.plist.sig", NULL, 10890, signature_hash);
++		if (!status) stage = 6;
++	}
++report:
++	printf("NX769J storage cache stage=%d status=%d\n", stage, status);
++}
++
++#undef NX_SA_VIEW
++#undef NX_SA_DIR
++
+ extern void nx769j_ram_class_d_enable(mount_t);
+
+ static int
+@@ -9710,6 +9831,9 @@
+ #endif
+ 	}
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error && desktop && nx769j_desktop_arg("nx-data", 1) && nx769j_desktop_arg("nx-sa", 1)) {
++		nx769j_storage_service(p, scratch, data_mount);
++	}
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);

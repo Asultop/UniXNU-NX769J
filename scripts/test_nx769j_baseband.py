@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host validation for the staged NX769J QMI and modem contract."""
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -16,6 +17,23 @@ BASEBAND = ROOT / 'package/baseband'
 
 
 class BasebandTests(unittest.TestCase):
+    def test_isolated_target_recipe(self):
+        build = runpy.run_path(str(ROOT / 'scripts/build-nx769j-baseband.py'))
+        record = dict(directory=str(ROOT), file='kern_exec.c', arguments=[
+            'clang', '-c', '-mkernel', '-D', 'KERNEL', '--target=arm64e-apple-ios27.0',
+            'kern_exec.c', '-o', 'kern_exec.o', '-I', '.', '-MMD', '-MP',
+            '-MF', 'kern_exec.d', '-MJkern_exec.json', '-MT', 'kern_exec.o',
+            '--serialize-diagnostics', 'kern_exec.dia', '-Xclang', '-Wextra',
+        ])
+        command = build['compile_command'](record, 'redwood_qmi.c', 'redwood_qmi.o')
+        self.assertEqual(command[command.index('-o') + 1], 'redwood_qmi.o')
+        self.assertIn('redwood_qmi.c', command)
+        self.assertIn(str(ROOT), command)
+        self.assertFalse(any('kern_exec' in arg or arg.startswith('-M') for arg in command))
+        record['arguments'].append('--target=arm64-apple-ios17.0')
+        with self.assertRaises(SystemExit):
+            build['compile_command'](record, 'redwood_qmi.c', 'redwood_qmi.o')
+
     def run_host_test(self, name, *sources):
         cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
         if not cc:

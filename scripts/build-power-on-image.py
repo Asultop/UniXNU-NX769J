@@ -468,6 +468,28 @@ def check_desktop_services(kernel, arguments):
                 'Desktop power survey needs paired read-only charger and gauge observers')
 
 
+def check_storage_addon(kernel, arguments, report):
+    """Require the signed 24A446 cache, the matching kernel and the owner module together."""
+    def values(name):
+        return [arg for arg in arguments if arg.partition('=')[0] == name]
+
+    addon = 'ede64c080d0b128d5202757d3f0520eb3c0f139f1474a1dfc3a63b9937e62fbb'
+    trust = '425f32a054d3e6813859726d10b9a0b83917782725bfa1810f3795e3980d2cd2'
+    has_addon = report.get('gpu_addon_sha256') == addon
+    has_trust = report.get('trust_cache_sha256') == trust
+    if not (values('nx-sa') or has_addon or has_trust):
+        return
+    require(values('nx-sa') == ['nx-sa=1'] and values('nx-data') == ['nx-data=1'] and
+            values('sheng-gpu-addon') == ['sheng-gpu-addon=1'] and has_addon and has_trust and
+            report.get('data_ramdisk_sha256') and
+            all(marker in kernel for marker in (
+                b'NX769J storage cache stage=', b'NX769J storage Data blocks=',
+                b'/private/var/ngpu/nx769j-xpc-24A446\0',
+                bytes.fromhex('ace2f9da4e309126d7c9ad31e4d55df97bb17c7f6d89ce63527994bf3f4dc1b0'),
+                bytes.fromhex('76db6b585d970a412a866675f1b0815836137e94111e96cf5ac4cfb7b0ef38dc'))),
+            'SpaceAttribution requires the paired D94AP kernel, signed addon, trust cache and direct Data')
+
+
 def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
     check_desktop_services(kernel, arguments)
@@ -804,6 +826,7 @@ def large_fat(args, dest, loader):
         kernel = volume.readbytes(prefix)
         record = json.loads(args.kernel_report.read_bytes())
         check_kernel(kernel, record, profile)
+        check_storage_addon(kernel, spec['kernel_args'], report)
         adt_path = prefix + '.adt'
         blob = volume.readbytes(adt_path)
         require(hashlib.sha256(blob).hexdigest() == pins[adt_path], 'Unexpected source ADT digest')

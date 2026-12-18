@@ -97,3 +97,31 @@ No device claim is made by these checks. The next hardware checkpoint must
 record CCI IDs, CSIPHY lock, VFE RDI frame counts, UVC enumeration and both
 camera previews separately. The source exposes diagnostics through the
 existing `opd2404_camera_report` symbol to preserve the reference ABI.
+
+## D94AP UVC relocatable link check
+
+Use the same environment and driver outputs as above. Set `KC` to the
+decompressed 24A446 donor and use a completed tree with a sibling
+`kernel/kernel.json` and matching native and fileset images.
+
+```sh
+export PATH=/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin:$PATH
+python3 -B package/camera/tests/CheckUvcLayout.py --tree "$TREE" --kernel "$KC"
+python3 -B package/camera/tests/BindUvcArchive.py --tree "$TREE" --kernel "$KC"
+python3 -B package/camera/tests/TestUvcArchive.py -v
+```
+
+The binding check requires the reviewed R24 audit and layout hashes.
+It records 215 branch stubs, three class data symbols and 268 USB
+relocations in `out/r25-camera-uvc/binding-audit.json`. The standalone
+archive includes RPMh. The board archive `libNX769JCamera.board.a` reuses
+five existing RPMh providers. It keeps `addresses.o` separate because
+merging absolute definitions with `ld -r` redirected branches to a local
+camera worker even though the linker exited successfully. The checker
+compares stub destinations and USB relocation contents after linking.
+
+Native image `e8228965` supplied 201 public definitions and three private
+external UBSan handlers for the 204 remaining imports. Fileset `3c80eef9`
+omitted `com.apple.iokit.IOUSBHostFamily`. The donor addresses require
+retention of that kext and verification of the final native link and
+prelink mappings before use. No camera code was installed by this check.

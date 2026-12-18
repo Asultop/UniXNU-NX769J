@@ -1,6 +1,6 @@
 # NX769J modem control
 
-This host-tested package targets iOS 27.0.1 (24A446), iPhone17,2 / D94AP.
+This package targets iOS 27.0.1 (24A446), iPhone17,2 / D94AP.
 It contains the SM8650 resource description, a single-peer QRTR v1 router and
 the Redwood QMI client helpers. The board build does not start a modem or
 install a GLINK endpoint through this package.
@@ -56,3 +56,23 @@ The integration test supplies a scripted byte endpoint and links the C
 router, board contract and QMI helpers. It checks the DMS Get Operating
 Mode request against fixed bytes and injects independent reply frames.
 Its operating mode is synthetic. No modem firmware or device is needed.
+
+## Isolated XNU archive
+
+Run from the device repository in WSL with Python 3.11+, LLVM tools and
+a completed 24A446 build. Give each configuration a separate output directory.
+
+```sh
+python3 -B scripts/build-nx769j-baseband.py \
+  --tree ~/unixnu-out/r23-data/nx769j/ios-27.0.1-24A446/nx769j_ios27_ram/tree \
+  --out out/r25-baseband
+```
+
+The script checks the XNU source revision, reuses the BSD C compile record
+and validates the arm64e iOS 27.0 deployment of each object. It checks the
+public API and matches imports against the unstripped kernel. For symbols
+localized by the kernel link it also requires an external definition in
+an object listed by `link.filelist`. The output contains three objects,
+`libNX769JBaseband.a` and a `baseband-build.json` report with SHA-256 hashes.
+The archive is for built-in integration only. The checks leave the kernel
+unchanged and do not exercise a live GLINK endpoint or Apple cellular ABI.

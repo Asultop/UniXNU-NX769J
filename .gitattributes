@@ -6,3 +6,6 @@
 *.jpg binary
 *.dtb binary
 *.bin binary
+
+# A unified diff prefixes unchanged, tab-indented XNU lines with one space.
+patches/xnu-12377/*.patch whitespace=-space-before-tab

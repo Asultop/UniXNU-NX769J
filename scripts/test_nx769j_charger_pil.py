@@ -1,0 +1,71 @@
+"""Compile with Mu_Basecore headers and run a read-only HyperOS4 FAT replay.
+
+Run with Windows Python and WSL. Set NX769J_MODEM to the stock modem.img
+and NX769J_MU to the WSL Mu_Basecore path to override the local defaults.
+"""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEM = Path(os.environ.get("NX769J_MODEM", "D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/modem.img"))
+WSL_PATH = ROOT / "out/r24-uefi/wsl-path.txt"
+
+
+@unittest.skipUnless(MODEM.is_file() and (os.getenv("NX769J_MU") or WSL_PATH.exists()),
+                     "requires HyperOS4 modem.img and WSL Mu_Basecore")
+class ChargerPil(unittest.TestCase):
+    def test_loader(self):
+        from pyfatfs.PyFatFS import PyFatFS
+        mu = os.getenv("NX769J_MU") or WSL_PATH.read_text().strip() + "/Mu_Basecore"
+        with MODEM.open("rb") as f:
+            self.assertEqual(hashlib.file_digest(f, "sha256").hexdigest(),
+                             "a3f18b690502a04df075116c495524714e40ea2dd3dbf74b725020d5783c149a")
+        with tempfile.TemporaryDirectory(dir=ROOT / "out") as scratch:
+            tmp = Path(scratch)
+            with PyFatFS(str(MODEM), read_only=True) as fs:
+                for name in fs.listdir("/image"):
+                    if re.fullmatch(r"adsp(_dtb)?\.(mdt|b\d\d)", name, re.I):
+                        (tmp / name.lower()).write_bytes(fs.readbytes("/image/" + name))
+            self.assertEqual(len(list(tmp.iterdir())), 60)
+            for name in ("gpt_main4.bin", "gpt_main1.bin", "uefi.img", "xbl_config.img"):
+                shutil.copyfile(MODEM.with_name(name), tmp / name)
+            capture = ROOT / "out/r25/android-charge"
+            if (capture / "gpt_main1.bin").is_file():
+                for lun in (1, 4):
+                    for kind, blocks in (("main", 6), ("backup", 5)):
+                        path = capture / f"gpt_{kind}{lun}.bin"
+                        self.assertEqual(path.stat().st_size, blocks * 4096)
+                        shutil.copyfile(path, tmp / f"live-{kind}{lun}")
+            (tmp / "boot.dts").write_text(
+                "/dts-v1/; / { chosen { linux,initrd-start = <0xb7000000>; "
+                "linux,initrd-end = <0 0xb7001000>; }; };", encoding="ascii")
+            subprocess.run(["wsl.exe", "-e", "bash", "-ec", """
+                i="$1/MdePkg/Include"
+                opts=(-Wall -Werror -Wno-unknown-pragmas -fshort-wchar -I"$i" -I"$1/CryptoPkg/Include")
+                clang "${opts[@]}" -I"$i/AArch64" -ffreestanding --target=aarch64-pc-windows-msvc \
+                    -c firmware/charger/Nx769jChargerPil.c -o "$2/pil.obj"
+                clang "${opts[@]}" -I"$i/X64" -Wno-deprecated-declarations \
+                    firmware/charger/tests/Pil.c -lcrypto -o "$2/test"
+                clang "${opts[@]}" -I"$i/AArch64" -ffreestanding --target=aarch64-pc-windows-msvc \
+                    -c firmware/charger/Nx769jChargerEvidence.c -o "$2/evidence.obj"
+                clang "${opts[@]}" -I"$i/X64" -Wno-deprecated-declarations \
+                    firmware/charger/tests/Evidence.c -lcrypto -lz -l:libfdt.so.1 -o "$2/evidence"
+                cd "$2"
+                dtc -I dts -O dtb -o boot.dtb boot.dts
+                ./test
+                ./evidence
+                if test -f live-main1; then
+                    ./evidence live
+                    echo "PASS captured LUN1 and LUN4 primary and backup GPTs"
+                fi
+            """, "pil", mu, tmp.relative_to(ROOT).as_posix()], cwd=ROOT, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

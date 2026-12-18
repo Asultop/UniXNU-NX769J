@@ -25,6 +25,9 @@ PEER = {
 
 
 class TransportTests(unittest.TestCase):
+    def test_glink_handoff(self):
+        self.run_cpp('GlinkHandoff.cpp')
+
     def test_cursors(self):
         self.run_cpp('Cursors.cpp')
 

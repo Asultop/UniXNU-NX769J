@@ -1,0 +1,35 @@
+[Defines]
+  INF_VERSION    = 0x0001001B
+  BASE_NAME      = Nx769jChargerPil
+  FILE_GUID      = 797F90E8-C815-44D1-B11C-07DF10832C50
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = Nx769jChargerPil|UEFI_APPLICATION
+
+[Sources]
+  Nx769jUfsTransfer.c
+  Nx769jUfsTransfer.h
+  Nx769jChargerEvidence.c
+  Nx769jChargerEvidence.h
+  Nx769jChargerPil.c
+  Nx769jChargerPil.h
+  Nx769jChargerProof.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  CryptoPkg/CryptoPkg.dec
+
+[LibraryClasses]
+  DevicePathLib
+  FdtLib
+  BaseCryptLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiLib
+
+[Protocols]
+  gEfiDevicePathProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiPartitionInfoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
