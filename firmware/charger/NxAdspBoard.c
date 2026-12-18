@@ -48,6 +48,12 @@ BaseIndex (EFI_LOADED_IMAGE_PROTOCOL *Image)
         DevicePathNodeLength (Path) == sizeof (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH) &&
         IsDevicePathEnd (NextDevicePathNode (Path))) {
       MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *File = (VOID *)Path;
+      // Mu's DXE dispatcher fills in a single FV-file node for its own
+      // loaded image once the matching firmware volume is enumerated.
+      // Only accept that path with the original core allocation HOB.
+      if (!CompareMem (&File->FvFileName, mImages[0], sizeof (EFI_GUID)))
+        return Path == Image->FilePath && Image->DeviceHandle && !Image->ParentHandle &&
+               CoreMatches (Image) ? 0 : MAX_UINTN;
       for (UINTN I = 1; I < ARRAY_SIZE (mImages); ++I)
         if (!CompareMem (&File->FvFileName, mImages[I], sizeof (EFI_GUID))) return I;
       return MAX_UINTN;

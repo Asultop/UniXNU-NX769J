@@ -19,4 +19,5 @@ EFI_STATUS NxAdspCommit (NX_ADSP_RUN *Run, EFI_HANDLE Startup, EFI_HANDLE Volume
 BOOLEAN NxAdspFinish (NX_ADSP_RUN *Run, EFI_STATUS ExitStatus);
 BOOLEAN NxAdspInventory (BOOLEAN Started);
 BOOLEAN NxAdspConfiguration (VOID);
+UINT32 NxAdspPreflight (EFI_HANDLE Startup, EFI_HANDLE Volume);
 #endif

@@ -1,5 +1,24 @@
 # NX769J FULL_ADSP handoff
 
+## R36 handoff and diagnosis
+
+The paired NX9MPSS2 loader checks five contiguous low pages. The last
+page is dedicated to SCM and must remain separate from the two PAS slots.
+The loader supports the older four-page NX9MPSS1 form when rebuilding an
+older kernel. The packaging checks reject mixed revisions.
+
+The normal DXE core may acquire a firmware file path when Mu dispatches
+the matching FV. The inventory accepts the exact core GUID on a single
+terminal file node with a device handle, no parent and the verified
+module HOB. The original pathless core still requires that HOB.
+
+Use `--adsp-inspect-only` on the RAM loader builder to run the five
+preconditions and release the verified archives before any provider
+starts. The diagnostic logs rail result 5 with count 0. Its status is
+0 for success, 1 for ABL identity, 2 for configuration, 3 for reserved
+memory, 4 for the RAM volume or 5 for the DXE inventory. No rail
+observation, battery proof or modem authority is published in this mode.
+
 ## R34 MPSS memory handoff
 
 Use the exact expanded combined kernel with `--wifi-kernel`. A kernel

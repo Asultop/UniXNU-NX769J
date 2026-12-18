@@ -130,8 +130,24 @@ static void checkOwner() {
         assert(setVrmLdo(i, false) && !enabled[i] && !gCam.held);
     }
     assert(millivolts[0] == 1800 && millivolts[1] == 1104 && millivolts[2] == 880);
+    for (unsigned previous : {880u, 888u, 896u, 904u, 912u}) {
+        for (unsigned programmed : {880u, 888u, 896u, 904u, 912u}) {
+            gCam.grant.prior[2].mv = previous;
+            millivolts[2] = programmed;
+            assert(setVrmLdo(2, true));
+            assert(millivolts[2] == (previous > programmed ? previous : programmed));
+            assert(setVrmLdo(2, false) && millivolts[2] == previous && !enabled[2]);
+        }
+    }
+    gCam.grant.prior[2].mv = 880;
+    for (unsigned invalid : {0u, 879u, 913u}) {
+        millivolts[2] = invalid;
+        assert(!setVrmLdo(2, true) && !enabled[2] && !gCam.held);
+    }
+    assert(tcs.triggers == 56);
+    millivolts[2] = 880;
     noReady = true;
     assert(!setVrmLdo(2, true) && gCam.fault && !gCam.held && delays == 20);
-    assert(!enabled[2] && millivolts[2] == 880 && tcs.triggers == 8 && !locked);
+    assert(!enabled[2] && millivolts[2] == 880 && tcs.triggers == 58 && !locked);
     assert(nx769j::cameraMm1 == 0x60000001 && nx769j::cameraMm0 == (0x60000000 | (851 << 14) | 1702));
 }

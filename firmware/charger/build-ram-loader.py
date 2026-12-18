@@ -25,7 +25,7 @@ def checked_replace(path, old, new):
     path.write_text(text.replace(old, new))
 
 
-def stage(core, mu, work, base, late, wifi_kernel=None):
+def stage(core, mu, work, base, late, wifi_kernel=None, inspect_only=False):
     component = core / 'drivers/DarwinBoot'
     head = subprocess.check_output(['git', '-C', component, 'rev-parse', 'HEAD'], text=True).strip()
     if head != '59fcf5d493a579d1a8a81b758a06686ff23f3910':
@@ -63,8 +63,15 @@ def stage(core, mu, work, base, late, wifi_kernel=None):
         for name in extra:
             source = HERE / 'owner' if name.startswith('NxAdspProviders') else HERE
             shutil.copyfile(source / name, driver / name)
-        rails = wifi_kernel and b'NX9RAIL1' in wifi_kernel.read_bytes()
-        mpss = wifi_kernel and b'NX9MPSS1' in wifi_kernel.read_bytes()
+        image = wifi_kernel.read_bytes() if wifi_kernel else b''
+        rails = b'NX9RAIL1' in image
+        mpss = b'NX9MPSS2' in image or b'NX9MPSS1' in image
+        legacy = b'NX9MPSS1' in image
+        if inspect_only and not (rails and mpss):
+            raise ValueError('ADSP inspection needs both diagnostic records')
+        if legacy and b'NX9MPSS2' in image:
+            raise ValueError('Ambiguous MPSS record revision')
+        del image
         if mpss:
             for name in ('NxMpssMap.h', 'NxMpssPages.h', 'NxMpssRecord.h'):
                 shutil.copyfile(HERE / 'owner' / name, driver / name)
@@ -81,8 +88,12 @@ def stage(core, mu, work, base, late, wifi_kernel=None):
         checked_replace(inf, '[Protocols]', '[Protocols]\n  gEfiFirmwareVolume2ProtocolGuid')
         with inf.open('a') as stream:
             flags = ' -DNX_RAIL_DIAGNOSTIC' if rails else ''
+            if inspect_only:
+                flags += ' -DNX_ADSP_INSPECT_ONLY'
             if mpss:
                 flags += ' -DNX_MPSS_BOOT'
+                if legacy:
+                    flags += ' -DNX_MPSS_LEGACY'
             stream.write('\n[BuildOptions]\n  *_*_*_CC_FLAGS = -DNX_ADSP_LATE' + flags + '\n')
         checked_replace(pkg / 'DarwinBoot.dsc', '[LibraryClasses]',
                         '[LibraryClasses]\n  FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf\n'
@@ -195,11 +206,15 @@ if __name__ == '__main__':
     parser.add_argument('--stock', type=Path, help='HyperOS4 uefi.img for the late provider build')
     parser.add_argument('--donor', type=Path, help='matching donor for the Freeform config')
     parser.add_argument('--wifi-kernel', type=Path, help='pin the uncompressed kernel for the sparse WCN7850 payload')
+    parser.add_argument('--adsp-inspect-only', action='store_true',
+                        help='run normal preflight without starting the vendor providers')
     args = parser.parse_args()
     if bool(args.donor) != bool(args.stock):
         parser.error('Specify both --stock and --donor for late provider support')
     if args.wifi_kernel and not args.stock:
         parser.error('The wireless payload requires the late provider build')
+    if args.adsp_inspect_only and not args.wifi_kernel:
+        parser.error('ADSP inspection requires the combined kernel')
     base = args.base.read_bytes()
     if hashlib.sha256(base).hexdigest() != R24:
         parser.error('Expected the R24 normal FD')
@@ -207,5 +222,10 @@ if __name__ == '__main__':
     out.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='nx769j-ram-') as scratch:
         work = Path(scratch)
-        stage(core, mu, work, base, bool(args.stock), args.wifi_kernel)
-        repack(core, mu, base, build(core, mu, work, out), out, args.stock, args.donor)
+        stage(core, mu, work, base, bool(args.stock), args.wifi_kernel, args.adsp_inspect_only)
+        pe = build(core, mu, work, out)
+        if args.adsp_inspect_only:
+            if ('NX769J ADSP inspect only started=0'.encode('utf-16le') not in pe or
+                    'NX769J ADSP FULL_ADSP submitted'.encode('utf-16le') in pe):
+                raise ValueError('Unexpected provider dispatch in inspection loader')
+        repack(core, mu, base, pe, out, args.stock, args.donor)

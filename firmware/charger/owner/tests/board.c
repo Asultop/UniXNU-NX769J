@@ -168,6 +168,25 @@ int main (void)
     reset (started);
     inventory (started, TRUE);
     inventory (!started, FALSE);
+    // Dispatcher.c replaces the original NULL path with the DXE core
+    // firmware file node. The module HOB must still attest the image.
+    paths[0] = paths[1];
+    paths[0].file.FvFileName = ids[0];
+    images[0].FilePath = &paths[0].file.Header;
+    images[0].DeviceHandle = &fv[0];
+    inventory (started, TRUE);
+    images[0].DeviceHandle = NULL;
+    inventory (started, FALSE);
+    images[0].DeviceHandle = &fv[0];
+    images[0].ParentHandle = gImageHandle;
+    inventory (started, FALSE);
+    images[0].ParentHandle = NULL;
+    noHob = 1;
+    inventory (started, FALSE);
+    noHob = 0;
+    module.MemoryAllocationHeader.MemoryLength++;
+    inventory (started, FALSE);
+    reset (started);
     // The inventory accepts a partial set of stock drivers in any order.
     handles[0] = &images[SELF];
     handles[1] = &images[0];

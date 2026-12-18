@@ -164,4 +164,41 @@ int main() {
     assert(!blank.nxLatchPending(0,false)); // natural wrap
     blank.nxSubmitFrame=50;
     assert(!blank.nxFrameAdvanced(49) && !blank.nxFrameAdvanced(50) && blank.nxFrameAdvanced(51));
+
+    for(unsigned mode=0;mode<4;++mode) {
+        blank.regs[0x362b4/4]=(mode&1)?0x80000001u:0;
+        blank.regs[0x36004/4]=(mode&2)?0x80000000u:0;
+        const unsigned active=(mode?0x360a4:0x360ac)/4;
+        const unsigned other=(mode?0x360ac:0x360a4)/4;
+        blank.regs[active]=70;
+        blank.regs[other]=300;
+        blank.nxArmLatch();
+        blank.regs[other]++;
+        blank.regs[blank.nxIntfLine/4]=120;
+        assert(blank.nxLatchPending(0,false) && blank.nxRetryUs(120)==3200);
+        blank.regs[active]++;
+        assert(blank.nxLatchPending(1,false) && !blank.nxRetryUs(120));
+        assert(!blank.nxLatchPending(0,false));
+    }
+    // Auto refresh drops after FLUSH. The other counter is ahead but
+    // cannot confirm that this page was latched until it advances again.
+    blank.nxArmLatch();
+    blank.regs[0x362b4/4]=blank.regs[0x36004/4]=0;
+    assert(!blank.nxRetryUs(120) && blank.nxLatchPending(0,false));
+    blank.regs[0x360ac/4]++;
+    assert(!blank.nxLatchPending(0,false));
+    blank.regs[0x36004/4]=UINT32_MAX;
+    blank.nxArmLatch();
+    blank.regs[0x36004/4]=0;
+    assert(blank.nxLatchPending(0,false));
+    blank.regs[0x360ac/4]++;
+    assert(!blank.nxLatchPending(0,false));
+    blank.regs[0x362b4/4]=0x80000001u;
+    blank.regs[(blank.kVig[0]+0x14)/4]=blank.kBootIova;
+    blank.nxBootPending=true;
+    blank.nxArmLatch();
+    blank.regs[0x360ac/4]++;
+    assert(!blank.nxBootLatched());
+    blank.regs[0x360a4/4]++;
+    assert(blank.nxBootLatched());
 }

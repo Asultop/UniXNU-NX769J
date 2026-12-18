@@ -18,13 +18,25 @@ public:
     // The first length write commits the request. Never clear it on timeout.
     template<class Bus>
     Result send(Bus &bus, bool on) {
+        return sendImage(bus, on, false);
+    }
+    template<class Bus>
+    Result sendModem(Bus &bus, bool on) {
+        return sendImage(bus, on, true);
+    }
+
+private:
+    template<class Bus>
+    Result sendImage(Bus &bus, bool on, bool modem) {
         if (phase != (on ? Initial : Active)) return WrongPhase;
         phase = Failed;
         polls = 0;
         if (!bus.open()) return Busy;
         constexpr char enable[Bytes] = "{class: image, res: load_state, name: adsp, val: on}";
         constexpr char disable[Bytes] = "{class: image, res: load_state, name: adsp, val: off}";
-        const char *text = on ? enable : disable;
+        constexpr char start[Bytes] = "{class: image, res: load_state, name: modem, val: on}";
+        constexpr char stop[Bytes] = "{class: image, res: load_state, name: modem, val: off}";
+        const char *text = modem ? (on ? start : stop) : (on ? enable : disable);
         for (unsigned i = 0; i < Bytes; i += 4) {
             uint32_t word = 0;
             for (unsigned j = 0; j < 4; ++j) word |= uint32_t(uint8_t(text[i + j])) << (8 * j);

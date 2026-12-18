@@ -289,6 +289,13 @@ static void guards (void)
 int main (void)
 {
   services.SetWatchdogTimer = watchdog;
+  for (int i = NormalBoot; i <= Cold; ++i) {
+    reset ();
+    fail = i;
+    assert (NxAdspPreflight (&startup, &volume) == (i == Cold ? 0U : (UINT32)i + 1));
+    assert (!starts && !submits && !closed && !run.Committed && NxChargerVacant (&box));
+    assert (step == (i == Cold ? Cold : i + 1));
+  }
   guards ();
   replay ();
   for (int i = NormalBoot; i <= FinalEdge; ++i) {

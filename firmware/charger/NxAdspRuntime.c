@@ -13,6 +13,19 @@ STATIC NX_ADSP_RUN *mCommittedRun;
 STATIC NX769J_CHARGER_MAILBOX *mDestination;
 STATIC UINT64 mEpoch;
 
+// The diagnostic route shares these checks but stops before the first
+// hardware mutex access, watchdog change or vendor entry.
+UINT32
+NxAdspPreflight (EFI_HANDLE Startup, EFI_HANDLE Volume)
+{
+  if (!NxAdspNormalBoot ()) return 1;
+  if (!NxAdspConfiguration ()) return 2;
+  if (!NxAdspReserved ()) return 3;
+  if (!NxAdspRamSource (Startup, Volume)) return 4;
+  if (!NxAdspInventory (FALSE)) return 5;
+  return 0;
+}
+
 // Begin is irreversible. There is no return to a menu after vendor entry.
 // All media operations and provider callbacks finish before the last map.
 EFI_STATUS
@@ -22,8 +35,7 @@ NxAdspCommit (NX_ADSP_RUN *Run, EFI_HANDLE Startup, EFI_HANDLE Volume,
   if (mCommittedRun || !Run || Run->Committed || Run->Sealed || Run->Box || !Box ||
       ((UINTN)Box & 63) || !Generation || !Startup || !Volume || Startup == Volume ||
       !NxChargerVacant (Box) || EfiGetCurrentTpl () != TPL_APPLICATION) return EFI_INVALID_PARAMETER;
-  if (!NxAdspNormalBoot () || !NxAdspConfiguration () || !NxAdspReserved () ||
-      !NxAdspRamSource (Startup, Volume) || !NxAdspInventory (FALSE)) return EFI_ACCESS_DENIED;
+  if (NxAdspPreflight (Startup, Volume)) return EFI_ACCESS_DENIED;
   NX769J_CHARGER_BASELINE First;
   if (!NxAdspEdgeRead (&First) || !NxEdgeReceipt (&First)) return EFI_NOT_READY;
   if (gBS->SetWatchdogTimer (120, 0, 0, NULL) != EFI_SUCCESS) return EFI_DEVICE_ERROR;

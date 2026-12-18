@@ -469,6 +469,14 @@ class DiagnosticTests(unittest.TestCase):
         mpss = bytearray(rail)
         mpss[report+768:report+776] = b'NX9MPSS1'
         boot.check_early_console(mpss, mpss_loader, pil_args, root)
+        v2 = bytearray(mpss)
+        v2[report+768:report+776] = b'NX9MPSS2'
+        loader2 = mpss_loader + ' scratch=20480'.encode('utf-16le')
+        boot.check_early_console(v2, loader2, pil_args, root)
+        for wrong, other in ((v2, mpss_loader), (mpss, loader2), (v2 + b'NX9MPSS1', loader2),
+                             (v2 + b'NX9MPSS2', loader2), (v2, loader2 + mpss_loader)):
+            with self.assertRaisesRegex(ValueError, 'MPSS record'):
+                boot.check_early_console(wrong, other, pil_args, root)
         for bad_kernel, bad_loader in ((rail, mpss_loader), (mpss, rail_loader)):
             with self.assertRaisesRegex(ValueError, 'MPSS record'):
                 boot.check_early_console(bad_kernel, bad_loader, pil_args, root)

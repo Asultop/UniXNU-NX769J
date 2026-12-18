@@ -18,6 +18,7 @@
 #include "Nx769jMpssHandoff.h"
 #include "Nx769jMpssTarget.h"
 #include "Nx769jMpssBoard.h"
+#include "Nx769jMpssPowerIo.h"
 
 extern "C" int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *);
 extern "C" volatile uint32_t native_ufs_blocks_published;
@@ -29,6 +30,8 @@ enum { Empty, Installing, Registered, Started };
 unsigned state;
 Owner owner;
 Board board;
+Power<ModemIo> railOwner;
+bool managed;
 
 uint64_t clockMs() {
     uint64_t ns = 0;
@@ -72,6 +75,7 @@ bool digest(const void *data, size_t bytes, uint8_t *out) {
 
 // Read-only fallback. A high first sample does not count as a Ready edge.
 void observe() {
+    printf("NX769J MPSS resources count=10 valid=%u ro=1\n", unsigned(ModemIo::catalog()));
     const auto &region = nx769j_baseband_sm8650.smem;
     IODeviceMemory *mem = IODeviceMemory::withRange(region.base, region.size);
     IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
@@ -152,19 +156,32 @@ void worker(void *, wait_result_t) {
         const uint64_t begin = clockMs();
         uint64_t lastDms = begin;
         uint32_t previous = UINT32_MAX;
+        bool ready = false, handover = false;
         for (;;) {
             nx769j_mpss_status s{};
             const uint64_t now = clockMs();
             const int rc = nx769j_mpss_link_poll(now, &s);
+            // Only the built-in board controller consumes proxy transitions.
+            // Owners supplying their own endpoint keep their own lifecycle.
+            if (!rc && managed && s.ready) {
+                if ((!ready && !railOwner.request(Request::Ready)) ||
+                    (s.handover && !handover && !railOwner.request(Request::Handover))) {
+                    printf("NX769J MPSS resources failed ready=%u handover=%u\n",
+                           unsigned(ready), unsigned(handover));
+                    break;
+                }
+                ready = true;
+                handover |= s.handover;
+            }
             const unsigned flags = unsigned(s.ready) | (unsigned(s.channel) << 1) |
                 (unsigned(s.dms) << 2) | (unsigned(s.mode_valid) << 3) | (unsigned(s.power_valid) << 4) |
-                (unsigned(s.pd_mapper) << 5) | (unsigned(s.rmtfs) << 6);
+                (unsigned(s.pd_mapper) << 5) | (unsigned(s.rmtfs) << 6) | (unsigned(s.handover) << 7);
             if (rc || flags != previous) {
                 printf("NX769J MPSS link rc=%d ready=%u channel=%u dms=%u mode_valid=%u power_valid=%u "
-                       "mapper=%u rmtfs=%u queries=%u requests=%u errors=%u\n",
+                       "mapper=%u rmtfs=%u queries=%u requests=%u errors=%u handover=%u\n",
                        rc, unsigned(s.ready), unsigned(s.channel), unsigned(s.dms),
                        unsigned(s.mode_valid), unsigned(s.power_valid), unsigned(s.pd_mapper),
-                       unsigned(s.rmtfs), s.pd_queries, s.rmtfs_requests, s.service_errors);
+                       unsigned(s.rmtfs), s.pd_queries, s.rmtfs_requests, s.service_errors, unsigned(s.handover));
                 previous = flags;
             }
             if (s.dms) lastDms = now;
@@ -200,6 +217,31 @@ bool install(const Platform &p) {
         !__atomic_compare_exchange_n(&state, &empty, Installing, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
     board.attach(p, mpssRecord);
+    __atomic_store_n(&state, Registered, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool install(const PowerGrant &g) {
+    unsigned empty = Empty;
+    if (!__atomic_compare_exchange_n(&state, &empty, Installing, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return false;
+    if (!railOwner.attach(g, mpssRecord)) {
+        __atomic_store_n(&state, Empty, __ATOMIC_RELEASE);
+        return false;
+    }
+    const Platform p{
+        &railOwner, g.dsm.generation, g.family,
+        [](void *p, uint64_t gen) {
+            return p == &railOwner && gen == mpssRecord.Generation && railOwner.live();
+        },
+        [](void *p, Request step, const nx769j_baseband_contract *c, uint64_t low) {
+            return p == &railOwner && c == &nx769j_baseband_sm8650 &&
+                   low == mpssRecord.Metadata && railOwner.request(step);
+        },
+        [](void *p) { return p == &railOwner && railOwner.finish(); }
+    };
+    board.attach(p, mpssRecord);
+    managed = true;
     __atomic_store_n(&state, Registered, __ATOMIC_RELEASE);
     return true;
 }

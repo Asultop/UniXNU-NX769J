@@ -5,6 +5,7 @@
 #include <pexpert/pexpert.h>
 
 #include "DpuQualify.h"
+#include "../Nx769jPanelRefresh.h"
 
 extern "C" unsigned native_legacy_refresh_hz(void) __attribute__((weak));
 
@@ -50,11 +51,13 @@ extern "C" bool nx769j_dpu_qualify_probe(void)
         return false;
     }
 
+    unsigned reads = 0;
     const auto read = [&](uint64_t address) -> uint32_t {
         for (const Region &region : regions) {
             if (address < region.base || address - region.base > uint64_t(region.length) - sizeof(uint32_t))
                 continue;
             const volatile uint32_t *words = reinterpret_cast<const volatile uint32_t *>(region.map->getVirtualAddress());
+            ++reads;
             return words[(address - region.base) / sizeof(uint32_t)];
         }
         return 0xffffffffu;
@@ -67,18 +70,28 @@ extern "C" bool nx769j_dpu_qualify_probe(void)
     const uint32_t hTotal = hz == 120 ? 1226 : 1708;
     nx769j_dpu::Panel panel{1116, 2480, hTotal, 2552, 4464, 0xe3940000ull, 1, 1, 0};
     nx769j_dpu::Counters counters{};
-    auto verdict = nx769j_dpu::qualify(read, settle, layout, panel, 50000000u, counters);
+    nx769j_panel::FrameWindow window{};
+    const auto check = [&]() {
+        // Keep register selection behind the generic power and identity gates.
+        const auto sample = [&](uint64_t address) {
+            if (address == nx769j_panel::kIntfBase + nx769j_panel::kIntfFrame)
+                return window.sample(read);
+            return read(address);
+        };
+        return nx769j_dpu::qualify(sample, settle, layout, panel, 50000000u, counters);
+    };
+    auto verdict = check();
     // The firmware can leave either of the two Magic9 horizontal totals.
     if (verdict == nx769j_dpu::Verdict::IntfTotal && counters.intfTotal == 1226u * panel.vTotal) {
         panel.hTotal = 1226;
-        verdict = nx769j_dpu::qualify(read, settle, layout, panel, 50000000u, counters);
+        verdict = check();
     }
     printf("NX769J DPU qualify=%s reads=%u ahb=0x%x gdscr=0x%x mdss=0x%x ctl=0x%x/0x%x pipes=0x%x "
-           "vig=0x%x/%x/%x/%x dsi=0x%x intf=%u total=%u frame=%u..%u line=%u..%u delta=%u rate=%u mode=%u htotal=%u\n",
-           nx769j_dpu::name(verdict), counters.reads, counters.displayAhb, counters.displayCore, counters.mdssId,
+           "vig=0x%x/%x/%x/%x dsi=0x%x intf=%u total=%u frame=%u..%u line=%u..%u delta=%u rate=%u mode=%u htotal=%u counter=0x%x\n",
+           nx769j_dpu::name(verdict), reads, counters.displayAhb, counters.displayCore, counters.mdssId,
            counters.ctlIntf, counters.ctlFlush2, counters.ctlFetch, counters.vigSz, counters.vigSxy, counters.vigAdr,
            counters.vigStr, counters.dsiCtrl, counters.intfEnable, counters.intfTotal, counters.frame[0], counters.frame[1],
-           counters.line[0], counters.line[1], counters.frames, counters.milliHz, hz, panel.hTotal);
+           counters.line[0], counters.line[1], counters.frames, counters.milliHz, hz, panel.hTotal, window.offset);
 
     for (Region &region : regions) OSSafeReleaseNULL(region.map);
     return verdict == nx769j_dpu::Verdict::Ok;

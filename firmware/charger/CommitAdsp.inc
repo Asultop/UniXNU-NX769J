@@ -9,7 +9,11 @@
     Status = EFI_COMPROMISED_DATA;
     goto Fail;
   }
+#ifdef NX_MPSS_LEGACY
   Print (L"NX769J MPSS record vacant bytes=32\n");
+#else
+  Print (L"NX769J MPSS record vacant bytes=32 scratch=20480\n");
+#endif
 #endif
 #ifdef NX_RAIL_DIAGNOSTIC
   NX_RAIL_REPORT *RailBox = NxFindBox (&Kernel, Address, HeadSize, NX_RAIL_TAG, sizeof (*RailBox));
@@ -28,6 +32,31 @@
     }
     Print (L"NX769J ADSP mailbox vacant bytes=392\n");
   }
+#ifdef NX_ADSP_INSPECT_ONLY
+  // Same verified archives, no provider dispatch. Keep the battery,
+  // modem and rail grants vacant. Result 5 is diagnostic and never valid.
+  Print (L"NX769J ADSP inspect only started=0\n");
+  if (AdspLoaded) {
+    if (!NxAdspFindMailbox (&Kernel, Address, HeadSize) ||
+        !NxAdspNormalTarget (Request->Volume) || !AdspVolume || !RailBox) {
+      Status = EFI_SECURITY_VIOLATION;
+      goto Fail;
+    }
+    RailBox->Epoch = READ_SYSREG (cntvct_el0);
+    RailBox->Result = 5;
+    RailBox->Status = NxAdspPreflight (Request->Volume, AdspVolume);
+    DarwinFlush ((UINTN)RailBox, sizeof (*RailBox));
+    Print (L"NX769J ADSP inspect code=%u\n", (UINT32)RailBox->Status);
+    Status = NxAdspProvidersDiscard ();
+    if (Status != EFI_SUCCESS) goto Fail;
+    AdspLoaded = FALSE;
+    Status = NxAdspRamClose (AdspVolume);
+    if (Status != EFI_SUCCESS) goto Fail;
+    AdspVolume = NULL;
+    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+    if (Status != EFI_SUCCESS) goto Fail;
+  }
+#else
   if (AdspLoaded) {
     if (!Observer || !Excluded || OutsideOffset == MAX_UINTN ||
         ReleaseOutsidePayload || ReleaseOutsideSplashTail || ReleaseOutsideUnusedPil ||
@@ -60,3 +89,4 @@
     Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
     if (Status != EFI_SUCCESS) goto Fail;
   }
+#endif

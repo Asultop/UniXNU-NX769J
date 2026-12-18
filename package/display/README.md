@@ -39,7 +39,11 @@ cancellation. Global fences cover only work already submitted to the GPU.
 The provider can scan out BGRA directly
 and converts RGhA into one of two idle BGRA buffers. R32 fills a blank
 frame on an idle page when available. It samples INTF1 after the CTL0
-flush write. Both a normal flip and a return to GOP require a forward
+flush write. R36 follows the NX769J DPU 10 frame source. Automatic refresh
+or programmable fetch selects the MDP counter at INTF1 offset `0xa4`.
+Otherwise the driver uses `0xac`. Both qualification and refresh logs
+include the counter offset. A source change during a pending flip requires
+a new baseline. Both a normal flip and a return to GOP require a forward
 frame delta, the expected VIG0 address and a cleared flush bit. A stationary
 counter and a valid line can delay the next check by up to 3.2 ms. The
 timer alone cannot establish completion. Failed unmaps

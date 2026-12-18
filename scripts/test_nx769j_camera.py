@@ -141,6 +141,26 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(len(consumers), clients)
                 for path in consumers:
                     self.assertRegex(path, r"^/soc/qcom,(?:cci[01]@\w+/qcom,(?:cam-sensor|eeprom)\d|csiphy\d@\w+)$")
+                    if name == "ldoi2":
+                        phy = nodes[path]
+                        index = phy["regulator-names"].split(b"\0").index(b"csi-vdd-0p9")
+                        for bound, mv in (("min", low), ("max", high)):
+                            self.assertEqual(camera._u32s(phy[f"rgltr-{bound}-voltage"])[index], mv * 1000)
+
+    @unittest.skipUnless(LIVE_DTB.is_file(), "captured NX769J Android FDT unavailable")
+    def test_cci_fast_timing(self):
+        sys.path.insert(0, str(MODULE.parent))
+        import fdt
+        nodes = dict(fdt.walk(LIVE_DTB.read_bytes()))
+        for controller in ("cci0@ac15000", "cci1@ac16000"):
+            path = "/soc/qcom," + controller
+            self.assertEqual(camera._u32s(nodes[path]["clock-rates"])[0], 37500000)
+            fast = nodes[path + "/qcom,i2c_fast_mode"]
+            for key, value in (("cci-clk-src", 37500000), ("hw-thigh", 38), ("hw-tlow", 56),
+                               ("hw-tsu-sto", 40), ("hw-tsu-sta", 40), ("hw-thd-dat", 22),
+                               ("hw-thd-sta", 35), ("hw-tbuf", 62), ("hw-scl-stretch-en", 0),
+                               ("hw-trdhld", 6), ("hw-tsp", 3)):
+                self.assertEqual(camera._u32s(fast[key]), (value,), (controller, key))
 
     def test_cci_registers(self):
         subprocess.run([sys.executable, "-B", SOURCE.parent / "tests/CheckCameraCci.py"], check=True)

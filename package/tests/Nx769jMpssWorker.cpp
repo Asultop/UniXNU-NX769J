@@ -9,6 +9,7 @@
 #include <new>
 #include "../../firmware/charger/owner/NxMpssRecord.h"
 #include "../battery/transport/SmemArbiter.h"
+#include "../battery/adsp/Drv2.h"
 #include "Nx769jMpssHandoff.h"
 #include "Nx769jModemPolicy.h"
 
@@ -17,6 +18,7 @@ volatile uint32_t native_ufs_blocks_published;
 volatile int native_gpu_addon_stage;
 }
 unsigned nx769j_smem::localOwner;
+nx769j_power::Drv2 nx769j_power::appsDrv2{};
 
 namespace {
 enum Fault {
@@ -235,6 +237,10 @@ struct IODeviceMemory {
     uint64_t pa;
     static IODeviceMemory *withRange(uint64_t base, size_t n) {
         static IODeviceMemory memory;
+        if (base == 0x81c60000) {
+            assert(n == 0x20000 && f.fault == NoOwner);
+            return nullptr; // No command database in the passive fixture.
+        }
         if (f.fault != NoOwner) assert(f.fault >= BoardMap && f.sealed && !preempt);
         if (base == 0x81d00000) assert(n == sizeof(smem));
         else assert((base == 0x406000 || base == 0x1f43000) && n == 4096 && f.fault >= BoardMap);

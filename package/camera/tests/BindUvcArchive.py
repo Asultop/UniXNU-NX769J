@@ -209,8 +209,8 @@ def check_late_hook(obj):
     raw = obj.read_bytes()
     refs = [(kind, name, struct.unpack_from("<Q", raw, off)[0])
             for site, kind, name, off in relocs if labels.get(site) == LATE]
-    # ARM64_RELOC_AUTHENTICATED_POINTER with IA key and zero discriminator.
-    require(refs == [(11, "_opd2404_camera_start", 1 << 63)], "Changed camera callback relocation")
+    # The arm64e kernel ABI signs void (*)(void) with IA and type 0x4a27.
+    require(refs == [(11, "_opd2404_camera_start", 0x80004a2700000000)], "Changed camera callback relocation")
     require(any(line.endswith(") external " + LATE) for line in nm(obj, "-m")),
             "Camera callback must be a strong definition")
 

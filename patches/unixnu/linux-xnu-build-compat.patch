@@ -119,7 +119,7 @@ index 394299b..430659a 100755
    python3 scripts/seal-source-crypto-kernel.py \
      build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped
 diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
-index 8c74739..8eeaf9d 100644
+index 8c74739..9c1871f 100644
 --- a/scripts/unixnu/kernel.py
 +++ b/scripts/unixnu/kernel.py
 @@ -26,6 +26,16 @@ def xnu_env(ctx):
@@ -148,7 +148,19 @@ index 8c74739..8eeaf9d 100644
          env['UNIXNU_OS_PROFILE'] = str(ctx.profile_roots['os'] / 'profile.toml')
          for key, variable in (('xnu_revision', 'UNIXNU_XNU_COMMIT'), ('xnu_version', 'UNIXNU_XNU_VERSION'),
                                ('darwin', 'UNIXNU_XNU_DARWIN'), ('driverkit_tag', 'UNIXNU_DRIVERKIT_TAG'),
-@@ -99,16 +109,65 @@ def linux_env(ctx):
+@@ -86,8 +96,9 @@ def toolchain_path(path=None):
+ def linux_env(ctx):
+     """Environment of the kernel step on a Linux host, with the toolchain of scripts/linux/setup-toolchain.py.
+
+-    The xcrun shim answers every --sdk query with the fakeroot this build makes. The target is plain arm64 for
+-    iOS 17, so the clang wrapper adds only the flag that keeps C++ static destructors in __mod_term_func.
++    The xcrun shim answers every --sdk query with the fakeroot this build makes. The arm64e kernel needs typed
++    function pointers to match the authenticated callbacks in the Apple fileset. Plain arm64 builds only
++    need the flag that keeps C++ static destructors in __mod_term_func.
+     CCC_OVERRIDE_OPTIONS (read by the clang driver itself, so also by the archive builders that replay xnu's
+     compile records) turns off two warnings that upstream clang has and Apple clang does not; the builders compile
+     with -Werror.
+@@ -99,16 +110,68 @@ def linux_env(ctx):
          if not path.exists():
              raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
      fakeroot = ctx.tree / '.cache/fakeroot'
@@ -156,6 +168,9 @@ index 8c74739..8eeaf9d 100644
 +    arch = profile.get('arch', 'arm64')
 +    ios_version = profile.get('ios_version', '17.0')
 +    target = f'{arch}-apple-ios{ios_version}'
++    flags = '-mllvm -disable-atexit-based-global-dtor-lowering'
++    if arch == 'arm64e':
++        flags = '-fptrauth-function-pointer-type-discrimination ' + flags
      return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
              'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
              'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
@@ -163,8 +178,9 @@ index 8c74739..8eeaf9d 100644
 +            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': ios_version,
              'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
 -            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
+-            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
 +            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': target,
-             'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
++            'CROSS_EXTRA_FLAGS': flags,
              'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
 
 
@@ -216,7 +232,7 @@ index 8c74739..8eeaf9d 100644
  def archive_plan(ctx):
      """Expand selected component recipes at their ordered archive positions."""
      entries = ctx.board.get('kernel', {}).get('archives', [])
-@@ -254,12 +313,30 @@ def build(ctx, modules):
+@@ -254,12 +317,30 @@ def build(ctx, modules):
          tool('xcodebuild', 'the kernel step builds with the Xcode iphoneos SDK')
      env.update(xnu_env(ctx))
      env.update(version_env(modules, ctx))
@@ -247,7 +263,7 @@ index 8c74739..8eeaf9d 100644
      record = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
      framework = ctx.tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
      headers_ready = any((framework / directory / 'kern/clock.h').is_file()
-@@ -277,6 +354,10 @@ def build(ctx, modules):
+@@ -277,6 +358,10 @@ def build(ctx, modules):
              if not record.is_file() or not any((framework / directory / 'kern/clock.h').is_file()
                                                for directory in ('Headers', 'PrivateHeaders')):
                  raise

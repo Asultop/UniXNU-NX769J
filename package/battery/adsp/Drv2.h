@@ -3,7 +3,7 @@
 #pragma once
 namespace nx769j_power {
 struct Drv2 {
-    enum Owner : unsigned { Free, Touch, Adsp, Wcn, Camera };
+    enum Owner : unsigned { Free, Touch, Adsp, Wcn, Camera, Modem };
     unsigned owner;
     // Protected by the same release/acquire as the TCS. A completed touch
     // command is a comparison input only, never an ADSP power grant.

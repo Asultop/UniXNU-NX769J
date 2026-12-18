@@ -5,8 +5,9 @@
 #include "NxMpssMap.h"
 #include <Library/UefiBootServicesTableLib.h>
 
-// XNU lives in high RAM. The pineapple MPSS loader needs both MDTs below
-// 4 GiB. Allocate from the low DXE heap, never from an image reservation.
+// XNU lives in high RAM. Pin the PAS slots and the versioned SCM scratch
+// area below 4 GiB, outside every image reservation.
+#ifndef NX_ADSP_INSPECT_ONLY
 STATIC EFI_PHYSICAL_ADDRESS
 NxMpssReservePages (VOID)
 {
@@ -20,6 +21,7 @@ NxMpssReservePages (VOID)
   }
   return Base;
 }
+#endif
 
 // Recheck the exact allocation on every exit attempt. No Boot Services
 // after the final GetMemoryMap. NxMpssMapMask already checked geometry.
@@ -47,6 +49,6 @@ NxMpssPagesHeld (CONST VOID *Map, UINTN Bytes, UINTN Step, EFI_PHYSICAL_ADDRESS 
       Covered |= Bit;
     }
   }
-  return Covered == 15;
+  return Covered == (1U << (NX_MPSS_SCRATCH / EFI_PAGE_SIZE)) - 1;
 }
 #endif

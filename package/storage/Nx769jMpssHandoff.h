@@ -13,7 +13,11 @@ enum class Request {
     // raise rproc bandwidth, signal AOP, and establish XO, CX and MSS.
     Power,
     // Confirm the remote stop handshake before a live PAS shutdown.
-    Stop
+    Stop,
+    // The AP may drop crypto bandwidth only after the fresh Ready edge.
+    Ready,
+    // Retire modem proxy resources on a separate current-boot handover.
+    Handover
 };
 struct Owner {
     nx769j_mpss_io edge;

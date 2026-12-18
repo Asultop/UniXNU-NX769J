@@ -89,7 +89,8 @@ evidence for the offset, not for the value.
 | `0x036000` | interface timing-engine enable | 1 for the wired interface, 0 otherwise | PadDpuScanout.inc:922 |
 | `0x03600c` | interface frame total | `hTotal * vTotal` | PadDpuScanout.inc:1000, 1048 |
 | `0x0360a8` | interface counter enable | reported only | `3rds/UniXNU-houji-Kizashi3/patches/xnu/sweet-display.patch:436-441` |
-| `0x0360ac` | INTF_FRAME_COUNT | must advance across the window | PadDpuScanout.inc:1044, 1719, 2061; named at `3rds/nx789j-hakios-ios26/.../hakios_dada_dpu.c:91` |
+| `0x036004`, `0x0362b4` | INTF_CONFIG, INTF_TEAR_AUTOREFRESH_CONFIG | bit 31 of either selects the MDP counter | NX769J vendor `sde_hw_intf_get_frame_count` |
+| `0x0360a4`, `0x0360ac` | INTF_MDP_FRAME_COUNT, INTF_FRAME_COUNT | the selected source must advance across the window | NX769J vendor `sde_hw_intf.c` lines 609–625 |
 | `0x0360b0` | INTF_LINE_COUNT, low 16 | below `vTotal`, both samples | PadDpuScanout.inc:2068-2074; [panel transport](../../../docs/official-panel-transport.md):80 |
 
 `CTL_FETCH` and `CTL_FLUSH` do not use the same encoding. The fetch bitmap uses
@@ -174,8 +175,17 @@ None of these can be settled on the host.
 
 ## Refresh switching
 
+The NX769J Android display driver enables the MDP counter on DPU 10
+(`sde_hw_catalog.c` lines 2504–2505). The Official and HyperOS4
+`msm_drm.ko` implementations of `sde_hw_intf_v1_get_status` select the
+same two registers at text offsets `0xebc1c..0xebc58` and
+`0xebe40..0xebe7c`. The live probe reads both selector words at each
+endpoint, adding four reads to the 24 in the generic qualification fixture.
+Run `python -B scripts/test_nx769j_panel_refresh.py` to check that a
+stationary selected counter or a change of source blocks qualification.
+
 `Nx769jPanelRefresh.h` sends the complete stateful Magic9 60/90/120 Hz switch
-arrays and measures `INTF_FRAME_COUNT`. It is host tested with a register model,
+arrays and measures the selected counter. It is host tested with a register model,
 including command-engine busy checks and rollback to the 60 Hz set. It does not
 make the physical panel rate a verified fact until a device run reports the
 expected frame delta and visible output.

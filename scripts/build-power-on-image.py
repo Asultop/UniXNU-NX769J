@@ -491,6 +491,17 @@ def check_storage_addon(kernel, arguments, report):
             'SpaceAttribution requires the paired D94AP kernel, signed addon, trust cache and direct Data')
 
 
+def mpss_record_tag(kernel, loader):
+    # A v1 loader pins just the two MDT slots. Pair it only with old kernels.
+    marker = 'NX769J MPSS record vacant bytes=32'.encode('utf-16le')
+    version = marker + ' scratch=20480'.encode('utf-16le')
+    tag = b'NX9MPSS2' if version in loader else b'NX9MPSS1' if marker in loader else None
+    require(loader.count(marker) <= 1 and
+            all(kernel.count(t) == int(t == tag) for t in (b'NX9MPSS1', b'NX9MPSS2')),
+            'Pair the MPSS record and loader revision')
+    return tag
+
+
 def check_early_console(kernel, loader, arguments, root=None):
     """Check the same file-backed mapping DarwinBoot will search after loading."""
     check_desktop_services(kernel, arguments)
@@ -690,8 +701,7 @@ def check_early_console(kernel, loader, arguments, root=None):
     rail_loader = 'NX769J rail report vacant bytes=736'.encode('utf-16le') in loader
     require(rail_loader == (b'NX9RAIL1' in kernel), 'Pair the R33 rail report and loader')
     mpss_slots = 0
-    mpss_loader = 'NX769J MPSS record vacant bytes=32'.encode('utf-16le') in loader
-    require(mpss_loader == (b'NX9MPSS1' in kernel), 'Pair the MPSS record and loader')
+    mpss_loader = mpss_record_tag(kernel, loader)
     threaded = False
     code = seal = None
     for _ in range(count):
@@ -707,13 +717,13 @@ def check_early_console(kernel, loader, arguments, root=None):
                     'Bad kernel segment bounds')
             if prot == 3:
                 if mpss_loader:
-                    slot = kernel.find(b'NX9MPSS1', start, start + size)
+                    slot = kernel.find(mpss_loader, start, start + size)
                     while slot >= 0:
                         if (va + slot - start) % 64 == 0:
                             require(slot + 32 <= start + size and not any(kernel[slot + 8:slot + 32]),
                                     'Truncated or nonzero MPSS record')
                             mpss_slots += 1
-                        slot = kernel.find(b'NX9MPSS1', slot + 8, start + size)
+                        slot = kernel.find(mpss_loader, slot + 8, start + size)
                 if rail_loader:
                     slot = kernel.find(b'NX9RAIL1', start, start + size)
                     while slot >= 0:
@@ -898,7 +908,7 @@ def large_fat(args, dest, loader):
             require(mpss == 1 and defaults.get('nx769j-mpss-stage') == struct.pack('<I', 1) and
                     all(tag in kernel for tag in (b'nx769j-mpss-stage\0', b'NX769J MPSS stage status=',
                         b'NX769J MPSS launch owner=', b'NX769J MPSS link rc=', b'image/modem.mdt\0',
-                        b'NX769J MPSS plan ok=', b'NX9MPSS1')) and
+                        b'NX769J MPSS plan ok=')) and mpss_record_tag(kernel, loader) and
                     has_data and {'nx-data=1', 'nx769j-ufs-ro=1', 'native-ufs-root=1'} <= set(spec['kernel_args']),
                     'Expected paired 24A446 MPSS reader and Data profile')
         require(b'NX769J RAM base=' in kernel and b'NX769J loader usable=' in loader,

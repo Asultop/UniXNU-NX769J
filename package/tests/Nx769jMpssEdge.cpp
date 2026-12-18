@@ -134,7 +134,8 @@ void integrated() {
     at(desc + 12) = sizeof(packet);
     memcpy(before, ram, Size);
     assert(!nx769j_mpss_link_poll(1, &status));
-    assert(status.ready && status.channel && status.dms && status.pd_mapper && status.transmitted == 3);
+    assert(status.ready && status.handover && status.channel && status.dms && status.pd_mapper &&
+           status.transmitted == 3);
     assert(at(tx) == Ap && at(tx + 4) == 1 && !at(desc) && at(desc + 4) &&
            at(desc + 8) == sizeof(packet) && at(desc + 12) == sizeof(packet) && ipcc[3] == 0x20000);
     for (unsigned i = 0; i < Size; i += 4)

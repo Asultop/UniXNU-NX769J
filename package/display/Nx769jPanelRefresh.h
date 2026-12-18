@@ -44,6 +44,8 @@ constexpr uint32_t kDsiDma = 0x03c;
 constexpr uint32_t kDsiDma1 = 0x390;
 constexpr uint32_t kDsiDmaLength = 0x04c;
 constexpr uint32_t kDsiCmdReset = 0x1ec;
+constexpr uint32_t kIntfConfig = 0x004;
+constexpr uint32_t kIntfMdpFrame = 0x0a4;
 constexpr uint32_t kIntfFrame = 0x0ac;
 constexpr uint32_t kIntfTearVsync = 0x288;
 constexpr uint32_t kIntfAutoRefresh = 0x2b4;
@@ -53,6 +55,24 @@ constexpr uint32_t kMaxMeasureUs = 11000000u / 90u;
 // DSI_INT_CTRL pairs W1C status bits with mask bits. Preserve the masks
 // without acknowledging TE, frame, BTA, deskew or error interrupts.
 constexpr uint32_t kInterruptMasks = 0xa222aa02u;
+
+// Pineapple sde_hw_intf_get_frame_count uses the MDP VSYNC counter
+// during automatic refresh or programmable fetch. The two counters do
+// not share an epoch. Never subtract values from different sources.
+struct FrameWindow {
+    uint32_t offset = 0;
+
+    template <class Read>
+    uint32_t sample(Read &read) {
+        const uint32_t automatic = read(kIntfBase + kIntfAutoRefresh);
+        const uint32_t config = read(kIntfBase + kIntfConfig);
+        if (automatic == UINT32_MAX || config == UINT32_MAX) return UINT32_MAX;
+        const uint32_t selected = ((automatic | config) & 0x80000000u) ? kIntfMdpFrame : kIntfFrame;
+        if (offset && offset != selected) return UINT32_MAX;
+        offset = selected;
+        return read(kIntfBase + offset);
+    }
+};
 
 template <class Read, class Write, class Delay>
 struct Switcher {
@@ -66,6 +86,7 @@ struct Switcher {
     uint32_t previousHz = 0;
     uint32_t frames = 0;
     uint32_t packets = 0;
+    uint32_t frameOffset = 0;
 
     bool commandIdle()
     {
@@ -167,10 +188,13 @@ struct Switcher {
 
     uint32_t measure(uint32_t targetHz = 0)
     {
+        FrameWindow window{};
         const uint64_t start = clockUs ? clockUs() : 0;
-        const uint32_t first = read(kIntfBase + kIntfFrame);
+        const uint32_t first = window.sample(read);
         delay(kMeasureUs);
-        frames = read(kIntfBase + kIntfFrame) - first;
+        const uint32_t last = window.sample(read);
+        frameOffset = window.offset;
+        frames = first == UINT32_MAX || last == UINT32_MAX ? 0 : last - first;
         const uint64_t elapsed = clockUs ? clockUs() - start : kMeasureUs;
         elapsedUs = elapsed > UINT32_MAX ? UINT32_MAX : uint32_t(elapsed);
         // A delayed 60 Hz sample can contain 14 or 15 frames too.

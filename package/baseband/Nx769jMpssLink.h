@@ -40,7 +40,7 @@ struct nx769j_mpss_io {
 };
 
 struct nx769j_mpss_status {
-    bool ready, channel, dms, mode_valid, power_valid;
+    bool ready, channel, dms, mode_valid, power_valid, handover;
     uint8_t mode, power_flags, battery_level;
     uint32_t node, port, version, instance;
     uint32_t received, transmitted, replies, rejected, timeouts;

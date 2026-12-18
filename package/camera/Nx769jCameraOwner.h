@@ -57,12 +57,12 @@ struct CameraSupply {
                mv == second.mv && enable == second.enable && status == second.status;
     }
 
-    bool matches(unsigned index, bool on) const {
+    bool matches(unsigned index, bool on, unsigned phyTarget = 0) const {
         if (enable != (on ? 128u : 0u) || (status & 128u) != enable) return false;
         switch (index) {
             case 0: return mv == 1800;
             case 1: return mv == 1104;
-            case 2: return on ? mv == 900 : mv >= 880 && mv <= 912;
+            case 2: return mv >= 880 && mv <= 912 && (!on || mv == phyTarget);
             case 3: return on && mv == 1200;
             default: return false;
         }

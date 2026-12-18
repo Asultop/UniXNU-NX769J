@@ -451,14 +451,15 @@ static bool cameraOwned(bool capture)
            gCam.grant.ready(gCam.arcAddr, gCam.arcNom, gCam.ldoAddr, capture);
 }
 
-static bool supplyMatches(unsigned index, bool on)
+static bool supplyMatches(unsigned index, bool on, unsigned phyTarget = 0)
 {
     nx769j::CameraSupply rail{};
-    return rail.stable(nx769j_spmi_window, index) && rail.matches(index, on);
+    return rail.stable(nx769j_spmi_window, index) && rail.matches(index, on, phyTarget);
 }
 
 static bool setVrmLdo(unsigned index, bool enable)
 {
+    if (index >= 3) return false;
     const unsigned bit = 1u << index;
     // The sensor program also unwinds the step that failed. Never disable
     // a rail on which no enable transaction completed.
@@ -466,17 +467,25 @@ static bool setVrmLdo(unsigned index, bool enable)
     if ((enable && (gCam.held & bit)) || !cameraOwned(index == 2 || (gCam.held & 4u)))
         return false;
     const uint32_t a = gCam.ldoAddr[index];
-    static const uint32_t mv[] = {1800, 1104, 900};
-    const unsigned off = gCam.grant.exclusiveFixed && index < 2 ? mv[index] : gCam.grant.prior[index].mv;
-    if (enable && !supplyMatches(index, false)) return false;
+    const unsigned off = gCam.grant.exclusiveFixed && index < 2 ?
+        (index ? 1104u : 1800u) : gCam.grant.prior[index].mv;
+    unsigned target = 0;
+    if (enable) {
+        nx769j::CameraSupply rail{};
+        if (!rail.stable(nx769j_spmi_window, index) || !rail.matches(index, false)) return false;
+        // Tiro's six CSIPHYs permit 880..912 mV. Do not lower a higher
+        // disabled AP request or the programmed PMIC setpoint on take.
+        // Only the independent grant supplies the request to restore.
+        target = rail.mv > off ? rail.mv : off;
+    }
     CameraRsc bus;
     nx769j::CameraVotes<CameraRsc> votes{bus};
-    const bool ok = enable ? votes.issue({a, a + 4}, {mv[index], 1})
+    const bool ok = enable ? votes.issue({a, a + 4}, {target, 1})
                            : votes.issue({a + 4, a}, {0, off});
     if (ok) {
         gCam.held ^= bit;
         for (unsigned i = 0; i < 20; ++i) {
-            if (supplyMatches(index, enable)) return true;
+            if (supplyMatches(index, enable, target)) return true;
             IODelay(100);
         }
         // An acknowledged enable belongs to us even when VREG_OK never
@@ -520,12 +529,13 @@ static bool setupCamSmmu()
 static bool allocDmaBuffer()
 {
     if (gCam.dmaVa[0] && gCam.dmaVa[1]) return true;
-    constexpr uint32_t kSlotSize = 10u * 1024u * 1024u; // 10 MiB per slot (fits 3264x2448 RAW10 = 9.53 MiB)
+    constexpr uint32_t kSlotSize = nx769j::ifeSlotBytes;
     for (unsigned s = 0; s < 2; ++s) {
         if (gCam.dmaVa[s]) continue;
         IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
-            IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous),
+            IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) |
+                IOOptionBits(kIOMemoryMapperNone),
             kSlotSize,
             0x0000000FFFFFC000ULL);
         if (!desc) return false;
@@ -534,14 +544,15 @@ static bool allocDmaBuffer()
             return false;
         }
         IOByteCount segLen = 0;
-        const addr64_t pa = desc->getPhysicalSegment(0, &segLen, 0);
-        if (!pa || segLen < kSlotSize) {
+        const addr64_t pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        auto *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+        if (!va || !nx769j::ifeSlot(pa, segLen, gCam.dmaPa[s ^ 1u])) {
             desc->complete();
             desc->release();
             return false;
         }
         gCam.dmaDesc[s] = OSSharedPtr<IOBufferMemoryDescriptor>(desc, OSNoRetain);
-        gCam.dmaVa[s] = static_cast<uint8_t *>(desc->getBytesNoCopy());
+        gCam.dmaVa[s] = va;
         gCam.dmaPa[s] = static_cast<uint64_t>(pa);
     }
     gCam.dmaSlotSize = kSlotSize;
@@ -560,15 +571,27 @@ static bool cbcrEnable(const Window &w, uint32_t off, bool on)
 
 static bool rcgSet(uint32_t rcg, uint32_t srcSel, uint32_t hidDiv, uint32_t m = 0, uint32_t n = 0)
 {
+    const uint32_t cmd = rd(gCam.camcc, rcg);
+    if (cmd & 1u) return false;
+    uint32_t cfg = ((srcSel & 7u) << 8) | (hidDiv & 0x1fu);
+    if (n) cfg |= 2u << 12;
+    // Front MCLK4 depends on the fractional 1/4 divider. CFG alone
+    // cannot distinguish the intended 24 MHz from a stale M/N/D row.
+    auto matches = [&] {
+        if ((rd(gCam.camcc, rcg + 4) & 0x10371fu) != cfg) return false;
+        return !n || ((rd(gCam.camcc, rcg + 8) & 0xffu) == m &&
+                      (rd(gCam.camcc, rcg + 12) & 0xffu) == (~(n - m) & 0xffu) &&
+                      (rd(gCam.camcc, rcg + 16) & 0xffu) == (~n & 0xffu));
+    };
+    // Leave an inherited forced root enabled at its existing rate.
+    if (cmd & 2u) return !(cmd & 0x80000000u) && matches();
     upd(gCam.camcc, rcg, 2u, 2u);
     for (unsigned i = 0; i < 500; ++i) {
         if (!(rd(gCam.camcc, rcg) & 0x80000000u)) break;
         if (i == 499) { upd(gCam.camcc, rcg, 2u, 0u); return false; }
         IODelay(2);
     }
-    uint32_t cfg = ((srcSel & 7u) << 8) | (hidDiv & 0x1fu);
     if (n) {
-        cfg |= (2u << 12);
         wr(gCam.camcc, rcg + 0x08u, m & 0xffu);
         wr(gCam.camcc, rcg + 0x0cu, (~(n - m)) & 0xffu);
         wr(gCam.camcc, rcg + 0x10u, (~n) & 0xffu);
@@ -581,7 +604,17 @@ static bool rcgSet(uint32_t rcg, uint32_t srcSel, uint32_t hidDiv, uint32_t m = 
         IODelay(2);
     }
     upd(gCam.camcc, rcg, 2u, 0u);
-    return ok && (rd(gCam.camcc, rcg + 4) & 0x10371fu) == cfg;
+    return ok && !(rd(gCam.camcc, rcg) & 3u) && matches();
+}
+
+static bool camPll0Rates()
+{
+    // camcc-pineapple.c divides 1200 MHz by 2 for CCI and by 3 for
+    // ICP. An inherited lock and L/alpha alone do not establish those rates.
+    const uint32_t p = kCamPll0;
+    return (rd(gCam.camcc, p + 0x10) & 0xffffu) == 0x3eu &&
+           (rd(gCam.camcc, p + 0x14) & 0xffffu) == 0x8000u &&
+           (rd(gCam.camcc, p + 0x18) & (0xffu << 10)) == 0x8400u;
 }
 
 static bool enableCamPll0()
@@ -589,7 +622,7 @@ static bool enableCamPll0()
     const uint32_t p = kCamPll0;
     if ((rd(gCam.camcc, p + 0x04u) & 1u) && (rd(gCam.camcc, p + 0x00u) & 0x80000001u) == 0x80000001u) {
         gCam.pll0Mode = rd(gCam.camcc, p);
-        return (rd(gCam.camcc, p + 0x10) & 0xffffu) == 0x3eu && (rd(gCam.camcc, p + 0x14) & 0xffffu) == 0x8000u;
+        return gCam.pll0Mode != UINT32_MAX && camPll0Rates();
     }
     if (rd(gCam.camcc, p) & 1u) return false;
     upd(gCam.camcc, p + 0x00u, 5u, 0u);
@@ -615,7 +648,8 @@ static bool enableCamPll0()
     upd(gCam.camcc, p + 0x18u, 7u, 7u);
     upd(gCam.camcc, p + 0x00u, 1u, 1u);
     gCam.pll0Mode = rd(gCam.camcc, p);
-    return (gCam.pll0Mode & 0x80000001u) == 0x80000001u;
+    return gCam.pll0Mode != UINT32_MAX && (gCam.pll0Mode & 0x80000001u) == 0x80000001u &&
+           camPll0Rates();
 }
 
 static bool enableCamPll2()
@@ -624,7 +658,7 @@ static bool enableCamPll2()
     const uint32_t p = kCamPll2;
     if ((rd(gCam.camcc, p + 0x04u) & 1u) && (rd(gCam.camcc, p + 0x00u) & 0x80000001u) == 0x80000001u) {
         gCam.pll2Mode = rd(gCam.camcc, p);
-        return (rd(gCam.camcc, p + 0x10) & 0xffffu) == 0x32u;
+        return gCam.pll2Mode != UINT32_MAX && (rd(gCam.camcc, p + 0x10) & 0xffffu) == 0x32u;
     }
     if (rd(gCam.camcc, p) & 1u) return false;
     upd(gCam.camcc, p + 0x00u, 7u, 0u);     // OUTCTRL=0, BYPASSNL=0, RESET_N=0
@@ -646,7 +680,8 @@ static bool enableCamPll2()
     upd(gCam.camcc, p + 0x14u, 3u, 3u);     // OUT_MAIN | OUT_EVEN
     upd(gCam.camcc, p + 0x00u, 1u, 1u);     // OUTCTRL=1
     gCam.pll2Mode = rd(gCam.camcc, p);
-    return (gCam.pll2Mode & 0x80000001u) == 0x80000001u;
+    return gCam.pll2Mode != UINT32_MAX && (gCam.pll2Mode & 0x80000001u) == 0x80000001u &&
+           (rd(gCam.camcc, p + 0x10) & 0xffffu) == 0x32u;
 }
 
 static bool mapCameraGpios()
@@ -712,6 +747,24 @@ static bool cciWaitAck(const Window &cci, unsigned bit)
     return false;
 }
 
+// Both NX769J CCI controllers use the 37.5 MHz fast-mode timing row.
+// Restore the selected master after recovery resets as well as initial
+// reset. Do not issue a sensor command if any timing write was lost.
+static bool cciConfigureTiming(const CamSensor &sensor)
+{
+    const auto &cci = cciWindow(sensor);
+    const unsigned off = sensor.master * 0x100u;
+    constexpr uint32_t timing[][2] = {
+        {kCciM0SclCtl, (38u << 16) | 56u}, {kCciM0SdaCtl0, (40u << 16) | 40u},
+        {kCciM0SdaCtl1, (22u << 16) | 35u}, {kCciM0SdaCtl2, 62u},
+        {kCciM0MiscCtl, (6u << 4) | 3u}
+    };
+    for (const auto &pair : timing) wr(cci, pair[0] + off, pair[1]);
+    for (const auto &pair : timing)
+        if (rd(cci, pair[0] + off) != pair[1]) return false;
+    return true;
+}
+
 static bool cciResetOne(const CamSensor &sensor, bool recover)
 {
     const auto &cci = cciWindow(sensor);
@@ -732,7 +785,7 @@ static bool cciResetOne(const CamSensor &sensor, bool recover)
     }
     if (rd(cci, kCciIrqStatus0) & reset) return false;
     wr(cci, kCciResetCmd, master ? 0x3f001u : 0x3f1u);
-    return cciWaitAck(cci, reset) && cciIdle(cci, master);
+    return cciWaitAck(cci, reset) && cciIdle(cci, master) && cciConfigureTiming(sensor);
 }
 
 static int cciExecute(const CamSensor &sensor, unsigned queue, unsigned words, uint32_t *outIrq)
@@ -762,16 +815,6 @@ static int cciExecute(const CamSensor &sensor, unsigned queue, unsigned words, u
         return irq & errors ? -EIO : -ETIMEDOUT;
     }
     return 0;
-}
-
-static void cciConfigureTiming(const CamSensor &sensor)
-{
-    const uint32_t off = sensor.master * 0x100u;
-    wr(cciWindow(sensor), kCciM0SclCtl  + off, (0x26u << 16) | 0x38u);
-    wr(cciWindow(sensor), kCciM0SdaCtl0 + off, (0x28u << 16) | 0x28u);
-    wr(cciWindow(sensor), kCciM0SdaCtl1 + off, (0x16u << 16) | 0x23u);
-    wr(cciWindow(sensor), kCciM0SdaCtl2 + off, 0x3eu);
-    wr(cciWindow(sensor), kCciM0MiscCtl + off, (6u << 4) | 3u);
 }
 
 static int32_t cciRead16(const CamSensor &sensor, uint16_t regAddr, uint8_t *outBuf, uint32_t nbytes, uint32_t *outIrq)
@@ -988,8 +1031,6 @@ static bool ensureSubsysReady(bool capture = true)
             gCam.err = -9;
             return false;
         }
-        cciConfigureTiming(kFrontSensor);
-        cciConfigureTiming(kRearSensor);
         gCam.clocksInit = true;
     }
     if (capture && !gCam.captureClocks) {

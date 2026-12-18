@@ -15,6 +15,16 @@ BASEBAND = PACKAGE / 'baseband'
 
 
 class MpssWorkerTests(unittest.TestCase):
+    def test_modem_power(self):
+        compiler = shutil.which('c++') or shutil.which('g++') or shutil.which('clang++')
+        if not compiler:
+            self.skipTest('C++17 compiler required')
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / 'power.exe'
+            subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            PACKAGE / 'tests/Nx769jMpssPower.cpp', '-o', exe], check=True, timeout=30)
+            subprocess.run([exe], check=True, timeout=10)
+
     def test_worker(self):
         cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
         cxx = shutil.which('c++') or shutil.which('g++') or shutil.which('clang++')

@@ -7,6 +7,64 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+PROBE = r"""
+#define main dpu_fixture
+#include "DpuQualify.cpp"
+#undef main
+#include "../display/dpu/DpuQualifyProbe.cpp"
+#include <vector>
+
+static IODeviceMemory device;
+static IOMemoryMap maps[4];
+static uint64_t bases[4];
+static std::vector<uint32_t> words[4];
+static unsigned mapped, advance;
+static bool change;
+static const auto hw = dpu::sm8650();
+static const auto model = state(hw, kNx769j);
+IODeviceMemory *IODeviceMemory::withRange(uint64_t base, uint64_t size) {
+    assert(mapped < 4 && !(size % 4));
+    bases[mapped] = base;
+    words[mapped].assign(size / 4, 0);
+    for (unsigned i = 0; i < model.count; ++i) {
+        const auto &r = model.regs[i];
+        if (r.address >= base && r.address - base < size)
+            words[mapped][(r.address - base) / 4] = r.value;
+    }
+    if (base == hw.mdssBase) {
+        words[mapped][0x362b4 / 4] = 0x80000001;
+        words[mapped][0x360a4 / 4] = kFrame0;
+    }
+    return &device;
+}
+IOMemoryMap *IODeviceMemory::map(uint32_t) { return &maps[mapped++]; }
+void IODeviceMemory::release() {}
+void *IOMemoryMap::getVirtualAddress() { return words[this - maps].data(); }
+void IOMemoryMap::release() {}
+bool PE_parse_boot_argn(const char *, void *, unsigned) { return false; }
+void IOSleep(unsigned ms) {
+    assert(ms == 50 && mapped == 4);
+    for (unsigned i = 0; i < mapped; ++i) {
+        if (bases[i] != hw.mdssBase) continue;
+        words[i][advance / 4] += 6;
+        if (change) words[i][0x362b4 / 4] = 0;
+        return;
+    }
+    assert(false);
+}
+int main() {
+    advance = 0x360a4;
+    assert(nx769j_dpu_qualify_probe());
+    mapped = 0;
+    advance = 0x360ac;
+    assert(!nx769j_dpu_qualify_probe());
+    mapped = 0;
+    change = true;
+    assert(!nx769j_dpu_qualify_probe());
+    std::puts("PASS NX769J DPU 10 command-mode counter selection");
+}
+"""
+
 TIMING = r"""
 #define main panel_fixture
 #include "Nx769jPanelRefresh.cpp"
@@ -88,7 +146,7 @@ struct IODeviceMemory {
 };
 #define OSSafeReleaseNULL(object) do { if (object) { (object)->release(); (object) = nullptr; } } while (0)
 """,
-        "IOKit/IOLib.h": "#pragma once\nvoid IODelay(unsigned);\n",
+        "IOKit/IOLib.h": "#pragma once\nvoid IODelay(unsigned);\nvoid IOSleep(unsigned);\n",
         "mach/mach_time.h": "#pragma once\n#include <stdint.h>\nuint64_t mach_absolute_time();\n"
                             "void absolutetime_to_nanoseconds(uint64_t, uint64_t *);\n",
         "pexpert/pexpert.h": "#pragma once\nbool PE_parse_boot_argn(const char *, void *, unsigned);\n",
@@ -106,6 +164,14 @@ struct IODeviceMemory {
             str(ROOT / "package/display/Nx769jPanelRefresh.cpp"),
             "-o", str(root / "Nx769jPanelRefresh.o"),
         ], check=True, timeout=120)
+        (root / "probe.cpp").write_text(PROBE, encoding="ascii")
+        subprocess.run([
+            compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-I", str(root), "-I", str(ROOT / "package/tests"),
+            "-I", str(ROOT / "drivers/Unixnu-sm8650-common/kits/Sm8650Platform"),
+            str(root / "probe.cpp"), "-o", str(root / "probe"),
+        ], check=True, timeout=120)
+        subprocess.run([str(root / "probe")], check=True, timeout=30)
 
 
 if __name__ == "__main__":

@@ -7,34 +7,54 @@
     bool nxBootPending=false;
     // DSI0 runs on INTF1. A readable VIG address may still be the shadow
     // register. Sample the counter after posting FLUSH on every flip.
-    static constexpr unsigned nxIntfFrame=0x360ac, nxIntfLine=0x360b0;
-    uint32_t nxSubmitFrame=0;
+    static constexpr unsigned nxIntfFrame=0x360ac, nxIntfLine=0x360b0, nxMdpFrame=0x360a4;
+    uint32_t nxSubmitFrame=0, nxSubmitSource=0;
+
+    // Match the DPU 10 counter selected by the panel measurement. A
+    // changed source needs a fresh baseline before we can retire a page.
+    unsigned nxFrameSource() const {
+        const uint32_t automatic=mdp[0x362b4/4], config=mdp[0x36004/4];
+        if(automatic==UINT32_MAX || config==UINT32_MAX)return 0;
+        return ((automatic|config)&0x80000000u)?nxMdpFrame:nxIntfFrame;
+    }
+
+    uint32_t nxReadLatchFrame() {
+        const unsigned source=nxFrameSource();
+        const uint32_t frame=source?mdp[source/4]:UINT32_MAX;
+        if(source!=nxSubmitSource || nxSubmitFrame==UINT32_MAX) {
+            nxSubmitSource=source;
+            nxSubmitFrame=frame;
+        }
+        return frame;
+    }
 
     void nxArmLatch() {
-        nxSubmitFrame=mdp[nxIntfFrame/4];
+        nxSubmitSource=nxFrameSource();
+        nxSubmitFrame=nxSubmitSource?mdp[nxSubmitSource/4]:UINT32_MAX;
         nxSlowLatch=false;
     }
 
     bool nxFrameAdvanced(uint32_t current) const {
         const uint32_t delta=current-nxSubmitFrame;
-        return current!=UINT32_MAX && delta && delta<0x80000000u;
+        return nxSubmitFrame!=UINT32_MAX && current!=UINT32_MAX && delta && delta<0x80000000u;
     }
 
     // Schedule one coarse check on a stationary frame. An invalid line
     // counter falls back to the existing PLL and fine polling schedule.
     unsigned nxRetryUs(unsigned hz) const {
         if(!mdp || (hz!=60 && hz!=90 && hz!=120) ||
-           mdp[nxIntfFrame/4]!=nxSubmitFrame)return 0;
+           !nxSubmitSource || nxFrameSource()!=nxSubmitSource ||
+           mdp[nxSubmitSource/4]!=nxSubmitFrame)return 0;
         constexpr unsigned lines=2552;
         const unsigned line=mdp[nxIntfLine/4]&0xffff;
-        if(!line || line>=lines || mdp[nxIntfFrame/4]!=nxSubmitFrame)return 0;
+        if(!line || line>=lines || mdp[nxSubmitSource/4]!=nxSubmitFrame)return 0;
         const unsigned left=(lines-line)*(1000000u/hz)/lines;
         return left>4000?3200:left>1000?left-800:0;
     }
 
     bool nxBootLatched() {
         if(!nxBootPending)return true;
-        if(!mdp || !nxFrameAdvanced(mdp[nxIntfFrame/4]) ||
+        if(!mdp || !nxFrameAdvanced(nxReadLatchFrame()) ||
            (mdp[kCtlFlush/4]&1u) || mdp[(kVig[0]+0x14)/4]!=kBootIova)
             return false;
         nxBootPending=false;
@@ -44,7 +64,7 @@
     }
 
     bool nxLatchPending(uint32_t flush,bool late) {
-        const uint32_t frame=mdp[nxIntfFrame/4];
+        const uint32_t frame=nxReadLatchFrame();
         const bool mismatch=pendingSlot<0 || pendingSlot>=int(kDirectSlots) ||
             !directSlots[pendingSlot].iova ||
             mdp[(kVig[0]+0x14)/4]!=directSlots[pendingSlot].iova;

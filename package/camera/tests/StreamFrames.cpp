@@ -22,6 +22,13 @@ struct Buffer {
 
 void testCompletion()
 {
+    const uint64_t a = 0x180000000ull, n = nx769j::ifeSlotBytes;
+    assert(nx769j::ifeSlot(a, n, 0) && nx769j::ifeSlot(a + n, n, a));
+    assert(nx769j::ifeSlot(a, n, a + n) && nx769j::ifeSlot((1ull << 36) - n, n, a));
+    assert(!nx769j::ifeSlot(a + n - 0x4000, n, a));
+    assert(!nx769j::ifeSlot(a, n, a) && !nx769j::ifeSlot(a, n - 1, 0));
+    assert(!nx769j::ifeSlot((1ull << 36) - n + 0x4000, n, 0));
+    assert(!nx769j::ifeSlot(a + 4, n, 0) && !nx769j::ifeSlot(0, n, 0));
     assert(!nx769j::rdi0Done(0));
     assert(!nx769j::rdi0Done(UINT32_MAX));
     assert(!nx769j::rdi0Done(0x1d));

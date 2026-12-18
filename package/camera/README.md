@@ -205,6 +205,19 @@ the previous voltage votes. Capture always requires the exact prior
 ldoi2 request. The driver checks the PMIC again on each acknowledged
 transition and unwinds an enable that fails to reach ready state.
 
+All six Tiro CSIPHY clients permit 880 to 912 mV on ldoi2. R36 requests
+the higher of the stable disabled PMIC setpoint and the authorized prior
+AP voltage. The PMIC check verifies that exact target on enable. Shutdown
+disables the rail before restoring the prior AP request. The setpoint
+cannot establish that prior request.
+
+The driver validates the PLL0 post-dividers for the 600 and 400 MHz
+sources and the fractional divider for front MCLK4. Initial and recovery
+resets both restore and verify the selected master's 37.5 MHz CCI fast
+timings. Since both IFE streams bypass translation, the two 10 MiB
+buffers use unmapped physical segments. Each full segment must be
+16 KiB aligned, fit the 36-bit aperture and avoid the other slot.
+
 Both saved `qnoc-pineapple.ko` files have HLOS MM1 at `.data+0x4bb68`
 with enable mask 1 and eight members. MM0 at `.data+0x4bab0` uses a numeric
 vote. The two AOP images agree on 0x5002c and 0x50028, unit 2350000,

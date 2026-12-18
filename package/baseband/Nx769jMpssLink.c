@@ -108,6 +108,9 @@ sample_link(void)
     if (edge.status.ready && !(s->slave & Ready)) return ENOTCONN;
     if (!edge.status.ready && (s->slave & Ready) && !s->ready_edge) return EBUSY;
     edge.status.ready |= s->ready_edge;
+    // The slave handover IRQ can arrive before or after Ready. Latch only
+    // after a dated Ready transition on this authenticated endpoint.
+    if (edge.status.ready && (s->slave & 4)) edge.status.handover = true;
     if (!s->rings_valid) {
         if (edge.bound) return ENOTCONN;
         edge.snap = next;

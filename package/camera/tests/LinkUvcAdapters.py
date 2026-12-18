@@ -81,11 +81,12 @@ def check_output(tree, dest, audit, bindings):
         require(offset < placed['size'], f'Section truncated at {va:#x}')
         return placed['va'] + offset
 
+    late_auth = (1, 0, 0x4a27, 0)  # arm64e kernel void (*)(void)
     if '_nx769j_camera_late' in symbols:
         slot = symbols['_nx769j_camera_late']
         handler = symbols['_opd2404_camera_start']
-        require(native.fixups().get(slot) == (handler, 1, 0, 0, 0) and
-                after.get(placed_address(slot)) == (placed_address(handler), 1, 0, 0, 0),
+        require(native.fixups().get(slot) == (handler, *late_auth) and
+                after.get(placed_address(slot)) == (placed_address(handler), *late_auth),
                 'Missing, redirected or unauthenticated late camera callback')
         print('Camera callback', hex(placed_address(slot)), '->', hex(placed_address(handler)))
     if 'wifi_archive' in compiled:
@@ -93,8 +94,8 @@ def check_output(tree, dest, audit, bindings):
         # and the complete pointer authentication fields in the emitted image.
         fixups = native.fixups()
         slot, handler = symbols['_nx769j_wifi_late'], symbols['_nx769j_wifi_start']
-        require(fixups.get(slot) == (handler, 1, 0, 0, 0) and
-                after.get(placed_address(slot)) == (placed_address(handler), 1, 0, 0, 0),
+        require(fixups.get(slot) == (handler, *late_auth) and
+                after.get(placed_address(slot)) == (placed_address(handler), *late_auth),
                 'Missing, redirected or unauthenticated wireless callback')
         print('Wi-Fi callback', hex(placed_address(slot)), '->', hex(placed_address(handler)))
         # OSRuntimeInitializeCPP walks __mod_init_func in every native

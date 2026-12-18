@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import runpy
+import struct
 import subprocess
 import tomllib
 import unittest
@@ -13,10 +15,31 @@ SEED = ROOT / 'scripts/data/nx769j-24A446-prelink-name-seed.json'
 
 
 class LinuxXnuBuildPatchTests(unittest.TestCase):
+    def test_typed_kmod_calls(self):
+        audit = runpy.run_path(str(ROOT / 'scripts/check-nx769j-kmod-abi.py'))
+        flag, call = audit['FLAG'], audit['callsite']
+        self.assertFalse(audit['typed']([]))
+        self.assertFalse(audit['typed']([flag, '-fno-ptrauth-calls']))
+        self.assertFalse(audit['typed']([flag, flag.replace('-f', '-fno-', 1)]))
+        self.assertTrue(audit['typed']([flag]))
+        # Original R35b crash and the recompiled XNU bootstrap sequence.
+        prefix = bytes.fromhex('68424bf8e00313aa010080d2')
+        with self.assertRaisesRegex(ValueError, 'zero-modifier'):
+            call(prefix + bytes.fromhex('1f093fd6'), 0xb4, 0xe4fe)
+        typed = prefix + bytes.fromhex('d19f9cd211093fd7')
+        self.assertEqual(call(typed, 0xb4, 0xe4fe), 16)
+        for field, disc in ((0xbc, 0xe4fe), (0xb4, 0xe4ff)):
+            with self.assertRaises(ValueError):
+                call(typed, field, disc)
+        with self.assertRaises(ValueError):
+            call(typed[:-8] + struct.pack('<I', 0xd2800000) + typed[-4:], 0xb4, 0xe4fe)
+
     def test_patch_carries_the_linux_build_contract(self):
         text = PATCH.read_text(encoding='utf-8')
         for marker in ('normalize_linux_compile_records', 'patch-linux-ptrauth.py', 'if [ "$(uname -s)" = Linux ]',
-                       'patch-macho-kernel-subtype.py', 'linux-profile-stubs.c'):
+                       'patch-macho-kernel-subtype.py', 'linux-profile-stubs.c',
+                       "if arch == 'arm64e':", '-fptrauth-function-pointer-type-discrimination',
+                       "'CROSS_EXTRA_FLAGS': flags"):
             self.assertIn(marker, text)
         self.assertLess(text.index('patch-linux-ptrauth.py'), text.index('generated compile record(s)'))
         profile = tomllib.loads((ROOT / 'os-profiles/ios-27.0.1-24A446/profile.toml').read_text('utf8'))

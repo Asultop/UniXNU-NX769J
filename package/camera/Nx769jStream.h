@@ -4,6 +4,16 @@
 
 namespace nx769j {
 
+// Both IFE SIDs bypass translation. WM0 splits the physical address at
+// bit 8 and the slot switch updates only its upper part. Require the full
+// allocation to fit the board's 36-bit window, with zero low bits.
+constexpr uint32_t ifeSlotBytes = 10u * 1024u * 1024u;
+inline bool ifeSlot(uint64_t pa, uint64_t span, uint64_t other) {
+    if (pa < 0x80000000ull || (pa & 0x3fffu) || span < ifeSlotBytes ||
+        pa > (1ull << 36) - ifeSlotBytes) return false;
+    return !other || (pa > other ? pa - other : other - pa) >= ifeSlotBytes;
+}
+
 // Lite88x WM0 is RDI0, completion group 1. A CSID EOF alone does not
 // establish that the bus has finished writing the destination buffer.
 inline bool rdi0Done(uint32_t busIrq)

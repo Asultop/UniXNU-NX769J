@@ -94,9 +94,9 @@ extern "C" bool nx769j_panel_refresh_start(void)
     const uint32_t measured = switcher.run(target);
     const unsigned published = switcher.result == nx769j_panel::Result::Ok ? target : 60;
     __atomic_store_n(&gHz, published, __ATOMIC_RELEASE);
-    printf("NX769J PANEL refresh target=%u result=%s measured=%u frames=%u packets=%u before=%u published=%u elapsed_us=%u\n",
+    printf("NX769J PANEL refresh target=%u result=%s measured=%u frames=%u packets=%u before=%u published=%u elapsed_us=%u counter=0x%x\n",
            target, nx769j_panel::name(switcher.result), measured, switcher.frames, switcher.packets,
-           switcher.previousHz, published, switcher.elapsedUs);
+           switcher.previousHz, published, switcher.elapsedUs, switcher.frameOffset);
 
     OSSafeReleaseNULL(gDsi);
     OSSafeReleaseNULL(gMdss);

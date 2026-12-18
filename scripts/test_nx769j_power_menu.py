@@ -59,7 +59,8 @@ def prepare(image, fat, fixture, report, diagnostic):
             require(pin.hex() == report['payload_kernel_sha256'] and pin in drivers['DarwinBoot'],
                     'Wrong expanded kernel or loader digest')
             posters = wifi.verify_addon(vol.readbytes(KERNEL + '.gpuaddon'))
-            require((b'NX9MPSS1' in kernel) == mpss, 'Mismatched MPSS record loader')
+            require(bool(builder['mpss_record_tag'](kernel, drivers['DarwinBoot'])) == mpss,
+                    'Mismatched MPSS record loader')
             require((b'NX9RAIL1' in kernel) ==
                     ('NX769J rail report vacant bytes=736'.encode('utf-16le') in drivers['DarwinBoot']),
                     'Mismatched rail report loader')

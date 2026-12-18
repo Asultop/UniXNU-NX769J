@@ -65,6 +65,26 @@ interrupt, consumes a frame or publishes an endpoint.
 
 ## MPSS worker
 
+### R36 power and memory
+
+`nx_mpss::install(PowerGrant)` selects the board power controller.
+Its inputs include the current AP vote history, exclusive DRV2 and
+AOSS access, a coherent SCM page at metadata + 0x4000 and a separate
+initial HLOS ownership check. No live grant is configured by default.
+The unowned path reads the command database twice and checks three
+ARC and seven BCM resources. It never writes those resources.
+
+The controller holds crypto bandwidth for PAS. It assigns DSM1,
+DSM2 and QLink, votes for the modem DDR path, sends a 64-byte modem
+load-state message, then raises XO, CX and MSS as needed. Ready releases
+crypto bandwidth. A separate handover releases the proxy votes. Shutdown
+requires a new stop acknowledgement and crypto bandwidth. Confirm both
+PAS shutdowns and quiescence before releasing the mappings and returning
+the three regions. Uncertain transfers retain the reservation.
+
+Run the MPSS worker, DSM, TCS and edge tests on the host. The register
+models and signed image fixtures cannot establish live VMID ownership.
+
 ### R35 AP endpoint
 
 `nx_mpss::install(Platform)` lets a power and memory owner delegate

@@ -44,14 +44,14 @@ static unsigned allocated, freed, heldCases;
 static EFI_STATUS allocate (EFI_ALLOCATE_TYPE mode, EFI_MEMORY_TYPE type, UINTN pages,
                             EFI_PHYSICAL_ADDRESS *base)
 {
-  assert (mode == AllocateMaxAddress && type == EfiReservedMemoryType && pages == 4);
+  assert (mode == AllocateMaxAddress && type == EfiReservedMemoryType && pages == 5);
   assert (*base == 0xd7cbffff && !allocated++);
   *base = offered;
   return reply;
 }
 static EFI_STATUS release (EFI_PHYSICAL_ADDRESS base, UINTN pages)
 {
-  assert (allocated == 1 && reply == EFI_SUCCESS && base == offered && pages == 4 && !freed++);
+  assert (allocated == 1 && reply == EFI_SUCCESS && base == offered && pages == 5 && !freed++);
   return EFI_SUCCESS;
 }
 
@@ -94,7 +94,7 @@ static void held (UINT64 base, unsigned count, BOOLEAN want)
 
 static void pages (void)
 {
-  UINT64 base = 0xb8000000, top = 0xd7cbc000;
+  UINT64 base = 0xb8000000, top = 0xd7cbb000;
   services.AllocatePages = allocate;
   services.FreePages = release;
   allocation (base, EFI_ACCESS_DENIED, FALSE);
@@ -111,6 +111,8 @@ static void pages (void)
   DESC *d = &test[7].D;
   *d = reserved (base, 4);
   d->Attribute = EFI_MEMORY_WB;
+  held (base, 8, FALSE); // Legacy four-page coverage omits the exchange page.
+  d->NumberOfPages = 5;
   held (base, 8, TRUE);
   for (unsigned i = 0; i < ARRAY_SIZE (invalid); ++i) held (invalid[i], 8, FALSE);
   d->PhysicalStart = top;
@@ -137,12 +139,12 @@ static void pages (void)
   d->VirtualStart = base;
   held (base, 8, FALSE);
   d->VirtualStart = 0;
-  d->NumberOfPages = 3;
+  d->NumberOfPages = 4;
   held (base, 8, FALSE);
   test[8].D = *d;
   test[8].D.NumberOfPages = 1;
   held (base, 9, FALSE); // duplicated first page and missing last
-  test[8].D.PhysicalStart += 3 * 4096;
+  test[8].D.PhysicalStart += 4 * 4096;
   held (base, 9, TRUE);
   test[9] = test[8];
   held (base, 10, FALSE);
@@ -160,7 +162,10 @@ static void publication (void)
 {
   UINT64 base = 0xb8000000;
   NX_MPSS_RECORD pristine = {.Tag = NX_MPSS_TAG}, box = pristine;
-  assert (sizeof box == 32 && !memcmp (&box, "NX9MPSS1", 8));
+  assert (sizeof box == 32 && !memcmp (&box, "NX9MPSS2", 8));
+  box.Tag = 0x315353504d39584eULL;
+  assert (!NxMpssVacant (&box) && !NxMpssPublish (&box, 9, base, 127));
+  box = pristine;
   assert (NxMpssVacant (&box) && !NxMpssUsable (&box));
   assert (!NxMpssVacant (NULL) && !NxMpssUsable (NULL) && !NxMpssPublish (NULL, 9, base, 127));
   assert (!NxMpssPublish (&box, 0, base, 127));

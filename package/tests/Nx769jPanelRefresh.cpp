@@ -20,7 +20,8 @@ struct Model {
     std::vector<uint32_t> words;
 
     uint32_t get(uint64_t address) const {
-        if (address == nx769j_panel::kIntfBase + nx769j_panel::kIntfFrame) return frame;
+        if (address == nx769j_panel::kIntfBase + 0xa4) return useMdp ? frame : stationary;
+        if (address == nx769j_panel::kIntfBase + 0xac) return useMdp ? stationary : frame;
         for (const Reg &reg : regs) if (reg.address == address) return reg.value;
         return address == nx769j_panel::kDsiBase + nx769j_panel::kDsiCtrl ? 1u : 0u;
     }
@@ -62,6 +63,8 @@ struct Model {
     }
     uint32_t frame = 100;
     uint32_t fraction = 0;
+    uint32_t stationary = 600;
+    bool useMdp = true;
 };
 
 uint32_t run(Model &model, uint32_t target, nx769j_panel::Result *resultOut = nullptr) {
@@ -139,6 +142,38 @@ int main() {
         assert(run(model, 120, &result) == 120);
         assert(result == nx769j_panel::Result::Ok);
         assert(model.triggers == 0);
+    }
+    // Independent counters. A live non-selected register cannot substitute
+    // for an unmoving selected one and must not cause any DSI writes.
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        using namespace nx769j_panel;
+        Model model; seed(model);
+        model.put(kIntfBase + 0x2b4, (mode & 1) ? 0x80000001u : 0);
+        model.put(kIntfBase + 4, (mode & 2) ? 0x80000000u : 0);
+        model.useMdp = mode != 0;
+        model.rate = 120;
+        model.frame = 0xfffffff9u;
+        Result result;
+        assert(run(model, 120, &result) == 120 && result == Result::Ok && !model.triggers);
+        model.useMdp = !model.useMdp;
+        assert(!run(model, 120, &result) && result == Result::Busy && !model.triggers);
+    }
+    for (unsigned fault = 0; fault < 4; ++fault) {
+        using namespace nx769j_panel;
+        Model model; seed(model);
+        model.rate = 120;
+        model.stationary = model.frame + 14;
+        auto read = [&](uint64_t address) { return model.get(address); };
+        auto write = [](uint64_t, uint32_t) { assert(false && "untrusted sample caused panel write"); };
+        auto delay = [&](uint32_t us) {
+            model.wait(us);
+            if (fault == 0) model.put(kIntfBase + 0x2b4, 0); // unrelated counters differ by 14
+            if (fault == 1) model.put(kIntfBase + 4, UINT32_MAX);
+            if (fault == 2) model.put(kIntfBase + 0x2b4, UINT32_MAX);
+            if (fault == 3) model.frame = UINT32_MAX;
+        };
+        Switcher<decltype(read), decltype(write), decltype(delay)> sw{read, write, delay};
+        assert(!sw.run(120) && sw.result == Result::Busy && !sw.frames && !sw.packets);
     }
     {
         Model model; seed(model); model.rate = 60;
