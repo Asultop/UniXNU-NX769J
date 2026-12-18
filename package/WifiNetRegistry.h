@@ -20,10 +20,11 @@ bool mayNameInterface(task_t task) {
 } // namespace
 
 class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };
-class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
-class IO80211Interface : public IONetworkInterface { OSDeclareDefaultStructors(IO80211Interface); };
-class IONetworkStackUserClient : public IOUserClient {
-    OSDeclareDefaultStructors(IONetworkStackUserClient);
+// The retained 24A446 IONetworkingFamily already owns IONetworkInterface
+// and the network stack. Keep board services in their own metaclass space.
+class IO80211Interface : public IOService { OSDeclareDefaultStructors(IO80211Interface); };
+class Nx769jNetworkStackUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(Nx769jNetworkStackUserClient);
 public:
     // IONetworkingFamily IONetworkStack.h commands 0, 1 and 2. The sole
     // interface is already named. Confirm only that same target and unit.
@@ -54,13 +55,13 @@ public:
         return kIOReturnSuccess;
     }
 };
-class IONetworkStack : public IOService {
-    OSDeclareDefaultStructors(IONetworkStack);
+class Nx769jNetworkStack : public IOService {
+    OSDeclareDefaultStructors(Nx769jNetworkStack);
 public:
     IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *,
                            IOUserClient **handler) APPLE_KEXT_OVERRIDE {
         if (!mayNameInterface(task)) return kIOReturnNotPrivileged;
-        auto *client = OSTypeAlloc(IONetworkStackUserClient);
+        auto *client = OSTypeAlloc(Nx769jNetworkStackUserClient);
         if (!client) return kIOReturnNoMemory;
         if (!client->initWithTask(task, security, type) || !client->attach(this)) {
             client->release();
@@ -76,10 +77,9 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(IO80211Controller, IOService);
-OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
-OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
-OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
-OSDefineMetaClassAndStructors(IONetworkStack, IOService);
+OSDefineMetaClassAndStructors(IO80211Interface, IOService);
+OSDefineMetaClassAndStructors(Nx769jNetworkStackUserClient, IOUserClient);
+OSDefineMetaClassAndStructors(Nx769jNetworkStack, IOService);
 
 namespace nx_wifi::net {
 namespace {
@@ -101,7 +101,7 @@ struct Registry {
 
     bool start(const uint8_t *mac) {
         auto *platform = IOService::getPlatform();
-        stack = OSTypeAlloc(IONetworkStack);
+        stack = OSTypeAlloc(Nx769jNetworkStack);
         controller = OSTypeAlloc(IO80211Controller);
         wlan = OSTypeAlloc(IO80211Interface);
         const bool ready = platform && stack && controller && wlan &&
@@ -120,7 +120,7 @@ struct Registry {
             publish(wlan, controller, "NX769JWLAN", wlanPublished);
         if (!ready) return false;
         __atomic_store_n(&en0Entry, wlan->getRegistryEntryID(), __ATOMIC_RELEASE);
-        return publish(stack, platform, "IONetworkStack", stackPublished);
+        return publish(stack, platform, "Nx769jNetworkStack", stackPublished);
     }
 
     static void remove(IOService *&service, bool published) {
