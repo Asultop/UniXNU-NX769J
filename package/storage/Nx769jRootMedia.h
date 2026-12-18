@@ -364,8 +364,13 @@ static void nxStartRootMedia()
 #ifdef NX769J_RAM_DATA
     printf("SourceStorage: startup data-start\n");
     IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
-    const bool seed = map && (map->getProperty("PackedRAMDisk") || map->getProperty("RAMDisk"));
+    const bool packed = map && map->getProperty("PackedRAMDisk");
+    const bool seed = packed || (map && map->getProperty("RAMDisk"));
     OSSafeReleaseNULL(map);
+    uint32_t direct = 0;
+    PE_parse_boot_argn("nx-data", &direct, sizeof(direct));
+    if (direct && (direct != 1 || !packed))
+        panic("SourceStorage: direct Data requires its packed identity seed");
     if (seed) {
         IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
         if (!disk) panic("SourceStorage: cannot allocate the Data disk");
@@ -375,8 +380,13 @@ static void nxStartRootMedia()
         if (!native_ram_block_sparse || !native_ram_block_bytes ||
             (native_ram_block_bytes > (2ULL << 30) && native_ram_block_bytes != (4ULL << 30)))
             panic("SourceStorage: invalid sparse Data size");
-        printf("NX769J RAM Data max_gib=4 internal=1 virtual=1\n");
-        printf("NX769J RAM Data started bytes=%llu\n", (unsigned long long)native_ram_block_bytes);
+        if (direct) {
+            printf("NX769J UFS Data started bytes=%llu internal=1 fua=1\n",
+                   (unsigned long long)native_ram_block_bytes);
+        } else {
+            printf("NX769J RAM Data max_gib=4 internal=1 virtual=1\n");
+            printf("NX769J RAM Data started bytes=%llu\n", (unsigned long long)native_ram_block_bytes);
+        }
     }
     if (nxModemSurveyEnabled()) {
         thread_t survey = nullptr;

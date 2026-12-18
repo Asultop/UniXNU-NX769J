@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from struct import unpack_from
 from tempfile import TemporaryDirectory
+import time
 
 MANIFEST = Path(__file__).resolve().parents[1] / 'firmware/bluetooth/manifest.json'
 
@@ -103,6 +104,21 @@ def inspect_image(image):
     return report, files
 
 
+def publish_stage(root, output):
+    # Windows can keep a handle on a newly created firmware file briefly.
+    # Retry only the directory rename and never overwrite a competing output.
+    for delay in (0.05, 0.1, 0.2, 0.4, None):
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(output)
+        try:
+            root.rename(output)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, 'winerror', None) not in (5, 32):
+                raise
+            time.sleep(delay)
+
+
 def stage(image, output=None):
     report, files = inspect_image(image)
     if output is not None:
@@ -117,7 +133,7 @@ def stage(image, output=None):
                 name = entry['file']
                 (folder / name).write_bytes(files[name])
             (root / 'bluetooth-firmware.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf8')
-            root.rename(output)
+            publish_stage(root, output)
     return report
 
 

@@ -9,7 +9,17 @@
 int
 main(void)
 {
-	uint8_t direct[8] = { 0x00, 0x80, 0, 0, 0, 0, 0x00, 0x80 };
+	int fields[5];
+    CHECK(nx769j_battery_reading(" 55 3900 -600 0 0", fields));
+    CHECK(fields[0] == 55 && fields[2] == -600 && fields[3] == 0);
+    CHECK(nx769j_battery_reading(" 99 8890 2280 1 1\n", fields));
+    CHECK(fields[1] == 8890 && fields[2] == 2280);
+    CHECK(!nx769j_battery_reading(" 2 4000 - 0 2", fields));
+    CHECK(!nx769j_battery_reading(" 2 4000 -1 0", fields));
+    CHECK(!nx769j_battery_reading(" 100 4000 12345678901234567890 1 1", fields));
+    CHECK(!nx769j_battery_reading(" 101 4000 55 1 1", fields));
+    CHECK(!nx769j_battery_reading(" 1 4000 -1 1 1extra", fields));
+    uint8_t direct[8] = { 0x00, 0x80, 0, 0, 0, 0, 0x00, 0x80 };
 	uint8_t sram[8] = { 0x00, 0x40, 0, 0, 0, 0, 0x00, 0x40 };
 	uint8_t torn[8] = { 0x00, 0x40, 0, 0, 0, 0, 0x01, 0x40 };
 	uint8_t ambiguous[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };

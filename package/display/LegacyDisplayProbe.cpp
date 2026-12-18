@@ -27,8 +27,9 @@ kern_return_t OSKextLoadKextWithIdentifier(const char *);
 int nx769j_keystore_publish(void);
 void nx769j_keys_start(void);
 void nx769j_wifi_survey(void) __attribute__((weak));
-void nx769j_dpu_qualify_probe(void) __attribute__((weak));
-void nx769j_panel_refresh_start(void);
+bool nx769j_dpu_qualify_probe(void);
+bool nx769j_panel_refresh_start(void);
+void nx769j_display_dpu_start(void);
 void nx769j_preview_start(void);
 void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *);
 void native_ufs_stats_text(char *, size_t);
@@ -157,7 +158,7 @@ void native_legacy_display_probe(void) {
     PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
     PE_parse_boot_argn("dpu-scanout", &direct, sizeof(direct));
     PE_parse_boot_argn("fb-gpu", &gpu, sizeof(gpu));
-    if (phase != 4 || direct || gpu || !geometry()) {
+    if (phase != 4 || (direct && direct != 2) || gpu || !geometry()) {
         printf("NX769J GOP refused phase=%u direct=%u gpu=%u geometry=%d\n", phase, direct, gpu, geometry());
         return;
     }
@@ -186,13 +187,11 @@ void native_legacy_display_late_probe(void) {
     IOService *root = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
     printf("NX769J GOP IOSurface=0x%x root=%u\n", status, root != nullptr);
     IORegistryEntry *entry = root ? IORegistryEntry::fromPath("/arm-io/disp0", gIODTPlane) : nullptr;
-    nx769j_panel_refresh_start();
     const bool started = root && startDisplay(display, OSDynamicCast(IOService, entry));
     if (!started) display->release();
     OSSafeReleaseNULL(entry);
     OSSafeReleaseNULL(root);
     OSSafeReleaseNULL(match);
-    if (started && nx769j_dpu_qualify_probe) nx769j_dpu_qualify_probe();
 }
 
 bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, uint32_t width, uint32_t height) {
@@ -203,6 +202,13 @@ bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, ui
         property(chosen, "display-scale", &scale, sizeof(scale)) && property(chosen, "display-rotation", &rotate, sizeof(rotate));
     OSSafeReleaseNULL(chosen);
     pixels = ok ? reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+    static bool checked;
+    if (ok && !checked) {
+        checked = true;
+        if (nx769j_dpu_qualify_probe() && nx769j_panel_refresh_start()) {
+            nx769j_display_dpu_start();
+        }
+    }
     printf("NX769J GOP mapping=%u %ux%u row=%u bytes=%llu scale=%u\n", ok, width, height, kStride, kBytes, scale);
     return ok;
 }
@@ -316,12 +322,14 @@ void nx769j_bgra_copy_observed(uint64_t delta, uint64_t bytes, const uint32_t *s
         probeTime.report("probe");
     }
 }
-void nx769j_half_copy_observed(uint64_t delta, uint64_t bytes) {
+void nx769j_half_staged(uint64_t delta, uint64_t bytes, const uint32_t *staged);
+void nx769j_half_staged(uint64_t delta, uint64_t bytes, const uint32_t *staged) {
     const uint64_t now = mach_absolute_time();
     const bool report = sample(copies, 120);
     if (report) stamp(firstCopy, now);
     const uint32_t copy = count(copies);
-    const bool logo = owner && pixels && bytes && nx769j_preview_copy(pixels, kWidth, kHeight, copy, kWidth);
+    const volatile uint32_t *frame = staged ? staged : pixels;
+    const bool logo = owner && frame && bytes && nx769j_preview_copy(frame, kWidth, kHeight, copy, kWidth);
     nx769j_panel_complete(logo, copy);
     probeTime.add(elapsedUs(mach_absolute_time() - now));
     if (lastCopy) gapTime.add(elapsedUs(now - lastCopy));
@@ -330,7 +338,7 @@ void nx769j_half_copy_observed(uint64_t delta, uint64_t bytes) {
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
     if (hz && delta <= UINT64_MAX / 1000000) halfCopyTime.add(delta * 1000000 / hz);
     if (report) {
-        printf("NX769J GOP cpu-copy=%u bytes=%llu half=1\n", copy, bytes);
+        printf("NX769J GOP cpu-copy=%u bytes=%llu half=1 staged=%u\n", copy, bytes, staged != nullptr);
         printf("NX769J GOP half pairs=%llu duplicate=%llu scalar=%llu\n",
                __atomic_load_n(&halfPairs, __ATOMIC_RELAXED),
                __atomic_load_n(&halfDuplicatePairs, __ATOMIC_RELAXED),
@@ -339,6 +347,9 @@ void nx769j_half_copy_observed(uint64_t delta, uint64_t bytes) {
         gapTime.report("gap");
         probeTime.report("probe");
     }
+}
+void nx769j_half_copy_observed(uint64_t delta, uint64_t bytes) {
+    nx769j_half_staged(delta, bytes, nullptr);
 }
 void native_legacy_copy_timing_observed(uint64_t delta, uint64_t bytes) {
     nx769j_bgra_copy_observed(delta, bytes, nullptr, 0, 0, 0, 0, 0, 0);

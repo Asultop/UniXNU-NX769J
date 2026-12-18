@@ -7,6 +7,7 @@
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/FdtLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 #include "../../Include/Nx769jBootLayout.h"
 #include "../../Include/Nx769jAndroidBoot.h"
 
@@ -123,14 +124,19 @@ Failed:
 
 #include "RecoveryInitrd.h"
 
-STATIC EFI_STATUS EFIAPI RequestRecovery(EFI_HANDLE ImageHandle)
+STATIC BOOLEAN
+NxBoardEl (VOID)
 {
   UINT64 Midr;
   __asm__ volatile ("mrs %0, midr_el1" : "=r" (Midr));
   Midr &= 0xff00fff0ULL;
-  if (CurrentEl() != 4 ||
-      (Midr != 0x4100d800 && Midr != 0x4100d810 && Midr != 0x4100d820))
-    return EFI_UNSUPPORTED;
+  return CurrentEl() == 4 &&
+    (Midr == 0x4100d800 || Midr == 0x4100d810 || Midr == 0x4100d820);
+}
+
+STATIC EFI_STATUS EFIAPI RequestRecovery(EFI_HANDLE ImageHandle)
+{
+  if (!NxBoardEl()) return EFI_UNSUPPORTED;
   if (!NxRecoveryReason((volatile UINT32 *)(UINTN)0xc400000,
                         (volatile UINT32 *)(UINTN)0xc42d000,
                         (volatile UINT32 *)(UINTN)0xc440000,
@@ -138,8 +144,20 @@ STATIC EFI_STATUS EFIAPI RequestRecovery(EFI_HANDLE ImageHandle)
   return EFI_SUCCESS;
 }
 
+STATIC EFI_STATUS EFIAPI RequestAndroid(EFI_HANDLE ImageHandle)
+{
+  if (!NxBoardEl()) return EFI_UNSUPPORTED;
+  if (!NxAndroidReason((volatile UINT32 *)(UINTN)0xc400000,
+                       (volatile UINT32 *)(UINTN)0xc42d000,
+                       (volatile UINT32 *)(UINTN)0xc440000,
+                       (volatile UINT32 *)(UINTN)0xc500000)) return EFI_DEVICE_ERROR;
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  return EFI_DEVICE_ERROR;
+}
+
 STATIC NX_ANDROID_BOOT_PROTOCOL mAndroid = { BootAndroid };
 STATIC NX_ANDROID_BOOT_PROTOCOL mRequest = { RequestRecovery };
+STATIC NX_ANDROID_BOOT_PROTOCOL mRestartAndroid = { RequestAndroid };
 STATIC EFI_GUID mRecoveryGuid = NX_RECOVERY_BOOT_GUID;
 STATIC EFI_GUID mRamdiskGuid = NX_RECOVERY_RAMDISK_GUID;
 
@@ -159,7 +177,8 @@ EFI_STATUS NxPublishNormalBoot(EFI_HANDLE *Handle, CONST VOID *Fdt, CONST UINT8 
   *Fat = Volume;
   *FatBytes = Packed - NX_FAT;
   if (NxRecoveryPresent((CONST UINT8 *)(UINTN)mInfo->initrd, mInfo->initrd_size)) {
-    return gBS->InstallMultipleProtocolInterfaces(Handle, &mBootGuid, &mAndroid,
+    // Android leaves TWRP by resetting. TWRP alone receives the live handoff.
+    return gBS->InstallMultipleProtocolInterfaces(Handle, &mBootGuid, &mRestartAndroid,
               &mRamdiskGuid, &mAndroid, NULL);
   }
   return gBS->InstallMultipleProtocolInterfaces(Handle, &mBootGuid, &mAndroid,

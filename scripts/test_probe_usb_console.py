@@ -235,6 +235,35 @@ class BootProgressTest(unittest.TestCase):
                                                  'XNU: NX769J wallpaper open=png'])
         self.assertFalse(stream.failure or stream.progress.ui_loop)
 
+    def test_direct_owner_data_checkpoints(self):
+        messages = []
+        stream = ObserverText(messages.append)
+        lines = [b'NX769J OwnerData UFS first=120856320 blocks=1048576 fua=1 xid=9',
+                 b'NX769J UFS Data started bytes=4294967296 internal=1 fua=1',
+                 b'NX769J OwnerData class D (unencrypted APFS)',
+                 b'NX769J OwnerData first durable write bytes=16834560',
+                 b'NX769J OwnerData I/O failed write=1 block=17 count=2']
+        for line in lines:
+            stream.console((line + b'\r\n') * 2)
+        self.assertEqual(messages, ['XNU: ' + row.decode() for row in lines])
+        self.assertFalse(stream.progress.ui_loop)
+
+    def test_scanout_and_power_observations(self):
+        messages = []
+        stream = ObserverText(messages.append)
+        lines = [b'NX769J PANEL refresh target=120 result=ok measured=120 frames=14 packets=38',
+                 b'NX769J DPU qualify=ok reads=24 ahb=0x1 gdscr=0x10000',
+                 b'NX769J DISPLAY SMMU start=ok stream=1c00 slot=4 bank=7',
+                 b'NX769J DPU latch slow slot=1 flush=0x1 mismatch=0',
+                 b'NX769J DPU latch confirmed=1 slot=1',
+                 b'NX769J BATT adsp start gen=1',
+                 b'NX769J BATT adsp: 75%, 8360 mV, external 1, status 1, 1 report(s)',
+                 b'NX769J GOP time=half n=120 avg_us=12345 max_us=24000 over16=1 over33=0 over100=0']
+        for line in lines:
+            stream.console((line + b'\r\n') * 2)
+        self.assertEqual(messages, ['XNU: ' + row.decode() for row in lines])
+        self.assertFalse(stream.progress.ui_loop)
+
     def test_fileset_progress_separates_module_wait_and_root_selection(self):
         uuid = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
         media = (b'Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string>'

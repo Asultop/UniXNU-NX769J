@@ -57,6 +57,12 @@ class SettingsCoreTests(unittest.TestCase):
 #include <limits.h>
 int main(void) {
   Nx769jDiskStats stats = {};
+  uint64_t total = 0, available = 0;
+  assert(Nx769jVolumeBytes(1048576, 512, 4096, &total, &available));
+  assert(total == 4294967296ULL && available == 2097152);
+  assert(!Nx769jVolumeBytes(1048576, UINT64_MAX, 4096, &total, &available));
+  assert(!Nx769jVolumeBytes(UINT64_MAX, 0, 4096, &total, &available));
+  assert(!Nx769jVolumeBytes(100, 10, 0, &total, &available));
   assert(Nx769jComputeDiskStats(100, 40, 50, 20, &stats));
   assert(stats.total_bytes == 150 && stats.free_bytes == 60 &&
          stats.used_bytes == 90 && stats.system_used_bytes == 60 &&
@@ -98,6 +104,8 @@ int main(void) {
             '"storageSpace"',
             '"deviceName:"',
             "Nx769jComputeDiskStats",
+            "instancesRespondToSelector:InitSelector",
+            "memcmp(&Root.f_fsid, &Var.f_fsid",
         ):
             self.assertIn(marker, source)
         self.assertNotIn('strcmp(Name, "SpringBoard")', source)
@@ -140,13 +148,30 @@ class SettingsBuildTests(unittest.TestCase):
             self.assertIn("-arch", recipe["command"])
             self.assertIn("arm64e", recipe["command"])
             self.assertEqual(recipe["inject_line"],
-                             "; /redwood/lib/libnx769j_settings_compat.dylib Preferences")
+                             "; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences")
+            self.assertEqual(recipe["data_path"], BUILD["INSTALL_NAME"])
+            self.assertEqual(recipe["inject_config"], "/etc/inject.conf")
+            self.assertFalse(recipe["loading_verified"])
 
             inject = room / "inject.conf"
             BUILD["write_inject"](inject)
             self.assertEqual(inject.read_text(encoding="ascii"), recipe["inject_line"] + "\n")
             with self.assertRaises(ValueError):
                 BUILD["write_inject"](inject)
+
+    def test_kernel_loader_probe_requires_the_runtime_markers(self):
+        with tempfile.TemporaryDirectory() as name:
+            room = Path(name)
+            supported = room / "kernel.macho"
+            supported.write_bytes(bytes(32) + b"kern.exec_inject\0LIBRARY NAME")
+            report = BUILD["validate_kernel_loader"](supported)
+            self.assertEqual(report["sysctl"], "kern.exec_inject")
+            self.assertEqual(report["inject_config"], "/etc/inject.conf")
+
+            unsupported = room / "unsupported.macho"
+            unsupported.write_bytes(bytes(64))
+            with self.assertRaisesRegex(ValueError, "does not expose kern.exec_inject"):
+                BUILD["validate_kernel_loader"](unsupported)
 
 
 if __name__ == "__main__":

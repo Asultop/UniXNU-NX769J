@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAGIC = b"QTI Chromatix Header\0"
-PARSER_PREFIX = b"Parameter Parser V3."
+PARSER_PREFIX = b"Parameter Parser V3.6.2 "
 ENTRY_SIZE = 60
 SETTING_SIZE = 40
 RESOLUTION_SIZE = 300
@@ -75,7 +75,7 @@ class ChromatixV362Module:
         self.sha256 = hashlib.sha256(self.data).hexdigest()
         if not self.data.startswith(MAGIC):
             raise CameraFormatError(f"{path.name}: bad Chromatix magic")
-        if not self.data[0x28:0x3C].startswith(PARSER_PREFIX):
+        if not self.data.startswith(PARSER_PREFIX, 0x28):
             raise CameraFormatError(f"{path.name}: unsupported parser")
         declared = struct.unpack_from("<I", self.data, 0x1C)[0]
         if declared != len(self.data) - 4:
@@ -293,6 +293,97 @@ def _c_array(name: str, registers: tuple[RegisterWrite, ...], comment: str) -> s
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class SensorProgram:
+    sid7: int
+    id_register: int
+    chip_id: int
+    init: tuple[RegisterWrite, ...]
+    mode: tuple[RegisterWrite, ...]
+    stream_on: tuple[RegisterWrite, ...]
+    stream_off: tuple[RegisterWrite, ...]
+    power_up: tuple[tuple[int, int, int], ...]
+    power_down: tuple[tuple[int, int, int], ...]
+
+
+def sensor_program(module: ChromatixV362Module, name: str) -> SensorProgram:
+    # Pin the two tiro modules. The alternate OV16E1Q uses the same I2C address.
+    slot, mode_index, slave, reg, chip, width, on_value = {
+        "s5kgn5sp03": (0, 4, 0x5A, 0, 0x08E5, 2, 0x0103),
+        "ov16a1q": (1, 1, 0x6C, 0x300B, 0x1641, 1, 1),
+    }[name]
+    raw = module.payload(module.named("sensorDriverData"))
+    if len(raw) != 640:
+        raise CameraFormatError(f"{name}: invalid sensorDriverData layout")
+    driver = struct.unpack("<160I", raw)
+    if (module.logical_camera_type() != slot or
+            module._value_for_tag(driver[4]) != (name + "_tiro\0").encode() or
+            driver[11:17] != (slave, 2, 2, reg, chip, 0xFFFFFFFF) or
+            any(e["size"] for e in module.by_name.get("sensorSlaveAddress", ()))):
+        raise CameraFormatError(f"{name}: sensor identity or address override mismatch")
+
+    def settings(count: int, tag: int) -> tuple[RegisterWrite, ...]:
+        entry = module.by_tag.get(tag)
+        if not count or not entry or entry["name"] != "regSetting" or entry["size"] != count * SETTING_SIZE:
+            raise CameraFormatError(f"{name}: invalid register array")
+        for words in struct.iter_unpack("<10I", module.payload(entry)):
+            if (words[0] or words[2] > 0xFFFF or words[3] != 1 or
+                    words[5:9] != (2, width, 0, 1)):
+                raise CameraFormatError(f"{name}: unsupported CCI transfer")
+        return module.decode_setting_array(entry)
+
+    # V3.6.2 references the init group separately from resolutionData.
+    init = module.by_tag.get(driver[121])
+    if driver[120] != 1 or not init or init["name"] != "initSettings" or init["size"] != 12:
+        raise CameraFormatError(f"{name}: invalid init group")
+    version, count, tag = struct.unpack("<3I", module.payload(init))
+    if version:
+        raise CameraFormatError(f"{name}: unsupported init version")
+    init_writes = settings(count, tag)
+    modes = module.payload(module.named("resolutionData"))
+    mode = settings(*struct.unpack_from("<2I", modes, mode_index * RESOLUTION_SIZE + 29 * 4))
+    stream_on = settings(*driver[104:106])
+    stream_off = settings(*driver[106:108])
+    if (stream_on != (RegisterWrite(0x0100, on_value, 0, width),) or
+            stream_off != (RegisterWrite(0x0100, 0, 0, width),) or
+            any(r.address == 0x0100 for r in init_writes + mode)):
+        raise CameraFormatError(f"{name}: unexpected stream control")
+    def power_steps(index: int) -> tuple[tuple[int, int, int], ...]:
+        count, tag = driver[index:index + 2]
+        entry = module.by_tag.get(tag)
+        if not entry or entry["name"] != "powerSetting" or entry["size"] != count * 12:
+            raise CameraFormatError(f"{name}: invalid power settings")
+        steps = tuple(struct.iter_unpack("<3I", module.payload(entry)))
+        # cam_sensor_util.c skips unbound VAF and CUSTOM_REG1 supplies.
+        # Preserve the delay after each skipped vote.
+        bound = []
+        for code, value, delay in steps:
+            if code in (4, 6) and not slot and bound:
+                prev_code, prev_value, prev_delay = bound.pop()
+                bound.append((prev_code, prev_value, prev_delay + delay))
+            else:
+                bound.append((code, value, delay))
+        return tuple(bound)
+
+    up, down = power_steps(22), power_steps(24)
+    expected = (
+        (((10, 1, 0), (3, 1, 5), (9, 1, 11), (2, 1, 5), (8, 1, 1), (0, 19200000, 10)),
+         ((0, 0, 1), (8, 0, 2), (9, 0, 2), (3, 0, 0), (2, 0, 1), (10, 0, 1))),
+        (((10, 1, 0), (9, 1, 0), (3, 1, 0), (8, 1, 5), (0, 24000000, 2)),
+         ((0, 0, 1), (8, 0, 1), (9, 1, 0), (3, 0, 0), (10, 0, 0))),
+    )
+    if (up, down) != expected[slot]:
+        raise CameraFormatError(f"{name}: unexpected power sequence")
+    return SensorProgram(driver[11] >> 1, driver[14], driver[15], init_writes, mode, stream_on, stream_off, up, down)
+
+
+def _power_array(name: str, steps: tuple[tuple[int, int, int], ...]) -> str:
+    names = {0: "Mclk", 2: "Digital", 3: "Io", 8: "Reset", 9: "Standby", 10: "Custom1"}
+    lines = [f"static constexpr PowerStep {name}[] = {{"]
+    lines.extend(f"    {{{names[code]}, {value}, {delay}}}," for code, value, delay in steps)
+    return "\n".join(lines + ["};"])
+
+
 def generate_header(camera_dir: Path) -> str:
     modules = _load_modules(camera_dir)
     rear = modules["s5kgn5sp03"]
@@ -305,12 +396,10 @@ def generate_header(camera_dir: Path) -> str:
         raise CameraFormatError("rear mode 4 is not the 1920x1080 UVC source")
     if (front_modes[1].width, front_modes[1].height) != (2304, 1728):
         raise CameraFormatError("front mode 1 is not the 2304x1728 UVC source")
-    rear_width = next((r.data_bytes for r in rear_modes[4].registers if r.address in (0x0100, 0x0103)), 2)
-    front_width = next((r.data_bytes for r in front_modes[1].registers if r.address in (0x0100, 0x0103)), 1)
-    rear_on = (RegisterWrite(0x0100, 1, 0, rear_width),)
-    rear_off = (RegisterWrite(0x0100, 0, 0, rear_width),)
-    front_on = (RegisterWrite(0x0100, 1, 0, front_width),)
-    front_off = (RegisterWrite(0x0100, 0, 0, front_width),)
+    if (rear_modes[4].lanes, rear_modes[4].data_type, front_modes[1].lanes, front_modes[1].data_type) != (3, 10, 4, 10):
+        raise CameraFormatError("unexpected lane count or RAW bit depth")
+    rp = sensor_program(rear, "s5kgn5sp03")
+    fp = sensor_program(front, "ov16a1q")
     header = f"""/*
  * Auto-generated by scripts/nx769j_camera.py. Do not hand-edit.
  * NX769J tiro stock camera modules, Parameter Parser V3.6.2.
@@ -337,15 +426,35 @@ struct CamRegWrite {{
 #define NX769J_CAM_FRONT_WIDTH 2304u
 #define NX769J_CAM_FRONT_HEIGHT 1728u
 
-{_c_array('kSc820csInit', front_modes[1].registers, 'OV16A1Q front mode 1, 2304x1728 RAW10, self-contained init')}
+struct CamSensor {{
+    uint8_t cci;
+    uint8_t master;
+    uint8_t sid7;
+    uint16_t idRegister;
+    uint16_t chipId;
+}};
+
+static constexpr CamSensor kRearSensor = {{0, 1, {rp.sid7:#04x}, {rp.id_register:#06x}, {rp.chip_id:#06x}}};
+static constexpr CamSensor kFrontSensor = {{1, 0, {fp.sid7:#04x}, {fp.id_register:#06x}, {fp.chip_id:#06x}}};
+
+namespace nx769j {{
+enum PowerCode : unsigned {{ Mclk = 0, Digital = 2, Io = 3, Reset = 8, Standby = 9, Custom1 = 10 }};
+struct PowerStep {{ PowerCode code; unsigned value, delayMs; }};
+{_power_array("rearUp", rp.power_up)}
+{_power_array("rearDown", rp.power_down)}
+{_power_array("frontUp", fp.power_up)}
+{_power_array("frontDown", fp.power_down)}
+}} // namespace nx769j
+
+{_c_array('kSc820csInit', fp.init, 'OV16A1Q init')}
 {_c_array('kSc820csMode3264x2448', front_modes[0].registers, 'OV16A1Q front mode 0, 4608x3456 RAW10')}
-{_c_array('kSc820csMode1632x1224', front_modes[1].registers, 'OV16A1Q front mode 1 retained for the Cihong UVC ABI')}
-{_c_array('kSc820csStreamOn', front_on, 'OV16A1Q stream on')}
-{_c_array('kSc820csStreamOff', front_off, 'OV16A1Q stream off')}
-{_c_array('kSc1320csInit', rear_modes[4].registers, 'S5KGN5SP03 rear mode 4, 1920x1080 RAW10, self-contained init')}
-{_c_array('kSc1320csMode1920x1080', rear_modes[4].registers, 'S5KGN5SP03 rear mode 4')}
-{_c_array('kSc1320csStreamOn', rear_on, 'S5KGN5SP03 stream on')}
-{_c_array('kSc1320csStreamOff', rear_off, 'S5KGN5SP03 stream off')}
+{_c_array('kSc820csMode1632x1224', fp.mode, 'OV16A1Q front mode 1, 2304x1728 RAW10')}
+{_c_array('kSc820csStreamOn', fp.stream_on, 'OV16A1Q stream on')}
+{_c_array('kSc820csStreamOff', fp.stream_off, 'OV16A1Q stream off')}
+{_c_array('kSc1320csInit', rp.init, 'S5KGN5SP03 init')}
+{_c_array('kSc1320csMode1920x1080', rp.mode, 'S5KGN5SP03 rear mode 4, 1920x1080 RAW10')}
+{_c_array('kSc1320csStreamOn', rp.stream_on, 'S5KGN5SP03 stream on')}
+{_c_array('kSc1320csStreamOff', rp.stream_off, 'S5KGN5SP03 stream off')}
 """
     return header
 

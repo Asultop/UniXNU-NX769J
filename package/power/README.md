@@ -41,3 +41,16 @@ answers every `IOWatchdog` selector without touching the hypervisor, so the
 current boot does not change. Arming is a separate change that needs its own
 boot argument, a console line per state transition and an on-device reset trial:
 an armed watchdog that stops being refreshed resets the phone.
+
+## Kernel-owned early boot liveness
+
+The nx769j-kick=1 image uses a second watchdog contract during bring-up. The
+XNU thermal worker writes nx769j_cdc_mailbox.heartbeat after complete TSENS
+samples. DarwinBoot's observer accepts only a new, nonzero kernel value as a
+feed. A hot or invalid sample sets the trip value and requests the recovery
+path. The host collector sends no watchdog feed for this image.
+
+This early boot liveness path is separate from the shared Gunyah SMC sequence
+in WatchdogCore.h. The Gunyah watchdog remains disarmed, and the SWEET
+IOWatchdog keeps accepting launchd check-ins without arming hardware. Do not
+describe the kernel heartbeat as proof that either hardware watchdog fired.

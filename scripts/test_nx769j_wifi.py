@@ -1,5 +1,8 @@
 """Offline PCIe0 handoff checks. Never access a controller from the host."""
 from pathlib import Path
+import hashlib
+import importlib
+import json
 import os
 import shutil
 import subprocess
@@ -16,7 +19,68 @@ else:
     from test_nx769j_stock_fdt import u32, string
 
 
+inputs = importlib.import_module((__package__ + '.' if __package__ else '') + 'prepare-nx769j-wifi-inputs')
+
+
 class WifiTests(unittest.TestCase):
+    def test_transport(self):
+        root = Path(__file__).resolve().parents[1]
+        dtbs = [root / 'out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb',
+                root / 'out/menu-hardware-20261211-175320/android-abl.dtb']
+        profiles = [inputs.build(path) for path in dtbs if path.is_file()]
+        if not profiles:
+            self.skipTest('saved Android trees unavailable')
+        report, header = profiles[0]
+        for other, generated in profiles:
+            self.assertEqual(report['transport'], other['transport'])
+            self.assertEqual(header, generated)
+        nodes = inputs.stock_fdt.tree(next(path for path in dtbs if path.is_file()).read_bytes())
+        for path, prop in ((wifi.RC, 'ranges'), (wifi.RC, 'msi-map'),
+                           (inputs.ENDPOINT, 'qcom,iommu-group'), (inputs.ENDPOINT, 'memory-region'),
+                           (inputs.GROUP, 'qcom,iommu-dma-addr-pool'), (inputs.GROUP, 'qcom,iommu-geometry'),
+                           (inputs.GROUP, 'qcom,iommu-msi-size')):
+            with self.subTest(prop=prop), self.assertRaises(ValueError):
+                inputs.transport({**nodes, path: {**nodes[path], prop: bytes(len(nodes[path][prop]))}})
+        cxx = shutil.which('c++') or shutil.which('clang++')
+        if not cxx:
+            self.skipTest('C++ compiler required')
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'Nx769jWifiProfile.inc').write_text(header, encoding='utf8')
+            exe = Path(tmp) / 'transport.exe'
+            driver = root / 'drivers/Ath12kWifi'
+            flags = []
+            if pinned := os.environ.get('NX_WIFI_PINNED'):
+                # Linux hosts need errno definitions before the shim shadows linux/errno.h.
+                flags += ['-DNX_WIFI_PCI', '-Wl,--gc-sections']
+                for source in (driver / 'src/nw_pci.c', root / 'package/tests/WifiTransportPci.c'):
+                    obj = Path(tmp) / (source.stem + '.o')
+                    subprocess.run(['clang', '-std=gnu11', '-ffunction-sections', '-D_POSIX_C_SOURCE=200809L',
+                                    '-include', 'asm-generic/errno.h', '-Wno-macro-redefined',
+                                    '-I', pinned, '-I', str(driver / 'shim/include'), '-I', str(driver / 'include'),
+                                    '-I', str(driver / 'src'), '-c', str(source), '-o', str(obj)], check=True)
+                    flags.append(str(obj))
+            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', tmp,
+                            '-I', str(driver / 'include'), *flags,
+                            str(root / 'package/tests/WifiTransport.cpp'), '-o', str(exe)], check=True)
+            subprocess.run([exe], check=True, timeout=5)
+
+    def test_firmware_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = {}
+            manifest = Path(tmp) / 'manifest.json'
+            for name in ('amss.bin', 'm3.bin', 'board.bin', 'regdb.bin'):
+                (Path(tmp) / name).write_bytes(name.encode())
+                pins[name] = hashlib.sha256(name.encode()).hexdigest()
+            manifest.write_text(json.dumps(pins))
+            self.assertEqual(inputs.firmware(manifest)['amss.bin']['bytes'], 8)
+            (Path(tmp) / 'board.bin').write_bytes(b'other')
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                inputs.firmware(manifest)
+            pins.pop('regdb.bin')
+            manifest.write_text(json.dumps(pins))
+            with self.assertRaisesRegex(ValueError, 'firmware set'):
+                inputs.firmware(manifest)
+
     def binding(self):
         nodes = {
             wifi.GCC: {'compatible': string('qcom,pineapple-gcc') + string('syscon'),
@@ -175,3 +239,7 @@ class WifiTests(unittest.TestCase):
             for byte in line:
                 probe.console(bytes([byte]))
             self.assertIn(line.decode().strip(), probe.progress.events.values())
+
+
+if __name__ == '__main__':
+    unittest.main()

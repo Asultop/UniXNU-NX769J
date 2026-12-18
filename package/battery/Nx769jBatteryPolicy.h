@@ -21,6 +21,30 @@
 #define NX769J_BATT_NOTIFY_TEMP_DELTA   100
 #define NX769J_BATT_NOTIFY_VOLT_DELTA_MV 50
 
+/* Diagnostic readings allow a negative discharge current. Reject incomplete
+ * and overflowing input before multiplying mV and mA by 1000. */
+static inline bool
+nx769j_battery_reading(const char *p, int values[5])
+{
+    const int maxima[5] = {100, 12000, 20000, 1, 4};
+    if (!p || !values) return false;
+    for (int field = 0; field < 5; ++field) {
+        if (*p != ' ') return false;
+        while (*p == ' ') ++p;
+        const bool negative = field == 2 && *p == '-';
+        if (negative) ++p;
+        if (*p < '0' || *p > '9') return false;
+        int value = 0;
+        do {
+            value = value * 10 + (*p++ - '0');
+            if (value > maxima[field]) return false;
+        } while (*p >= '0' && *p <= '9');
+        values[field] = negative ? -value : value;
+    }
+    while (*p == ' ' || *p == '\r' || *p == '\n') ++p;
+    return !*p && values[1] > 0;
+}
+
 struct nx769j_battery_notify_state {
 	bool valid;
 	int percent;

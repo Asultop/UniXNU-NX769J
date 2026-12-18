@@ -31,11 +31,13 @@ python3 scripts/build-nx769j-settings-compat.py \
 The output install name and injection row are:
 
 ```text
-/redwood/lib/libnx769j_settings_compat.dylib
-; /redwood/lib/libnx769j_settings_compat.dylib Preferences
+/private/var/nx769j-settings/libnx769j_settings_compat.dylib
+; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences
 ```
 
-Stage the dylib at that path and append the row to `/etc/inject.conf`. The
+The desktop builder stages a copy of the row under
+`/private/var/nx769j-settings/inject.conf`. It leaves `/etc/inject.conf`
+untouched. The
 current reference contract uses XNU `kern.exec_inject`. The NX769J kernel must
 expose that interface before this row has runtime effect. The builder reports
 `requires_kernel_exec_inject: true`; it does not claim the dylib is loaded.
@@ -47,7 +49,7 @@ container used by a 24A446 image includes all four first-run preference domains
 and the exact five-variant D94AP wallpaper collection. The expected inventory
 is 100 files, 34 distinct payloads and source SHA-256
 `3e662ecec5ed67910a479a16a27d79ae7691631d070efab9a904ae2e153ed0eb`.
-The report must contain:
+The following example omits the required `data_sha256` digest. Compute it on the exact raw APFS image supplied to the root builder.
 
 ```json
 {
@@ -67,8 +69,8 @@ The report must contain:
 }
 ```
 
-`bytes` must be the measured nonzero payload size. This gate prevents a signed
-root from being paired with an incomplete Data seed.
+`bytes` must be the measured nonzero payload size. The signed root image ends before Data.
+A staging report only describes offline inputs.
 
 ## Host verification
 

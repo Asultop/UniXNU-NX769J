@@ -290,7 +290,7 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
         bool valid = true, hot = false;
         for (int t : temperature) {
             valid &= t != ts::Missing;
-            hot |= t >= 850;
+            hot |= t >= ts::PolicyTrip;
         }
         if (hot || supply.tripped()) nx769j_kernel_heartbeat(1);
         else if (valid && !late) nx769j_kernel_heartbeat(0);

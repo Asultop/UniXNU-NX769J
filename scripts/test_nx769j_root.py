@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -6,6 +7,8 @@ import struct
 import tempfile
 import unittest
 import uuid
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = runpy.run_path(str(Path(__file__).with_name('build-nx769j-root.py')))
 UFS = runpy.run_path(str(Path(__file__).with_name('build-nx769j-sheng-ufs.py')))
@@ -61,6 +64,36 @@ class RootImageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ROOT['layout'](self.volumes, self.total - 1)
 
+    def test_root_build_never_emits_the_data_region(self):
+        device = self.work / 'device'
+        profile = device / 'os-profiles' / ROOT['PROFILE']
+        profile.mkdir(parents=True)
+        (profile / 'profile.toml').write_text('[root]\n')
+        (device / 'board.toml').write_bytes((ROOT['DEVICE'] / 'board.toml').read_bytes())
+        for name in ('OS', 'SystemOS'):
+            (self.work / name).write_bytes(self.inputs[name])
+
+        def fake_sign(name, raw, pins, cache, kit, library, work, policies):
+            work.mkdir()
+            (work / 'hashes.bin').write_bytes(self.inputs[name + '.vroot'])
+            return self.volumes[name]
+
+        args = SimpleNamespace(output=self.work / 'new', os=self.work / 'OS',
+                               systemos=self.work / 'SystemOS', kit=None, library=None,
+                               data=None, userland_report=None)
+        with patch.dict(ROOT['build'].__globals__, DEVICE=device, sign=fake_sign):
+            ROOT['build'](args)
+        report = json.loads((args.output / 'unixnu.json').read_bytes())
+        raw = (args.output / 'unixnu.img').read_bytes()
+        self.assertEqual(raw, self.path.read_bytes())
+        self.assertEqual(report['image_bytes'], len(raw))
+        self.assertEqual(report['image_sha256'], hashlib.sha256(raw).hexdigest())
+        data = report['data']
+        self.assertEqual((data['first_lba'], data['last_lba']), (120856320, 121904895))
+        self.assertEqual((data['reserved_bytes'], data['size']), (12 << 30, 4 << 30))
+        self.assertFalse(data['included_in_image'])
+        self.assertNotIn('staging', data)
+
     def test_detect_header_window_table_padding_and_length_changes(self):
         for at in (0, 4095, 8192, 1 << 20, 3 << 20, self.total - 1, self.total):
             with self.subTest(offset=at), self.path.open('r+b') as f:
@@ -83,6 +116,17 @@ class RootImageTest(unittest.TestCase):
         self.report['target_partition'] = 'userdata'
         (self.work / 'unixnu.json').write_text(json.dumps(self.report))
         with self.assertRaises(ValueError):
+            UFS['root_inputs'](self.work, self.env)
+
+    def test_policy_refuses_images_extending_into_the_guard_or_data(self):
+        for size in ((20 << 30) - (4 << 20) + 1, 32 << 30):
+            report = {**self.report, 'image_bytes': size}
+            (self.work / 'unixnu.json').write_text(json.dumps(report))
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'partition'):
+                UFS['root_inputs'](self.work, self.env)
+        self.report['objects'][1]['offset'] = 20 << 30
+        (self.work / 'unixnu.json').write_text(json.dumps(self.report))
+        with self.assertRaisesRegex(ValueError, 'read-only image'):
             UFS['root_inputs'](self.work, self.env)
 
     def test_wrong_key_and_header_refused(self):
@@ -113,6 +157,37 @@ class DataWindowTest(unittest.TestCase):
         self.assertEqual([row['name'] for row in rows], ['OS', 'SystemOS', 'OS.vroot', 'SystemOS.vroot'])
         self.assertLessEqual(total, capacity - data)
         self.assertEqual((capacity - data) % (1 << 30), 0)
+
+    def test_refuse_shifted_container(self):
+        spec = dict(first_lba=115613440, lba_bytes=4096, data_bytes=10 << 30)
+        with self.assertRaisesRegex(ValueError, 'direct Data window'):
+            ROOT['direct_window'](spec, 32 << 30)
+
+    def test_direct_container_checksums_uuid_and_role(self):
+        role = runpy.run_path(str(Path(__file__).with_name('nx769j-storage-data-role.py')))
+        header, volume = bytearray(4096), bytearray(4096)
+        struct.pack_into('<4sIQ', header, 32, b'NXSB', 4096, 2)
+        header[72:88] = uuid.UUID(ROOT['DIRECT_CONTAINER']).bytes
+        struct.pack_into('<I4x4s', volume, 24, 13, b'APSB')
+        volume[240:256] = uuid.UUID(ROOT['DIRECT_VOLUME']).bytes
+        volume[role['ROLE_OFFSET']] = role['ROLE_DATA']
+
+        def seal(page):
+            struct.pack_into('<Q', page, 0, role['checksum'](page))
+            return page
+
+        image = seal(header) + seal(volume)
+        inspect = ROOT['inspect_direct_image']
+        with patch.dict(inspect.__globals__, DIRECT_BYTES=len(image)):
+            self.assertEqual(inspect(io.BytesIO(image)), hashlib.sha256(image).hexdigest())
+            for index in (72, 101, 4096 + 240, 4096 + 91):
+                bad = image.copy()
+                bad[index] ^= 1
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    inspect(io.BytesIO(bad))
+            volume[role['ROLE_OFFSET']] = 0
+            with self.assertRaisesRegex(ValueError, 'Data role'):
+                inspect(io.BytesIO(header + seal(volume)))
 
     def test_os_windows_must_leave_the_data_window(self):
         # 20 MiB of windows against a 16 MiB capacity leaves nothing for Data.
@@ -150,6 +225,7 @@ class UserlandReportTest(unittest.TestCase):
     def report(self):
         return {
             "build": "24A446",
+            "data_sha256": "a" * 64,
             "preferences": [
                 "com.apple.migration",
                 "com.apple.purplebuddy",
@@ -174,6 +250,31 @@ class UserlandReportTest(unittest.TestCase):
         report = self.report()
         report["preferences"].remove("com.apple.springboard")
         with self.assertRaisesRegex(ValueError, "preferences"):
+            ROOT["check_userland_report"](report)
+
+    def test_rejects_a_report_for_another_data_image(self):
+        with tempfile.TemporaryDirectory() as name:
+            data = Path(name) / "data.dbr"
+            data.write_bytes(b"actual Data image")
+            with self.assertRaisesRegex(ValueError, "does not describe"):
+                ROOT["check_userland_report"](self.report(), data)
+        report = self.report()
+        report["data_sha256"] = "not-a-digest"
+        with self.assertRaisesRegex(ValueError, "Data image digest"):
+            ROOT["check_userland_report"](report)
+
+    def test_settings_report_must_use_the_writable_data_path(self):
+        report = self.report()
+        report["settings"] = {
+            "path": ROOT["USERLAND_SETTINGS_PATH"],
+            "sha256": "b" * 64,
+            "bytes": 4096,
+            "loading_verified": False,
+        }
+        checked = ROOT["check_userland_report"](report)
+        self.assertEqual(checked["settings"]["path"], ROOT["USERLAND_SETTINGS_PATH"])
+        report["settings"]["path"] = "/redwood/lib/libnx769j_settings_compat.dylib"
+        with self.assertRaisesRegex(ValueError, "writable Data root"):
             ROOT["check_userland_report"](report)
 
     def test_rejects_partial_or_wrong_wallpaper(self):

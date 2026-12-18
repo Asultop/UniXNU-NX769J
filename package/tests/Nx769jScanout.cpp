@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Exercise the production scanout methods with simulated DMA ownership.
+#include <cassert>
+#include <cstdint>
+
+using addr64_t = uintptr_t;
+using IOOptionBits = unsigned;
+enum { kIODirectionInOut = 1, kIOMemoryMapperNone = 2, kIOMapAnywhere = 4,
+       kIOMapReadOnly = 8, kIOMapCopybackCache = 16, kernel_task = 1 };
+struct OriginalLegacySwapRequest {};
+struct Page {
+    unsigned completed = 0, released = 0;
+    unsigned bytes = 8960 * 2480;
+    void complete() { ++completed; }
+    void release() { ++released; }
+    unsigned getLength() { return bytes; }
+    void *getBytesNoCopy() { return this; }
+    uintptr_t getVirtualAddress() { return reinterpret_cast<uintptr_t>(this); }
+    Page *map(unsigned) { return this; }
+    static Page *inTaskWithOptions(int, unsigned, unsigned, unsigned) { return nullptr; }
+};
+using IOBufferMemoryDescriptor = Page;
+using IOMemoryDescriptor = Page;
+using IOMemoryMap = Page;
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
+struct Display {
+    static constexpr unsigned kDirectSlots=4, kCtlFlush=0x16018, kVig[1]={0x5000}, kBootStride=4464,
+                              kBootIova=0xe3940000;
+    struct DirectSlot { Page *memory, *surface; uint32_t iova; } directSlots[4]{};
+    struct Pin { int slot=-1; bool isPinnedSlot(int i) const { return slot==i; } } snapshotPin;
+    uint32_t regs[0x17000 / 4]{}, *mdp=regs;
+    uint32_t nx769j_display_dpu_state=0x80000001;
+    Page *mdpMap=nullptr;
+    uint64_t *directPages=nullptr;
+    int shownSlot=-1, pendingSlot=-1, stagedSlot=-1;
+    unsigned unmaps=0, conversions=0, flips=0, flushes=0;
+    bool unmapOk=true, directBoot=true, shadowValid=true, transferred=false;
+    const OriginalLegacySwapRequest *latchRequest=nullptr, *stagedRequest=nullptr;
+    unsigned native_legacy_direct[4]{};
+    void IOLog(const char *, ...) {}
+    uint64_t latchStart=0;
+    bool nx769j_display_dpu_map(unsigned i, const uint64_t *pages, unsigned count) {
+        assert(!pages && !count && directSlots[i].memory->completed==0);
+        ++unmaps;
+        return unmapOk;
+    }
+    int directSlot(Page *p, Page *) { return p==nxBuffers[0] ? 0 : 1; }
+    void IOFreeData(void *, unsigned) {}
+    void flush_dcache64(addr64_t, unsigned, bool) { ++flushes; }
+    bool convertHalfRows(void *dst, unsigned size, unsigned stride, const void *, unsigned src,
+                         uint64_t pitch, unsigned w, unsigned h) {
+        assert(dst!=directSlots[shownSlot].memory && size==4464*2480 && stride==4464);
+        assert(w==1116 && h==2480 && pitch==8960 && src==8960*2479+8928);
+        ++conversions;
+        return true;
+    }
+    void flip(unsigned iova, unsigned stride) {
+        assert(stride==4464 && flushes==2 && conversions==1);
+        regs[(kVig[0]+0x14)/4]=iova;
+        ++flips;
+    }
+    uint64_t mach_absolute_time() { return 1; }
+    void nx769j_half_staged(uint64_t, uint64_t, const uint32_t *) {}
+    void noteScanTaken(const OriginalLegacySwapRequest *, Page *) {}
+    void native_legacy_swap_stage(unsigned) {}
+    void countFormat(unsigned) {}
+    void stat(unsigned) {}
+    void note(unsigned, int, const OriginalLegacySwapRequest *) {}
+    void noteFlipDelay(const OriginalLegacySwapRequest *) {}
+    void armLatchTimer(bool) { assert(latchRequest && transferred && pendingSlot==1); }
+#include "../display/Nx769jScanout.inc"
+};
+
+int main() {
+    Display d;
+    Page front, back, source;
+    OriginalLegacySwapRequest request;
+    d.nxBuffers[0]=&front;
+    d.nxBuffers[1]=&back;
+    d.directSlots[0]={&front,&front,0x10000000};
+    d.directSlots[1]={&back,&back,0x12000000};
+    d.regs[(d.kVig[0]+0x14)/4]=0x10000000;
+    assert(!d.nxReleaseSlot(0)); // hardware can still own a retired page
+    d.shownSlot=0;
+    d.snapshotPin.slot=1;
+    assert(!d.nxPresentHalf(&request,&source,8960,1116,2480));
+    d.snapshotPin.slot=-1;
+    d.regs[d.kCtlFlush/4]=1;
+    assert(!d.nxReleaseSlot(1));
+    d.regs[d.kCtlFlush/4]=0;
+    assert(!d.nxPresentHalf(&request,&source,4464,1116,2480));
+    assert(d.nxPresentHalf(&request,&source,8960,1116,2480));
+    assert(d.flips==1 && d.pendingSlot==1 && d.shownSlot==0);
+    assert(d.nxLatchPending(1,false) && d.nxLatchPending(1,true));
+    assert(d.nxLatchPending(1,true) && d.native_legacy_direct[3]==1);
+    d.regs[(d.kVig[0]+0x14)/4]=0x10000000;
+    assert(d.nxLatchPending(0,true) && !d.nxConfirmed);
+    d.regs[(d.kVig[0]+0x14)/4]=0x12000000;
+    assert(!d.nxLatchPending(0,true) && d.nxConfirmed==1);
+    assert(!d.nxPresentHalf(&request,&source,8960,1116,2480));
+    assert(!d.nxReleaseSlot(0) && !d.nxReleaseSlot(1) && d.unmaps==0);
+    d.latchRequest=nullptr;
+    d.shownSlot=1;
+    d.pendingSlot=-1;
+    d.unmapOk=false;
+    assert(!d.nxReleaseSlot(0));
+    assert(!front.released && !front.completed);
+    d.unmapOk=true;
+    assert(d.nxReleaseSlot(0));
+    assert(front.completed==1 && front.released==2 && !d.directSlots[0].memory);
+    d.nxBootPending=true;
+    assert(!d.nxBootLatched() && d.shownSlot==1);
+    d.regs[(d.kVig[0]+0x14)/4]=d.kBootIova;
+    d.regs[d.kCtlFlush/4]=1;
+    assert(!d.nxBootLatched() && d.shownSlot==1 && !d.nxIdle(0));
+    d.regs[d.kCtlFlush/4]=0;
+    assert(d.nxBootLatched() && d.shownSlot==-1 && d.directBoot);
+    d.nx769j_display_dpu_state=0;
+    assert(!d.nxIdle(0));
+}

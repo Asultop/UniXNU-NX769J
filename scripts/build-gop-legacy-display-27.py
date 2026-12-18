@@ -4,7 +4,7 @@
 
 The ABI generator and fixture follow hannana-26/UniXNU-houji-ios27 7f433e5
 and UniXNU-sheng. Keep the original IOSurface and IOMobileGraphicsFamily.
-Only the owned GOP, state and HID classes run late constructors. No GPU or DPU client is linked.
+Only the owned GOP, state and HID classes run late constructors.
 """
 import hashlib
 import json
@@ -26,7 +26,7 @@ if (ARCH != 'arm64e' or IOS_VERSION != '27.0' or os.environ.get('UNIXNU_IPSW_BUI
         or os.environ.get('UNIXNU_XNU_TARGET') != 'ios' or os.environ.get('XNU_KERNEL_CHAINED_FIXUPS') != '1'
         or os.environ.get('UNIXNU_ROOT_OS_UUID', '').upper() != 'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
         or os.environ.get('XNU_NATIVE_ADRENO') != '0'):
-    raise SystemExit('Expected the CPU-only arm64e D94AP 24A446 fileset')
+    raise SystemExit('Expected the board-owned arm64e D94AP 24A446 fileset')
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/native-legacy-display'
 OUT.mkdir(parents=True, exist_ok=True)
@@ -231,7 +231,8 @@ def compile_cpp(src, dst, extra=()):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / '.cache/fakeroot/usr/include'), *extra]
     run(cmd, cwd=r['directory'])
     check_object(dst.read_bytes(), src.stem)
 
@@ -254,12 +255,13 @@ def compile_c(src, dst, extra=(), recipe='osfmk/DEVELOPMENT/startup.o.json'):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only',
-            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/nx769j'), *extra]
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / '.cache/fakeroot/usr/include'),
+            '-I', str(ROOT / 'kits/nx769j'), *extra]
     run(cmd, cwd=rc['directory'])
     check_object(dst.read_bytes(), src.stem)
 
 
-# Stage only the audited CPU-copy callback. Keep the shared driver immutable.
+# Stage the board scanout and conversion callbacks in a private source copy.
 gop = ROOT / 'drivers/GopFramebuffer'
 original = gop / 'NativeLegacyDisplay.cpp'
 require(sha(original) == '59b4473102808d2ccf8e946d35e813e251f94c0de42fba6de97859c4b9641643',
@@ -385,7 +387,7 @@ def original_objects(prefix, bindings, data_symbols):
     objects = []
     for stem in (prefix + '-bindings', prefix + '-addresses'):
         dest = OUT / (stem + '.o')
-        run(['xcrun', 'clang', '-target', TRIPLE, '-fptrauth-kernel-abi-version', '-isysroot', sdk,
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk,
              '-c', OUT / (stem + '.S'), '-o', dest])
         check_object(dest.read_bytes(), stem)
         objects.append(dest)
@@ -394,9 +396,10 @@ def original_objects(prefix, bindings, data_symbols):
 
 
 adapters = original_objects('original', bindings, {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'})
-llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+object_editor = ROOT / 'scripts/macho-object-edit.py'
 late = OUT / 'NativeLegacyDisplay.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
+run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
 # AppleKeyStoreState is built by the preceding catalog recipe. Do not link
 # the standalone archive as well: the component must initialize exactly once.
@@ -405,13 +408,18 @@ require(os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1' and os.environ.get('XNU_OW
 events = ROOT / 'build/apple-key-store-state/NativeKeyStoreEvents.o'
 check_object(events.read_bytes(), 'AppleKeyStoreState')
 events_late = OUT / 'NativeKeyStoreEvents.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp', events, events_late])
 state = ROOT / 'kits/nx769j/KeyStoreBoard.cpp'
 compile_cpp(state, OUT / 'KeyStoreBoard.o', extra=('-DNX769J_D94AP_RAM_EVENTS=1',))
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
+panel_refresh = ROOT / 'kits/nx769j/display/Nx769jPanelRefresh.cpp'
+dpu_smmu = ROOT / 'kits/nx769j/display/Nx769jDpuSmmu.cpp'
+compile_cpp(panel_refresh, OUT / 'Nx769jPanelRefresh.o')
+compile_cpp(dpu_smmu, OUT / 'Nx769jDpuSmmu.o')
 dpu = source.parent / 'dpu/DpuQualifyProbe.cpp'
 platform_headers = Path(os.environ['UNIXNU_DEVICE']) / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'
+compile_c(platform_headers / 'Sm8650Gcc.c', OUT / 'Sm8650Gcc.o')
 compile_cpp(dpu, OUT / 'DpuQualifyProbe.o', extra=('-I', str(platform_headers)))
 # The support source is generated, not checked in (UniXNU-sheng 639d6a0
 # flow): same ABI surface and boot-progress stubs, with NX769J GOP messages.
@@ -476,7 +484,6 @@ compile_cpp(preview, OUT / 'GopPreview.o')
 opp = ROOT / 'kits/nx769j/cpu/ObserverEpss.cpp'
 compile_cpp(opp, OUT / 'ObserverEpss.o')
 adsp = ROOT / 'kits/nx769j/battery/adsp'
-compile_cpp(adsp / 'Survey.cpp', OUT / 'AdspSurvey.o')
 # The ADSP owner must still authorize a cold channel before the first poll.
 peer = adsp.parent / 'transport' / 'PeerService.cpp'
 compile_cpp(peer, OUT / 'PeerService.o')
@@ -531,6 +538,20 @@ with tempfile.TemporaryDirectory(prefix='headers-', dir=OUT) as tmp:
         include.mkdir(parents=True)
         for path in sorted((hid_feed / directory).glob('*.h')):
             shutil.copyfile(path, include / path.name)
+    graphics = Path(tmp) / 'IOKit/graphics'
+    graphics.mkdir(parents=True)
+    graphics_header = Path(os.environ['UNIXNU_DEVICE']) / 'package/hid/IOGraphicsTypes.h'
+    if not graphics_header.is_file():
+        graphics_header = ROOT / 'package/hid/IOGraphicsTypes.h'
+    shutil.copyfile(graphics_header, graphics / 'IOGraphicsTypes.h')
+    hid_driverkit = Path(tmp) / 'HIDDriverKit'
+    hid_driverkit.mkdir(parents=True)
+    # The pinned kernel IOHIDDevice.h pulls its DriverKit projection before defining the kernel class. UniXNU does
+    # not build DriverKit services; the projection contributes no kernel ABI needed by this adapter.
+    (hid_driverkit / 'IOHIDDevice.h').write_text(
+        '#pragma once\n'
+        '#define IOHIDDevice_Methods virtual kern_return_t Dispatch(const IORPC rpc) APPLE_KEXT_OVERRIDE;\n'
+        '#define IOHIDDevice_KernelMethods\n')
     compile_cpp(hid_source, hid_object, extra=('-I', tmp, '-idirafter', str(kernel_headers)))
 
 hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid['slots']]
@@ -558,16 +579,17 @@ for name, _, kind in hid_symbols:
 require({n: hex(t) for n, t in hid_bindings.items()} == hid['bindings'], 'Unexpected D94AP HID imports')
 adapters += original_objects('hid', hid_bindings, {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'})
 hid_late = OUT / 'NativeHidInput.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
-     hid_object, hid_late])
+run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp', hid_object, hid_late])
 print(f'NX769J HID: {len(hid_slots)} IOHIDDevice slots, {len(hid_bindings)} original bindings')
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
-     OUT / 'LegacyDisplayProbe.o', OUT / 'Nx769jPanelRefresh.o', OUT / 'DpuQualifyProbe.o',
+     OUT / 'LegacyDisplayProbe.o', OUT / 'Nx769jPanelRefresh.o', OUT / 'Nx769jDpuSmmu.o',
+     OUT / 'DpuQualifyProbe.o', OUT / 'Sm8650Gcc.o',
      OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
-     OUT / 'ObserverEpss.o', OUT / 'AdspSurvey.o', OUT / 'PeerService.o', OUT / 'GpuSurvey.o', OUT / 'WifiProbe.o',
+     OUT / 'ObserverEpss.o', OUT / 'PeerService.o', OUT / 'GpuSurvey.o', OUT / 'WifiProbe.o',
      OUT / 'QcomRpmh.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
 sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
@@ -576,10 +598,14 @@ sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
            gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')), Path(__file__).with_name('nx769j_gpu_firmware.py'),
            adsp / 'Survey.cpp', peer, *sorted(adsp.glob('*.h')), *sorted((adsp.parent / 'transport').glob('*.h')),
            original, staged, *sorted(gop.glob('Native*.h')), source, source.with_name('Nx769jHalfCopy.h'),
-           source.with_name('Nx769jVmReport.h'), panel_refresh,
+           source.with_name('Nx769jVmReport.h'), source.with_name('Nx769jScanout.inc'),
+           source.parent.parent / 'usb/AppsSmmuLock.h', panel_refresh,
            panel_refresh.with_name('Nx769jPanelRefresh.h'),
-           panel_refresh.with_name('Nx769jPanelModes.h'), support, preview, ABI_PATH,
+           panel_refresh.with_name('Nx769jPanelModes.h'), dpu_smmu,
+           dpu_smmu.with_name('Nx769jDpuSmmu.h'), support, preview, ABI_PATH,
            dpu, dpu.with_name('DpuQualify.h'), platform_headers / 'Sm8650Mdss.h',
+           platform_headers / 'Sm8650Gcc.c', platform_headers / 'Sm8650GeniUart.h',
+           platform_headers / 'Sm8650QupDma.h',
            opp, opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
 

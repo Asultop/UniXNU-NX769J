@@ -35,6 +35,7 @@ payload = tomllib.loads((HERE.parent / 'board.toml').read_text(encoding='utf-8')
 class CapacityTests(unittest.TestCase):
     def test_direct_data_requires_a_single_board_window(self):
         image = (b'NX769J OwnerData UFS first=120856320 blocks=1048576 fua=1\0'
+                 b'NX769J UFS Data started bytes=\0'
                  b'NX769J OwnerData first durable write')
         args = ['native-ufs-root=1', 'data-persist=0', 'sheng-data-persist=0', 'nx-data=1']
         boot.check_desktop_services(image, args)
@@ -43,6 +44,8 @@ class CapacityTests(unittest.TestCase):
                 boot.check_desktop_services(image, bad)
         with self.assertRaises(ValueError):
             boot.check_desktop_services(image.replace(b'120856320', b'120856321'), args)
+        with self.assertRaises(ValueError):
+            boot.check_desktop_services(image.replace(b'UFS Data started', b'RAM Data started'), args)
 
     def test_combined_desktop_services(self):
         args = [a for a in payload['kernel_args'] if not a.startswith('nx-data=')] + ['nx769j-static=1']
@@ -135,6 +138,17 @@ class CapacityTests(unittest.TestCase):
         for entry, driver in ((b'', boot.FAT_TAG), (boot.FAT_TAG, b'')):
             with self.assertRaises(ValueError):
                 boot.check_large_firmware(entry, driver)
+
+    def test_recovery_is_an_explicit_action(self):
+        first = dict(id='xnu', type='xnu', title=payload['title'], args=' '.join(payload['kernel_args']))
+        for diagnostic, default in ((False, 'xnu'), (True, 'edl')):
+            config = tomllib.loads(boot.power_menu(first, 8, edl_test=diagnostic))
+            self.assertEqual(config['boot'], dict(default=default, timeout=8, fallback_timeout=8))
+            self.assertEqual(config['entry'][0], first)
+            self.assertEqual(config['entry'][1:], [
+                dict(id='android', title='Android', type='action', action='boot-android'),
+                dict(id='twrp', title='TWRP (Recovery)', type='action', action='boot-recovery'),
+                dict(id='edl', title='EDL (9008)', type='action', action='edl')])
 
     def test_16g_sku_window_and_split_high_ram(self):
         boot.check_memory_window(payload)
@@ -597,6 +611,8 @@ class DiagnosticTests(unittest.TestCase):
         record = {'collection_slide': '0x0', 'native_original_branches': branches,
                   'inputs': {'kernelcache_sha256': profile['kernel']['prelink']['kernelcache_sha256']}}
         boot.check_gop_display(tree(display), record, args)
+        with self.assertRaisesRegex(ValueError, 'vsync=120'):
+            boot.check_gop_display(tree(display), record, ['vsync=60' if x == 'vsync=120' else x for x in args])
         bad_buttons = [[], [buttons, buttons]]
         for key, value in (('compatible', b'other\0'), ('device_type', b'other\0'),
                            ('button-names', b'hold\0voldown\0volup\0menu\0'), ('button-names', b'hold\0'),
@@ -642,12 +658,15 @@ class DiagnosticTests(unittest.TestCase):
         memory = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
         defaults = node({'name': b'defaults\0', 'kern.maxvnodes': struct.pack('<I', owned // 65536 + 1024)})
 
-        def tree(mem):
-            return node(root, defaults, node(chosen, node(mem)))
+        def tree(mem, data=False, selected=chosen):
+            children = [defaults, node(selected, node(mem))]
+            if data:
+                children.append(node({'name': b'filesystems\0', 'DoNotUseSEP': struct.pack('<I', 1)}))
+            return node(root, *children)
 
         data = tree(memory)
         boot.check_adt(data, profile, payload, False)
-        packed = tree(dict(memory, PackedRAMDisk=bytes(16)))
+        packed = tree(dict(memory, PackedRAMDisk=bytes(16)), data=True)
         boot.check_adt(packed, profile, payload, False, True)
         ram = dict(memory, PackedRAMDisk=bytes(16))
         updated = boot.startup_adt(packed, profile, payload)
@@ -655,21 +674,22 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual((len(addr), addr[0] & 3), (6, 2))
         self.assertEqual(boot.startup_adt(updated, profile, payload), updated)
         self.assertEqual(boot.startup_adt(packed, profile, payload), updated)
-        self.assertEqual(updated, node(root, defaults, node({**chosen, 'mac-address-wifi0': addr}, node(ram))))
+        self.assertEqual(updated, node(root, defaults, node({**chosen, 'mac-address-wifi0': addr}, node(ram)),
+                                         node({'name': b'filesystems\0', 'DoNotUseSEP': struct.pack('<I', 1)})))
         different = dict(chosen, **{'unique-chip-id': struct.pack('<Q', 2)})
-        self.assertNotIn(addr, boot.startup_adt(node(root, defaults, node(different, node(ram))), profile, payload))
+        self.assertNotIn(addr, boot.startup_adt(tree(ram, data=True, selected=different), profile, payload))
         for bad in (bytes(6), b'abc', b'\xff' * 6):
             with self.assertRaisesRegex(ValueError, 'Wi-Fi identity'):
-                boot.startup_adt(node(root, defaults, node({**chosen, 'mac-address-wifi0': bad}, node(ram))),
+                boot.startup_adt(tree(ram, data=True, selected={**chosen, 'mac-address-wifi0': bad}),
                                  profile, payload)
         with self.assertRaisesRegex(ValueError, 'sidecar'):
-            boot.startup_adt(data, profile, payload)
+            boot.startup_adt(tree(memory, data=True), profile, payload)
         for blob, expected in ((data, True), (packed, False)):
             with self.assertRaises(ValueError):
                 boot.check_adt(blob, profile, payload, False, expected)
         addon = tree(dict(memory, GpuAddon=bytes(16)))
         boot.check_adt(addon, profile, payload, True)
-        combined = tree(dict(ram, GpuAddon=bytes(16)))
+        combined = tree(dict(ram, GpuAddon=bytes(16)), data=True)
         updated = boot.startup_adt(combined, profile, payload, has_addon=True)
         boot.check_adt(updated, profile, payload, True, True)
         self.assertEqual(boot.startup_adt(updated, profile, payload, has_addon=True), updated)

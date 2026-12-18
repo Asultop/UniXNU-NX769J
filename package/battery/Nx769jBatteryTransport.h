@@ -12,6 +12,14 @@
 
 namespace nx769j_power {
 
+/* NX769J firmware reports positive CURRENT_NOW while charging, matching the
+ * board ABI and IOPMPowerSource convention. Preserve the signed wire value. */
+static inline int32_t
+batteryCurrentUaFromAndroid(int32_t androidUa)
+{
+    return androidUa;
+}
+
 static inline bool
 batteryStateFromSample(const Battmgr::Sample &sample, uint64_t nowMs,
     nx769j_battery_state &out)
@@ -26,7 +34,7 @@ batteryStateFromSample(const Battmgr::Sample &sample, uint64_t nowMs,
     out.size = sizeof(out);
     out.percent_hundredths = sample.value[Battmgr::Capacity];
     out.voltage_uv = supply.value[Battmgr::Voltage];
-    out.current_ua = sample.value[Battmgr::Current];
+    out.current_ua = batteryCurrentUaFromAndroid(sample.value[Battmgr::Current]);
     out.temperature_hundredths = sample.has(Battmgr::Temperature) ?
         sample.value[Battmgr::Temperature] : INT32_MIN;
     out.present = sample.value[Battmgr::Present];

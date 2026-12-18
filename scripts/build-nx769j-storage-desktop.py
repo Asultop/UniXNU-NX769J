@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare a fresh, volatile 24A446 SpringBoard test volume on macOS."""
+"""Prepare a volatile test seed or a separate 24A446 direct Data staging copy on macOS."""
 import argparse
 import hashlib
 import json
@@ -15,8 +15,14 @@ import xml.etree.ElementTree as ET
 import zlib
 
 attach = runpy.run_path(str(Path(__file__).with_name('build-owned-data-seed.py')))['attach']
+SETTINGS_BUILD = runpy.run_path(str(Path(__file__).with_name('build-nx769j-settings-compat.py')))
+ROOT_BUILD = runpy.run_path(str(Path(__file__).with_name('build-nx769j-root.py')))
 BUILD = '24A446'
-VOLUME = '8B08A137-2902-40D5-8DC1-44B8F570ABB8'
+SETTINGS_DIR = 'nx769j-settings'
+SETTINGS_NAME = SETTINGS_BUILD['OUTPUT_NAME']
+SETTINGS_INSTALL_PATH = SETTINGS_BUILD['INSTALL_NAME']
+SETTINGS_INJECT_LINE = SETTINGS_BUILD['INJECT_LINE']
+VOLUME = ROOT_BUILD['DIRECT_VOLUME']
 # Only the clean, unprovisioned test seed used in runs 1-17.
 BASE_SHA256 = '0e9d8ef06ca5051bdaf4082608ba2119bc012d0fdefa577dad6ee55bd20f6f56'
 WALLPAPERS_SHA256 = '3e662ecec5ed67910a479a16a27d79ae7691631d070efab9a904ae2e153ed0eb'
@@ -70,13 +76,15 @@ def install(mount, folder, name, values, owner, mode, fmt, write):
         raise ValueError(f'Incorrect plist bytes or ownership at {path}')
 
 
-def preferences(mount, volume, *, write, lite=False):
+def preferences(mount, volume, *, write, lite=False, direct=False):
     if (volume['VolumeName'] != 'OwnerData' or volume['VolumeUUID'] != VOLUME or
-            volume.get('APFSVolumeRoles') or volume['Writable'] != write):
-        raise ValueError('Expected the roleless D94AP RAM test volume')
+            (volume.get('APFSVolumeRoles') or []) != (['Data'] if direct else []) or
+            volume['Writable'] != write):
+        raise ValueError('Expected direct OwnerData with Data role' if direct else
+                         'Expected the roleless D94AP RAM test volume')
     for domain, values in PROFILE.items():
         install(mount, 'mobile/Library/Preferences', domain + '.plist', values,
-                501, 0o600, plistlib.FMT_BINARY, write)
+                501, 0o600, plistlib.FMT_BINARY, write and not direct)
     if lite:
         jobs = {'com.apple.' + job: True for job in LITE_JOBS}
         install(mount, 'db/com.apple.xpc.launchd', 'disabled.plist', jobs,
@@ -232,18 +240,72 @@ def install_wallpaper(mount, files, write):
                 bytes=sum(p.stat().st_size for p in first.values()))
 
 
-def build(unixnu, source, output, *, lite=False, wallpapers=None):
+def settings_manifest(path):
+    """Validate the arm64e Settings dylib before it enters the Data volume."""
+    report = SETTINGS_BUILD['validate_dylib'](path)
+    data = path.read_bytes()
+    if report['install_name'] != SETTINGS_INSTALL_PATH:
+        raise ValueError('Settings dylib has the wrong install name')
+    return dict(report, path=SETTINGS_INSTALL_PATH, data_relative_path=SETTINGS_INSTALL_PATH,
+                sha256=hashlib.sha256(data).hexdigest(), data=data,
+                inject_line=SETTINGS_INJECT_LINE, loading_verified=False)
+
+
+def install_settings(mount, settings, write):
+    """Stage the Preferences dylib on the writable Data root used by /private/var."""
+    folder = mount / SETTINGS_DIR
+    if write:
+        folder.mkdir()
+        folder.chmod(0o755)
+    elif not folder.is_dir():
+        raise ValueError(f'Missing Settings directory at {folder}')
+    directory = folder.lstat()
+    if (directory.st_mode != (stat.S_IFDIR | 0o755) or
+            (directory.st_uid, directory.st_gid) != (0, 0)):
+        raise ValueError(f'Incorrect Settings directory at {folder}')
+    dylib = folder / SETTINGS_NAME
+    config = folder / 'inject.conf'
+    if write:
+        for target, data, mode in ((dylib, settings['data'], 0o755),
+                                   (config, (SETTINGS_INJECT_LINE + '\n').encode('ascii'), 0o644)):
+            with target.open('xb') as stream:
+                stream.write(data)
+                os.fchmod(stream.fileno(), mode)
+                os.fchown(stream.fileno(), 0, 0)
+    for target, data, mode in ((dylib, settings['data'], 0o755),
+                               (config, (SETTINGS_INJECT_LINE + '\n').encode('ascii'), 0o644)):
+        info = target.lstat()
+        if (info.st_mode != (stat.S_IFREG | mode) or
+                (info.st_uid, info.st_gid) != (0, 0) or
+                target.read_bytes() != data):
+            raise ValueError(f'Incorrect Settings payload at {target}')
+    return {
+        'path': SETTINGS_INSTALL_PATH,
+        'data_relative_path': f'/private/var/{SETTINGS_DIR}/{SETTINGS_NAME}',
+        'bootstrap_config': f'/private/var/{SETTINGS_DIR}/inject.conf',
+        'sha256': settings['sha256'],
+        'bytes': len(settings['data']),
+        'inject_line': SETTINGS_INJECT_LINE,
+        'loading_verified': False,
+    }
+
+
+def build(unixnu, source, output, *, lite=False, wallpapers=None, settings_dylib=None, direct=False):
     if output.exists():
         raise FileExistsError(output)
-    if source.stat().st_size != 1155184:
+    settings = settings_manifest(settings_dylib) if settings_dylib else None
+    if direct and (lite or not wallpapers):
+        raise ValueError('--direct needs --wallpapers and does not support --lite')
+    if source.stat().st_size != (24014992 if direct else 1155184):
         raise ValueError('Unexpected packed test seed size')
     blob = source.read_bytes()
-    if hashlib.sha256(blob).hexdigest() != BASE_SHA256:
-        raise ValueError('Expected the original NX769J 24A446 RAM seed')
+    base = ROOT_BUILD['DIRECT_SEED'] if direct else BASE_SHA256
+    if hashlib.sha256(blob).hexdigest() != base:
+        raise ValueError('Expected the original NX769J 24A446 seed for the selected mode')
     packer = runpy.run_path(str(unixnu / 'drivers/DarwinBoot/Test/packed_ramdisk.py'))
     size, extents = packer['regions'](blob)
-    if size != 1 << 30:
-        raise ValueError('Expected 1 GiB RAM Data')
+    if size != (ROOT_BUILD['DIRECT_BYTES'] if direct else 1 << 30):
+        raise ValueError('Unexpected Data seed geometry')
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp).resolve()
         overlay = wallpaper_overlay(wallpapers, work) if wallpapers else None
@@ -255,25 +317,41 @@ def build(unixnu, source, output, *, lite=False, wallpapers=None):
             for offset, data in extents:
                 f.seek(offset)
                 f.write(data)
-        for readonly in (False, True):
+        # The pinned direct seed already has preferences, wallpapers and the Data role.
+        # Never attach a device or an existing user volume. Edit only this private copy.
+        for readonly in ((True,) if direct and not settings else (False, True)):
             with attach(disk, mount, raw=True, readonly=readonly) as volume:
-                preferences(mount, volume, write=not readonly, lite=lite)
+                preferences(mount, volume, write=not readonly, lite=lite, direct=direct)
                 if overlay:
-                    wallpaper = install_wallpaper(mount, overlay, not readonly)
-        metadata = packer['pack'](disk, result)
+                    wallpaper = install_wallpaper(mount, overlay, not readonly and not direct)
+                settings_report = install_settings(mount, settings, not readonly) if settings else None
+        if direct:
+            result = disk
+            metadata = dict(format='raw', bytes=size, apfs_role='Data')
+        else:
+            metadata = packer['pack'](disk, result)
+        with result.open('rb') as stream:
+            data_sha256 = (ROOT_BUILD['inspect_direct_image'](stream) if direct else
+                           hashlib.file_digest(stream, 'sha256').hexdigest())
         os.link(result, output)
-    return dict(metadata, build=BUILD, uuid=VOLUME, base_sha256=BASE_SHA256, preferences=list(PROFILE),
-                disabled=['com.apple.' + job for job in LITE_JOBS] if lite else [], wallpaper=wallpaper)
+    return dict(metadata, build=BUILD, uuid=VOLUME, base_sha256=base,
+                data_sha256=data_sha256, preferences=list(PROFILE),
+                disabled=['com.apple.' + job for job in LITE_JOBS] if lite else [],
+                wallpaper=wallpaper, settings=settings_report)
 
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--unixnu', required=True, type=Path)
     cli.add_argument('--source', required=True, type=Path, help='original packed 24A446 test seed')
-    cli.add_argument('--output', required=True, type=Path, help='new DBRDISK1 image')
+    cli.add_argument('--output', required=True, type=Path, help='new DBRDISK1 image or --direct raw copy')
+    cli.add_argument('--direct', action='store_true', help='stage the pinned 4 GiB Data seed offline')
     cli.add_argument('--lite', action='store_true', help='omit unused services on the RAM diagnostic boot')
     cli.add_argument('--wallpapers', type=Path, help='24A446 iOS_17~iphone.wallpaperCollection/Wallpapers')
+    cli.add_argument('--settings-dylib', type=Path,
+                     help='built libnx769j_settings_compat.dylib to stage under /private/var')
     args = cli.parse_args()
     if getattr(os, 'geteuid', lambda: None)() != 0:
         cli.error('Run on the build Mac as root to retain iOS ownership')
-    print(json.dumps(build(args.unixnu, args.source, args.output, lite=args.lite, wallpapers=args.wallpapers), indent=2))
+    print(json.dumps(build(args.unixnu, args.source, args.output, lite=args.lite, wallpapers=args.wallpapers,
+                           settings_dylib=args.settings_dylib, direct=args.direct), indent=2))

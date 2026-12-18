@@ -19,7 +19,7 @@ static constexpr struct {
     {Battmgr::UsbOnline,   0x32,  0,       0},
     {Battmgr::Voltage,     0x30,  7, 4045000},
     {Battmgr::Temperature, 0x30, 12,    -125},
-    {Battmgr::Current,     0x30,  9, -643000},
+    {Battmgr::Current,     0x30,  9,  643000},
     {Battmgr::Charge,      0x30, 14,   30000},
     {Battmgr::Full,        0x30, 17, 4900000},
     {Battmgr::Design,      0x30, 16, 5000000},
@@ -313,7 +313,7 @@ static void chargerView() {
     assert(out.status_known && out.charging && !out.fully_charged && !out.suspended);
     assert(out.status == 1 && out.usb_type == 6 && out.adapter_type == 6);
     assert(out.real_type == 8 && out.effective_type == 8);
-    assert(out.battery_ma == -643 && out.input_mv == 9000 && out.input_ma == 1500);
+    assert(out.battery_ma == 643 && out.input_mv == 9000 && out.input_ma == 1500);
     assert(out.input_max_mv == 9000 && out.input_max_ma == 3000 && out.input_limit_ma == 2000);
     assert(out.input_temperature == 310 && out.typec_compliant == 1 && out.typec_orientation == 1);
 
@@ -353,7 +353,7 @@ static void transportState() {
     nx769j_battery_state state{};
     assert(nx769j_power::batteryStateFromSample(sample, 42, state));
     assert(state.size == sizeof(state) && state.percent_hundredths == 6825);
-    assert(state.voltage_uv == 4045000 && state.current_ua == -643000);
+    assert(state.voltage_uv == 4045000 && state.current_ua == 643000);
     assert(state.temperature_hundredths == -125 && state.present == 1);
     assert(state.external == 1 && state.status == 1);
     assert(state.charge_uah == 30000 && state.full_uah == 4900000 && state.design_uah == 5000000);
@@ -363,6 +363,10 @@ static void transportState() {
     assert(state.usb_curr_max_ua == 3000000 && state.usb_icl_ua == 2000000);
     assert(state.usb_temp_deci_c == 310 && state.usb_typec_compliant == 1);
     assert(state.typec_cc_orient == 1);
+    assert(nx769j_power::batteryCurrentUaFromAndroid(20000000) == 20000000);
+    assert(nx769j_power::batteryCurrentUaFromAndroid(-125000) == -125000);
+    assert(nx769j_power::batteryCurrentUaFromAndroid(INT32_MIN) == INT32_MIN);
+    assert(nx769j_power::batteryCurrentUaFromAndroid(INT32_MAX) == INT32_MAX);
     sample.value[Battmgr::UsbPresent] = 0;
     assert(nx769j_power::batteryStateFromSample(sample, 42, state));
     assert(!state.external && !state.usb_type && !state.usb_voltage_uv && !state.usb_icl_ua);
@@ -386,7 +390,7 @@ static void androidUnits() {
         s.value[Battmgr::Temperature] = v[2];
         assert(s.supply(42 + Battmgr::FreshMs, out) && out.valid == s.valid);
         assert(out.value[Battmgr::Capacity] == v[1] && out.value[Battmgr::Temperature] == v[3]);
-        assert(out.value[Battmgr::Voltage] == 4045000 && out.value[Battmgr::Current] == -643000);
+        assert(out.value[Battmgr::Voltage] == 4045000 && out.value[Battmgr::Current] == 643000);
         assert(s.value[Battmgr::Temperature] == v[2] && s.value[Battmgr::Capacity] == v[0]);
     }
     assert(!s.supply(41, out) && !out.valid);

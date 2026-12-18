@@ -78,6 +78,12 @@ SMP2P transition, a GLINK exchange on `PMIC_RTR_ADSP_APPS` and complete,
 fresh properties from the current connection. Check voltage units and current
 polarity on this handset. Keep the older estimated battery source out of D94AP.
 
+The 2026-12-15 Android live captures established the NX769J polarity on the
+vendor power-supply interface. battery/current_now was positive while status
+was Charging, including 790000 uA, 2280000 uA and 2854000 uA samples. The XNU
+adapter therefore preserves the signed value. A fresh PMIC GLINK response and
+the resulting IOPMPowerSource are still required as device evidence.
+
 ## Read-only firmware identification
 
 `nx769j-modem-ro=1` runs only in the supervised RAM kernel with both

@@ -11,4 +11,4 @@ local = "drivers/Unixnu-sm8650-common"
 # Pins the sm8650 SoC tree and its XNU 12377 SoC patch series. The xnu-12377
 # order is sm8650-platform-power then native-smp-secondary. The 8796 target
 # uses only device patches.
-commit = "6883ccc6901ed3eab8ff3c8635e368e2f9666722"
+commit = "c99896dd954ddd43cb0094f792da4870b5a72ace"

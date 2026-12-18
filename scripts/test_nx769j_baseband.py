@@ -12,24 +12,29 @@ else:
     import nx769j_connectivity as connectivity
 
 ROOT = Path(__file__).resolve().parents[1]
+BASEBAND = ROOT / 'package/baseband'
 
 
 class BasebandTests(unittest.TestCase):
-    def test_qmi_codec(self):
+    def run_host_test(self, name, *sources):
         cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
         if not cc:
             self.skipTest('C compiler required')
         with TemporaryDirectory() as tmp:
-            exe = Path(tmp) / 'qmi-codec'
-            command = [cc, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror']
-            if not Path(cc).name.startswith('clang'):
-                command.append('-Wno-misleading-indentation')
-            command += ['-I', str(ROOT / 'package/baseband/include'),
-                        str(ROOT / 'package/baseband/tests/qmi_codec.c'),
-                        str(ROOT / 'package/baseband/redwood_qmi.c'), '-o', str(exe)]
-            subprocess.run(command, check=True, timeout=15)
+            exe = Path(tmp) / name
+            command = [cc, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                       '-pthread', '-I.', '-Iinclude', f'tests/{name}.c', 'redwood_qmi.c',
+                       *sources, '-o', str(exe)]
+            subprocess.run(command, cwd=BASEBAND, check=True, timeout=30)
             result = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=5)
-            self.assertIn('PASS: QMI response TLV', result.stdout)
+            return result.stdout
+
+    def test_qmi_codec(self):
+        self.assertIn('PASS: QMI response TLV', self.run_host_test('qmi_codec'))
+
+    def test_qrtr_qmi(self):
+        output = self.run_host_test('qrtr_qmi', 'redwood_qrtr.c', 'Nx769jBaseband.c')
+        self.assertIn('PASS: QRTR v1, QMI DMS transaction', output)
 
     def test_stock_modem_contract(self):
         dtb = ROOT / 'out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb'

@@ -270,6 +270,22 @@ public:
         return true;
     }
 
+    // One live service transaction, never the cold pre-PAS layout check.
+    // Bind only on a real low slave sample. Once bound, the adapter checks
+    // the same Ready edge and owns cursor continuity through each publication.
+    bool checkGlink(uint64_t gen, bool binding) {
+        if (gen != generation || (stage != Stage::Starting && stage != Stage::Online) ||
+            (binding && stage != Stage::Starting)) return false;
+        if (!sample(stage == Stage::Starting)) {
+            stage = Stage::Retired;
+            return false;
+        }
+        if (report_.last != Result::Ok || !lifecycle().baseline || lifecycle().fault()) return false;
+        if (binding) return !(report_.event.value & (Smp2p::Ready | Smp2p::Handover));
+        if (lifecycle().ready) stage = Stage::Online;
+        return true;
+    }
+
     // First service waits for Ready. Later calls poll once for Handover or
     // loss of continuity. Never return a cached success on lock contention.
     AdspBoot::Peer ready(uint64_t gen) {

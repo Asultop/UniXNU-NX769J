@@ -10,6 +10,7 @@ constexpr uint64_t Base = 0x0c228000;
 constexpr unsigned Stride = 0x1000, Banks = 3, Groups = 5;
 constexpr uint32_t Valid = 1u << 21;
 constexpr int Missing = -401; // Temperatures are in tenths of a degree Celsius.
+constexpr int PolicyTrip = 850; // 85.0 C selects the minimum EPSS row immediately.
 struct Group {
     unsigned bank, mask;
 };
@@ -63,7 +64,7 @@ struct Limit {
             started = true;
         }
         if (row > top) row = top;
-        if (t == Missing || t >= 1050) {
+        if (t == Missing || t >= PolicyTrip) {
             row = cool = warm = 0;
         } else if (t >= trip + 60) {
             const unsigned step = t >= trip + 120 ? 4 : 2;

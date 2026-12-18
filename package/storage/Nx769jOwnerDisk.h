@@ -14,11 +14,14 @@ inline bool geometry(uint64_t first, uint64_t last, uint64_t rootBytes) {
 inline bool range(uint64_t block, uint64_t n) {
     return block < Blocks && n && n <= Chunk && n <= Blocks - block;
 }
-inline bool container(const uint8_t *p, const uint8_t *seed) {
-    if (!p || !seed) return false;
+inline bool validHeader(const uint8_t *p) {
+    if (!p) return false;
     const uint8_t magic[] = {'N','X','S','B',0,16,0,0,0,0,16,0,0,0,0,0};
+    // Container identity is distinct from the mounted OwnerData volume UUID.
+    const uint8_t uuid[] = {0x58,0x70,0xba,0xe7,0x7a,0xd4,0x47,0x82,
+                            0xa1,0xd7,0x9a,0xb4,0x83,0xb9,0x88,0x82};
     for (unsigned i = 0; i < 16; ++i)
-        if (p[32+i] != magic[i] || seed[32+i] != magic[i] || p[72+i] != seed[72+i]) return false;
+        if (p[32+i] != magic[i] || p[72+i] != uuid[i]) return false;
     uint64_t a = 0, b = 0;
     constexpr uint64_t mod = 0xffffffff;
     for (unsigned i = 8; i < Page; i += 4) {
@@ -29,6 +32,10 @@ inline bool container(const uint8_t *p, const uint8_t *seed) {
     for (unsigned i = 0; i < 8; ++i)
         if (p[i] != uint8_t((lo | (hi << 32)) >> (8*i))) return false;
     return true;
+}
+inline bool container(const uint8_t *p, const uint8_t *seed) {
+    // The two checkpoint transaction IDs may differ after a successful boot.
+    return validHeader(p) && validHeader(seed);
 }
 
 // The caller serializes I/O and owns the staging buffer. Unaligned endpoints

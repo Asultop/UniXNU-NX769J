@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-// camIdx: 0 = Rear S5KGN5SP03 (13MP -> 1280x720), 1 = Front OV16A1Q (8MP -> 1280x720)
+// camIdx: 0 = rear S5KGN5SP03 (1920x1080), 1 = front OV16A1Q (2304x1728).
 enum : uint32_t {
     kOpdCamRear  = 0u,
     kOpdCamFront = 1u,

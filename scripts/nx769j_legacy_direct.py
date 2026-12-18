@@ -9,6 +9,7 @@ WindowServer writes encoded values; the old linear default creates a grey/white
 cast. The boot-arg remains an explicit override.
 """
 from __future__ import annotations
+from pathlib import Path
 
 OLD_CONSTANTS = (
     "static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,"
@@ -38,6 +39,12 @@ OLD_START = 'unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode)
 NEW_START = 'unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));'
 OLD_HALF_MODE = 'unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));'
 NEW_HALF_MODE = 'unsigned mode=2;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));'
+OLD_REFRESH = '''extern "C" __attribute__((weak)) unsigned native_legacy_refresh_hz(void) {
+    unsigned hz=0;PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;
+}'''
+STAGING = Path(__file__).resolve().parents[1] / "kits/nx769j/display/Nx769jScanout.inc"
+if not STAGING.exists():
+    STAGING = Path(__file__).resolve().parents[1] / "package/display/Nx769jScanout.inc"
 
 
 def _replace_once(text: str, old: str, new: str, label: str) -> str:
@@ -54,6 +61,78 @@ def patch(text: str) -> str:
     if text.count(OLD_HALF_MODE) != 2:
         raise ValueError("NX769J display color: expected two RGhA mode anchors")
     text = text.replace(OLD_HALF_MODE, NEW_HALF_MODE)
+    if "native_ufs_dpu_map" not in text or "native_ufs_dpu_state" not in text:
+        raise ValueError("NX769J direct scanout display-SMMU ABI anchor is missing")
+    text = text.replace("native_ufs_dpu_map", "nx769j_display_dpu_map")
+    text = text.replace("native_ufs_dpu_state", "nx769j_display_dpu_state")
+    text = _replace_once(text, '#include <IOKit/IOLib.h>',
+                         '#include <IOKit/IOLib.h>\n#include <IOKit/IOBufferMemoryDescriptor.h>\n#include <kern/task.h>',
+                         "buffer support")
+    text = _replace_once(text, OLD_REFRESH, '''extern "C" unsigned native_legacy_refresh_hz(void);
+extern "C" uint32_t nx769j_compositor_submits(void);
+extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "measured refresh")
+    timing = 'unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;'
+    if text.count(timing) != 2:
+        raise ValueError("NX769J timing property anchors changed")
+    text = text.replace(timing, 'unsigned hz=native_legacy_refresh_hz();')
+    # kVig and kCtlFlush are relative to MDSS, not the upstream MDP subwindow.
+    text = _replace_once(text, "withRange(0xae01000,0x8f000)", "withRange(0xae00000,0x84000)", "MDSS")
+    text = _replace_once(text, "(flush&0x3)!=0", "(flush&1u)!=0", "single pipe latch")
+    text = _replace_once(text, "if(pending && !late){armLatchTimer(false);return;}",
+                         """if(nxLatchPending(flush,late)) {
+            if(late)latchTimer->setTimeoutUS(1000);
+            else armLatchTimer(false);
+            return;
+        }""", "confirmed latch")
+    text = _replace_once(text, "if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;",
+                         "", "account slow latches once")
+    text = _replace_once(text, "flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;",
+                         "flip(kBootIova,kBootStride);nxBootPending=true;", "wait for boot scanout")
+    # The work loop's existing retry timer re-enters kickOnce() with the
+    # original queue head. No producer is retired while VIG0 owns its page.
+    retry = "if(!nxBootLatched()){transferred=true;fenceTimer->setTimeoutUS(500);return;}"
+    text = _replace_once(text, "    void kickOnce() {", "    void kickOnce() {\n        " + retry, "boot retry")
+    for indent in (12, 8):
+        anchor = "\n" + " " * indent + "directToBoot();\n" + " " * indent + "noteScanTaken(request,&scanBlank);"
+        text = _replace_once(text, anchor, anchor.replace("directToBoot();", "directToBoot();\n" +
+                             " " * indent + retry), "boot frame")
+    text = _replace_once(text, "        if(!directOn || directBoot)return;",
+                         "        if(!directOn || directBoot || nxBootPending)return;", "boot already requested")
+    text = _replace_once(text, "        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;",
+                         """        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+        if(latchRequest) {
+            directToBoot();
+            directOn=false;
+        }""", "cancel stalled scanout")
+    # Our Adreno revision has global progress but no per-surface or IRQ provider.
+    text = _replace_once(text, "const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);",
+                         "const bool useE1Query=false;", "global fences")
+    text = _replace_once(text, "gopFenceIrq=(irqMode!=0);", "gopFenceIrq=false;", "poll progress")
+    text = _replace_once(text, "if(!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences)",
+                         "if(!nx769j_compositor_submits())", "software producer")
+    text = _replace_once(text, "    void startDirect() {", STAGING.read_text(encoding="utf-8") +
+                         "\n    void startDirect() {", "staging buffers")
+    text = _replace_once(text, "        ++directClock;", """        if(!surface || !memory || !memory->getLength() ||
+           memory->getLength()>8192ull*4096 || !nxReady())return -1;
+        ++directClock;""", "slot size")
+    text = _replace_once(text, "if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;",
+                         "if(!nxIdle(k))continue;", "active scanout")
+    text = _replace_once(text, "            slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);",
+                         "            if(!nxReleaseSlot(unsigned(pick)))return -1;", "unmap before release")
+    text = _replace_once(text, "if(!pa || (pa&0xfff) || !length){ok=false;break;}",
+                         """const IOByteCount left=memory->getLength()-offset;
+            if(length>left)length=left;
+            if(!pa || (pa&0xfff) || !length || (length<left && (length&4095u)) ||
+               pa>UINT64_MAX-length || (length+4095u)/4096u>8192u-count){ok=false;break;}""", "page bounds")
+    text = _replace_once(text, "        if(directOn && !half && !gpuBypass && latchRequest)stat(5);",
+                         """        if(half && directOn && !gpuBypass && !latchRequest && nxReady()) {
+            if(!gpuWrote(request,nullptr,&pendingE1)){transferred=true;return;}
+            if(nxPresentHalf(request,memory,sourceStride,width,height))return;
+        }
+        if(directOn && !half && !gpuBypass && latchRequest)stat(5);""", "half presentation")
+    text = _replace_once(text, "        primary=false;IOMobileFramebufferLegacy::stop(provider);",
+                         "        nxStopScanout();\n        primary=false;IOMobileFramebufferLegacy::stop(provider);",
+                         "release scanout")
     if "for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova" in text:
         raise ValueError("NX769J direct scanout still programs two pipes")
     return text

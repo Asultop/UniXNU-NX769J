@@ -16,19 +16,23 @@ are present. It uses the existing `/arm-io/disp0` service, not an additional
 `display-subsystem` child. The expected firmware scanout is 1116 by 2480
 at `0xe3940000`, stride 4464, depth 32, no rotation. The default IOSurface
 can have a larger stride. The CPU path copies the visible rectangle only.
-Refresh selection now runs before the provider starts. `Nx769jPanelRefresh.cpp`
-sends the complete Magic9 timing-switch packet set, measures the interface
-frame counter and falls back to the complete 60 Hz set if 90 or 120 Hz cannot
-be confirmed. `nx769j-panel-hz=0` disables switching; 60, 90 and 120 select a
-mode explicitly. The generated arrays in `Nx769jPanelModes.h` come from the
-authenticated ABL and dtbo timing nodes. This path is host tested and still
-requires a device run.
+The provider validates the mapped GOP, the power domains and VIG0 before
+attempting a mode change. The active profile asks for 120 Hz. The DSI FIFO
+carries the Magic9 timing commands, including padding for odd word counts.
+The driver checks the frame counter over 120 ms. It publishes 120 Hz only for
+14 or 15 frames, and retries the complete 60 Hz switch on failure. An
+unconfirmed rollback leaves direct scanout disabled. The panel still needs
+hardware validation. See [DPU handoff checks](dpu/README.md).
 
-The GopFramebuffer direct path is enabled by default only when the display SMMU
-provider publishes `native_ufs_dpu_map` and its ready state. It targets the
-SM8650 single VIG and falls back to the CPU copy without that mapping. iPadOS
-27 RGhA defaults to the encoded interpretation (`fb-half=2`), matching the
-reference hardware result; `fb-half=1` remains available for a linear source.
+The single VIG and CTL0 offsets are relative to MDSS at `0x0ae00000`.
+The display owns the `0x1c00` stream only when its disabled stage-1 context
+passes the shared-bank and alias checks. The SM8650 lock serializes
+context setup. The page tables cover the firmware splash and scanout slots. The provider polls Adreno's global
+fences once the compositor has submitted work. It can scan out BGRA directly
+and converts RGhA into one of two idle BGRA buffers. It checks the VIG0 address
+and CTL0 flush bit before retiring a flip or a return to GOP. Failed unmaps
+keep their backing pages wired. The color conversion defaults to encoded
+RGhA. The observed output still needs a color check on the phone.
 
 Use the 24A446 CDC observer to check mapping, registration, client opens,
 swap validation, CPU copies and retirement separately. None of these counters

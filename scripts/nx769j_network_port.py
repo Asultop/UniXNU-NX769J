@@ -216,8 +216,9 @@ def build_report(dtbs: list[Path], bluetooth_images: list[Path]) -> dict:
         "bluetooth_driver": "ready-for-target-compile" if source["qca_bluetooth"]["files"] else "missing-source",
         "usb_driver": "adapter-ready-for-target-compile" if source["qcom_dwc3"]["files"] and usb_adapter
                       else "ready-for-abi-review" if source["qcom_dwc3"]["files"] else "missing-source",
-        "baseband": ("qmi-codec-staged-sm8650-loader-pending"
-                     if (ROOT / "package/baseband/redwood_qmi.c").is_file()
+        "baseband": ("qrtr-qmi-staged-sm8650-loader-pending"
+                     if all((ROOT / "package/baseband" / name).is_file() for name in
+                            ("redwood_qmi.c", "redwood_qrtr.c", "Nx769jBaseband.c"))
                      else "planned-sm8650-port"),
     }
     report["implementation"] = IMPLEMENTATION

@@ -168,8 +168,9 @@ low samples before a downshift. Recent activity can raise the floor for a
 240 ms contact burst or a stream of GOP copies. A long drag cannot renew
 the initial touch window. Cap at 75 percent of the normal maximum and
 apply the thermal ceiling last. Sample TM every 100 ms. An invalid group,
-a delay over 300 ms or a reading of 85 C selects the minimum until gradual
-recovery. The separate host ceiling and observer lease still apply.
+a delay over 300 ms or a reading of 85.0 C sets the EPSS row to zero until the
+temperature falls below the recovery threshold. The separate host ceiling and
+observer lease still apply.
 
 * `LUT`: number of non-boost XO rows, range and last boost rate in kHz.
   Skip alternate-clock rows. Reject decreasing or invalid tables.

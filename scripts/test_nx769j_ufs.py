@@ -161,7 +161,9 @@ class VolatileRamTest(unittest.TestCase):
             work = Path(directory)
             text = BUILDER['stage_ram'](source, work).read_text()
             for required in ('ramSparseImport(', 'ramSparseIO(', 'SHA256_Final(', 'logical > (2ULL << 30)',
-                             'if (!packed || range)', 'native_ram_block_volume_device('):
+                             'if (!packed || range)', 'native_ram_block_volume_device(',
+                             'ownerMode ? "UFS" : kIOPropertyPhysicalInterconnectTypeVirtual',
+                             'logical != nx_owner::Page * nx_owner::Blocks'):
                 self.assertIn(required, text)
             for forbidden in ('native_ufs_store_', 'ml_static_mfree', 'IODTFreeLoaderInfo',
                               'attachStore(', 'PersistOverlay.h', 'DirectDisk.h'):
@@ -189,10 +191,22 @@ class UfsTest(unittest.TestCase):
                          'Set SHENG_UFS_SOURCE and VERIFIED_ROOT_SOURCE to the selected sources')
     def test_authenticated_table_pages(self):
         kit = Path(os.environ['VERIFIED_ROOT_SOURCE']).resolve()
+        # The Windows MinGW toolchain used for the board fixtures has no
+        # OpenSSL development headers. Build and run both objects under WSL.
+        if os.name == 'nt' and not shutil.which('cc') and shutil.which('wsl'):
+            def linux(path):
+                return subprocess.check_output(['wsl', '--exec', 'wslpath', '-a', str(path)],
+                                               text=True, timeout=30).strip()
+            subprocess.run(['wsl', '--exec', 'env', 'SHENG_UFS_SOURCE=' + linux(Path(SOURCE).resolve()),
+                            'VERIFIED_ROOT_SOURCE=' + linux(kit), 'python3', '-B', linux(Path(__file__).resolve()),
+                            'UfsTest.test_authenticated_table_pages'], check=True, timeout=120)
+            return
         with tempfile.TemporaryDirectory() as directory:
             obj = Path(directory) / 'verified_root.o'
             exe = Path(directory) / 'pages'
-            subprocess.run(['cc', '-I', str(kit / 'include'), '-c', str(kit / 'src/verified_root.c'), '-o', str(obj)], check=True)
+            cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+            self.assertIsNotNone(cc, 'A C compiler is required for verified_root.c')
+            subprocess.run([cc, '-I', str(kit / 'include'), '-c', str(kit / 'src/verified_root.c'), '-o', str(obj)], check=True)
             subprocess.run([COMPILER, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-I', str(kit / 'include'),
                             str(Path(SOURCE) / 'tests/VerifiedTableCache.cpp'), str(obj),
                             '-lcrypto', '-pthread', '-o', str(exe)], check=True)

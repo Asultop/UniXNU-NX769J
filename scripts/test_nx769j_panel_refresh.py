@@ -39,6 +39,7 @@ struct IODeviceMemory {
 """,
         "IOKit/IOLib.h": "#pragma once\nvoid IODelay(unsigned);\n",
         "pexpert/pexpert.h": "#pragma once\nbool PE_parse_boot_argn(const char *, void *, unsigned);\n",
+        "libkern/libkern.h": "#pragma once\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n",
     }
     with tempfile.TemporaryDirectory(prefix="nx769j-panel-runtime-") as tmp:
         root = Path(tmp)

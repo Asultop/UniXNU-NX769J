@@ -60,6 +60,35 @@ def main():
         shutil.copyfile(USB / name, LIB / name.replace('.c', '.inc'))
     extend('Internal.h', '  UniXNUActionExit,\n', '  UniXNUActionEdl,\n')
     extend('Internal.h', '  UniXNUActionEdl,\n', '  UniXNUActionRecovery,\n')
+    extend('Menu.c', '#include "Internal.h"\n', '#include "Nx769jAndroidBoot.h"\n')
+    extend('Menu.c', '  RotateMs = Config->RotateSeconds * 1000;\n',
+           '''
+  // ABL may leave boot-key events queued. Discard those before drawing the
+  // menu, with a bound in case the input driver repeats a held key.
+  if (gST->ConIn != NULL) {
+    for (Index = 0; Index < 32; ++Index) {
+      if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+        break;
+      }
+    }
+  }
+
+  // A recovery restart re-enters this same menu with a different initrd.
+  // Wait for an explicit choice even when the console reports no device path.
+  {
+    EFI_GUID RamdiskGuid = NX_RECOVERY_RAMDISK_GUID;
+    VOID *Ramdisk;
+    if (!EFI_ERROR (gBS->LocateProtocol (&RamdiskGuid, NULL, &Ramdisk))) {
+      RemainingMs = -1;
+      RotateMs = 0;
+      UniXNULog ("menu: TWRP ramdisk present, waiting for selection");
+    }
+  }
+''')
+    extend('Menu.c',
+           '    Status = gBS->WaitForEvent (EventCount, Events, &Signaled);\n'
+           '    if (EFI_ERROR (Status)) {\n',
+           '      Selected = Config->DefaultIndex;  // Focus alone is never confirmation.\n')
     extend('Config.c',
            '      Entry->Action = UniXNUActionBootAndroid;\n',
            '    } else if (AsciiStrCmp (Action, "boot-recovery") == 0) {\n'

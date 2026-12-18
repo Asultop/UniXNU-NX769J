@@ -39,7 +39,7 @@ kernelcache_sha256 = "fa07057bf34f33af1ec26681ad0c87c13e5aaa548a300740eddb0e9287
 slide = "-0x1000000"
 # D94AP AppleMobileFileIntegrity initializer, bound to this collection only.
 early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff00921000c"
-extra_args = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf"]
+extra_args = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf", "--seed-map", "scripts/data/nx769j-24A446-prelink-name-seed.json"]
 roots = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
   "com.apple.driver.AppleARMPlatform",

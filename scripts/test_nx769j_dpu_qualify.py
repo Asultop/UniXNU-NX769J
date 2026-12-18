@@ -28,12 +28,14 @@ class DpuQualifyTests(unittest.TestCase):
         self.assertIn('display core off         display-core     reads= 2', result.stdout)
         self.assertIn('refuses 21 deviations', result.stdout)
 
-    def test_boot_path_is_opt_in(self):
+    def test_boot_path_requires_live_handoff(self):
         probe = (ROOT / 'package/display/dpu/DpuQualifyProbe.cpp').read_text(encoding='utf-8')
         display = (ROOT / 'package/display/LegacyDisplayProbe.cpp').read_text(encoding='utf-8')
         builder = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text(encoding='utf-8')
         self.assertIn('PE_parse_boot_argn("nx769j-dpu"', probe)
-        self.assertIn('nx769j_dpu_qualify_probe', display)
+        gate = display.index('if (nx769j_dpu_qualify_probe() && nx769j_panel_refresh_start())')
+        self.assertLess(display.index('if (ok && !checked)'), gate)
+        self.assertLess(gate, display.index('    nx769j_display_dpu_start();'))
         self.assertIn("DpuQualifyProbe.o", builder)
         self.assertIn("Sm8650Mdss.h", builder)
 
@@ -77,5 +79,5 @@ if __name__ == '__main__':
     import sys
     result = unittest.main(exit=False)
     if result.result.wasSuccessful():
-        print('selftest ok: DPU power, register gate and opt-in boot wiring')
+        print('selftest ok: DPU power, register gate and gated boot wiring')
     sys.exit(not result.result.wasSuccessful())

@@ -8,8 +8,10 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <unistd.h>
@@ -22,7 +24,7 @@ typedef struct {
   IMP StDeviceSize;
   IMP StStorageSpace;
   IMP AboutDeviceName;
-  bool HooksInstalled;
+  volatile int HooksInstalled;
 } Nx769jSettingsHooks;
 
 static Nx769jSettingsHooks gHooks;
@@ -42,14 +44,6 @@ static bool NxIsMissingDeviceName(NSString *Text) {
          [Text isEqualToString:@"--"];
 }
 
-static bool NxIsMissingText(NSString *Text) {
-  if (NxIsMissingDeviceName(Text)) {
-    return true;
-  }
-  const char *Bytes = Text.UTF8String;
-  return Nx769jIsMissingCapacityText(Bytes);
-}
-
 static bool NxQueryDiskStats(Nx769jDiskStats *Stats) {
   struct statfs Root;
   struct statfs Var;
@@ -58,14 +52,15 @@ static bool NxQueryDiskStats(Nx769jDiskStats *Stats) {
   uint64_t VarTotal = 0;
   uint64_t VarFree = 0;
 
-  if (statfs("/", &Root) == 0 && Root.f_bsize != 0) {
-    RootTotal = (uint64_t)Root.f_blocks * (uint64_t)Root.f_bsize;
-    RootFree = (uint64_t)Root.f_bavail * (uint64_t)Root.f_bsize;
+  const bool HaveRoot = statfs("/", &Root) == 0 &&
+      Nx769jVolumeBytes(Root.f_blocks, Root.f_bavail, Root.f_bsize, &RootTotal, &RootFree);
+  if (statfs("/private/var", &Var) != 0 ||
+      !Nx769jVolumeBytes(Var.f_blocks, Var.f_bavail, Var.f_bsize, &VarTotal, &VarFree)) {
+    return false;
   }
-  if (statfs("/private/var", &Var) == 0 && Var.f_bsize != 0) {
-    VarTotal = (uint64_t)Var.f_blocks * (uint64_t)Var.f_bsize;
-    VarFree = (uint64_t)Var.f_bavail * (uint64_t)Var.f_bsize;
-  }
+  if (HaveRoot && memcmp(&Root.f_fsid, &Var.f_fsid, sizeof(Var.f_fsid)) == 0)
+    RootTotal = RootFree = 0;
+  if (RootTotal > INT64_MAX - VarTotal) return false;
   return Nx769jComputeDiskStats(RootTotal, RootFree, VarTotal, VarFree, Stats);
 }
 
@@ -106,7 +101,7 @@ static bool NxInstallInstanceHook(Class Class, const char *Name, IMP Replacement
 
 static id NxUrlPathClass(id Self, SEL Command, NSString *Path, BOOL Directory) {
   typedef id (*Function)(id, SEL, NSString *, BOOL);
-  if (NxIsMissingText(Path)) {
+  if (Path == nil) {
     NxLog("NSURL class path was nil; returning nil");
     return nil;
   }
@@ -115,7 +110,7 @@ static id NxUrlPathClass(id Self, SEL Command, NSString *Path, BOOL Directory) {
 
 static id NxUrlPathInstance(id Self, SEL Command, NSString *Path, BOOL Directory) {
   typedef id (*Function)(id, SEL, NSString *, BOOL);
-  if (NxIsMissingText(Path)) {
+  if (Path == nil) {
     NxLog("NSURL instance path was nil; returning nil");
     return nil;
   }
@@ -173,7 +168,7 @@ static id NxStStorageSpace(id Self, SEL Command) {
       [Original respondsToSelector:UsedSelector]) {
     int64_t Total = ((int64_t (*)(id, SEL))objc_msgSend)(Original, TotalSelector);
     int64_t Used = ((int64_t (*)(id, SEL))objc_msgSend)(Original, UsedSelector);
-    Invalid = Total <= 0 || Used < 0;
+    Invalid = Total <= 0 || Used < 0 || Used > Total;
   }
   if (!Invalid || !NxQueryDiskStats(&Stats)) {
     return Original;
@@ -183,7 +178,7 @@ static id NxStStorageSpace(id Self, SEL Command) {
   SEL AllocSelector = sel_registerName("alloc");
   SEL InitSelector = sel_registerName("initWithTotal:free:purgeable:");
   if (SpaceClass == Nil || ![SpaceClass respondsToSelector:AllocSelector] ||
-      ![SpaceClass respondsToSelector:InitSelector]) {
+      ![SpaceClass instancesRespondToSelector:InitSelector]) {
     return Original;
   }
   id Space = ((id (*)(id, SEL))objc_msgSend)((id)SpaceClass, AllocSelector);
@@ -208,7 +203,8 @@ static void NxInstallHooks(void) {
   Class StClass;
   Class AboutClass;
 
-  if (!gTargetProcess || gHooks.HooksInstalled) {
+  if (!gTargetProcess ||
+      __atomic_load_n(&gHooks.HooksInstalled, __ATOMIC_ACQUIRE) != 0) {
     return;
   }
   UrlClass = objc_getClass("NSURL");
@@ -239,10 +235,12 @@ static void NxInstallHooks(void) {
                           &gHooks.AboutDeviceName, "@:");
   }
 
-  gHooks.HooksInstalled =
-      gHooks.SaCapacity != NULL && gHooks.SaUsed != NULL &&
-      gHooks.StDeviceSize != NULL && gHooks.StStorageSpace != NULL &&
-      gHooks.AboutDeviceName != NULL;
+  __atomic_store_n(
+      &gHooks.HooksInstalled,
+      (gHooks.SaCapacity != NULL && gHooks.SaUsed != NULL &&
+       gHooks.StDeviceSize != NULL && gHooks.StStorageSpace != NULL &&
+       gHooks.AboutDeviceName != NULL) ? 1 : 0,
+      __ATOMIC_RELEASE);
   fprintf(stderr,
           "[nx769j-settings] installed url=%d/%d sa=%d/%d storage=%d/%d about=%d\n",
           gHooks.UrlPathClass != NULL, gHooks.UrlPathInstance != NULL,
@@ -264,7 +262,8 @@ static void NxScheduleInstall(void) {
 static void NxImageAdded(const struct mach_header *Header, intptr_t Slide) {
   (void)Header;
   (void)Slide;
-  if (gTargetProcess && !gHooks.HooksInstalled) {
+  if (gTargetProcess &&
+      __atomic_load_n(&gHooks.HooksInstalled, __ATOMIC_ACQUIRE) == 0) {
     NxScheduleInstall();
   }
 }
@@ -276,7 +275,6 @@ __attribute__((constructor)) static void Nx769jSettingsCompatInit(void) {
     return;
   }
   NxLog("loaded in Preferences");
-  NxInstallHooks();
   NxScheduleInstall();
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                  dispatch_get_main_queue(), ^{

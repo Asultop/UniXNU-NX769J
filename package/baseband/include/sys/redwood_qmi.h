@@ -159,6 +159,10 @@ struct qmi_txn {
 	void *dest;                     /* ... the structure it goes into */
 	struct qmi_txn *next;           /* the helpers' */
 	bool done, waiting;
+	/* Bind a response to the request, including for an explicit destination. */
+	bool sent;
+	uint16_t message;
+	uint32_t peer_node, peer_port;
 };
 
 /*

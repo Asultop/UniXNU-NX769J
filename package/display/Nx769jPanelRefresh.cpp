@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Opt-in Magic9 refresh switching with measured rollback to 60 Hz.
+// Magic9 refresh selection with measured rollback to 60 Hz.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
-#include <stdio.h>
+#include <libkern/libkern.h>
 
 #include "Nx769jPanelRefresh.h"
 
@@ -59,13 +59,14 @@ extern "C" unsigned native_legacy_refresh_hz(void)
     return __atomic_load_n(&gHz, __ATOMIC_ACQUIRE);
 }
 
-extern "C" void nx769j_panel_refresh_start(void)
+extern "C" bool nx769j_panel_refresh_start(void)
 {
     uint32_t target = 120;
+    PE_parse_boot_argn("vsync", &target, sizeof(target));
     PE_parse_boot_argn("nx769j-panel-hz", &target, sizeof(target));
     if (!target) {
         __atomic_store_n(&gHz, 60, __ATOMIC_RELEASE);
-        return;
+        return false;
     }
     if (target != 60 && target != 90 && target != 120) target = 120;
 
@@ -76,17 +77,22 @@ extern "C" void nx769j_panel_refresh_start(void)
         OSSafeReleaseNULL(gMdss);
         __atomic_store_n(&gHz, 60, __ATOMIC_RELEASE);
         printf("NX769J PANEL refresh target=%u result=map-failed\n", target);
-        return;
+        return false;
     }
 
     nx769j_panel::Switcher<decltype(read32), decltype(write32), decltype(delayUs)> switcher{
         read32, write32, delayUs
     };
     const uint32_t measured = switcher.run(target);
-    __atomic_store_n(&gHz, measured ? measured : 60, __ATOMIC_RELEASE);
-    printf("NX769J PANEL refresh target=%u result=%s measured=%u frames=%u packets=%u\n",
-           target, nx769j_panel::name(switcher.result), measured, switcher.frames, switcher.packets);
+    const unsigned published = switcher.result == nx769j_panel::Result::Ok ? target : 60;
+    __atomic_store_n(&gHz, published, __ATOMIC_RELEASE);
+    printf("NX769J PANEL refresh target=%u result=%s measured=%u frames=%u packets=%u before=%u published=%u\n",
+           target, nx769j_panel::name(switcher.result), measured, switcher.frames, switcher.packets,
+           switcher.previousHz, published);
 
     OSSafeReleaseNULL(gDsi);
     OSSafeReleaseNULL(gMdss);
+    return switcher.result == nx769j_panel::Result::Ok ||
+        ((switcher.result == nx769j_panel::Result::Measure ||
+          switcher.result == nx769j_panel::Result::SendFailed) && measured == 60);
 }

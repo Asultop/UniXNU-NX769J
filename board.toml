@@ -53,6 +53,8 @@ archives = [
   "build-nx769j-fileset-reference.py",
   "build-nx769j-keys.py",
   "component:AppleKeyStoreState",
+  # Authenticated PMIC GLINK owner for the 24A446 Data payload.
+  "build-nx769j-battery.py",
   "build-gop-legacy-display-27.py",
   "build-nx769j-sheng-ufs.py",
   "build-nx769j-gpu.py",
@@ -184,11 +186,9 @@ RamBlock = "build-nx769j-ram-block.py"
 first_lba = 115613440
 last_lba = 124002047
 lba_bytes = 4096
-# 12 GiB of the 32 GiB partition is the writable APFS Data volume. It is the
-# tail of the partition and stays outside the signed root manifest, because the
-# manifest describes read-only windows and Data changes on every boot. The
-# remaining 20 GiB has to hold the OS and SystemOS windows and their block-hash
-# objects; scripts/build-nx769j-root.py refuses a layout that does not fit.
+# Reserve the last 12 GiB outside the signed OS and SystemOS windows.
+# nx-data=1 grants only the existing 4 GiB OwnerData at offset 20 GiB.
+# Keep the remaining 8 GiB untouched, including any legacy overlay.
 data_bytes = 12884901888
 windows = [
   { name = "OS", component = "OS" },
@@ -327,7 +327,7 @@ kernel_args = [
   "nx769j-gpu=11", "sheng-gpu-addon=1",
   "validation_disables=0x10040", "owner-staged-apps=1", "owner-dataprotect=1", "offline-key-events=1", "sheng-aks=1", "offline-mobile-graphics-load=1",
   "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
-  "offline-legacy-cpu-present=1", "vsync=60",
+  "offline-legacy-cpu-present=1", "vsync=120",
 ]
 
 [payload.runtime]
@@ -346,6 +346,7 @@ owned_memory_outside_ranges = 64
 cpu_regs = "0"
 psci_method = "smc"
 packed_data_ramdisk = true
+data_no_sep = true
 ipad_identity = false
 unique_chip_id = "required"
 

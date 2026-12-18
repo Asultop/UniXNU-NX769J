@@ -173,10 +173,12 @@ def stage_ram(source, work):
     replace_between('  native_ram_block_sparse=', '  OSDictionary *characteristics', """
   native_ram_block_sparse = 1;
   native_ram_block_resident_bytes = sparse.resident;
-  // Match the internal virtual storage identity of the verified system volumes.
+  uint32_t ownerMode = 0;
+  PE_parse_boot_argn("nx-data", &ownerMode, sizeof(ownerMode));
+  if (ownerMode > 1 || (ownerMode && logical != nx_owner::Page * nx_owner::Blocks)) return false;
   OSDictionary *protocol = OSDictionary::withCapacity(2);
   OSString *location = OSString::withCString(kIOPropertyInternalKey);
-  OSString *kind = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+  OSString *kind = OSString::withCString(ownerMode ? "UFS" : kIOPropertyPhysicalInterconnectTypeVirtual);
   bool identified = protocol && location && kind &&
       protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location) &&
       protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, kind) &&
@@ -206,9 +208,7 @@ struct NxOwnerTransfer {
     text = text.replace('  RamSparseDisk sparse = {};', '''  RamSparseDisk sparse = {};
   uint8_t *ownerStage = nullptr;
   bool ownerFailed = false;''')
-    text = text.replace('  online = true;', '''  uint32_t ownerMode = 0;
-  if (PE_parse_boot_argn("nx-data", &ownerMode, sizeof(ownerMode)) && ownerMode) {
-    if (ownerMode != 1 || logical != nx_owner::Page * nx_owner::Blocks) return false;
+    text = text.replace('  online = true;', '''  if (ownerMode) {
     ownerStage = static_cast<uint8_t *>(IOMallocData(nx_owner::Chunk * nx_owner::Page));
     if (!ownerStage || !nx_owner_open(ownerStage, sparse.pages[0])) return false;
   }
@@ -264,8 +264,13 @@ def root_inputs(directory, env):
     import uuid
     report = json.loads((directory / 'unixnu.json').read_bytes())
     if (report['target_partition'] != 'unixnu' or report['profile'] != 'ios-27.0.1-24A446'
-            or not 0 < report['image_bytes'] <= 32 << 30 or report['partition_bytes'] != 32 << 30):
+            or not 0 < report['image_bytes'] <= (20 << 30) - (4 << 20)
+            or report.get('manifest_bytes', report['image_bytes']) != report['image_bytes']
+            or report['partition_bytes'] != 32 << 30):
         raise ValueError('Unexpected root profile or partition')
+    if any(row['offset'] < 4096 or row['size'] <= 0 or row['offset'] + row['size'] > report['image_bytes']
+           for row in report['windows'] + report['objects']):
+        raise ValueError('Root window exceeds the read-only image')
     key = hashlib.sha256((directory / 'trusted-key.bin').read_bytes()).digest()
     identities = []
     for i, name in enumerate(('OS', 'SystemOS')):
@@ -356,7 +361,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         if src in late_sources:
             late = obj.with_suffix('.late.o')
             symbol = '__GLOBAL__sub_I_' + src.name
-            subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+            subprocess.run([sys.executable, TREE / 'scripts/macho-object-edit.py',
+                            '--empty-section=__DATA,__mod_init_func',
                             '--globalize-symbol=' + symbol, obj, late], check=True)
             exports = build['nm'](late, '-gU')
             if src.name == 'NativeRamBlock.cpp':

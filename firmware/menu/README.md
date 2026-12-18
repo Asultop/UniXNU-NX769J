@@ -7,7 +7,7 @@ copy it, or generate the final menu from it, into
 | File | Consumer |
 | --- | --- |
 | `bootstrap.toml` | Selector and firmware-only payload images |
-| `power-on.toml` | Normal v4 power-on image seed. `build-power-on-image.py` replaces the XNU entry with the report-bound title, initrd, arguments and final reset/shutdown actions |
+| `power-on.toml` | Legacy normal v4 power-on seed. For 24A446, `build-power-on-image.py` generates the menu from the verified payload and board settings. |
 | `recovery.toml` | Dedicated recovery image and FAT probe |
 | `ram-probe.toml`, `ram-progress.toml`, `ram-cdc.toml` | RAM entry, progress and CDC probes |
 | `lockscreen.toml` | Supervised RAM desktop image |
@@ -20,8 +20,25 @@ selected by `scripts/build-power-on-image.py`,
 The common payload writer lives in UniXNU `scripts/unixnu/payload.py`. A menu
 change is complete only after rebuilding the payload and reading
 `unixnu.toml` back from the resulting FAT image.
-Recovery is user-selected. The `boot-recovery` action first uses the recovery
-ramdisk supplied by ABL when that protocol is present. Otherwise it records the
-recovery request and cold-resets so ABL can supply the ramdisk. No startup path
-starts TWRP before the menu; a request or handoff that returns leaves the menu
-available.
+
+## TWRP (Recovery)
+
+The A-slot recovery partition uses `TWRPNX769J.img`, 100 MiB,
+SHA-256 `cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b`.
+The normal `boot_a` menu discards queued boot keys and defaults to UniXNU
+after eight seconds. **Android** hands the current Android initrd to Tango.
+
+1. Choose **TWRP (Recovery)**. The firmware requests recovery, checks the
+   restart reason and cold-resets. ABL supplies the `recovery_a` ramdisk.
+2. When the driver recognizes the pinned ramdisk length and CRC, the menu
+   waits without a countdown. Choose **TWRP (Recovery)** again to hand that
+   ramdisk to Tango. A failed request or handoff returns to the menu.
+
+In this second menu, **Android** clears the recovery request and cold-resets
+to the normal menu. Choose **Android** there to boot HyperOS. **EDL** and
+**UniXNU** keep their regular actions in both menus.
+
+`NX769J-recovery-menu.img` is a separate UEFI menu for host/QEMU checks. It is
+not TWRP and must not be installed over `recovery_a` when the menu's TWRP entry
+is expected to boot `TWRPNX769J.img`. The builder rejects `recovery.img` and
+`TWRPNX769J.img` output names to prevent that substitution.

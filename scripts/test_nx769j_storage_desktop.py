@@ -18,6 +18,21 @@ def pixel(alpha=True):
             chunk(b'IDAT', zlib.compress(bytes(5 if alpha else 4))) + chunk(b'IEND', b''))
 
 
+def settings_macho():
+    build = seed['SETTINGS_BUILD']
+    markers = (
+        build['INSTALL_NAME'].encode(),
+        b'SASupport',
+        b'STStorageDiskMonitor',
+        b'STStorageSpace',
+        b'PSGAboutDataSource',
+        b'fileURLWithPath:isDirectory:',
+    )
+    return (b'\xcf\xfa\xed\xfe' +
+            struct.pack('<II', build['CPU_TYPE_ARM64'], build['CPU_SUBTYPE_ARM64E']) +
+            bytes(24) + b'\0'.join(markers))
+
+
 class DesktopSeedTest(unittest.TestCase):
     def test_reject_truncation_bad_crc_and_missing_alpha(self):
         png = pixel()
@@ -62,6 +77,19 @@ class DesktopSeedTest(unittest.TestCase):
                 self.assertIn(b'relativePath="/Blue-0.png" src="Blue-0.png"', result[layer / 'main.caml'])
                 self.assertIn(layer / 'Blue-12.png', result)
 
+    def test_settings_payload_uses_the_writable_data_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dylib = Path(tmp) / seed['SETTINGS_NAME']
+            dylib.write_bytes(settings_macho())
+            report = seed['settings_manifest'](dylib)
+            self.assertEqual(report['path'], seed['SETTINGS_INSTALL_PATH'])
+            self.assertEqual(report['data_relative_path'],
+                             '/private/var/nx769j-settings/libnx769j_settings_compat.dylib')
+            self.assertEqual(report['inject_line'],
+                             '; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences')
+            self.assertEqual(len(report['sha256']), 64)
+            self.assertFalse(report['loading_verified'])
+
     def test_reject_unknown_input_and_existing_output_before_attach(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
@@ -91,6 +119,18 @@ class DesktopSeedTest(unittest.TestCase):
         migration = values['com.apple.migration']
         self.assertEqual(migration['LastSystemVersion'], '24A446')
         self.assertEqual(migration['DMUserDataDisposition']['buildVersion'], '24A446')
+
+    def test_direct_preferences_are_verified_without_reinitialization(self):
+        volume = dict(VolumeName='OwnerData', VolumeUUID=seed['VOLUME'], Writable=True,
+                      APFSVolumeRoles=['Data'])
+        with patch.dict(seed['preferences'].__globals__) as namespace:
+            install = namespace['install'] = Mock()
+            seed['preferences'](None, volume, write=True, direct=True)
+            self.assertEqual(install.call_count, 4)
+            self.assertTrue(all(call.args[-1] is False for call in install.call_args_list))
+            for change in (dict(APFSVolumeRoles=[]), dict(VolumeUUID='other')):
+                with self.assertRaisesRegex(ValueError, 'direct OwnerData'):
+                    seed['preferences'](None, {**volume, **change}, write=True, direct=True)
 
     def test_lite_policy_is_opt_in_and_preserves_ui(self):
         for write in (True, False):

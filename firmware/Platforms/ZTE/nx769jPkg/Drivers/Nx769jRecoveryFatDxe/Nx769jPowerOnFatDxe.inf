@@ -17,6 +17,7 @@
 [LibraryClasses]
   UefiDriverEntryPoint
   UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
   BaseLib
   BaseMemoryLib
   DebugLib

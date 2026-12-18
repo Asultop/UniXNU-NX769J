@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The v4 recovery image has no kernel. On a recovery boot ABL supplies
-// the ramdisk in the live initrd. Match only this board's installed archive.
+// TWRPNX769J.img's ramdisk in the live initrd. Match only that board image.
 #define NX_TWRP_BYTES 48973166U
 #define NX_TWRP_CRC 0x209f0dd8U
 #define NX_TWRP_MAGIC 0x184c2102U
@@ -37,8 +37,8 @@ NxReasonWait (volatile UINT32 *Channel)
 }
 
 STATIC BOOLEAN
-NxRecoveryReason (volatile UINT32 *Core, volatile UINT32 *Config,
-                  volatile UINT32 *Observer, volatile UINT32 *Channels)
+NxRestartMode (volatile UINT32 *Core, volatile UINT32 *Config,
+               volatile UINT32 *Observer, volatile UINT32 *Channels, UINT8 Mode)
 {
   UINT32 Count = Core[1] & 0x7ffU, Apid = 1024;
   if ((Core[0] >> 28) != 7 || !Count || Count > 1024) return FALSE;
@@ -53,14 +53,29 @@ NxRecoveryReason (volatile UINT32 *Core, volatile UINT32 *Config,
   Rd[0] = (1U << 27) | (0x48U << 4);
   if (!NxReasonWait(Rd)) return FALSE;
   UINT8 Old = (UINT8)Rd[6];
-  UINT8 Value = (Old & 1U) | 2U;
+  UINT8 Value = (Old & 1U) | Mode;
   if (Old == Value) return TRUE;
-  // A pending request for a different mode belongs to the bootloader.
-  if (Old & 0xfeU) return FALSE;
+  // Bits 7:1 are restart modes. Bit 1 is the recovery request this helper owns.
+  // Other pending modes belong to the bootloader and must not be overwritten.
+  if (Old & 0xfcU) return FALSE;
   Wr[4] = Value;
   MemoryFence();
   Wr[0] = 0x48U << 4;
   if (!NxReasonWait(Wr)) return FALSE;
   Rd[0] = (1U << 27) | (0x48U << 4);
   return NxReasonWait(Rd) && (UINT8)Rd[6] == Value;
+}
+
+STATIC BOOLEAN
+NxRecoveryReason (volatile UINT32 *Core, volatile UINT32 *Config,
+                  volatile UINT32 *Observer, volatile UINT32 *Channels)
+{
+  return NxRestartMode(Core, Config, Observer, Channels, 2U);
+}
+
+STATIC BOOLEAN
+NxAndroidReason (volatile UINT32 *Core, volatile UINT32 *Config,
+                 volatile UINT32 *Observer, volatile UINT32 *Channels)
+{
+  return NxRestartMode(Core, Config, Observer, Channels, 0U);
 }

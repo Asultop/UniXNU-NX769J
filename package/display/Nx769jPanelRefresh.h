@@ -48,6 +48,9 @@ constexpr uint32_t kIntfFrame = 0x0ac;
 constexpr uint32_t kIntfTearVsync = 0x288;
 constexpr uint32_t kIntfAutoRefresh = 0x2b4;
 constexpr uint32_t kMeasureUs = 120000;
+// DSI_INT_CTRL pairs W1C status bits with mask bits. Preserve the masks
+// without acknowledging TE, frame, BTA, deskew or error interrupts.
+constexpr uint32_t kInterruptMasks = 0xa222aa02u;
 
 template <class Read, class Write, class Delay>
 struct Switcher {
@@ -56,12 +59,13 @@ struct Switcher {
     Delay &delay;
     Result result = Result::Unsupported;
     uint32_t measuredHz = 0;
+    uint32_t previousHz = 0;
     uint32_t frames = 0;
     uint32_t packets = 0;
 
     bool commandIdle()
     {
-        if ((read(kDsiBase + kDsiCtrl) & 1u) == 0 ||
+        if ((read(kDsiBase + kDsiCtrl) & 5u) != 5u ||
             read(kDsiBase + kDsiCmdModeDma) != 0) return false;
         for (uint32_t spin = 0; spin < 5000; ++spin) {
             if ((read(kDsiBase + kDsiStatus) & 6u) == 0) return true;
@@ -79,15 +83,19 @@ struct Switcher {
         const uint32_t dma = read(kDsiBase + kDsiDma);
         const uint32_t dma1 = read(kDsiBase + kDsiDma1);
         const uint32_t oldLength = read(kDsiBase + kDsiDmaLength);
-        const uint32_t enables = read(kDsiBase + kDsiCmdDmaCtrl);
+        const uint32_t interrupts = read(kDsiBase + kDsiCmdDmaCtrl);
+        if (dma == UINT32_MAX || dma1 == UINT32_MAX || oldLength == UINT32_MAX ||
+            interrupts == UINT32_MAX || (interrupts & (1u << 24))) return false;
+        const uint32_t enables = interrupts & kInterruptMasks;
 
         write(kDsiBase + kDsiCmdDmaCtrl, enables | 1u);
+        if (read(kDsiBase + kDsiCmdDmaCtrl) & 1u) return false;
         write(kDsiBase + kDsiCmdModeDma, 0x30006u);
         write(kDsiBase + kDsiCmdDmaData,
               0xc0000000u | (uint32_t(packet.type) << 16) | packet.length);
         const uint32_t words = (packet.length + 3u) / 4u;
         for (uint32_t word = 0; word < words; ++word) {
-            uint32_t value = 0xffff0000u;
+            uint32_t value = 0xffffffffu;
             for (uint32_t byte = 0; byte < 4; ++byte) {
                 const uint32_t at = word * 4u + byte;
                 if (at < packet.length)
@@ -96,6 +104,9 @@ struct Switcher {
             }
             write(kDsiBase + kDsiCmdDmaData, value);
         }
+        // Qualcomm's command FIFO takes pairs of words. The extra word is
+        // not part of DSI_DMA_CMD_LENGTH or the packet's payload length.
+        if ((1u + words) & 1u) write(kDsiBase + kDsiCmdDmaData, 0);
         write(kDsiBase + kDsiDma, (dma & ~0xc0000000u) | 0x14000000u);
         write(kDsiBase + kDsiDma1, dma1 & ~2u);
         write(kDsiBase + kDsiDmaLength, 4u + words * 4u);
@@ -103,7 +114,9 @@ struct Switcher {
 
         bool complete = false;
         for (uint32_t spin = 0; spin < 5000; ++spin) {
-            if (read(kDsiBase + kDsiCmdDmaCtrl) & 1u) {
+            const uint32_t state = read(kDsiBase + kDsiCmdDmaCtrl);
+            if (state & (1u << 24)) break;
+            if (state & 1u) {
                 complete = true;
                 break;
             }
@@ -131,16 +144,29 @@ struct Switcher {
         return true;
     }
 
-    uint32_t measure()
+    static uint32_t rawHz(uint32_t sampledFrames)
+    {
+        return sampledFrames
+            ? uint32_t((uint64_t(sampledFrames) * 1000000ull) / kMeasureUs)
+            : 0;
+    }
+
+    static uint32_t classify(uint32_t sampledFrames, uint32_t targetHz)
+    {
+        // At an arbitrary sampling phase a stable clock can produce either
+        // floor or ceil of the expected count. A missed frame is not 120 Hz.
+        const uint64_t ticks = uint64_t(targetHz) * kMeasureUs;
+        if (sampledFrames == ticks / 1000000u || sampledFrames == (ticks + 999999u) / 1000000u)
+            return targetHz;
+        return sampledFrames > 30 ? 0 : rawHz(sampledFrames);
+    }
+
+    uint32_t measure(uint32_t targetHz = 0)
     {
         const uint32_t first = read(kIntfBase + kIntfFrame);
         delay(kMeasureUs);
         frames = read(kIntfBase + kIntfFrame) - first;
-        const uint32_t raw = uint32_t((uint64_t(frames) * 1000000ull) / kMeasureUs);
-        if (frames >= 13 && frames <= 17) measuredHz = 120;
-        else if (frames >= 9 && frames <= 13) measuredHz = 90;
-        else if (frames >= 5 && frames <= 9) measuredHz = 60;
-        else measuredHz = raw;
+        measuredHz = targetHz ? classify(frames, targetHz) : rawHz(frames);
         return measuredHz;
     }
 
@@ -162,8 +188,21 @@ struct Switcher {
             return measuredHz = 0;
         }
 
+        previousHz = measure();
+        if (!commandIdle()) {
+            result = Result::Busy;
+            return measuredHz = 0;
+        }
+        if (classify(frames, targetHz) == targetHz) {
+            result = Result::Ok;
+            return measuredHz = targetHz;
+        }
         const uint32_t savedVsync = read(kIntfBase + kIntfTearVsync);
         const uint32_t savedAuto = read(kIntfBase + kIntfAutoRefresh);
+        if (savedVsync == UINT32_MAX || savedAuto == UINT32_MAX) {
+            result = Result::Busy;
+            return measuredHz = 0;
+        }
         uint32_t auto1x = savedAuto;
         if ((savedAuto & 0x80000000u) && (savedAuto & 0xffffu) > 1u)
             auto1x = (savedAuto & ~0xffffu) | 1u;
@@ -173,10 +212,10 @@ struct Switcher {
         if (sent) {
             uint32_t vsync = read(kIntfBase + kIntfTearVsync);
             const uint32_t count = vsync & 0x7ffffu;
-            if (count >= 80u && count <= 200u)
+            if (targetHz == 120u && classify(frames, 60) == 60 && count >= 80u && count <= 200u)
                 write(kIntfBase + kIntfTearVsync, (vsync & ~0x7ffffu) | (count / 2u));
             write(kIntfBase + kIntfAutoRefresh, auto1x);
-            measure();
+            measure(targetHz);
         }
 
         if (sent && measuredHz == targetHz) {
@@ -195,12 +234,11 @@ struct Switcher {
             measuredHz = failedHz;
             return measuredHz;
         }
-        measure();
+        measure(60);
         if (measuredHz != 60) {
             result = Result::RollbackFailed;
             return measuredHz;
         }
-        result = Result::Measure;
         return measuredHz;
     }
 };

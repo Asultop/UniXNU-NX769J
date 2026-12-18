@@ -130,29 +130,40 @@ reached the APFS media wait on the phone. QEMU checked the Android return path.
 An Android desktop boot with this image remains unverified.
 No storage, iOS display, touch or GPU result from 20F66 qualifies 24A446.
 
-## Android entry from dedicated recovery
+## Recovery image and menu actions
 
 Normal power-on on the restored NX769J selects slot A. The HyperOS4 firmware
 contains `LinuxLoader` in `abl.img` (SHA-256
 `670c302f8059926626efc4ad5c88c82bec76a7de92ae2c385a5590243b04b1d5`).
 The saved Tango `boot_a` has a 37,089,200-byte arm64 kernel and an empty
 ramdisk. `init_boot` supplies the generic ramdisk and `vendor_boot` supplies
-the vendor ramdisk and DTBs. The stock and TWRP v4 recovery images have a
-zero kernel size. In the extracted LinuxLoader, RVA `0x1a128` checks for a
-v3 or later header, then `0x1a130` reads the kernel size at offset 8. A zero
-size enters the path that logs `Recovery partition has no kernel`. This
-explains why the installed TWRP previously used Tango from `boot_a`.
+the vendor ramdisk and DTBs. The stock and TWRP v4 recovery images have a zero
+kernel size. In the extracted LinuxLoader, RVA `0x1a128` checks for a v3 or
+later header, then `0x1a130` reads the kernel size at offset 8. A zero size
+enters the path that logs `Recovery partition has no kernel`. TWRP therefore
+uses Tango from `boot_a` with the recovery ramdisk from `recovery_a`.
 
-The recovery menu uses a v4 `recovery_a` image containing BootShim, the board
-FD and a 64 MiB framed FAT. A recovery-only DXE driver finds that FAT within
-the FDT initrd range and publishes its sectors as read-only Block I/O. The
-normal probe profile still consumes its existing vendor ramdisk. On the
-menu, **Android** is the default after eight seconds. Selecting it calls
-`ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL)`. With the recovery keys
-released and an empty bootloader command in `misc`, ABL can follow its
-ordinary active-slot boot path. A persistent `boot-recovery` request would
-select recovery again. Use the physical recovery keys for the first trial,
-with no pending OTA or wipe request. **UniXNU** selects the 20F66 CDC kernel.
+The intended A-slot `recovery_a` image is `TWRPNX769J.img`. It is 104,857,600
+bytes with SHA-256
+`cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b`.
+Its v4 header declares no kernel and a 48,973,166-byte legacy-LZ4 ramdisk with
+CRC32 `0x209f0dd8`. The December 17 full `recovery_a` readback matched those
+bytes. The earlier custom UniXNU recovery-menu image and the 35,622,088-byte
+Android-15 recovery are not TWRP targets.
+
+The normal 96 MiB `boot_a` image carries the UEFI menu. Its actions are:
+
+| Entry | Normal boot | TWRP initrd present |
+| --- | --- | --- |
+| Android | Hand Tango the active Android kernel, FDT and initrd. | Clear the recovery request and cold-reset to Android. Do not launch TWRP under the Android label. |
+| TWRP | Write the PMK8550 recovery reason, verify readback and cold-reset. ABL then boots `recovery_a`. | Hand the exact TWRP initrd and Tango kernel to Linux. |
+| EDL | Run the checked SMCCC/Cookie/SCM sequence. | Same action. |
+| UniXNU | Start the selected XNU kernel through DarwinBoot. | Same action. |
+
+The recovery image recognizer accepts only the pinned TWRP ramdisk length and
+CRC. Keep the app, `Nx769jPowerOnFatDxe`, the firmware volume and the normal
+boot image together. Mixing the menu with an older recovery driver leaves
+Android and TWRP indistinguishable.
 
 Build the primary FV application in the board firmware workspace. It uses the
 phone icon for Android and keeps the volume and power key hints on screen.
@@ -164,8 +175,9 @@ UNIXNU_EDK2="$EDK2" bash firmware/menu/build-selector.sh --recovery \
 
 Build the board FD using the probe configuration with
 `-D NX769J_RAM_PROBE=1 -D NX769J_RECOVERY_MENU=1`. The following commands
-use that FD, the existing NX769J BootShim and transport DTB, and a directory
-of three verified CDC payload files. `KERNEL_SHA` identifies `kernel.macho`.
+build a host-only custom recovery menu from that FD, the existing NX769J
+BootShim and transport DTB, and three verified CDC payload files. `KERNEL_SHA`
+identifies `kernel.macho`.
 
 ```sh
 uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/build-ram-probe-payload.py \
@@ -173,19 +185,18 @@ uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/
   --out stage-recovery --qemu-fd "$FD"
 uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/build-recovery-menu-image.py \
   --fd "$FD" --shim "$SHIM" --dtb "$TRANSPORT_DTB" --fat stage-recovery/initrd.fat \
-  --avbtool "$AVBTOOL" --out stage-recovery/recovery-menu.img
+  --avbtool "$AVBTOOL" --out stage-recovery/NX769J-recovery-menu.img
 uv run --no-project --with pyfatfs==1.1.0 --with 'setuptools<81' python scripts/verify-menu64-payload.py \
   --recovery-esp stage-recovery/qemu-esp.img --out recovery-qemu-check
 ```
 
-The resulting 100 MiB image targets `recovery_a` on this unlocked handset.
-Installing it would replace the A-slot TWRP entry. Keep a verified copy of the
-installed TWRP for restoration. Leave the working Android boot image set in
-place. Installing this menu in the normal boot path would cause a reset loop.
-The physical acceptance test is recovery-key entry, menu selection, a fresh
-ADB connection to the same NX769J, `sys.boot_completed=1`, `_a`, the Tango
-kernel and a read-write F2FS `/data`. The return from this new menu still
-requires that handset test.
+`NX769J-recovery-menu.img` is not a substitute for TWRP. Do not install it over
+`recovery_a` when the normal menu's TWRP entry must boot `TWRPNX769J.img`.
+Installing a recovery menu in the normal boot path can create a reset loop.
+The physical checks for this port are recovery-key entry, Android from TWRP,
+TWRP from the normal menu, EDL, and UniXNU. QEMU can check navigation and
+handoff selection but cannot establish ABL partition selection or an Android
+desktop boot.
 
 The host-built candidate on December 11, 2026 was 104,857,600 bytes, SHA-256
 `b67a8acaa3da3255c9877fc64bbf680de0a9c7e32cd40f9c26b9097053b3ad1f`. The Windows QEMU run used the primary application from

@@ -249,6 +249,10 @@ def check_adt(blob, profile, spec, has_addon, has_data=False):
             require(props.get(name) == bytes(16 * slots), 'Unexpected ' + name + ' table')
         else:
             require(name not in props, 'Unexpected ' + name + ' table')
+    if has_data and spec['adt'].get('data_no_sep'):
+        filesystems = child(root, 'filesystems')
+        require(filesystems['props'].get('DoNotUseSEP') == data_adt_tool['MARKER_VALUE'],
+                'Development Data requires /filesystems/DoNotUseSEP=1')
     memory = child(chosen, 'memory-map')
     expected = {'name': b'memory-map\0', 'TrustCache': bytes(16)}
     if has_data:
@@ -322,7 +326,7 @@ def check_gop_display(root, record, arguments):
     """A RAM boot must pair the D94AP framebuffer provider with one real DT nub."""
     for arg in ('offline-mobile-graphics-load=1', 'offline-legacy-register=1', 'offline-legacy-phase=4',
                 'offline-legacy-gop=1', 'offline-legacy-pm=1', 'offline-legacy-validate=1',
-                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=60', 'nx769j-keys=1', 'nx769j-hid=1',
+                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=120', 'nx769j-keys=1', 'nx769j-hid=1',
                 'nx769j-touch=1', 'offline-key-events=1', 'sheng-aks=1'):
         require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
                 'CPU display requires exactly one ' + arg)
@@ -446,6 +450,7 @@ def check_desktop_services(kernel, arguments):
                 and values('data-persist') == ['data-persist=0']
                 and values('sheng-data-persist') == ['sheng-data-persist=0']
                 and b'NX769J OwnerData UFS first=120856320 blocks=1048576 fua=1' in kernel
+                and b'NX769J UFS Data started bytes=' in kernel
                 and b'NX769J OwnerData first durable write' in kernel,
                 'Direct Data requires its dedicated window and disabled generic overlays')
     if values('nx769j-static'):
@@ -730,7 +735,23 @@ def check_ram_data(blob, kernel, arguments):
     require(cursor == len(blob) and len(identities) == 1, 'Expected one APFS Data volume and no trailing bytes')
     volume = identities.pop()
     require(volume.int and str(volume).upper().encode() + b'\0' in kernel, 'Data UUID absent from the kernel')
-    print(f'RAM Data: {logical} bytes, {len(blob)} packed, UUID {str(volume).upper()}')
+    label = 'UFS identity seed' if 'nx-data=1' in arguments else 'RAM Data'
+    print(f'{label}: {logical} bytes, {len(blob)} packed, UUID {str(volume).upper()}')
+
+
+def check_recovery_protocols(menu, driver):
+    # Check the interfaces in both PE images. DEBUG strings may be stripped.
+    for name, guid in (
+            ('Android', '920a6781-a7ce-46d3-bddb-21beff58fd8f'),
+            ('recovery request', 'e335b60a-719d-4f31-9018-78bfe371cc2c'),
+            ('recovery ramdisk', '6aab42ac-6a28-438b-9b62-61bc4a58e81e')):
+        token = uuid.UUID(guid).bytes_le
+        require(token in menu and token in driver, f'Missing paired {name} protocol')
+    require(b'action: nx769j-twrp recovery request verified' in menu and
+            b'action: boot-recovery: ramdisk ' in menu and
+            b'action: boot-recovery: request ' in menu and
+            b'NX769J: booting TWRP from ABL recovery ramdisk' not in menu,
+            'The 24A446 menu needs user-selected TWRP recovery')
 
 
 def power_menu(first, timeout, *, edl_test=False, recovery=True):
@@ -815,7 +836,9 @@ def large_fat(args, dest, loader):
             nx769j_adsp.check_handoff(args.abl_fdt.read_bytes())
             if {'nx769j-gpu-ro=1', 'nx769j-gpu-cx=1'}.intersection(spec['kernel_args']):
                 check_gpu_handoff(args.abl_fdt.read_bytes())
-        require(has_data == (b'NX769J RAM Data started bytes=' in kernel), 'Data and kernel mode differ')
+        data_start = (b'NX769J UFS Data started bytes=' if 'nx-data=1' in spec['kernel_args']
+                      else b'NX769J RAM Data started bytes=')
+        require(has_data == (data_start in kernel), 'Data and kernel mode differ')
         if has_data:
             check_ram_data(volume.readbytes(seed_path), kernel, spec['kernel_args'])
             require(b'NX769J RAM events status=' in kernel, 'Missing D94AP RAM notification provider')
@@ -936,12 +959,7 @@ def build(args, work):
         require(b'action: nx769j-edl smccc-v1' in drivers['UniXNU'] and
                 b'MODE RESTORE READBACK' in drivers['UniXNU'],
                 'The 24A446 menu needs the checked NX769J EDL action')
-        require(b'action: nx769j-twrp recovery request verified' in drivers['UniXNU'] and
-                b'action: boot-recovery: ramdisk ' in drivers['UniXNU'] and
-                b'action: boot-recovery: request ' in drivers['UniXNU'] and
-                b'NX769J: booting TWRP from ABL recovery ramdisk' not in drivers['UniXNU'] and
-                uuid.UUID('6aab42ac-6a28-438b-9b62-61bc4a58e81e').bytes_le in drivers['Nx769jPowerOnFatDxe'],
-                'The 24A446 menu needs paired user-selected TWRP recovery protocols')
+        check_recovery_protocols(drivers['UniXNU'], drivers['Nx769jPowerOnFatDxe'])
         fat = large_fat(args, work / 'menu.fat', drivers['DarwinBoot'])
     elif data_profile:
         fat = lockscreen_fat(args, work / 'menu.fat')

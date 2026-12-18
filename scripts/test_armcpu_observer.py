@@ -49,6 +49,17 @@ int main(void) {
                             '-o', str(binary)], check=True)
             subprocess.run([binary], check=True, timeout=5)
 
+    def test_thermal_trip_selects_minimum_row(self):
+        cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
+        if not cxx:
+            self.skipTest('C++ compiler required')
+        source = Path(__file__).resolve().parents[1] / 'package/cpu/tests/Tsens.cpp'
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / 'tsens.exe'
+            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source),
+                            '-o', str(binary)], check=True)
+            subprocess.run([binary], check=True, timeout=5)
+
     def test_opp_read_only_after_smp(self):
         cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
         if not cxx:

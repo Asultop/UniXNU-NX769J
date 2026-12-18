@@ -21,6 +21,12 @@ NAMES = ('OS', 'SystemOS')
 # window that is written on every boot cannot carry a build-time digest.
 DATA = 'Data'
 DATA_MINIMUM = 8 << 30
+DIRECT_BYTES = 4 << 30
+DIRECT_FIRST = 120856320
+DIRECT_VOLUME = '8B08A137-2902-40D5-8DC1-44B8F570ABB8'
+DIRECT_CONTAINER = '5870BAE7-7AD4-4782-A1D7-9AB483B98882'
+DIRECT_SEED = '308b245a0d31d120b14c167a55fc6e132442bdaaea5392a5409bf75b4086cbdd'
+ROOT_GUARD = 1024 * 4096  # nx_owner::geometry
 MIB = 1 << 20
 HEADER = 544
 
@@ -37,12 +43,23 @@ USERLAND_PREFERENCES = (
     "com.apple.springboard",
 )
 USERLAND_WALLPAPER_SHA256 = "3e662ecec5ed67910a479a16a27d79ae7691631d070efab9a904ae2e153ed0eb"
+USERLAND_SETTINGS_PATH = "/private/var/nx769j-settings/libnx769j_settings_compat.dylib"
 
 
-def check_userland_report(report):
-    """Require the 24A446 Data seed to contain first-run UI and wallpaper assets."""
+def is_sha256(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def check_userland_report(report, data=None):
+    """Require the declared userland profile to describe the supplied Data image."""
     require(isinstance(report, dict), "missing userland report")
     require(report.get("build") == "24A446", "wrong userland build")
+    data_sha256 = report.get("data_sha256")
+    require(is_sha256(data_sha256), "missing or invalid Data image digest")
+    if data is not None:
+        with Path(data).open("rb") as stream:
+            measured = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(data_sha256 == measured, "userland report does not describe the supplied Data image")
     preferences = set(report.get("preferences", ()))
     require(set(USERLAND_PREFERENCES) <= preferences, "incomplete first-run preferences")
     wallpaper = report.get("wallpaper")
@@ -53,8 +70,19 @@ def check_userland_report(report):
             "incomplete D94AP wallpaper inventory")
     require(isinstance(wallpaper.get("bytes"), int) and wallpaper.get("bytes") > 0,
             "wallpaper payload is empty")
+    settings = report.get("settings")
+    if settings is not None:
+        require(isinstance(settings, dict), "invalid Settings payload report")
+        require(settings.get("path") == USERLAND_SETTINGS_PATH,
+                "Settings dylib is not in the writable Data root")
+        require(is_sha256(settings.get("sha256")), "invalid Settings dylib digest")
+        require(isinstance(settings.get("bytes"), int) and settings.get("bytes") > 0,
+                "Settings dylib is empty")
+        require(settings.get("loading_verified") is False,
+                "userland build cannot claim kernel loader verification")
     return {
         "build": report["build"],
+        "data_sha256": data_sha256,
         "preferences": sorted(preferences),
         "wallpaper": {
             "source_sha256": wallpaper["source_sha256"],
@@ -62,7 +90,65 @@ def check_userland_report(report):
             "unique": wallpaper["unique"],
             "bytes": wallpaper["bytes"],
         },
+        "settings": settings,
     }
+
+
+def direct_window(spec, capacity):
+    """Map only the active APFS container inside the larger reservation."""
+    offset = capacity - data_window(spec, capacity)
+    block = spec['lba_bytes']
+    require(block == 4096 and spec['first_lba'] + offset // block == DIRECT_FIRST
+            and offset + DIRECT_BYTES <= capacity, 'unexpected direct Data window')
+    return dict(name=DATA, offset=offset, size=DIRECT_BYTES, reserved_bytes=capacity - offset,
+                first_lba=DIRECT_FIRST, last_lba=DIRECT_FIRST + DIRECT_BYTES // block - 1,
+                volume_uuid=DIRECT_VOLUME, container_uuid=DIRECT_CONTAINER,
+                manifested=False, writable=True, included_in_image=False)
+
+
+def check_direct_header(page):
+    require(len(page) == 4096 and struct.unpack_from('<4sIQ', page, 32) ==
+            (b'NXSB', 4096, DIRECT_BYTES // 4096), 'wrong direct APFS geometry')
+    require(page[72:88] == uuid.UUID(DIRECT_CONTAINER).bytes, 'wrong direct APFS container')
+    role = runpy.run_path(str(DEVICE / 'scripts/nx769j-storage-data-role.py'))
+    require(struct.unpack_from('<Q', page)[0] == role['checksum'](page), 'invalid NXSB checksum')
+
+
+def inspect_direct_image(stream):
+    """Check the single-volume seed, including every resident APFS volume superblock."""
+    role = runpy.run_path(str(DEVICE / 'scripts/nx769j-storage-data-role.py'))
+    digest = hashlib.sha256()
+    copies = {}
+    offset = 0
+    while chunk := stream.read(4 * MIB):
+        if not offset:
+            check_direct_header(chunk[:4096])
+        digest.update(chunk)
+        pos = chunk.find(b'APSB')
+        while pos >= 0:
+            if pos % 4096 == 32 and struct.unpack_from('<I', chunk, pos - 8)[0] == 13:
+                page = chunk[pos-32:pos-32+4096]
+                require(len(page) == 4096 and page[240:256] == uuid.UUID(DIRECT_VOLUME).bytes,
+                        'unexpected APFS volume UUID')
+                copies[(offset + pos - 32) // 4096] = (0, page)
+            pos = chunk.find(b'APSB', pos + 4)
+        offset += len(chunk)
+    require(offset == DIRECT_BYTES, 'wrong raw Data image size')
+    blocks = role['volume_copies'](copies, DIRECT_VOLUME)
+    require(struct.unpack_from('<H', blocks[0][1], role['ROLE_OFFSET'])[0] == role['ROLE_DATA'],
+            'missing APFS Data role')
+    return digest.hexdigest()
+
+
+def check_direct_staging(data, report):
+    require(data.is_file() and data.stat().st_size == DIRECT_BYTES, 'expected a raw 4 GiB Data image')
+    checked = check_userland_report(report)
+    require(report.get('base_sha256') == DIRECT_SEED and report.get('uuid') == DIRECT_VOLUME
+            and report.get('apfs_role') == 'Data' and report.get('format') == 'raw'
+            and report.get('bytes') == DIRECT_BYTES, 'wrong direct Data seed or volume')
+    with data.open('rb') as stream:
+        require(inspect_direct_image(stream) == checked['data_sha256'], 'wrong staged Data digest')
+    return checked
 
 
 def geometry(device=DEVICE):
@@ -209,16 +295,11 @@ def build(args):
     require(not policies.exists() and not target.exists(), 'preserve existing policies and output')
     spec = tomllib.loads((DEVICE / 'board.toml').read_text(encoding='utf-8'))['userdata']
     capacity = geometry()
-    data_bytes = data_window(spec, capacity)
-    userland = None
-    if data_bytes:
-        require(args.data and args.data.is_file(),
-                'the Data window needs --data: an APFS container built at ' + str(data_bytes) + ' bytes')
-        require(args.data.stat().st_size == data_bytes, 'the Data container is not the window size')
-        require(args.userland_report and args.userland_report.is_file(),
-                'the writable Data window needs --userland-report')
-        userland = check_userland_report(
-            json.loads(args.userland_report.read_text(encoding='utf-8')))
+    data = direct_window(spec, capacity)
+    require(bool(args.data) == bool(args.userland_report), 'provide --data and --userland-report together')
+    if args.data:
+        data['staging'] = check_direct_staging(
+            args.data, json.loads(args.userland_report.read_text(encoding='utf-8')))
     inputs = {'OS': args.os, 'SystemOS': args.systemos}
     target.parent.mkdir(parents=True, exist_ok=True)
     policies.parent.mkdir(parents=True, exist_ok=True)
@@ -232,7 +313,7 @@ def build(args):
             obj = name + '.vroot'
             inputs[obj] = result / obj
             (work / name / 'hashes.bin').rename(inputs[obj])
-        total, rows = layout(volumes, capacity, data_bytes)
+        total, rows = layout(volumes, capacity, data['reserved_bytes'] + ROOT_GUARD)
         image = result / 'unixnu.img'
         header = manifest(total, rows)
         with image.open('xb') as out:
@@ -243,26 +324,12 @@ def build(args):
                     shutil.copyfileobj(source, out, 4 * MIB)
                 require(out.tell() == row['offset'] + row['size'], 'input size changed')
             out.truncate(total)
-            if data_bytes:
-                # The writable window is the tail of the partition. It stays
-                # outside the signed manifest because every boot writes to it.
-                out.seek(capacity - data_bytes)
-                with args.data.open('rb') as source:
-                    shutil.copyfileobj(source, out, 4 * MIB)
-                require(out.tell() == capacity, 'the Data container did not fill its window')
-                out.truncate(capacity)
-        digest = verify_image(image, total, rows, capacity if data_bytes else 0)
-        data_digest = verify_data(image, total, capacity - data_bytes, data_bytes) if data_bytes else None
+        # Root updates must never include the live Data container or the historical overlay.
+        digest = verify_image(image, total, rows)
         report = dict(profile=PROFILE, target_partition='unixnu', partition_bytes=capacity,
-                      image_bytes=capacity, manifest_bytes=total,
+                      image_bytes=total, manifest_bytes=total, data=data,
                       image_sha256=digest, manifest_sha256=hashlib.sha256(header).hexdigest(),
                       windows=rows[:2], objects=rows[2:], volumes=volumes, hardware_tested=False)
-        if data_bytes:
-            report['data'] = dict(name=DATA, offset=capacity - data_bytes, size=data_bytes,
-                                  sha256=data_digest, writable=True, manifested=False,
-                                  first_lba=115613440 + (capacity - data_bytes) // 4096,
-                                  last_lba=124002047,
-                                  userland=userland)
         (result / 'unixnu.json').write_text(json.dumps(report, indent=2) + '\n')
         (bundle / 'unixnu.json').write_bytes((result / 'unixnu.json').read_bytes())
         result.rename(target)
@@ -274,7 +341,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('os', 'systemos', 'kit', 'library', 'output'):
         parser.add_argument('--' + option, required=True, type=Path)
-    parser.add_argument('--data', type=Path, help='APFS Data container built at the window size')
+    parser.add_argument('--data', type=Path, help='validate a separate 4 GiB raw Data staging copy only')
     parser.add_argument('--userland-report', type=Path,
                         help='JSON emitted with the Data container wallpaper/preferences checks')
     build(parser.parse_args())

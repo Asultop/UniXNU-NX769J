@@ -501,7 +501,54 @@ static void handoff() {
     assert(changed.owner.recheck(changed.gen) == Result::Stale);
 }
 
+static void glinkLease() {
+    Live m;
+    GlinkAdapter link;
+    struct Lease { Live &edge; GlinkAdapter &adapter; } lease{m, link};
+    GlinkAdapter::Owner owner{
+        m.mem, sizeof(m.mem), &lease,
+        [](void *ctx, uint64_t gen) {
+            auto &l = *static_cast<Lease *>(ctx);
+            return l.edge.owner.checkGlink(gen, !l.adapter.bound());
+        },
+        [](void *ctx, uint32_t client, uint32_t signal) {
+            return MappedEdge::ring(&static_cast<Lease *>(ctx)->edge, client, signal);
+        }
+    };
+    m.prepare();
+    const auto locks = m.enters;
+    assert(!link.bind(m.gen, owner) && m.enters == locks && !m.kicks);
+    m.authenticated = true;
+    assert(m.owner.begin(m.gen, AdspBoot::Accepted));
+    assert(!link.bind(m.gen, owner)); // No item 443 yet.
+    m.addPeer();
+    assert(!link.bind(m.gen + 1, owner));
+    assert(link.bind(m.gen, owner) && !m.kicks);
+    assert(m.owner.recheck(m.gen) == Result::Stale);
+    Battmgr::Result event{};
+    using Step = GlinkAdapter::Step;
+    auto poll = [&]() { return link.service({m.gen, m.ms++}, event); };
+    assert(poll() == Step::Idle && !m.kicks);
+    m.in[9] = Smp2p::Ready;
+    assert(poll() == Step::Idle && !m.kicks); // Late item 480.
+    m.addRx();
+    assert(poll() == Step::Progress && m.kicks == 1 && m.d[1] == 8);
+    assert(m.owner.lifecycle().ready && m.owner.checkGlink(m.gen, false));
+    m.authenticated = false;
+    assert(poll() == Step::Reconnect && !link.bound() && m.kicks == 1);
+    m.authenticated = true;
+    assert(!link.bind(m.gen, owner) && !m.owner.checkGlink(m.gen, false));
+    Live inherited;
+    inherited.prepare();
+    inherited.authenticated = true;
+    inherited.addPeer();
+    inherited.in[9] = Smp2p::Ready;
+    assert(inherited.owner.begin(inherited.gen, AdspBoot::Accepted));
+    assert(!inherited.owner.checkGlink(inherited.gen, true));
+}
+
 int main() {
+    glinkLease();
     transfer();
     handoff();
     publication();

@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import os
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +18,8 @@ HEADER = ROOT / "package" / "camera" / "Nx769jCameraTables.h"
 SOURCE = ROOT / "package" / "camera" / "PadCamera.cpp"
 CAMERA_DIR = Path(os.environ.get("NX769J_CAMERA_DIR", r"D:\UniXNU-NX769J\camera-analysis\vendor-camera\camera"))
 DTBO = Path(os.environ.get("NX769J_DTBO", r"D:\FastBOOT\NX769J\Official\9008\dtbo.img"))
+ANDROID = ROOT / "out" / "ios27" / "android-live-20261215"
+LIVE_DTB = Path(os.environ.get("NX769J_CAMERA_LIVE_DTB", ANDROID / "android.dtb"))
 
 spec = importlib.util.spec_from_file_location("nx769j_camera", MODULE)
 camera = importlib.util.module_from_spec(spec)
@@ -24,8 +28,95 @@ assert spec.loader is not None
 spec.loader.exec_module(camera)
 
 
+class RuntimeTests(unittest.TestCase):
+    def test_compile_recipe_redirects_all_outputs(self):
+        spec = importlib.util.spec_from_file_location("camera_build", ROOT / "scripts/build-nx769j-camera.py")
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        recipe = {"file": "old.cpp", "arguments": [
+            "clang", "-xc++", "old.cpp", "-c", "-o", "old.o", "--target=arm64e-apple-ios27.0",
+            "-MD", "-MP", "-MF", "old.d", "-MJold.json", "-MQ", "old.o",
+            "--serialize-diagnostics", "old.dia", "-Wno-missing-designated-field-initializers",
+        ]}
+        cmd = builder.compile_command(recipe, SOURCE, Path("new.o"), [])
+        self.assertEqual(cmd[cmd.index("-o") + 1], "new.o")
+        self.assertIn(str(SOURCE), cmd)
+        self.assertIn("--target=arm64e-apple-ios27.0", cmd)
+        self.assertIn("-Wno-missing-designated-field-initializers", cmd)
+        self.assertFalse(any("old." in arg or arg.startswith("-M") for arg in cmd))
+
+    def test_sensor_cci(self):
+        compiler = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        self.assertTrue(compiler, "camera runtime tests need a C++17 compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / ("sensor.exe" if os.name == "nt" else "sensor")
+            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            str(SOURCE.parent / "tests" / "SensorCci.cpp"), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(LIVE_DTB.is_file(), "captured NX769J Android FDT unavailable")
+    def test_live_fdt_routes(self):
+        sys.path.insert(0, str(MODULE.parent))
+        import fdt
+        nodes = dict(fdt.walk(LIVE_DTB.read_bytes()))
+        providers = {v["phandle"]: path for path, v in nodes.items() if "phandle" in v}
+        for slot, cci, master, phy, clk, pins in (
+            (0, "cci0@ac15000", 1, 2, 100, (102, 3, 110, 111)),
+            (1, "cci1@ac16000", 0, 3, 104, (104, 7, 97, 99)),
+        ):
+            node = nodes[f"/soc/qcom,{cci}/qcom,cam-sensor{slot}"]
+            self.assertIn(node["status"].rstrip(b"\0"), (b"ok", b"okay"))
+            self.assertEqual(camera._u32s(node["cci-master"]), (master,))
+            self.assertEqual(camera._u32s(node["csiphy-sd-index"]), (phy,))
+            self.assertEqual(camera._u32s(node["clocks"])[1], clk)
+            self.assertEqual(camera._u32s(node["gpios"])[1::3], pins)
+            self.assertEqual(camera._u32s(node["clock-rates"]), (24000000 if slot else 19200000,))
+            self.assertEqual(camera._u32s(node["gpio-reset"]), (1,))
+            self.assertEqual(camera._u32s(node["gpio-custom1"]), (2,))
+            self.assertEqual(camera._u32s(node["gpio-standby"]), (3,))
+            self.assertIn("regulator-ldom5/", providers[node["cam_vio-supply"]])
+            self.assertNotIn("cam_vaf-supply", node)
+            self.assertNotIn("cam_v_custom1-supply", node)
+            if not slot:
+                self.assertIn("regulator-ldom1/", providers[node["cam_vdig-supply"]])
+            voltage = (1800000, 0) if slot else (1800000, 1104000, 0)
+            for bound in ("min", "max"):
+                self.assertEqual(camera._u32s(node[f"rgltr-{bound}-voltage"]), voltage)
+
+    @unittest.skipUnless((ANDROID / "peripherals.txt").is_file(), "captured camera inventory unavailable")
+    def test_live_module_names(self):
+        names = (ANDROID / "peripherals.txt").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(set(camera.KNOWN_MODULES.values()).issubset(names))
+
+
 @unittest.skipUnless(CAMERA_DIR.is_dir(), "NX769J camera module directory is unavailable")
 class CameraTests(unittest.TestCase):
+    def test_stock_probe_and_program(self):
+        modules = camera._load_modules(CAMERA_DIR)
+        for key, sid, register, chip, init, mode, on, width in (
+            ("s5kgn5sp03", 0x2D, 0, 0x08E5, 1213, 772, 0x103, 2),
+            ("ov16a1q", 0x36, 0x300B, 0x1641, 554, 650, 1, 1),
+        ):
+            program = camera.sensor_program(modules[key], key)
+            self.assertEqual((program.sid7, program.id_register, program.chip_id), (sid, register, chip))
+            self.assertEqual((len(program.init), len(program.mode)), (init, mode))
+            self.assertEqual(program.stream_on, (camera.RegisterWrite(0x100, on, 0, width),))
+            self.assertEqual(program.stream_off, (camera.RegisterWrite(0x100, 0, 0, width),))
+
+    def test_reject_alternate_id_and_damaged_program(self):
+        modules = camera._load_modules(CAMERA_DIR)
+        with self.assertRaises(camera.CameraFormatError):
+            camera.sensor_program(modules["ov16e1q"], "ov16a1q")
+        module = modules["ov16a1q"]
+        original = module.data
+        offset = module.pool + module.named("sensorDriverData")["offset"]
+        for index, value in ((15, 0x1645), (23, 0), (104, 2), (105, 0), (121, 0)):
+            data = bytearray(original)
+            struct.pack_into("<I", data, offset + 4 * index, value)
+            module.data = bytes(data)
+            with self.assertRaises(camera.CameraFormatError):
+                camera.sensor_program(module, "ov16a1q")
+
     def test_inventory_contract(self):
         result = camera.inventory(CAMERA_DIR, None)
         self.assertEqual(
@@ -95,7 +186,8 @@ class CameraTests(unittest.TestCase):
         )
         for token in required:
             self.assertIn(token, source)
-        for stale in ("SC1320CS", "SC820CS", "0x36u", "0x3107u", "else if (rear) csiphyStart3LaneCphy"):
+        for stale in ("SC1320CS", "SC820CS", "cciForSid", "0x3107u", "applySmartSensAe",
+                      "ldob4", "ldob16", "ldog2", "else if (rear) csiphyStart3LaneCphy"):
             self.assertNotIn(stale, source)
 
 

@@ -8,6 +8,7 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import nx769j_bluetooth as bt
@@ -24,6 +25,26 @@ def tag(key, size):
 
 
 class BluetoothFirmware(unittest.TestCase):
+    def test_publish_retries_transient_lock_only(self):
+        root, output = Mock(), Mock()
+        output.exists.return_value = output.is_symlink.return_value = False
+        busy = PermissionError()
+        busy.winerror = 5
+        root.rename.side_effect = [busy, None]
+        with patch.object(bt.time, 'sleep') as sleep:
+            bt.publish_stage(root, output)
+            sleep.assert_called_once()
+            root.rename.side_effect = [busy]
+            output.exists.side_effect = [False, True]
+            with self.assertRaises(FileExistsError):
+                bt.publish_stage(root, output)
+            self.assertEqual(root.rename.call_count, 3)
+            output.exists.side_effect = None
+            root.rename.side_effect = PermissionError()
+            with self.assertRaises(PermissionError):
+                bt.publish_stage(root, output)
+            self.assertEqual(root.rename.call_count, 4)
+
     def test_request(self):
         for suffix, expected in [('0204', '204'), ('0205', '205'), ('104', '104'), ('0c', '0c')]:
             self.assertEqual(bt.request_name('hmtnv20.b' + suffix), 'qca/hmtnv20.b' + expected)

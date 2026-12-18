@@ -693,14 +693,20 @@ or select a new menu entry.
 | `dtbo_a` | `b4d88ffc5ee95a8d2d77e25f19f0423f0d1d0b94249c318bda360b99fddcb984` | HyperOS4 `dtbo.img` |
 | `recovery_a` | `b67a8acaa3da3255c9877fc64bbf680de0a9c7e32cd40f9c26b9097053b3ad1f` | `NX769J-recovery-menu.img` and the 11 December readback |
 
-**Slot A recovery contains the [dedicated UniXNU menu](UEFI-FIRMWARE.md#android-entry-from-dedicated-recovery).**
-Its v4 header declares a 1,478,479-byte kernel field and a 67,108,896-byte
-ramdisk. Both local TWRP images have zero kernel size. The pre-menu backup
-`out/menu-hardware-20261211-175320/backup/recovery_a.img` still matches
-`twrp/recovery.img` at
+### Later dedicated recovery image
+
+The 18 December readback from the `e31ca823` installation matched
+`D:\FastBOOT\NX769J\twrp\TWRPNX769J.img` at SHA-256
+`cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b`.
+This 100 MiB v4 recovery image has a zero-length kernel and a 48,973,166-byte
+legacy LZ4 ramdisk with CRC32 `0x209f0dd8`. The normal menu and Tango kernel
+reside in `boot_a`. The table above describes the earlier Android survey.
+See [recovery dispatch](UEFI-FIRMWARE.md) for the two boot contexts.
+
+The older backup at
+`out/menu-hardware-20261211-175320/backup/recovery_a.img` matches
+`twrp/recovery.img` at SHA-256
 `75b30836a9d16a105e7648f9f4e8ff39c822a6b83ebd7b0a4fa0a2b615c6361a`.
-That backup describes the previous recovery only. The zero-kernel recovery
-path also depends on the kernel supplied through the normal boot chain.
 
 The two local TWRP ramdisks were inspected as LZ4-compressed `newc` archives.
 The backup had no regular `.ko` files. The separate `twrp/TWRPNX769J.img`

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Generate NX769J WCN7850 board inputs from the pinned stock device tree.
 
-The output is a deterministic C include and JSON report for the active
-Ath12kWifi platform adapter. The script reads hardware descriptions only and
-never accesses a controller.
+Generate a C++ include and JSON report for the Ath12kWifi board adapter.
+Optional local firmware inputs are verified against a separate hash manifest.
 """
 from __future__ import annotations
 
@@ -12,7 +11,6 @@ import hashlib
 import json
 from pathlib import Path
 import struct
-import sys
 
 if __package__:
     from . import nx769j_stock_fdt as stock_fdt
@@ -22,6 +20,10 @@ else:
     import nx769j_wifi as wifi
 
 ROOT = Path(__file__).resolve().parents[1]
+ENDPOINT = wifi.RC + '/pcie0_rp/cnss_pci0'
+GROUP = ENDPOINT + '/cnss_pci_iommu_group0'
+POOL = '/reserved-memory/cnss_wlan_region'
+PHY_SHA256 = '7ff246bb390fef36e9da6f971902e0f336350f9281be7e7efc9d3071435cd4c4'
 
 
 def u32s(value: bytes) -> list[int]:
@@ -41,28 +43,59 @@ def gpio(node: dict, name: str) -> int:
     return cells[1]
 
 
+def transport(nodes: dict) -> dict:
+    """Match the Android PCI aperture, CNSS DMA group and both RID maps."""
+    wifi.check_radio(nodes)
+    providers = stock_fdt.handles(nodes)
+    for path in (wifi.RC + '/pcie0_rp', ENDPOINT, GROUP, POOL):
+        require(path in nodes and nodes[path].get('status', b'okay\0') in (b'okay\0', b'ok\0'),
+                'Missing or disabled ' + path)
+    for key, path in (('qcom,iommu-group', GROUP), ('memory-region', POOL)):
+        require(providers.get(nodes[ENDPOINT].get(key)) == path, 'Wrong CNSS ' + key)
+    rc, group = nodes[wifi.RC], nodes[GROUP]
+    require(u32s(rc['#address-cells']) == [3] and u32s(rc['#size-cells']) == [2],
+            'Unexpected PCI address format')
+    ranges = u32s(rc['ranges'])
+    require(ranges == [0x01000000, 0, 0x60200000, 0x60200000, 0, 0x100000,
+                       0x02000000, 0, 0x60300000, 0x60300000, 0, 0x3d00000],
+            'Unexpected PCIe0 outbound ranges')
+    dma = u32s(group['qcom,iommu-dma-addr-pool'])
+    geometry = u32s(group['qcom,iommu-geometry'])
+    msi = u32s(group['qcom,iommu-msi-size'])
+    require(dma == [0xa0000000, 0x10000000] and geometry == [dma[0], 0x10010000] and
+            msi == [4096] and group.get('qcom,iommu-pagetable') == b'coherent\0',
+            'Unexpected CNSS IOVA geometry')
+    rid, _, sid, _ = u32s(rc['iommu-map'])[4:]
+    return dict(rid=rid, sid=sid, its_device=u32s(rc['msi-map'])[6],
+                memory_base=ranges[9], memory_bytes=ranges[11], dma_base=dma[0],
+                dma_bytes=dma[1], geometry_bytes=geometry[1], msi_bytes=msi[0])
+
+
+def firmware(manifest: Path) -> dict:
+    """Read pinned files next to the local manifest. Never follow manifest paths."""
+    pins = json.loads(manifest.read_text(encoding='utf8'))
+    names = ('amss.bin', 'm3.bin', 'board.bin', 'regdb.bin')
+    require(isinstance(pins, dict) and set(pins) == set(names), 'Unexpected WCN7850 firmware set')
+    report = {}
+    for name in names:
+        path = manifest.parent / name
+        require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 32 << 20,
+                'Invalid WCN7850 firmware file ' + name)
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        require(digest == pins[name], 'SHA-256 mismatch for ' + name)
+        report[name] = dict(bytes=len(data), sha256=digest)
+    return report
+
+
 def build(dtb: Path) -> tuple[dict, str]:
     blob = dtb.read_bytes()
     nodes = stock_fdt.tree(blob)
-    providers = stock_fdt.handles(nodes)
+    route = transport(nodes)
     radio = nodes[wifi.RADIO]
     pcie = nodes[wifi.RC]
-    expected_ids = u32s(radio['supported-ids'])
-    require(expected_ids == [0x1107], 'NX769J Wi-Fi PCI ID changed')
-    require(u32s(radio['qcom,wlan-rc-num']) == [0], 'NX769J Wi-Fi must use PCIe0')
-
-    rails = []
-    for key, microvolts, supply, _ in wifi.RAILS:
-        reference = radio[supply + '-supply']
-        provider_path = providers.get(reference, '')
-        require(len(reference) == 4 and '/rpmh-regulator-' in provider_path,
-                f'unresolved supply {supply}')
-        provider = nodes[provider_path.rsplit('/', 1)[0]]
-        resource = provider['qcom,resource-name'].rstrip(b'\0').decode('ascii')
-        low, high, *_ = u32s(radio['qcom,' + supply + '-config'])
-        require(low == high == microvolts, f'wrong {supply} voltage')
-        require(resource == key, f'wrong {supply} command-database key')
-        rails.append({'supply': supply, 'resource': resource, 'microvolts': microvolts})
+    # check_radio already resolved and checked each supply and its shared consumers.
+    rails = [dict(supply=name, resource=key, microvolts=uv) for key, uv, name, _ in wifi.RAILS]
 
     pins = {
         'wlan_en': gpio(radio, 'wlan-en-gpio'),
@@ -77,7 +110,8 @@ def build(dtb: Path) -> tuple[dict, str]:
                      'perst': 94, 'clkreq': 95, 'wake': 96}, 'NX769J radio pins changed')
     raw = pcie['qcom,phy-sequence']
     cells = u32s(raw)
-    require(len(cells) % 3 == 0, 'PCIe PHY sequence must contain offset/value/delay triples')
+    require(len(cells) == 114 * 3 and hashlib.sha256(raw).hexdigest() == PHY_SHA256,
+            'Unexpected NX769J PCIe0 PHY sequence')
     sequence = [tuple(cells[index:index + 3]) for index in range(0, len(cells), 3)]
     require(all(offset % 4 == 0 and offset < 0x2000 and delay <= 1000
                 for offset, _, delay in sequence), 'invalid PCIe PHY sequence')
@@ -89,6 +123,8 @@ def build(dtb: Path) -> tuple[dict, str]:
         'chip': 'WCN7850',
         'pci_id': '17cb:1107',
         'rc': 0,
+        'transport': route,
+        'phy_sha256': PHY_SHA256,
         'rails': rails,
         'pins': pins,
         'phy_sequence': [list(item) for item in sequence],
@@ -100,17 +136,21 @@ def build(dtb: Path) -> tuple[dict, str]:
     lines.append('static constexpr Nx769jWifiPhyWord nx769jWifiPhySequence[] = {')
     lines += [f'    {{0x{offset:x}, 0x{value:x}, {delay}}},' for offset, value, delay in sequence]
     lines.append('};')
+    lines += [f'static constexpr uint32_t {key} = 0x{value:x};' for key, value in route.items()]
     return report, '\n'.join(lines) + '\n'
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dtb', type=Path)
+    parser.add_argument('--firmware-manifest', type=Path)
     parser.add_argument('--output', type=Path, default=ROOT / 'out/nx769j-wifi')
     args = parser.parse_args()
     if args.output.exists():
         parser.error('--output must name a new directory')
     report, header = build(args.dtb)
+    if args.firmware_manifest:
+        report['firmware'] = firmware(args.firmware_manifest)
     args.output.mkdir(parents=True)
     (args.output / 'board-inputs.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n', encoding='utf8')
     (args.output / 'Nx769jWifiProfile.inc').write_text(header, encoding='utf8')

@@ -86,25 +86,26 @@ using Q6 = Smp2pBoot<AopBus>;
 constexpr uint64_t Generation = 1;
 Q6 *binding;
 
-/* One qualified PMIC GLINK GET cycle for AppleSmartBattery. The underlying
- * AP endpoint remains the single Smp2pBoot owner; this adapter only consumes
- * its authenticated, empty FIFO after the owner has published item 429. */
+/* Only the launch owner may bind the low slave baseline. Publish the
+ * initialized adapter to the battery worker once and retire it on loss.
+ * The worker must never read the cold survey or proxy's binding pointer. */
 static GlinkAdapter batteryLink;
-static bool batteryBound;
+static unsigned batteryActive;
 static bool batteryRefresh;
 static unsigned batteryPolls, batterySamples, batteryRejects;
 
 static bool
-batteryOwns(void *, uint64_t generation)
+batteryOwns(void *context, uint64_t generation)
 {
-    return generation == Generation && binding != nullptr &&
-        binding->recheck(Generation) == Q6::Result::Ok;
+    auto *owner = static_cast<Q6 *>(context);
+    return owner && generation == Generation &&
+        owner->checkGlink(generation, !batteryLink.bound());
 }
 
 static bool
 batteryDoorbell(void *, uint32_t client, uint32_t signal)
 {
-    if (client != 3 || signal != 0 || binding == nullptr || bus.ipcc == nullptr) return false;
+    if (client != 3 || signal != 0 || !batteryLink.bound() || bus.ipcc == nullptr) return false;
     bus.ring((client << 16) | signal);
     return true;
 }
@@ -112,8 +113,8 @@ batteryDoorbell(void *, uint32_t client, uint32_t signal)
 static void
 batteryReset(const char *reason)
 {
-    if (batteryBound) batteryLink.disconnect(Generation);
-    batteryBound = false;
+    batteryLink.disconnect(Generation);
+    __atomic_store_n(&batteryActive, 0u, __ATOMIC_RELEASE);
     batteryRefresh = false;
     if (reason != nullptr)
         printf("NX769J BATT adsp reset reason=%s polls=%u samples=%u rejects=%u\n",
@@ -123,14 +124,12 @@ batteryReset(const char *reason)
 static bool
 batteryTryBind()
 {
-    if (batteryBound) return true;
     if (binding == nullptr || base == nullptr) return false;
-    GlinkAdapter::Owner owner{base, SmemSize, nullptr, batteryOwns, batteryDoorbell};
+    GlinkAdapter::Owner owner{base, SmemSize, binding, batteryOwns, batteryDoorbell};
     if (!batteryLink.bind(Generation, owner)) {
         ++batteryRejects;
         return false;
     }
-    batteryBound = true;
     batteryRefresh = false;
     printf("NX769J BATT adsp start gen=%llu\n", (unsigned long long) Generation);
     return true;
@@ -141,9 +140,9 @@ nx769j_adsp_battery_sample(void *state, unsigned size, uint64_t nowMs)
 {
     using namespace nx769j_power;
     auto *out = static_cast<nx769j_battery_state *>(state);
-    if (out == nullptr || size != sizeof(*out) || binding == nullptr || base == nullptr)
+    if (out == nullptr || size != sizeof(*out) ||
+        !__atomic_load_n(&batteryActive, __ATOMIC_ACQUIRE))
         return false;
-    if (!batteryTryBind()) return false;
     if (batteryRefresh && !batteryLink.refresh(Generation)) {
         batteryReset("refresh");
         return false;
@@ -259,8 +258,12 @@ extern "C" unsigned nx769j_adsp_pair_verified(const nx769j_power::FirmwarePair *
         // A grant racing the deadline still transfers cleanup responsibility.
         if (mach_absolute_time() < deadline) proxyPass();
         else printf("NX769J ADSP grant expired=1\n");
-        if (binding) binding->disconnect(Generation);
+        // Only a PAS-authenticated begin() and a live Service grant can
+        // transfer this generation. The survey-only proxy has neither.
+        const bool transferred = batteryTryBind();
+        if (!transferred && binding) binding->disconnect(Generation);
         binding = nullptr;
+        if (transferred) __atomic_store_n(&batteryActive, 1u, __ATOMIC_RELEASE);
     }
     return 0;
 }
@@ -358,13 +361,7 @@ extern "C" void nx769j_adsp_survey(void) {
         const auto rcMaster = owner.prepare(Generation, {nullptr, preStart, nowMs,
             [](void *, unsigned ms) { IOSleep(ms); }, nullptr});
         published = rcMaster == Q6::Result::Ok && owner.notified;
-        if (published) {
-            binding = &owner;
-            // Bind before the peer can raise Ready. The adapter refuses an
-            // inherited ready edge by design, so waiting for the battery worker
-            // would turn a successful publication into a permanent reject.
-            batteryTryBind();
-        }
+        if (published) binding = &owner;
         printf("NX769J ADSP master rc=%u lock=%x,%x,%x bell=%u expected=0x%x\n",
                unsigned(rcMaster), owner.before, owner.claim, owner.after, unsigned(owner.notified), owner.Offset);
         return;

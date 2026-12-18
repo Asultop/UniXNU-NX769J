@@ -317,9 +317,11 @@ def main():
         feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8650-common-*'))
         soc = next((path for path in feeds if subprocess.check_output(
             ['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip() == feed_pin), None)
-    if soc is None or subprocess.check_output(
-            ['git', '-C', soc, 'rev-parse', 'HEAD'], text=True).strip() != feed_pin:
-        raise SystemExit(f'Missing UniXNU-sm8650-common source at {feed_pin}')
+    found = None
+    if soc is not None:
+        found = subprocess.check_output(['git', '-C', soc, 'rev-parse', 'HEAD'], text=True).strip()
+    if found != feed_pin:
+        raise SystemExit(f'Missing UniXNU-sm8650-common source at {feed_pin}; found {found} in {soc}')
     platform = soc / 'kits/Sm8650Platform'
     kits = UNIXNU / 'kits'
     adreno = OUT / 'adreno740'

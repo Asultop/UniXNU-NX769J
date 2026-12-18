@@ -23,7 +23,7 @@ out/DpuQualify
 ```
 
 `python3 scripts/test_nx769j_dpu_qualify.py -v` runs the same fixture and checks
-the opt-in boot wiring.
+the boot handoff checks.
 
 No device or XNU is needed. The fixture uses the shared `Sm8650Mdss.h` register
 catalogue and prints one line per case:
@@ -118,8 +118,8 @@ reports the branch gated, bit 2 must also be set. The core check requires the
 
 ## Boot probe
 
-`DpuQualifyProbe.cpp` maps GCC, DISP_CC, MDSS and DSI0 and runs the gate only
-with `nx769j-dpu=1`. The gate checks the two power words before MDSS, so a
+`DpuQualifyProbe.cpp` maps GCC, DISP_CC, MDSS and DSI0 and runs the gate after
+GOP validation. A diagnostic build can disable it with `nx769j-dpu=0`. The gate checks the two power words before MDSS, so a
 powered-down display does not produce a blind MDSS read. The probe waits 50 ms
 between the two frame-count samples and writes no hardware register.
 
@@ -182,8 +182,10 @@ expected frame delta and visible output.
 
 ## Not covered
 
-The boot buffer mapping identity (912-913), the SMMU stage-1 tables, DSI PHY
-bring-up and backlight. The refresh unit owns the DSI command-DMA packet path
-for these switch arrays, but the physical panel response and every MDSS branch
-clock remain device evidence. The power gate proves only that the display bus
+The qualifier does not bring up the DSI PHY or control the backlight.
+The refresh unit owns the DSI command-DMA packet path for these switch arrays.
+`Nx769jDpuSmmu.{h,cpp}` plans and can install a display-owned stage-1 table for
+the inherited `0x1c00` stream, but its live SMMU ownership, translation and
+fault behavior remain device evidence. The physical panel response and every
+MDSS branch clock also remain device evidence. The power gate proves only that the display bus
 and core domain were live at sample time.

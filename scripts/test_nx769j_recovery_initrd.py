@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -15,11 +16,17 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "firmware/Platforms/ZTE/nx769jPkg/Drivers/Nx769jRecoveryFatDxe/RecoveryInitrd.h"
+TWRP_NAME = "TWRPNX769J.img"
+TWRP_SHA256 = "cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b"
+TWRP_SIZE = 100 << 20
+TWRP_BYTES = 48_973_166
+TWRP_CRC = 0x209F0DD8
 TWRP_IMAGE_CANDIDATES = (
     Path(os.environ.get("NX769J_TWRP_IMAGE", "")),
     Path(r"D:\FastBOOT\NX769J\twrp\TWRPNX769J.img"),
     ROOT / "out/ufs-r20/twrp/TWRPNX769J.img",
 )
+WRONG_RECOVERY = ROOT / "out/twrp-a15-20260101/recovery.img"
 TWRP_CPIO_CANDIDATES = (
     ROOT / "out/ufs-r20/twrp/nx/original.cpio",
     ROOT / "out/twrp-original.cpio",
@@ -35,6 +42,19 @@ def first_existing(paths):
         if path and path.is_file():
             return path
     return None
+
+
+def first_twrp_image():
+    image = first_existing(TWRP_IMAGE_CANDIDATES)
+    if image is None:
+        return None
+    if image.name != TWRP_NAME:
+        raise AssertionError(f"TWRP image must be named {TWRP_NAME}: {image}")
+    if image.stat().st_size != TWRP_SIZE:
+        raise AssertionError(f"wrong TWRP image size: {image.stat().st_size}")
+    if hashlib.sha256(image.read_bytes()).hexdigest() != TWRP_SHA256:
+        raise AssertionError(f"wrong TWRP image bytes: {image}")
+    return image
 
 
 def parse_header_number(text: str, name: str) -> int:
@@ -53,6 +73,7 @@ def parse_android_header(blob: bytes) -> dict[str, int]:
         "ramdisk": ramdisk,
         "os_version": os_version,
         "header_size": header_size,
+        "header_version": struct.unpack_from("<I", blob, 40)[0],
     }
 
 
@@ -151,23 +172,48 @@ class RecoveryInitrdTests(unittest.TestCase):
         self.assertEqual(parse_header_number(text, "NX_TWRP_CRC"), 0x209F0DD8)
         self.assertIn("Limit = Bytes - NX_TWRP_BYTES", text)
         self.assertIn("Bytes > 80U * 1024 * 1024", text)
+        self.assertIn("TWRPNX769J.img", text)
+        self.assertIn("NxAndroidReason", text)
         self.assertEqual(text.count("NX_RECOVERY_BOOT_GUID"), 0)
 
     def test_real_android_image_and_legacy_stream(self):
-        image = first_existing(TWRP_IMAGE_CANDIDATES)
+        image = first_twrp_image()
         if image is None:
             self.skipTest("NX769J TWRP image is not available")
         blob = image.read_bytes()
         header = parse_android_header(blob)
         self.assertEqual(header["kernel"], 0)
+        self.assertEqual(header["header_version"], 4)
         self.assertEqual(header["header_size"], 1584)
-        self.assertEqual(header["ramdisk"], 48_973_166)
+        self.assertEqual(header["ramdisk"], TWRP_BYTES)
         ramdisk = blob[4096:4096 + header["ramdisk"]]
         self.assertEqual(ramdisk[:4], LZ4_MAGIC)
-        self.assertEqual(zlib.crc32(ramdisk) & 0xFFFFFFFF, 0x209F0DD8)
+        self.assertEqual(zlib.crc32(ramdisk) & 0xFFFFFFFF, TWRP_CRC)
         blocks = list(iter_legacy_lz4_blocks(ramdisk))
         self.assertGreaterEqual(len(blocks), 15)
         self.assertTrue(all(len(block) > 0 for _, block in blocks))
+
+    def test_custom_recovery_menu_cannot_pose_as_twrp(self):
+        builder = runpy.run_path(str(ROOT / "scripts/build-recovery-menu-image.py"))
+        check = builder["check_output_name"]
+        with self.assertRaises(ValueError):
+            check(Path(TWRP_NAME))
+        with self.assertRaises(ValueError):
+            check(Path("recovery.img"))
+        check(Path("NX769J-recovery-menu.img"))
+        source = (ROOT / "scripts/build-recovery-menu-image.py").read_text(encoding="utf-8")
+        self.assertIn("This is not TWRPNX769J.img", source)
+        self.assertIn("NX769J-recovery-menu.img", source)
+
+    def test_other_recovery_image_is_not_the_target(self):
+        if not WRONG_RECOVERY.is_file():
+            self.skipTest("alternate recovery image is not available")
+        blob = WRONG_RECOVERY.read_bytes()
+        header = parse_android_header(blob)
+        self.assertNotEqual(hashlib.sha256(blob).hexdigest(), TWRP_SHA256)
+        self.assertNotEqual(header["ramdisk"], TWRP_BYTES)
+        self.assertNotEqual(zlib.crc32(blob[4096:4096 + header["ramdisk"]]) & 0xFFFFFFFF,
+                            TWRP_CRC)
 
     def test_twrp_cpio_module_layout(self):
         cpio_path = first_existing(TWRP_CPIO_CANDIDATES)
@@ -280,7 +326,9 @@ int main(int argc, char **argv) {
     stream[13] = 2; stream[14] = 0x21; stream[15] = 0x4c; stream[16] = 0x18;
     service.CalculateCrc32 = fake_crc;
     service.Stall = stall;
-    assert(NxRecoveryPresent(stream + 7, NX_TWRP_BYTES));
+    assert(NxRecoveryPresent(stream + 13, NX_TWRP_BYTES));
+    assert(!NxRecoveryPresent(stream + 7, NX_TWRP_BYTES));
+    assert(NxRecoveryPresent(stream, NX_TWRP_BYTES + 16));
     assert(!NxRecoveryPresent(stream, NX_TWRP_BYTES - 1));
     assert(!NxRecoveryPresent(stream, 81U * 1024U * 1024U));
     free(stream);
@@ -298,13 +346,21 @@ int main(int argc, char **argv) {
   ack = 1;
   assert(NxRecoveryReason(core, cfg, rd, wr));
   assert(wr[1028] == 3 && rd[14] == 3);
+  wr[1026] = 0;
+  assert(NxAndroidReason(core, cfg, rd, wr));
+  assert(wr[1028] == 1 && rd[14] == 1);
   wr[1026] = 0; rd[14] = 0;
   assert(NxRecoveryReason(core, cfg, rd, wr));
   assert(wr[1028] == 2 && rd[14] == 2);
+  wr[1026] = 0;
+  assert(NxAndroidReason(core, cfg, rd, wr));
+  assert(wr[1028] == 0 && rd[14] == 0);
+  rd[14] = 6;
+  assert(!NxAndroidReason(core, cfg, rd, wr));
   return 0;
 }
 '''
-        image = first_existing(TWRP_IMAGE_CANDIDATES)
+        image = first_twrp_image()
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             source_path = work / "recovery-fixture.c"
@@ -316,11 +372,10 @@ int main(int argc, char **argv) {
                            capture_output=True, text=True)
             if compiled.returncode:
                 self.fail(compiled.stderr)
+            subprocess.run([str(binary_path)], check=True,
+                           capture_output=True, text=True, timeout=15)
             if image is not None:
                 subprocess.run([str(binary_path), str(image)], check=True,
-                               capture_output=True, text=True, timeout=15)
-            else:
-                subprocess.run([str(binary_path)], check=True,
                                capture_output=True, text=True, timeout=15)
 
 

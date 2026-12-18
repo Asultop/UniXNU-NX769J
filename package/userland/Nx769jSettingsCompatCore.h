@@ -19,6 +19,17 @@ static inline uint64_t Nx769jSaturatingAddU64(uint64_t Left, uint64_t Right) {
   return UINT64_MAX - Left < Right ? UINT64_MAX : Left + Right;
 }
 
+static inline bool Nx769jVolumeBytes(uint64_t Blocks, uint64_t Available, uint64_t BlockSize,
+                                     uint64_t *Total, uint64_t *Free) {
+  if (!Total || !Free || !Blocks || !BlockSize || Blocks > INT64_MAX / BlockSize ||
+      Available > Blocks) {
+    return false;
+  }
+  *Total = Blocks * BlockSize;
+  *Free = Available * BlockSize;
+  return true;
+}
+
 // Combine the root and writable-volume statfs results without underflow. APFS
 // may report overlapping containers, so callers must still treat the result as
 // a UI fallback rather than a physical device partition map.

@@ -5,6 +5,8 @@ records first; treat the older files as provenance, not as current status.
 
 ## Current status and hardware evidence
 
+- [NX769J-R24.md](NX769J-R24.md) separates the R24 build from the last installed image.
+
 - [STATUS-NX769J.md](STATUS-NX769J.md) is the generated objective summary.
 - [NATIVEMETAL-IOS27-USERLAND.md](NATIVEMETAL-IOS27-USERLAND.md) is the
   authoritative NativeMetal user-space and device-run record through run 17.

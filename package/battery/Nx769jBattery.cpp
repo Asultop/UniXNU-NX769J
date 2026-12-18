@@ -629,29 +629,6 @@ Nx769jBatteryStart(void)
 	return battery != NULL;
 }
 
-/* "NX769J BATT pub <percent> <millivolts> <milliamps> <external> <status>" on the
- * console. The reading is typed rather than measured while the gauge address is
- * still unknown, which is enough to prove the published service: powerd lists it,
- * the status bar reads CurrentCapacity from it, and a charger transition reposts
- * the notification. When the gauge is identified the same entry point takes the
- * decoded values and this stays as the way to check the publisher on its own. */
-static int
-decimal(const char ** cursor)
-{
-	const char * p = *cursor;
-	int value = 0, digits = 0;
-
-	while (*p == ' ') {
-		p++;
-	}
-	while (*p >= '0' && *p <= '9') {
-		value = value * 10 + (*p++ - '0');
-		digits++;
-	}
-	*cursor = p;
-	return digits ? value : -1;
-}
-
 /* The two decoders the gauge can be behind. 122.070 uV per count is the direct
  * register pair; 244.141 uV is the same counts read through the SRAM shadow,
  * which is why one value can read as 2 V or 4 V (scripts/nx769j-batt-decode.py
@@ -842,7 +819,7 @@ autoPublish(int32_t uv)
 	b.charge_uah = (int32_t) (5000000LL * percent / 100);
 	b.full_uah = 5000000;
 	b.design_uah = 5000000;
-	gAutoReports++;
+	gAutoReports = gAutoReports + 1;
 	if (gAutoReports == 1 || gAutoReports % 15 == 0) {
 		IOLog("NX769J BATT auto: %d%% %d mV, %u report(s), %u reject(s)\n",
 		    percent, (int) (uv / 1000), gAutoReports, gAutoRejects);
@@ -874,7 +851,7 @@ autoWorker(void * parameter, wait_result_t result)
 		struct nx769j_battery_state remote = {};
 		if (nx769j_adsp_battery_sample != nullptr &&
 		    nx769j_adsp_battery_sample(&remote, sizeof(remote), autoNowMs())) {
-			gAutoReports++;
+			gAutoReports = gAutoReports + 1;
 			if (gAutoReports == 1 || gAutoReports % 15 == 0) {
 				IOLog("NX769J BATT adsp: %d%%, %d mV, external %d, status %d, %u report(s)\n",
 				    nx769j_clamp_percent(remote.percent_hundredths),
@@ -884,7 +861,8 @@ autoWorker(void * parameter, wait_result_t result)
 			continue;
 		}
 		if (gAutoPpid == 0) {
-			if (++gAutoRejects % 15 == 0) {
+			gAutoRejects = gAutoRejects + 1;
+			if (gAutoRejects % 15 == 0) {
 				IOLog("NX769J BATT adsp: %u reject(s), waiting for the authenticated PMIC channel\n",
 				    gAutoRejects);
 			}
@@ -892,7 +870,8 @@ autoWorker(void * parameter, wait_result_t result)
 		}
 		int32_t uv;
 		if (!autoRead(&uv)) {
-			if (++gAutoRejects % 15 == 0) {
+			gAutoRejects = gAutoRejects + 1;
+			if (gAutoRejects % 15 == 0) {
 				IOLog("NX769J BATT auto: %u reject(s), the gauge is not answering\n", gAutoRejects);
 			}
 			continue;
@@ -952,7 +931,7 @@ Nx769jBatteryCommand(const char * args)
 {
 	struct nx769j_battery_state b;
 	const char * p = args;
-	int percent, millivolts, milliamps, external, status;
+	int reading[5];
 
 	if (p[0] == 's' && p[1] == 'c' && p[2] == 'a' && p[3] == 'n' && p[4] == ' ') {
 		scan(p + 5);
@@ -984,16 +963,12 @@ Nx769jBatteryCommand(const char * args)
 		IOLog("Nx769jBattery: usage: NX769J BATT scan <slave> <first> <count>\n");
 		return;
 	}
-	p += 3;
-	percent = decimal(&p);
-	millivolts = decimal(&p);
-	milliamps = decimal(&p);
-	external = decimal(&p);
-	status = decimal(&p);
-	if (percent < 0 || millivolts < 0 || milliamps < 0) {
-		IOLog("Nx769jBattery: usage: NX769J BATT pub <percent> <millivolts> <milliamps> <external> <status>\n");
-		return;
-	}
+	if (!nx769j_battery_reading(p + 3, reading)) {
+        IOLog("Nx769jBattery: usage: NX769J BATT pub <percent> <millivolts> <milliamps> <external> <status>\n");
+        return;
+    }
+    const int percent = reading[0], millivolts = reading[1], milliamps = reading[2];
+    const int external = reading[3], status = reading[4];
 	b.size = sizeof(b);
 	b.percent_hundredths = percent * 100;
 	b.voltage_uv = millivolts * 1000;
@@ -1001,7 +976,7 @@ Nx769jBatteryCommand(const char * args)
 	b.temperature_hundredths = 2500;
 	b.present = 1;
 	b.external = external;
-	b.status = status < 0 ? 0 : status;
+	b.status = status;
 	b.charge_uah = (int32_t) (5000000LL * percent / 100);
 	b.full_uah = 5000000;
 	b.design_uah = 5000000;

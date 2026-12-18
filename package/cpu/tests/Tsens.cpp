@@ -34,6 +34,10 @@ int main()
     for (int i = 0; i < 20; ++i) a.update(18, 720);
     assert(a.row == 10);
     assert(a.update(18, 760) == 8 && a.update(18, 820) == 4);
+    Limit trip{};
+    assert(trip.update(18, 300) == 17);
+    assert(trip.update(18, PolicyTrip - 1) > 0);
+    assert(trip.update(18, PolicyTrip) == 0);
     assert(a.update(18, 1050) == 0);
     for (int i = 0; i < 7; ++i) assert(a.update(18, 659) == 0);
     assert(a.update(18, 660) == 0);

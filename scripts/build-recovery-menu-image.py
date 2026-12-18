@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a dedicated v4 recovery menu. All inputs and outputs are host files."""
+"""Package a dedicated v4 UEFI recovery menu. This is not TWRPNX769J.img."""
 
 import argparse
 import gzip
@@ -20,6 +20,7 @@ PAGE = 4096
 FAT_SIZE = 64 << 20
 RECOVERY_SIZE = 100 << 20
 MAGIC = b'NX769J-REC-FAT01'
+TWRP_NAME = 'twrpnx769j.img'
 SHIM_SHA = 'f7ee5e091c70ece86710bcc99256974a66b41134b5b07d77ceea2cfa9f758d16'
 DTB_SHA = '5d4eb7dafc98571c68b336735b015f4e978e2b86b48cd8bc27f73af04eae5c0b'
 
@@ -31,6 +32,11 @@ def require(ok, message):
 
 def padded(data):
     return data + bytes(-len(data) % PAGE)
+
+
+def check_output_name(path):
+    if path.name.casefold() in {TWRP_NAME, 'recovery.img'}:
+        raise ValueError('recovery-menu output is not TWRP; use NX769J-recovery-menu.img')
 
 
 def build(args, work):
@@ -57,7 +63,7 @@ def build(args, work):
     header[:8] = b'ANDROID!'
     struct.pack_into('<4I', header, 8, len(kernel), len(ramdisk), 0, 1584)
     struct.pack_into('<I', header, 40, 4)
-    image = work / 'recovery.img'
+    image = work / 'NX769J-recovery-menu.img'
     image.write_bytes(header + padded(kernel) + padded(ramdisk))
     avb = [sys.executable, str(args.avbtool)]
     subprocess.run(avb + ['add_hash_footer', '--image', str(image), '--partition_name', 'recovery',
@@ -77,13 +83,17 @@ def main():
     for key in ('fd', 'shim', 'dtb', 'fat', 'avbtool', 'out'):
         parser.add_argument('--' + key, type=Path, required=True)
     args = parser.parse_args()
+    try:
+        check_output_name(args.out)
+    except ValueError as error:
+        parser.error(str(error))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.exists():
         parser.error('--out must name a new host file')
     with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         image = build(args, Path(tmp))
         os.link(image, args.out)
-    print(f'{args.out}: {args.out.stat().st_size} bytes')
+    print(f'{args.out}: {args.out.stat().st_size} bytes (dedicated UEFI menu, not TWRP)')
 
 
 if __name__ == '__main__':

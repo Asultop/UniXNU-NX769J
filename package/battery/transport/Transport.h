@@ -220,7 +220,7 @@ private:
         if (room < 40) return Step::Blocked;
         command(out, glink::OpenAck, f.cid, 0);
         command(out, glink::Open, localId_, sizeof(Channel));
-        for (unsigned i = 0; i < sizeof(Channel); ++i) out.tx[16 + i] = Channel[i];
+        for (unsigned i = 0; i < sizeof(Channel); ++i) out.tx[16 + i] = static_cast<uint8_t>(Channel[i]);
         out.bytes = 40;
         remoteId_ = f.cid;
         phase_ = Phase::Opening;

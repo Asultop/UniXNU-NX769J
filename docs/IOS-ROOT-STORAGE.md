@@ -17,20 +17,41 @@ Two storage locations hold every OS artefact, and no others:
 | `OS` | read-only APFS, signed owner policy | from the IPSW | first, after the manifest |
 | `SystemOS` | read-only `Cryptex1,SystemOS` | from the IPSW | after `OS` |
 | `OS.vroot`, `SystemOS.vroot` | block-hash object per window | 32 bytes per 4096 (1/128 of the window) | after `SystemOS` |
-| `Data` | **writable** APFS, no manifest entry | 12884901888 (12 GiB) | the tail of the partition |
+| Data reservation | outside the root manifest | 12884901888 (12 GiB) | last 12 GiB of the partition |
+| `OwnerData` | writable APFS, Data role | 4294967296 (4 GiB) | first 4 GiB of the reservation, LBA 120856320 through 121904895 |
 
-The first three are described by the root manifest at LBA 115613440, which the
-kernel hashes against a value compiled into the image. `Data` is deliberately
-outside that manifest: every boot writes to it, so a build-time digest cannot
-apply. `scripts/build-nx769j-root.py` reserves the last 12 GiB
-(`[userdata].data_bytes`), leaves 20 GiB for the OS windows and their objects,
-fills the padding with zeros, copies the APFS container built at exactly that
-size with `--data`, and reports the window geometry in `unixnu.json` under
-`data`. The build refuses a layout that does not fit rather than growing the
-window.
+The root manifest at LBA 115613440 describes the system windows and their
+hash tables. The kernel checks its compiled digest. The root image ends at
+the manifest length and leaves at least 4 MiB before the Data reservation.
+Root updates preserve the existing APFS container and the remaining 8 GiB.
+`unixnu.json` records the exact image digest and separates `data.reserved_bytes`
+from `data.size`. Its Data geometry describes the runtime grant.
 
-This is what makes the data persistent while Android stays untouched: Android
-reformats its own `userdata`, and the Data volume does not live there.
+The 24A446 direct path uses `nx-data=1 native-ufs-root=1 data-persist=0
+sheng-data-persist=0`, the packed identity seed with SHA-256
+`308b245a0d31d120b14c167a55fc6e132442bdaaea5392a5409bf75b4086cbdd`
+and the development ADT marker `/filesystems/DoNotUseSEP=1`. RamBlock
+opens the existing container with UUID `5870BAE7-7AD4-4782-A1D7-9AB483B98882`.
+APFS mounts volume `8B08A137-2902-40D5-8DC1-44B8F570ABB8` at `/private/var`.
+The seed identifies the container. Each direct write uses FUA and stays
+within the 4 GiB grant. The volume is unencrypted.
+
+For offline staging on macOS, run the following as root with a new output path.
+The builder verifies the existing preferences and wallpaper on a private copy.
+An optional `--settings-dylib` adds the Preferences library and a configuration
+copy under `/private/var/nx769j-settings`. Loading requires separate runtime
+support. This step leaves the handset and the original packed seed unchanged.
+
+```sh
+python3 scripts/build-nx769j-storage-desktop.py --direct --unixnu "$UNIXNU" \
+  --source "$PACKED_IDENTITY" --wallpapers "$WALLPAPERS" \
+  --output "$NEW_RAW_COPY" > "$NEW_REPORT"
+```
+
+The root builder optionally accepts `--data "$NEW_RAW_COPY" --userland-report
+"$NEW_REPORT"` to validate the staging copy and record its digest. It never
+appends that copy to `unixnu.img`. Keep the pinned packed identity in the boot
+payload. Staged files alone do not change the live filesystem.
 
 `unixnu` is LBA 115613440 through 124002047 at 4096 bytes per LBA, which is
 8388608 blocks and exactly 32 GiB. The backup GPT sits at LBA 124002303, the

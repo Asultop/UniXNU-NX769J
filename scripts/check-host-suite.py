@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -21,11 +22,17 @@ PACKAGE_MARKERS = ('package/', 'package\\')
 EXTRA_TESTS = (
     'test_partition_safety.py',
     'test_power_on_capacity.py',
+    'test_nx769j_dpu_smmu.py',
     'test_nx769j_legacy_direct.py',
     'test_nx769j_panel_modes.py',
     'test_nx769j_panel_refresh.py',
     'test_nx769j_storage_data_role.py',
     'test_nx769j_data_adt.py',
+    'test_nx769j_data_policy.py',
+    'test_macho_object_edit.py',
+    'test_patch_macho_kernel_subtype.py',
+    'test_linux_xnu_build_patch.py',
+    'test_patch_linux_ptrauth.py',
     'test_nx769j_recovery_initrd.py',
     'test_nx769j_camera.py',
 )
@@ -35,6 +42,7 @@ DOMAIN_TESTS = {
         'test_nx769j_owner_disk.py',
         'test_nx769j_storage_data_role.py',
         'test_nx769j_data_adt.py',
+        'test_nx769j_data_policy.py',
         'test_nx769j_storage_services.py',
         'test_nx769j_ufs.py',
     ),
@@ -52,13 +60,12 @@ DOMAIN_TESTS = {
     'display': (
         'test_capture_nx769j_screen.py',
         'test_nx769j_dpu_qualify.py',
+        'test_nx769j_dpu_smmu.py',
         'test_nx769j_legacy_direct.py',
         'test_nx769j_panel_modes.py',
         'test_nx769j_panel_refresh.py',
         'test_nx769j_gop_preview.py',
         'test_nx769j_panel.py',
-        'test_nx769j_panel_modes.py',
-        'test_nx769j_panel_refresh.py',
         'test_nx769j_render_worker.py',
     ),
     'power': (
@@ -145,7 +152,14 @@ def validate() -> None:
 
 
 def commands() -> list[tuple[str, list[str]]]:
+    compiler = os.environ.get('CXX') or shutil.which('clang++') or shutil.which('c++') or shutil.which('g++')
+    if compiler is None:
+        raise RuntimeError('a C++ compiler is required for generated camera tables')
     result = [
+        ('camera generated-table ABI', [
+            compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsyntax-only',
+            str(ROOT / 'package/camera/tests/CameraTablesCompile.cpp'),
+        ]),
         ('repository selftests', [sys.executable, str(ROOT / 'scripts/nx769j-sweep.py'), '--quiet']),
         ('repository structure', [sys.executable, str(ROOT / 'scripts/check-repository.py'), str(ROOT)]),
         ('partition contract', [sys.executable, str(ROOT / 'scripts/check-partition-safety.py')]),

@@ -549,10 +549,11 @@ redwood_qmi_decode(const void *buffer, size_t length, const struct qmi_elem_info
 		}
 		tlv_type = r.at[0];
 		value.at = r.at + TLV_HEADER;
-		value.end = value.at + (r.at[1] | (size_t)r.at[2] << 8);
-		if (value.end > r.end) {
+		size_t bytes = r.at[1] | (size_t)r.at[2] << 8;
+		if (bytes > (size_t)(r.end - value.at)) {
 			return -EINVAL;
 		}
+		value.end = value.at + bytes;
 		r.at = value.end;
 		for (e = ei; e->data_type != QMI_EOTI && e->tlv_type != tlv_type; e++) {
 		}
@@ -683,8 +684,8 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 	uint16_t id, message;
 	uint8_t type;
 
-	if (length < QMI_HEADER_SIZE || length > s->largest + QMI_HEADER_SIZE ||
-	    (size_t)(header[5] | header[6] << 8) > length - QMI_HEADER_SIZE) {
+	if (length < QMI_HEADER_SIZE || length - QMI_HEADER_SIZE > s->largest ||
+	    (size_t)(header[5] | header[6] << 8) != length - QMI_HEADER_SIZE) {
 		if (!s->said_malformed) {
 			s->said_malformed = true;
 			os_log("qmi: a datagram of %zu bytes from %u:%u is no message we take (said once)\n", length, node, port);
@@ -698,7 +699,12 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 		os_lock(&s->lock);
 		found = find_transaction(s, NULL, id);
 		txn = found != NULL ? *found : NULL;
-		if (txn != NULL && !txn->done && txn->ei != NULL && txn->dest != NULL) {
+		if (txn == NULL || !txn->sent || txn->done || txn->peer_node != node ||
+		    txn->peer_port != port || txn->message != message) {
+			os_unlock(&s->lock);
+			return;
+		}
+		if (txn->ei != NULL && txn->dest != NULL) {
 			txn->result = redwood_qmi_decode(data, length, txn->ei, txn->dest);
 			txn->done = true;
 			os_wake(&s->lock, txn);
@@ -706,9 +712,6 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 			return;
 		}
 		os_unlock(&s->lock);
-		if (txn == NULL) {
-			return;                         /* a reply to nothing: late, after its transaction was given up */
-		}
 	}
 	to_handler(s, type, id, message, node, port, data, length);
 }
@@ -729,6 +732,16 @@ qmi_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 	svc = *p;
 	if (!arrived && svc != NULL) {
 		*p = svc->next;
+		if (s->peer_node == node && s->peer_port == port) {
+			s->connected = false;
+		}
+		for (struct qmi_txn *txn = s->transactions; txn != NULL; txn = txn->next) {
+			if (txn->sent && !txn->done && txn->peer_node == node && txn->peer_port == port) {
+				txn->result = -ENOTCONN;
+				txn->done = true;
+				os_wake(&s->lock, txn);
+			}
+		}
 	}
 	os_unlock(&s->lock);
 
@@ -886,7 +899,8 @@ qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_tx
 	void *buffer;
 	int length, error;
 
-	if (s == NULL || txn == NULL) {
+	if (s == NULL || txn == NULL || txn->qmi != qmi || (unsigned)msg_id > UINT16_MAX ||
+	    largest > UINT16_MAX) {
 		return -EINVAL;
 	}
 	os_lock(&s->lock);
@@ -909,7 +923,23 @@ qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_tx
 		os_free(buffer, size);
 		return length;
 	}
+	os_lock(&s->lock);
+	if (txn->sent || find_transaction(s, txn, 0) == NULL) {
+		os_unlock(&s->lock);
+		os_free(buffer, size);
+		return -EINVAL;
+	}
+	txn->message = (uint16_t)msg_id;
+	txn->peer_node = node;
+	txn->peer_port = port;
+	txn->sent = true;
+	os_unlock(&s->lock);
 	error = s->transport->send(s->port, node, port, buffer, (size_t)length);
+	if (error) {
+		os_lock(&s->lock);
+		txn->sent = false;
+		os_unlock(&s->lock);
+	}
 	os_free(buffer, size);
 	return error > 0 ? -error : error;
 }

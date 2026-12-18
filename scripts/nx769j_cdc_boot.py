@@ -72,7 +72,7 @@ class KernelProgress:
         rb'(-?\d{1,4}),(-?\d{1,4}) gpu=(-?\d{1,4}) retry=\d{1,2}\r?')
     # Preserve the wire text. Each timing series has its own cumulative sample count.
     gop_timing = re.compile(
-        rb'NX769J GOP time=(copy|gap|probe) n=([1-9]\d{0,9}) avg_us=\d{1,20} max_us=\d{1,20} '
+        rb'NX769J GOP time=(copy|half|gap|probe) n=([1-9]\d{0,9}) avg_us=\d{1,20} max_us=\d{1,20} '
         rb'over16=\d{1,10} over33=\d{1,10} over100=\d{1,10}\r?$')
     gop_totals = re.compile(
         rb'NX769J GOP totals swaps=(\d{1,10}) refused=(\d{1,10}) copies=(\d{1,10}) '
@@ -89,7 +89,8 @@ class KernelProgress:
     # Keep one example per hardware stage. Raw captures retain every sample.
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
-        rb'NX769J (GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
+        rb'NX769J (PANEL refresh|DPU qualify|DPU latch (?:confirmed|slow)|DISPLAY SMMU (?:start|slot)|'
+        rb'BATT adsp (?:start|reset)|BATT adsp:|GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-7]|incomplete|source|pm=[1-4]|'
@@ -105,7 +106,7 @@ class KernelProgress:
         rb'report=3 contacts=\d{1,2} status=0x[0-9a-f]{1,8}|report=2 mask=0x[02468ace])|'
         rb'TOUCH (?:rpmh:|cmddb:|rsc:|bus|handshake|chip|ic info|running:|unexpected|unverified|worker|polls|delivery)|'
         rb'KEYS (?:start|baseline|polls|fault|parked|recovered|no|PON|(?:recovery )?(?:power|volume up|volume down) (?:down|up)))'
-        rb'[ =][ -~]{1,160}\r?$')
+        rb'[ =][ -~]{1,320}\r?$')
     power = re.compile(
         rb'NX769J (?:PON (?:history banks=[12] end=\d{1,3} entries=(?:29|58)|unavailable status=[123]|'
         rb'i=\d{1,2} state=\d{1,3} event=([a-f0-9]{2}) data=([a-f0-9]{4}))|'
@@ -115,7 +116,9 @@ class KernelProgress:
     desktop = re.compile(
         rb'NX769J (?:apps (?:union=\d+ status=-?\d+|root_id=\d+ bundle_id=\d+|'
         rb'prefs=\d+ phone=\d+ weather_id=\d+ photos_id=\d+ safari_id=\d+)|'
-        rb'OwnerData class D \(unencrypted RAM\)|wallpaper (?:layers=0x[0-9a-f]+ expected=0x3ff|'
+        rb'OwnerData (?:class D \(unencrypted (?:RAM|APFS)\)|UFS first=\d{1,10} blocks=\d{1,10} fua=1 xid=\d{1,20}|'
+        rb'first durable write bytes=\d{1,20}|I/O failed write=[01] block=\d{1,20} count=\d{1,20})|'
+        rb'UFS Data started bytes=\d{1,20} internal=1 fua=1|wallpaper (?:layers=0x[0-9a-f]+ expected=0x3ff|'
         rb'open=(?:caml|png)|\d{3}w-\d{3}h (?:Background|Floating) stage=\d+ status=-?\d+))\r?$')
     # These events explain stalled presentation, not a terminal UI fault.
     # Never trigger EDL from a helper crash or from service diagnostics.

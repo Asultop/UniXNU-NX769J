@@ -14,10 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "package/userland/Nx769jSettingsCompat.mm"
 CORE = ROOT / "package/userland/Nx769jSettingsCompatCore.h"
 OUTPUT_NAME = "libnx769j_settings_compat.dylib"
-INSTALL_NAME = "/redwood/lib/libnx769j_settings_compat.dylib"
-INJECT_LINE = "; /redwood/lib/libnx769j_settings_compat.dylib Preferences"
+INSTALL_NAME = "/private/var/nx769j-settings/libnx769j_settings_compat.dylib"
+INJECT_LINE = "; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences"
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_ARM64E = 2
+INJECT_CONFIG = "/etc/inject.conf"
+RUNTIME_LOG_MARKER = "[nx769j-settings] loaded in Preferences"
+KERNEL_EXEC_INJECT_MARKERS = (b"kern.exec_inject", b"LIBRARY NAME")
 
 
 def require(ok: bool, message: str) -> None:
@@ -88,6 +91,23 @@ def validate_dylib(path: Path) -> dict:
     }
 
 
+def validate_kernel_loader(path: Path) -> dict:
+    """Require the exact sysctl and description emitted by exec-inject support."""
+    require(path.is_file(), "kernel executable was not found")
+    data = path.read_bytes()
+    require(len(data) >= 32, "kernel executable is empty or truncated")
+    missing = [marker.decode("ascii") for marker in KERNEL_EXEC_INJECT_MARKERS
+               if marker not in data]
+    require(not missing, "kernel does not expose kern.exec_inject; missing " + ", ".join(missing))
+    return {
+        "path": str(path.resolve()),
+        "bytes": len(data),
+        "sysctl": "kern.exec_inject",
+        "inject_config": INJECT_CONFIG,
+        "runtime_log_marker": RUNTIME_LOG_MARKER,
+    }
+
+
 def write_inject(path: Path) -> None:
     require(not path.exists(), "refusing to replace an existing inject.conf")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,8 +127,12 @@ def plan(args: argparse.Namespace) -> dict:
         "install_name": INSTALL_NAME,
         "inject_line": INJECT_LINE,
         "command": command,
+        "data_path": INSTALL_NAME,
+        "inject_config": INJECT_CONFIG,
+        "runtime_log_marker": RUNTIME_LOG_MARKER,
         "requires_macos": True,
         "requires_kernel_exec_inject": True,
+        "loading_verified": False,
     }
 
 
@@ -120,9 +144,13 @@ def main() -> None:
     parser.add_argument("--plan-out", type=Path)
     parser.add_argument("--sdk", default="iphoneos")
     parser.add_argument("--deployment-target", default="17.0")
+    parser.add_argument("--kernel", type=Path,
+                        help="built or unstripped kernel Mach-O to require kern.exec_inject")
     args = parser.parse_args()
 
     recipe = plan(args)
+    if args.kernel is not None:
+        recipe["kernel_loader"] = validate_kernel_loader(args.kernel)
     if args.plan_out is not None:
         require(not args.plan_out.exists(), "refusing to replace an existing plan")
         args.plan_out.parent.mkdir(parents=True, exist_ok=True)

@@ -37,11 +37,8 @@ def prepare(image, fat, fixture, report, diagnostic):
     fd = raw[start:start + 0x300000]
     drivers = {f['name']: f['payload'] for f in ffs['flatten'](ffs['collect'](fd))}
     require(b'action: nx769j-edl smccc-v1' in drivers['UniXNU'], 'missing recovery action')
-    require(b'action: nx769j-twrp recovery request verified' in drivers['UniXNU'], 'missing TWRP request')
-    require(b'action: boot-recovery: ramdisk ' in drivers['UniXNU'], 'missing direct recovery route')
-    require(b'action: boot-recovery: request ' in drivers['UniXNU'], 'missing recovery request route')
-    require(b'NX769J: booting TWRP from ABL recovery ramdisk' not in drivers['UniXNU'],
-            'automatic TWRP dispatch bypasses the menu')
+    builder = runpy.run_path(str(HERE / 'build-power-on-image.py'))
+    builder['check_recovery_protocols'](drivers['UniXNU'], drivers['Nx769jPowerOnFatDxe'])
     test = fixture.read_bytes()
     require(hashlib.sha256(test).hexdigest() == FIXTURE, 'unexpected FAT/Android test driver')
     fat.write_bytes(raw[0x2b21000:end])
@@ -66,7 +63,8 @@ def prepare(image, fat, fixture, report, diagnostic):
             config += f'\n[[driver]]\npath="Payloads/{name}.efi"\n'.encode()
         vol.remove(menu)
         vol.writebytes(menu, config)
-    return {name: hashlib.sha256(drivers[name]).hexdigest() for name in ('DarwinBoot', 'UniXNU')}, recovery
+    return {name: hashlib.sha256(drivers[name]).hexdigest()
+            for name in ('DarwinBoot', 'UniXNU', 'Nx769jPowerOnFatDxe')}, recovery
 
 
 def exercise(args, fat, work, mode, command):
@@ -106,15 +104,21 @@ def exercise(args, fat, work, mode, command):
                         return
                     edl = (b'action: nx769j-edl smccc-v1' in data and
                            f'menu: entry {count-1} returned Unsupported'.encode() in data)
-                    if mode == 'twrp' and b'action: boot-recovery: Not Found' in data:
+                    if mode == 'twrp' and b'menu: entry 2 returned Not Found' in data:
                         # The stock QEMU fixture provides neither recovery protocol.
-                        require(b'action: boot-recovery: ramdisk Not Found' in data and
-                                b'action: boot-recovery: request Not Found' in data,
-                                'recovery route selection failed')
+                        events = [start, b'menu: focus twrp', b'menu: enter, booting 2',
+                                  b"boot: entry 'twrp' (TWRP (Recovery))",
+                                  b'action: boot-recovery: ramdisk Not Found',
+                                  b'action: boot-recovery: request Not Found',
+                                  b'action: boot-recovery: Not Found', b'menu: entry 2 returned Not Found']
+                        positions = [data.find(event) for event in events]
+                        require(min(positions) >= 0 and positions == sorted(positions),
+                                'TWRP must run only after explicit selection, ramdisk before request')
                         require(b'action: boot-android:' not in data, 'unexpected Android dispatch')
                         require(b'NX769J: booting TWRP from ABL recovery ramdisk' not in data,
                                 'TWRP started before the menu')
-                        return
+                        if start in data[positions[-1]:]:
+                            return
                     if mode == 'edl' and edl:
                         return
                     if mode == 'xnu' and b'inputs validated; exiting boot services' in data:

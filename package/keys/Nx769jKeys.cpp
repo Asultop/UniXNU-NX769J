@@ -970,6 +970,26 @@ nx769j_batt_probe(void)
 }
 
 #endif
+
+#ifdef NX769J_KEY_MONITOR
+/* The battery decoder reuses the read-only window interface when the key monitor replaces the diagnostic SPMI block. */
+extern "C" uint32_t
+nx769j_spmi_window(uint32_t ppid, uint32_t first, uint8_t *out, uint32_t count)
+{
+	int apid = findApid(ppid);
+	if (apid < 0 || out == 0) {
+		return 0;
+	}
+	uint32_t used = 0;
+	for (; used < count; used++) {
+		if (read8(apid, first + used, &out[used]) != READ_OK) {
+			break;
+		}
+	}
+	return used;
+}
+#endif
+
 extern "C" void
 nx769j_keys_report(void)
 {

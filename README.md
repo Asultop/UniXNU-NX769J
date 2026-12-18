@@ -18,13 +18,16 @@ firmware and partition policy. Shared code lives in
 | Target profile | `ios-27.0.1-24A446`, ARM64e, public XNU 12377.121.6, `iPhone17,2` / D94AP |
 | Display | 1116x2480 at 480 dpi |
 | Boot | Android 14 ABL, v4 normal power-on image, UEFI menu and Android handoff |
-| Storage | UFS, A/B, userdata on f2fs |
+| Storage | UFS, A/B, Android userdata on F2FS, UniXNU OS and Data on `unixnu` |
 | Touch | Goodix 9916R |
 | Porting record | [`porting.toml`](porting.toml) |
 
 See the [documentation index](docs/README.md) for the authoritative current
 records. Historical handoff and early bring-up documents are retained there
 as provenance and are not current status.
+
+See the [R24 integration report](docs/NX769J-R24.md) for the tested image hashes,
+menu behavior and remaining device checks.
 
 ## NativeMetal 24A446 status
 
@@ -183,7 +186,7 @@ NX769J satisfies the layout requirements that can be checked offline:
 | Requirement | NX769J |
 | --- | --- |
 | Filesystem F2FS, 4096-byte blocks | Logical sector size is 4096 (measured). `recovery.fstab` mounts `/data` as f2fs; confirm the live filesystem and F2FS section geometry with `partition.py inspect` |
-| Compatible TWRP with root ADB | Several NX769J TWRP device trees exist |
+| Compatible TWRP with root ADB | Use `TWRPNX769J.img`; its 100 MiB image has SHA-256 `cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b` |
 | Kernel supports `F2FS_IOC_RESIZE_FS` | Stock kernel 6.1; validate the recovery kernel on the device |
 | `userdata` is the last occupied partition, free GPT entry present | **Satisfied** — `userdata` is `sda12`, ends on the last usable sector, and 12 of 32 GPT entries are used (measured) |
 | Encryption is direct userdata or one mapping backed only by userdata | **Unverified** — NX769J has a separate f2fs `metadata` partition; a stacked mapping makes the tool refuse |
