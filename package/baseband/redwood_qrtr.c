@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // QRTR v1 over one GLINK IPCRTR channel. The name service is local to the AP.
 #include <sys/redwood_qrtr_router.h>
+#include "MpssBuffers.h"
 #ifdef KERNEL
 #include <sys/errno.h>
 #else
@@ -50,7 +51,7 @@ static struct {
     uint32_t next_port;
     bool active;
     bool remote_known;
-    uint8_t tx[HEADER + REDWOOD_QRTR_MAX_PAYLOAD];
+    uint8_t *tx;
 } router;
 
 static uint32_t
@@ -314,11 +315,18 @@ redwood_qrtr_router_start(const struct redwood_qrtr_endpoint *endpoint, uint32_t
         return EINVAL;
     }
     memset(&router, 0, sizeof(router));
+    router.tx = mpss_alloc(HEADER + REDWOOD_QRTR_MAX_PAYLOAD);
+    if (!router.tx) return ENOMEM;
     router.endpoint = *endpoint;
     router.local_node = local_node;
     router.next_port = REDWOOD_QRTR_PORT_FIRST;
     int error = send_control(HELLO, CTRL, BCAST, CTRL, 0);
     router.active = !error;
+    if (error) {
+        mpss_free(router.tx, HEADER + REDWOOD_QRTR_MAX_PAYLOAD);
+        router.tx = NULL;
+        router.endpoint = (struct redwood_qrtr_endpoint){0};
+    }
     return error;
 }
 
@@ -327,6 +335,8 @@ redwood_qrtr_router_stop(void)
 {
     router.active = false;
     remote_lost();
+    mpss_free(router.tx, HEADER + REDWOOD_QRTR_MAX_PAYLOAD);
+    router.tx = NULL;
     memset(router.ports, 0, sizeof(router.ports));
     memset(router.lookups, 0, sizeof(router.lookups));
     router.endpoint = (struct redwood_qrtr_endpoint){0};

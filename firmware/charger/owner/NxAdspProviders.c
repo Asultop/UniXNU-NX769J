@@ -276,3 +276,35 @@ NxAdspProvidersStart (VOID)
     ++mStarted;
   }
 }
+
+#ifdef NX_RAIL_DIAGNOSTIC
+#include "NxRailSnapshot.h"
+
+// After FULL_ADSP and before the final memory map. The RPMh image may
+// have no cached AP votes at all. Never interpret absence as a zero vote.
+VOID
+NxRailCapture (NX_RAIL_REPORT *Box, UINT64 Generation)
+{
+  if (!Generation || !NxRailVacant (Box)) return;
+  Box->Epoch = Generation;
+  Box->Result = NxRailProviderMissing;
+  Box->Status = EFI_NOT_READY;
+  if (mPhase != Committed || mStarted != COUNT || !mRaw ||
+      EfiGetCurrentTpl () != TPL_APPLICATION || !Matches (mRaw, INDEX_BYTES, mIndex)) return;
+  CONST RECORD *Row = (CONST RECORD *)(mRaw + 64) + 9;
+  EFI_LOADED_IMAGE_PROTOCOL *Image = NULL;
+  if (Check (&mOutputs[9], TRUE) != EFI_SUCCESS ||
+      gBS->HandleProtocol (mImages[9], &gEfiLoadedImageProtocolGuid, (VOID **)&Image) != EFI_SUCCESS ||
+      !Image || Image->ParentHandle != gImageHandle) return;
+  UINT32 Addresses[NX_RAIL_WORDS];
+  Box->Result = NxRailDbMissing;
+  if (!NxRailAddresses (Addresses, NX_RAIL_WORDS)) return;
+  Box->Result = NxRailCacheInvalid;
+  Box->Status = NxRailSnapshot (Image, mOutputs[9].Interface, mRaw + Row->Offset, Row->Size,
+                                Addresses, NX_RAIL_WORDS, Box->Samples);
+  if (Box->Status == EFI_SUCCESS) {
+    Box->Count = NX_RAIL_WORDS;
+    Box->Result = NxRailCaptured;
+  }
+}
+#endif

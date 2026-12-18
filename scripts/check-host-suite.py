@@ -33,6 +33,8 @@ EXTRA_TESTS = (
     'test_nx769j_wifi_icc.py',
     'test_nx769j_wifi_crm.py',
     'test_nx769j_wifi_worker.py',
+    'test_nx769j_mpss_storage.py',
+    'test_nx769j_mpss_worker.py',
     'test_nx769j_wifi_net.py',
     'test_nx769j_wifi_platform.py',
     'test_nx769j_charger_pil.py',
@@ -56,6 +58,7 @@ DOMAIN_TESTS = {
         'test_nx769j_data_policy.py',
         'test_nx769j_storage_services.py',
         'test_nx769j_storage_addon.py',
+        'test_nx769j_mpss_storage.py',
         'test_nx769j_ufs.py',
     ),
     'gpu': (
@@ -92,6 +95,7 @@ DOMAIN_TESTS = {
     ),
     'network': (
         'test_nx769j_baseband.py',
+        'test_nx769j_mpss_worker.py',
         'test_nx769j_bluetooth.py',
         'test_nx769j_connectivity.py',
         'test_nx769j_modem.py',

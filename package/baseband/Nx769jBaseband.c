@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "Nx769jMpss.h"
+#include "MpssSnapshot.h"
 #include "../battery/adsp/HoujiSmemSurvey.h"
 #include <stddef.h>
 #include <string.h>
@@ -328,7 +328,8 @@ fifo_pending(uint32_t size, uint32_t tail, uint32_t head, uint32_t *pending)
 }
 
 static bool
-observe_glink(HoujiSmemReader *r, const HoujiSmemPart *p, struct nx769j_mpss_sample *s)
+observe_glink(HoujiSmemReader *r, const HoujiSmemPart *p, struct nx769j_mpss_sample *s,
+    struct mpss_snapshot *snapshot)
 {
     uint32_t desc, bytes, tx, tx_size, rx, rx_size, cursors[4];
     int rc = houji_smem_item_ro(r, p, 478, &desc, &bytes);
@@ -361,11 +362,20 @@ observe_glink(HoujiSmemReader *r, const HoujiSmemPart *p, struct nx769j_mpss_sam
         if (!houji_smem_read(r, desc + i * 4, &again) || cursors[i] != again) return false;
     }
     s->rings_valid = true;
+    if (snapshot) *snapshot = (struct mpss_snapshot){
+        {desc, tx, tx_size, rx, rx_size}, cursors[0], cursors[1], cursors[2], cursors[3]};
     return true;
 }
 
 bool
 nx769j_mpss_observe(nx769j_smem_read32 read, void *context, struct nx769j_mpss_sample *state)
+{
+    return nx769j_mpss_snapshot(read, context, state, NULL);
+}
+
+bool
+nx769j_mpss_snapshot(nx769j_smem_read32 read, void *context, struct nx769j_mpss_sample *state,
+    struct mpss_snapshot *snapshot)
 {
     if (!state) return false;
     struct nx769j_mpss_sample old = *state, sample = {0}, again = {0};
@@ -374,7 +384,7 @@ nx769j_mpss_observe(nx769j_smem_read32 read, void *context, struct nx769j_mpss_s
         .size = (uint32_t)nx769j_baseband_sm8650.smem.size, .limit = 16384};
     HoujiSmemPart part;
     if (houji_smem_partition_ro(&r, 0, 1, &part) || !slave_state(&r, &part, &sample) ||
-        !observe_glink(&r, &part, &sample) || !slave_state(&r, &part, &again) ||
+        !observe_glink(&r, &part, &sample, snapshot) || !slave_state(&r, &part, &again) ||
         houji_smem_same_header(&r, &part) || again.input != sample.input ||
         again.slot != sample.slot || again.flags != sample.flags ||
         again.features != sample.features || again.slave != sample.slave) return false;

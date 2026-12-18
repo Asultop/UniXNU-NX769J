@@ -101,13 +101,23 @@ def main():
     with tempfile.TemporaryDirectory(dir=out) as folder:
         scratch = Path(folder)
         env = dict(os.environ, TMPDIR=folder)
-        subprocess.run(opts + [f"-I{inc}/AArch64", "-ffreestanding", "--target=aarch64-pc-windows-msvc",
-                               "-c", HERE.parent / "NxAdspProviders.c", "-o", scratch / "providers.obj"],
-                       check=True, env=env)
-        subprocess.run(opts + [f"-I{inc}/X64", HERE / "Providers.c", decoder / "LzmaDecompress.c",
-                               decoder / "Sdk/C/LzmaDec.c", HERE.parents[1] / "NxAdspSha256.c",
-                               "-o", scratch / "test"], check=True, env=env)
-        subprocess.run([scratch / "test"], input=fixture(), check=True, cwd=scratch)
+        data = fixture()
+        for name, flags in (("base", []), ("rail", ["-DNX_RAIL_DIAGNOSTIC"])):
+            arm = opts + flags + [f"-I{inc}/AArch64", "-ffreestanding", HERE.parent / "NxAdspProviders.c"]
+            obj = scratch / f"{name}.obj"
+            subprocess.run(arm + ["--target=aarch64-pc-windows-msvc", "-c", "-o", obj],
+                           check=True, env=env)
+            symbols = subprocess.check_output(["llvm-nm", obj], env=env).decode()
+            assert (" T NxRailCapture" in symbols) == bool(flags)
+            assert (" U NxRailAddresses" in symbols) == bool(flags)
+            if flags:
+                subprocess.run(arm + ["--target=arm64e-apple-ios27.0", "-fsyntax-only"],
+                               check=True, env=env)
+            subprocess.run(opts + flags + [f"-I{inc}/X64", HERE / "Providers.c", decoder / "LzmaDecompress.c",
+                                           decoder / "Sdk/C/LzmaDec.c", HERE.parents[1] / "NxAdspSha256.c",
+                                           "-o", scratch / name], check=True, env=env)
+            print("Provider model", name, flush=True)
+            subprocess.run([scratch / name], input=data, check=True, cwd=scratch)
 
 
 if __name__ == "__main__":

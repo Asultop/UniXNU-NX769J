@@ -17,25 +17,33 @@ NxAdspNormalTarget (EFI_HANDLE Startup)
          gBS->HandleProtocol (Startup, &Recovery, &Protocol) == EFI_UNSUPPORTED;
 }
 
-STATIC NX769J_CHARGER_MAILBOX *
-NxAdspFindMailbox (CONST KERNEL *Kernel, UINT64 Base, UINT64 HeadSize)
+STATIC VOID *
+NxFindBox (CONST KERNEL *Kernel, UINT64 Base, UINT64 HeadSize, UINT64 Tag, UINTN Bytes)
 {
-  NX769J_CHARGER_MAILBOX *Found = NULL;
-  if (!Base || !HeadSize || Base > MAX_UINT64 - HeadSize || Kernel->Count > MAX_SEGMENTS) return NULL;
+  VOID *Found = NULL;
+  if (!Kernel || !Base || !HeadSize || Base > MAX_UINT64 - HeadSize ||
+      Bytes < sizeof (UINT64) || Kernel->Count > MAX_SEGMENTS) return NULL;
   for (UINTN I = 0; I < Kernel->Count; ++I) {
     CONST SEGMENT *S = &Kernel->Segments[I];
-    if (S->Protection != 3 || S->FileSize < sizeof (*Found)) continue;
+    if (S->Protection != 3 || S->FileSize < sizeof (UINT64)) continue;
     if (S->Address < Kernel->Base || S->Address - Kernel->Base > HeadSize ||
         S->FileSize > S->Size || S->FileSize > HeadSize - (S->Address - Kernel->Base)) return NULL;
     UINT64 Address = Base + (S->Address - Kernel->Base);
-    for (UINT64 Off = (0 - Address) & 63; Off <= S->FileSize - sizeof (*Found); Off += 64) {
-      NX769J_CHARGER_MAILBOX *Box = (VOID *)(UINTN)(Address + Off);
-      if (Box->Tag != NX_CHARGE_TAG) continue;
-      if (Found || !NxChargerVacant (Box)) return NULL;
+    for (UINT64 Off = (0 - Address) & 63; Off <= S->FileSize - sizeof (UINT64); Off += 64) {
+      UINT64 *Box = (VOID *)(UINTN)(Address + Off);
+      if (*Box != Tag) continue;
+      if (Found || Bytes > S->FileSize - Off) return NULL;
       Found = Box;
     }
   }
   return Found;
+}
+
+STATIC NX769J_CHARGER_MAILBOX *
+NxAdspFindMailbox (CONST KERNEL *Kernel, UINT64 Base, UINT64 HeadSize)
+{
+  NX769J_CHARGER_MAILBOX *Box = NxFindBox (Kernel, Base, HeadSize, NX_CHARGE_TAG, sizeof (*Box));
+  return NxChargerVacant (Box) ? Box : NULL;
 }
 
 // Abandon a staged request only while the provider files are still data.

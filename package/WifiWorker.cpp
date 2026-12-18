@@ -12,6 +12,7 @@
 #include <libkern/crypto/sha2.h>
 #include "WifiPlatform.h"
 #include "WifiNet.h"
+#include "../firmware/charger/owner/NxRailReport.h"
 
 extern "C" volatile int native_gpu_addon_stage;
 
@@ -30,6 +31,23 @@ constexpr File files[] = {
 };
 static_assert(sizeof(files) / sizeof(File) == 4);
 unsigned launched, pending;
+
+// The loader populates this inert, file-backed report only on the physical
+// XNU path. Do not use a provider cache as a WCN, camera or PCIe grant.
+alignas(64) volatile NX_RAIL_REPORT railReport = {NX_RAIL_TAG, 0, 0, 0, 0, {}};
+
+void reportRails() {
+    const bool valid = NxRailValid(&railReport);
+    printf("NX769J RAIL cache result=%u count=%u valid=%u status=0x%llx gen=%llu\n",
+           railReport.Result, railReport.Count, unsigned(valid), railReport.Status, railReport.Epoch);
+    if (!valid) return;
+    for (unsigned i = 0; i < NX_RAIL_WORDS; ++i) {
+        const auto &s = railReport.Samples[i];
+        printf("NX769J RAIL word=%u addr=0x%x state=%u cached=%u/%u active=%u/%u dirty=%u flight=%u\n",
+               i, s.Address, s.State, s.CachedPresent, s.CachedPresent ? s.Cached : 0,
+               s.ActivePresent, s.ActivePresent ? s.Active : 0, s.Dirty, s.InFlight);
+    }
+}
 
 int load(const File &file, Blob &out) {
     vfs_context_t ctx = vfs_context_kernel();
@@ -80,6 +98,7 @@ void waitRadio(unsigned ms) {
 }
 
 void worker(void *, wait_result_t) {
+    reportRails();
     Resources fw{};
     for (unsigned i = 0; i < 180 && native_gpu_addon_stage < 1; ++i) IOSleep(500);
     int error = native_gpu_addon_stage < 1 ? ETIMEDOUT : 0;

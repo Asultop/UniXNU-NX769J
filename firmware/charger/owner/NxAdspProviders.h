@@ -15,4 +15,9 @@ EFI_STATUS NxAdspProvidersStart (VOID);
 
 // Tracks completed StartImage calls even if another provider later fails.
 BOOLEAN NxAdspProvidersOwns (EFI_HANDLE Image);
+#ifdef NX_RAIL_DIAGNOSTIC
+#include "NxRailReport.h"
+BOOLEAN NxRailAddresses (UINT32 *Addresses, UINTN Count);
+VOID NxRailCapture (NX_RAIL_REPORT *Box, UINT64 Generation);
+#endif
 #endif

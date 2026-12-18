@@ -285,6 +285,25 @@ class BootProgressTest(unittest.TestCase):
         self.assertEqual(messages, ['XNU: ' + row.decode() for row in lines])
         self.assertFalse(stream.progress.ui_loop)
 
+    def test_firmware_observation_and_modem_lifecycle(self):
+        messages = []
+        stream = ObserverText(messages.append)
+        lines = ['NX769J RAIL cache result=4 count=22 valid=1 status=0x0 gen=141']
+        lines += [f'NX769J RAIL word={i} addr=0x41600 state=0 cached=0/0 active=0/0 dirty=0 flight=0'
+                  for i in range(22)]
+        lines += ['NX769J MPSS smem n=0 valid=1 slave=0x0 edge=0 rings=1 ipcrtr=0',
+                  'NX769J MPSS smem n=1 valid=1 slave=0x2 edge=1 rings=1 ipcrtr=1',
+                  'NX769J MPSS media mount=1 phase=4 commands=7',
+                  'NX769J MPSS stage status=0 family=2 loads=49 blocks=37691 commands=2882 ms=2405 sealed=1',
+                  'NX769J MPSS launch owner=1 started=1',
+                  'NX769J MPSS link rc=0 ready=1 channel=0 dms=0 mode_valid=0 power_valid=0',
+                  'NX769J MPSS link rc=0 ready=1 channel=1 dms=1 mode_valid=1 power_valid=1']
+        for row in lines:
+            stream.console(((row + '\r\n') * 2).encode())
+        stream.console(b'NX769J RAIL word=22 addr=0x40000 state=0\r\n')
+        self.assertEqual(messages, ['XNU: ' + row for row in lines])
+        self.assertFalse(stream.progress.ui_loop or stream.failure)
+
     def test_fileset_progress_separates_module_wait_and_root_selection(self):
         uuid = b'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
         media = (b'Waiting on <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string>'

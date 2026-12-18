@@ -339,6 +339,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
              '-DNATIVE_UFS_SOURCE_API=1']
     late_sources = [base, cpp]
     firmware = []
+    objects = []
     if os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1':
         includes.extend(['-iquote', str(adapter.parent)])
         with cpp.open('a') as out:
@@ -350,11 +351,15 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         late_sources.append(stage_ram(tree / 'drivers/RamBlock', work))
         flags.append('-DNX769J_RAM_DATA=1')
         firmware.append(tree / 'kits/nx769j/battery/adsp/FatVolume.c')
-    objects = []
+        firmware.append(adapter.parent / 'Nx769jMpssWorker.cpp')
+        modem = runpy.run_path(str(Path(__file__).with_name('build-nx769j-baseband.py')))
+        objects.extend(modem['compile_objects'](tree, work, check_object))
     for src in (*late_sources, adapter, *firmware, policy, kit / 'src/verified_root.c', kit / 'adapters/xnu_crypto.c'):
         record = c if src.suffix == '.c' else recipe
         obj = work / (src.stem + '.o')
         cmd = build['compile_command'](record, src, obj, includes, flags)
+        if '-Wno-missing-designated-field-initializers' in record['arguments']:
+            cmd.append('-Wno-missing-designated-field-initializers')
         if src == base:
             cmd.append('-Wno-error')
         subprocess.run(cmd, cwd=record['directory'], check=True)

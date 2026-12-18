@@ -774,7 +774,13 @@ qmi_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 int
 qmi_handle_init(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops, const struct qmi_msg_handler *handlers)
 {
-	const struct redwood_qrtr_ops *transport = qmi_transport;
+	return redwood_qmi_handle_init_on(qmi, largest, ops, handlers, qmi_transport);
+}
+
+int
+redwood_qmi_handle_init_on(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops,
+    const struct qmi_msg_handler *handlers, const struct redwood_qrtr_ops *transport)
+{
 	struct qmi_state *s;
 
 	qmi->sock = NULL;

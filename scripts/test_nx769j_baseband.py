@@ -59,6 +59,11 @@ class BasebandTests(unittest.TestCase):
         output = self.run_host_test('mpss_smem', 'Nx769jBaseband.c')
         self.assertIn('PASS: MPSS SMP2P edge and GLINK IPCRTR observation', output)
 
+    def test_mpss_link(self):
+        output = self.run_host_test('mpss_link', 'Nx769jBaseband.c',
+                                    'Nx769jMpssLink.c', 'redwood_qrtr.c')
+        self.assertIn('PASS: MPSS GLINK ownership, IPCRTR and DMS', output)
+
     @unittest.skipUnless(os.environ.get('NX769J_FIRMWARE'), 'local NX769J firmware fixtures')
     def test_mpss_firmware(self):
         root = Path(os.environ['NX769J_FIRMWARE']).resolve()

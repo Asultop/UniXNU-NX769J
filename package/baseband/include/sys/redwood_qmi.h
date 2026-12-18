@@ -170,6 +170,10 @@ struct qmi_txn {
  * errno: -ENXIO where there is no router (redwood_qmi_set_transport() has not been called).
  */
 int qmi_handle_init(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops, const struct qmi_msg_handler *handlers);
+/* Bind a private client without replacing the default transport. */
+struct redwood_qrtr_ops;
+int redwood_qmi_handle_init_on(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops,
+    const struct qmi_msg_handler *handlers, const struct redwood_qrtr_ops *transport);
 void qmi_handle_release(struct qmi_handle *qmi);
 /* Ask for a service: ops->new_server is called for every server of it there is and will be. */
 int qmi_add_lookup(struct qmi_handle *qmi, unsigned int service, unsigned int version, unsigned int instance);

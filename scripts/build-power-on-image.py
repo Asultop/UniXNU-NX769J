@@ -686,6 +686,9 @@ def check_early_console(kernel, loader, arguments, root=None):
     require(end <= len(kernel), 'Truncated kernel commands')
     mailbox = 0
     charger_slots = 0
+    rail_slots = 0
+    rail_loader = 'NX769J rail report vacant bytes=736'.encode('utf-16le') in loader
+    require(rail_loader == (b'NX9RAIL1' in kernel), 'Pair the R33 rail report and loader')
     threaded = False
     code = seal = None
     for _ in range(count):
@@ -700,6 +703,14 @@ def check_early_console(kernel, loader, arguments, root=None):
             require(size <= mem and start + size <= len(kernel) and sections * 80 <= length - 72,
                     'Bad kernel segment bounds')
             if prot == 3:
+                if rail_loader:
+                    slot = kernel.find(b'NX9RAIL1', start, start + size)
+                    while slot >= 0:
+                        if (va + slot - start) % 64 == 0:
+                            require(slot + 736 <= start + size and not any(kernel[slot + 8:slot + 736]),
+                                    'Truncated or nonzero rail report')
+                            rail_slots += 1
+                        slot = kernel.find(b'NX9RAIL1', slot + 8, start + size)
                 if pil and battery:
                     slot = kernel.find(b'NX9CHRG1', start, start + size)
                     while slot >= 0:
@@ -734,6 +745,8 @@ def check_early_console(kernel, loader, arguments, root=None):
                         seal = kernel[offset:offset + nbytes]
         pos += length
     require(pos == end and mailbox == 1, 'Expected one aligned, writable early console mailbox')
+    if rail_loader:
+        require(pil and battery and rail_slots == 1, 'Expected one vacant rail report with PIL')
     if pil and battery:
         require(charger_slots == 1, 'Expected one aligned, writable PIL battery mailbox')
     if kind == 2:
@@ -864,6 +877,14 @@ def large_fat(args, dest, loader):
             print('RAM Data ADT sha256', pins[adt_path])
             blob = updated
         root = check_adt(blob, profile, spec, bool(report['gpu_addon_sha256']), has_data)
+        defaults = next(n['props'] for n in root['children'] if n['name'] == 'defaults')
+        mpss = board['os_overrides'][PROFILE]['adt']['defaults']['u32'].get('nx769j-mpss-stage')
+        if mpss is not None or 'nx769j-mpss-stage' in defaults:
+            require(mpss == 1 and defaults.get('nx769j-mpss-stage') == struct.pack('<I', 1) and
+                    all(tag in kernel for tag in (b'nx769j-mpss-stage\0', b'NX769J MPSS stage status=',
+                        b'NX769J MPSS launch owner=', b'NX769J MPSS link rc=', b'image/modem.mdt\0')) and
+                    has_data and {'nx-data=1', 'nx769j-ufs-ro=1', 'native-ufs-root=1'} <= set(spec['kernel_args']),
+                    'Expected paired 24A446 MPSS reader and Data profile')
         require(b'NX769J RAM base=' in kernel and b'NX769J loader usable=' in loader,
                 'Rebuild XNU and DarwinBoot for the supervised split window')
         check_early_console(kernel, loader, spec['kernel_args'], root)

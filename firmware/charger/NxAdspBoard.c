@@ -169,3 +169,7 @@ NxAdspEdgeRead (NX769J_CHARGER_BASELINE *Cold)
   }
   return FALSE;
 }
+
+#ifdef NX_RAIL_DIAGNOSTIC
+#include "NxRailRead.h"
+#endif

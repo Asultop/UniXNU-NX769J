@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // QRTR v1 router for one point-to-point modem transport. The caller owns the
-// GLINK FIFO and supplies only a transmit function. No allocation, MMIO,
-// sleeping or signalling is performed here.
+// GLINK FIFO and supplies only a transmit function. Start allocates the
+// packet buffer. Stop releases it. The router performs no MMIO or signalling.
 #pragma once
 
 #include <stddef.h>

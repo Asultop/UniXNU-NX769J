@@ -24,7 +24,8 @@ class ChargerPil(unittest.TestCase):
         if not (ROOT / 'out/r27/charger/adsp.lzm').is_file():
             self.skipTest('build the paired ADSP RAM volume first')
         mu = os.getenv("NX769J_MU") or WSL_PATH.read_text().strip() + "/Mu_Basecore"
-        for test in ('test_providers', 'test_runtime', 'test_ram_submit'):
+        for test in ('test_providers', 'test_runtime', 'test_ram_submit', 'test_rail_db',
+                     'test_rail_snapshot', 'test_rail_read'):
             with self.subTest(stage=test):
                 subprocess.run(['wsl.exe', '-e', 'env', f'NX769J_MU={mu}', 'python3', '-B',
                                 f'firmware/charger/owner/tests/{test}.py'], cwd=ROOT, check=True)

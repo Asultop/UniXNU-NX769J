@@ -23,6 +23,62 @@ static enum {
   WrongTpl, Reenter, Warning
 } fault;
 
+#ifdef NX_RAIL_DIAGNOSTIC
+EFI_GUID gEfiLoadedImageProtocolGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+static EFI_LOADED_IMAGE_PROTOCOL rpmh;
+static _Alignas(4096) UINT8 rpmhBytes[SIZE_64KB], cache[4096];
+static unsigned captures, lookups, dbReads, maps;
+static enum { RailOk, RailReplace, RailHandle, RailNoImage, RailNoDb, RailBadMap } railFault;
+
+// Model the board boundary. test_rail_read.py separately exercises the two
+// reads and the actual CmdDB parser on protected anonymous pages.
+BOOLEAN NxRailAddresses (UINT32 *addresses, UINTN count)
+{
+  assert (tpl == TPL_APPLICATION && count == 22 && mStarted == COUNT);
+  ++dbReads;
+  if (railFault == RailNoDb) return FALSE;
+  for (UINTN i = 0; i < count; ++i)
+    addresses[i] = 0x40000 + 16 * (i / 2) + 4 * (i % 2);
+  return TRUE;
+}
+static EFI_TPL enter (EFI_TPL level)
+{
+  assert (tpl == TPL_APPLICATION && level == TPL_NOTIFY);
+  tpl = level;
+  return TPL_APPLICATION;
+}
+static VOID leave (EFI_TPL old)
+{
+  assert (tpl == TPL_NOTIFY && old == TPL_APPLICATION);
+  tpl = old;
+}
+static EFI_STATUS memory (UINTN *bytes, EFI_MEMORY_DESCRIPTOR *map, UINTN *key,
+                          UINTN *step, UINT32 *version)
+{
+  assert (tpl == TPL_NOTIFY && *bytes >= sizeof *map && pools == 2);
+  ++maps;
+  *map = (EFI_MEMORY_DESCRIPTOR){ .Type = EfiBootServicesData,
+                                  .PhysicalStart = (UINTN)cache, .NumberOfPages = 1 };
+  if (railFault == RailBadMap) map->Attribute = EFI_MEMORY_RP;
+  *key = 1;
+  *step = *bytes = sizeof *map;
+  *version = EFI_MEMORY_DESCRIPTOR_VERSION;
+  return EFI_SUCCESS;
+}
+static void put64 (VOID *p, UINT64 value) { memcpy (p, &value, 8); }
+static UINT32 *block (UINT8 *head, UINT32 bytes)
+{
+  UINTN size = 40 + ALIGN_VARIABLE (bytes + 4);
+  memcpy (head, "phd0", 4);
+  head[8] = EfiBootServicesData;
+  put64 (head + 16, size);
+  memcpy (head + 24, &bytes, 4);
+  memcpy (head + size - 16, "ptal", 4);
+  put64 (head + size - 8, size);
+  return (UINT32 *)(head + 28);
+}
+#endif
+
 INTN CompareMem (const void *a, const void *b, UINTN n) { return memcmp (a, b, n); }
 void *ZeroMem (void *p, UINTN n) { return memset (p, 0, n); }
 void *CopyMem (void *p, const void *q, UINTN n) { return memmove (p, q, n); }
@@ -69,6 +125,9 @@ static EFI_STATUS closeArchive (EFI_FILE_PROTOCOL *f)
 static EFI_STATUS locate (EFI_LOCATE_SEARCH_TYPE type, EFI_GUID *guid, VOID *key,
                           UINTN *size, EFI_HANDLE *handle)
 {
+#ifdef NX_RAIL_DIAGNOSTIC
+  ++lookups;
+#endif
   assert (type == ByProtocol && !key && *size == sizeof *handle);
   UINTN i;
   for (i = 0; i <= COUNT; ++i)
@@ -86,13 +145,31 @@ static EFI_STATUS locate (EFI_LOCATE_SEARCH_TYPE type, EFI_GUID *guid, VOID *key
     return EFI_BUFFER_TOO_SMALL;
   }
   *handle = &handles[i];
+#ifdef NX_RAIL_DIAGNOSTIC
+  if (i == 9 && railFault == RailHandle) *handle = &handles[COUNT];
+#endif
   return EFI_SUCCESS;
 }
 static EFI_STATUS protocol (EFI_HANDLE handle, EFI_GUID *guid, VOID **interface)
 {
+#ifdef NX_RAIL_DIAGNOSTIC
+  if (guid == &gEfiLoadedImageProtocolGuid) {
+    assert (handle == &image[9] && tpl == TPL_APPLICATION);
+    if (railFault == RailNoImage) return EFI_NOT_FOUND;
+    *interface = &rpmh;
+    return EFI_SUCCESS;
+  }
+  if (railFault == RailHandle && handle == &handles[COUNT] && !memcmp (guid, &publications[9], 16)) {
+    *interface = rpmhBytes + 0xe108;
+    return EFI_SUCCESS;
+  }
+#endif
   UINTN i = (UINTN *)handle - handles;
   assert (i <= COUNT && !memcmp (guid, &publications[i], 16));
   *interface = &interfaces[i];
+#ifdef NX_RAIL_DIAGNOSTIC
+  if (i == 9 && railFault != RailReplace) *interface = rpmhBytes + 0xe108;
+#endif
   if (fault == NullOutput && i == which) *interface = NULL;
   if (fault == Replacement && i == 0 && dispatched == 14) *interface = &interfaces[1];
   return EFI_SUCCESS;
@@ -106,6 +183,16 @@ static EFI_STATUS loadImage (BOOLEAN bootPolicy, EFI_HANDLE parent, EFI_DEVICE_P
   assert (path && path->Type == HARDWARE_DEVICE_PATH && path->SubType == HW_VENDOR_DP);
   assert (!memcmp (&((VENDOR_DEVICE_PATH *)path)->Guid, &row->File, 16));
   assert (size == row->Size && !memcmp (buffer, expected + row->Offset, size));
+#ifdef NX_RAIL_DIAGNOSTIC
+  if (i == 9) {
+    assert (size == sizeof rpmhBytes);
+    memcpy (rpmhBytes, buffer, size);
+    put64 (rpmhBytes + 0xe158, (UINTN)(rpmhBytes + 0x188c));
+    rpmhBytes[0xe3c8] = 1;
+    rpmh = (EFI_LOADED_IMAGE_PROTOCOL){ .ParentHandle = parent, .ImageBase = rpmhBytes,
+      .ImageSize = size, .ImageCodeType = EfiBootServicesCode, .ImageDataType = EfiBootServicesData };
+  }
+#endif
   assert (!NxAdspProvidersOwns (&image[i]));
   *result = &image[i];
   if (fault == Mutated && i == 0) mRaw[RAW_BYTES-1] ^= 1;
@@ -168,6 +255,104 @@ static void finish (EFI_STATUS status, UINTN loads, UINTN starts, UINTN owned)
   for (UINTN i = 0; i < COUNT; ++i) assert (NxAdspProvidersOwns (&image[i]) == (i < owned));
 }
 
+#ifdef NX_RAIL_DIAGNOSTIC
+// Each check gets a fresh mailbox. Reuse of that mailbox is forbidden even
+// after a refusal, with either the same or a new boot generation.
+static void capture (UINT32 result, EFI_STATUS status, unsigned reads, unsigned scans)
+{
+  NX_RAIL_REPORT box = { .Tag = NX_RAIL_TAG };
+  EFI_TPL old = tpl;
+  int live = pools;
+  UINTN starts = dispatched, loads = loaded;
+  unsigned priorDb = dbReads, priorMaps = maps;
+  NxRailCapture (&box, 71);
+  assert (box.Tag == NX_RAIL_TAG && box.Epoch == 71 && box.Result == result && box.Status == status);
+  assert (dbReads == priorDb + reads && maps == priorMaps + scans);
+  assert (tpl == old && live == pools && starts == dispatched && loads == loaded);
+  if (result == NxRailCaptured) {
+    assert (NxRailValid (&box) && box.Count == 22);
+    for (unsigned i = 0; i < box.Count; ++i) {
+      NX_RAIL_SAMPLE *sample = &box.Samples[i];
+      assert (sample->Address == 0x40000 + 16 * (i / 2) + 4 * (i % 2));
+      if (rpmhBytes[0xe3cc] && i == 0) {
+        assert (sample->State == NxRailObserved && sample->CachedPresent && sample->Cached == 900);
+        assert (sample->ActivePresent && !sample->Active && sample->Dirty == 2 && sample->InFlight);
+      } else if (rpmhBytes[0xe3cc] && i == 1) {
+        assert (sample->State == NxRailNoDrv);
+      } else assert (sample->State == NxRailAbsent);
+    }
+  } else {
+    NX_RAIL_SAMPLE empty[NX_RAIL_WORDS] = {0};
+    assert (!NxRailValid (&box) && !box.Count && !memcmp (box.Samples, empty, sizeof empty));
+  }
+  NX_RAIL_REPORT saved = box;
+  unsigned before = lookups;
+  NxRailCapture (&box, 71);
+  NxRailCapture (&box, 72);
+  assert (!memcmp (&box, &saved, sizeof box) && before == lookups);
+  assert (dbReads == priorDb + reads && maps == priorMaps + scans && live == pools);
+  ++captures;
+}
+static void railChecks (void)
+{
+  NX_RAIL_REPORT box = { .Tag = NX_RAIL_TAG };
+  unsigned before = lookups;
+  NxRailCapture (NULL, 71);
+  NxRailCapture (&box, 0);
+  assert (NxRailVacant (&box));
+  box.Tag ^= 1;
+  NxRailCapture (&box, 71);
+  box.Tag ^= 1;
+  assert (NxRailVacant (&box));
+  box.Samples[21].InFlight = 1;
+  NxRailCapture (&box, 71);
+  box.Samples[21].InFlight = 0;
+  assert (NxRailVacant (&box) && before == lookups && !maps && !dbReads);
+  tpl = TPL_CALLBACK;
+  capture (NxRailProviderMissing, EFI_NOT_READY, 0, 0);
+  tpl = TPL_APPLICATION;
+  for (railFault = RailReplace; railFault <= RailNoImage; ++railFault)
+    capture (NxRailProviderMissing, EFI_NOT_READY, 0, 0);
+  railFault = RailOk;
+  rpmh.ParentHandle = NULL;
+  capture (NxRailProviderMissing, EFI_NOT_READY, 0, 0);
+  rpmh.ParentHandle = gImageHandle;
+  mRaw[64] ^= 1;
+  capture (NxRailProviderMissing, EFI_NOT_READY, 0, 0);
+  mRaw[64] ^= 1;
+  railFault = RailNoDb;
+  capture (NxRailDbMissing, EFI_NOT_READY, 1, 0);
+  railFault = RailOk;
+  rpmhBytes[0xe158] ^= 1;
+  capture (NxRailCacheInvalid, EFI_SECURITY_VIOLATION, 1, 0);
+  rpmhBytes[0xe158] ^= 1;
+  RECORD *row = (RECORD *)(mRaw + 64) + 9;
+  mRaw[row->Offset + 1] ^= 1;
+  capture (NxRailCacheInvalid, EFI_SECURITY_VIOLATION, 1, 0);
+  mRaw[row->Offset + 1] ^= 1;
+  failAlloc = allocation + 1;
+  capture (NxRailCacheInvalid, EFI_OUT_OF_RESOURCES, 1, 0);
+  failAlloc = 0;
+  capture (NxRailCaptured, EFI_SUCCESS, 1, 1);
+  UINT32 *rows = block (cache, 48), *drv = block (cache + 256, 72);
+  rpmhBytes[0xe3cc] = 2;
+  put64 (rpmhBytes + 0xe3d0, (UINTN)rows);
+  rows[0] = 0x40000;
+  rows[6] = 0x40004;
+  put64 (rows + 2, (UINTN)drv);
+  drv[0] = drv[8] = 2;
+  drv[1] = drv[4] = drv[7] = 1;
+  drv[3] = 900;
+  railFault = RailBadMap;
+  capture (NxRailCacheInvalid, EFI_COMPROMISED_DATA, 1, 1);
+  railFault = RailOk;
+  capture (NxRailCaptured, EFI_SUCCESS, 1, 1);
+  assert (!memcmp (mRaw, expected, RAW_BYTES));
+  printf ("NX769J rail capture: %u reports, two replay refusals per report, four input refusals\n",
+          captures);
+}
+#endif
+
 int main (void)
 {
   root.Open = openArchive;
@@ -177,6 +362,11 @@ int main (void)
   services.HandleProtocol = protocol;
   services.LoadImage = loadImage;
   services.StartImage = startImage;
+#ifdef NX_RAIL_DIAGNOSTIC
+  services.RaiseTPL = enter;
+  services.RestoreTPL = leave;
+  services.GetMemoryMap = memory;
+#endif
   assert (fread (packed, PACKED_BYTES, 1, stdin) == 1);
   assert (fread (expected, RAW_BYTES, 1, stdin) == 1);
   assert (fread (publications, sizeof publications, 1, stdin) == 1 && getchar () == EOF);
@@ -202,6 +392,9 @@ int main (void)
     if (!i) packed[10] ^= 1;
   }
   prepare (Normal, 0);
+#ifdef NX_RAIL_DIAGNOSTIC
+  capture (NxRailProviderMissing, EFI_NOT_READY, 0, 0);
+#endif
   assert (NxAdspProvidersDiscard () == EFI_SUCCESS && !pools);
   assert (NxAdspProvidersStart () == EFI_NOT_READY && !loaded && !dispatched);
   prepare (Normal, 0);
@@ -216,6 +409,10 @@ int main (void)
   finish (EFI_SECURITY_VIOLATION, COUNT-1, 0, 0);
   prepare (WrongTpl, 0);
   finish (EFI_ACCESS_DENIED, COUNT, 1, 1);
+#ifdef NX_RAIL_DIAGNOSTIC
+  tpl = TPL_APPLICATION;
+  capture (NxRailProviderMissing, EFI_NOT_READY, 0, 0);
+#endif
   prepare (Replacement, 0);
   finish (EFI_PROTOCOL_ERROR, COUNT, 14, 14);
   prepare (Stale, 0);
@@ -246,6 +443,9 @@ int main (void)
   }
   prepare (Reenter, 0);
   finish (EFI_SUCCESS, COUNT, COUNT, COUNT);
+#ifdef NX_RAIL_DIAGNOSTIC
+  railChecks ();
+#endif
   FreePool (mRaw);
   assert (!pools);
   printf ("NX769J providers: %zu simulated boots, %u verified images, no vendor execution\n",

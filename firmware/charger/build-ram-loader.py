@@ -63,6 +63,10 @@ def stage(core, mu, work, base, late, wifi_kernel=None):
         for name in extra:
             source = HERE / 'owner' if name.startswith('NxAdspProviders') else HERE
             shutil.copyfile(source / name, driver / name)
+        rails = wifi_kernel and b'NX9RAIL1' in wifi_kernel.read_bytes()
+        if rails:
+            for name in ('NxRailReport.h', 'NxRailCommandDb.h', 'NxRailRead.h', 'NxRailSnapshot.h'):
+                shutil.copyfile(HERE / 'owner' / name, driver / name)
         files += extra
         incl = HERE.parent / 'Platforms/ZTE/nx769jPkg/Include'
         for name in ('Nx769jBootLayout.h', 'Nx769jAndroidBoot.h'):
@@ -72,7 +76,8 @@ def stage(core, mu, work, base, late, wifi_kernel=None):
         checked_replace(inf, '[Guids]', '[Guids]\n  gEfiHobMemoryAllocModuleGuid')
         checked_replace(inf, '[Protocols]', '[Protocols]\n  gEfiFirmwareVolume2ProtocolGuid')
         with inf.open('a') as stream:
-            stream.write('\n[BuildOptions]\n  *_*_*_CC_FLAGS = -DNX_ADSP_LATE\n')
+            flags = ' -DNX_RAIL_DIAGNOSTIC' if rails else ''
+            stream.write('\n[BuildOptions]\n  *_*_*_CC_FLAGS = -DNX_ADSP_LATE' + flags + '\n')
         checked_replace(pkg / 'DarwinBoot.dsc', '[LibraryClasses]',
                         '[LibraryClasses]\n  FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf\n'
                         '  HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf')

@@ -154,8 +154,7 @@ static int long_matches(const LongName *l, const uint8_t *d, const char *name, s
 static int find(FatVolume *v, uint32_t cluster, const char *name, size_t length, FatFile *file)
 {
     uint8_t chunk[512], want[11];
-    LongName l;
-    l.valid = 0;
+    LongName l = {0};
     const int has_short = short_name(name, length, want);
     const int fixed = cluster == 0;
     if (fixed && v->fat32) cluster = v->root_cluster;

@@ -459,6 +459,21 @@ class DiagnosticTests(unittest.TestCase):
         pil[slot:slot + 8] = b'NX9CHRG1'
         struct.pack_into('<QQQ', pil, 344 + 32, 0x10300, 512, 0x10300)
         boot.check_early_console(pil, paired, pil_args, root)
+        rail_loader = paired + 'NX769J rail report vacant bytes=736'.encode('utf-16le')
+        report = slot + 512
+        rail = pil[:report] + bytearray(1536) + pil[report:]
+        rail[report:report + 8] = b'NX9RAIL1'
+        struct.pack_into('<QQQ', rail, 344 + 32, 0x10900, 512, 0x10900)
+        boot.check_early_console(rail, rail_loader, pil_args, root)
+        for bad_kernel, bad_loader in ((rail, paired), (pil, rail_loader)):
+            with self.assertRaisesRegex(ValueError, 'rail report'):
+                boot.check_early_console(bad_kernel, bad_loader, pil_args, root)
+        for offset, value in ((report + 8, b'\x01'), (report + 735, b'\x01'),
+                              (report + 768, b'NX9RAIL1'), (report + 1472, b'NX9RAIL1')):
+            bad = bytearray(rail)
+            bad[offset:offset + len(value)] = value
+            with self.subTest(rail=offset), self.assertRaisesRegex(ValueError, 'rail report'):
+                boot.check_early_console(bad, rail_loader, pil_args, root)
         for offset, value in [(slot, b'bad'), (slot + 8, b'\x02'), (slot + 391, b'\x01'),
                               (slot + 448, b'NX9CHRG1'), (pil.index(b'PIL bound'), b'xxx')]:
             bad = bytearray(pil)

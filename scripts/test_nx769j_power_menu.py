@@ -58,6 +58,9 @@ def prepare(image, fat, fixture, report, diagnostic):
             require(pin.hex() == report['payload_kernel_sha256'] and pin in drivers['DarwinBoot'],
                     'Wrong expanded kernel or loader digest')
             posters = wifi.verify_addon(vol.readbytes(KERNEL + '.gpuaddon'))
+            require((b'NX9RAIL1' in kernel) ==
+                    ('NX769J rail report vacant bytes=736'.encode('utf-16le') in drivers['DarwinBoot']),
+                    'Mismatched rail report loader')
             del kernel
         if vol.exists(adsp_ram.DEST):
             adsp_ram.verify(vol.readbytes(adsp_ram.DEST))
@@ -84,8 +87,9 @@ def prepare(image, fat, fixture, report, diagnostic):
             config += f'\n[[driver]]\npath="Payloads/{name}.efi"\n'.encode()
         vol.remove(menu)
         vol.writebytes(menu, config)
+    rails = 'NX769J rail report vacant bytes=736'.encode('utf-16le') in drivers['DarwinBoot']
     return {name: hashlib.sha256(drivers[name]).hexdigest()
-            for name in ('DarwinBoot', 'UniXNU', 'Nx769jPowerOnFatDxe')}, recovery, posters
+            for name in ('DarwinBoot', 'UniXNU', 'Nx769jPowerOnFatDxe')}, recovery, posters, rails
 
 
 def exercise(args, fat, work, mode, command):
@@ -126,6 +130,7 @@ def exercise(args, fat, work, mode, command):
                     require(b'NX769J sparse kernel' not in data, 'Kernel loaded outside the XNU route')
                 require(b'NX769J ADSP FULL_ADSP' not in data and b'NX769J ADSP start ' not in data,
                         'Vendor execution attempted on the emulator')
+                require(b'NX769J rail cache result=' not in data, 'Physical rail cache inspected on emulator')
                 if keys and keys[0][0] in data:
                     vm.stdin.write(f'sendkey {keys.pop(0)[1]}\n'.encode())
                     vm.stdin.flush()
@@ -171,6 +176,9 @@ def exercise(args, fat, work, mode, command):
                     if mode == 'edl' and edl:
                         return
                     if mode == 'xnu' and b'inputs validated; exiting boot services' in data:
+                        if args.rails:
+                            require(data.count(b'NX769J rail report vacant bytes=736') == 1,
+                                    'Missing or ineligible rail report')
                         if sparse:
                             require(data.count(b'NX769J sparse kernel verified bytes=') == 1,
                                     'Missing verified kernel expansion')
@@ -222,8 +230,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         work = Path(tmp).resolve()
         fat = work / 'test.fat'
-        pins, args.recovery, posters = prepare(args.boot, fat, args.fixture, json.loads(args.report.read_bytes()),
-                                              args.edl_menu_test)
+        pins, args.recovery, posters, args.rails = prepare(
+            args.boot, fat, args.fixture, json.loads(args.report.read_bytes()), args.edl_menu_test)
         require(posters or not args.require_posters, 'Missing Metal poster clients')
         for mode in (['android', 'xnu'] if args.edl_menu_test else ['android'] + (['twrp'] if args.recovery else []) + ['edl', 'xnu']):
             exercise(args, fat, work, mode, command)
@@ -259,7 +267,7 @@ def main():
     require(before == hashlib.sha256(args.boot.read_bytes()).hexdigest(), 'image changed during QEMU')
     (args.out / 'verified.json').write_text(json.dumps(dict(boot_sha256=before, drivers=pins,
         edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE, recovery=args.recovery,
-        sparse_kernel=sparse, metal_posters=posters,
+        sparse_kernel=sparse, metal_posters=posters, rail_report=args.rails,
         adsp_ram_sha256=adsp_ram.PACKED_SHA if ram else None,
         providers_sha256=adsp_ram.PROVIDER_SHA if providers else None), indent=2))
 

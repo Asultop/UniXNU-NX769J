@@ -69,7 +69,7 @@ IMPLEMENTATION = {
     "baseband": {
         "reference": "NX789J HakiosBaseband/redwood_qmi/hakios_nx789j_modem/hakios_ipa_v55",
         "stages": ["mpss-pas", "modem-dtb", "smp2p-glink-qrtr", "rmtfs", "ipa-v5", "qmi", "commcenter"],
-        "blocked_by": ["SM8650 MTP ABI review", "MPSS firmware identity", "IPA v5 register audit", "CommCenter bridge"],
+        "blocked_by": ["MPSS power and PAS owner", "RMTFS", "IPA v5 DMA and clocks", "CommCenter bridge"],
         "nonportable": ["SM8750 PAS identifiers", "Mav25 ABI", "IPA v5.5 policy"],
     },
 }
@@ -216,9 +216,10 @@ def build_report(dtbs: list[Path], bluetooth_images: list[Path]) -> dict:
         "bluetooth_driver": "ready-for-target-compile" if source["qca_bluetooth"]["files"] else "missing-source",
         "usb_driver": "adapter-ready-for-target-compile" if source["qcom_dwc3"]["files"] and usb_adapter
                       else "ready-for-abi-review" if source["qcom_dwc3"]["files"] else "missing-source",
-        "baseband": ("qrtr-qmi-staged-sm8650-loader-pending"
+        "baseband": ("private-firmware-staging-glink-dms-owner-pending"
                      if all((ROOT / "package/baseband" / name).is_file() for name in
-                            ("redwood_qmi.c", "redwood_qrtr.c", "Nx769jBaseband.c"))
+                            ("redwood_qmi.c", "redwood_qrtr.c", "Nx769jBaseband.c", "Nx769jMpssLink.c"))
+                     and (ROOT / "package/storage/Nx769jMpssWorker.cpp").is_file()
                      else "planned-sm8650-port"),
     }
     report["implementation"] = IMPLEMENTATION

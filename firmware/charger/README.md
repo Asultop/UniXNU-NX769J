@@ -1,5 +1,29 @@
 # NX769J FULL_ADSP handoff
 
+## R33 rail observations
+
+The combined kernel contains one aligned, empty 736-byte diagnostic
+record. The matching DarwinBoot build enables the reader only for this
+variant. The physical XNU route samples the pinned RpmhDxe after a
+successful ADSP handoff and before obtaining the final EFI memory map.
+The emulator checks that the destination is empty. It must never read
+the command database or execute any provider.
+
+The reader requires reserved identity mappings for all 32 CmdDB pages
+at 0x81c60000. It compares two copies, resolves 11 voltage and enable
+pairs, checks the live loaded image and protocol and validates the pool
+blocks before repeating the cache read. No provider method is invoked
+to create a vote record. Failure leaves the samples unusable.
+
+On CDC compare the RAIL cache generation with the PIL bind. Results 0,
+1, 2 and 3 mean empty, missing provider, missing command database and
+rejected cache. Result 4 carries 22 observations. Each pair is voltage
+then enable in the order of the eight WCN supplies followed by ldom5,
+ldom1 and ldoi2. State 0 means no record, 1 means no matching DRV and
+2 means the DRV record was observed. The two presence flags distinguish
+missing values from zero. A late driver cache cannot establish prior
+AP ownership. Nothing copies its contents into a device power grant.
+
 ## R32 combined image
 
 The R31 loader format remains unchanged. Supply the new fileset from

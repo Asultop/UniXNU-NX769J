@@ -1,9 +1,11 @@
 # NX769J modem control
 
 This package targets iOS 27.0.1 (24A446), iPhone17,2 / D94AP.
-It provides private firmware staging, read-only SMEM observation, a single-peer
-QRTR v1 router and the Redwood QMI client helpers. The board build does not
-start a modem or install a GLINK endpoint through this package.
+It provides private firmware staging, read-only SMEM observation and an
+owner-driven GLINK IPCRTR endpoint with a QRTR v1 router and DMS client.
+R33 links the board worker in the 24A446 RAM Data configuration. Without
+an independent PAS and SMEM owner the worker can read and check the
+images, but it cannot start the modem or publish any messages.
 
 ## Resource sources
 
@@ -43,9 +45,14 @@ the result only on `NxMpssOk`. No signature or rollback check occurs here.
 The vendor IPA node links `ipa_fws` to `ipa_gsi_region@9b090000`. The
 64 KiB `ipa_fw_region@9b080000` remains a gap in this private layout.
 Never copy the whole span to physical memory. The existing ADSP read grant
-cannot cover this transfer. Hardware integration needs a separate bounded
-LUN 4 modem_a grant after GPT validation, private allocation, independent
-ownership checks for each reservation and a PAS owner with shutdown support.
+cannot cover this transfer. The MPSS reader checks both LUN 4 GPT headers
+and compares all 96 entries before mounting modem_a. It accepts up to
+40960 sectors in 8192 commands, with at most 16 sectors per command.
+It has no write callback. Normal root or Data I/O uses a different path.
+The worker uses a private allocation, verifies all 49 loads and seals the
+pages read-only before any handoff. It frees those pages after the
+synchronous consumer returns. The consumer must verify ownership and
+authenticate each image through PAS before use.
 
 Call `nx769j_mpss_observe` with a zeroed sample and retain it across polls.
 The callback reads one aligned 32-bit SMEM word at a time. A successful poll
@@ -53,10 +60,64 @@ means the AP/MPSS partition and slave state were readable. Only a clean
 low-to-high transition in item 435 sets `ready_edge`. A missing descriptor
 or FIFO leaves `rings_valid` clear. A complete pending IPCRTR OPEN at the
 RX tail sets `ipcrtr_open_pending`. The observer never acknowledges an
-interrupt, consumes a frame or publishes an endpoint. The owner must still
-negotiate GLINK channels and intents before attaching QRTR.
+interrupt, consumes a frame or publishes an endpoint.
 
-## Integration
+## MPSS worker
+
+The four-byte `/defaults/nx769j-mpss-stage` property selects the worker.
+It starts after both signed roots are published and the battery firmware
+survey returns. It waits up to 120 seconds for Data addon installation
+before staging. Reads yield between bursts. Check `NX769J MPSS media`,
+`stage` and `launch` separately on CDC. Without a registered owner,
+expect `owner=0 started=0` even if the private image passed every check.
+
+Use a single worker that can sleep. The endpoint reserves the singleton QRTR router. It binds
+the DMS handle directly and leaves the default QMI transport unchanged.
+
+1. Provide `nx769j_mpss_io` for one boot generation. The platform owner
+   must independently validate the AP/MPSS partition, item ranges and
+   exclusive IPCC client 2 signal 0. A null rings argument checks the
+   generation before the survey. Enforce ownership in every write and
+   doorbell callback, including revocation during a poll. Pin mappings
+   until the worker returns.
+2. Call `nx769j_mpss_link_start` when the slave state exists and Ready is
+   low. The platform must provision the ring items. The endpoint neither
+   allocates them nor resets cursors. Poll through a fresh Ready edge
+   using `nx769j_mpss_link_poll` with monotonic milliseconds. Continue
+   polling on a timer and after an IPCC notification. Each poll processes
+   up to 32 incoming commands. Supply a platform deadline for bring-up.
+3. The endpoint negotiates GLINK v1 with optional intent reuse, opens
+   IPCRTR in both directions, advertises two 8224-byte receive buffers
+   and reserves one more for a peer request. Only the TX ring, TX head
+   and RX tail may be written. The peer must retain the same layout and
+   advance its cursors within available space. The TX FIFO needs at least
+   96 bytes and RX needs 80. TX keeps 24 bytes free. The endpoint handles
+   64 remote intents, eight queued control or query packets and fragmented
+   inbound data. Unserved channel advertisements receive no OPEN_ACK.
+4. A QRTR NEW_SERVER for service 2 version 1 selects the first DMS peer.
+   The only QMI queries are [Get Operating Mode and Get Power State](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-dms.json).
+   Both have empty requests. The client checks reply identity, mandatory
+   TLVs and the operation result. Read fields only with their validity
+   flags. Queries have two-second deadlines and cycles repeat after ten
+   seconds. Samples expire at 15 seconds or on peer removal. Modem power
+   flags and battery level do not replace PMIC telemetry.
+5. A transport failure clears the returned status and tears down local
+   state. On shutdown call `nx769j_mpss_link_stop` before releasing the
+   mappings. The platform owns remote reset and any subsequent generation.
+
+The GLINK receive slots and QRTR transmit packet are allocated at
+connection time. Stop releases them after the final callback. The
+Ready, channel and DMS deadlines are 30, 45 and 60 seconds respectively.
+The owner must clean up a failed launch and remain pinned on uncertain
+shutdown. The current board supplies no such physical owner.
+   This package grants no PAS, RF, EFS or SIM authority.
+
+The GLINK framing and FIFO reserves follow caihong's `QcomGlink.c` at
+6c50d12 and the NX769J MSM kernel's native SMEM transport. The NX789J
+Redwood helpers provide the secondary QMI reference. The live owner,
+modem boot and handset transaction evidence remain outstanding.
+
+## Standalone router integration
 
 1. Serialize all router operations on the GLINK owner thread. Once IPCRTR
    is ready, pass a synchronous transmit callback and the local node to
@@ -86,19 +147,22 @@ outside this implementation.
 
 ## Host checks
 
-Run `python -B -m unittest -v scripts.test_nx769j_baseband` from the device
+Run `python -B -m unittest -v scripts.test_nx769j_baseband scripts.test_nx769j_mpss_storage scripts.test_nx769j_mpss_worker` from the device
 repository with a C11 compiler and pthreads. The FDT test uses
 `out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb` when present.
-The integration test supplies a scripted byte endpoint and links the C
-router, board contract and QMI helpers. It checks the DMS Get Operating
-Mode request against fixed bytes and injects independent reply frames.
-Its operating mode is synthetic. No modem firmware or device is needed.
+The standalone router test supplies a scripted byte endpoint. The MPSS
+link test exercises the actual SMEM walker, GLINK, router and QMI client
+with a synthetic peer. It checks both GET packets byte for byte, split
+replies, ring wrap, credit ordering, service churn, missing TLVs, stale
+samples, backpressure and grant loss. Neither test needs a modem.
 
 For both real firmware replays, install OpenSSL development headers on the
 host and set `NX769J_FIRMWARE` to the directory containing
 `Official/9008/modem.img` and `HyperOS4/Firmware/Firmware/modem.img`.
 The optional test compares the entire private buffer with independent
-SHA-256 values and injects five faults. The SMEM test uses a synthetic
+SHA-256 values and injects five faults. The storage replay requires
+the primary and backup GPT captures under `out/r25/android-charge`.
+The SMEM test uses a synthetic
 partition, including a wrapped IPCRTR OPEN and unstable cursor reads.
 
 ## Isolated XNU archive
@@ -109,14 +173,16 @@ a completed 24A446 build. Give each configuration a separate output directory.
 ```sh
 python3 -B scripts/build-nx769j-baseband.py \
   --tree ~/unixnu-out/r23-data/nx769j/ios-27.0.1-24A446/nx769j_ios27_ram/tree \
-  --out out/r25-baseband
+  --out out/r33/linked
 ```
 
 The script checks the XNU source revision, reuses the BSD C compile record
 and validates the arm64e iOS 27.0 deployment of each object. It checks the
 public API and matches imports against the unstripped kernel. For symbols
 localized by the kernel link it also requires an external definition in
-an object listed by `link.filelist`. The output contains three objects,
+an object listed by `link.filelist`. The default output contains four objects,
 `libNX769JBaseband.a` and a `baseband-build.json` report with SHA-256 hashes.
 The archive is for built-in integration only. The checks leave the kernel
 unchanged and do not exercise a live GLINK endpoint or Apple cellular ABI.
+The RAM build uses the same compile helper when assembling the board's
+ShengUfs archive. Do not link the isolated archive a second time.

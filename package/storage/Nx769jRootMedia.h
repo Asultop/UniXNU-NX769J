@@ -127,6 +127,7 @@ static void nxStorageTraitsInstall()
 #ifdef NX769J_RAM_DATA
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "Nx769jAdspSplit.h"
+#include "Nx769jMpssHandoff.h"
 #include "../battery/adsp/FirmwarePair.h"
 
 // All LUN 4 reads are field-checked here before reaching the verified driver.
@@ -290,6 +291,9 @@ static void nxModemSurveyThread(void *, wait_result_t)
     for (unsigned tick = 0; tick != 600 && native_ufs_blocks_published < 2; ++tick) IOSleep(100);
     if (native_ufs_blocks_published < 2) return;
     nxModemSurvey();
+    // The MPSS worker has a separate LUN 4 grant. Do not hold an ADSP
+    // staging allocation or delay the authenticated battery launch for it.
+    nx_mpss::start();
     // No media references or provider locks survive between observations.
     IOSleep(5000);
     nxStorageRegistry(1);
@@ -393,7 +397,7 @@ static void nxStartRootMedia()
             printf("NX769J RAM Data started bytes=%llu\n", (unsigned long long)native_ram_block_bytes);
         }
     }
-    if (nxModemSurveyEnabled()) {
+    if (nxModemSurveyEnabled() || nx_mpss::requested()) {
         thread_t survey = nullptr;
         if (kernel_thread_start(nxModemSurveyThread, nullptr, &survey) == KERN_SUCCESS) thread_deallocate(survey);
         else printf("SourceStorage: modem survey thread start failed\n");

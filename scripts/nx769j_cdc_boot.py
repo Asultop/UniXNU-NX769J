@@ -95,6 +95,8 @@ class KernelProgress:
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
         rb'NX769J (PANEL refresh|DPU qualify|DPU latch (?:confirmed|slow)|DISPLAY SMMU (?:start|slot)|'
+        rb'RAIL (?:cache|word=(?:2[01]|1\d|\d))|'
+        rb'MPSS (?:media|stage|smem n=[01]|smem|launch|thread|retired|link)|'
         rb'camera: probe|BATT PIL (?:launch (?:valid|unavailable)|bound|channel|first GET|retired|incomplete)|BATT adsp (?:start|reset)|'
         rb'BATT adsp: sample|BATT adsp:|GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
@@ -179,6 +181,7 @@ class KernelProgress:
         self.events = {}
         self.battery_events = deque(maxlen=64)
         self.wifi_events = deque(maxlen=16)
+        self.modem_events = deque(maxlen=16)
         self.reset_battery()
         self.last_periodic = {}
         self.kernel_watchdog = False
@@ -506,7 +509,9 @@ class KernelProgress:
                 self._battery(line)
             if match := self.hardware.search(line):
                 detail = match[0].rstrip().decode('ascii')
-                if match[1] == b'WIFI worker':
+                if match[1] == b'MPSS link':
+                    self._recent(self.modem_events, ('mpss-link', detail), detail)
+                elif match[1] == b'WIFI worker':
                     self._recent(self.wifi_events, ('wifi-worker', detail), detail)
                 elif match[1] != b'BATT adsp: sample':
                     self._record(('hardware', match[1]), detail)
