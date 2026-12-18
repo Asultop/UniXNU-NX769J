@@ -20,6 +20,16 @@ WSL_PATH = ROOT / "out/r24-uefi/wsl-path.txt"
 @unittest.skipUnless(MODEM.is_file() and (os.getenv("NX769J_MU") or WSL_PATH.exists()),
                      "requires HyperOS4 modem.img and WSL Mu_Basecore")
 class ChargerPil(unittest.TestCase):
+    def test_owner_transfer(self):
+        mu = os.getenv("NX769J_MU") or WSL_PATH.read_text().strip() + "/Mu_Basecore"
+        with tempfile.TemporaryDirectory(dir=ROOT / "out") as scratch:
+            work = Path(scratch).relative_to(ROOT).as_posix()
+            subprocess.run(["wsl.exe", "-e", "bash", "-ec", """
+                export NX769J_MU="$1" TMPDIR="$(realpath "$2")"
+                bash firmware/charger/tests/test-flow.sh
+                bash firmware/charger/tests/test-ufs-transfer.sh
+            """, "transfer", mu, work], cwd=ROOT, check=True)
+
     def test_loader(self):
         from pyfatfs.PyFatFS import PyFatFS
         mu = os.getenv("NX769J_MU") or WSL_PATH.read_text().strip() + "/Mu_Basecore"

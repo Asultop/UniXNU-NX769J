@@ -59,7 +59,7 @@ From the board checkout run the following with Mu_Basecore available.
 wsl -e bash firmware/charger/tests/test-ufs-transfer.sh
 ~~~
 
-The test compiles an AARCH64 object and runs 56 x64 mock cases. It uses
+The test compiles an AARCH64 object and runs 58 x64 mock cases. It uses
 out/r24-uefi/wsl-path.txt unless NX769J_MU supplies the WSL Mu_Basecore
 path. It runs no vendor driver. Real qualification still needs the exact
 UFSDxe revision's ownership and exit behavior, a verified all-LUN seal,

@@ -30,6 +30,7 @@ EXTRA_TESTS = (
     'test_nx769j_storage_addon.py',
     'test_nx769j_wcn_power.py',
     'test_nx769j_charger_pil.py',
+    'test_probe_usb_console.py',
     'test_nx769j_data_adt.py',
     'test_nx769j_data_policy.py',
     'test_macho_object_edit.py',
@@ -173,7 +174,13 @@ def commands() -> list[tuple[str, list[str]]]:
         ('SM8650 platform checks', [sys.executable, str(ROOT / 'scripts/check-sm8650-platform.py')]),
     ]
     for path in package_tests():
-        result.append((path.name, [sys.executable, str(path)]))
+        # A module containing only TestCase definitions exits successfully
+        # without running any tests when invoked as a script.
+        if '__main__' in path.read_text(encoding='utf-8'):
+            command = [sys.executable, str(path)]
+        else:
+            command = [sys.executable, '-m', 'unittest', 'discover', '-s', str(path.parent), '-p', path.name]
+        result.append((path.name, command))
     return result
 
 

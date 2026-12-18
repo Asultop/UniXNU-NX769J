@@ -5,10 +5,19 @@ and boot path do not link it. The integrating application must declare the
 library class in its package, map the INF and provide a working BaseCryptLib
 SHA-256 implementation. Never use the null crypto library.
 
-Call Nx769jCollectChargerEvidence and then Nx769jStartChargerPil once from the
-committed normal XNU path after BDS connects all UFS filesystems. Stay at
-TPL_APPLICATION before the final memory map and keep the recovery watchdog
-active. Stop on any status other than EFI_SUCCESS.
+Call Nx769jChargerPrepare once from the committed normal XNU path after
+BDS connects all required filesystems and the final payload read completes.
+Use one zeroed flow, the loaded kernel mailbox and the current owner
+provider. Stay at TPL_APPLICATION before the final memory map and keep
+the recovery watchdog active. Preparation collects the evidence, checks
+exclusive AP ownership, calls PIL and seals the UFS transfer. After a
+successful preparation call Nx769jChargerFinish once with the final
+ExitBootServices result. No boot services may run in the finish path.
+Stop the transfer on any status other than EFI_SUCCESS.
+
+The [pinned stock UFSDxe](owner/README.md) still issues requests in its
+exit callback. It cannot satisfy the provider contract. Do not assert
+ExclusiveUfsHandoff or dispatch this experimental image.
 
 - Keep the normal entry shim's NX_INFO and its original FDT and initrd mapped.
   The collector checks bounds, both CRCs, /chosen addresses and the bootconfig
@@ -49,6 +58,7 @@ Run `python -B scripts/test_nx769j_charger_pil.py` from the board checkout.
 The Windows test uses pyfatfs and WSL Clang with Mu_Basecore headers and
 host libcrypto, zlib, dtc and libfdt. It compiles AARCH64 objects and runs
 x64 mocks against all 60 split and metadata files and both stock firmware
-images. Stock GPT entries use simulated end-of-disk headers and backup tables.
+images. It also runs 49 simulated boot flows and 58 UFS transfer cases.
+Stock GPT entries use simulated end-of-disk headers and backup tables.
 The test builds its own ABL tree and bootconfig. It neither links an FD nor
 invokes vendor code.

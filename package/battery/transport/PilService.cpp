@@ -35,7 +35,7 @@ static volatile uint32_t *mapWindow(uint64_t address, uint32_t bytes) {
 }
 
 struct Service {
-    unsigned phase;
+    unsigned phase, rejected;
     uint64_t generation, lastMs, cycleMs, completedMs;
     bool held, pendingRefresh;
     volatile uint32_t *smem, *mutex, *ipcc;
@@ -174,10 +174,16 @@ struct Service {
             if (event == Battmgr::Result::Done) {
                 const auto *sample = link.fresh(stamp);
                 nx769j_battery_state state{};
-                if (!sample || !batteryStateFromSample(*sample, nowMs, state))
-                    return retire("sample");
+                if (!link.up()) return retire("sample");
                 completedMs = nowMs;
                 pendingRefresh = true;
+                // A complete GET sequence may contain a rejected property.
+                // Retry a whole cycle without returning the preceding sample.
+                if (!sample || !batteryStateFromSample(*sample, nowMs, state)) {
+                    if (++rejected == 1 || rejected % 15 == 0)
+                        printf("NX769J BATT PIL incomplete cycles=%u\n", rejected);
+                    return finish(Online, false);
+                }
                 *static_cast<nx769j_battery_state *>(out) = state;
                 return finish(Online, true);
             }

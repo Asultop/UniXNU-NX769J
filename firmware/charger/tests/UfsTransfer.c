@@ -12,6 +12,7 @@ typedef struct {
   UINTN BadRead;
   UINT32 Value;
   EFI_STATUS ReadStatus;
+  BOOLEAN OmitCounts;
 } MOCK;
 
 STATIC int Handles[3];
@@ -24,7 +25,10 @@ STATIC EFI_STATUS EFIAPI
 Observe (VOID *Context, NX769J_UFS_OWNER *Owner)
 {
   assert (Context == &Mock && Mock.Reads == 0);
-  *Owner = Mock.Owner;
+  if (Mock.OmitCounts)
+    memcpy (Owner, &Mock.Owner, OFFSET_OF (NX769J_UFS_OWNER, OpenFiles));
+  else
+    *Owner = Mock.Owner;
   return Mock.Observation;
 }
 
@@ -91,6 +95,8 @@ int main (void)
   DENY (Mock.Owner.Modem = Handles);
   DENY (Mock.Owner.OpenFiles++);
   DENY (Mock.Owner.PendingRequests++);
+  DENY (Mock.OmitCounts = TRUE);
+  DENY (Mock.Owner.DmaDrained = 2);
   DENY (Mock.Owner.CallbacksRetired = FALSE);
   DENY (Mock.Owner.DmaDrained = FALSE);
   DENY (Mock.Owner.AllLunsSealedThroughExit = FALSE);

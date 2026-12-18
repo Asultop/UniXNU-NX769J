@@ -337,10 +337,10 @@ static void optionalTimeout() {
     p.offer();
     for (unsigned cycle = 0; cycle < 2; ++cycle) {
         for (unsigned i = 0; i < Battmgr::Fields; ++i) {
-            if (i == Battmgr::Voltage && cycle) continue;
+            if (i == Battmgr::Full && cycle) continue;
             p.request(readings[i].op, readings[i].id);
             assert(p.command(Peer::DSP | 14, 73) == Step::Progress);
-            if (i == Battmgr::Voltage) {
+            if (i == Battmgr::Full) {
                 p.time.ms += 2000;
                 assert(p.t.poll(p.time, 0, p.out) == Step::Progress && p.out.event == Result::Next);
                 assert(!p.out.bytes && p.t.up());
@@ -352,7 +352,7 @@ static void optionalTimeout() {
             assert(p.input(40) == Step::Progress);
         }
         const auto *s = p.t.fresh(p.time);
-        assert(s && s->valid == (AllValid & ~(1u << Battmgr::Voltage)) && !s->has(Battmgr::Voltage));
+        assert(s && s->valid == (AllValid & ~(1u << Battmgr::Full)) && !s->has(Battmgr::Full));
         assert(!p.t.refresh(2) && p.t.refresh(1) && !p.t.refresh(1));
     }
     p.request(0x30, 4);

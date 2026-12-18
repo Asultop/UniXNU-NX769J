@@ -50,3 +50,5 @@ private:
 
 // Return a bitmask of PAS metadata which cannot yet be freed (DTB 1, DSP 2).
 extern "C" unsigned nx769j_adsp_pair_verified(const nx769j_power::FirmwarePair *pair);
+// Only a completed current-boot PIL transfer can request the production audit.
+extern "C" bool nx769j_adsp_pil_pending(void);

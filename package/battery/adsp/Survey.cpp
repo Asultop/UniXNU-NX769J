@@ -6,6 +6,8 @@
 #include "ProxyBus.h"
 #include "../transport/Smp2pBoot.h"
 #include "../transport/GlinkAdapter.h"
+#include "../transport/PilService.h"
+#include "../../../firmware/charger/Nx769jChargerMailbox.h"
 #include "../Nx769jBatteryTransport.h"
 #include <kern/cpu_data.h>
 #include <mach/mach_time.h>
@@ -13,6 +15,7 @@
 
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 extern "C" void nx769j_adsp_survey(void);
+extern "C" void Nx769jBatteryBoot(void);
 // Same declaration as MACH_KERNEL_PRIVATE mach/arm/vm_param.h. The
 // driver compile record does not expose the private pmap declarations.
 extern "C" unsigned long gPhysBase, gPhysSize;
@@ -90,6 +93,10 @@ Q6 *binding;
  * initialized adapter to the battery worker once and retire it on loss.
  * The worker must never read the cold survey or proxy's binding pointer. */
 static GlinkAdapter batteryLink;
+// DarwinBoot can populate this file-backed slot exactly once in RAM.
+// A partial handoff excludes both the cold survey and the PIL service.
+alignas(64) static volatile NX769J_CHARGER_MAILBOX chargerBox = {NX_CHARGE_TAG, 0, 0, 0, {}};
+static unsigned pilAttempt;
 static unsigned batteryActive;
 static bool batteryRefresh;
 static unsigned batteryPolls, batterySamples, batteryRejects;
@@ -140,9 +147,10 @@ nx769j_adsp_battery_sample(void *state, unsigned size, uint64_t nowMs)
 {
     using namespace nx769j_power;
     auto *out = static_cast<nx769j_battery_state *>(state);
-    if (out == nullptr || size != sizeof(*out) ||
-        !__atomic_load_n(&batteryActive, __ATOMIC_ACQUIRE))
-        return false;
+    if (out == nullptr || size != sizeof(*out)) return false;
+    const unsigned active = __atomic_load_n(&batteryActive, __ATOMIC_ACQUIRE);
+    if (active == 2) return nx769j_pil_service_sample(state, size, nowMs);
+    if (active != 1) return false;
     if (batteryRefresh && !batteryLink.refresh(Generation)) {
         batteryReset("refresh");
         return false;
@@ -155,7 +163,11 @@ nx769j_adsp_battery_sample(void *state, unsigned size, uint64_t nowMs)
         if (event == Battmgr::Result::Done) {
             const auto *sample = batteryLink.fresh({Generation, nowMs});
             if (sample == nullptr || !batteryStateFromSample(*sample, nowMs, *out)) {
-                batteryReset("sample");
+                if (!batteryLink.up()) batteryReset("sample");
+                else {
+                    ++batteryRejects;
+                    batteryRefresh = true;
+                }
                 return false;
             }
             ++batterySamples;
@@ -238,12 +250,38 @@ static void proxyPass() {
 }
 } // namespace
 
+extern "C" bool nx769j_adsp_pil_pending(void) {
+    NX769J_CHARGER_PROOF proof{};
+    const bool ready = NxChargerRead(&chargerBox, &proof);
+    if (!ready)
+        printf("NX769J BATT PIL launch unavailable state=%u vacant=%u\n",
+               chargerBox.State, unsigned(NxChargerVacant(&chargerBox)));
+    return ready;
+}
+
 extern "C" unsigned nx769j_adsp_pair_verified(const nx769j_power::FirmwarePair *pair) {
+    static AdspBoot boot{};
+    if (!NxChargerVacant(&chargerBox)) {
+        if (__atomic_exchange_n(&pilAttempt, 1u, __ATOMIC_ACQ_REL)) return 0;
+        NX769J_CHARGER_PROOF proof{};
+        uint32_t mode = 0;
+        const bool valid = NxChargerRead(&chargerBox, &proof) &&
+            PE_parse_boot_argn("nx769j-batt", &mode, sizeof(mode)) && mode == 2 &&
+            !PE_parse_boot_argn("nx769j-adsp-proxy", &mode, sizeof(mode)) &&
+            pair && pair->family == 2 && boot.inspect(*pair, gPhysBase, gPhysSize);
+        const bool started = valid && nx769j_pil_service_start(&proof);
+        printf("NX769J BATT PIL launch valid=%u started=%u\n", unsigned(valid), unsigned(started));
+        if (started) {
+            __atomic_store_n(&batteryActive, 2u, __ATOMIC_RELEASE);
+            Nx769jBatteryBoot();
+        }
+        // PIL owns the running image. No PAS submission retained our audit buffers.
+        return 0;
+    }
     if (!requestedProxy()) {
         __atomic_store_n(&pairVerified, 1u, __ATOMIC_RELEASE);
         return 0;
     }
-    static AdspBoot boot{};
     const bool valid = pair && boot.inspect(*pair, gPhysBase, gPhysSize);
     printf("NX769J ADSP grant valid=%u ram=%llx,%llx mdt64=%u,%u\n", unsigned(valid),
            (unsigned long long)gPhysBase, (unsigned long long)gPhysSize,
@@ -277,7 +315,7 @@ extern "C" void nx769j_adsp_survey(void) {
     static bool pending;
     static Smp2p link;
     static bool master, published;
-    if (samples >= 12) return;
+    if (!NxChargerVacant(&chargerBox) || samples >= 12) return;
     if (++samples == 1) {
         uint32_t opt = 0;
         master = PE_parse_boot_argn("nx769j-smp2p", &opt, sizeof(opt)) && opt == 1 &&

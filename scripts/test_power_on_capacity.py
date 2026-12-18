@@ -450,6 +450,21 @@ class DiagnosticTests(unittest.TestCase):
         master = ['nx769j-smp2p=1']
         smem = owner + b'nx769j-smp2p\0NX769J ADSP smp2p \0NX769J ADSP master rc=\0NX769J ADSP master blocked\0'
         boot.check_early_console(smem, paired, split + stage + link + master, root)
+        pil_args = split + stage + link + master + ['nx769j-batt=2']
+        markers = (b'nx769j-batt\0NX769J BATT adsp start gen=\0NX769J BATT adsp reset reason=\0'
+                   b'NX769J BATT PIL launch valid=\0NX769J BATT PIL bound gen=\0'
+                   b'NX769J BATT PIL retired gen=\0NX769J BATT adsp: sample=\0')
+        slot = 512 + 0x10100
+        pil = bytearray(smem + markers)
+        pil[slot:slot + 8] = b'NX9CHRG1'
+        struct.pack_into('<QQQ', pil, 344 + 32, 0x10300, 512, 0x10300)
+        boot.check_early_console(pil, paired, pil_args, root)
+        for offset, value in [(slot, b'bad'), (slot + 8, b'\x02'), (slot + 391, b'\x01'),
+                              (slot + 448, b'NX9CHRG1'), (pil.index(b'PIL bound'), b'xxx')]:
+            bad = bytearray(pil)
+            bad[offset:offset + len(value)] = value
+            with self.subTest(pil=offset), self.assertRaisesRegex(ValueError, 'PIL battery'):
+                boot.check_early_console(bad, paired, pil_args, root)
         power_chain = split + stage + link + master + ['nx769j-keys=1', 'nx769j-bcl=1']
         proxy = ['nx769j-adsp-proxy=1']
         ready = (smem + monitored + b'nx769j-adsp-proxy\0NX769J ADSP grant valid=\0NX769J ADSP votes rc=\0'

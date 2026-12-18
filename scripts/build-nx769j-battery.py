@@ -11,7 +11,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE, check_object  # noqa: E402
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
-SOURCES = (DEVICE / 'package/battery/Nx769jBattery.cpp', DEVICE / 'package/battery/adsp/Survey.cpp')
+SOURCES = (DEVICE / 'package/battery/Nx769jBattery.cpp', DEVICE / 'package/battery/adsp/Survey.cpp',
+           DEVICE / 'package/battery/transport/PilService.cpp')
 OUT = ROOT / 'build/nx769j-battery'
 RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 
@@ -19,6 +20,8 @@ RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/I
 def compile_command(record, destination, source):
     """The IOPlatformExpert compile line with this source and output, warnings as errors."""
     arguments, command, index = record['arguments'], [], 0
+    if arguments.count(record['file']) != 1 or arguments.count('-o') != 1 or '-c' not in arguments:
+        raise SystemExit('Invalid IOPlatformExpert compile recipe')
     while index < len(arguments):
         value = arguments[index]
         if value == record['file']:
@@ -26,15 +29,23 @@ def compile_command(record, destination, source):
         elif value == '-o':
             command.extend(['-o', str(destination)])
             index += 1
-        elif value == '-Xclang' and arguments[index + 1].startswith('-W'):
+        # Never overwrite the source recipe or XNU's incremental dependencies.
+        elif value in ('-MF', '-MT', '-MJ', '-MQ', '--serialize-diagnostics', '-serialize-diagnostics'):
+            index += 1
+        elif value in ('-MD', '-MMD', '-MP') or value.startswith(('-MF', '-MJ', '-MT', '-MQ')):
+            pass
+        elif value == '-Xclang' and index + 1 < len(arguments) and arguments[index + 1].startswith('-W'):
             index += 1
         elif not value.startswith('-W'):
             command.append(value)
         index += 1
     # The same warning set as build-nx769j-probes.py: XNU's own headers trip the rest.
-    return command + ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
-                      '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-                      '-Wno-unnecessary-virtual-specifier', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+    command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
+                '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                '-Wno-unnecessary-virtual-specifier', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+    if '-Wno-missing-designated-field-initializers' in arguments:
+        command.append('-Wno-missing-designated-field-initializers')
+    return command
 
 
 def main():

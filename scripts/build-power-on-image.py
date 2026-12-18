@@ -575,6 +575,15 @@ def check_early_console(kernel, loader, arguments, root=None):
     smp2p = [a for a in arguments if a.partition('=')[0] == 'nx769j-smp2p']
     proxy = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-proxy']
     battery = [a for a in arguments if a.partition('=')[0] == 'nx769j-batt']
+    # Older kernels only support the cold survey. A PIL-capable image must
+    # carry both the proof destination and the live worker, never a saved grant.
+    pil = b'NX769J BATT PIL ' in kernel or b'NX9CHRG1' in kernel
+    if pil and battery:
+        require(not proxy and 'nx769j-cdc-early=1' in arguments and
+                all(marker in kernel for marker in (
+                    b'NX769J BATT PIL launch valid=', b'NX769J BATT PIL bound gen=',
+                    b'NX769J BATT PIL retired gen=', b'NX769J BATT adsp: sample=')),
+                'Incomplete PIL battery service or conflicting cold proxy')
     if battery:
         require(battery == ['nx769j-batt=2'] and smp2p == ['nx769j-smp2p=1'] and
                 aop == ['nx769j-aop-link=1'] and
@@ -675,6 +684,7 @@ def check_early_console(kernel, loader, arguments, root=None):
     pos, end = 32, 32 + cmd_bytes
     require(end <= len(kernel), 'Truncated kernel commands')
     mailbox = 0
+    charger_slots = 0
     threaded = False
     code = seal = None
     for _ in range(count):
@@ -689,6 +699,14 @@ def check_early_console(kernel, loader, arguments, root=None):
             require(size <= mem and start + size <= len(kernel) and sections * 80 <= length - 72,
                     'Bad kernel segment bounds')
             if prot == 3:
+                if pil and battery:
+                    slot = kernel.find(b'NX9CHRG1', start, start + size)
+                    while slot >= 0:
+                        if (va + slot - start) % 64 == 0:
+                            require(slot + 392 <= start + size and not any(kernel[slot + 8:slot + 392]),
+                                    'Truncated or nonzero PIL battery mailbox')
+                            charger_slots += 1
+                        slot = kernel.find(b'NX9CHRG1', slot + 8, start + size)
                 at = kernel.find(b'NX27LOG1', start, start + size)
                 while at >= 0:
                     if (va + at - start) % 64 == 0 and at + 0x10100 <= start + size:
@@ -715,6 +733,8 @@ def check_early_console(kernel, loader, arguments, root=None):
                         seal = kernel[offset:offset + nbytes]
         pos += length
     require(pos == end and mailbox == 1, 'Expected one aligned, writable early console mailbox')
+    if pil and battery:
+        require(charger_slots == 1, 'Expected one aligned, writable PIL battery mailbox')
     if kind == 2:
         require(threaded, 'Missing standalone __thread_starts. Use nx769j_ios27_native_defconfig')
         # Mirror seal-source-crypto-kernel.py without modifying the payload.

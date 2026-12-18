@@ -4,10 +4,9 @@
 //
 // Ported from the RedwoodBattery implementation in
 // 3rds/nx789j-hakios-ios26/patches/xnu-12377/added/iokit/Kernel/RedwoodBattery.cpp,
-// which publishes the same class for the sibling port. Only the identity differs:
-// the readings come from this board's PMIC gauge rather than an audio DSP, so
-// Nx769jBatteryReport() takes the decoded state and nothing here talks to the
-// bus. The class is attached at start, but it is not registered until the first
+// which publishes the same class for the sibling port. NX769J receives
+// authenticated PMIC GLINK readings through the ADSP battery service.
+// The class is attached at start, but it is not registered until the first
 // complete reading. Registering an empty service makes the status bar retain 0%.
 //
 
@@ -456,6 +455,14 @@ compute_adapter_rating(const struct nx769j_battery_state * b,
 	out->is_wireless = false;
 }
 
+static bool
+batteryCharging(const struct nx769j_battery_state * b)
+{
+	/* The transport has already excluded suspended input from status 1.
+	 * Keep the same pack-current check for explicit diagnostic readings. */
+	return b->present && b->external && b->status == 1 && b->current_ua > 0;
+}
+
 void
 Nx769jBattery::report(const struct nx769j_battery_state * b)
 {
@@ -472,8 +479,8 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 	    (int32_t) nx769j_clamp_ll((long long) b->cycles, 0LL, NX769J_BATT_MAX_CYCLES) : 0;
 
 	compute_adapter_rating(b, &ar);
-	bool charging = ar.external_connected && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
-	bool fully_charged = ar.external_connected && (b->status == 4 || percent == 100);    /* POWER_SUPPLY_STATUS_FULL */
+	bool charging = batteryCharging(b);
+	bool fully_charged = b->present && b->status == 4; /* POWER_SUPPLY_STATUS_FULL */
 
 	/* IOPMPowerSource notifications alone do not update the root domain's AC
 	 * state, which starts attached. Push each presence edge through the same
@@ -506,7 +513,7 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 	    &temp_deci_kelvin)) {
 		number64("Temperature", (long long) temp_deci_kelvin);
 	}
-	if (b->charge_uah > 0) {
+	if (b->charge_uah >= 0) {
 		number("AppleRawCurrentCapacity",
 		    nx769j_clamp_ll((long long) b->charge_uah / 1000LL, 0LL, NX769J_BATT_MAX_MAH));
 	}
@@ -843,28 +850,36 @@ autoWorker(void * parameter, wait_result_t result)
 {
 	(void) parameter;
 	(void) result;
+	uint32_t samples = 0;
+	uint64_t lastActivityMs = autoNowMs();
 	for (;;) {
 		IOSleep(gAutoPpid != 0 ? kGaugePeriodMs : kAutoPeriodMs);
 		if (!gAutoRunning) {
 			continue;
 		}
 		struct nx769j_battery_state remote = {};
+		const uint64_t nowMs = autoNowMs();
 		if (nx769j_adsp_battery_sample != nullptr &&
-		    nx769j_adsp_battery_sample(&remote, sizeof(remote), autoNowMs())) {
+		    nx769j_adsp_battery_sample(&remote, sizeof(remote), nowMs)) {
+			lastActivityMs = nowMs;
 			gAutoReports = gAutoReports + 1;
-			if (gAutoReports == 1 || gAutoReports % 15 == 0) {
-				IOLog("NX769J BATT adsp: %d%%, %d mV, external %d, status %d, %u report(s)\n",
-				    nx769j_clamp_percent(remote.percent_hundredths),
-				    remote.voltage_uv / 1000, remote.external, remote.status, gAutoReports);
+			++samples;
+			if (samples <= 3 || samples % 15 == 0) {
+				printf("NX769J BATT adsp: sample=%u ms=%llu pct=%d uV=%d uA=%d uAh=%d "
+				    "external=%d status=%d charging=%d\n", samples,
+				    (unsigned long long) nowMs, nx769j_clamp_percent(remote.percent_hundredths),
+				    remote.voltage_uv, remote.current_ua, remote.charge_uah,
+				    remote.external, remote.status, batteryCharging(&remote));
 			}
 			Nx769jBatteryReport(&remote, sizeof(remote));
 			continue;
 		}
 		if (gAutoPpid == 0) {
-			gAutoRejects = gAutoRejects + 1;
-			if (gAutoRejects % 15 == 0) {
-				IOLog("NX769J BATT adsp: %u reject(s), waiting for the authenticated PMIC channel\n",
-				    gAutoRejects);
+			/* Most ticks wait for a GET reply or the next refresh.
+			 * The transport reports link failures and invalid cycles. */
+			if (nowMs - lastActivityMs >= 60000) {
+				printf("NX769J BATT adsp: waiting for a new sample, samples=%u\n", samples);
+				lastActivityMs = nowMs;
 			}
 			continue;
 		}
@@ -902,11 +917,7 @@ autoArm(uint32_t ppid, uint32_t reg)
 	    (unsigned) ppid, (unsigned) reg, kAutoPeriodMs);
 }
 
-/* Called once the console is alive. The pair is the one identification settled on, so
- * the published service follows the cell from boot instead of from whatever the last
- * typed reading set. A read that finds the SPMI window missing yet is counted as a
- * reject and retried on the next period, so this does not depend on which component
- * registers first. */
+/* Arm the authenticated service from the PIL handoff or legacy console. */
 extern "C" void
 Nx769jBatteryBoot(void)
 {
@@ -1022,14 +1033,14 @@ Nx769jBatteryReport(const void * state, unsigned size)
 	static bool announced;
 	static int last_ext = -1, last_chg = -1;
 	int cur_ext = b->external ? 1 : 0;
-	int cur_chg = (b->external && b->status == 1) ? 1 : 0;
+	int cur_chg = batteryCharging(b) ? 1 : 0;
 	int pct = nx769j_clamp_percent(b->percent_hundredths);
 	if (!announced) {
 		announced = true;
 		last_ext = cur_ext;
 		last_chg = cur_chg;
 		IOLog("Nx769jBattery: the battery's power source is up: %d%%, %s\n", pct,
-		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+		    b->external ? (cur_chg ? "charging" : "on a charger, not charging") : "not on a charger");
 	} else if (cur_ext != last_ext || cur_chg != last_chg) {
 		struct nx769j_adapter_rating ar;
 		compute_adapter_rating(b, &ar);

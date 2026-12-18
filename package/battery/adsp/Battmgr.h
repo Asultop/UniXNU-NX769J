@@ -14,9 +14,7 @@ public:
     enum Field : unsigned {
         Capacity, Present, Status, UsbOnline, Voltage, Temperature, Current,
         Charge, Full, Design, Cycles,
-        // Charger state is optional. The first four fields establish whether
-        // a fresh sample may be published at all; these preserve the adapter
-        // details iOS uses after that decision.
+        // Fields after Charge describe optional gauge and adapter details.
         ChargeType, BatteryMaxVoltage, Health, TimeToFull, TimeToEmpty,
         UsbVoltage, UsbCurrent, UsbVoltageMax, UsbCurrentMax,
         UsbInputCurrentLimit, UsbType, UsbAdapterType, UsbTemperature,
@@ -28,8 +26,11 @@ public:
     static constexpr size_t RequestBytes = 24;
     static constexpr uint64_t TimeoutMs = 2000;
     static constexpr uint64_t FreshMs = 15000;
+    // The power-source ABI cannot distinguish missing V, T, I or charge
+    // from a measured zero. Require the complete gauge group in one cycle.
     static constexpr uint32_t Required = (1u << Capacity) | (1u << Present) |
-                                         (1u << Status) | (1u << UsbOnline);
+        (1u << Status) | (1u << UsbOnline) | (1u << Voltage) |
+        (1u << Temperature) | (1u << Current) | (1u << Charge);
 
     // Numeric power_supply properties. Only capacity (%) and temperature
     // (0.1 C) change units. Keep voltage in uV and signed current in uA.
@@ -86,39 +87,41 @@ public:
         };
 
         bool charger(uint64_t nowMs, Charger &out) const {
+            Supply checked{};
+            return charger(nowMs, out, checked);
+        }
+
+        bool charger(uint64_t nowMs, Charger &out, Supply &checked) const {
             out = {};
-            if (nowMs < sampledMs || nowMs - sampledMs > FreshMs ||
-                !has(Status) || !has(UsbOnline))
-                return false;
-            const int32_t usb_online = value[UsbOnline];
-            const int32_t usb_present = has(UsbPresent) ? value[UsbPresent] : -1;
+            if (!supply(nowMs, checked)) return false;
+            const auto *v = checked.value;
+            out.valid = checked.valid;
             out.status_known = true;
-            out.status = value[Status];
+            out.status = v[Status];
             out.external_known = true;
-            out.external_connected = usb_online != 0 && usb_present != 0;
-            out.charging = out.external_connected && out.status == 1;
-            out.fully_charged = out.external_connected &&
-                (out.status == 4 || (has(Capacity) && value[Capacity] >= 10000));
-            out.battery_ma = has(Current) ? value[Current] / 1000 : 0;
+            out.external_connected = v[UsbOnline] && (!checked.has(UsbPresent) || v[UsbPresent]);
+            out.suspended = v[UsbSuspend] != 0;
+            // NX769J PPS can report zero USB current while the battery takes
+            // positive current. Check the pack direction before mA truncation.
+            out.charging = v[Present] && out.external_connected && !out.suspended &&
+                out.status == 1 && v[Current] > 0;
+            out.fully_charged = v[Present] && out.status == 4;
+            out.battery_ma = v[Current] / 1000;
             if (out.external_connected) {
-                out.suspended = has(UsbSuspend) && value[UsbSuspend] != 0;
-                out.usb_type = has(UsbType) ? value[UsbType] : 0;
-                out.adapter_type = has(UsbAdapterType) ? value[UsbAdapterType] : 0;
-                out.real_type = has(UsbRealType) ? value[UsbRealType] : 0;
+                out.usb_type = v[UsbType];
+                out.adapter_type = v[UsbAdapterType];
+                out.real_type = v[UsbRealType];
                 out.effective_type = out.real_type > 0 ? out.real_type :
                     (out.adapter_type > 0 ? out.adapter_type : out.usb_type);
-                out.input_mv = has(UsbVoltage) ? value[UsbVoltage] / 1000 : 0;
-                out.input_ma = has(UsbCurrent) ? value[UsbCurrent] / 1000 : 0;
-                out.input_max_mv = has(UsbVoltageMax) ? value[UsbVoltageMax] / 1000 : 0;
-                out.input_max_ma = has(UsbCurrentMax) ? value[UsbCurrentMax] / 1000 : 0;
-                out.input_limit_ma = has(UsbInputCurrentLimit) ?
-                    value[UsbInputCurrentLimit] / 1000 : 0;
-                out.input_temperature = has(UsbTemperature) ?
-                    (value[UsbTemperature] + (value[UsbTemperature] > 0 ? 5 : -5)) / 10 : 0;
-                out.typec_compliant = has(UsbTypeCCompliant) ? value[UsbTypeCCompliant] : 0;
-                out.typec_orientation = has(TypeCOrientation) ? value[TypeCOrientation] : 0;
+                out.input_mv = v[UsbVoltage] / 1000;
+                out.input_ma = v[UsbCurrent] / 1000;
+                out.input_max_mv = v[UsbVoltageMax] / 1000;
+                out.input_max_ma = v[UsbCurrentMax] / 1000;
+                out.input_limit_ma = v[UsbInputCurrentLimit] / 1000;
+                out.input_temperature = (v[UsbTemperature] + (v[UsbTemperature] > 0 ? 5 : -5)) / 10;
+                out.typec_compliant = v[UsbTypeCCompliant];
+                out.typec_orientation = v[TypeCOrientation];
             }
-            out.valid = valid;
             return true;
         }
     };

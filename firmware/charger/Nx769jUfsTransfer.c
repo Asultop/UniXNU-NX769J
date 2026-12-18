@@ -44,7 +44,9 @@ Nx769jUfsPrepareTransfer (
   NX769J_CHARGER_PROOF *Pending
   )
 {
-  NX769J_UFS_OWNER Owner = {0};
+  // The owner must actually report both zero counts. An omitted field
+  // cannot establish that no files or pending transfers remain.
+  NX769J_UFS_OWNER Owner = {.OpenFiles = MAX_UINTN, .PendingRequests = MAX_UINTN};
   NX769J_CHARGER_PROOF Proof = {0};
   if (Pending) {
     Proof = *Pending;
@@ -66,7 +68,7 @@ Nx769jUfsPrepareTransfer (
   if (Observe (Context, &Owner) != EFI_SUCCESS ||
       Owner.Generation != Generation || Owner.Controller != NX769J_UFS_BASE ||
       Owner.Lun1 != Lun1 || Owner.Lun4 != Lun4 || Owner.Modem != Modem ||
-      !Owner.AllLunsSealedThroughExit || !Owner.CallbacksRetired || !Owner.DmaDrained ||
+      Owner.AllLunsSealedThroughExit != TRUE || Owner.CallbacksRetired != TRUE || Owner.DmaDrained != TRUE ||
       Owner.OpenFiles || Owner.PendingRequests) {
     return EFI_ACCESS_DENIED;
   }

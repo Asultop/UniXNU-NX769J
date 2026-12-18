@@ -27,29 +27,32 @@ batteryStateFromSample(const Battmgr::Sample &sample, uint64_t nowMs,
     out = {};
     Battmgr::Supply supply{};
     Battmgr::Sample::Charger charger{};
-    if (!sample.supply(nowMs, supply) || !sample.charger(nowMs, charger)) {
+    if (!sample.charger(nowMs, charger, supply)) {
         return false;
     }
 
     out.size = sizeof(out);
     out.percent_hundredths = sample.value[Battmgr::Capacity];
     out.voltage_uv = supply.value[Battmgr::Voltage];
-    out.current_ua = batteryCurrentUaFromAndroid(sample.value[Battmgr::Current]);
-    out.temperature_hundredths = sample.has(Battmgr::Temperature) ?
-        sample.value[Battmgr::Temperature] : INT32_MIN;
+    out.current_ua = batteryCurrentUaFromAndroid(supply.value[Battmgr::Current]);
+    out.temperature_hundredths = sample.value[Battmgr::Temperature];
     out.present = sample.value[Battmgr::Present];
     out.external = charger.external_connected ? 1 : 0;
-    out.status = charger.status;
-    out.charge_uah = sample.has(Battmgr::Charge) ? sample.value[Battmgr::Charge] : 0;
-    out.full_uah = sample.has(Battmgr::Full) ? sample.value[Battmgr::Full] : 0;
-    out.design_uah = sample.has(Battmgr::Design) ? sample.value[Battmgr::Design] : 0;
-    out.cycles = sample.has(Battmgr::Cycles) ? sample.value[Battmgr::Cycles] : 0;
+    // The 96-byte ABI has no suspend flag. Report NOT_CHARGING for an
+    // unconfirmed CHARGING indication and leave the wire status in Sample.
+    out.status = charger.status == 1 && !charger.charging ? 3 : charger.status;
+    out.charge_uah = supply.value[Battmgr::Charge];
+    out.full_uah = supply.value[Battmgr::Full];
+    out.design_uah = supply.value[Battmgr::Design];
+    out.cycles = supply.value[Battmgr::Cycles];
     out.usb_type = charger.usb_type;
-    out.usb_voltage_uv = charger.input_mv * 1000;
-    out.usb_current_ua = charger.input_ma * 1000;
-    out.usb_volt_max_uv = charger.input_max_mv * 1000;
-    out.usb_curr_max_ua = charger.input_max_ma * 1000;
-    out.usb_icl_ua = charger.input_limit_ma * 1000;
+    if (charger.external_connected) {
+        out.usb_voltage_uv = supply.value[Battmgr::UsbVoltage];
+        out.usb_current_ua = supply.value[Battmgr::UsbCurrent];
+        out.usb_volt_max_uv = supply.value[Battmgr::UsbVoltageMax];
+        out.usb_curr_max_ua = supply.value[Battmgr::UsbCurrentMax];
+        out.usb_icl_ua = supply.value[Battmgr::UsbInputCurrentLimit];
+    }
     out.usb_adap_type = charger.adapter_type;
     out.usb_real_type = charger.real_type;
     out.usb_temp_deci_c = charger.input_temperature;

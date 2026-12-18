@@ -261,6 +261,12 @@ class BootProgressTest(unittest.TestCase):
                  b'NX769J DPU latch slow slot=1 flush=0x1 mismatch=0',
                  b'NX769J DPU latch confirmed=1 slot=1',
                  b'NX769J BATT adsp start gen=1',
+                 b'NX769J BATT PIL launch unavailable state=0 vacant=1',
+                 b'NX769J BATT PIL bound gen=7 version=1',
+                 b'NX769J BATT PIL launch valid=1 started=1',
+                 b'NX769J BATT PIL incomplete cycles=1',
+                 b'NX769J BATT PIL retired gen=7 reason=link',
+                 b'NX769J BATT adsp: sample=1 ms=2000 pct=35 uV=7850000 uA=4500000 uAh=1134000 external=1 status=1 charging=1',
                  b'NX769J BATT adsp: 75%, 8360 mV, external 1, status 1, 1 report(s)',
                  b'NX769J GOP time=half n=120 avg_us=12345 max_us=24000 over16=1 over33=0 over100=0']
         for line in lines:

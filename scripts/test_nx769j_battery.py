@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host checks for the NX769J battery publisher and its 24A446 selection."""
+import runpy
 import shutil
 import subprocess
 import sys
@@ -7,12 +8,40 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BATTERY = ROOT / 'package/battery'
 
 
 class BatteryTests(unittest.TestCase):
+    def test_pil_service(self):
+        compiler = shutil.which('c++') or shutil.which('g++') or shutil.which('clang++')
+        if not compiler:
+            self.skipTest('C++ compiler required')
+        tests = BATTERY / 'transport/tests'
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'pil-service.exe'
+            subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            '-I', str(tests / 'host'), str(tests / 'PilServiceHarness.cpp'),
+                            '-o', str(exe)], check=True)
+            for case in range(8):
+                with self.subTest(boot=case):
+                    subprocess.run([str(exe), str(case)], check=True, timeout=5)
+
+    def test_compile_record_is_read_only(self):
+        script = ROOT / 'scripts/build-nx769j-battery.py'
+        with patch.dict(sys.modules, kernel_target=Mock()), patch.object(sys, 'path', sys.path.copy()):
+            builder = runpy.run_path(str(script))
+        record = dict(file='IOPlatformExpert.cpp', arguments=[
+            'clang++', '-c', 'IOPlatformExpert.cpp', '-o', 'original.o', '-MMD', '-MP',
+            '-MT', 'original.o', '-MForiginal.d', '-MQtarget', '-MJ', 'original.json',
+            '--serialize-diagnostics', 'original.dia', '-Wno-missing-designated-field-initializers'])
+        cmd = builder['compile_command'](record, 'new.o', 'service.cpp')
+        self.assertEqual(cmd[:5], ['clang++', '-c', 'service.cpp', '-o', 'new.o'])
+        self.assertFalse(any(a.startswith(('-M', 'original', '--serialize')) for a in cmd))
+        self.assertGreater(cmd.index('-Wno-missing-designated-field-initializers'), cmd.index('-Wextra'))
+
     def run_program(self, compiler, source, *arguments):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / 'battery-host'
@@ -76,6 +105,10 @@ class BatteryTests(unittest.TestCase):
         self.assertNotIn("OUT / 'AdspSurvey.o'", display_builder)
         self.assertIn('bus.ring((client << 16) | signal)', survey)
         self.assertIn("DEVICE / 'package/battery/adsp/Survey.cpp'", builder)
+        self.assertIn("DEVICE / 'package/battery/transport/PilService.cpp'", builder)
+        self.assertIn('nx769j_pil_service_sample(state, size, nowMs)', worker)
+        self.assertIn('pair->family == 2 && boot.inspect(', survey)
+        self.assertLess(survey.index('nx769j_pil_service_start(&proof)'), survey.index('Nx769jBatteryBoot();'))
         self.assertIn('NX769J BATT adsp start gen=', image)
         self.assertIn('NX769J BATT adsp reset reason=', image)
 

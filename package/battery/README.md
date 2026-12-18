@@ -1,11 +1,28 @@
 # NX769J battery and charger
 
 The 24A446 battery worker waits for a complete PMIC GLINK sample before
-registering AppleSmartBattery through IOPMPowerSource. The current ADSP
-proxy stops at the unverified ARC votes. It never submits firmware to PAS
-or grants live service, so this boot path cannot yet supply a sample.
+registering AppleSmartBattery through IOPMPowerSource. R26 links the PIL
+consumer into XNU. Its normal FD has no launch provider and cannot yet
+supply a live reading. The [stock UFS exit callback](../../firmware/charger/owner/README.md)
+can submit new commands during exit. Keep the experimental FD offline.
 
-## Runtime path
+## Authenticated firmware handoff
+
+The separate charger library accepts a normal boot with verified media,
+protected DSP memory and exclusive AP ownership. It stages a proof in
+private memory after FULL_ADSP and checks the UFS owner. Only a successful
+final exit, idle UFS registers and a fresh AP grant allow publication in
+the kernel's aligned 392-byte mailbox. A saved image must contain an empty
+mailbox. No boot argument can grant ownership.
+
+With a transferred mailbox, the UFS worker verifies the HyperOS4 firmware
+pair after publication of both root windows. It starts PilService once and
+arms the battery worker on success. The path needs no console input. An
+incomplete or invalid mailbox prevents a cold launch. Without a provider,
+the normal image logs the missing grant and skips the extra LUN 4 reads.
+The legacy cold proxy stops at the unverified ARC votes.
+
+## Cold survey and sample publication
 
 1. dts/nx769j.dts enables the SM8650 SPMI arbiter and identifies the PMK8550,
    PM8550 and PM8550B population. The ADSP firmware retains charger and gauge
@@ -18,7 +35,7 @@ or grants live service, so this boot path cannot yet supply a sample.
    a low slave sample and transfers the adapter to the worker once. The worker
    requires a fresh Ready edge and RX item 480 before sending traffic.
    Loss of ownership retires the link for the rest of the boot.
-4. transport/GlinkAdapter.h opens the PMIC GLINK channel named
+4. The cold adapter or the exclusive PIL service opens the PMIC GLINK channel named
    PMIC_RTR_ADSP_APPS. adsp/Battmgr.h sends bounded serialized GET requests
    to owner 0x800a and rejects stale, malformed or incomplete samples.
 5. Nx769jBatteryTransport.h converts Android power-supply units into the
@@ -36,14 +53,24 @@ NX769J Android captures report positive battery current while charging. The
 transport preserves that sign. The publisher clamps the value to its diagnostic
 range but does not invert it.
 
+Each sample requires capacity, presence, status, USB online, voltage,
+temperature, pack current and charge counter in one fresh cycle. A rejected
+property discards that cycle. A timeout on a required field retires the
+session because the wire format cannot distinguish a late reply. Charging
+requires a present battery, connected input, no reported suspension, a
+charging status and positive pack current. Android PPS readings can show
+zero USB current during charge. The driver only sends GET requests.
+
 ## Validation
 
 Run the targeted tests from the repository root.
 
     python3 -B scripts/test_nx769j_battery.py
     python3 -B scripts/test_nx769j_battmgr.py -v
-    python3 -B scripts/test_nx769j_adsp.py -v
+    python3 -B -m unittest discover -s scripts -p test_nx769j_adsp.py -v
     python3 -B scripts/test_nx769j_transport.py -v
+    python -B scripts/test_nx769j_charger_pil.py -v
+    wsl -e python3 -B firmware/charger/owner/test_exit_producer.py -v
 
 Host tests establish protocol parsing, unit conversion, stale generation
 rejection and source selection. They do not establish a live PMIC GLINK

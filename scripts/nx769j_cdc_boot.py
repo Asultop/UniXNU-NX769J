@@ -90,7 +90,8 @@ class KernelProgress:
     # Do not turn a mapping, key sample or UI process into a presentation claim.
     hardware = re.compile(
         rb'NX769J (PANEL refresh|DPU qualify|DPU latch (?:confirmed|slow)|DISPLAY SMMU (?:start|slot)|'
-        rb'BATT adsp (?:start|reset)|BATT adsp:|GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
+        rb'BATT PIL (?:launch (?:valid|unavailable)|bound|retired|incomplete)|BATT adsp (?:start|reset)|'
+        rb'BATT adsp: sample|BATT adsp:|GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
         rb'sample=[1-7]|incomplete|source|pm=[1-4]|'

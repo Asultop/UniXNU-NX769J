@@ -199,8 +199,13 @@ static bool nxModemSurveyEnabled()
         uint32_t value = 0;
         return PE_parse_boot_argn(name, &value, sizeof(value)) && value == expected;
     };
-    return arg("nx769j-modem-ro", 1) && arg("nx769j-adsp-ro", 1) && arg("nx769j-cdc-wd", 1) &&
-           arg("nx769j-cdc-early", 1) && arg("data-persist", 0) && arg("sheng-data-persist", 0);
+    if (!arg("nx769j-cdc-wd", 1) || !arg("nx769j-cdc-early", 1) ||
+        !arg("data-persist", 0) || !arg("sheng-data-persist", 0)) return false;
+    if (arg("nx769j-modem-ro", 1) && arg("nx769j-adsp-ro", 1)) return true;
+    // A production boot with no PIL provider need not stage a second copy
+    // of the modem firmware. This path has no cold power or launch grant.
+    return arg("nx769j-batt", 2) && arg("nx769j-adsp-stage", 1) &&
+           arg("nx769j-ufs-ro", 1) && arg("native-ufs-root", 1) && nx769j_adsp_pil_pending();
 }
 
 static void nxModemSurvey()

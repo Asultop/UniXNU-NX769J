@@ -7,6 +7,9 @@
   LIBRARY_CLASS  = Nx769jChargerPil|UEFI_APPLICATION
 
 [Sources]
+  Nx769jChargerFlow.c
+  Nx769jChargerFlow.h
+  Nx769jChargerMailbox.h
   Nx769jUfsTransfer.c
   Nx769jUfsTransfer.h
   Nx769jChargerEvidence.c
