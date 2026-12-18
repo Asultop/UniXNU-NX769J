@@ -18,7 +18,7 @@ namespace {
 enum Fault {
     NoOwner, Spawn, ReaderAlloc, Mount, MetadataAlloc, ImageAlloc, InvalidStage,
     MissingLoad, Seal, Family, Denied, Revoked, AlreadyHigh, Launch, ReadyTimeout,
-    ChannelTimeout, DmsTimeout, LinkLost, Shutdown, AddonTimeout, ReadTimeout
+    ChannelTimeout, DmsTimeout, LinkLost, Shutdown, ColdPeer, ReusedItem, ReplacedPart, AddonTimeout, ReadTimeout
 };
 struct Fixture {
     Fault fault;
@@ -57,7 +57,7 @@ void initSmem() {
     word(toc + 48) = 64;
     word(4096) = 0x54525024;
     word(4108) = 32;
-    const auto input = item(435, 340);
+    const auto input = item(f.fault == ColdPeer || f.fault == ReusedItem || f.fault == ReplacedPart ? 436 : 435, 340);
     word(input) = 0x504d5324;
     word(input + 4) = 0x101;
     word(input + 8) = 1;
@@ -84,6 +84,8 @@ int owns(void *ctx, uint64_t generation, const nx769j_mpss_rings *rings) {
 int read32(void *ctx, uint32_t at, uint32_t *v) {
     assert(ctx == &f && f.grants && !f.shutdowns);
     *v = word(at);
+    if (at == 4108 && (f.fault == ColdPeer || f.fault == ReusedItem || f.fault == ReplacedPart))
+        f.cold = true;
     if (at == slave && !f.launches && !*v) f.cold = true;
     return 1;
 }
@@ -108,6 +110,14 @@ bool launch(void *ctx, const nx769j_mpss_workspace *work, const uint8_t *data, s
     if (f.fault == Launch) return false;
     f.active = true;
     if (f.fault == ReadyTimeout) return true;
+    if (f.fault == ReusedItem) {
+        word(slave - 36 - 16) = (435u << 16) | 0xa5a5;
+    } else if (f.fault == ColdPeer || f.fault == ReplacedPart) {
+        const auto fresh = item(435, 340);
+        memcpy(&word(fresh), &word(slave - 36), 340);
+        slave = fresh + 36;
+        if (f.fault == ReplacedPart) word(sizeof(smem) - 4096 + 48) = 128;
+    }
     word(slave) = 2;
     if (f.fault == ChannelTimeout) return true;
     // Independent modem bytes for VERSION, IPCRTR OPEN, OPEN_ACK, INTENT
@@ -115,11 +125,11 @@ bool launch(void *ctx, const nx769j_mpss_workspace *work, const uint8_t *data, s
     constexpr uint32_t peer = 37u << 16;
     const uint32_t frames[] = {
         1u << 16, 1, peer | 2, 7, 0x52435049, 0x5254, (1u << 16) | 4, 0,
-        peer | 5, 2, 52, 19, 64, 21,
+        peer | 5, 3, 52, 19, 64, 21, 64, 23,
         peer | 9, 1, 52, 0, 1, 4, 0, 0xfffffffeu, 0, 20, 1, 0xfffffffeu,
         4, 2, 1, 0, 0x22, 0
     };
-    word(desc + 12) = f.fault == DmsTimeout ? 14 * 4 : sizeof(frames);
+    word(desc + 12) = f.fault == DmsTimeout ? 16 * 4 : sizeof(frames);
     memcpy(&word(rx), frames, word(desc + 12));
     return true;
 }
@@ -130,7 +140,11 @@ bool shutdownOwner(void *ctx) {
     f.active = false;
     return f.fault != Shutdown;
 }
-const nx_mpss::Owner ownerFixture{{&f, 42, owns, read32, write32, kick}, 1, launch, shutdownOwner};
+bool resource(void *, nx_mpss::Request, const nx769j_baseband_contract *, uint64_t) {
+    assert(false); // The PAS fixture does not request any real hardware resources.
+    return false;
+}
+const nx_mpss::Owner ownerFixture{{&f, 42, owns, read32, write32, kick, nullptr}, 1, resource, shutdownOwner};
 
 using vm_offset_t = uintptr_t;
 using kma_flags_t = unsigned;
@@ -250,6 +264,14 @@ extern "C" int native_ufs_part_read(uint32_t lun, uint64_t at, uint32_t n, void 
 }
 
 namespace nx_mpss {
+struct Target {
+    const Owner &owner;
+    explicit Target(const Owner &p) : owner(p) {}
+    bool prepare(const nx769j_mpss_workspace &w, const uint8_t *data, size_t bytes, bool submit) {
+        return submit && launch(owner.edge.context, &w, data, bytes);
+    }
+    bool stop() { return true; }
+};
 struct Reader {
     unsigned phase, commands, blocks;
     bool mount(void *ctx, bool (*read)(void *, uint32_t, uint32_t, uint32_t, void *)) {
@@ -334,7 +356,9 @@ static void run(Fault fault) {
     if (fault == ReadyTimeout) assert(f.now - f.begin == 30005 && !f.kicks);
     if (fault == ChannelTimeout) assert(f.now - f.begin == 45005 && f.kicks == 1);
     if (fault == DmsTimeout) assert(f.now - f.begin == 60005 && f.kicks > 1);
-    if (fault == LinkLost || fault == Shutdown || fault == AddonTimeout)
+    if (fault == ReusedItem || fault == ReplacedPart)
+        assert(!f.writes && !f.kicks && !f.fast && !f.slow);
+    if (fault == LinkLost || fault == Shutdown || fault == AddonTimeout || fault == ColdPeer)
         assert(f.now - f.begin == 20 && f.slow == 1 && !f.fast);
 }
 

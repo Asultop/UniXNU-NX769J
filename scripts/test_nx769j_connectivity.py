@@ -24,7 +24,11 @@ class ConnectivityTests(unittest.TestCase):
             link.SS: {'compatible': string('qcom,usb-ssphy-qmp-dp-combo'), 'phandle': u32(4),
                       'reg': u32(0x88e8000, 0x3000)},
             link.MSS: {'compatible': string('qcom,pineapple-modem-pas'), 'reg': u32(0x4080000, 0x10000),
-                       'memory-region': u32(5, 6, 7)},
+                       'memory-region': u32(5, 6, 7), 'mpss_dsm_mem_reg': u32(401, 402, 403),
+                       'cx-uV-uA': u32(384, 100000), 'mx-uV-uA': u32(320, 100000),
+                       'reg-names': b'cx\0mx\0', 'qcom,signal-aop': b''},
+            **{name: {'phandle': u32(401 + i), 'no-map': b'', 'reg': u32(0, base, 0, length)}
+               for i, (name, base, length) in enumerate(link.DSM)},
             link.MPSS: {'phandle': u32(5), 'no-map': b'', 'reg': u32(0, 0x8bc00000, 0, 0xf400000)},
             link.DTB: {'phandle': u32(6), 'no-map': b'', 'reg': u32(0, 0x9b000000, 0, 0x80000)},
             link.CMA: {'phandle': u32(7), 'compatible': string('shared-dma-pool')},
@@ -131,6 +135,11 @@ class ConnectivityTests(unittest.TestCase):
 
     def test_bad_modem(self):
         for path, key, bad in ((link.MSS, 'memory-region', u32(6, 5, 7)), (link.MPSS, 'no-map', u32(1)),
+                               (link.MSS, 'mpss_dsm_mem_reg', u32(401, 402)),
+                               (link.MSS, 'mpss_dsm_mem_reg', u32(401, 403, 402)),
+                               (link.DSM[2][0], 'reg', u32(0, 0x84800000, 0, 0x100000)),
+                               (link.MPSS, 'reg', u32(0, 0x8a200000, 0, 0x10e00000)),
+                               (link.MSS, 'mx-uV-uA', u32(384, 100000)),
                                (link.DTB, 'reg', u32(0, 0x8bc00000, 0, 0x80000)), (link.CMA, 'phandle', u32(99)),
                                (link.SMP, 'qcom,remote-pid', u32(2)), (link.SMP, 'qcom,smem', u32(443, 429)),
                                (link.EDGE, 'mboxes', u32(8, 3, 0)), (link.EDGE, 'interrupts', u32(2, 2, 1)),

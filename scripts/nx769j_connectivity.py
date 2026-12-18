@@ -30,6 +30,9 @@ GEM = '/soc/interconnect@24100000'
 MSS = '/soc/remoteproc-mss@04080000'
 MPSS = '/reserved-memory/mpss_region@8bc00000'
 DTB = '/reserved-memory/q6_mpss_dtb_region@9b000000'
+DSM = (('/reserved-memory/mpss_dsm_region@86b00000', 0x86b00000, 0x4900000),
+       ('/reserved-memory/mpss_dsm_region_2@8b400000', 0x8b400000, 0x800000),
+       ('/reserved-memory/qlink_logging_region@84800000', 0x84800000, 0x200000))
 CMA = '/reserved-memory/linux,cma'
 IPCC = '/soc/qcom,ipcc@406000'
 EDGE = MSS + '/glink-edge'
@@ -161,9 +164,14 @@ def check_modem(nodes):
     hd.expect(MSS, 'compatible', b'qcom,pineapple-modem-pas\0')
     hd.expect(MSS, 'reg', cells(0x4080000, 0x10000))
     # These are physical reservations. Do not treat IOVA pools as DRAM extents.
-    for path, base, size in ((MPSS, 0x8bc00000, 0xf400000), (DTB, 0x9b000000, 0x80000)):
+    for path, base, size in ((MPSS, 0x8bc00000, 0xf400000), (DTB, 0x9b000000, 0x80000), *DSM):
         hd.expect(path, 'reg', pack('>QQ', base, size))
         hd.expect(path, 'no-map', b'')
+    hd.expect(MSS, 'mpss_dsm_mem_reg', b''.join(hd.ref(path) for path, _, _ in DSM))
+    hd.expect(MSS, 'cx-uV-uA', cells(384, 100000))
+    hd.expect(MSS, 'mx-uV-uA', cells(320, 100000))
+    hd.expect(MSS, 'reg-names', b'cx\0mx\0')
+    hd.expect(MSS, 'qcom,signal-aop', b'')
     hd.expect(CMA, 'compatible', b'shared-dma-pool\0')
     hd.expect(MSS, 'memory-region', hd.ref(MPSS) + hd.ref(DTB) + hd.ref(CMA))
     hd.expect(IPCC, 'compatible', b'qcom,ipcc\0')

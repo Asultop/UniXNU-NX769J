@@ -16,7 +16,10 @@ using Interrupt = void (*)(uint32_t device, uint32_t event);
 // claim reserves a cold RC0, GPIO16 and GPIO94..96, excludes BT transitions,
 // pins both PCIe supply levels, the AOP/PDC setup, reference sources, Apps
 // SMMU access and exclusive PCIe CRM client 0. A failed claim leaves no
-// votes. The platform installs and restores bandwidth and D0 itself.
+// votes. The platform installs and restores bandwidth and D0 itself. Leave
+// wcn.session empty. The platform claims before the first WCN command and
+// releases after the last restored request. Both run under the WCN lock.
+// No callback may enter the WCN API. owned callbacks must not sleep.
 // owned must stay true until release, including during unwind. The provider
 // must not revoke access while DMA is active. No callback reenters the worker.
 // In interrupt mode route reserves 32 aligned events on the actual GIC ITS

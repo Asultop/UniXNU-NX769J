@@ -64,11 +64,83 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
             obj, exe = work / "rpmh.o", work / "camera-power.exe"
+            src = SOURCE.read_text(encoding="utf-8")
+            runtime = src[src.index("static bool cameraOwned("):src.index("static bool inspectIfeRoutes(")]
+            (work / "CameraRuntime.inc").write_text(runtime, encoding="utf-8")
             subprocess.run([os.getenv("CC", "gcc"), "-std=c11", "-c",
                             ROOT / "package/QcomRpmh.c", "-o", obj], check=True)
             subprocess.run([os.getenv("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                            SOURCE.parent / "tests/CameraPower.cpp", obj, "-o", exe], check=True)
+                            "-DCAMERA_RUNTIME", "-I", work, SOURCE.parent / "tests/CameraPower.cpp",
+                            obj, "-o", exe], check=True)
             subprocess.run([exe], check=True, timeout=10)
+
+    def test_hlos_camera_voters(self):
+        sys.path.insert(0, str(MODULE.parent))
+        from nx769j_wifi_icc import check_module
+        for release in ("O", "H"):
+            path = ANDROID.parent / "ram37-startup" / f"{release}qnoc-pineapple.ko"
+            if not path.is_file():
+                self.skipTest(f"missing {path.name}")
+            blob = path.read_bytes()
+            check_module(blob)  # pin ELF layout and hash
+            data = blob[9016:391192]
+            names = blob[391192:394351]
+            found = {}
+            for off, info, add in struct.iter_unpack("<QQq", blob[396816:421320]):
+                if info != (439 << 32) | 257 or names[add:add+4] not in (b"MM1\0", b"MM0\0"):
+                    continue
+                voter, count = struct.unpack_from("<I4xQ", data, off + 0xa0)
+                if voter == 0:
+                    mask, = struct.unpack_from("<I", data, off + 0x68)
+                    found[names[add:add+3]] = (off, mask, count)
+            self.assertEqual(found, {b"MM0": (0x4bab0, 0, 1), b"MM1": (0x4bb68, 1, 8)})
+
+    def test_camera_aop_resources(self):
+        root = Path(os.getenv("NX769J_CAMERA_FIRMWARE", r"D:\FastBOOT\NX769J"))
+        for subdir in ("Official/9008", "HyperOS4/Firmware/Firmware"):
+            image = root / subdir / "aop.img"
+            if not image.is_file():
+                self.skipTest(f"missing {image}")
+            data = image.read_bytes()
+            for off, name, addr, table in (
+                    (0x1e3a0, b"mxc.lvl", 0x300a0, 0x1e000),
+                    (0x1e340, b"mmcx.lvl", 0x30080, 0x1e000),
+                    (0x1e1f0, b"mx.lvl", 0x30010, 0x1e000),
+                    (0x1ee48, b"MM1", 0x5002c, 0x1eba0),
+                    (0x1ee30, b"MM0", 0x50028, 0x1eba0)):
+                ident, address, length, delta = struct.unpack_from("<8s8xIHH", data, off)
+                self.assertEqual((ident.rstrip(b"\0"), address), (name, addr))
+                if name.startswith(b"MM"):
+                    self.assertEqual(length, 8)
+                    self.assertEqual(struct.unpack_from("<IHBB", data, table + delta), (2350000, 64, 4, 0))
+                else:
+                    self.assertEqual(length, 32)
+                    self.assertEqual(struct.unpack_from("<16H", data, table + delta).index(256), 5)
+
+    @unittest.skipUnless(LIVE_DTB.is_file(), "captured NX769J Android FDT unavailable")
+    def test_camera_supply_domains(self):
+        sys.path.insert(0, str(MODULE.parent))
+        import fdt
+        nodes = dict(fdt.walk(LIVE_DTB.read_bytes()))
+        notifier = nodes["/soc/regulator-ocp-notifier"]
+        providers = {v["phandle"]: path for path, v in nodes.items() if "phandle" in v}
+        for ppid, name, low, high, clients in (
+                ("c44", "ldom5", 1800, 1800, 7), ("c40", "ldom1", 1104, 1104, 2),
+                ("8c2", "ldoi2", 880, 912, 6), ("8c3", "ldoi3", 1200, 1200, None)):
+            phandle = notifier[f"periph-{ppid}-supply"]
+            provider = providers[phandle]
+            self.assertIn(f"/rpmh-regulator-{name}/", provider)
+            props = nodes[provider]
+            for key, mv in (("min", low), ("max", high)):
+                self.assertEqual(props[f"regulator-{key}-microvolt"], struct.pack(">I", mv * 1000))
+            consumers = [path for path, node in nodes.items() for key, val in node.items()
+                         if key.endswith("-supply") and val == phandle and node is not notifier]
+            if clients is None:
+                self.assertIn("/soc/ufsphy_mem@1d80000", consumers)
+            else:
+                self.assertEqual(len(consumers), clients)
+                for path in consumers:
+                    self.assertRegex(path, r"^/soc/qcom,(?:cci[01]@\w+/qcom,(?:cam-sensor|eeprom)\d|csiphy\d@\w+)$")
 
     def test_cci_registers(self):
         subprocess.run([sys.executable, "-B", SOURCE.parent / "tests/CheckCameraCci.py"], check=True)

@@ -41,6 +41,10 @@ struct redwood_qrtr_ops {
 	int (*lookup)(struct redwood_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance);
 	/* No callback comes after this has returned. */
 	void (*close)(struct redwood_qrtr_port *port);
+	/* Optional local service registration before peer discovery. Replayed on HELLO.
+	 * removed(context, port) receives DEL_CLIENT, or zero for peer shutdown. */
+	int (*publish)(struct redwood_qrtr_port *port, uint32_t service, uint32_t instance_word,
+	    void (*removed)(void *, uint32_t));
 };
 
 /* The transport there is; NULL takes it away (handles made before keep the one they were made with). */

@@ -465,6 +465,18 @@ class DiagnosticTests(unittest.TestCase):
         rail[report:report + 8] = b'NX9RAIL1'
         struct.pack_into('<QQQ', rail, 344 + 32, 0x10900, 512, 0x10900)
         boot.check_early_console(rail, rail_loader, pil_args, root)
+        mpss_loader = rail_loader + 'NX769J MPSS record vacant bytes=32'.encode('utf-16le')
+        mpss = bytearray(rail)
+        mpss[report+768:report+776] = b'NX9MPSS1'
+        boot.check_early_console(mpss, mpss_loader, pil_args, root)
+        for bad_kernel, bad_loader in ((rail, mpss_loader), (mpss, rail_loader)):
+            with self.assertRaisesRegex(ValueError, 'MPSS record'):
+                boot.check_early_console(bad_kernel, bad_loader, pil_args, root)
+        for off, replacement in ((776, b'\x01'), (799, b'\x01'), (832, b'NX9MPSS1')):
+            bad = bytearray(mpss)
+            bad[report+off:report+off+len(replacement)] = replacement
+            with self.assertRaisesRegex(ValueError, 'MPSS record'):
+                boot.check_early_console(bad, mpss_loader, pil_args, root)
         for bad_kernel, bad_loader in ((rail, paired), (pil, rail_loader)):
             with self.assertRaisesRegex(ValueError, 'rail report'):
                 boot.check_early_console(bad_kernel, bad_loader, pil_args, root)

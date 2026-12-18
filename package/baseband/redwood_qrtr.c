@@ -26,6 +26,8 @@ struct redwood_qrtr_port {
     redwood_qrtr_server_t server;
     void *context;
     uint32_t id;
+    uint32_t service, instance_word;
+    void (*removed)(void *, uint32_t);
 };
 
 struct lookup {
@@ -204,8 +206,18 @@ update_server(bool add, struct server incoming)
 }
 
 static void
+remove_client(uint32_t id)
+{
+    for (unsigned i = 0; i < MAX_PORTS; ++i) {
+        struct redwood_qrtr_port *p = &router.ports[i];
+        if (p->removed) p->removed(p->context, id);
+    }
+}
+
+static void
 remote_lost(void)
 {
+    if (router.remote_known) remove_client(0);
     router.remote_known = false;
     for (unsigned i = 0; i < MAX_SERVERS; ++i) {
         if (router.servers[i].port) {
@@ -230,7 +242,9 @@ router_open(redwood_qrtr_receive_t receive, redwood_qrtr_server_t server, void *
                     router.next_port = REDWOOD_QRTR_PORT_FIRST;
                 }
             } while (find_port(id));
-            *port = (struct redwood_qrtr_port){receive, server, context, id};
+            *port = (struct redwood_qrtr_port){
+                .receive = receive, .server = server, .context = context, .id = id
+            };
             return port;
         }
     }
@@ -284,6 +298,45 @@ router_lookup(struct redwood_qrtr_port *port, uint32_t service, uint32_t version
     return 0;
 }
 
+static int
+router_publish(struct redwood_qrtr_port *port, uint32_t service, uint32_t word,
+    void (*removed)(void *, uint32_t))
+{
+    if (!valid_port(port) || !port->receive || !service || port->service || router.remote_known)
+        return EINVAL;
+    port->service = service;
+    port->instance_word = word;
+    port->removed = removed;
+    return 0;
+}
+
+static int
+announce(const struct redwood_qrtr_port *port, uint32_t type)
+{
+    uint8_t payload[20];
+    put_le32(payload, type);
+    put_le32(payload + 4, port->service);
+    put_le32(payload + 8, port->instance_word);
+    put_le32(payload + 12, router.local_node);
+    put_le32(payload + 16, port->id);
+    return transmit_packet(type, CTRL, router.remote_node, CTRL, payload, sizeof(payload));
+}
+
+static int
+discover_peer(uint32_t node)
+{
+    router.remote_node = node;
+    router.remote_known = true;
+    for (unsigned i = 0; i < MAX_PORTS; ++i) {
+        struct redwood_qrtr_port *port = &router.ports[i];
+        if (port->service) {
+            int rc = announce(port, NEW_SERVER);
+            if (rc) return rc;
+        }
+    }
+    return 0;
+}
+
 static void
 router_close(struct redwood_qrtr_port *port)
 {
@@ -296,6 +349,7 @@ router_close(struct redwood_qrtr_port *port)
         }
     }
     if (router.remote_known) {
+        if (port->service) (void)announce(port, DEL_SERVER);
         (void)send_control(DEL_CLIENT, CTRL, router.remote_node, CTRL, port->id);
     }
     *port = (struct redwood_qrtr_port){0};
@@ -306,6 +360,7 @@ static const struct redwood_qrtr_ops transport = {
     .send = router_send,
     .lookup = router_lookup,
     .close = router_close,
+    .publish = router_publish,
 };
 
 int
@@ -414,13 +469,14 @@ receive_packet(const uint8_t *packet, size_t length)
         if (type == BYE) {
             remote_lost();
         } else if (type == HELLO) {
-            router.remote_node = src_node;
-            router.remote_known = true;
+            return discover_peer(src_node);
         }
         return 0;
     case DEL_CLIENT:
-        return size == 20 && get_le32(payload + 4) == src_node &&
-            data_port(get_le32(payload + 8)) ? 0 : EINVAL;
+        if (size != 20 || get_le32(payload + 4) != src_node ||
+            !data_port(get_le32(payload + 8))) return EINVAL;
+        if (router.remote_known) remove_client(get_le32(payload + 8));
+        return 0;
     case NEW_SERVER:
     case DEL_SERVER: {
         if (size != 20) {
@@ -436,9 +492,9 @@ receive_packet(const uint8_t *packet, size_t length)
         if (!server.service || node != src_node || !data_port(server.port)) {
             return EINVAL;
         }
-        if (type == NEW_SERVER) {
-            router.remote_node = src_node;
-            router.remote_known = true;
+        if (type == NEW_SERVER && !router.remote_known) {
+            int rc = discover_peer(src_node);
+            if (rc) return rc;
         }
         return update_server(type == NEW_SERVER, server);
     }

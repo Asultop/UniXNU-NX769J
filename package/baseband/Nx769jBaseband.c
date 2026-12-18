@@ -19,6 +19,7 @@ const struct nx769j_baseband_contract nx769j_baseband_sm8650 = {
     .modem_dtb = {0x9b000000u, 0x00080000u},
     .dsm1 = {0x86b00000u, 0x04900000u},
     .dsm2 = {0x8b400000u, 0x00800000u},
+    .qlink_log = {0x84800000u, 0x00200000u},
     .ipa = {0x03e00000u, 0x00084000u},
     .gsi = {0x03e04000u, 0x000fc000u},
     .ipa_fw = {0x9b080000u, 0x00010000u},
@@ -104,7 +105,7 @@ nx769j_baseband_contract_valid(const struct nx769j_baseband_contract *c)
         return false;
     }
     if (!region_valid(c->mss) || !region_valid(c->mpss) || !region_valid(c->modem_dtb) ||
-        !region_valid(c->dsm1) || !region_valid(c->dsm2) || !region_valid(c->ipa) ||
+        !region_valid(c->dsm1) || !region_valid(c->dsm2) || !region_valid(c->qlink_log) || !region_valid(c->ipa) ||
         !region_valid(c->gsi) || !region_valid(c->ipa_fw) || !region_valid(c->ipa_gsi_fw) ||
         !region_valid(c->ipa_iova) || !region_valid(c->smem) || !region_valid(c->adsp_mhi)) {
         return false;
@@ -126,7 +127,15 @@ nx769j_baseband_contract_valid(const struct nx769j_baseband_contract *c)
     if (c->has_modem_mhi || c->modem_mhi.base || c->modem_mhi.size || c->apple_abi_qualified) {
         return false;
     }
-    return c->mpss.base + c->mpss.size == c->modem_dtb.base &&
+    // The stock PIL FULL_MODEM override starts at 0x8a200000, inside
+    // DSM1. Only the NX769J remoteproc addresses are valid here.
+    return c->modem_pas_id == 4 && c->modem_dtb_pas_id == 38 &&
+        c->dsm1.base == 0x86b00000 && c->dsm1.size == 0x4900000 &&
+        c->dsm2.base == 0x8b400000 && c->dsm2.size == 0x800000 &&
+        c->qlink_log.base == 0x84800000 && c->qlink_log.size == 0x200000 &&
+        c->mpss.base == 0x8bc00000 && c->mpss.size == 0xf400000 &&
+        c->modem_dtb.base == 0x9b000000 && c->modem_dtb.size == 0x80000 &&
+        c->mpss.base + c->mpss.size == c->modem_dtb.base &&
         c->modem_dtb.base + c->modem_dtb.size == c->ipa_fw.base &&
         c->ipa_fw.base + c->ipa_fw.size == c->ipa_gsi_fw.base &&
         c->dsm1.base + c->dsm1.size == c->dsm2.base &&
@@ -363,19 +372,20 @@ observe_glink(HoujiSmemReader *r, const HoujiSmemPart *p, struct nx769j_mpss_sam
     }
     s->rings_valid = true;
     if (snapshot) *snapshot = (struct mpss_snapshot){
-        {desc, tx, tx_size, rx, rx_size}, cursors[0], cursors[1], cursors[2], cursors[3]};
+        .rings = {desc, tx, tx_size, rx, rx_size},
+        .tx_tail = cursors[0], .tx_head = cursors[1], .rx_tail = cursors[2], .rx_head = cursors[3]};
     return true;
 }
 
 bool
 nx769j_mpss_observe(nx769j_smem_read32 read, void *context, struct nx769j_mpss_sample *state)
 {
-    return nx769j_mpss_snapshot(read, context, state, NULL);
+    return nx769j_mpss_snapshot(read, context, state, NULL, NULL);
 }
 
 bool
 nx769j_mpss_snapshot(nx769j_smem_read32 read, void *context, struct nx769j_mpss_sample *state,
-    struct mpss_snapshot *snapshot)
+    struct mpss_snapshot *snapshot, const struct mpss_snapshot *prior)
 {
     if (!state) return false;
     struct nx769j_mpss_sample old = *state, sample = {0}, again = {0};
@@ -383,18 +393,47 @@ nx769j_mpss_snapshot(nx769j_smem_read32 read, void *context, struct nx769j_mpss_
     HoujiSmemReader r = {.read = read, .context = context,
         .size = (uint32_t)nx769j_baseband_sm8650.smem.size, .limit = 16384};
     HoujiSmemPart part;
-    if (houji_smem_partition_ro(&r, 0, 1, &part) || !slave_state(&r, &part, &sample) ||
-        !observe_glink(&r, &part, &sample, snapshot) || !slave_state(&r, &part, &again) ||
-        houji_smem_same_header(&r, &part) || again.input != sample.input ||
-        again.slot != sample.slot || again.flags != sample.flags ||
-        again.features != sample.features || again.slave != sample.slave) return false;
+    if (houji_smem_partition_ro(&r, 0, 1, &part)) return false;
+    const bool bound = prior && prior->partition;
+    if (bound && (part.offset != prior->partition || part.size != prior->bytes ||
+        part.hosts != prior->hosts || part.cacheline != prior->line ||
+        part.uncached < prior->uncached || part.cached > prior->cached)) return false;
+    uint32_t off = 0, len = 0;
+    const int rc = houji_smem_item_ro(&r, &part, 435, &off, &len);
+    const bool absent = rc == HoujiSmemMissing;
+    if (absent) {
+        // Only the exclusively owned end point can remember a cold absence.
+        // The public observer still reports an unreadable peer as unavailable.
+        if (!snapshot || !prior || old.input) return false;
+        sample.partition = part.offset;
+    } else if (rc || !slave_state(&r, &part, &sample) || sample.input != off) return false;
+    if (!observe_glink(&r, &part, &sample, snapshot)) return false;
+    if (absent) {
+        if (houji_smem_item_ro(&r, &part, 435, &off, &len) != HoujiSmemMissing ||
+            sample.tx_pending || sample.rx_pending) return false;
+    } else if (!slave_state(&r, &part, &again) || again.input != sample.input ||
+               again.slot != sample.slot || again.flags != sample.flags ||
+               again.features != sample.features || again.slave != sample.slave) return false;
+    if (houji_smem_same_header(&r, &part)) return false;
+    if (snapshot) {
+        snapshot->partition = part.offset;
+        snapshot->bytes = part.size;
+        snapshot->hosts = part.hosts;
+        snapshot->line = part.cacheline;
+        snapshot->uncached = part.uncached;
+        snapshot->cached = part.cached;
+    }
 
     // Android names the slave IRQs fatal, ready, handover, stop-ack and
     // shutdown-ack at bits 0, 1, 2, 3 and 7. A high first sample is undated.
     const uint32_t ready = 2, mask = 1 | ready | 8 | 128;
-    sample.ready_edge = old.partition == sample.partition && old.input == sample.input &&
+    const bool appended = bound && !old.input && !absent;
+    if (appended && (len < 340 || off < part.offset + prior->uncached + 16 ||
+        off > part.offset + part.uncached || len > part.offset + part.uncached - off))
+        return false;
+    sample.ready_edge = (appended || (old.partition == sample.partition && old.input == sample.input &&
         old.slot == sample.slot && old.features == sample.features && old.flags == sample.flags &&
-        !(old.slave & mask) && (sample.slave & mask) == ready;
+        !(old.slave & mask))) && (sample.slave & mask) == ready;
     *state = sample;
     return true;
 }

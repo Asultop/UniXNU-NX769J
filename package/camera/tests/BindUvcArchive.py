@@ -291,9 +291,12 @@ def main():
     # Rebuilding in a private directory changes object and archive hashes.
     # Pin the reviewed ABI independently, then verify all local binaries.
     abi = {k: v for k, v in audit.items() if k not in ("objects", "archive_sha256")}
-    # R29 adds only the shared DRV2 reservation and the late probe log to
-    # the R27 imports. The USB targets and all PAC slots are unchanged.
-    require(hashlib.sha256(json.dumps(abi, sort_keys=True).encode()).hexdigest() ==
+    # R34 adds exactly one public import, the board SPMI window shared
+    # with the keys worker. Keep the previously reviewed USB and PAC ABI.
+    spmi = "_nx769j_spmi_window"
+    require(abi["external_imports"].count(spmi) == 1, "Missing or duplicated SPMI window")
+    previous = {**abi, "external_imports": [s for s in abi["external_imports"] if s != spmi]}
+    require(hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest() ==
             "45bb80acf1d6d4f14cfea7d81d8971e3ce2d63043558beeb6f86ef61eece4757", "Changed D94AP camera ABI")
     require(list(audit["objects"]) == ["QcomRpmh.c.o", "PadCamera.cpp.o", "PadVirtualUvc.late.o"] and
             digest(BASE / "libNX769JCamera.a") == audit["archive_sha256"], "Changed unbound archive")

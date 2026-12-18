@@ -96,8 +96,8 @@ class KernelProgress:
     hardware = re.compile(
         rb'NX769J (PANEL refresh|DPU qualify|DPU latch (?:confirmed|slow)|DISPLAY SMMU (?:start|slot)|'
         rb'RAIL (?:cache|word=(?:2[01]|1\d|\d))|'
-        rb'MPSS (?:media|stage|smem n=[01]|smem|launch|thread|retired|link)|'
-        rb'camera: probe|BATT PIL (?:launch (?:valid|unavailable)|bound|channel|first GET|retired|incomplete)|BATT adsp (?:start|reset)|'
+        rb'MPSS (?:media|stage|plan|smem n=[01]|smem|launch|thread|retired|link)|'
+        rb'camera: (?:probe|grant)|WIFI cmd-db|BATT PIL (?:launch (?:valid|unavailable)|bound|channel|first GET|retired|incomplete)|BATT adsp (?:start|reset)|'
         rb'BATT adsp: sample|BATT adsp:|GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'

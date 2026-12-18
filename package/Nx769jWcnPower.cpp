@@ -51,6 +51,7 @@ WcnProvider provider;
 uint32_t addresses[8];
 unsigned owners, releasing;
 unsigned held, order[8], count;
+bool pendingWlan;
 
 int checked(int error) { return error < 0 ? EIO : error; }
 int providerHealth() {
@@ -69,10 +70,32 @@ struct Controller {
     WcnGrant grant;
     WcnRsc bus;
     int fault;
+    bool reserved;
 
     int health() {
         if (!fault && !grant.owned(grant.context)) fault = EIO;
+        if (!fault && reserved && !grant.session.owned(grant.session.context)) fault = EIO;
         return fault;
+    }
+    int begin(unsigned radio, unsigned heldMask) {
+        const auto &s = grant.session;
+        if (s.claim && (heldMask || reserved)) return EBUSY;
+        if (!grant.ready(grant.context, radio)) return EBUSY;
+        if (!s.claim || radio != SHENG_WCN_WLAN) return 0;
+        // Hold the BT exclusion across PCIe preflight, every DRV2 request
+        // and final rollback. No new owner bit is visible during claim.
+        if (!s.claim(s.context)) {
+            if (!s.release(s.context)) return fault = EIO;
+            return EBUSY;
+        }
+        reserved = true;
+        return health();
+    }
+    int end() {
+        if (!reserved) return 0;
+        if (health() || !grant.session.release(grant.session.context)) return fault = EIO;
+        reserved = false;
+        return 0;
     }
     bool owned() {
         if (!nx769j_power::appsDrv2.owned(Drv2::Wcn)) fault = EIO;
@@ -88,7 +111,8 @@ struct Controller {
         if (read(0) != 0x30200 || (read(tcs + 4) & 7)) return false;
         for (unsigned i = 0; i < 3; ++i) {
             unsigned at = tcs + i * stride;
-            if (read(at + 0x28) != 1 || read(at + 0x2c) != (i == slot ? mask : 0)) return false;
+            if (read(at + 0x28) != 1 || read(at + 0x2c) != (i == slot ? mask : 0) ||
+                (read(at + 0x24) & trigger)) return false;
         }
         return !(read(tcs + 4) & 7);
     }
@@ -157,6 +181,7 @@ struct Controller {
     }
     int change(const RadioSupply &rail, uint32_t address, bool on) {
         if (health()) return fault;
+        if (!on && reserved && !grant.session.quiesced(grant.session.context)) return EBUSY;
         const auto &prior = grant.prior[&rail - supplies];
         if (address != prior.address) return EINVAL;
         if (prior.enabled) return 0; // Includes every external consumer.
@@ -181,6 +206,11 @@ int trim(unsigned keepOwners) {
         for (unsigned j = end; j < count; ++j) order[j - 1] = order[j];
         --count;
     }
+    // A later trim can finish a rollback that stopped on a busy DRV2.
+    if (!(keepOwners & wlanBit) && pendingWlan) {
+        if (int error = checked(provider.endWlan(provider.context))) return error;
+        pendingWlan = false;
+    }
     return 0;
 }
 } // namespace
@@ -199,13 +229,9 @@ static int bindLocked(const WcnProvider &candidate, const uint8_t *db, size_t by
     for (unsigned i = 0; i < 8; ++i) {
         QcomRpmhResource rail{};
         if (qcom_cmd_db_find(db, bytes, supplies[i].key, &rail) != QcomRpmhOk ||
-            (rail.address & 3) || ((rail.address >> 16) & 7) != 4) return ENXIO;
-        for (unsigned j = 0; j < i; ++j) {
-            // VRM voltage, enable and mode must not alias another resource.
-            const uint32_t prior = addresses[j];
-            if ((prior < rail.address ? rail.address - prior : prior - rail.address) < 12)
-                return ENXIO;
-        }
+            !wcnVoltageAddress(rail.address)) return ENXIO;
+        for (unsigned j = 0; j < i; ++j)
+            if (addresses[j] == rail.address) return ENXIO;
         addresses[i] = rail.address;
     }
     provider = candidate;
@@ -220,6 +246,9 @@ int nx_radio::bindWcnPower(const WcnProvider &candidate, const uint8_t *db, size
 int nx_radio::bindWcnDrv2(const WcnGrant &grant, const WcnRsc &bus, const uint32_t *db, size_t bytes) {
     if (!grant.owned || !grant.ready || !bus.read || !bus.write || !bus.delayUs ||
         !db || bytes != CmdDbSize || (uintptr_t(db) & 3)) return EINVAL;
+    const auto &s = grant.session;
+    if ((s.claim || s.owned || s.quiesced || s.release) &&
+        (!s.claim || !s.owned || !s.quiesced || !s.release || !grant.wlanQualified)) return EINVAL;
     Guard guard;
     if (!guard) return ENOMEM;
     if (provider.take) return EBUSY;
@@ -232,7 +261,7 @@ int nx_radio::bindWcnDrv2(const WcnGrant &grant, const WcnRsc &bus, const uint32
         nx769j_power::CmdDb copy{db, 0};
         nx769j_power::Resource rail{};
         if (!copy.find(supplies[i].key, 4, rail) || rail.address != v.address ||
-            v.address < 0x40000 || v.address > 0x4fff4) return ENXIO;
+            !wcnVoltageAddress(v.address)) return ENXIO;
         if (v.enabled > 1 || v.millivolts < low[i] || v.millivolts > high[i]) return EINVAL;
         // L15B, L3C and S1C are owned by USB/audio and UFS. Require their
         // existing AP owner to hold the exact CNSS value through withdrawal.
@@ -241,15 +270,16 @@ int nx_radio::bindWcnDrv2(const WcnGrant &grant, const WcnRsc &bus, const uint32
     }
     WcnProvider ops{
         &controller,
-        [](void *, unsigned radio, unsigned) {
-            return controller.grant.ready(controller.grant.context, radio) ? 0 : EBUSY;
+        [](void *, unsigned radio, unsigned mask) {
+            return controller.begin(radio, mask);
         },
         [](void *, const RadioSupply &rail, uint32_t addr) { return controller.change(rail, addr, true); },
         [](void *, const RadioSupply &rail, uint32_t addr) { return controller.change(rail, addr, false); },
         grant.wlanQualified, {0, 1, 7, 6, 4, 5, 3, 2},
-        [](void *) { return controller.health(); }
+        [](void *) { return controller.health(); },
+        [](void *) { return controller.end(); }
     };
-    controller = {grant, bus, 0};
+    controller = {grant, bus, 0, false};
     return bindLocked(ops, reinterpret_cast<const uint8_t *>(db), bytes);
 }
 
@@ -287,6 +317,7 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
     // Finish any failed rollback before granting a new lease.
     if (int error = trim(owners)) return error;
     if (int error = checked(provider.preflight(provider.context, radio, held))) return error;
+    if (bit == wlanBit && provider.endWlan) pendingWlan = true;
     const unsigned *sequence = bit == wlanBit ? provider.wlanOrder : btOrder;
     const unsigned length = bit == wlanBit ? 8 : 6;
     for (unsigned step = 0; step < length; ++step) {
@@ -320,4 +351,9 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
 extern "C" unsigned sheng_wcn_power_owners(void) {
     Guard guard;
     return guard ? owners : 0;
+}
+
+bool nx_radio::wlanPowerReleased() {
+    Guard guard;
+    return guard && !pendingWlan && !((owners | releasing) & wlanBit) && !providerHealth();
 }

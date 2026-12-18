@@ -2,8 +2,9 @@
 
 This package targets iOS 27.0.1 (24A446), iPhone17,2 / D94AP.
 It provides private firmware staging, read-only SMEM observation and an
-owner-driven GLINK IPCRTR endpoint with a QRTR v1 router and DMS client.
-R33 links the board worker in the 24A446 RAM Data configuration. Without
+owner-driven GLINK IPCRTR endpoint with a QRTR v1 router, DMS client,
+PD mapper and optional read-only RMTFS server.
+The 24A446 RAM Data configuration links the board worker. Without
 an independent PAS and SMEM owner the worker can read and check the
 images, but it cannot start the modem or publish any messages.
 
@@ -64,6 +65,41 @@ interrupt, consumes a frame or publishes an endpoint.
 
 ## MPSS worker
 
+### R34 placement and secure loading
+
+The verified Android and ABL trees both list three `mpss_dsm_mem_reg`
+targets. They are DSM1 at 0x86b00000, DSM2 at 0x8b400000 and QLink
+logging at 0x84800000. The HyperOS4 `FULL_MODEM` configuration would
+override the ELF address with 0x8a200000 inside DSM1. The XNU loader
+instead uses the board's two MDT layouts. PAS 38 uses a 0x4000 span at
+0x9b000000. PAS 4 uses a 0x0e200000 span at 0x8bc00000. The transfers
+cover just 46 PT_LOAD segments with the validated zero-fill bytes.
+IPA has a separate owner and its three segments are excluded.
+
+The running Android installation on 2026-12-18 reported
+`4080000.remoteproc-mss` running `modem.mdt`. All 56 files selected
+from the mounted modem, modem DTB, IPA split images and two service
+descriptions matched HyperOS4 by SHA-256. Only 20 matched the Official
+9008 image. The R34 host replays cover each family independently. Do
+not mix their metadata or segments.
+
+Before registration, the platform must own the AP endpoint and supply
+the same generation as the [EFI reservation record](../../firmware/charger/README.md).
+The `Reserve` callback holds both image windows, SCM, crypto bandwidth and
+the two 8 KiB metadata slots. The `Power` callback is responsible for all
+three memory assignments, the modem interconnect, AOP and clock and
+regulator votes. The driver uses normal signed PAS authentication for the
+DTB and then the modem. `Stop` confirms a remote stop before shutdown in
+reverse image order. An indeterminate secure reply retains the grant.
+There is no live board implementation of these power and VMID callbacks
+yet. A valid transfer plan or an EFI reservation does not start the radio.
+
+Run `python -B -m unittest scripts.test_nx769j_mpss_plan scripts.test_nx769j_mpss_target`
+with both private firmware families present. Host tests replace SMC and
+hardware mappings. They verify placement and command order only.
+
+### Startup and messaging
+
 The four-byte `/defaults/nx769j-mpss-stage` property selects the worker.
 It starts after both signed roots are published and the battery firmware
 survey returns. It waits up to 120 seconds for Data addon installation
@@ -80,20 +116,22 @@ the DMS handle directly and leaves the default QMI transport unchanged.
    generation before the survey. Enforce ownership in every write and
    doorbell callback, including revocation during a poll. Pin mappings
    until the worker returns.
-2. Call `nx769j_mpss_link_start` when the slave state exists and Ready is
-   low. The platform must provision the ring items. The endpoint neither
+2. Call `nx769j_mpss_link_start` before Ready rises. A cold, unpopulated
+   item 435 is accepted only in a stable owned partition. The owner path
+   permits a new Ready-high item appended after that baseline. A high item
+   at startup fails. The platform must provision the ring items. The endpoint neither
    allocates them nor resets cursors. Poll through a fresh Ready edge
    using `nx769j_mpss_link_poll` with monotonic milliseconds. Continue
    polling on a timer and after an IPCC notification. Each poll processes
    up to 32 incoming commands. Supply a platform deadline for bring-up.
 3. The endpoint negotiates GLINK v1 with optional intent reuse, opens
    IPCRTR in both directions, advertises two 8224-byte receive buffers
-   and reserves one more for a peer request. Only the TX ring, TX head
-   and RX tail may be written. The peer must retain the same layout and
+   and reserves one more for a peer request. Within SMEM, only the TX ring,
+   TX head and RX tail may be written. The peer must retain the same layout and
    advance its cursors within available space. The TX FIFO needs at least
    96 bytes and RX needs 80. TX keeps 24 bytes free. The endpoint handles
-   64 remote intents, eight queued control or query packets and fragmented
-   inbound data. Unserved channel advertisements receive no OPEN_ACK.
+   64 remote intents, eight queued packets of up to 120 bytes each and
+   fragments in both directions. Unserved channel advertisements receive no OPEN_ACK.
 4. A QRTR NEW_SERVER for service 2 version 1 selects the first DMS peer.
    The only QMI queries are [Get Operating Mode and Get Power State](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-dms.json).
    Both have empty requests. The client checks reply identity, mandatory
@@ -105,17 +143,58 @@ the DMS handle directly and leaves the default QMI transport unchanged.
    state. On shutdown call `nx769j_mpss_link_stop` before releasing the
    mappings. The platform owns remote reset and any subsequent generation.
 
-The GLINK receive slots and QRTR transmit packet are allocated at
+The GLINK receive slots, outgoing queue and QRTR transmit packet are allocated at
 connection time. Stop releases them after the final callback. The
 Ready, channel and DMS deadlines are 30, 45 and 60 seconds respectively.
 The owner must clean up a failed launch and remain pinned on uncertain
 shutdown. The current board supplies no such physical owner.
-   This package grants no PAS, RF, EFS or SIM authority.
+This package grants no PAS, RF, EFS or SIM authority.
 
 The GLINK framing and FIFO reserves follow caihong's `QcomGlink.c` at
 6c50d12 and the NX769J MSM kernel's native SMEM transport. The NX789J
 Redwood helpers provide the secondary QMI reference. The live owner,
 modem boot and handset transaction evidence remain outstanding.
+
+## AP services on IPCRTR
+
+The router announces local services on HELLO or the first valid remote
+NEW_SERVER. A repeated HELLO replays the announcements. The flags
+`pd_mapper` and `rmtfs` indicate local registration. The counters
+`pd_queries`, `rmtfs_requests` and `service_errors` track incoming
+requests and failures. Check received traffic separately from registration.
+
+The PD mapper provides service 64 version 1 instance 1. Its GET_DOMAIN_LIST
+handler follows caihong `QcomQrtr.c` at 6c50d12 and the NX769J MSM kernel's
+`drivers/soc/qcom/pdr_internal.h`. The immutable revision 1 table covers the
+two MPSS domains present in the verified Official and HyperOS4 images.
+Both use instance 180, list `tms/servreg` and carry no valid service data.
+
+| Firmware path | Domain | Additional service |
+| --- | --- | --- |
+| `image/modemr.jsn` | `msm/modem/root_pd` | `gps/gps_service` |
+| `image/modem_oem/modemuo.jsn` | `msm/modem/oem_pd` | `oempd/srv1` |
+
+The host replay pins both JSN hashes. The endpoint uses these constants
+without a runtime JSON parser. A query for an unknown service reports
+zero matches. A 32-bit offset can skip entries without changing the total.
+Other locator operations return QMI error 94.
+
+RMTFS service 14 version 1 instance 0 stays disabled when `io.rmtfs` is
+null. The [QMI layout](https://github.com/linux-msm/rmtfs/blob/master/qmi_rmtfs.c)
+and NX789J `hakios_nx789j_modem.c` at 9432f60 supply the message reference.
+An owner must provide a single immutable RAM image, an exclusive coherent
+4 MiB exchange window and a generation-bound `live` check. Validate mapping
+provenance, physical isolation and peer permissions in that check. Pin
+the data through shutdown. A rejected grant stops the link.
+
+OPEN accepts only the configured `/boot/modem_fs1`, `/boot/modem_fs2`,
+`/boot/modem_fsg` or `/boot/modem_fsc` name. ALLOC_BUFF returns the
+owner's address below 4 GiB. RW_IOVEC validates up to 255 entries against
+the allocation and source before copying any 512-byte sectors. Addresses
+are absolute. The total transfer cannot exceed the allocation. Writes,
+force sync, missing sectors and unimplemented operations fail. CLOSE,
+DEL_CLIENT and BYE invalidate the caller. No board provider supplies this
+grant today. The endpoint never opens storage or generates fallback bytes.
 
 ## Standalone router integration
 
@@ -141,8 +220,9 @@ modem boot and handset transaction evidence remain outstanding.
    best effort. Check `redwood_qrtr_router_statistics()` for transmit errors.
 
 The router holds 16 ports, 64 lookups and 64 remote services. The payload
-limit is 8192 bytes including the QMI header. It supplies client routing
-only. Modem boot, RMTFS service, IPA data, Apple ABM and CommCenter remain
+limit is 8192 bytes including the QMI header. To expose a local service,
+call the transport's `publish` on its receive port before discovery.
+Modem boot, persistent storage, IPA data, Apple ABM and CommCenter remain
 outside this implementation.
 
 ## Host checks
@@ -154,7 +234,10 @@ The standalone router test supplies a scripted byte endpoint. The MPSS
 link test exercises the actual SMEM walker, GLINK, router and QMI client
 with a synthetic peer. It checks both GET packets byte for byte, split
 replies, ring wrap, credit ordering, service churn, missing TLVs, stale
-samples, backpressure and grant loss. Neither test needs a modem.
+samples, backpressure and grant loss. It checks the locator list and
+pagination, a fragmented reply on a 128-byte FIFO, read-only RMTFS
+vectors, client removal and rejection of an unassigned window.
+Neither test needs a modem.
 
 For both real firmware replays, install OpenSSL development headers on the
 host and set `NX769J_FIRMWARE` to the directory containing

@@ -6,6 +6,7 @@
 #define weak_import weak
 #endif
 #include "../PadPlatformLock.h"
+#include "../Nx769jCameraOwner.h"
 #if defined(__GNUC__) && !defined(__clang__)
 #undef weak_import
 #endif
@@ -127,6 +128,13 @@ static void checkGrant() {
     assert(ready(false) && !ready(true));
     grant.prior[2] = {ldo[2], 880, 0};
     assert(ready(true));
+    for (auto bad : {0x40404u, 0x40408u, 0x4040cu, 0x40500u, 0x140400u}) {
+        const uint32_t wrong[] = {bad, ldo[1], ldo[2]};
+        grant.prior[0].address = bad;
+        assert(!grant.ready(addresses, floors, wrong, true));
+    }
+    grant.prior[0].address = ldo[0];
+    assert(!grant.ready(addresses, floors, nullptr, true));
     grant.prior[2].mv = 913;
     assert(!ready(true));
     grant.prior[0].enabled = 1;
@@ -155,9 +163,16 @@ static void checkRoutes() {
     assert(nx769j::ifeRoutes(1, read) == 0);
 }
 
+#ifdef CAMERA_RUNTIME
+#include "CameraOwner.inc"
+#endif
+
 int main() {
     checkVotes();
     checkGrant();
     checkRoutes();
+#ifdef CAMERA_RUNTIME
+    checkOwner();
+#endif
     std::puts("Camera DRV2 transactions, power handoff and IFE route checks passed");
 }

@@ -8,12 +8,21 @@ ath12k reports station readiness and a valid address. A synthetic fallback
 address prevents registration. The Apple80211 association record requires
 the 24A446 kernel event patch at the end of the board series.
 
-There is no independent live WCN and PCIe vote owner in this build. Expect
-`files=4 error=0 result=3 stage=wcn-grant-missing` after a successful
-firmware read. That refusal happens before radio MMIO. Do not use a saved
-Android vote snapshot as the current boot's grant.
+R34 validates the command database after reading all four files. It
+requires eight distinct VRM bases on 16-byte boundaries and the five
+PCIe BCM entries. A valid table produces `WIFI cmd-db count=13 valid=1`.
+Without an independent live WCN and PCIe owner, the next result is
+`files=4 error=0 result=3 stage=wcn-grant-missing`. No power request has
+been issued at that point. The addresses identify resources only.
 
-## R32 link
+The platform must exclude Bluetooth transitions, reserve PCIe0 and
+verify the cold pins before the first WLAN rail request. The reservation
+spans link training, packet DMA, endpoint shutdown and rail withdrawal.
+An early put while the link is active is rejected. Loss of ownership or
+an uncertain DRV2 command retains the affected resources. A capture from
+a different boot cannot supply the missing AP baseline.
+
+## Combined link
 
 Use the Linux toolchain, LLVM object tools and the staged camera link
 described in [the camera guide](../package/camera/README.md). Set TREE to
@@ -24,8 +33,8 @@ name alone does not pin a moving FreeBSD release branch. The recipe checks
 these inputs before compiling. The pinned driver tree stays unchanged.
 
 ~~~sh
-export NX769J_CAMERA_WORKSPACE="$PWD/out/r32-cam"
-radio="$HOME/unixnu-out/nx769j-ath12k/R29/r32a"
+export NX769J_CAMERA_WORKSPACE="$PWD/out/r34b-cam"
+radio="$HOME/unixnu-out/nx769j-ath12k/R29/r34b"
 python3 -B scripts/build-nx769j-wifi.py --tree "$TREE" --deps "$DEPS" \
     --kernel "$NX769J_CAMERA_WORKSPACE/adapters/adapters.native" \
     --dtb out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb --out "$radio"

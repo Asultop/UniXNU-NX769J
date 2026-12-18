@@ -689,6 +689,9 @@ def check_early_console(kernel, loader, arguments, root=None):
     rail_slots = 0
     rail_loader = 'NX769J rail report vacant bytes=736'.encode('utf-16le') in loader
     require(rail_loader == (b'NX9RAIL1' in kernel), 'Pair the R33 rail report and loader')
+    mpss_slots = 0
+    mpss_loader = 'NX769J MPSS record vacant bytes=32'.encode('utf-16le') in loader
+    require(mpss_loader == (b'NX9MPSS1' in kernel), 'Pair the MPSS record and loader')
     threaded = False
     code = seal = None
     for _ in range(count):
@@ -703,6 +706,14 @@ def check_early_console(kernel, loader, arguments, root=None):
             require(size <= mem and start + size <= len(kernel) and sections * 80 <= length - 72,
                     'Bad kernel segment bounds')
             if prot == 3:
+                if mpss_loader:
+                    slot = kernel.find(b'NX9MPSS1', start, start + size)
+                    while slot >= 0:
+                        if (va + slot - start) % 64 == 0:
+                            require(slot + 32 <= start + size and not any(kernel[slot + 8:slot + 32]),
+                                    'Truncated or nonzero MPSS record')
+                            mpss_slots += 1
+                        slot = kernel.find(b'NX9MPSS1', slot + 8, start + size)
                 if rail_loader:
                     slot = kernel.find(b'NX9RAIL1', start, start + size)
                     while slot >= 0:
@@ -747,6 +758,8 @@ def check_early_console(kernel, loader, arguments, root=None):
     require(pos == end and mailbox == 1, 'Expected one aligned, writable early console mailbox')
     if rail_loader:
         require(pil and battery and rail_slots == 1, 'Expected one vacant rail report with PIL')
+    if mpss_loader:
+        require(pil and battery and mpss_slots == 1, 'Expected one vacant MPSS record with PIL')
     if pil and battery:
         require(charger_slots == 1, 'Expected one aligned, writable PIL battery mailbox')
     if kind == 2:
@@ -880,9 +893,12 @@ def large_fat(args, dest, loader):
         defaults = next(n['props'] for n in root['children'] if n['name'] == 'defaults')
         mpss = board['os_overrides'][PROFILE]['adt']['defaults']['u32'].get('nx769j-mpss-stage')
         if mpss is not None or 'nx769j-mpss-stage' in defaults:
+            import nx769j_connectivity
+            nx769j_connectivity.check_modem(nx769j_stock_fdt.tree(args.abl_fdt.read_bytes()))
             require(mpss == 1 and defaults.get('nx769j-mpss-stage') == struct.pack('<I', 1) and
                     all(tag in kernel for tag in (b'nx769j-mpss-stage\0', b'NX769J MPSS stage status=',
-                        b'NX769J MPSS launch owner=', b'NX769J MPSS link rc=', b'image/modem.mdt\0')) and
+                        b'NX769J MPSS launch owner=', b'NX769J MPSS link rc=', b'image/modem.mdt\0',
+                        b'NX769J MPSS plan ok=', b'NX9MPSS1')) and
                     has_data and {'nx-data=1', 'nx769j-ufs-ro=1', 'native-ufs-root=1'} <= set(spec['kernel_args']),
                     'Expected paired 24A446 MPSS reader and Data profile')
         require(b'NX769J RAM base=' in kernel and b'NX769J loader usable=' in loader,

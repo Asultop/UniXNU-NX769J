@@ -38,12 +38,26 @@ struct CameraGrant {
     bool (*owned)(const uint32_t *addresses, const uint32_t *floors, bool capture);
     // Prior AP requests for ldom5, ldom1 and ldoi2 respectively.
     struct Rail { uint32_t address, mv, enabled; } prior[3];
+    // Optional permanent AP handoff of all camera and EEPROM clients on
+    // ldom5 and ldom1. Only this owner may retain their fixed voltage votes
+    // with enable cleared. Never use this policy for the adjustable PHY rail.
+    bool (*exclusiveFixed)(const uint32_t *ldo) = nullptr;
 
     bool ready(const uint32_t *addresses, const uint32_t *floors,
                const uint32_t *ldo, bool capture) const {
-        if (!owned || !owned(addresses, floors, capture)) return false;
+        if (!owned || !addresses || !floors || !ldo) return false;
+        for (unsigned i = 0; i < (capture ? 3u : 2u); ++i) {
+            if ((ldo[i] & 0xffff000fu) != 0x40000u) return false;
+            for (unsigned j = 0; j < i; ++j) if (ldo[i] == ldo[j]) return false;
+        }
+        if (!owned(addresses, floors, capture)) return false;
+        if (exclusiveFixed && !exclusiveFixed(ldo)) return false;
         for (unsigned i = 0; i < (capture ? 3u : 2u); ++i) {
             const Rail &rail = prior[i];
+            if (exclusiveFixed && i < 2) {
+                if (!ldo[i] || rail.address || rail.mv || rail.enabled) return false;
+                continue;
+            }
             if (!rail.address || rail.address != ldo[i] || rail.enabled) return false;
             // Android regulator_summary: ldom5 and ldom1 are fixed, ldoi2
             // has an 880..912 mV range. Zero is an explicit empty request.

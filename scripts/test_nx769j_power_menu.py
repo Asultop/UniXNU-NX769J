@@ -45,6 +45,7 @@ def prepare(image, fat, fixture, report, diagnostic):
     fat.write_bytes(raw[0x2b21000:end])
     del raw
     menu = '/EFI/UniXNU/unixnu.toml'
+    mpss = 'NX769J MPSS record vacant bytes=32'.encode('utf-16le') in drivers['DarwinBoot']
     with PyFatFS(str(fat)) as vol:
         import nx769j_adsp_ram as adsp_ram
         import nx769j_wifi_payload as wifi
@@ -58,6 +59,7 @@ def prepare(image, fat, fixture, report, diagnostic):
             require(pin.hex() == report['payload_kernel_sha256'] and pin in drivers['DarwinBoot'],
                     'Wrong expanded kernel or loader digest')
             posters = wifi.verify_addon(vol.readbytes(KERNEL + '.gpuaddon'))
+            require((b'NX9MPSS1' in kernel) == mpss, 'Mismatched MPSS record loader')
             require((b'NX9RAIL1' in kernel) ==
                     ('NX769J rail report vacant bytes=736'.encode('utf-16le') in drivers['DarwinBoot']),
                     'Mismatched rail report loader')
@@ -89,7 +91,7 @@ def prepare(image, fat, fixture, report, diagnostic):
         vol.writebytes(menu, config)
     rails = 'NX769J rail report vacant bytes=736'.encode('utf-16le') in drivers['DarwinBoot']
     return {name: hashlib.sha256(drivers[name]).hexdigest()
-            for name in ('DarwinBoot', 'UniXNU', 'Nx769jPowerOnFatDxe')}, recovery, posters, rails
+            for name in ('DarwinBoot', 'UniXNU', 'Nx769jPowerOnFatDxe')}, recovery, posters, rails, mpss
 
 
 def exercise(args, fat, work, mode, command):
@@ -128,6 +130,7 @@ def exercise(args, fat, work, mode, command):
                 if not mode.startswith('xnu'):
                     require(b'NX769J ADSP ' not in data, 'ADSP media accessed outside the XNU route')
                     require(b'NX769J sparse kernel' not in data, 'Kernel loaded outside the XNU route')
+                    require(b'NX769J MPSS record' not in data, 'MPSS report used outside the XNU route')
                 require(b'NX769J ADSP FULL_ADSP' not in data and b'NX769J ADSP start ' not in data,
                         'Vendor execution attempted on the emulator')
                 require(b'NX769J rail cache result=' not in data, 'Physical rail cache inspected on emulator')
@@ -176,6 +179,9 @@ def exercise(args, fat, work, mode, command):
                     if mode == 'edl' and edl:
                         return
                     if mode == 'xnu' and b'inputs validated; exiting boot services' in data:
+                        if args.mpss:
+                            require(data.count(b'NX769J MPSS record vacant bytes=32') == 1,
+                                    'Missing or ineligible MPSS record')
                         if args.rails:
                             require(data.count(b'NX769J rail report vacant bytes=736') == 1,
                                     'Missing or ineligible rail report')
@@ -230,7 +236,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         work = Path(tmp).resolve()
         fat = work / 'test.fat'
-        pins, args.recovery, posters, args.rails = prepare(
+        pins, args.recovery, posters, args.rails, args.mpss = prepare(
             args.boot, fat, args.fixture, json.loads(args.report.read_bytes()), args.edl_menu_test)
         require(posters or not args.require_posters, 'Missing Metal poster clients')
         for mode in (['android', 'xnu'] if args.edl_menu_test else ['android'] + (['twrp'] if args.recovery else []) + ['edl', 'xnu']):
@@ -268,6 +274,7 @@ def main():
     (args.out / 'verified.json').write_text(json.dumps(dict(boot_sha256=before, drivers=pins,
         edl_default=args.edl_menu_test, gib=args.gib, fixture=FIXTURE, recovery=args.recovery,
         sparse_kernel=sparse, metal_posters=posters, rail_report=args.rails,
+        mpss_record=args.mpss,
         adsp_ram_sha256=adsp_ram.PACKED_SHA if ram else None,
         providers_sha256=adsp_ram.PROVIDER_SHA if providers else None), indent=2))
 

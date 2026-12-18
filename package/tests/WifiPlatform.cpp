@@ -3,13 +3,14 @@
 #include "../WifiPlatformDma.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <map>
 
 namespace {
 using namespace nx_wifi::platform;
 struct Registers {
     std::map<uint32_t, uint32_t> reg;
-    unsigned updates{}, fail{}, waited{};
+    unsigned updates{}, fail{}, waited{}, maps{}, failMap{};
     bool stuck{}, held{true};
     bool bandwidth{}, d0{}, denyBandwidth{}, denyD0{}, denyDrop{};
     unsigned drops{};
@@ -25,6 +26,11 @@ struct Registers {
     }
 
     bool owned() const { return held; }
+    bool map(uint32_t pa, unsigned length) {
+        assert((pa == vote && length == 4096) || (pa == gcc && length == 8192) ||
+               (pa == wlan && length == 0x4000) || (pa == perst && length == 0x3000));
+        return ++maps != failMap;
+    }
     bool takeBandwidth() {
         assert(!bandwidth && !d0 && (reg[gcc + 4] & high) && (reg[gcc + 0x1000] & high));
         assert(!(reg[vote + 8] & 0x3f));
@@ -63,6 +69,66 @@ struct Registers {
         return true;
     }
 };
+
+void testAdmission() {
+    static uint32_t db[nx_radio::CmdDbSize / 4]{};
+    db[1] = QCOM_CMD_DB_MAGIC;
+    db[2] = 4;
+    db[3] = (8 << 16) | (24 * 8);
+    db[6] = (24 * 8 << 16) | 5;
+    db[7] = (5 << 16) | (24 * 13);
+    for (unsigned i = 0; i < 13; ++i) {
+        auto *entry = db + 36 + 6 * i;
+        if (i < 8) {
+            std::memcpy(entry, nx_radio::supplies[i].key, 8);
+            entry[4] = 0x41000 + i * 0x100;
+        } else {
+            std::memcpy(entry, nx_wifi::crm::detail::path[i - 8].name, 8);
+            entry[4] = 0x51000 + (i - 8) * 4;
+            entry[5] = ((i - 8) * 8 << 16) | 8;
+            db[36 + 6 * 13 + (i - 8) * 2] = 1600;
+            db[36 + 6 * 13 + (i - 8) * 2 + 1] = 16;
+        }
+    }
+    Commands plan{};
+    assert(plan.resolve(db, sizeof(db)));
+    assert(plan.vrm[7] == 0x41700 && plan.bcm[4] == 0x51010);
+    assert(!plan.resolve(nullptr, sizeof(db)) && !plan.vrm[0] && !plan.bcm[0]);
+    assert(!plan.resolve(db, sizeof(db) - 4));
+    for (unsigned i = 0; i < 13; ++i) {
+        auto &address = db[40 + 6 * i];
+        const auto saved = address;
+        address = i < 8 ? (i ? 0x41004 : 0x51000) : (i == 8 ? 0x41000 : 0x51000);
+        assert(!plan.resolve(db, sizeof(db)));
+        address = saved;
+    }
+    struct Authority {
+        bool owned, authenticated;
+        unsigned calls;
+    } auth{};
+    nx_wifi::crm::Grant grant{&auth,
+        [](void *p) { return static_cast<Authority *>(p)->owned; },
+        [](void *p, const nx_wifi::crm::Baseline &, const uint8_t *copy, size_t bytes) {
+            auto &a = *static_cast<Authority *>(p);
+            assert(a.owned && copy == reinterpret_cast<const uint8_t *>(db) && bytes == sizeof(db));
+            ++a.calls;
+            return a.authenticated;
+        }, {}};
+    const char *reason{};
+    Port port{};
+    for (unsigned stage = 0; stage <= 9; ++stage) {
+        Registers io;
+        auth = {stage != 0, stage != 1, 0};
+        if (stage >= 2 && stage <= 5) io.failMap = stage - 1;
+        if (stage == 6) io.reg[wlan + 0x1004] = 2; // BT_EN latch
+        if (stage == 7) io.reg[perst] = 0x200;
+        if (stage == 8) io.reg[vote + 8] |= 1;
+        assert(port.admit(io, grant, db, reason) == (stage == 9));
+        assert(!io.updates && !io.bandwidth && !io.d0 && auth.calls == unsigned(stage != 0));
+        assert(io.maps == (stage < 2 ? 0 : io.failMap ? io.failMap : 4));
+    }
+    std::puts("admission: 13 command addresses, 13 invalid routes and 10 cold admission cases");
+}
 
 void testPort() {
     const char *reason{};
@@ -271,6 +337,7 @@ void testTranslation() {
 } // namespace
 
 int main() {
+    testAdmission();
     testAccess();
     testPort();
     testTables();

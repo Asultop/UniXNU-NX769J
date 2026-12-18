@@ -21,8 +21,14 @@ def board_keys():
     wifi = (ROOT / "package/Nx769jWifiBoard.h").read_text(encoding="utf-8")
     camera = (ROOT / "package/camera/PadCamera.cpp").read_text(encoding="utf-8")
     keys = []
-    for source, marker in ((wifi, "supplies[] = {"), (camera, "kLdoNames[3] = {")):
-        keys.extend(re.findall(r'"(\w+)"', source.split(marker, 1)[1].split("};", 1)[0]))
+    for source, declaration, count in ((wifi, r"supplies\[\]", 8), (camera, r"kLdoNames\[3\]\[9\]", 3)):
+        matches = re.findall(declaration + r"\s*=\s*\{([^;]+)\};", source)
+        if len(matches) != 1:
+            raise ValueError(f"Expected one {declaration} table")
+        names = re.findall(r'"(\w+)"', matches[0])
+        if len(names) != count or len(set(names)) != count:
+            raise ValueError(f"Unexpected {declaration} keys")
+        keys.extend(names)
     return keys
 
 

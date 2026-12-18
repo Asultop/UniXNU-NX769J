@@ -6,7 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { TxSize = 256, RxSize = 512, Peer = 37u << 16, Ap = 1u << 16 };
+enum { RxSize = 512, Peer = 37u << 16, Ap = 1u << 16 };
+static unsigned TxSize = 256;
 static uint32_t words[0x200000 / 4], slave, desc, tx, rx, stores, kicks, revoke_at;
 static bool owned, allow_rings, kick_ok;
 static struct nx769j_mpss_status status;
@@ -51,7 +52,7 @@ kick(void *ctx, uint32_t client, uint32_t signal)
     return kick_ok;
 }
 
-static const struct nx769j_mpss_io io = {words, 9, grant, read32, write32, kick};
+static struct nx769j_mpss_io io = {words, 9, grant, read32, write32, kick, NULL};
 
 static uint32_t
 item(uint32_t id, uint32_t size)
@@ -167,10 +168,13 @@ static void
 get_mode(void)
 {
     open_channel(1);
+    PUT(Peer | 5, 1, 52, 27);
     server(4, 2);
     poll_ok(3);
     assert(!status.dms);
     TAKE(Ap | 14, 1);
+    TAKE(Ap | 9, 27, 52, 0, 1, 4, 1, 0xfffffffeu, 0, 20, 0, 0xfffffffeu,
+        4, 64, 0x101, 1, 0x4001, 0);
     server(4, 0x123401);
     poll_ok(4);
     assert(status.dms && status.version == 1 && status.instance == 0x1234);
@@ -357,9 +361,190 @@ test_deadlines(void)
     assert(nx769j_mpss_link_poll(15005, &status) == EINVAL);
 }
 
+enum { Locator = 0x4001, Rmtfs = 0x4002, Client = 0x85, Ctrl = 0xfffffffeu };
+static uint8_t image[1536], window[0x400000];
+static bool live;
+static unsigned ticks;
+
+static int
+memory_live(void *ctx, uint64_t generation, const struct nx769j_rmtfs_grant *g)
+{
+    assert(ctx == words && generation == 9 && g->window == window && g->image == image);
+    return live;
+}
+
+static struct nx769j_rmtfs_grant memory = {
+    NxRmtfsFs1, image, window, sizeof(image), sizeof(window), 0xc0000000, memory_live
+};
+
+static void
+services(bool with_memory)
+{
+    live = true;
+    io.rmtfs = with_memory ? &memory : NULL;
+    open_channel(1);
+    assert(status.pd_mapper && status.rmtfs == with_memory);
+    PUT(Peer | 5, 1, 120, 31);
+    if (with_memory) PUT(Peer | 5, 1, 52, 26);
+    PUT(Peer | 9, 1, 36, 0, 1, 2, 0, Ctrl, 0, 4, 1, Ctrl, 2, 0);
+    ticks = 3;
+    poll_ok(ticks);
+    TAKE(Ap | 14, 1);
+    TAKE(Ap | 9, with_memory ? 26 : 21, 52, 0, 1, 4, 1, Ctrl, 0, 20, 0, Ctrl,
+        4, 64, 0x101, 1, Locator, 0);
+    if (with_memory)
+        TAKE(Ap | 9, 21, 52, 0, 1, 4, 1, Ctrl, 0, 20, 0, Ctrl, 4, 14, 1, 1, Rmtfs, 0);
+    assert(HEAD == TAIL);
+}
+
+static void
+request(unsigned service, unsigned client, unsigned msg, const void *body, unsigned n)
+{
+    uint8_t bytes[128] = {0, 0x37, 0x92, msg, 0, n, 0};
+    assert(n < sizeof(bytes) - 7);
+    memcpy(bytes + 7, body, n);
+    PUT(Peer | 9, 2, 32 + ((n + 10) & ~3u), 0, 1, 1, 0, client, 0, n + 7, 1, service);
+    put(bytes, (n + 14) & ~7u);
+}
+
+static void
+expect_response(unsigned service, unsigned client, unsigned msg, unsigned error,
+    const void *body, unsigned n)
+{
+    uint8_t bytes[128] = {2, 0x37, 0x92, msg, 0, 7 + n, 0, 2, 4, 0, !!error, 0, error, 0};
+    if (n) memcpy(bytes + 14, body, n);
+    poll_ok(++ticks);
+    TAKE(Ap | 14, 2);
+    if (TxSize == 128) {
+        // The RX_DONE above fits. A 104-byte outgoing fragment needs a drained FIFO.
+        assert(HEAD == TAIL && n == 67);
+        poll_ok(++ticks);
+        TAKE(Ap | 9, 31, 88, 28, 1, 1, 1, service, 0, 81, 0, client);
+        take(bytes, 56);
+        poll_ok(++ticks);
+        TAKE(Ap | 12, 31, 28, 0);
+        take(bytes + 56, 32);
+    } else {
+        TAKE(Ap | 9, 31, 32 + ((n + 17) & ~3u), 0, 1, 1, 1, service, 0, n + 14, 0, client);
+        take(bytes, (n + 21) & ~7u);
+    }
+    assert(HEAD == TAIL);
+    PUT(Peer | 14, 31);
+}
+
+static void
+test_locator(void)
+{
+    services(false);
+    const uint8_t lookup[] = {1, 11, 0, 't','m','s','/','s','e','r','v','r','e','g',
+        0x10, 4, 0, 1, 0, 0, 0};
+    const uint8_t gps[] = {1, 15, 0, 'g','p','s','/','g','p','s','_','s','e','r','v','i','c','e'};
+    const uint8_t unknown[] = {1, 3, 0, 'x','/','y'};
+    const uint8_t duplicate[] = {1, 1, 0, 'x', 1, 1, 0, 'y'};
+#define ROOT_BYTES 17, 'm','s','m','/','m','o','d','e','m','/','r','o','o','t','_','p','d', \
+    180,0,0,0,0,0,0,0,0
+#define OEM_BYTES 16, 'm','s','m','/','m','o','d','e','m','/','o','e','m','_','p','d', \
+    180,0,0,0,0,0,0,0,0
+    const uint8_t both[] = {16,2,0,2,0,17,2,0,1,0,18,54,0,2, ROOT_BYTES, OEM_BYTES};
+    const uint8_t oem[] = {16,2,0,2,0,17,2,0,1,0,18,27,0,1, OEM_BYTES};
+    const uint8_t root[] = {16,2,0,1,0,17,2,0,1,0,18,28,0,1, ROOT_BYTES};
+    const uint8_t none[] = {16,2,0,0,0,17,2,0,1,0};
+    request(Locator, Client, 0x21, lookup, sizeof(lookup) - 7);
+    expect_response(Locator, Client, 0x21, 0, both, sizeof(both));
+    request(Locator, Client, 0x21, lookup, sizeof(lookup));
+    expect_response(Locator, Client, 0x21, 0, oem, sizeof(oem));
+    request(Locator, Client, 0x21, gps, sizeof(gps));
+    expect_response(Locator, Client, 0x21, 0, root, sizeof(root));
+    request(Locator, Client, 0x21, unknown, sizeof(unknown));
+    expect_response(Locator, Client, 0x21, 0, none, sizeof(none));
+    request(Locator, Client, 0x21, lookup, sizeof(lookup) - 1);
+    expect_response(Locator, Client, 0x21, 1, NULL, 0);
+    request(Locator, Client, 0x21, duplicate, sizeof(duplicate));
+    expect_response(Locator, Client, 0x21, 1, NULL, 0);
+    request(Locator, Client, 0x20, duplicate, sizeof(duplicate));
+    expect_response(Locator, Client, 0x20, 94, NULL, 0);
+    request(Rmtfs, Client, 1, unknown, sizeof(unknown));
+    poll_ok(++ticks);
+    TAKE(Ap | 14, 2);
+    assert(HEAD == TAIL && status.pd_queries == 7 && status.service_errors == 3 &&
+        status.rejected == 1 && !status.rmtfs_requests);
+    TxSize = 128;
+    services(false);
+    request(Locator, Client, 0x21, lookup, sizeof(lookup) - 7);
+    expect_response(Locator, Client, 0x21, 0, both, sizeof(both));
+    TxSize = 256;
+}
+
+static void
+test_rmtfs(void)
+{
+    // The FDT's zero placeholder is never a usable physical grant.
+    io.rmtfs = &memory;
+    memory.physical = 0;
+    baseline();
+    PUT(Ap, 1, Peer | 2, 0x10007, 0x52435049, 0x5254, Ap | 4, 0);
+    assert(nx769j_mpss_link_poll(1, &status) == EACCES && !status.channel);
+    memory.physical = 0xc0000000;
+    services(true);
+    memset(window, 0x5a, sizeof(window));
+    for (unsigned i = 0; i < sizeof(image); ++i) image[i] = (i >> 8) ^ i;
+    uint8_t path[] = {1, 15, 0, '/','b','o','o','t','/','m','o','d','e','m','_','f','s','2'};
+    const uint8_t handle[] = {16,4,0,1,0,0,0};
+    const uint8_t alloc[] = {1,4,0,1,0,0,0,2,4,0,0,4,0,0};
+    const uint8_t address[] = {16,8,0,0,0,0,0xc0,0,0,0,0};
+    uint8_t read[] = {1,4,0,1,0,0,0, 2,1,0,0, 3,25,0,2,
+        2,0,0,0, 0,0,0,0xc0, 1,0,0,0,
+        0,0,0,0, 0,2,0,0xc0, 1,0,0,0, 4,1,0,0};
+    request(Rmtfs, Client, 1, path, sizeof(path));
+    expect_response(Rmtfs, Client, 1, 1, NULL, 0);
+    path[17] = '1';
+    request(Rmtfs, Client, 1, path, sizeof(path));
+    expect_response(Rmtfs, Client, 1, 0, handle, sizeof(handle));
+    request(Rmtfs, Client + 1, 4, alloc, sizeof(alloc));
+    expect_response(Rmtfs, Client + 1, 4, 1, NULL, 0);
+    request(Rmtfs, Client, 4, alloc, sizeof(alloc));
+    expect_response(Rmtfs, Client, 4, 0, address, sizeof(address));
+    // Reject the whole batch on bad final sector, address, count, write or force sync.
+    const unsigned offsets[] = {27, 32, 38, 10, 42, 14};
+    for (unsigned i = 0; i < sizeof(offsets) / sizeof(*offsets); ++i) {
+        unsigned at = offsets[i];
+        uint8_t old = read[at];
+        read[at] = i < 3 ? 0xff : 1;
+        request(Rmtfs, Client, 3, read, sizeof(read));
+        expect_response(Rmtfs, Client, 3, i == 5 ? 2 : 1, NULL, 0);
+        read[at] = old;
+    }
+    for (unsigned i = 0; i < sizeof(window); ++i) assert(window[i] == 0x5a);
+    for (unsigned i = 0; i < sizeof(image); ++i) assert(image[i] == (uint8_t)((i >> 8) ^ i));
+    request(Rmtfs, Client, 3, read, sizeof(read));
+    expect_response(Rmtfs, Client, 3, 0, NULL, 0);
+    assert(!memcmp(window, image + 1024, 512) && !memcmp(window + 512, image, 512));
+    assert(window[1024] == 0x5a && status.rmtfs_requests == 11 && status.service_errors == 8);
+    PUT(Peer | 9, 1, 52, 0, 1, 6, 0, Ctrl, 0, 20, 1, Ctrl, 6, 0, Client, 0, 0, 0);
+    poll_ok(++ticks);
+    TAKE(Ap | 14, 1);
+    request(Rmtfs, Client, 3, read, sizeof(read));
+    expect_response(Rmtfs, Client, 3, 1, NULL, 0);
+    request(Rmtfs, Client, 1, path, sizeof(path));
+    const uint8_t next[] = {16,4,0,2,0,0,0};
+    expect_response(Rmtfs, Client, 1, 0, next, sizeof(next));
+    request(Rmtfs, Client, 2, next, sizeof(next)); // Wrong TLV tag.
+    expect_response(Rmtfs, Client, 2, 2, NULL, 0);
+    request(Rmtfs, Client, 2, (uint8_t[]){1,4,0,2,0,0,0}, 7);
+    expect_response(Rmtfs, Client, 2, 0, NULL, 0);
+    live = false;
+    unsigned before = stores;
+    request(Rmtfs, Client, 1, path, sizeof(path));
+    assert(nx769j_mpss_link_poll(++ticks, &status) == EACCES && !status.rmtfs && before == stores);
+    io.rmtfs = NULL;
+}
+
 int
 main(void)
 {
+    test_locator();
+    test_rmtfs();
+    puts("PASS: SERVREG locator and read-only RMTFS");
     test_ownership();
     test_transactions();
     test_frames();

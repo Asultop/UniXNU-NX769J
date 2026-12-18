@@ -65,30 +65,11 @@ uint32_t *readCommandDb() {
     return copy;
 }
 
-bool bindRails() {
-    const auto &grant = providers.wcn;
-    reason = "wcn-grant-missing";
-    if (!grant.owned || !grant.ready || !grant.wlanQualified ||
-        !grant.owned(grant.context) || !grant.ready(grant.context, SHENG_WCN_WLAN)) return false;
-    reason = "wcn-map";
-    auto *copy = readCommandDb();
-    if (!copy) return false;
-    bool bound = false;
-    if (drv.open(AppsRsc::Base, AppsRsc::Size)) {
-        reason = "wcn-baseline";
-        bound = grant.owned(grant.context) &&
-                !nx_radio::bindWcnDrv2(grant, reinterpret_cast<volatile uint32_t *>(drv.va),
-                                       drv.size, copy, nx_radio::CmdDbSize);
-        if (!bound) drv.close();
-    }
-    IOFreeData(copy, nx_radio::CmdDbSize);
-    return bound;
-}
-
 struct Hardware {
     Window windows[14];
     unsigned count;
-    bool claimed, routed, unsafe;
+    bool claimed, link, routed, unsafe;
+    const uint32_t *commands;
     IOBufferMemoryDescriptor *arena, *tables, *sink;
     Port port;
     crm::Lease bandwidth;
@@ -99,6 +80,7 @@ struct Hardware {
     bool owned() const {
         const auto &w = providers.wcn;
         return claimed && providers.owned(providers.context) && w.owned(w.context) &&
+               providers.interconnect.owned(providers.interconnect.context) &&
                !bandwidth.quarantined() && (!voted || bandwidth.owned());
     }
 
@@ -170,11 +152,8 @@ struct Hardware {
                 return off < crm::Size && static_cast<Hardware *>(ctx)->write(crm::Base + off, word);
             },
             [](void *, unsigned us) { platform::delay(us); }};
-        auto *copy = readCommandDb();
-        if (!copy) return false;
-        voted = bandwidth.claim(providers.interconnect, io, reinterpret_cast<const uint8_t *>(copy),
+        voted = bandwidth.claim(providers.interconnect, io, reinterpret_cast<const uint8_t *>(commands),
                                 nx_radio::CmdDbSize, iccMaster, iccSlave);
-        IOFreeData(copy, nx_radio::CmdDbSize);
         return voted && owned();
     }
 
@@ -239,13 +218,20 @@ struct Hardware {
         return ok;
     }
 
-    bool reserve(transport::Resources &r) {
+    bool claim() {
         reason = "pcie-icc";
+        if (!commands || claimed) return false;
         claimed = providers.claim(providers.context, iccMaster, iccSlave);
-        if (!claimed || !owned() || sheng_wcn_power_owners() != 1) return false;
+        if (!claimed || !port.admit(*this, providers.interconnect, commands, reason)) return false;
+        reason = "wcn-vote";
+        return true;
+    }
+
+    bool reserve(transport::Resources &r) {
+        if (!owned() || sheng_wcn_power_owners() != 1 || link) return false;
+        link = true;
         reason = "pcie-map";
-        if (!map(vote, 4096) || !map(gcc, 8192) || !map(0x110000, 4096) ||
-            !map(0x1ff1000, 4096) || !map(wlan, 0x4000) || !map(perst, 0x3000) ||
+        if (!map(0x110000, 4096) || !map(0x1ff1000, 4096) ||
             !map(SM8650_APPS_SMMU_BASE, SM8650_APPS_SMMU_SIZE)) return false;
         reason = "pcie-not-cold";
         if (!port.cold(*this)) return false;
@@ -282,7 +268,16 @@ struct Hardware {
             sm8650_apps_smmu_unlock();
             if (!detached) return false;
         }
-        if (!bandwidth.leaveD0() || !port.restore(*this) || !providers.release(providers.context))
+        if (!bandwidth.leaveD0() || !port.restore(*this)) return false;
+        link = false;
+        return true;
+    }
+
+    // Called under the WCN lock only after the link has quiesced and the
+    // last WCN request has been restored, or on a partial cold admission.
+    bool release() {
+        if (!claimed) return true;
+        if (link || !providers.owned(providers.context) || !providers.release(providers.context))
             return false;
         claimed = false;
         if (sink) sink->release();
@@ -293,11 +288,44 @@ struct Hardware {
     }
 };
 Hardware hw;
+
+bool bindRails(const uint32_t *copy) {
+    reason = "wcn-command-db";
+    Commands plan{};
+    if (!plan.resolve(copy, nx_radio::CmdDbSize)) {
+        printf("NX769J WIFI cmd-db count=0 valid=0 writes=0\n");
+        return false;
+    }
+    const auto &v = plan.vrm;
+    const auto &b = plan.bcm;
+    printf("NX769J WIFI cmd-db count=13 valid=1 ldob15=%x ldoc3=%x ldok6=%x smpc1=%x "
+           "smpc3=%x smpc6=%x smpc2=%x smpi4=%x SN4=%x SH1=%x SH0=%x MC0=%x ACV=%x writes=0\n",
+           v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], b[0], b[1], b[2], b[3], b[4]);
+    auto grant = providers.wcn;
+    reason = "wcn-grant-missing";
+    if (!grant.owned || !grant.ready || !grant.wlanQualified ||
+        !grant.owned(grant.context) || !grant.ready(grant.context, SHENG_WCN_WLAN)) return false;
+    reason = "wcn-map";
+    if (!drv.open(AppsRsc::Base, AppsRsc::Size)) return false;
+    grant.session = {&hw,
+        [](void *) { return hw.claim(); },
+        [](void *) { return hw.owned(); },
+        [](void *) { return !hw.link; },
+        [](void *) { return hw.release(); }};
+    reason = "wcn-baseline";
+    if (grant.owned(grant.context) &&
+        !nx_radio::bindWcnDrv2(grant, reinterpret_cast<volatile uint32_t *>(drv.va),
+                               drv.size, copy, nx_radio::CmdDbSize)) return true;
+    drv.close();
+    return false;
+}
 } // namespace
 
 bool install(const Providers &p) {
     if (attempted || providers.claim || !p.wcn.owned || !p.wcn.ready ||
-        !p.wcn.wlanQualified || !p.claim || !p.owned || !p.release ||
+        !p.wcn.wlanQualified || p.wcn.session.claim || p.wcn.session.owned ||
+        p.wcn.session.quiesced || p.wcn.session.release ||
+        !p.claim || !p.owned || !p.release ||
         !p.interconnect.owned || !p.interconnect.authenticate ||
         (p.polling ? (p.route || p.drain) : (!p.route || !p.drain)))
         return false;
@@ -313,8 +341,13 @@ Result start(const transport::Resources &f, void (*wake)(), const nw_wifi_events
     const transport::Blob files[] = {f.amss, f.m3, f.board, f.regdb};
     for (const auto &file : files)
         if (!file.data || !file.bytes || file.bytes > 32u * 1024 * 1024) return Result::Invalid;
-    if (!bindRails()) return Result::Power;
+    auto *copy = readCommandDb();
+    if (!bindRails(copy)) {
+        if (copy) IOFreeData(copy, nx_radio::CmdDbSize);
+        return Result::Power;
+    }
     attempted = true;
+    hw.commands = copy;
     hw.firmware = f;
     wakeWorker = wake;
     const pcie::Lease lease{&hw,
@@ -329,7 +362,10 @@ Result start(const transport::Resources &f, void (*wake)(), const nw_wifi_events
         },
         [](void *, unsigned us) { delay(us); }};
     reason = "wcn-vote";
-    const Result result = pcie::start(lease, wake, events);
+    Result result = pcie::start(lease, wake, events);
+    hw.commands = nullptr;
+    IOFreeData(copy, nx_radio::CmdDbSize);
+    if (result == Result::Power && !nx_radio::wlanPowerReleased()) result = Result::Quarantined;
     if (result == Result::Ok) reason = providers.polling ? "driver-polling" : "driver-accepted";
     else if (result == Result::Quarantined) reason = "quarantined";
     else if (result != Result::Power && result != Result::Link) reason = "worker-start";

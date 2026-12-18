@@ -1,5 +1,16 @@
   // Only commit once the XNU entry has passed every normal validation.
   // This call is outside the retry loop for a stale EFI memory map key.
+#ifdef NX_MPSS_BOOT
+  NX_MPSS_RECORD *MpssBox = NxFindBox (&Kernel, Address, HeadSize, NX_MPSS_TAG, sizeof (*MpssBox));
+  EFI_PHYSICAL_ADDRESS MpssPages = 0;
+  UINT32 MpssMask = 0;
+  BOOLEAN MpssHeld = FALSE;
+  if (!NxMpssVacant (MpssBox)) {
+    Status = EFI_COMPROMISED_DATA;
+    goto Fail;
+  }
+  Print (L"NX769J MPSS record vacant bytes=32\n");
+#endif
 #ifdef NX_RAIL_DIAGNOSTIC
   NX_RAIL_REPORT *RailBox = NxFindBox (&Kernel, Address, HeadSize, NX_RAIL_TAG, sizeof (*RailBox));
   if (!NxRailVacant (RailBox)) {
@@ -37,6 +48,9 @@
       goto Fail;
     }
     AdspVolume = NULL;
+#ifdef NX_MPSS_BOOT
+    MpssPages = NxMpssReservePages ();
+#endif
 #ifdef NX_RAIL_DIAGNOSTIC
     NxRailCapture (RailBox, AdspRun.Pending.Generation);
     DarwinFlush ((UINTN)RailBox, sizeof (*RailBox));

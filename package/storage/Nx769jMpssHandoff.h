@@ -3,17 +3,26 @@
 #include "../baseband/Nx769jMpssLink.h"
 
 namespace nx_mpss {
-// The boot owner must reserve each physical range, perform secure image
-// authentication and retain exclusive AP/MPSS ownership. The private bytes
-// are ordinary RAM. Neither the caller nor the link can assign DSM memory.
+// The platform owns the physical resources and the XNU loader owns PAS.
+// Every phase belongs to the same cold AP/MPSS generation.
+enum class Request {
+    // Reserve both image ranges, the low metadata pages, SCM and crypto DDR.
+    // The platform must exclude other PAS users for this peripheral.
+    Reserve,
+    // After staging the DTB, assign DSM1, DSM2 and QLink to MSS_MSA,
+    // raise rproc bandwidth, signal AOP, and establish XO, CX and MSS.
+    Power,
+    // Confirm the remote stop handshake before a live PAS shutdown.
+    Stop
+};
 struct Owner {
     nx769j_mpss_io edge;
     unsigned family;
-    // A synchronous consumer. Do not retain the image or metadata, or copy
-    // the gaps between the three separately owned images.
-    bool (*launch)(void *, const nx769j_mpss_workspace *, const uint8_t *, size_t);
-    // Includes partial launch failure. False means the grant must stay
-    // pinned and a second attempt is forbidden.
+    // Synchronous. A refusal must leave the resources recoverable through
+    // shutdown. No platform callback can substitute a successful PAS reply.
+    bool (*request)(void *, Request, const nx769j_baseband_contract *, uint64_t metadata);
+    // Release after PAS shutdown or a clean early refusal. An uncertain
+    // secure operation pins the grant instead of calling this callback.
     bool (*shutdown)(void *);
 };
 

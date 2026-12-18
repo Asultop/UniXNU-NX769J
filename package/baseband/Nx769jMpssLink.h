@@ -11,6 +11,19 @@ struct nx769j_mpss_rings {
     uint32_t descriptor, tx, tx_size, rx, rx_size;
 };
 
+// Optional read-only RAM image and distinct coherent AP/MPSS exchange window.
+// Pin the immutable grant and image until link_stop. live() must validate the
+// complete grant, RAM provenance, exclusive mapping and boot generation. Each
+// success guarantees the mapping through the current poll. No storage backend.
+enum nx769j_rmtfs_file { NxRmtfsFs1 = 1, NxRmtfsFs2, NxRmtfsFsg, NxRmtfsFsc };
+struct nx769j_rmtfs_grant {
+    enum nx769j_rmtfs_file file;
+    const uint8_t *image;
+    uint8_t *window;
+    uint32_t image_bytes, window_bytes, physical;
+    int (*live)(void *, uint64_t, const struct nx769j_rmtfs_grant *);
+};
+
 // The owner supplies a fresh generation for one authenticated boot. owns()
 // must confirm exclusive AP/MPSS and IPCC 2/0 ownership and independently
 // validate the rings when non-null. Keep mappings pinned through each call.
@@ -23,6 +36,7 @@ struct nx769j_mpss_io {
     nx769j_smem_read32 read32;
     int (*write32)(void *, uint32_t offset, uint32_t value);
     int (*kick)(void *, uint32_t client, uint32_t signal);
+    const struct nx769j_rmtfs_grant *rmtfs;
 };
 
 struct nx769j_mpss_status {
@@ -31,6 +45,8 @@ struct nx769j_mpss_status {
     uint32_t node, port, version, instance;
     uint32_t received, transmitted, replies, rejected, timeouts;
     uint64_t mode_ms, power_ms;
+    bool pd_mapper, rmtfs;
+    uint32_t pd_queries, rmtfs_requests, service_errors;
 };
 
 // One serialized worker, outside interrupt context. Positive errno on

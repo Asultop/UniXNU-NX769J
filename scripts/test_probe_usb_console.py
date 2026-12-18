@@ -295,6 +295,9 @@ class BootProgressTest(unittest.TestCase):
                   'NX769J MPSS smem n=1 valid=1 slave=0x2 edge=1 rings=1 ipcrtr=1',
                   'NX769J MPSS media mount=1 phase=4 commands=7',
                   'NX769J MPSS stage status=0 family=2 loads=49 blocks=37691 commands=2882 ms=2405 sealed=1',
+                  'NX769J MPSS plan ok=1 dtb=1 modem=45 mask=0x7f metadata=1 gen=141',
+                  'NX769J camera: grant=0 gccBusy=0x0 pinsBusy=0x0 supplies=0x3 mv=1800,1104,0,0 ife=0x0',
+                  'NX769J WIFI cmd-db count=13 valid=1 ldob15=40800 ldoc3=40100 writes=0',
                   'NX769J MPSS launch owner=1 started=1',
                   'NX769J MPSS link rc=0 ready=1 channel=0 dms=0 mode_valid=0 power_valid=0',
                   'NX769J MPSS link rc=0 ready=1 channel=1 dms=1 mode_valid=1 power_valid=1']

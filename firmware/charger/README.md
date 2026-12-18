@@ -1,5 +1,25 @@
 # NX769J FULL_ADSP handoff
 
+## R34 MPSS memory handoff
+
+Use the exact expanded combined kernel with `--wifi-kernel`. A kernel
+with the NX9MPSS1 record requires the paired loader and a single aligned,
+empty 32-byte record in writable file-backed memory. QEMU checks vacancy
+only. The Android, TWRP and EDL actions bypass this code.
+
+After the physical ADSP commit, the loader requests four contiguous
+reserved pages below 4 GiB from the low DXE heap. It rechecks that
+allocation and seven independent reserved ranges against the unmodified
+map on each ExitBootServices attempt. The mask covers MPSS, modem DTB,
+DSM1, DSM2, QLink logging, SMEM and IPA GSI firmware in that order.
+Only a successful exit and ADSP completion publish the current generation.
+Incomplete coverage or missing low pages disables MPSS submission.
+The record conveys no platform, VMID or power authority.
+
+Run `wsl -e python3 -B firmware/charger/owner/tests/test_mpss_map.py`
+to exercise the map, allocation and record checks. The paired image still
+uses the R32 poster clients and R33 rail observations.
+
 ## R33 rail observations
 
 The combined kernel contains one aligned, empty 736-byte diagnostic

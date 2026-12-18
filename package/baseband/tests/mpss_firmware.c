@@ -84,6 +84,18 @@ check(const char *name, enum nx769j_mpss_result expected, unsigned program)
     puts("");
 }
 
+static void
+locator_digest(const char *name)
+{
+    FatFile file;
+    uint8_t bytes[1024], digest[32];
+    assert(!fat_open(&first, name, &file) && file.size <= sizeof(bytes));
+    assert(!fat_read(&first, &file, 0, bytes, file.size));
+    assert(SHA256(bytes, file.size, digest));
+    for (unsigned i = 0; i < sizeof(digest); ++i) printf("%02x", digest[i]);
+    puts("");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -93,6 +105,8 @@ main(int argc, char **argv)
     assert(memory);
     memset(memory, 0xcc, NX769J_MPSS_STAGE_BYTES);
     check("good", NxMpssOk, 0);
+    locator_digest("image/modemr.jsn");
+    locator_digest("image/modem_oem/modemuo.jsn");
     if (argc == 3) {
         mount_file(&second, argv[2]);
         check("mixed", NxMpssFamily, 0);

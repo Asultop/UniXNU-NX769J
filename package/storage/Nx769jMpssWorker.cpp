@@ -16,6 +16,7 @@
 #include <vm/vm_map.h>
 #include "Nx769jMpssReader.h"
 #include "Nx769jMpssHandoff.h"
+#include "Nx769jMpssTarget.h"
 
 extern "C" int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *);
 extern "C" volatile uint32_t native_ufs_blocks_published;
@@ -92,7 +93,7 @@ void observe() {
     OSSafeReleaseNULL(map);
 }
 
-bool stage(bool registered) {
+bool stage(bool registered, Target &target) {
     auto *reader = static_cast<Reader *>(IOMallocZero(sizeof(Reader)));
     if (!reader) return false;
     Budget budget{clockMs(), 0};
@@ -120,12 +121,13 @@ bool stage(bool registered) {
     IOFree(reader, sizeof(*reader));
     bool launched = false;
     const auto &io = owner.edge;
-    if (sealed && registered && owner.family == w->family && io.owns(io.context, io.generation, nullptr) == 1 &&
-        !nx769j_mpss_link_start(&io)) {
+    if (sealed) {
+        const bool linked = registered && owner.family == w->family &&
+            io.owns(io.context, io.generation, nullptr) == 1 && !nx769j_mpss_link_start(&io);
         // Require the same cold generation immediately before starting PAS.
-        if (io.owns(io.context, io.generation, nullptr) == 1)
-            launched = owner.launch(io.context, w, image, bytes);
-        if (!launched) nx769j_mpss_link_stop();
+        const bool submit = linked && io.owns(io.context, io.generation, nullptr) == 1;
+        launched = target.prepare(*w, image, bytes, submit);
+        if (linked && !launched) nx769j_mpss_link_stop();
     }
     kmem_free(kernel_map, memory, bytes);
     IOFreeData(w, sizeof(*w));
@@ -136,9 +138,10 @@ void worker(void *, wait_result_t) {
     // Wait for Data installation before competing with the signed root or
     // authenticated battery startup. The wait is off the boot path.
     for (unsigned i = 0; i < 240 && native_gpu_addon_stage < 1; ++i) IOSleep(500);
-    const bool registered = owner.launch != nullptr;
+    const bool registered = owner.request != nullptr;
+    Target target(owner);
     if (!registered) observe();
-    const bool launched = native_ufs_blocks_published >= 2 && stage(registered);
+    const bool launched = native_ufs_blocks_published >= 2 && stage(registered, target);
     printf("NX769J MPSS launch owner=%u started=%u\n", unsigned(registered), unsigned(launched));
     if (launched) {
         const uint64_t begin = clockMs();
@@ -149,11 +152,14 @@ void worker(void *, wait_result_t) {
             const uint64_t now = clockMs();
             const int rc = nx769j_mpss_link_poll(now, &s);
             const unsigned flags = unsigned(s.ready) | (unsigned(s.channel) << 1) |
-                (unsigned(s.dms) << 2) | (unsigned(s.mode_valid) << 3) | (unsigned(s.power_valid) << 4);
+                (unsigned(s.dms) << 2) | (unsigned(s.mode_valid) << 3) | (unsigned(s.power_valid) << 4) |
+                (unsigned(s.pd_mapper) << 5) | (unsigned(s.rmtfs) << 6);
             if (rc || flags != previous) {
-                printf("NX769J MPSS link rc=%d ready=%u channel=%u dms=%u mode_valid=%u power_valid=%u\n",
+                printf("NX769J MPSS link rc=%d ready=%u channel=%u dms=%u mode_valid=%u power_valid=%u "
+                       "mapper=%u rmtfs=%u queries=%u requests=%u errors=%u\n",
                        rc, unsigned(s.ready), unsigned(s.channel), unsigned(s.dms),
-                       unsigned(s.mode_valid), unsigned(s.power_valid));
+                       unsigned(s.mode_valid), unsigned(s.power_valid), unsigned(s.pd_mapper),
+                       unsigned(s.rmtfs), s.pd_queries, s.rmtfs_requests, s.service_errors);
                 previous = flags;
             }
             if (s.dms) lastDms = now;
@@ -163,7 +169,7 @@ void worker(void *, wait_result_t) {
         }
         nx769j_mpss_link_stop();
     }
-    if (registered && !owner.shutdown(owner.edge.context))
+    if (registered && (!target.stop() || !owner.shutdown(owner.edge.context)))
         printf("NX769J MPSS retired grant retained\n");
     thread_terminate(current_thread());
 }
@@ -172,7 +178,7 @@ void worker(void *, wait_result_t) {
 bool install(const Owner &o) {
     const auto &edge = o.edge;
     unsigned empty = Empty;
-    if (!o.launch || !o.shutdown || (o.family != 1 && o.family != 2) ||
+    if (!o.request || !o.shutdown || (o.family != 1 && o.family != 2) ||
         !edge.generation || !edge.owns || !edge.read32 || !edge.write32 || !edge.kick ||
         !__atomic_compare_exchange_n(&state, &empty, Installing, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;

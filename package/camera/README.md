@@ -153,6 +153,66 @@ longer assigns IFE streams or changes the AON mux. Streaming requires
 the platform to have established the matching 0x800 and 0x820 routes.
 The R29b image has the worker but lacks a live platform grant.
 
+## R34 camera ownership
+
+The late worker checks the current command database, GCC, TLMM, Apps SMMU,
+PMIC and DRV2 before enabling clocks. It reads the four PMIC peripherals
+through the key driver's serialized `nx769j_spmi_window` observer. This
+requires the key driver in the native link. No camera power command runs
+without a separate platform owner. The R33 late firmware cache cannot
+establish that owner or supply the earlier AP requests.
+
+Collect the `NX769J camera: grant=` line along with the existing probe line.
+
+| Field | Meaning |
+| --- | --- |
+| `grant` | A provider registered before the worker. Its callbacks must still accept the current resources. |
+| `gccBusy` | Rejected branches in AHB, XO, QMIP N, QMIP R, HF AXI and SF AXI order, starting at bit 0. |
+| `pinsBusy` | Rejected pins in GPIO 115, 116, 117, 118, 102, 3, 110, 111, 104, 7, 97 and 99 order. |
+| `supplies` | Bits 0 and 1 require the sensor rails off. Capture also requires bit 2 for the PHY rail off and bit 3 for the shared 1.2 V supply on. |
+| `mv` | Two matching programmed-voltage samples in PPID c44, c40, 8c2 and 8c3 order. Zero also covers an unreadable or changing peripheral. |
+| `ife` | Mask 3 covers both IFE stream IDs. 0x10000 rejects the SMMU layout and 0x20000 marks a missing mapping or lock. |
+
+The PPIDs follow the saved Android OCP notifier. Check the LDO type,
+status bit 7, little-endian mV field at 0x40 and enable at 0x46 on this
+hardware. These readings describe PMIC state and cannot recover AP votes.
+The diagnostic masks are meaningful after the corresponding checks run.
+A failed early check can leave later fields at zero.
+
+On 2026-12-18 in Android, the idle ldom1 and ldom5 regulator views
+reported disabled with zero users and fixed bounds of 1104 and 1800 mV.
+The ldoi2 view was disabled with 880 to 912 mV bounds. The shared
+ldoi3 regulator had three views at 1200 mV. The normal and active-only
+views were enabled and the sleep-only view was disabled. Never infer a
+single AP vote from one view. Camera resource addresses must identify
+distinct 16-byte VRM bases. Reject enable and mode offsets as bases.
+
+Before the late callback, the power owner must call `nx769j_camera_grant`
+once and keep its grant valid. The `owned` callback must hold the ARC and
+BCM floors, camera clocks, TLMM and both CCI controllers. For capture it
+must also retain the shared ldoi3 supply, CSIPHY and IFE resources,
+including both SMMU routes. The camera checks cold CAM_CC branches after
+the GCC clocks are live, then checks CPAS selection and both CCI queues
+on each master before reset. Capture checks the IFE and routes before
+starting UVC and checks the PHY lane enables once the 0.9 V rail is up.
+
+Supply exact disabled AP requests in `prior`. A permanent handoff of
+**all** AP camera and EEPROM clients on ldom5 and ldom1 can instead set
+`exclusiveFixed` and leave the first two prior entries empty. In that
+case the camera retains the board's 1800 and 1104 mV requests with enable
+cleared at shutdown. This choice requires explicit authority to replace
+the previous voltage votes. Capture always requires the exact prior
+ldoi2 request. The driver checks the PMIC again on each acknowledged
+transition and unwinds an enable that fails to reach ready state.
+
+Both saved `qnoc-pineapple.ko` files have HLOS MM1 at `.data+0x4bb68`
+with enable mask 1 and eight members. MM0 at `.data+0x4bab0` uses a numeric
+vote. The two AOP images agree on 0x5002c and 0x50028, unit 2350000,
+width 64 and VCD 4. The shared owner receives MM1 (0, 1) and MM0
+(851, 1702) as minimum requests. The latter uses the Android VFE
+default real-time request of 2 GB/s with two 32-byte channels. Actual
+bandwidth, PMIC readback, sensor IDs and frame delivery need device tests.
+
 ## Runtime boundary
 
 R32 requires the VFE Lite88x RDI0 write master completion bit in group 1.

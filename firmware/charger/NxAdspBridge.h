@@ -3,6 +3,9 @@
 #include "NxAdspRuntime.h"
 #include "NxAdspProviders.h"
 #include "Nx769jAndroidBoot.h"
+#ifdef NX_MPSS_BOOT
+#include "NxMpssPages.h"
+#endif
 
 STATIC BOOLEAN
 NxAdspNormalTarget (EFI_HANDLE Startup)

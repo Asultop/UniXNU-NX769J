@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define NX769J_BASEBAND_CONTRACT_SCHEMA 1u
+#define NX769J_BASEBAND_CONTRACT_SCHEMA 2u
 #define NX769J_BASEBAND_MAX_QMI_PACKET 8192u
 
 enum nx769j_baseband_stage {
@@ -46,6 +46,7 @@ struct nx769j_baseband_contract {
     struct nx769j_baseband_region modem_dtb;
     struct nx769j_baseband_region dsm1;
     struct nx769j_baseband_region dsm2;
+    struct nx769j_baseband_region qlink_log;
     struct nx769j_baseband_region ipa;
     struct nx769j_baseband_region gsi;
     struct nx769j_baseband_region ipa_fw;

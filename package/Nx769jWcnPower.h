@@ -5,6 +5,12 @@
 #include "WcnPower.h"
 
 namespace nx_radio {
+// A VRM command block starts at offset 0. Offsets 4 and 8 are enable
+// and mode, even when no other selected supply aliases that block.
+constexpr bool wcnVoltageAddress(uint32_t address) {
+    return (address & 0xffff000fu) == 0x40000u;
+}
+
 // One boot-lifetime regulator owner. Callbacks run under a sleepable lock,
 // return positive errno and cannot reenter the WCN API. Preflight checks
 // the external consumers, clock prerequisites and requested transition.
@@ -22,6 +28,8 @@ struct WcnProvider {
     unsigned wlanOrder[8];
     // An uncertain in-flight request blocks even idempotent get/put calls.
     int (*health)(void *) = nullptr;
+    // Called under the same lock after the last WLAN vote is restored.
+    int (*endWlan)(void *) = nullptr;
 };
 
 // Pass a read-only copy of the NX769J command database. The copy is only
@@ -32,6 +40,16 @@ int bindWcnPower(const WcnProvider &, const uint8_t *db, size_t bytes);
 // voltages and the RAM51-54 all-zero DRV2 responses are not valid baselines.
 struct WcnVote {
     uint32_t address, millivolts, enabled;
+};
+// Optional exclusive PCIe session. claim can sleep under the WCN lock.
+// release must handle partial claims, including a claim that returned false.
+// owned and quiesced cannot sleep. No callback may call the WCN API.
+struct WlanSession {
+    void *context;
+    bool (*claim)(void *);
+    bool (*owned)(void *);
+    bool (*quiesced)(void *);
+    bool (*release)(void *);
 };
 struct WcnGrant {
     WcnVote prior[8];
@@ -44,7 +62,12 @@ struct WcnGrant {
     bool (*ready)(void *, unsigned radio);
     // Leave false until the NX769J Kiwi sequence is independently qualified.
     bool wlanQualified;
+    WlanSession session{};
 };
+
+// Expose an uncertain first take or failed rollback to the worker even
+// when the WLAN owner bit was never published.
+bool wlanPowerReleased();
 
 // Boot-lifetime DRV2 mapping at 0x17a20000. Ordered callbacks use byte
 // offsets. Binding only inspects the cmd-db copy. No probe starts the radio.

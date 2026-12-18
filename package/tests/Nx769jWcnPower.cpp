@@ -68,6 +68,8 @@ struct Rsc {
     }
     unsigned accesses = 0, writes = 0, delays = 0, failAt = 0;
     bool granted = true, ready = false, lose = false, badIrq = false, stuckIrq = false;
+    bool session{}, accepted{true}, releaseOk{true}, loseSession{}, requireSession{}, link{};
+    unsigned claims{}, releases{};
     unsigned mv[8] = {1800, 1200, 1776, 1316, 976, 1856, 852, 852};
     unsigned on[8] = {1, 1, 0, 1, 0, 0, 0, 0};
     std::vector<int> actions;
@@ -89,6 +91,7 @@ struct Rsc {
     static Rsc &access(void *ctx) {
         auto &r = *static_cast<Rsc *>(ctx);
         assert(r.granted && appsDrv2.owned(Drv2::Wcn));
+        if (r.requireSession) assert(r.session);
         ++r.accesses;
         return r;
     }
@@ -131,6 +134,7 @@ struct Rsc {
         r.reg(msg + 12) = 0x10100;
         r.reg(other + 12) = r.actions.size() == r.failAt ? 0x100 : 0x10101;
         if (r.lose) r.granted = false;
+        if (r.loseSession) r.session = false;
     }
 };
 
@@ -170,12 +174,78 @@ void drv2(const char *scenario) {
     std::memcpy(db + 144 + 24 * 8, db + 144, 24);
     assert(bind() == ENXIO);
     word(12, (8u << 16) | (8 * 24));
+    const bool exclusive = !std::strncmp(scenario, "session", 7);
+    if (exclusive) {
+        grant.session.context = &r;
+        grant.session.claim = [](void *p) {
+            auto &m = *static_cast<Rsc *>(p);
+            assert(!m.session && !m.accesses);
+            ++m.claims;
+            m.session = true;
+            return m.accepted;
+        };
+        assert(bind() == EINVAL);
+        grant.session.owned = [](void *p) { return static_cast<Rsc *>(p)->session; };
+        assert(bind() == EINVAL);
+        grant.session.quiesced = [](void *p) { return !static_cast<Rsc *>(p)->link; };
+        assert(bind() == EINVAL);
+        grant.session.release = [](void *p) {
+            auto &m = *static_cast<Rsc *>(p);
+            assert(m.session && appsDrv2.owned(Drv2::Free));
+            assert(!m.on[2] && !m.on[4] && !m.on[5] && !m.on[6] && !m.on[7]);
+            ++m.releases;
+            if (m.releaseOk) m.session = false;
+            return m.releaseOk;
+        };
+    }
     assert(!bind() && bind() == EBUSY && !r.accesses);
     std::memset(db, 0, sizeof(db));
     auto get = sheng_wcn_power_get;
     auto put = sheng_wcn_power_put;
     assert(get(bt) == EBUSY && !r.accesses);
     r.ready = true;
+    if (exclusive) {
+        assert(wlanPowerReleased());
+        r.requireSession = true;
+        r.accepted = false;
+        assert(get(wlan) == EBUSY && wlanPowerReleased() && !r.writes && !r.session);
+        assert(r.claims == 1 && r.releases == 1);
+        r.accepted = true;
+        r.loseSession = is("session-lost");
+        if (is("session-timeout")) r.failAt = 2;
+        if (r.loseSession || r.failAt) {
+            assert(get(wlan) == (r.loseSession ? EIO : ETIMEDOUT));
+            assert(!wlanPowerReleased() && r.releases == 1 && !sheng_wcn_power_owners());
+            assert(appsDrv2.owned(Drv2::Wcn) && get(bt) && put(wlan));
+            return;
+        }
+        if (is("session-busy")) {
+            r.reg(0xd24) = 1u << 24;
+            assert(get(wlan) == EBUSY && !r.writes && wlanPowerReleased());
+            assert(!r.session && r.releases == 2);
+            return;
+        }
+        assert(!get(wlan) && !get(wlan) && r.claims == 2 && r.session && !wlanPowerReleased());
+        assert(get(bt) == EBUSY && !put(bt) && r.session && r.releases == 1);
+        r.link = true;
+        const unsigned writes = r.writes;
+        assert(put(wlan) == EBUSY && r.writes == writes && r.releases == 1 && r.session);
+        r.link = false;
+        assert(appsDrv2.acquire(Drv2::Adsp));
+        assert(put(wlan) == EBUSY && r.session && r.releases == 1 && get(bt) == EBUSY);
+        assert(appsDrv2.release(Drv2::Adsp));
+        r.releaseOk = !is("session-release");
+        assert(put(wlan) == (r.releaseOk ? 0 : EIO));
+        assert(r.releases == 2 && r.session == !r.releaseOk && wlanPowerReleased() == r.releaseOk);
+        if (r.releaseOk) {
+            r.requireSession = false;
+            assert(!get(bt) && get(wlan) == EBUSY && r.claims == 2 && wlanPowerReleased() && !put(bt));
+        } else {
+            assert(get(wlan) == EIO && get(bt) == EIO && put(wlan) == EIO);
+        }
+        r.restored();
+        return;
+    }
     for (auto owner : {Drv2::Touch, Drv2::Adsp}) {
         assert(appsDrv2.acquire(owner));
         assert(get(bt) == EBUSY && !r.accesses && !sheng_wcn_power_owners());
@@ -249,7 +319,8 @@ int main(int argc, char **argv) {
         drv2(argv[1]);
         return 0;
     }
-    for (unsigned bad : {0u, 0x31000u, 0x41001u, 0x41100u, 0x41104u, 0x410f8u}) {
+    for (unsigned bad : {0u, 0x31000u, 0x41001u, 0x41004u, 0x41008u, 0x4100cu,
+                         0x41100u, 0x41104u, 0x410f8u, 0xc1000u}) {
         word(160, bad);
         assert(bind() == ENXIO && get(bt) == ENXIO);
     }

@@ -2,6 +2,7 @@
 #pragma once
 #include "WifiPlatform.h"
 #include "WifiRadio.h"
+#include "battery/adsp/CmdDb.h"
 
 namespace nx_wifi::platform {
 constexpr uint32_t gcc = Base, vote = 0x152000, ref = 0x1ff1100;
@@ -10,6 +11,41 @@ constexpr uint32_t bar = 0x60400000, barBytes = 0x200000, high = 1u << 31;
 constexpr uint32_t translator = 0x17150040; // GITS_TRANSLATER, ITS base 0x17140000
 constexpr uint32_t iccMaster = 0x138b, iccSlave = 0x1588;
 static_assert(transport::its_device == 0x1401 && transport::sid == 0x1401);
+
+// Resolve the active command DB independently of the firmware cache. These
+// are RPMh addresses only. None of them establish a prior vote.
+struct Commands {
+    uint32_t vrm[8], bcm[5];
+
+    bool resolve(const uint32_t *db, size_t bytes) {
+        *this = {};
+        if (!db || (uintptr_t(db) & 3) || bytes != nx_radio::CmdDbSize) return false;
+        Commands result{};
+        for (unsigned i = 0; i < 8; ++i) {
+            nx769j_power::CmdDb copy{db, 0};
+            nx769j_power::Resource rail{};
+            if (!copy.find(nx_radio::supplies[i].key, 4, rail) ||
+                !nx_radio::wcnVoltageAddress(rail.address)) return false;
+            for (unsigned j = 0; j < i; ++j)
+                if (result.vrm[j] == rail.address) return false;
+            result.vrm[i] = rail.address;
+        }
+        uint32_t votes[6]{};
+        if (!crm::detail::bandwidth(reinterpret_cast<const uint8_t *>(db), bytes, votes))
+            return false;
+        for (unsigned i = 0; i < 5; ++i) {
+            char key[9]{};
+            __builtin_memcpy(key, crm::detail::path[i].name, 8);
+            nx769j_power::CmdDb copy{db, 0};
+            nx769j_power::Resource resource{};
+            if (!copy.find(key, 5, resource) || resource.address < 0x50000 ||
+                resource.address > 0x5fffc) return false;
+            result.bcm[i] = resource.address;
+        }
+        *this = result;
+        return true;
+    }
+};
 
 inline bool validVectors(const Vectors &v) {
     return v.device == transport::its_device && v.count == 32 && v.translatorPa == translator &&
@@ -75,13 +111,31 @@ struct Port {
         auto gpio = [&](unsigned pin, unsigned off) {
             return io.read(nx_radio::PinsBase + pin * nx_radio::PinStride + off);
         };
-        return inspect([&](unsigned off) { return io.read(gcc + off); }, clocks) == Status::Stable &&
+        return io.owned() &&
+               inspect([&](unsigned off) { return io.read(gcc + off); }, clocks) == Status::Stable &&
                (clocks.core & (high | 1)) == 1 && (clocks.phy & (high | 1)) == 1 &&
                (clocks.off & 0x3f) == 0x3f &&
                nx_radio::inspectPins(gpio, pins) == Status::Stable &&
                !pins.mux && !pins.oe && !(pins.input & 0x1f) && !(pins.latch & 0x13) &&
                !(io.read(gcc) & 1) && !(io.read(gcc + 0x101c) & 1) &&
-               !(io.read(vote + 8) & 0x3f);
+               !(io.read(vote + 8) & 0x3f) && io.owned();
+    }
+
+    // Run while WLAN and BT are serialized, before even a voltage command.
+    // The CRM owner authenticates the supplied image now and again at the
+    // actual switch. No access to collapsed CRM, SMMU or PCIe windows here.
+    template<class IO>
+    bool admit(IO &io, const crm::Grant &grant, const uint32_t *db, const char *&reason) {
+        reason = "pcie-credentials";
+        if (!db || !io.owned() || !grant.owned(grant.context) ||
+            !grant.authenticate(grant.context, grant.prior,
+                                reinterpret_cast<const uint8_t *>(db), nx_radio::CmdDbSize) ||
+            !grant.owned(grant.context)) return false;
+        reason = "pcie-map";
+        if (!io.map(vote, 4096) || !io.map(gcc, 8192) ||
+            !io.map(wlan, 0x4000) || !io.map(perst, 0x3000)) return false;
+        reason = "pcie-not-cold";
+        return cold(io);
     }
 
     template<class IO>

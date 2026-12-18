@@ -37,6 +37,7 @@ class MpssWorkerTests(unittest.TestCase):
             # The harness supplies Reader. The actual handoff, observer, GLINK,
             # router and QMI code compile unchanged.
             (work / 'Nx769jMpssReader.h').write_text('#pragma once\n', encoding='utf8')
+            (work / 'Nx769jMpssTarget.h').write_text('#pragma once\n', encoding='utf8')
             flags = ['-Wall', '-Wextra', '-Werror', '-O1', '-pthread',
                      '-I', work, '-I', PACKAGE / 'storage', '-I', BASEBAND / 'include']
             objects = []

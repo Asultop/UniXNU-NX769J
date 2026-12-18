@@ -33,10 +33,10 @@ struct local_intent {
     bool offered;
 };
 
-// HELLO and RESUME_TX are the largest outbound packets. DMS GETs have no body.
+// Largest response is a two-domain GET_DOMAIN_LIST, including QRTR padding.
 struct outgoing {
-    uint32_t size;
-    uint8_t data[52];
+    uint32_t size, offset, intent;
+    uint8_t data[120];
 };
 
 struct dms_reply {
@@ -55,7 +55,10 @@ static struct {
     uint32_t features, remote, queued, requested;
     struct remote_intent credits[MaxRemote];
     struct local_intent *slots;
-    struct outgoing queue[QueueDepth];
+    struct outgoing *queue;
+    struct redwood_qrtr_port *locator, *rmtfs;
+    uint32_t client, caller, allocation;
+    int service_failure;
     struct qmi_handle handle;
     struct qmi_txn txn;
     struct dms_reply reply;
@@ -97,7 +100,7 @@ sample_link(void)
     struct mpss_snapshot next = {0}, *last = &edge.snap;
     const struct nx769j_mpss_rings *r = &next.rings;
     if (!owns(NULL)) return EACCES;
-    if (!nx769j_mpss_snapshot(read_word, edge.io.context, s, &next)) return EIO;
+    if (!nx769j_mpss_snapshot(read_word, edge.io.context, s, &next, last)) return EIO;
     if (s->slave & Fault) return ENOTCONN;
     if (old.input && (old.partition != s->partition || old.input != s->input ||
         old.features != s->features || old.flags != s->flags || old.slot != s->slot))
@@ -105,7 +108,11 @@ sample_link(void)
     if (edge.status.ready && !(s->slave & Ready)) return ENOTCONN;
     if (!edge.status.ready && (s->slave & Ready) && !s->ready_edge) return EBUSY;
     edge.status.ready |= s->ready_edge;
-    if (!s->rings_valid) return edge.bound ? ENOTCONN : 0;
+    if (!s->rings_valid) {
+        if (edge.bound) return ENOTCONN;
+        edge.snap = next;
+        return 0;
+    }
     if (r->tx_size < 96 || r->rx_size < 80) return ENOSPC;
     if (!owns(r)) return EACCES;
     if (!edge.status.ready && (s->rx_pending || s->tx_pending)) return EBUSY;
@@ -139,6 +146,8 @@ current(void)
         read_word(edge.io.context, p->rings.descriptor + 4, &head) && head == p->tx_head &&
         read_word(edge.io.context, p->rings.descriptor + 8, &tail) && tail == p->rx_tail;
 }
+
+#include "MpssServices.h"
 
 static bool
 write_word(uint32_t at, uint32_t v)
@@ -182,6 +191,7 @@ enqueue(void *context, const void *data, size_t bytes)
     if (bytes > sizeof(edge.queue[0].data)) return EMSGSIZE;
     if (edge.queued == QueueDepth) return ENOBUFS;
     struct outgoing *pkt = &edge.queue[edge.queued++];
+    pkt->offset = 0;
     pkt->size = (uint32_t)bytes;
     memcpy(pkt->data, data, bytes);
     return 0;
@@ -195,7 +205,7 @@ cancel_request(void)
     edge.pending = false;
     // There is at most one DMS request. Preserve queued control traffic.
     for (unsigned i = 0; i < edge.queued; i++)
-        if (edge.queue[i].data[4] == 1) edge.queue[i].size = 0;
+        if (is_query(edge.queue[i].data, edge.queue[i].size)) edge.queue[i].size = 0;
 }
 
 static int
@@ -237,6 +247,8 @@ attach_router(void)
     rc = redwood_qmi_handle_init_on(&edge.handle, 256, &ops, NULL, redwood_qrtr_router_transport());
     if (!rc) rc = qmi_add_lookup(&edge.handle, Dms, 0, 0);
     if (rc) return -rc;
+    rc = attach_services();
+    if (rc) return rc;
     edge.status.channel = true;
     return 0;
 }
@@ -281,11 +293,13 @@ deliver(struct local_intent *slot)
     struct nx769j_mpss_status *s = &edge.status;
     // qmi_send_request() accepted the copy, but the peer cannot answer a
     // request that has yet to acquire an intent and reach the TX FIFO.
-    if (edge.pending && !edge.sent && slot->filled > 4 && slot->data[4] == 1) {
+    if (edge.pending && !edge.sent && slot->filled >= REDWOOD_QRTR_HEADER_BYTES &&
+        slot->data[4] == 1 && svc_u32(slot->data + 28) == REDWOOD_QRTR_PORT_FIRST) {
         ++s->rejected;
         return 0;
     }
     int rc = redwood_qrtr_router_receive(slot->data, slot->filled);
+    if (edge.service_failure) return edge.service_failure;
     if (rc == -ENOBUFS || rc == -ENOSPC) return -rc;
     if (rc) ++s->rejected;
     else ++s->received;
@@ -355,26 +369,36 @@ flush_queue(void)
         struct outgoing *pkt = edge.queue;
         if (pkt->size) {
             struct remote_intent *best = NULL;
-            for (unsigned i = 0; i < MaxRemote; ++i) {
-                struct remote_intent *c = &edge.credits[i];
-                if (!c->busy && c->size >= pkt->size && (!best || c->size < best->size))
-                    best = c;
+            if (!pkt->offset) {
+                for (unsigned i = 0; i < MaxRemote; ++i) {
+                    struct remote_intent *c = &edge.credits[i];
+                    if (!c->busy && c->size >= pkt->size && (!best || c->size < best->size))
+                        best = c;
+                }
+                if (!best) {
+                    uint32_t request[] = {command(IntentReq, Local), pkt->size};
+                    int rc = publish(request, sizeof(request), 0);
+                    if (rc) return rc;
+                    edge.requested = pkt->size;
+                    edge.credit_ack = edge.credit_seen = false;
+                    edge.credit_ms = edge.now;
+                    return 0;
+                }
+                pkt->intent = best->id;
             }
-            if (!best) {
-                uint32_t request[] = {command(IntentReq, Local), pkt->size};
-                int rc = publish(request, sizeof(request), 0);
-                if (rc) return rc;
-                edge.requested = pkt->size;
-                edge.credit_ack = edge.credit_seen = false;
-                edge.credit_ms = edge.now;
-                return 0;
-            }
-            uint32_t frame[18] = {command(Data, Local), best->id, pkt->size, 0};
-            memcpy(frame + 4, pkt->data, pkt->size);
-            int rc = publish(frame, 16 + ((pkt->size + 7) & ~7u), 0);
+            const uint32_t capacity = (edge.snap.rings.tx_size - Reserve - 16u) & ~7u;
+            uint32_t left = pkt->size - pkt->offset;
+            uint32_t chunk = left < capacity ? left : capacity;
+            uint32_t frame[4 + sizeof(pkt->data) / 4] = {
+                command(pkt->offset ? Continuation : Data, Local), pkt->intent, chunk, left - chunk
+            };
+            memcpy(frame + 4, pkt->data + pkt->offset, chunk);
+            int rc = publish(frame, 16 + ((chunk + 7) & ~7u), 0);
             if (rc) return rc;
-            best->busy = true;
-            if (pkt->data[4] == 1) edge.sent = true;
+            if (best) best->busy = true;
+            pkt->offset += chunk;
+            if (pkt->offset < pkt->size) continue;
+            if (is_query(pkt->data, pkt->size)) edge.sent = true;
             ++edge.status.transmitted;
         }
         --edge.queued;
@@ -547,6 +571,7 @@ receive_one(void)
         for (unsigned i = 0; i < MaxRemote; ++i) {
             struct remote_intent *c = &edge.credits[i];
             if (c->busy && c->id == arg) {
+                if (edge.queued && edge.queue->offset && edge.queue->intent == arg) return EINVAL;
                 c->busy = false;
                 if (cmd == Done) c->size = 0;
                 return publish(NULL, 0, 8);
@@ -581,6 +606,7 @@ nx769j_mpss_link_stop(void)
     cancel_request();
     if (edge.handle.sock) qmi_handle_release(&edge.handle);
     if (edge.router) redwood_qrtr_router_stop();
+    mpss_free(edge.queue, QueueDepth * sizeof(*edge.queue));
     mpss_free(edge.slots, MaxLocal * sizeof(*edge.slots));
     memset(&edge, 0, sizeof(edge));
 }
@@ -593,6 +619,11 @@ nx769j_mpss_link_start(const struct nx769j_mpss_io *io)
         !io->kick || !nx769j_baseband_contract_valid(&nx769j_baseband_sm8650)) return EINVAL;
     edge.slots = mpss_alloc(MaxLocal * sizeof(*edge.slots));
     if (!edge.slots) return ENOMEM;
+    edge.queue = mpss_alloc(QueueDepth * sizeof(*edge.queue));
+    if (!edge.queue) {
+        nx769j_mpss_link_stop();
+        return ENOMEM;
+    }
     edge.io = *io;
     edge.features = Reuse;
     int rc = sample_link();
@@ -605,6 +636,7 @@ run_poll(void)
 {
     int rc = sample_link();
     if (rc || !edge.bound || !edge.status.ready) return rc;
+    if (edge.status.rmtfs && !rmtfs_live()) return EACCES;
     if (edge.requested && edge.now - edge.credit_ms >= ResponseMs) return ETIMEDOUT;
     if (edge.pending && edge.now - edge.request_ms >= ResponseMs) {
         cancel_request();

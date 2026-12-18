@@ -64,6 +64,10 @@ def stage(core, mu, work, base, late, wifi_kernel=None):
             source = HERE / 'owner' if name.startswith('NxAdspProviders') else HERE
             shutil.copyfile(source / name, driver / name)
         rails = wifi_kernel and b'NX9RAIL1' in wifi_kernel.read_bytes()
+        mpss = wifi_kernel and b'NX9MPSS1' in wifi_kernel.read_bytes()
+        if mpss:
+            for name in ('NxMpssMap.h', 'NxMpssPages.h', 'NxMpssRecord.h'):
+                shutil.copyfile(HERE / 'owner' / name, driver / name)
         if rails:
             for name in ('NxRailReport.h', 'NxRailCommandDb.h', 'NxRailRead.h', 'NxRailSnapshot.h'):
                 shutil.copyfile(HERE / 'owner' / name, driver / name)
@@ -77,6 +81,8 @@ def stage(core, mu, work, base, late, wifi_kernel=None):
         checked_replace(inf, '[Protocols]', '[Protocols]\n  gEfiFirmwareVolume2ProtocolGuid')
         with inf.open('a') as stream:
             flags = ' -DNX_RAIL_DIAGNOSTIC' if rails else ''
+            if mpss:
+                flags += ' -DNX_MPSS_BOOT'
             stream.write('\n[BuildOptions]\n  *_*_*_CC_FLAGS = -DNX_ADSP_LATE' + flags + '\n')
         checked_replace(pkg / 'DarwinBoot.dsc', '[LibraryClasses]',
                         '[LibraryClasses]\n  FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf\n'
@@ -108,12 +114,27 @@ def stage(core, mu, work, base, late, wifi_kernel=None):
         checked_replace(source, anchor, (HERE / 'StageAdsp.inc').read_text() + '\n' + anchor)
         commit = '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");'
         checked_replace(source, commit, (HERE / 'CommitAdsp.inc').read_text() + '\n' + commit)
+        if mpss:
+            marker = '    // No boot service runs between this map and ExitBootServices'
+            checked_replace(source, marker, '''    MpssMask = 0;
+    MpssHeld = FALSE;
+    if (AdspRun.Committed && Status == EFI_SUCCESS && MapSize <= Capacity &&
+        Version == EFI_MEMORY_DESCRIPTOR_VERSION) {
+      MpssMask = NxMpssMapMask (Map, MapSize, Stride);
+      MpssHeld = NxMpssPagesHeld (Map, MapSize, Stride, MpssPages);
+    }
+''' + marker)
         start = '      UINT64 Mailbox = (Observer != 0) ? NxStartObserver (Observer) : 0;'
         # Failed post-exit attestation leaves the mailbox preparing. XNU
         # refuses both owners but can still bring up its console and watchdog.
+        publish = '''        if (NxMpssPublish (MpssBox, AdspRun.Pending.Generation,
+                           MpssHeld ? MpssPages : 0, MpssMask)) {
+          DarwinFlush ((UINTN)MpssBox, sizeof (*MpssBox));
+        }
+''' if mpss else ''
         checked_replace(source, start, '      if (AdspRun.Committed && NxAdspFinish (&AdspRun, Status)) {\n'
-                        '        DarwinFlush ((UINTN)AdspRun.Box, sizeof (*AdspRun.Box));\n'
-                        '      }\n' + start)
+                        '        DarwinFlush ((UINTN)AdspRun.Box, sizeof (*AdspRun.Box));\n' +
+                        publish + '      }\n' + start)
         checked_replace(source, 'Fail:\n  if (Observer != 0)', 'Fail:\n'
                         '  NxAdspAbort (AdspVolume, AdspLoaded, &AdspRun);\n  if (Observer != 0)')
     else:

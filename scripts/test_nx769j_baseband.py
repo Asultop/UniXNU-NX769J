@@ -63,6 +63,7 @@ class BasebandTests(unittest.TestCase):
         output = self.run_host_test('mpss_link', 'Nx769jBaseband.c',
                                     'Nx769jMpssLink.c', 'redwood_qrtr.c')
         self.assertIn('PASS: MPSS GLINK ownership, IPCRTR and DMS', output)
+        self.assertIn('PASS: SERVREG locator and read-only RMTFS', output)
 
     @unittest.skipUnless(os.environ.get('NX769J_FIRMWARE'), 'local NX769J firmware fixtures')
     def test_mpss_firmware(self):
@@ -100,6 +101,11 @@ class BasebandTests(unittest.TestCase):
                     self.assertEqual(tuple(map(int, fields[:4])), expected)
                     self.assertLessEqual(int(fields[4]), 10000)
                     self.assertEqual(fields[5], digest)
+                    # modemr.jsn and modem_oem/modemuo.jsn match across both releases.
+                    self.assertEqual(fields[6:], [
+                        '07138bd0e249fa43db4eeb1a4516037db3bfe4bb88285e8c36f594be2b2a4b43',
+                        'a72c7f86a7f6d57f12e24a74bd9d17d69487fef651e427c05d7e38d85c904ddc',
+                    ])
 
     def test_stock_modem_contract(self):
         dtb = ROOT / 'out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb'
