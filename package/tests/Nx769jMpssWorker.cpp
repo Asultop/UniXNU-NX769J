@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include "../../firmware/charger/owner/NxMpssRecord.h"
+#include "../battery/transport/SmemArbiter.h"
 #include "Nx769jMpssHandoff.h"
 #include "Nx769jModemPolicy.h"
 
@@ -13,12 +16,14 @@ extern "C" {
 volatile uint32_t native_ufs_blocks_published;
 volatile int native_gpu_addon_stage;
 }
+unsigned nx769j_smem::localOwner;
 
 namespace {
 enum Fault {
     NoOwner, Spawn, ReaderAlloc, Mount, MetadataAlloc, ImageAlloc, InvalidStage,
     MissingLoad, Seal, Family, Denied, Revoked, AlreadyHigh, Launch, ReadyTimeout,
-    ChannelTimeout, DmsTimeout, LinkLost, Shutdown, ColdPeer, ReusedItem, ReplacedPart, AddonTimeout, ReadTimeout
+    ChannelTimeout, DmsTimeout, LinkLost, Shutdown, ColdPeer, ReusedItem, ReplacedPart, AddonTimeout, ReadTimeout,
+    BoardMap, BoardAlias, BoardStolen, BoardBusy, BoardRevoked, BoardFamily, BoardPass
 };
 struct Fixture {
     Fault fault;
@@ -33,6 +38,8 @@ struct Fixture {
 
 constexpr uint32_t RingBytes = 512;
 uint32_t smem[0x200000 / 4], slave, desc, tx, rx;
+uint32_t ipcc[1024], tcsr[1024];
+constexpr uint32_t Master = 4096 + 32 + 16;
 uint8_t image[(4u << 20) + 1]; // Stub Reader only addresses the first chunk and one byte.
 uint32_t &word(uint32_t at) {
     assert(at < sizeof(smem) && !(at & 3));
@@ -57,6 +64,12 @@ void initSmem() {
     word(toc + 48) = 64;
     word(4096) = 0x54525024;
     word(4108) = 32;
+    if (f.fault >= BoardMap) {
+        word(toc + 36) = word(4104) = word(4112) = 0x20000;
+        memset(ipcc, 0, sizeof(ipcc));
+        tcsr[0] = f.fault == BoardBusy;
+        return;
+    }
     const auto input = item(f.fault == ColdPeer || f.fault == ReusedItem || f.fault == ReplacedPart ? 436 : 435, 340);
     word(input) = 0x504d5324;
     word(input + 4) = 0x101;
@@ -141,8 +154,13 @@ bool shutdownOwner(void *ctx) {
     return f.fault != Shutdown;
 }
 bool resource(void *, nx_mpss::Request, const nx769j_baseband_contract *, uint64_t) {
-    assert(false); // The PAS fixture does not request any real hardware resources.
-    return false;
+    assert(f.fault == BoardPass && f.sealed && !preempt);
+    ++f.grants;
+    return true;
+}
+bool live(void *ctx, uint64_t generation) {
+    assert(ctx == &f && generation == 42 && !f.shutdowns);
+    return f.fault != BoardRevoked || !f.sealed;
 }
 const nx_mpss::Owner ownerFixture{{&f, 42, owns, read32, write32, kick, nullptr}, 1, resource, shutdownOwner};
 
@@ -170,9 +188,20 @@ void IOSleep(unsigned ms) {
     } else if (ms == 100) {
         assert(f.fault == NoOwner && f.mapsLive == 1);
     } else if (ms == 1) {
+        if (f.fault == BoardPass && f.active) {
+            assert(!preempt && word(Master + 36) == 1 && ipcc[3] == 0x20002);
+            word(slave) = 8;
+            return;
+        }
         assert(f.reader && !f.active);
         ++f.yields;
     } else {
+        if (f.fault == BoardPass) {
+            assert(ms == 5 && f.active && !f.memory && !preempt);
+            ++f.fast;
+            word(slave) = 0;
+            return;
+        }
         assert(f.active && !f.memory && !f.metadata && !f.reader);
         if (ms == 5) ++f.fast;
         else {
@@ -195,19 +224,30 @@ int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *
 }
 
 struct IOMemoryMap {
-    uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(smem); }
-    size_t getLength() const { return sizeof(smem); }
+    uint64_t pa;
+    uintptr_t getVirtualAddress() const {
+        return reinterpret_cast<uintptr_t>(pa == 0x81d00000 ? smem : pa == 0x406000 ? ipcc : tcsr);
+    }
+    uint64_t getPhysicalAddress() const { return pa + (f.fault == BoardAlias && pa == 0x406000 ? 4096 : 0); }
+    size_t getLength() const { return pa == 0x81d00000 ? sizeof(smem) : 4096; }
 };
 struct IODeviceMemory {
+    uint64_t pa;
     static IODeviceMemory *withRange(uint64_t base, size_t n) {
         static IODeviceMemory memory;
-        assert(f.fault == NoOwner && base == nx769j_baseband_sm8650.smem.base && n == sizeof(smem));
+        if (f.fault != NoOwner) assert(f.fault >= BoardMap && f.sealed && !preempt);
+        if (base == 0x81d00000) assert(n == sizeof(smem));
+        else assert((base == 0x406000 || base == 0x1f43000) && n == 4096 && f.fault >= BoardMap);
+        memory.pa = base;
         ++f.mapsLive;
         return &memory;
     }
     IOMemoryMap *map(int flags) {
-        static IOMemoryMap mapping;
-        assert(flags == (kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache));
+        static IOMemoryMap mappings[3];
+        auto &mapping = mappings[f.mapped];
+        assert(flags == (kIOMapAnywhere | (f.fault == NoOwner ? kIOMapReadOnly : 0) | kIOMapInhibitCache));
+        if (f.fault == BoardMap && pa == 0x1f43000) return nullptr;
+        mapping.pa = pa;
         ++f.mapped;
         ++f.mapsLive;
         return &mapping;
@@ -264,13 +304,37 @@ extern "C" int native_ufs_part_read(uint32_t lun, uint64_t at, uint32_t n, void 
 }
 
 namespace nx_mpss {
+static volatile NX_MPSS_RECORD mpssRecord{NX_MPSS_TAG, 42, NX_MPSS_HEAP_FIRST, NX_MPSS_REGIONS, 1};
 struct Target {
     const Owner &owner;
     explicit Target(const Owner &p) : owner(p) {}
     bool prepare(const nx769j_mpss_workspace &w, const uint8_t *data, size_t bytes, bool submit) {
+        if (f.fault >= BoardMap) {
+            assert(submit == (f.fault == BoardPass));
+            if (!submit) return false;
+            assert(!preempt && !tcsr[0] && word(Master) == 0x504d5324 && ipcc[3] == 0x20002);
+            assert(owner.request(owner.edge.context, Request::Reserve, &nx769j_baseband_sm8650, mpssRecord.Metadata));
+            assert(owner.request(owner.edge.context, Request::Power, &nx769j_baseband_sm8650, mpssRecord.Metadata));
+            const auto remote = item(435, 340);
+            word(remote) = 0x504d5324;
+            word(remote + 4) = 0x101;
+            word(remote + 8) = 1;
+            word(remote + 12) = 0x10010;
+            memcpy(&word(remote + 20), "slave-kernel", 13);
+            slave = remote + 36;
+            word(slave) = 2;
+            rx = item(480, RingBytes);
+            f.active = true;
+            ++f.launches;
+            return true;
+        }
         return submit && launch(owner.edge.context, &w, data, bytes);
     }
-    bool stop() { return true; }
+    bool stop() {
+        if (f.fault != BoardPass) return true;
+        assert(owner.request(owner.edge.context, Request::Stop, &nx769j_baseband_sm8650, mpssRecord.Metadata));
+        return !word(Master + 36) && word(slave) == 8;
+    }
 };
 struct Reader {
     unsigned phase, commands, blocks;
@@ -316,6 +380,7 @@ static void run(Fault fault) {
     // Reset the translation unit only between independent simulated boots.
     nx_mpss::state = nx_mpss::Empty;
     nx_mpss::owner = {};
+    new (&nx_mpss::board) nx_mpss::Board{};
     f = {};
     f.fault = fault;
     initSmem();
@@ -327,7 +392,14 @@ static void run(Fault fault) {
     invalid = ownerFixture;
     invalid.shutdown = nullptr;
     assert(!nx_mpss::install(invalid));
-    if (fault != NoOwner) {
+    if (fault >= BoardMap) {
+        nx_mpss::Platform p{&f, 42, fault == BoardFamily ? 2u : 1u, live, resource, shutdownOwner};
+        nx_mpss::mpssRecord.Generation = 41;
+        assert(!nx_mpss::install(p));
+        nx_mpss::mpssRecord.Generation = 42;
+        assert(nx_mpss::install(p) && !nx_mpss::install(p));
+        if (fault == BoardStolen) nx_mpss::mpssRecord.Generation = 43;
+    } else if (fault != NoOwner) {
         assert(nx_mpss::install(ownerFixture));
         assert(!nx_mpss::install(ownerFixture));
     }
@@ -346,6 +418,16 @@ static void run(Fault fault) {
     assert(f.shutdowns == unsigned(fault != NoOwner) && !f.active);
     assert(f.terminated == unsigned(fault != Spawn) && f.released == f.terminated);
     assert(!f.reader && !f.metadata && !f.memory && !f.mapsLive);
+    if (fault >= BoardMap) {
+        assert(!preempt && !nx769j_smem::localOwner && tcsr[0] == unsigned(fault == BoardBusy));
+        if (fault == BoardPass) {
+            assert(f.launches == 1 && f.grants == 3 && f.fast == 1 && ipcc[3] == 0x20002);
+        } else {
+            assert(!f.launches && !f.grants && !ipcc[3] && word(4108) == 32);
+            if (fault == BoardRevoked || fault == BoardFamily || fault == BoardStolen) assert(!f.mapped);
+        }
+        return;
+    }
     assert(f.waits == (fault == Spawn ? 0u : fault == AddonTimeout ? 240u : 2u));
     assert(f.launches == unsigned(fault >= Launch && fault <= AddonTimeout));
     if (!f.launches || fault == Launch) assert(!f.writes && !f.kicks);
@@ -363,6 +445,6 @@ static void run(Fault fault) {
 }
 
 int main() {
-    for (int i = NoOwner; i <= ReadTimeout; ++i) run(Fault(i));
-    printf("PASS: MPSS worker lifecycle, %u cases\n", unsigned(ReadTimeout) + 1);
+    for (int i = NoOwner; i <= BoardPass; ++i) run(Fault(i));
+    printf("PASS: MPSS worker lifecycle, %u cases\n", unsigned(BoardPass) + 1);
 }

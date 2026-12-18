@@ -9,6 +9,7 @@
 namespace nx_wifi::crm {
 constexpr uint32_t Base = 0x1d01000, Size = 0x3000;
 constexpr uint32_t ClockBase = 0x1d05000, ClockSize = 0x2000;
+constexpr uint32_t SmBase = 0x1d07000, SmSize = 0x2000; // RC0 subset only
 constexpr unsigned CurrentPerf = ClockBase - Base + 0xc;
 constexpr unsigned Busy = 0x1000, Update = 0x1020;
 constexpr unsigned States = 5, MaxPerf = 8, MaxBw = 16;
@@ -26,8 +27,9 @@ struct Grant {
     // Exclude IPA changes, other writers and clock or mapping revocation.
     bool (*owned)(void *);
     // Independently authenticate this boot's baseline and command DB, route,
-    // running RC0 CESTA program and reference clocks before any CRM access.
-    // A local register snapshot alone cannot authorize a vote.
+    // running RC0 CESTA program and reference clocks before voting. For
+    // cold adoption the independent client owner authorizes the earlier
+    // read-only survey. A register snapshot alone cannot authorize access.
     bool (*authenticate)(void *, const Baseline &, const uint8_t *, size_t);
     Baseline prior;
 };
@@ -41,6 +43,8 @@ struct Io {
 };
 
 namespace detail {
+constexpr unsigned perf[] = {0x200, 0x240, 0x280, 0x800, 0x840};
+constexpr unsigned bw[] = {0x2c0, 0x340, 0x880, 0x900, 0x980};
 // 5003 -> 5515 -> 5002 -> 5514 -> 5001 -> 5512. The CRM index is
 // independent of the command DB address and the fabric voter list order.
 struct Bcm {
@@ -107,6 +111,102 @@ inline uint32_t merge(uint32_t prior, uint32_t vote, unsigned index) {
 }
 } // namespace detail
 
+// Hardware ownership, clock access and exclusion of IPA and all other
+// writers must already be pinned by the PCIe claim. Only accept a running
+// stock state manager and a reversible, empty, published HW0 channel.
+// Neither the SM program nor an uninitialized channel is provisioned here.
+namespace cold {
+// NX769J qcom,pcie-sm-seq and qcom,pcie-sm-branch-seq. PWR_CTRL and
+// PWR_MASK offsets are from pci-msm-drv.pcie_sm_regs in the stock cmdline.
+constexpr uint32_t program[] = {
+    0x1c018081, 0x70074002, 0x50028000, 0x28007003, 0x80804002,
+    0x70021c01, 0x18001802, 0x70005000, 0x10004000, 0x80814002,
+    0x18001c01, 0x1c018080, 0x100
+};
+constexpr uint32_t branches[] = {4, 0x1c, 0x24, 0x2c, 0, 0, 0};
+
+inline bool vacant(const Grant &g) {
+    static constexpr Baseline empty{};
+    return !g.context && !g.owned && !g.authenticate &&
+           !__builtin_memcmp(&g.prior, &empty, sizeof(empty));
+}
+
+template<class IO>
+bool sample(IO &io, Baseline &b) {
+    auto read = [&](uint32_t pa) { return io.pinned() ? io.read(pa) : UINT32_MAX; };
+    auto running = [&] {
+        const auto start = read(SmBase + 0x1090);
+        return start != UINT32_MAX && (start & 1) && !read(SmBase + 0x1040) &&
+               !read(SmBase + 0x1048);
+    };
+    if (!running()) return false;
+    unsigned off = 0;
+    for (auto word : program) {
+        if (read(SmBase + off) != word) return false;
+        off += 4;
+    }
+    off = 0x1000;
+    for (auto word : branches) {
+        if (read(SmBase + off) != word) return false;
+        off += 4;
+    }
+    b = {};
+    b.enable = read(Base + 12);
+    if (b.enable != 1) return false;
+    b.version = read(Base);
+    b.cfg1 = read(Base + 4);
+    b.cfg2 = read(Base + 8);
+    const auto np = (b.cfg1 >> 8) & 15, nb = (b.cfg2 >> 26) & 31;
+    // crm.c: 5 power states, 2 channels, 2 HW clients and 1 SW client.
+    if (!b.version || b.version == UINT32_MAX || (b.cfg1 & 0xff00ff) != 0x120025 ||
+        !(b.cfg1 & (15u << 24)) ||
+        !np || np > MaxPerf || nb < 6 || nb > MaxBw) return false;
+    b.active = read(Base + Update);
+    b.currentPerf = read(Base + CurrentPerf);
+    if ((b.active != 1 && b.active != 2) || b.currentPerf || read(Base + Busy) != b.active)
+        return false;
+    for (unsigned c = 0; c < 2; ++c) {
+        for (unsigned s = 0; s < States; ++s) {
+            for (unsigned i = 0; i < np; ++i) {
+                auto &v = b.bank[c].perf[s][i];
+                v = read(Base + detail::perf[s] + 4 * (c * np + i));
+                if (v) return false;
+            }
+            for (unsigned i = 0; i < nb; ++i) {
+                auto &v = b.bank[c].bw[s][i];
+                v = read(Base + detail::bw[s] + 4 * (c * nb + i));
+                // Preserve the precise valid/commit encoding of empty
+                // votes. Unrelated entries must survive a switch unchanged.
+                if (v && v != (1u << 29) && v != detail::Flags) return false;
+                if (c && (i == 4 || i >= 6) && v != b.bank[0].bw[s][i]) return false;
+            }
+        }
+    }
+    return read(Base + Update) == b.active && read(Base + Busy) == b.active &&
+           !read(Base + CurrentPerf) && running() && io.pinned();
+}
+
+template<class IO>
+bool adopt(IO &io, Grant &grant, const uint8_t *db, size_t bytes) {
+    uint32_t votes[6]{};
+    if (!vacant(grant) || !io.pinned() || !detail::bandwidth(db, bytes, votes)) return false;
+    auto check = [](void *ctx, const Baseline &prior, const uint8_t *data, size_t length) {
+        auto &owner = *static_cast<IO *>(ctx);
+        Baseline observed{};
+        return owner.pinned() && owner.sameCommands(data, length) &&
+               sample(owner, observed) && !__builtin_memcmp(&prior, &observed, sizeof(prior));
+    };
+    if (!sample(io, grant.prior) || !check(&io, grant.prior, db, bytes)) {
+        grant = {};
+        return false;
+    }
+    grant.context = &io;
+    grant.owned = [](void *ctx) { return static_cast<IO *>(ctx)->pinned(); };
+    grant.authenticate = check;
+    return true;
+}
+} // namespace cold
+
 // Single non-reentrant worker. Never copy an active lease. Keep both contexts
 // and mappings pinned until release succeeds, including after a failed d0().
 class Lease {
@@ -157,8 +257,6 @@ class Lease {
     // resource or a state that does not belong to this route.
     template<class Visit>
     bool walk(unsigned channel, Phase image, Visit visit) const {
-        constexpr unsigned perf[] = {0x200, 0x240, 0x280, 0x800, 0x840};
-        constexpr unsigned bw[] = {0x2c0, 0x340, 0x880, 0x900, 0x980};
         const auto &bank = grant.prior.bank[image == Idle ? channel : source];
         const auto &original = grant.prior.bank[channel];
         for (unsigned s = 0; s < States; ++s) {
@@ -166,14 +264,14 @@ class Lease {
                 uint32_t value = bank.perf[s][i];
                 // Three qcom,bw-scale rows plus PERF_LVL_L1SS.
                 if (image == D0 && !i && s < 2 && value < 4) value = 4;
-                if (!visit(perf[s] + 4 * (channel * perfCount + i), value, original.perf[s][i]))
+                if (!visit(detail::perf[s] + 4 * (channel * perfCount + i), value, original.perf[s][i]))
                     return false;
             }
             for (unsigned i = 0; i < bwCount; ++i) {
                 uint32_t value = bank.bw[s][i];
                 if (image != Idle && i < 6 && i != 4)
                     value = detail::merge(value, s < 2 ? votes[i] : detail::Flags, i);
-                if (!visit(bw[s] + 4 * (channel * bwCount + i), value, original.bw[s][i]))
+                if (!visit(detail::bw[s] + 4 * (channel * bwCount + i), value, original.bw[s][i]))
                     return false;
             }
         }

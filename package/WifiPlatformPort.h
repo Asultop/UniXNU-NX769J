@@ -121,9 +121,17 @@ struct Port {
                !(io.read(vote + 8) & 0x3f) && io.owned();
     }
 
-    // Run while WLAN and BT are serialized, before even a voltage command.
-    // The CRM owner authenticates the supplied image now and again at the
-    // actual switch. No access to collapsed CRM, SMMU or PCIe windows here.
+    template<class IO>
+    bool mapCold(IO &io, const char *&reason) {
+        reason = "pcie-map";
+        if (!io.map(vote, 4096) || !io.map(gcc, 8192) ||
+            !io.map(wlan, 0x4000) || !io.map(perst, 0x3000)) return false;
+        reason = "pcie-not-cold";
+        return cold(io);
+    }
+
+    // External grant mode. The CRM owner authenticates the supplied image
+    // now and again at the actual switch. No early CRM mapping is needed.
     template<class IO>
     bool admit(IO &io, const crm::Grant &grant, const uint32_t *db, const char *&reason) {
         reason = "pcie-credentials";
@@ -131,11 +139,7 @@ struct Port {
             !grant.authenticate(grant.context, grant.prior,
                                 reinterpret_cast<const uint8_t *>(db), nx_radio::CmdDbSize) ||
             !grant.owned(grant.context)) return false;
-        reason = "pcie-map";
-        if (!io.map(vote, 4096) || !io.map(gcc, 8192) ||
-            !io.map(wlan, 0x4000) || !io.map(perst, 0x3000)) return false;
-        reason = "pcie-not-cold";
-        return cold(io);
+        return mapCold(io, reason);
     }
 
     template<class IO>

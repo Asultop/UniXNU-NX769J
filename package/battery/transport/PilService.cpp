@@ -7,10 +7,13 @@
 #include "PilService.h"
 #include "GlinkHandoff.h"
 #include "Smp2pBoot.h"
+#include "SmemArbiter.h"
 #include "../adsp/AopLink.h"
 #include "../Nx769jBatteryTransport.h"
 
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
+
+unsigned nx769j_smem::localOwner;
 
 namespace {
 using namespace nx769j_power;
@@ -19,7 +22,7 @@ using Step = GlinkHandoff::Step;
 
 enum Phase : unsigned { Unused, Starting, Online, Polling, Retired };
 constexpr unsigned Burst = 16, RefreshMs = 2000, ChangeMs = 1000;
-constexpr unsigned ApToken = 1, MutexIndex = 3;
+using nx769j_smem::Mutex;
 
 static void barrier() {
 #if defined(__aarch64__) || defined(__arm64__)
@@ -37,7 +40,8 @@ static volatile uint32_t *mapWindow(uint64_t address, uint32_t bytes) {
 struct Service {
     unsigned phase, rejected;
     uint64_t generation, lastMs, cycleMs, completedMs;
-    bool held, pendingRefresh, changed, opened, querying;
+    bool pendingRefresh, changed, opened, querying;
+    Mutex guard;
     volatile uint32_t *smem, *mutex, *ipcc;
     GlinkHandoff link;
 
@@ -58,62 +62,28 @@ struct Service {
         return finish(Retired, false);
     }
 
-    uint32_t token() const {
-        const uint32_t value = *mutex;
-        barrier();
-        return value;
-    }
-
     static bool allows(void *ctx, uint64_t gen, Action action) {
         auto &s = *static_cast<Service *>(ctx);
         const unsigned phase = __atomic_load_n(&s.phase, __ATOMIC_ACQUIRE);
         return gen && gen == s.generation &&
                ((action == Action::Prepare && phase == Starting) ||
                 (action == Action::Service && (phase == Starting || phase == Polling))) &&
-               (!s.held || s.token() == ApToken);
+               (!s.guard.active() || s.guard.held());
     }
 
     static bool lock(void *ctx, uint32_t index) {
         auto &s = *static_cast<Service *>(ctx);
-        if (index != MutexIndex || s.held) return false;
-        for (unsigned n = 0; n < 16; ++n) {
-            disable_preemption();
-            uint32_t value = s.token();
-            if (!value) {
-                *s.mutex = ApToken;
-                barrier();
-                value = s.token();
-                if (value == ApToken) {
-                    s.held = true;
-                    return true;
-                }
-            }
-            enable_preemption();
-            // Another AP holder violates the exclusive grant.
-            if (value == ApToken || value == UINT32_MAX) return false;
-            IODelay(10);
-        }
-        return false;
+        return index == Mutex::Index && s.guard.lock(nx769j_smem::Charger, s.mutex);
     }
 
     static bool unlock(void *ctx, uint32_t index) {
         auto &s = *static_cast<Service *>(ctx);
-        if (!s.held) return false;
-        bool ok = index == MutexIndex && s.token() == ApToken;
-        if (ok) {
-            barrier();
-            *s.mutex = 0;
-            barrier();
-            ok = smemMutexReleased(s.token());
-        }
-        s.held = false;
-        enable_preemption();
-        return ok;
+        return s.guard.unlock() && index == Mutex::Index;
     }
 
     static bool ring(void *ctx, uint32_t client, uint32_t signal) {
         auto &s = *static_cast<Service *>(ctx);
-        if (s.held || client != 3 || (signal != 0 && signal != 2) ||
+        if (s.guard.active() || client != 3 || (signal != 0 && signal != 2) ||
             !allows(ctx, s.generation, signal == 2 ? Action::Prepare : Action::Service)) return false;
         barrier();
         s.ipcc[AopLink::Send / 4] = (client << 16) | signal;
@@ -127,7 +97,8 @@ struct Service {
             !proof->Generation || proof->Slot != 'a') return retire("proof");
         generation = proof->Generation;
         smem = mapWindow(SmemBase, SmemSize);
-        mutex = mapWindow(Smp2pBoot<Service>::Address, 0x1000);
+        static_assert(Mutex::Address == Smp2pBoot<Service>::Address);
+        mutex = mapWindow(Mutex::Address, 0x1000);
         ipcc = mapWindow(AopLink::Ipcc, 0x1000);
         if (!smem || !mutex || !ipcc) return retire("map");
         const GlinkHandoff::Owner owner{smem, SmemBase, SmemSize, this, allows, lock, unlock, ring};

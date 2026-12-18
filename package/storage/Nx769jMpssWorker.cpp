@@ -17,6 +17,7 @@
 #include "Nx769jMpssReader.h"
 #include "Nx769jMpssHandoff.h"
 #include "Nx769jMpssTarget.h"
+#include "Nx769jMpssBoard.h"
 
 extern "C" int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *);
 extern "C" volatile uint32_t native_ufs_blocks_published;
@@ -27,6 +28,7 @@ namespace {
 enum { Empty, Installing, Registered, Started };
 unsigned state;
 Owner owner;
+Board board;
 
 uint64_t clockMs() {
     uint64_t ns = 0;
@@ -75,7 +77,8 @@ void observe() {
     IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
     OSSafeReleaseNULL(mem);
     nx769j_mpss_sample sample{};
-    if (map && map->getVirtualAddress() && map->getLength() >= region.size) {
+    if (map && map->getVirtualAddress() && !(map->getVirtualAddress() & 3) &&
+        map->getPhysicalAddress() == region.base && map->getLength() == region.size) {
         auto read = [](void *p, uint32_t off, uint32_t *value) -> int {
             if ((off & 3) || off > nx769j_baseband_sm8650.smem.size - 4) return 0;
             *value = static_cast<const volatile uint32_t *>(p)[off / 4];
@@ -85,9 +88,10 @@ void observe() {
         for (unsigned i = 0; i < 2; ++i) {
             if (i) IOSleep(100);
             const bool valid = nx769j_mpss_observe(read, reinterpret_cast<void *>(map->getVirtualAddress()), &sample);
-            printf("NX769J MPSS smem n=%u valid=%u slave=0x%x edge=%u rings=%u ipcrtr=%u\n",
+            const bool cold = Edge::canPrepare(reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress()));
+            printf("NX769J MPSS smem n=%u valid=%u slave=0x%x edge=%u rings=%u ipcrtr=%u cold=%u\n",
                    i, unsigned(valid), sample.slave, unsigned(sample.ready_edge), unsigned(sample.rings_valid),
-                   unsigned(sample.ipcrtr_open_pending));
+                   unsigned(sample.ipcrtr_open_pending), unsigned(cold));
         }
     } else printf("NX769J MPSS smem unavailable\n");
     OSSafeReleaseNULL(map);
@@ -120,9 +124,10 @@ bool stage(bool registered, Target &target) {
            static_cast<unsigned long long>(clockMs() - budget.start), unsigned(sealed));
     IOFree(reader, sizeof(*reader));
     bool launched = false;
-    const auto &io = owner.edge;
     if (sealed) {
-        const bool linked = registered && owner.family == w->family &&
+        const bool prepared = registered && (!board.registered() || board.prepare(owner, w->family));
+        const auto &io = owner.edge;
+        const bool linked = prepared && owner.family == w->family &&
             io.owns(io.context, io.generation, nullptr) == 1 && !nx769j_mpss_link_start(&io);
         // Require the same cold generation immediately before starting PAS.
         const bool submit = linked && io.owns(io.context, io.generation, nullptr) == 1;
@@ -138,7 +143,7 @@ void worker(void *, wait_result_t) {
     // Wait for Data installation before competing with the signed root or
     // authenticated battery startup. The wait is off the boot path.
     for (unsigned i = 0; i < 240 && native_gpu_addon_stage < 1; ++i) IOSleep(500);
-    const bool registered = owner.request != nullptr;
+    const bool registered = owner.request != nullptr || board.registered();
     Target target(owner);
     if (!registered) observe();
     const bool launched = native_ufs_blocks_published >= 2 && stage(registered, target);
@@ -169,7 +174,7 @@ void worker(void *, wait_result_t) {
         }
         nx769j_mpss_link_stop();
     }
-    if (registered && (!target.stop() || !owner.shutdown(owner.edge.context)))
+    if (registered && (!target.stop() || !(board.registered() ? board.release() : owner.shutdown(owner.edge.context))))
         printf("NX769J MPSS retired grant retained\n");
     thread_terminate(current_thread());
 }
@@ -183,6 +188,18 @@ bool install(const Owner &o) {
         !__atomic_compare_exchange_n(&state, &empty, Installing, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
     owner = o;
+    __atomic_store_n(&state, Registered, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool install(const Platform &p) {
+    unsigned empty = Empty;
+    if (!p.owns || !p.request || !p.shutdown || !p.generation || (p.family != 1 && p.family != 2) ||
+        !NxMpssUsable(&mpssRecord) || p.generation != mpssRecord.Generation ||
+        !p.owns(p.context, p.generation) ||
+        !__atomic_compare_exchange_n(&state, &empty, Installing, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return false;
+    board.attach(p, mpssRecord);
     __atomic_store_n(&state, Registered, __ATOMIC_RELEASE);
     return true;
 }
@@ -202,7 +219,7 @@ void start() {
     if (result == KERN_SUCCESS) thread_deallocate(thread);
     else {
         printf("NX769J MPSS thread error=%d\n", result);
-        if (phase == Registered && !owner.shutdown(owner.edge.context))
+        if (phase == Registered && !(board.registered() ? board.release() : owner.shutdown(owner.edge.context)))
             printf("NX769J MPSS retired grant retained\n");
     }
 }

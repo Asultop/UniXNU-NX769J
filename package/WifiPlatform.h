@@ -36,6 +36,12 @@ struct Providers {
     bool (*drain)(void *);
     bool polling = false;
     crm::Grant interconnect;
+    // Leave interconnect empty and select coldCrm only when claim pins
+    // AP read access to CRM, CLK and RC0 SM before GDSC enable, a trusted
+    // command DB, the reference sources and exclusive HW0 (including IP0)
+    // through release. This mode checks an inherited D3cold program and
+    // both channels. It cannot initialize a dormant CRM or state manager.
+    bool coldCrm = false;
 };
 
 bool install(const Providers &);

@@ -65,6 +65,27 @@ interrupt, consumes a frame or publishes an endpoint.
 
 ## MPSS worker
 
+### R35 AP endpoint
+
+`nx_mpss::install(Platform)` lets a power and memory owner delegate
+SMEM transport to the board. The platform must pin the AP/MPSS partition,
+IPCC client 2 and TCSR mutex 3 and expose a nonblocking ownership check.
+Registration requires a matching final EFI generation. Only a sealed
+firmware pair of the selected family can open writable mappings.
+
+The endpoint publishes AP items 428, 478 and 479 after checking the
+partition twice. It never creates peer items 435 and 480. The AP gate
+serializes token 1 with both ADSP paths. Cold checks bracket the platform
+reserve and power callbacks. An active stop needs a fresh acknowledgement
+before the AP clears its request and submits a PAS shutdown. A failed
+stop pins the resources. The maximum polling budget is 5,000 one-ms waits.
+
+Without a platform, `MPSS smem n=0` and `n=1` include `cold` from the
+same parser on a read-only mapping. Cold layout, service discovery in the
+host replay and an EFI reservation cannot grant power or VMID ownership.
+Run `scripts/test_nx769j_mpss_edge.py` and
+`scripts/test_nx769j_mpss_worker.py` for the transport and worker fixtures.
+
 ### R34 placement and secure loading
 
 The verified Android and ABL trees both list three `mpss_dsm_mem_reg`

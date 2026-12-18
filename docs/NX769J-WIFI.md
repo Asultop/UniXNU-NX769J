@@ -22,6 +22,19 @@ An early put while the link is active is rejected. Loss of ownership or
 an uncertain DRV2 command retains the affected resources. A capture from
 a different boot cannot supply the missing AP baseline.
 
+## R35 PCIe bandwidth
+
+Set `Providers.coldCrm` with an empty `interconnect` only when the
+independent platform claim pins the RC0 clock and state machine, grants
+read access before link power and excludes other CRM HW0 writers.
+The board checks the running CESTA program, D3cold, the command database
+and both channel banks twice. A published idle channel is required for
+rollback. A fresh controller with no published channel fails this check.
+The state machine is never programmed. The first CRM mapping is read-only
+and closes before WCN votes. The driver opens a writable mapping only
+after the PCIe power domains are up. An external authenticated CRM grant
+remains supported. Both paths require live WCN and PCIe ownership.
+
 ## Combined link
 
 Use the Linux toolchain, LLVM object tools and the staged camera link

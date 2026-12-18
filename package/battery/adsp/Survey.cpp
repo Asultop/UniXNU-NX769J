@@ -5,6 +5,7 @@
 #include <pexpert/pexpert.h>
 #include "ProxyBus.h"
 #include "../transport/Smp2pBoot.h"
+#include "../transport/SmemArbiter.h"
 #include "../transport/GlinkAdapter.h"
 #include "../transport/PilService.h"
 #include "../../../firmware/charger/Nx769jChargerMailbox.h"
@@ -63,8 +64,8 @@ struct AopBus {
             Smp2pBoot<AopBus>::Address, 0x1000, VM_PROT_READ | VM_PROT_WRITE));
         return mutex != nullptr;
     }
-    void enter() const { disable_preemption(); }
-    void leave() const { enable_preemption(); }
+    bool enter() const { return nx769j_smem::enter(nx769j_smem::Survey); }
+    void leave() const { nx769j_smem::leave(); }
     uint32_t lockRead() const {
         const uint32_t v = *mutex;
         __asm__ volatile("dmb osh" ::: "memory");

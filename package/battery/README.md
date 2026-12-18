@@ -6,6 +6,23 @@ consumer into XNU. Its normal FD has no launch provider and cannot yet
 supply a live reading. The [stock UFS exit callback](../../firmware/charger/owner/README.md)
 can submit new commands during exit. Keep the experimental FD offline.
 
+## R35 PMIC transport
+
+The AP advertises eight 1 KiB GLINK receive intents on the PMIC channel.
+Both the PIL handoff and the cold adapter can read a complete 1 KiB DATA
+frame across a ring wrap. Only control messages and known short replies
+reach the gauge decoder. The NX769J vendor tree has no intent override
+for this channel. A host peer requesting 1 KiB at open reproduced a
+rejection with the previous 256-byte limit.
+
+The boot survey, PIL battery service and AP modem endpoint serialize
+their claims on TCSR mutex 3. All three use the same AP hardware token.
+The local gate covers the first token read through hardware release.
+Retries happen outside the local gate with preemption enabled. The host
+test exercises 30,000 acquisitions and foreign or revoked tokens.
+Verify real charging with sustained positive current and increasing
+charge counter values in a single generation.
+
 ## R32 PMIC connection and event polling
 
 The authenticated PIL service allows 15 seconds for the PMIC channel

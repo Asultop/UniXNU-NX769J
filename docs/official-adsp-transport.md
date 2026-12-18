@@ -66,7 +66,10 @@ and need no FIFO payload. The survey takes two matching reads per item.
    stable full ring for one call. The [decoder](../package/battery/transport/NativeGlink.h)
    handles wrap and consumes at most one command. RX size is independent of
    the AP's 16 KiB TX allocation and bounded by the 2 MiB SMEM window. Eight
-   256-byte local intents bound reassembly. An impossible fragment length
+   1 KiB local intents match the largest default PMIC request on this board.
+   Reassembly retains only packets up to 24 bytes. Longer packets return
+   the intent after the last fragment and cannot supply a gauge reading.
+   An impossible fragment length
    fails as soon as the header is available. Continuations must account for
    the prior remaining length. The client tracks up to 48 peer intents.
 4. Reserve `room` before either call. Use `Output::consumed` for the RX

@@ -26,8 +26,21 @@ struct Owner {
     bool (*shutdown)(void *);
 };
 
+// A platform with no external GLINK driver can delegate the AP endpoint
+// to the board. Pin AP/MPSS, TCSR mutex 3 and IPCC client 2 from install
+// through shutdown. owns() must not sleep, including inside TCSR.
+struct Platform {
+    void *context;
+    uint64_t generation;
+    unsigned family;
+    bool (*owns)(void *, uint64_t);
+    bool (*request)(void *, Request, const nx769j_baseband_contract *, uint64_t);
+    bool (*shutdown)(void *);
+};
+
 // Register before the root publisher starts the single modem worker.
 bool install(const Owner &owner);
+bool install(const Platform &platform);
 bool requested();
 void start();
 } // namespace nx_mpss

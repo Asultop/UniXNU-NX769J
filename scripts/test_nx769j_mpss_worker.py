@@ -39,7 +39,8 @@ class MpssWorkerTests(unittest.TestCase):
             (work / 'Nx769jMpssReader.h').write_text('#pragma once\n', encoding='utf8')
             (work / 'Nx769jMpssTarget.h').write_text('#pragma once\n', encoding='utf8')
             flags = ['-Wall', '-Wextra', '-Werror', '-O1', '-pthread',
-                     '-I', work, '-I', PACKAGE / 'storage', '-I', BASEBAND / 'include']
+                     '-I', work, '-I', PACKAGE / 'storage', '-I', BASEBAND / 'include',
+                     '-I', PACKAGE / 'battery/transport/tests/host']
             objects = []
             for stem in ('Nx769jBaseband', 'Nx769jMpssLink', 'redwood_qrtr', 'redwood_qmi'):
                 obj = work / (stem + '.o')

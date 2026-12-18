@@ -11,8 +11,8 @@ constexpr bool smemMutexReleased(uint32_t after) {
     return after != 1 && after != UINT32_MAX;
 }
 
-// This worker is the sole AP allocator in the supervised RAM kernel. Refuse an
-// existing token, including AP token 1. Other processors share TCSR mutex 3.
+// Serialize with the other AP clients before examining TCSR mutex 3.
+// Refuse an existing token, including AP token 1.
 template<class Bus>
 class Smp2pBoot {
     using Endpoint = Smp2pEndpoint;
@@ -95,7 +95,7 @@ private:
         if (!s.mapped && !s.bus.mapMutex()) return false;
         s.mapped = true;
         s.claim = s.after = ~0u;
-        s.bus.enter();
+        if (!s.bus.enter()) return false;
         s.before = s.bus.lockRead();
         if (!s.before) {
             s.bus.lockWrite(Token);

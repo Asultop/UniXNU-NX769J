@@ -326,6 +326,6 @@ private:
     Smp2pLayout layout_{};
     Survey last_{};
     BatteryTransport client_;
-    uint8_t rx_[8 + 8 * BatteryTransport::RemoteCount + 8];
+    uint8_t rx_[BatteryTransport::SnapshotBytes];
 };
 } // namespace nx769j_power

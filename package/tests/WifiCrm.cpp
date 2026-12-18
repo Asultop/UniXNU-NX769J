@@ -2,6 +2,7 @@
 // Offline DRV0 model. Never map a physical address.
 #include "../WifiCrm.h"
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 
 using namespace nx_wifi::crm;
@@ -117,6 +118,103 @@ struct Model {
     }
 };
 
+struct Cold : Model {
+    uint32_t sm[SmSize / 4]{};
+    unsigned survey = 0, failSurvey = 0, revokeSurvey = 0;
+    bool changed = false, dbStable = true;
+    explicit Cold(unsigned source = 0) : Model(source) {
+        grant = {};
+        std::memcpy(sm, cold::program, sizeof(cold::program));
+        std::memcpy(sm + 0x1000 / 4, cold::branches, sizeof(cold::branches));
+        sm[0x1090 / 4] = 1;
+        for (unsigned c = 0; c < 2; ++c) {
+            for (unsigned s = 0; s < 5; ++s) {
+                word(perf(c,s,1)) = 0;
+                word(bw(c,s,4)) = 0x20000000;
+                word(bw(c,s,0)) = c ? 0 : detail::Flags;
+            }
+        }
+        std::memcpy(original, reg, sizeof(reg));
+    }
+    bool pinned() const { return authorized && exclusive; }
+    uint32_t read(uint32_t pa) {
+        assert(pinned() && !(pa & 3));
+        if (++survey == failSurvey) return UINT32_MAX;
+        if (survey == revokeSurvey) exclusive = false;
+        if (pa >= SmBase && pa < SmBase + SmSize) return sm[(pa - SmBase) / 4];
+        if (pa == ClockBase + 12) return level;
+        assert(pa >= Base && pa < Base + Size);
+        return word(pa - Base);
+    }
+    bool sameCommands(const uint8_t *data, size_t bytes) {
+        assert(pinned());
+        if (changed) word(bw(1,3,3)) = detail::Flags; // Still idle, different encoding.
+        return dbStable && data == db && bytes == sizeof(db);
+    }
+    bool adopt() { return cold::adopt(*this, grant, db, sizeof(db)); }
+};
+
+void checkCold() {
+    unsigned reads = 0;
+    for (unsigned c = 0; c < 2; ++c) {
+        Cold m(c);
+        assert(m.adopt() && !m.writes && !m.adopt());
+        reads = m.survey;
+        assert(m.grant.prior.active == (1u << c) && m.grant.prior.currentPerf == 0);
+        assert(m.claim() && m.survey > reads && m.lease.d0());
+        m.clean();
+        assert(m.switches == 4);
+        m.exclusive = false;
+        assert(!m.grant.owned(m.grant.context));
+    }
+    for (unsigned i = 1; i <= reads; ++i) {
+        Cold fault, lost;
+        fault.failSurvey = lost.revokeSurvey = i;
+        assert(!fault.adopt() && !fault.writes && !fault.grant.owned);
+        assert(!lost.adopt() && !lost.writes && lost.survey == i && !lost.grant.owned);
+    }
+    for (unsigned stage = 0; stage < 22; ++stage) {
+        Cold m;
+        switch (stage) {
+            case 0: m.exclusive = false; break;
+            case 1: m.authorized = false; break;
+            case 2: m.db[4] = 0; break;
+            case 3: m.dbStable = false; break;
+            case 4: m.changed = true; break;
+            case 5: m.word(Update) = m.word(Busy) = 0; break;
+            case 6: m.word(Busy) = 2; break;
+            case 7: m.word(12) = 0; break;
+            case 8: m.word(4) ^= 1u << 20; break;
+            case 9: m.level = 1; break;
+            case 10: m.sm[0x1090/4] = 0; break;
+            case 11: m.sm[0x1040/4] = 1; break;
+            case 12: m.sm[0x1048/4] = 1; break;
+            case 13: m.sm[12] ^= 1; break;
+            case 14: m.sm[0x1018/4] ^= 1; break;
+            case 15: m.word(perf(1,4,1)) = 1; break;
+            case 16: m.word(bw(1,4,4)) = 0; break;
+            case 17: m.word(bw(0,4,5)) = 0x60000001; break;
+            case 18: m.word(8) = 17u << 26; break;
+            case 19: m.word(4) |= 15u << 8; break;
+            case 20: m.word(4) &= ~(15u << 24); break;
+            case 21: m.grant.prior.enable = 1; break;
+        }
+        assert(!m.adopt() && !m.writes && !m.grant.owned && !m.grant.authenticate);
+        if (stage < 3 || stage == 21) assert(!m.survey);
+    }
+    for (unsigned stage = 0; stage < 4; ++stage) {
+        Cold m;
+        assert(m.adopt());
+        if (stage == 0) m.sm[3] ^= 1;
+        if (stage == 1) m.dbStable = false;
+        if (stage == 2) m.word(bw(0,0,0)) = 0;
+        if (stage == 3) m.exclusive = false;
+        assert(!m.claim() && !m.writes);
+    }
+    std::printf("CRM cold: 2 channels, %u read failures, %u revocations, 26 rejections\n",
+                reads, reads);
+}
+
 void successful(unsigned source) {
     Model m(source);
     assert(m.claim() && !m.claim() && m.lease.owned() && m.switches == 1);
@@ -143,6 +241,7 @@ void successful(unsigned source) {
 } // namespace
 
 int main() {
+    checkCold();
     successful(0);
     successful(1);
     assert(detail::scaled(500, 65535, 1, 1) == 0x3fff);

@@ -66,7 +66,7 @@ uint32_t *readCommandDb() {
 }
 
 struct Hardware {
-    Window windows[14];
+    Window windows[15]; // 14 link windows and the optional read-only RC0 SM
     unsigned count;
     bool claimed, link, routed, unsafe;
     const uint32_t *commands;
@@ -77,11 +77,25 @@ struct Hardware {
     Translation dma;
     transport::Resources firmware;
 
-    bool owned() const {
+    bool pinned() const {
         const auto &w = providers.wcn;
-        return claimed && providers.owned(providers.context) && w.owned(w.context) &&
-               providers.interconnect.owned(providers.interconnect.context) &&
+        return claimed && providers.owned(providers.context) && w.owned(w.context);
+    }
+
+    bool owned() const {
+        const auto &g = providers.interconnect;
+        return pinned() && (providers.coldCrm || g.owned(g.context)) &&
                !bandwidth.quarantined() && (!voted || bandwidth.owned());
+    }
+
+    bool sameCommands(const uint8_t *db, size_t bytes) const {
+        if (!pinned() || !commands || db != reinterpret_cast<const uint8_t *>(commands) ||
+            bytes != nx_radio::CmdDbSize) return false;
+        auto *fresh = readCommandDb();
+        if (!fresh) return false;
+        const bool same = !__builtin_memcmp(db, fresh, bytes);
+        IOFreeData(fresh, bytes);
+        return same && pinned();
     }
 
     bool map(uint32_t pa, unsigned size, bool ro = false) {
@@ -142,7 +156,7 @@ struct Hardware {
 
     bool takeBandwidth() {
         if (!owned() || voted || !map(crm::Base, crm::Size) ||
-            !map(crm::ClockBase, crm::ClockSize, true)) return false;
+            (!providers.coldCrm && !map(crm::ClockBase, crm::ClockSize, true))) return false;
         const crm::Io io{this,
             [](void *ctx, unsigned off, uint32_t &word) {
                 return (off < crm::Size || off == crm::CurrentPerf) &&
@@ -222,7 +236,25 @@ struct Hardware {
         reason = "pcie-icc";
         if (!commands || claimed) return false;
         claimed = providers.claim(providers.context, iccMaster, iccSlave);
-        if (!claimed || !port.admit(*this, providers.interconnect, commands, reason)) return false;
+        if (!claimed) return false;
+        if (providers.coldCrm) {
+            if (!port.mapCold(*this, reason)) return false;
+            reason = "pcie-crm-map";
+            if (!map(crm::ClockBase, crm::ClockSize, true) || !map(crm::SmBase, crm::SmSize, true) ||
+                !map(crm::Base, crm::Size, true)) return false;
+            reason = "pcie-crm-cold";
+            const bool adopted = crm::cold::adopt(*this, providers.interconnect,
+                reinterpret_cast<const uint8_t *>(commands), nx_radio::CmdDbSize);
+            // The only writable CRM mapping is opened later by takeBandwidth
+            // after GDSCs. Keep SM and CLK read-only through the last put.
+            windows[--count].close();
+            if (!adopted) return false;
+            reason = "pcie-changed";
+            if (!port.cold(*this)) return false;
+            const auto &b = providers.interconnect.prior;
+            printf("NX769J WIFI crm cold version=%x cfg=%x/%x active=%x perf=%u writes=0\n",
+                   b.version, b.cfg1, b.cfg2, b.active, b.currentPerf);
+        } else if (!port.admit(*this, providers.interconnect, commands, reason)) return false;
         reason = "wcn-vote";
         return true;
     }
@@ -322,11 +354,12 @@ bool bindRails(const uint32_t *copy) {
 } // namespace
 
 bool install(const Providers &p) {
+    const auto &g = p.interconnect;
     if (attempted || providers.claim || !p.wcn.owned || !p.wcn.ready ||
         !p.wcn.wlanQualified || p.wcn.session.claim || p.wcn.session.owned ||
         p.wcn.session.quiesced || p.wcn.session.release ||
         !p.claim || !p.owned || !p.release ||
-        !p.interconnect.owned || !p.interconnect.authenticate ||
+        (p.coldCrm ? !crm::cold::vacant(g) : (!g.owned || !g.authenticate)) ||
         (p.polling ? (p.route || p.drain) : (!p.route || !p.drain)))
         return false;
     providers = p;

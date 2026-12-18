@@ -25,6 +25,9 @@ PEER = {
 
 
 class TransportTests(unittest.TestCase):
+    def test_smem_arbitration(self):
+        self.run_cpp('SmemArbiter.cpp', '-pthread', '-I', str(TESTS / 'host'))
+
     def test_glink_handoff(self):
         self.run_cpp('GlinkHandoff.cpp')
 

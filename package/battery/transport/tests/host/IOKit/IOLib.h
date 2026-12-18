@@ -3,5 +3,5 @@
 #include <cstdio>
 #include <cstdint>
 #include <cassert>
-inline int preempt;
+inline thread_local int preempt;
 inline void IODelay(unsigned delay) { assert(!preempt && delay == 10); }

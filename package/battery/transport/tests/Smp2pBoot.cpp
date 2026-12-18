@@ -10,7 +10,14 @@ struct Bus : Smp2pEdge {
     unsigned closeAt = 0, nextHolder = 0;
     bool open() { return ++calls != closeAt; }
     bool mapMutex() const { return mapped; }
-    void enter() { assert(!entered); entered = true; ++enters; }
+    bool busyAp = false;
+    bool enter() {
+        assert(!entered);
+        if (busyAp) return false;
+        entered = true;
+        ++enters;
+        return true;
+    }
     void leave() {
         assert(entered);
         if (corrupt) ++ap[6];
@@ -39,6 +46,9 @@ struct Bus : Smp2pEdge {
     }
 };
 static void publication() {
+    Bus blocked;
+    blocked.busyAp = true;
+    assert(blocked.run() == Result::Busy && !blocked.writes && !blocked.enters && !blocked.bells);
     static_assert(Smp2pBoot<Bus>::Address == 0x1f43000 && Smp2pBoot<Bus>::Offset == Bus::Ap);
     Bus live;
     assert(live.run() == Result::Ok && live.bells == 1 && live.writes == 2);

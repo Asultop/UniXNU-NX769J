@@ -12,7 +12,12 @@ namespace nx769j_power {
 // and retires the generation on any subsequent delivery failure.
 class BatteryTransport {
 public:
-    static constexpr unsigned IntentSize = 256, LocalCount = 8, RemoteCount = 48;
+    // NX769J has no qcom,intents override on PMIC_RTR_ADSP_APPS.
+    // qcom_glink_announce_create advertises 1 KiB receive buffers.
+    static constexpr unsigned IntentSize = 1024, LocalCount = 8, RemoteCount = 48;
+    // One DATA header, its largest payload and the FIFO's empty slot.
+    static constexpr unsigned SnapshotBytes = 16 + IntentSize + 8;
+    static_assert(SnapshotBytes >= 8 + 8 * RemoteCount + 8);
     static constexpr char Channel[] = "PMIC_RTR_ADSP_APPS";
     struct Stamp { uint64_t generation, ms; bool finishOptional = false; };
     enum class Step { Idle, Progress, Partial, Blocked, Stale, Reconnect, Corrupt };
@@ -159,6 +164,7 @@ public:
         glink::Frame f{};
         switch (f.peek(rx)) {
         case glink::Frame::Status::Incomplete:
+            if (f.cmd == glink::Intent && f.param > RemoteCount) return retire(Step::Corrupt);
             // A decoded DATA header can already exceed the advertised slot.
             if (f.chunk && up() && f.cid == remoteId_ && !validFragment(f)) return retire(Step::Corrupt);
             return rx.tail == rx.head ? Step::Idle : Step::Partial;
@@ -176,7 +182,9 @@ private:
         uint64_t sequence;
         uint32_t fill, left;
         bool advertised;
-        uint8_t data[IntentSize];
+        // Battmgr only accepts 12/16-byte control packets or a 24-byte
+        // reply. Longer messages still occupy this intent until RX_DONE.
+        uint8_t data[Battmgr::RequestBytes];
     };
     struct Remote { uint32_t id, size; bool busy; };
 
@@ -288,7 +296,11 @@ private:
         if (!f.left && room < 8) return Step::Blocked;
         auto &s = local_[f.param - 1];
         if (f.cmd == glink::Data) s.sequence = waiting_ ? sequence_ : 0;
-        for (unsigned i = 0; i < f.chunk; ++i) s.data[s.fill + i] = f.byte(16 + i);
+        // validFragment checked the total against the advertised capacity.
+        // Never interpret a prefix of a larger PMIC message as a GET reply.
+        if (s.fill + f.chunk + f.left <= sizeof(s.data)) {
+            for (unsigned i = 0; i < f.chunk; ++i) s.data[s.fill + i] = f.byte(16 + i);
+        }
         s.fill += f.chunk;
         s.left = f.left;
         if (f.left) return Step::Progress;
@@ -296,6 +308,7 @@ private:
         command(out, s.advertised ? glink::DoneReuse : glink::Done, localId_, f.param);
         const uint32_t n = s.fill;
         s.fill = 0;
+        if (n > sizeof(s.data)) return Step::Progress;
         if (subscribing_ && Battmgr::subscriptionReply(s.data, n)) {
             subscribing_ = false;
             return Step::Progress;

@@ -122,6 +122,45 @@ static void cycle() {
     assert(!b.link.fresh(b.now) && !b.link.bound());
 }
 
+static void largePmicIntent() {
+    Board b;
+    assert(b.bind() && b.tick() == Step::Progress);
+    b.d[0] = b.d[1];
+    b.addPeer();
+    assert(b.tick() == Step::Idle);
+    b.in[9] = Smp2p::Ready;
+    b.addRx();
+    b.item(b.Rx, 480, 4096);
+    b.part[3] = b.Rx + 4096 - b.Part;
+    b.push({AP | glink::VersionAck, glink::Reuse, DSP | glink::Open, 19, 0, 0, 0, 0, 0, 0});
+    std::memcpy(b.rx + 4, BatteryTransport::Channel, sizeof(BatteryTransport::Channel));
+    // A peer requests an Android-sized credit immediately after opening.
+    b.push({AP | glink::OpenAck, 0, DSP | glink::IntentRequest, 1024});
+    for (unsigned i = 0; i < 4; ++i) assert(b.tick() == Step::Progress);
+    assert(b.link.up() && b.d[1] == 72 && b.tx[12] == (AP | glink::Intent));
+    assert(b.tx[13] == 1 && b.tx[14] == 1024 && b.tx[15] == 1);
+    assert(b.tx[16] == (AP | glink::IntentAck) && b.tx[17] == 1);
+    b.push({DSP | glink::Intent, 1, 24, 73});
+    for (unsigned i = 0; i < 3; ++i) assert(b.tick() == Step::Progress);
+    assert(b.link.queriesStarted() && b.d[1] == 176 && b.tx[42] == 4);
+    b.d[0] = b.d[1];
+    // A valid-looking prefix in an unrelated long packet must never
+    // complete the pending GET. Wait for the last word before RX_DONE.
+    auto *frame = b.rx + b.d[3] / 4;
+    const uint32_t prefix[] = {DSP | glink::Data, 1, 1024, 0, 0x800a, 1, 0x30, 4, 10000, 0};
+    std::memcpy(frame, prefix, sizeof(prefix));
+    const auto tail = b.d[2];
+    b.d[3] += 1032;
+    assert(b.tick() == Step::Partial && b.d[2] == tail && b.d[1] == 176);
+    b.d[3] += 8;
+    assert(b.tick() == Step::Progress && b.d[2] == b.d[3] && b.d[1] == 184);
+    assert(b.event == Result::Ignored && b.tx[44] == (AP | glink::DoneReuse));
+    const uint32_t real[] = {DSP | glink::Data, 1, 24, 0, 0x800a, 1, 0x30, 4, 4300, 0};
+    std::memcpy(b.rx + b.d[3] / 4, real, sizeof(real));
+    b.d[3] += sizeof(real);
+    assert(b.tick() == Step::Progress && b.event == Result::Next && b.link.up());
+}
+
 static void invalid() {
     for (unsigned i = 0; i < 15; ++i) {
         Board b;
@@ -168,6 +207,7 @@ static void invalid() {
 int main() {
     invalid();
     cycle();
+    largePmicIntent();
     // The remote peer may publish 443 and Ready between PIL and XNU.
     // Only a verified empty allocation tail can date that first sample.
     for (unsigned i = 0; i < 10; ++i) {

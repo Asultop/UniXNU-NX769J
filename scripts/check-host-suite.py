@@ -37,6 +37,7 @@ EXTRA_TESTS = (
     'test_nx769j_mpss_plan.py',
     'test_nx769j_mpss_target.py',
     'test_nx769j_mpss_worker.py',
+    'test_nx769j_mpss_edge.py',
     'test_nx769j_wifi_net.py',
     'test_nx769j_wifi_platform.py',
     'test_nx769j_charger_pil.py',
@@ -98,6 +99,7 @@ DOMAIN_TESTS = {
     'network': (
         'test_nx769j_baseband.py',
         'test_nx769j_mpss_worker.py',
+        'test_nx769j_mpss_edge.py',
         'test_nx769j_mpss_plan.py',
         'test_nx769j_mpss_target.py',
         'test_nx769j_bluetooth.py',

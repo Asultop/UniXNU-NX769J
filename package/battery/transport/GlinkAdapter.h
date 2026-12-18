@@ -149,9 +149,8 @@ private:
         return true;
     }
 
-    // Copy only a bounded prefix into ordinary memory. The largest supported
-    // command is one offer of RemoteCount intents. Keep the real ring's
-    // smaller limit and one empty slot for the existing decoder.
+    // Copy at most one full-size DATA frame into ordinary memory. Keep
+    // the real ring's smaller limit and one empty slot for the decoder.
     GlinkRx snapshot(uint32_t available) {
         const uint32_t size = last_.sizes[Survey::Rx];
         const uint32_t capacity = size < sizeof(rx_) ? size : sizeof(rx_);
@@ -204,6 +203,6 @@ private:
     bool ready_ = false, started_ = false;
     Survey last_{};
     BatteryTransport client_;
-    uint8_t rx_[8 + 8 * BatteryTransport::RemoteCount + 8];
+    uint8_t rx_[BatteryTransport::SnapshotBytes];
 };
 } // namespace nx769j_power

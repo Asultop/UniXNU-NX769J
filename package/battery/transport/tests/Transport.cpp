@@ -75,7 +75,7 @@ struct Peer {
         assert(t.poll(time, 128, out) == Step::Progress && out.bytes == 72);
         assert(get(out.tx) == (AP | 5) && get(out.tx + 4) == 8);
         for (unsigned j = 0; j < 8; ++j) {
-            assert(get(out.tx + 8 + j * 8) == 256 && get(out.tx + 12 + j * 8) == j + 1);
+            assert(get(out.tx + 8 + j * 8) == 1024 && get(out.tx + 12 + j * 8) == j + 1);
         }
     }
 
@@ -288,8 +288,8 @@ static void invalidWire() {
         case 7: put(q.wire + 8, 0); step = q.input(16); break;
         case 8: put(q.wire + 8, 0xffffffff); step = q.input(16); break;
         case 9: put(q.wire + 12, 0xffffffff); step = q.input(40); break;
-        case 10: put(q.wire + 8, 257); step = q.input(280); break;
-        case 11: put(q.wire + 12, 233); step = q.input(40); break;
+        case 10: put(q.wire + 8, 1025); step = q.input(280); break;
+        case 11: put(q.wire + 12, 1001); step = q.input(40); break;
         case 12: put(q.wire + 8, 128); put(q.wire + 12, 73); step = q.command(Peer::DSP | 5, 1, 16); break;
         case 13: case 14:
             put(q.wire + 12, 10);
@@ -371,13 +371,34 @@ static void intentRequest() {
     p.answer(0x30, 4, 5);
     assert(p.input(40) == Step::Progress && p.out.event == Result::Ignored);
     assert(get(p.out.tx) == (Peer::AP | 6));
-    assert(p.command(Peer::DSP | 7, 257) == Step::Progress && p.out.bytes == 8);
+    assert(p.command(Peer::DSP | 7, 1025) == Step::Progress && p.out.bytes == 8);
     assert(get(p.out.tx + 4) == 0);
     assert(p.command(Peer::DSP | 7, 256, 8, 23) == Step::Blocked && !p.out.consumed && !p.out.bytes);
     assert(p.input(8, 24) == Step::Progress && p.out.bytes == 24);
-    const uint32_t reply[] = {Peer::AP | 5, 1, 256, 1, Peer::AP | 8, 1};
+    const uint32_t reply[] = {Peer::AP | 5, 1, 1024, 1, Peer::AP | 8, 1};
     for (unsigned i = 0; i < 6; ++i) assert(get(p.out.tx + 4 * i) == reply[i]);
     assert(p.command(Peer::DSP | 7, 1) == Step::Progress && p.out.bytes == 8 && !get(p.out.tx + 4));
+}
+
+static void largeFragments() {
+    Peer p;
+    p.open();
+    p.offer();
+    p.request(0x30, 4);
+    // A 24-byte first chunk looks like a GET reply but belongs to a
+    // 1 KiB PMIC message. Track the chain without retaining the body.
+    p.answer(0x30, 4, 8888);
+    put(p.wire + 12, 1000);
+    assert(p.input(40) == Step::Progress && !p.out.bytes && p.out.event == Result::Ignored);
+    put(p.wire + 8, 250);
+    for (unsigned left : {750u, 500u, 250u, 0u}) {
+        put(p.wire + 12, left);
+        assert(p.command(Peer::DSP | 12, 1, 272) == Step::Progress);
+        assert(p.out.event == Result::Ignored && p.out.bytes == (left ? 0 : 8));
+    }
+    assert(get(p.out.tx) == (Peer::AP | 14) && get(p.out.tx + 4) == 1);
+    p.answer(0x30, 4, 1234);
+    assert(p.input(40) == Step::Progress && p.out.event == Result::Next);
 }
 
 static void frameBoundaries() {
@@ -401,7 +422,7 @@ static void frameBoundaries() {
             }
         }
     }
-    put(p.wire + 8, 257); // Impossible for this channel even with a partial payload.
+    put(p.wire + 8, 1025); // Impossible for this channel even with a partial payload.
     assert(p.input(16) == Step::Corrupt && !p.t.up());
 }
 
@@ -541,8 +562,8 @@ static void adapterLargeRx() {
     assert(e.link.bind(4, e.owner()));
     e.in[9] = 2;
     assert(e.step() == Step::Progress);
-    // A complete maximum offer wraps. The next command is outside the
-    // scratch prefix and must remain queued until the next service call.
+    // A complete maximum offer wraps. The next command must remain queued
+    // until the next service call, even when captured in the same snapshot.
     e.rx[size / 4 - 2] = Peer::DSP | 5;
     e.rx[size / 4 - 1] = 48;
     e.rx[96] = 13;
@@ -617,5 +638,6 @@ int main() {
     filtersAndReset();
     optionalTimeout();
     intentRequest();
+    largeFragments();
     frameBoundaries();
 }
