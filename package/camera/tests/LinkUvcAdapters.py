@@ -185,11 +185,21 @@ def rebuild(tree, obj, temp, jobs):
     original = list(map(Path, (obj / 'link.filelist').read_text().splitlines()))
     require(len(set(original)) == len(original) and all(f.is_file() for f in original), 'Unexpected link list')
     replacements = {}
+    block_objects = set()
     for path in original:
         dep = path.with_suffix('.cpd' if path.suffix == '.cpo' else '.d')
         require(dep.is_file(), f'Missing dependency record for {path}')
-        if path.name in iig_objects or 'packet_var.h' in dep.read_text() or path.name in ('kpi_interface.o', 'log.o'):
+        # Apple 24A446 signs the descriptor at block+24, including the one
+        # passed to OSAction::SetAbortedHandler. Recompile the block runtime,
+        # its inline consumers and all native block literal producers together.
+        dependencies = dep.read_text()
+        raw = path.read_bytes()
+        if ('Block_private.h' in dependencies or b'__NSConcreteStackBlock' in raw or
+                b'__NSConcreteGlobalBlock' in raw or b'___block_descriptor_' in raw):
+            block_objects.add(path)
+        if path in block_objects or path.name in iig_objects or 'packet_var.h' in dependencies or path.name in ('kpi_interface.o', 'log.o'):
             replacements[path] = temp / 'objects' / path.relative_to(obj)
+    require(any(p.name == 'runtime.cpo' for p in block_objects), 'Missing libclosure runtime')
     require({'packet_kern.o', 'dlil.o', 'kpi_interface.o', 'log.o', 'pbufpool_kern.o'} <=
             {p.name for p in replacements}, 'Incomplete packet header dependency graph')
     check_object = runpy.run_path(str(tree / 'scripts/kernel_target.py'))['check_object']
@@ -204,13 +214,15 @@ def rebuild(tree, obj, temp, jobs):
                 f'Unexpected side outputs for {path}')
         result.parent.mkdir(parents=True, exist_ok=True)
         command[command.index('-o') + 1] = str(result)
+        if path in block_objects or path.name in iig_objects:
+            command.extend(['-Xclang', '-fptrauth-block-descriptor-pointers'])
         command.extend(['-ivfsoverlay', str(overlay), '-MD', '-MF', str(result) + '.d'])
         completed = subprocess.run(command, cwd=recipe['directory'], capture_output=True, text=True)
         require(not completed.returncode, f'{path}\n{completed.stderr[-1600:]}')
         check_object(result.read_bytes(), result.name)
         if path.name in iig_objects:
             require('-fptrauth-function-pointer-type-discrimination' in command, 'Untyped IIG compile record')
-        elif path.name not in ('log.o', 'kpi_interface.o'):
+        elif path not in block_objects and path.name not in ('log.o', 'kpi_interface.o'):
             require('packet_var.h' in Path(str(result) + '.d').read_text(), f'Lost packet dependency {path}')
         return str(path.relative_to(obj)), digest(result)
 
