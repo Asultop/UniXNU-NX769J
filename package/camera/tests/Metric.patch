@@ -1,0 +1,125 @@
+--- a/libkern/os/log.c
++++ b/libkern/os/log.c
+@@ -1665 +1665,122 @@
+ #endif /* CONFIG_XNUPOST */
++
++/* D94AP 24A446 RTBuddy coprocessor metrics. The record body can be
++ * unaligned. RTBuddy supplies 8, 48 or 88 bytes before the histogram bins. */
++struct nx_metric_header {
++	uint8_t kind, type, shape, reserved[2], bins, tail[10];
++};
++
++struct nx_metric_span {
++	const void *data;
++	size_t length;
++	uint64_t reserved[2];
++};
++
++struct nx_metric_list {
++	uint8_t count;
++	uint8_t reserved[7];
++	const struct nx_metric_span *const *spans;
++};
++
++_Static_assert(sizeof(struct nx_metric_header) == 16, "RTBuddy metric header");
++_Static_assert(sizeof(struct nx_metric_span) == 32, "RTBuddy descriptor stride");
++_Static_assert(offsetof(struct nx_metric_list, spans) == 8, "RTBuddy descriptor list");
++
++enum { NX_METRIC_MAX = 1000, NX_METRIC_ENVELOPE = 41 };
++
++struct nx_metric_output {
++	uint8_t bytes[NX_METRIC_MAX + NX_METRIC_ENVELOPE];
++	size_t pos;
++};
++
++static inline bool
++nx_metric_append(struct nx_metric_output *out, const void *data, size_t size)
++{
++	if (!size) {
++		return true;
++	}
++	if (!data || out->pos > sizeof(out->bytes) || size > sizeof(out->bytes) - out->pos) {
++		return false;
++	}
++	memcpy(&out->bytes[out->pos], data, size);
++	out->pos += size;
++	return true;
++}
++
++int nx769j_log_rtb_metric(os_log_t, const struct nx_metric_header *, const void *,
++    const struct nx_metric_span *, const struct nx_metric_list *,
++    const uint8_t *, uint64_t, uint32_t, bool);
++
++int
++nx769j_log_rtb_metric(os_log_t handle, const struct nx_metric_header *header, const void *body,
++    const struct nx_metric_span *name, const struct nx_metric_list *extra,
++    const uint8_t *uuid, uint64_t timestamp, uint32_t offset, bool stream)
++{
++	__attribute__((uninitialized)) struct nx_metric_output out;
++	out.pos = 0;
++	counter_inc(&oslog_p_coprocessor_total_msgcount);
++	if (os_log_turned_off() || !os_log_safe() || !handle || !header || !body || !name || !uuid) {
++		goto dropped;
++	}
++
++	const struct nx_metric_header h = *header;
++	if (h.shape > 2 || (h.bins && h.kind != 2)) {
++		goto dropped;
++	}
++	const size_t body_size = 8 + 40 * h.shape + 8 * h.bins;
++	if (body_size > NX_METRIC_MAX - sizeof(h)) {
++		goto dropped;
++	}
++	const uint16_t sid = handle->ol_subsystem.ols_id;
++	firehose_tracepoint_flags_t flags = _firehose_tracepoint_flags_pc_style_uuid_relative |
++	    _firehose_tracepoint_flags_metric_has_context_data;
++	/* Eight reserved bytes, one public %s command over an empty string,
++	 * then a 16-bit context version. The NUL follows the entire context. */
++	const uint64_t empty = 0;
++	const uint64_t command = UINT64_C(0x0001000004220102);
++	const uint16_t version = 2;
++	const bool valid = os_log_subsystem_id_valid(sid);
++	if (valid) {
++		flags |= _firehose_tracepoint_flags_metric_has_subsystem;
++	}
++	if (!nx_metric_append(&out, &offset, sizeof(offset)) ||
++	    !nx_metric_append(&out, uuid, 16) ||
++	    !nx_metric_append(&out, &sid, valid ? sizeof(sid) : 0) ||
++	    !nx_metric_append(&out, &empty, sizeof(empty)) ||
++	    !nx_metric_append(&out, &command, sizeof(command)) ||
++	    !nx_metric_append(&out, &version, sizeof(version))) {
++		goto dropped;
++	}
++	const size_t limit = out.pos + NX_METRIC_MAX;
++	if (!nx_metric_append(&out, &h, sizeof(h)) || !nx_metric_append(&out, body, body_size)) {
++		goto dropped;
++	}
++
++	const unsigned count = extra ? extra->count : 0;
++	const struct nx_metric_span *spans = count && extra->spans ? *extra->spans : NULL;
++	if (count && !spans) {
++		goto dropped;
++	}
++	for (unsigned i = 0; i <= count; ++i) {
++		const struct nx_metric_span *span = i ? &spans[i - 1] : name;
++		const size_t size = span->length;
++		if (size > limit - out.pos || !nx_metric_append(&out, span->data, size)) {
++			goto dropped;
++		}
++	}
++	if (!nx_metric_append(&out, &empty, 1)) {
++		goto dropped;
++	}
++	firehose_tracepoint_id_u id = {
++		.ftid_value = FIREHOSE_TRACE_ID_MAKE(firehose_tracepoint_namespace_metric,
++	            h.type, flags, offset)
++	};
++	log_payload_s payload;
++	log_payload_init(&payload, firehose_stream_metric, id, timestamp, out.pos, out.pos);
++	if (log_queue_log(&payload, out.bytes, stream)) {
++		return 0;
++	}
++dropped:
++	counter_inc(&oslog_p_coprocessor_dropped_msgcount);
++	return 1;
++}

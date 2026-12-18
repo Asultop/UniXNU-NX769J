@@ -96,6 +96,46 @@ references. See `recovery/recovery-audit.json` for the two RTBuddy and
 four IOSkywalkFamily addresses. The verification-only command rechecks
 the mappings and log wrapper distinction. It cannot qualify the kernel.
 
+## R28 adapter link
+
+Use WSL Python with Unicorn 2.1.4, LLVM and the same R27 tree. Keep
+the original strict failure reports for the two preceding checks. The
+following commands use them as inputs and build in a private directory.
+
+~~~sh
+testdir=package/camera/tests
+work="$NX769J_CAMERA_WORKSPACE"
+python3 -B "$testdir/CheckSkywalk.py" --tree "$TREE" --out "$work/final/CheckSkywalk"
+python3 -B "$testdir/LogCoprocessor.py" --tree "$TREE" --out "$work/final/LogCoprocessor"
+python3 -B "$testdir/Metric.py" --tree "$TREE" --out "$work/final/Metric"
+python3 -B "$testdir/LinkUvcAdapters.py" --tree "$TREE" --out "$work/adapters3" -j 10
+python3 -B "$testdir/LinkUvcAdapters.py" --tree "$TREE" --out "$work/adapters3" --verify-only
+~~~
+
+The adapter link uses a Clang overlay. It leaves the active XNU checkout,
+patch series and root set unchanged. D94AP packet metadata at offsets
+0xd0 and 0xd4 overlaps buflet counts in the open kernel. Skywalk.patch
+adds the private fields and clears them when packets are reused. The linker
+recompiles every object whose dependency record names packet_var.h, plus
+the interface and logging sources. Replacing just packet_kern.o would mix
+two layouts. The interface adapter checks native fields and sets bit 29
+independently of bit 28.
+
+The RTBuddy adapters preserve the original seven-argument log ABI.
+The eight-argument log and metric paths use the subsystem and the native
+firehose queue. The differential tests model queue delivery and global
+policy state. The metric source adds two Clang unsafe buffer access
+diagnostics for the checked append and descriptor index.
+
+The link compares assertion descriptors to a control with identical
+objects before relocation. It checks the 215 USB branches, three class
+addresses and all 61 new chained targets, including authentication fields.
+R28 keeps all 55 closure entries with no missing or stubbed functions.
+Use the resulting adapters.macho as the explicit payload kernel in a
+separate output root and pass adapters.json as the kernel report.
+The candidate includes the driver but has no camera startup hook.
+Probe power and SMMU ownership must be established before activation.
+
 ## Runtime boundary
 
 The host tests execute the power and CCI program against simulated callbacks.

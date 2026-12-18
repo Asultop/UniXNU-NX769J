@@ -1,0 +1,99 @@
+--- a/bsd/skywalk/packet/packet_var.h
++++ b/bsd/skywalk/packet/packet_var.h
+@@ -448,6 +448,10 @@
+ 	 * pkt_{bufs,max} aren't part of the common area, on purpose,
+ 	 * since we selectively update them on internalize/externalize.
+ 	 */
++	/* D94AP stores private FPD state between pkt_priv and the buflet counts. */
++	uint32_t        pkt_fpd_sequence;
++	uint16_t        pkt_fpd_flags;
++	uint16_t        pkt_fpd_reserved;
+ 	const uint16_t  pkt_bufs_max;       /* maximum size of buflet chain */
+ 	const uint16_t  pkt_bufs_cnt;       /* buflet chain size */
+ 	uint32_t        pkt_chain_count;    /* number of packets in chain */
+@@ -524,7 +528,11 @@
+ 	(_p)->pkt_tx_compl = (_txcomp);                                 \
+ } while (0)
+
+-#define _KPKT_INIT_FPD_VARS(_p)
++#define _KPKT_INIT_FPD_VARS(_p) do {                                    \
++	(_p)->pkt_fpd_sequence = 0;                                     \
++	(_p)->pkt_fpd_flags = 0;                                        \
++	(_p)->pkt_fpd_reserved = 0;                                     \
++} while (0)
+
+ #define _KPKT_INIT_PRIV_VARS(_p) do {                                   \
+ 	struct __flow *__fl = (_p)->pkt_flow;                           \
+--- a/bsd/skywalk/packet/packet_kern.c
++++ b/bsd/skywalk/packet/packet_kern.c
+@@ -942,21 +942,40 @@
+ 	return 0;
+ }
+
+-errno_t
+-kern_packet_set_fpd_sequence_number(__unused const kern_packet_t ph, __unused uint32_t seq_num)
+-{
++/* D94AP 24A446 IOSkywalkFamily packet ABI. The user packet stays unchanged. */
++static_assert(offsetof(struct __kern_packet, pkt_priv) == 0xc8);
++static_assert(offsetof(struct __kern_packet, pkt_fpd_sequence) == 0xd0);
++static_assert(offsetof(struct __kern_packet, pkt_fpd_flags) == 0xd4);
++static_assert(offsetof(struct __kern_packet, pkt_bufs_max) == 0xd8);
++static_assert(offsetof(struct __kern_packet, pkt_nx_port) == 0xe4);
++static_assert(offsetof(struct __kern_packet, pkt_trace_tag) == 0xe8);
++static_assert(sizeof(struct __kern_packet) == 0xf0);
++
++errno_t
++kern_packet_set_fpd_sequence_number(const kern_packet_t ph, uint32_t seq_num)
++{
++	struct __kern_packet *pkt = SK_PTR_ADDR_KPKT(ph);
++	pkt->pkt_fpd_sequence = seq_num;
++	pkt->pkt_fpd_flags |= 0x8000;
+ 	return 0;
+ }
+
+ errno_t
+-kern_packet_set_fpd_context_id(__unused const kern_packet_t ph, __unused uint16_t ctx_id)
+-{
++kern_packet_set_fpd_context_id(const kern_packet_t ph, uint16_t ctx_id)
++{
++	struct __kern_packet *pkt = SK_PTR_ADDR_KPKT(ph);
++	pkt->pkt_fpd_flags |= 0x8000 | (ctx_id & 0x3f);
+ 	return 0;
+ }
+
+ errno_t
+-kern_packet_set_fpd_command(__unused const kern_packet_t ph, __unused uint8_t cmd)
+-{
++kern_packet_set_fpd_command(const kern_packet_t ph, uint8_t cmd)
++{
++	if (cmd > 7) {
++		return EINVAL;
++	}
++	struct __kern_packet *pkt = SK_PTR_ADDR_KPKT(ph);
++	pkt->pkt_fpd_flags |= 0x8000 | (cmd << 6);
+ 	return 0;
+ }
+
+--- a/bsd/net/kpi_interface.c
++++ b/bsd/net/kpi_interface.c
+@@ -3837,6 +3837,20 @@
+ 	if_set_xflags(ifp, IFXF_REQUIRE_CELL_THREAD_GROUP);
+ }
+
++/* D94AP IOSkywalkFamily requests bit 29 independently of cellular bit 28.
++ * Access the native fields. The stock if_inp offset differs on this build.
++ */
++void nx769j_ifnet_set_xflag29(ifnet_t);
++
++void
++nx769j_ifnet_set_xflag29(ifnet_t ifp)
++{
++	VERIFY(ifp != NULL);
++	VERIFY(ifp->if_inp == NULL);
++	VERIFY(ifp->if_refflags & IFRF_EMBRYONIC);
++	if_set_xflags(ifp, 0x20000000U);
++}
++
+ errno_t
+ ifnet_get_rx_steering_rules(ifnet_t interface,
+     struct ifnet_rx_steering_rule *__counted_by(buffer_count) rules_buffer, uint32_t buffer_count, uint32_t *count_out)

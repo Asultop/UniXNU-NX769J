@@ -1,0 +1,81 @@
+--- a/libkern/os/log.c
++++ b/libkern/os/log.c
+@@ -883,8 +883,8 @@
+ 	_os_log_with_args_internal(oslog, type, fmt, args, ts, addr, NULL, FALSE, FALSE);
+ }
+
+-bool
+-os_log_coprocessor(void *buff, uint64_t buff_len, os_log_type_t type,
++static bool
++nx769j_log_coprocessor_sid(uint16_t sid, void *buff, uint64_t buff_len, os_log_type_t type,
+     const char *uuid, uint64_t timestamp, uint32_t offset, bool stream_log)
+ {
+ 	counter_inc(&oslog_p_coprocessor_total_msgcount);
+@@ -894,7 +894,10 @@
+ 		return false;
+ 	}
+
+-	if (buff_len + 16 + sizeof(uint32_t) > OS_LOG_BUFFER_MAX_SIZE) {
++	const bool has_subsystem = os_log_subsystem_id_valid(sid);
++	const size_t prefix = sizeof(offset) + 16 + (has_subsystem ? sizeof(sid) : 0);
++	if (uuid == NULL || (buff == NULL && buff_len != 0) ||
++	    buff_len > OS_LOG_BUFFER_MAX_SIZE - prefix) {
+ 		counter_inc(&oslog_p_coprocessor_dropped_msgcount);
+ 		return false;
+ 	}
+@@ -908,8 +911,14 @@
+ 	memcpy(pubdata + wr_pos, uuid, 16);
+ 	wr_pos += 16;
+
+-	memcpy(pubdata + wr_pos, buff, buff_len);
+-	wr_pos += buff_len;
++	if (has_subsystem) {
++		memcpy(&pubdata[sizeof(offset) + 16], &sid, sizeof(sid));
++		wr_pos += sizeof(sid);
++	}
++	if (buff_len != 0) {
++		memcpy(pubdata + wr_pos, buff, buff_len);
++		wr_pos += buff_len;
++	}
+
+ 	/*
+ 	 * Unlike KEXTs, where PC is used to find UUID, in coprocessor logs the UUID
+@@ -917,6 +926,9 @@
+ 	 */
+ 	firehose_tracepoint_namespace_t ns = firehose_tracepoint_namespace_log;
+ 	firehose_tracepoint_flags_t flags = _firehose_tracepoint_flags_pc_style_uuid_relative;
++	if (has_subsystem) {
++		flags |= _firehose_tracepoint_flags_log_has_subsystem;
++	}
+ 	firehose_tracepoint_id_u trace_id = {
+ 		.ftid_value = FIREHOSE_TRACE_ID_MAKE(ns, type, flags, offset)
+ 	};
+@@ -930,6 +942,28 @@
+ 	}
+
+ 	return true;
++}
++
++bool
++os_log_coprocessor(void *buff, uint64_t buff_len, os_log_type_t type,
++    const char *uuid, uint64_t timestamp, uint32_t offset, bool stream_log)
++{
++	return nx769j_log_coprocessor_sid(0, buff, buff_len, type, uuid, timestamp, offset, stream_log);
++}
++
++/* D94AP 24A446 RTBuddy passes a log object in x0 ahead of the usual arguments. */
++bool nx769j_os_log_coprocessor_with_log(os_log_t, void *, uint64_t, os_log_type_t,
++    const char *, uint64_t, uint32_t, bool);
++
++bool
++nx769j_os_log_coprocessor_with_log(os_log_t handle, void *buff, uint64_t buff_len,
++    os_log_type_t type, const char *uuid, uint64_t timestamp, uint32_t offset, bool stream_log)
++{
++	if (handle == NULL) {
++		return false;
++	}
++	return nx769j_log_coprocessor_sid(handle->ol_subsystem.ols_id, buff, buff_len,
++	           type, uuid, timestamp, offset, stream_log);
+ }
+
+ static inline firehose_tracepoint_t
