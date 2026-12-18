@@ -3,6 +3,8 @@
 
 #include "Nx769jChargerPil.h"
 
+BOOLEAN NxAdspNormalBoot (VOID);
+
 // The UFS owner must establish the two physical handles on the same controller.
 typedef struct {
   EFI_HANDLE Modem;

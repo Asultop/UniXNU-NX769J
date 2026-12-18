@@ -1,5 +1,58 @@
 # NX769J FULL_ADSP handoff
 
+## R29 late providers
+
+This is a hardware candidate. The ARM64 provider drivers and DSP have
+not run on NX769J under this firmware. Keep Android available for charging.
+The normal FD adds one inert Freeform file with the exact stock UI and
+RAW sections. All 18 provider PEs remain data on the startup FAT until
+the committed XNU path. The FD includes no vendor UFSDxe, PartitionDxe
+or GLinkDxe. Transient media have no physical UFS handles.
+
+First build the R27 archive below. Run these commands in WSL with the
+original HyperOS4 UEFI and the pinned donor already available.
+
+~~~sh
+stock=/mnt/d/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/uefi.img
+mu="$(cat out/r24-uefi/wsl-path.txt)/Mu_Basecore"
+mkdir -p out/r29-providers
+python3 -B firmware/charger/owner/ram_providers.py --uefi "$stock" --out out/r29-providers/prov.lzm
+python3 -B firmware/charger/build-ram-loader.py --core "$HOME/unixnu/UniXNU" \
+    --mu "$mu" --base out/r24-uefi/normal.fd --stock "$stock" \
+    --donor out/vectors-59dac3a/SILICIUM_UEFI.fd --out out/r29/loader4
+for t in test_providers test_runtime test_ram_submit; do
+    python3 -B "firmware/charger/owner/tests/$t.py" || exit 1
+done
+~~~
+
+Use a new output directory on a rebuild. Supply both archives to the
+normal image builder with --adsp-ram and --adsp-providers. R29b uses
+the same kernel and payload as R29 and checks the actual DarwinBoot GUID
+and unique image handles before accepting the provider list.
+
+1. A normal NX769J boot must expose the recovery request protocol, not
+   the live recovery ramdisk. Verify the ABL checksums, slot A, boot
+   controller, protected memory, exact startup and transient BlockIo
+   handles, FV configuration and loaded-image inventory.
+2. Record the cold AP/ADSP allocation boundary under TCSR mutex 3. Arm
+   the EFI watchdog, reserve the one-shot kernel mailbox and start the
+   pinned providers in the order verified against stock APRIORI and DEPEX.
+   A failure after commitment stops dispatch and leaves watchdog recovery
+   armed. Do not retry the launch or return control to a second owner.
+3. Recheck the volume, reservations, driver identities and empty AP edge
+   before FULL_ADSP. After the call, retire the temporary disk and refresh
+   the memory map. An EFI_INVALID_PARAMETER exit retry cannot invoke PIL
+   again.
+4. After a successful final exit, check the AP edge again without boot
+   services. A failed final observation leaves the mailbox in PREPARING.
+   XNU can still start its console and watchdog but cannot claim GLINK.
+
+QEMU checks both archives, the 392-byte mailbox and rejection of each
+corrupted archive. It explicitly takes the non-target path. The provider
+tests simulate Boot Services and the vendor callbacks. Hardware evidence
+still needs actual protocol installation, protected PIL memory, DSP Ready,
+a PMIC channel, measured current and a rising counter on external power.
+
 ## R27 RAM media
 
 The 24A446 normal loader can open a private 24 MiB FAT16 volume after the
@@ -52,7 +105,8 @@ specify dispatch order. Neither artifact is present in the R27 boot image.
 ## Physical UFS library
 
 This standalone 24A446 library has no entry point or dispatcher. The RAM
-loader shares only its file checks. The integrating application must declare the
+loader shares media validation code but uses its own ownership checks.
+The integrating application must declare the
 library class in its package, map the INF and provide a working BaseCryptLib
 SHA-256 implementation. Never use the null crypto library.
 

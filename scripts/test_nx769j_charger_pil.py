@@ -20,6 +20,15 @@ WSL_PATH = ROOT / "out/r24-uefi/wsl-path.txt"
 @unittest.skipUnless(MODEM.is_file() and (os.getenv("NX769J_MU") or WSL_PATH.exists()),
                      "requires HyperOS4 modem.img and WSL Mu_Basecore")
 class ChargerPil(unittest.TestCase):
+    def test_late_provider_runtime(self):
+        if not (ROOT / 'out/r27/charger/adsp.lzm').is_file():
+            self.skipTest('build the paired ADSP RAM volume first')
+        mu = os.getenv("NX769J_MU") or WSL_PATH.read_text().strip() + "/Mu_Basecore"
+        for test in ('test_providers', 'test_runtime', 'test_ram_submit'):
+            with self.subTest(stage=test):
+                subprocess.run(['wsl.exe', '-e', 'env', f'NX769J_MU={mu}', 'python3', '-B',
+                                f'firmware/charger/owner/tests/{test}.py'], cwd=ROOT, check=True)
+
     def test_ram_volume(self):
         from pyfatfs.PyFatFS import PyFatFS
         import nx769j_adsp_ram as ram

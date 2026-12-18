@@ -6,6 +6,18 @@ consumer into XNU. Its normal FD has no launch provider and cannot yet
 supply a live reading. The [stock UFS exit callback](../../firmware/charger/owner/README.md)
 can submit new commands during exit. Keep the experimental FD offline.
 
+## R29 RAM launch
+
+The [late provider path](../../firmware/charger/README.md) passes a
+current-boot record of the cold AP/ADSP allocation boundary. The marker
+0xffffffff is outside the SMEM region. Its five words describe the
+partition, the end of the two inherited GLINK items, host IDs and cache
+line. No slave value is synthesized. If the DSP publishes a new item 443
+with Ready before XNU starts, the reader checks that the item lies beyond
+the measured boundary and that the original descriptor and TX buffer
+still match. A stale Ready without that evidence is rejected. Restart,
+loss of Ready and malformed cursors retire the connection as before.
+
 ## Authenticated firmware handoff
 
 The separate charger library accepts a normal boot with verified media,

@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#ifndef NX_ADSP_PROVIDERS_H
+#define NX_ADSP_PROVIDERS_H
+#include <Uefi.h>
+#include <Protocol/SimpleFileSystem.h>
+
+// Load and Discard operate on inert data at TPL_APPLICATION.
+EFI_STATUS NxAdspProvidersLoad (EFI_FILE_PROTOCOL *Root);
+EFI_STATUS NxAdspProvidersDiscard (VOID);
+
+// Only the committed normal XNU handoff may call Start. The caller checks
+// ownership, configuration, memory and watchdog first. Even a failed start
+// can change hardware. Never return to BDS or retry after this call.
+EFI_STATUS NxAdspProvidersStart (VOID);
+
+// Tracks completed StartImage calls even if another provider later fails.
+BOOLEAN NxAdspProvidersOwns (EFI_HANDLE Image);
+#endif

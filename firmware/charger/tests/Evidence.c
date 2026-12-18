@@ -158,7 +158,7 @@ int main (int argc, char **argv)
   assert (!CHECK_CONFIG (DEVICE));
   NX769J_CHARGER_MEDIA m = {&partition,&four,&one};
   NX769J_CHARGER_BOOT b = {.XnuAfterBds=1,.ExclusiveUfsHandoff=1,.AuditedPilDrivers=1};
-  assert (NormalBoot ());
+  assert (NxAdspNormalBoot ());
   assert (Nx769jCollectChargerEvidence (&m,&b) == EFI_SUCCESS && b.Modem == &partition);
 #define REJECT(field, value) do { \
     __typeof__(field) saved = field; field = value; \

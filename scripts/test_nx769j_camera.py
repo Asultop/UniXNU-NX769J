@@ -60,6 +60,19 @@ class RuntimeTests(unittest.TestCase):
     def test_uvc_ports_and_load_failures(self):
         self.run_cpp("UvcPorts.cpp")
 
+    def test_power_ownership(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            obj, exe = work / "rpmh.o", work / "camera-power.exe"
+            subprocess.run([os.getenv("CC", "gcc"), "-std=c11", "-c",
+                            ROOT / "package/QcomRpmh.c", "-o", obj], check=True)
+            subprocess.run([os.getenv("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            SOURCE.parent / "tests/CameraPower.cpp", obj, "-o", exe], check=True)
+            subprocess.run([exe], check=True, timeout=10)
+
+    def test_cci_registers(self):
+        subprocess.run([sys.executable, "-B", SOURCE.parent / "tests/CheckCameraCci.py"], check=True)
+
     @unittest.skipUnless(LIVE_DTB.is_file(), "captured NX769J Android FDT unavailable")
     def test_live_fdt_routes(self):
         sys.path.insert(0, str(MODULE.parent))

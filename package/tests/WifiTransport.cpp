@@ -33,7 +33,7 @@ int main() {
     const uint8_t firmware[] = {1, 2, 3, 4};
     const Resources r = {readConfig, writeConfig, bar, 0x60400000, sizeof(bar),
                          dma, 0xa0000000, sizeof(dma), 0x100, 0x1401, 0x1401,
-                         0xb0000040, 32, 1000, {firmware, 1}, {firmware, 2},
+                         0xaffff040, 32, 1000, {firmware, 1}, {firmware, 2},
                          {firmware, 3}, {firmware, 4}};
     nw_board board{};
     lx_platform platform{};
@@ -48,12 +48,16 @@ int main() {
     bad = r; bad.arenaIova = 0xaffff000; reject(bad);
     bad = r; bad.arenaBytes = 0xfffff000; reject(bad);
     bad = r; bad.doorbellIova = 0xa0001040; reject(bad);
+    bad = r; bad.doorbellIova = 0xb0000040; reject(bad);
     bad = r; bad.doorbellIova = 0xb0010000; reject(bad);
     bad = r; bad.firstEvent = 1; reject(bad);
     bad = r; bad.barAddress = 0x60200000; reject(bad);
     bad = r; bad.barAddress = 0x64000000; reject(bad);
     bad = r; bad.board.data = nullptr; reject(bad);
     bad = r; bad.amss.bytes = 0; reject(bad);
+    bad = r; bad.amss.data = dma; reject(bad);
+    bad = r; bad.regdb.data = bar + sizeof(bar) - 1; reject(bad);
+    bad = r; bad.bar = dma; reject(bad);
     assert(!reads);
     auto reset = [] {
         std::memset(cfg, 0, sizeof(cfg));
@@ -89,6 +93,7 @@ int main() {
     assert(!board.cfg_write(int(0x80000008u), 2, value & ~0x7000u));
     assert(!board.cfg_read(0x78, 4, &value) && value == 0xabcd8010);
     assert(!board.msi_target(&lo, &hi, &data) && lo == r.doorbellIova && !hi && data == 32);
+    assert(board.cfg_write(board.msi_cap, 4, 0x00db7005) && writes == 1);
 #ifdef NX_WIFI_PCI
     assert(nx_wifi_test_vectors(&board, lo, data));
 #else
@@ -119,4 +124,46 @@ int main() {
     }
     assert(platform.fw_get("board-2.bin", &bytes, &size) && !bytes && !size);
     assert(platform.fw_get("amss.bin.bak", &bytes, &size) && !bytes && !size);
+
+    // Android 0000:01:00.0 has PM at 0x40, MSI at 0x50 and PCIe at
+    // 0x70. Replay the capability chain after a cold reset and BAR assignment.
+    active = {};
+    reset();
+    writeConfig(0x34, 1, 0x40);
+    writeConfig(0x40, 4, 0xc8035001);
+    writeConfig(0x50, 4, 0x010a7005);
+    writeConfig(0x58, 4, 0x5aa5ffff);
+    writeConfig(0x5c, 4, 0x04461000);
+    writes = 0;
+    Resources live = r;
+    live.arenaIova = 0xa0001000;
+    live.doorbellIova = 0xa0000040;
+    live.firstEvent = 0;
+    assert(bind(live, board, platform) && !active.wideMsi() && active.vectorMasks());
+    assert(board.cfg_write(0x5c, 4, 0) && !writes);
+    assert(!board.cfg_write(0x54, 4, live.doorbellIova));
+    assert(!board.cfg_write(0x58, 4, 0));
+    assert(board.cfg_write(0x50, 4, 0x015b7005));
+    assert(!board.cfg_read(0x5c, 4, &value) && value == 0x04461000);
+    assert(!board.cfg_read(0x58, 4, &value) && value == 0x5aa50000);
+    writeConfig(0x5c, 4, 0);
+    writeConfig(0x60, 4, 1);
+    assert(board.cfg_write(0x50, 4, 0x015b7005));
+    writeConfig(0x60, 4, 0);
+#ifdef NX_WIFI_PCI
+    assert(nx_wifi_test_vectors(&board, live.doorbellIova, live.firstEvent));
+#else
+    assert(!board.cfg_write(0x50, 4, 0x015b7005));
+#endif
+    assert(!board.cfg_read(0x50, 4, &value) && value == 0x015b7005);
+    assert(board.cfg_write(0x58, 4, 0));
+    assert(active.targetReady(false));
+    active = {};
+    reset();
+    writeConfig(0x50, 4, 0x010a6005); // PM/PCIe alias inside MSI pending register.
+    writeConfig(0x60, 4, 0x00020010);
+    writes = 0;
+    board = {};
+    platform = {};
+    reject(r);
 }

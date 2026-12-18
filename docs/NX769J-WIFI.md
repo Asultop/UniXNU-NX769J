@@ -21,7 +21,10 @@ fixture with the generated include and the local Ath12kWifi ABI. All test
 config transactions use a byte array. No test accesses a device.
 
 On Linux with clang and the generated Linux headers from Ath12kWifi's
-`tools/pin-headers.sh`, link the component's original `src/nw_pci.c` as well.
+`tools/pin-headers.sh`, link the staged PCI source as well. The board
+generator hashes the original and applies the MSI patch in a private copy.
+Use the resulting nw_pci.c in the board build. The original component
+checkout retains its pinned identity.
 The fixture calls `pci_alloc_irq_vectors`, checks each of the 32 message
 addresses, data words and IRQs, then releases the vectors.
 
@@ -44,18 +47,46 @@ digests. Put the files beside the manifest. The tool records lengths and
 digests in `board-inputs.json`. Keep private inputs outside Git. Matching a
 local digest alone cannot establish RF calibration or regulatory provenance.
 The four-file layout follows caihong's split board and regulatory files.
-NX769J still needs confirmed firmware and board data. No tablet calibration
-or firmware hashes are built in.
+The release staging command checks HyperOS4 modem.img, amss20.bin, the
+default bdwlan.elf, regdb.bin, and the public WCN7850 hw2.0 m3.bin and
+Notice.txt selected by caihong. Android device hashes matched the three
+vendor inputs. The default board file remains a trial choice pending
+confirmation of the board ID and the file Android actually selected.
+The phone's phy_ucode20.elf differs from the public m3.bin.
+
+~~~powershell
+python -B scripts/prepare-nx769j-wifi-inputs.py out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb --kiwi-modem D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/modem.img --linux-firmware out/r29-wifi/firmware --output out/r29-wifi/release
+~~~
 
 Add the generated directory and `drivers/Ath12kWifi/include` to the include
 path. On a single wireless worker, call `nx_wifi::transport::bind` with the
 owner's config callbacks, mapped BAR0, DMA arena, ITS allocation and immutable
 firmware buffers. Keep the buffers and mappings alive for the boot. The
 preflight expects memory decoding on and bus mastering off, a 2 MiB 64-bit
-BAR0, PCI Express and 32-vector 64-bit MSI. These are integration assumptions
-to check against the endpoint. Binding performs only configuration reads.
+BAR0, PCI Express and 32 MSI vectors. Binding performs only configuration reads.
 It installs PCI config, MSI target, DMA address translation and firmware
 lookup callbacks. The caller supplies the remaining platform functions.
+
+## R29 Android observations
+
+The active 17cb:1107 endpoint on bus 01 function 0 reported a 2 MiB
+64-bit BAR and a separate 32-bit MSI capability with per-vector masking.
+The chain was PM at 0x40, MSI at 0x50 and PCIe at 0x70. Control was
+0x015b with MSI enabled. The low doorbell was 0xa0000040, event data
+was zero at 0x58 and the live mask at 0x5c was 0x04461000. Treat those
+as Android observations. Allocate fresh ITS events and an exclusive
+doorbell page for XNU. The board reads back the target before enabling,
+never writes the mask or pending registers through the data API and
+refuses a dirty interrupt handoff.
+
+Android assigned BAR0 at 0x60200000. The FDT reserves the first MiB at
+that address for PCI I/O. The cold link model uses the aligned 0x60400000
+window within the advertised memory range. This requires a separate
+assignment by the XNU link owner.
+
+WifiPcieLink.cpp and WifiRuntime.cpp are compiled in isolation. The live
+image does not start the radio. The model covers 20 link cases, 17 worker
+cases, the local privileged control endpoint and both MSI widths.
 
 Before enabling any traffic, qualify shared power and clock ownership, link
 training, BAR sizing, the DMA allocator and synchronization, ITS delivery,

@@ -66,7 +66,23 @@ def check_output(tree, dest, audit, bindings):
     kernel = Image(emitted.data, emitted.entries['com.apple.kernel'][1])
     before, after = original.fixups(), emitted.fixups()
     names = {k: v for group in RESOLUTION.values() for k, v in group.items()}
-    verify_map(pairing, {**audit['recovered'], **names}, external_definitions(native))
+    symbols = external_definitions(native)
+    verify_map(pairing, {**audit['recovered'], **names}, symbols)
+
+    def placed_address(va):
+        segment, = (s for s in native.segments if s['va'] <= va < s['va'] + s['size'])
+        placed, = (s for s in kernel.segments if s['name'] == segment['name'])
+        offset = va - segment['va']
+        require(offset < placed['size'], f'Section truncated at {va:#x}')
+        return placed['va'] + offset
+
+    if '_nx769j_camera_late' in symbols:
+        slot = symbols['_nx769j_camera_late']
+        handler = symbols['_opd2404_camera_start']
+        require(native.fixups().get(slot) == (handler, 1, 0, 0, 0) and
+                after.get(placed_address(slot)) == (placed_address(handler), 1, 0, 0, 0),
+                'Missing, redirected or unauthenticated late camera callback')
+        print('Camera callback', hex(placed_address(slot)), '->', hex(placed_address(handler)))
     slots = {int(site, 16): (item['original'], owner) for item in json.loads(FIXTURE.read_bytes())
              for site, owner in item['sites'].items()}
     slots.update({SITES[key]: (key, owner) for owner, group in RESOLUTION.items() for key in group})
@@ -77,10 +93,7 @@ def check_output(tree, dest, audit, bindings):
                 before[site][0] == int(key, 16), f'Wrong original slot {site:#x}')
         item = pairing['functions'].get(key) or pairing['data'][key]
         va = int(item['native'], 16)
-        segment, = (s for s in native.segments if s['va'] <= va < s['va'] + s['size'])
-        placed, = (s for s in kernel.segments if s['name'] == segment['name'])
-        offset = va - segment['va']
-        require(offset < placed['size'] and after[site] == (placed['va'] + offset, *before[site][1:]),
+        require(after[site] == (placed_address(va), *before[site][1:]),
                 f'Wrong emitted address or authentication fields at {site:#x}')
     print('Verified 61 emitted imports, 215 USB branches and kernel', report['candidate_sha256'])
 

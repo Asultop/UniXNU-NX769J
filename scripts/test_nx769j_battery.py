@@ -25,7 +25,7 @@ class BatteryTests(unittest.TestCase):
             subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
                             '-I', str(tests / 'host'), str(tests / 'PilServiceHarness.cpp'),
                             '-o', str(exe)], check=True)
-            for case in range(8):
+            for case in range(9):
                 with self.subTest(boot=case):
                     subprocess.run([str(exe), str(case)], check=True, timeout=5)
 

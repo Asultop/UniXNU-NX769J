@@ -36,6 +36,19 @@ int main(int argc, char **argv) {
     NX769J_CHARGER_PROOF launched{11, 7, NX769J_CHARGER_MAGIC, 'a', {}}, proof{};
     assert(NxChargerVacant(&box) && !NxChargerRead(&box, &proof));
     assert(NxChargerBegin(&box, 11) && !NxChargerRead(&box, &proof));
+    if (mode == 8) {
+        assert(NxCaptureColdEdge(m.mem, sizeof(m.mem), &launched.Baseline));
+        m.in = m.ap;
+        m.item(m.Ap, 443, 344, 4);
+        m.part[3] = m.Free + 360;
+        m.in[0] = 0x504d5324;
+        m.in[1] = 0x101;
+        m.in[2] = 2;
+        m.in[3] = 0x10010;
+        std::memcpy(m.in + 5, "slave-kernel", 13);
+        m.in[9] = Smp2p::Ready;
+        assert(NxEdgeSnapshot(m.mem, sizeof(m.mem), 0));
+    }
     assert(!NxChargerPublish(&box, &launched, 0));
     assert(NxChargerPublish(&box, &launched, NX_CHARGE_EXCLUSIVE));
     assert(NxChargerRead(&box, &proof) && !NxChargerBegin(&box, 12));
@@ -65,7 +78,7 @@ int main(int argc, char **argv) {
         assert(service.phase == Retired && !service.link.bound());
         return 0;
     }
-    m.addPeer();
+    if (mode != 8) m.addPeer();
     m.d[0] = 8;
     assert(!poll(200));
     m.in[9] = Smp2p::Ready;

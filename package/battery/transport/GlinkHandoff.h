@@ -4,6 +4,7 @@
 // authenticates that record and excludes other AP clients for each call.
 #pragma once
 #include "GlinkHandoffBaseline.h"
+#include "../../../firmware/charger/NxAdspEdge.h"
 #include "Smp2pEndpoint.h"
 #include "Transport.h"
 
@@ -33,7 +34,10 @@ public:
             reinterpret_cast<uintptr_t>(owner.smem) > UINTPTR_MAX - (SmemSize - 1) ||
             !owner.allows || !owner.tryLock || !owner.unlock || !owner.doorbell) return false;
         const auto &low = proof.Baseline;
-        if (low.Offset) {
+        if (low.Offset == NX_EDGE_ABSENT) {
+            if (!NxEdgeReceipt(&low)) return false;
+            measuredCold_ = true;
+        } else if (low.Offset) {
             if (!peer(low.Offset, low.Words) || !baseline_ || ready_) return false;
         } else {
             for (auto w : low.Words) if (w) return false;
@@ -125,11 +129,12 @@ private:
         if ((peerOffset_ && (offset != peerOffset_ || peerVersion_ != words[1] ||
                              words[3] < peerCounts_)) || words[4] ||
             (words[1] != 1 && words[1] != 0x101) || (words[3] & 0xffff) != 16) return false;
-        auto e = client_.smp2p(reinterpret_cast<const uint8_t *>(words), Smp2p::ItemBytes);
+        const bool added = measuredCold_ && !baseline_ && offset >= NX_EDGE_OFFSET + NX_EDGE_USED + 16;
+        auto e = client_.smp2p(reinterpret_cast<const uint8_t *>(words), Smp2p::ItemBytes, added);
         if (!e.valid || e.restart || e.ackFlags || (e.value & (Smp2p::Fatal | Smp2p::StopAck)) ||
             (baseline_ && e.slot != slot_) || (ready_ && !e.ready)) return false;
         if (!baseline_ && e.hasSlave) {
-            if (e.value & (Smp2p::Ready | Smp2p::Handover)) return false;
+            if ((e.value & (Smp2p::Ready | Smp2p::Handover)) && !(added && e.ready)) return false;
             slot_ = e.slot;
             baseline_ = true;
         }
@@ -182,6 +187,11 @@ private:
             s.part.uncached != layout.part.uncached || s.part.cached != layout.part.cached ||
             !uniqueFifos(r, s) || houji_smem_same_header(&r, &s.part)) return false;
 
+        if (measuredCold_ && (layout.part.offset != NX_EDGE_OFFSET || layout.part.size != NX_EDGE_SIZE ||
+            layout.part.hosts != (2u << 16) || layout.part.cacheline != 32 ||
+            layout.part.uncached < NX_EDGE_USED || s.offsets[Survey::Desc] != NX_EDGE_OFFSET + 48 ||
+            s.offsets[Survey::Tx] != NX_EDGE_OFFSET + 96 ||
+            (layout.in && layout.in < NX_EDGE_OFFSET + NX_EDGE_USED + 16))) return false;
         const auto &c = s.cursors;
         const uint32_t rx = s.sizes[Survey::Rx];
         if (rx ? (!s.fifoLayout() || rx < 64) : (c.rxHead || c.rxTail)) return false;
@@ -309,7 +319,7 @@ private:
 
     Owner owner_{};
     uint64_t generation_ = 0, clock_ = 0, since_ = 0;
-    bool ready_ = false, baseline_ = false, versionSent_ = false, started_ = false;
+    bool measuredCold_ = false, ready_ = false, baseline_ = false, versionSent_ = false, started_ = false;
     unsigned slot_ = Smp2p::MaxEntries;
     uint32_t peerOffset_ = 0, peerVersion_ = 0, peerCounts_ = 0;
     Smp2pLayout layout_{};

@@ -16,6 +16,7 @@ from CheckUvcLayout import DRIVER, LAYOUT, WORK, KC_HASH, REFERENCE, digest, req
 BASE = LAYOUT
 OUT = WORK / "r25-camera-uvc"
 HOST = "com.apple.iokit.IOUSBHostFamily"
+LATE = "_nx769j_camera_late"
 
 
 def checked_targets(kernel, audit, layout):
@@ -203,6 +204,17 @@ def nm(path, flags):
     return set(subprocess.check_output(["llvm-nm", flags, path], text=True).splitlines())
 
 
+def check_late_hook(obj):
+    labels, _, relocs = inspect_object(obj)
+    raw = obj.read_bytes()
+    refs = [(kind, name, struct.unpack_from("<Q", raw, off)[0])
+            for site, kind, name, off in relocs if labels.get(site) == LATE]
+    # ARM64_RELOC_AUTHENTICATED_POINTER with IA key and zero discriminator.
+    require(refs == [(11, "_opd2404_camera_start", 1 << 63)], "Changed camera callback relocation")
+    require(any(line.endswith(") external " + LATE) for line in nm(obj, "-m")),
+            "Camera callback must be a strong definition")
+
+
 def link_board(tree, inputs, stubs, constants, targets, data, remaining, pack):
     from kernel_target import check_object
     from kc_image import Image
@@ -237,7 +249,17 @@ def link_board(tree, inputs, stubs, constants, targets, data, remaining, pack):
     verify_stubs(obj, targets.keys() - data)
     require(usb_relocations(obj, targets) == usb_relocations(uvc, targets), "USB relocations changed")
     require(nm(obj, "-gju") == remaining | duplicate | nm(constants, "-gjU"), "Staged imports changed")
-    require(not ((nm(obj, "-gjU") | nm(constants, "-gjU")) & public), "Duplicate native exports")
+    # The display-only kernel has one weak, null callback. The force-loaded
+    # camera archive supplies its authenticated definition in the new link.
+    display = tree / "build/native-legacy-display/libNativeLegacyDisplay.late.a"
+    require(any(line.endswith(") weak external " + LATE) for line in nm(display, "-m")),
+            "Missing weak camera callback in the display archive")
+    slots = [int(line.split()[0], 16) for line in flags.splitlines() if line.endswith(" " + LATE)]
+    require(len(slots) == 1 and Image(native.read_bytes()).read(slots[0], 8) == bytes(8),
+            "Expected a null camera callback in the native baseline")
+    check_late_hook(camera)
+    check_late_hook(obj)
+    require(((nm(obj, "-gjU") | nm(constants, "-gjU")) & public) == {LATE}, "Duplicate native exports")
     require(digest(native) == metadata["inputs"]["native_sha256"], "Native image changed during inspection")
     archive = OUT / "libNX769JCamera.board.a"
     archive.unlink(missing_ok=True)
@@ -269,8 +291,10 @@ def main():
     # Rebuilding in a private directory changes object and archive hashes.
     # Pin the reviewed ABI independently, then verify all local binaries.
     abi = {k: v for k, v in audit.items() if k not in ("objects", "archive_sha256")}
+    # R29 adds only the shared DRV2 reservation and the late probe log to
+    # the R27 imports. The USB targets and all PAC slots are unchanged.
     require(hashlib.sha256(json.dumps(abi, sort_keys=True).encode()).hexdigest() ==
-            "d3893395f7646e0b539d726ffddc98f7b79d6d9decf6984e1acf0f9c1acd7ba8", "Changed D94AP camera ABI")
+            "45bb80acf1d6d4f14cfea7d81d8971e3ce2d63043558beeb6f86ef61eece4757", "Changed D94AP camera ABI")
     require(list(audit["objects"]) == ["QcomRpmh.c.o", "PadCamera.cpp.o", "PadVirtualUvc.late.o"] and
             digest(BASE / "libNX769JCamera.a") == audit["archive_sha256"], "Changed unbound archive")
     require(digest(BASE / "uvc-layout.json") == "b6e1c4d43981e3d8d5597006898bc80f51ded520275bc3f63cb5e7ad98228ae5",

@@ -4,12 +4,17 @@ import hashlib
 import lzma
 from pathlib import Path
 import re
+import runpy
 import struct
 
 from nx769j_adsp import check_service, check_split, require
 
 MODEM = 'a3f18b690502a04df075116c495524714e40ea2dd3dbf74b725020d5783c149a'
 DEST = '/EFI/UniXNU/Payloads/adsp.lzm'
+PROVIDERS = '/EFI/UniXNU/Payloads/prov.lzm'
+PROVIDER_SHA = 'e54ecf335fc7b0770dce4dac3468789ebd20b853f9e06df14d742acd485da2a1'
+CONFIG_SHA = 'a250cac9f91baa349dfe21b3602d94d78bd406a0a9d9a0511300679318e1c553'
+PROVIDER_MARKER = 'NX769J ADSP providers verified'.encode('utf-16le')
 SIZE = 24 << 20
 SECTOR = 512
 CLUSTER = 2048
@@ -22,6 +27,17 @@ PACKED_SHA = 'b75bc8cc09e79bfcd84cd2e9beb80f4916f54df450fd7ecbc35c3486b32fb52e'
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def verify_providers(data, drivers):
+    loader = drivers['DarwinBoot']
+    require(digest(data) == PROVIDER_SHA and PROVIDER_MARKER in loader and
+            bytes.fromhex(PROVIDER_SHA) in loader and bytes.fromhex(CONFIG_SHA) in loader and
+            digest(drivers.get('uefipil.cfg', b'')) == CONFIG_SHA, 'ADSP provider identity mismatch')
+    tool = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'firmware/charger/owner/ram_providers.py'))
+    records = tool['verify'](data)
+    require(len(records) == 18 and not any(r['name'] in drivers for r in records),
+            'ADSP providers must be inert before normal XNU selection')
 
 
 def read_release(modem):

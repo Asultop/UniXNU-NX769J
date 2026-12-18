@@ -23,8 +23,8 @@ public:
         uint8_t tx[8 + 8 * LocalCount];
     };
 
-    Smp2p::Event smp2p(const uint8_t *item, size_t size) {
-        const auto e = smp_.observe(item, size);
+    Smp2p::Event smp2p(const uint8_t *item, size_t size, bool newlyAllocated = false) {
+        const auto e = smp_.observe(item, size, newlyAllocated);
         if (!e.ready) disconnect(generation_);
         return e;
     }

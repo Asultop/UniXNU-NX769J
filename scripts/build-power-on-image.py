@@ -912,6 +912,13 @@ def large_fat(args, dest, loader):
             adsp_ram.verify(archive)
             volume.writebytes(adsp_ram.DEST, archive)
             pins[adsp_ram.DEST] = adsp_ram.PACKED_SHA
+            if getattr(args, 'adsp_providers', None) is not None:
+                require(b'NX769J BATT PIL launch valid=' in kernel and
+                        'nx769j-adsp-stage=1' in spec['kernel_args'] and
+                        not any(a.partition('=')[0] in ('nx769j-adsp-proxy', 'outside-unused-pil')
+                                for a in spec['kernel_args']), 'Conflicting ADSP launch')
+                volume.writebytes(adsp_ram.PROVIDERS, args.adsp_providers.read_bytes())
+                pins[adsp_ram.PROVIDERS] = adsp_ram.PROVIDER_SHA
     with PyFatFS(str(dest), read_only=True) as volume:
         require(volume.readbytes(menu) == menu_bytes, 'FAT menu readback failed')
         for name, digest in pins.items():
@@ -1002,6 +1009,13 @@ def build(args, work):
     extract = runpy.run_path(str(ROOT / 'scripts/extract-uefi-drivers.py'))
     drivers = {e['name']: e['payload'] for e in extract['flatten'](extract['collect'](fd))}
     names = drivers.keys()
+    providers = getattr(args, 'adsp_providers', None)
+    require(bool(providers) == (adsp_ram.PROVIDER_MARKER in drivers.get('DarwinBoot', b'')),
+            'Use the paired late loader and provider archive together')
+    if providers:
+        require(large and args.adsp_ram and not args.edl_menu_test,
+                'Late ADSP requires the normal 24A446 volume and verified RAM disk')
+        adsp_ram.verify_providers(providers.read_bytes(), drivers)
     if getattr(args, 'adsp_ram', None) is not None:
         require(large and not {'UFSDxe', 'PartitionDxe', 'GLinkDxe', 'PILDxe', 'PILProxyDxe'} & names,
                 'RAM media qualification requires the 24A446 FD without vendor UFS, PIL or GLINK producers')
@@ -1068,6 +1082,7 @@ if __name__ == '__main__':
     cli.add_argument('--lockscreen-kernel', type=Path, help='20F66 kernel built with persistent Data')
     cli.add_argument('--data-seed', type=Path, help='checked OwnerData DBRDISK1 image')
     cli.add_argument('--adsp-ram', type=Path, help='pinned HyperOS4 RAM media archive for DarwinBoot')
+    cli.add_argument('--adsp-providers', type=Path, help='pinned late-load provider archive for the normal XNU route')
     cli.add_argument('--payload-report', type=Path, help='24A446 payload.json for the 128 MiB normal volume')
     cli.add_argument('--kernel-report', type=Path, help='matching 24A446 kernel.json from UniXNU')
     cli.add_argument('--fdt-address', type=lambda s: int(s, 0), required=True)

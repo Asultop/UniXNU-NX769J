@@ -22,6 +22,8 @@ typedef struct {
 BOOLEAN
 Nx769jChargerReleaseMatches (CONST UINT8 *Uefi, CONST UINT8 *Xbl);
 
+BOOLEAN NxAdspReserved (VOID);
+
 EFI_STATUS
 Nx769jStartChargerPil (
   IN CONST NX769J_CHARGER_BOOT *Boot,

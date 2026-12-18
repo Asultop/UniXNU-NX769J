@@ -129,7 +129,7 @@ ModemA (EFI_HANDLE Handle)
 
 // PIL resolves paths internally. Fail closed even on an unreadable second volume.
 STATIC BOOLEAN
-UniqueSource (EFI_HANDLE Expected)
+UniqueSource (EFI_HANDLE Expected, BOOLEAN Ram)
 {
   EFI_HANDLE *Handles;
   UINTN Count;
@@ -148,7 +148,7 @@ UniqueSource (EFI_HANDLE Expected)
       Ok = FALSE;
       break;
     }
-    if (ModemA (Handles[I])) {
+    if (Ram ? Handles[I] == Expected : ModemA (Handles[I])) {
       Ok = !Found && Handles[I] == Expected && Nx769jCheckAdspFiles (Root);
       Found = TRUE;
     } else {
@@ -164,8 +164,8 @@ UniqueSource (EFI_HANDLE Expected)
   return Ok && Found;
 }
 
-STATIC BOOLEAN
-Reserved (VOID)
+BOOLEAN
+NxAdspReserved (VOID)
 {
   STATIC CONST UINT64 Areas[][2] = {
     {0x81C60000, 0x20000}, {0x81D00000, 0x200000},
@@ -206,6 +206,37 @@ Nx769jChargerReleaseMatches (CONST UINT8 *Uefi, CONST UINT8 *Xbl)
   return !CompareMem (Uefi, mUefi, 32) && !CompareMem (Xbl, mXbl, 32);
 }
 
+#ifdef NX_ADSP_LATE
+#include "NxAdspRuntime.h"
+#include "NxAdspRam.h"
+
+// The RAM route has no physical modem, LUN handles or UFS transfer.
+// Use its authenticated disk and cold allocation receipt independently.
+EFI_STATUS
+NxAdspSubmitRam (EFI_HANDLE Startup, EFI_HANDLE Volume, UINT64 Generation,
+                 NX769J_CHARGER_PROOF *Pending)
+{
+  NX_PIL *Pil = NULL;
+  if (mSubmitted || !Pending || !Generation || !Volume || EfiGetCurrentTpl () != TPL_APPLICATION)
+    return EFI_ACCESS_DENIED;
+  ZeroMem (Pending, sizeof *Pending);
+  if (gBS->LocateProtocol (&mPilGuid, NULL, (VOID **)&Pil) != EFI_SUCCESS ||
+      !Pil || !Pil->Revision || !Pil->ProcessPilImageExt) return EFI_UNSUPPORTED;
+  if (!NxAdspRamSource (Startup, Volume) || !UniqueSource (Volume, TRUE) ||
+      !NxAdspReserved () || !NxAdspEdgeRead (&Pending->Baseline)) return EFI_SECURITY_VIOLATION;
+  UINT64 Revision = Pil->Revision;
+  mSubmitted = TRUE;
+  EFI_STATUS Status = Pil->ProcessPilImageExt (L"FULL_ADSP");
+  if (Status != EFI_SUCCESS) return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+  if (!NxAdspReserved () || !NxAdspRamSource (Startup, Volume)) return EFI_SECURITY_VIOLATION;
+  Pending->Generation = Generation;
+  Pending->Revision = Revision;
+  Pending->Slot = 'a';
+  Pending->Magic = NX769J_CHARGER_MAGIC;
+  return EFI_SUCCESS;
+}
+#endif
+
 EFI_STATUS
 Nx769jStartChargerPil (CONST NX769J_CHARGER_BOOT *Boot, NX769J_CHARGER_PROOF *Proof)
 {
@@ -229,7 +260,7 @@ Nx769jStartChargerPil (CONST NX769J_CHARGER_BOOT *Boot, NX769J_CHARGER_PROOF *Pr
   if (Status != EFI_SUCCESS || !Pil || !Pil->Revision || !Pil->ProcessPilImageExt) {
     return EFI_UNSUPPORTED;
   }
-  if (!UniqueSource (Boot->Modem) || !Reserved ()) {
+  if (!UniqueSource (Boot->Modem, FALSE) || !NxAdspReserved ()) {
     return EFI_SECURITY_VIOLATION;
   }
   mSubmitted = TRUE;
@@ -241,7 +272,7 @@ Nx769jStartChargerPil (CONST NX769J_CHARGER_BOOT *Boot, NX769J_CHARGER_PROOF *Pr
   if (Status != EFI_SUCCESS) {
     return EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
   }
-  if (!Reserved ()) {
+  if (!NxAdspReserved ()) {
     return EFI_SECURITY_VIOLATION;
   }
   Proof->Generation = Boot->Generation;

@@ -31,10 +31,8 @@ constexpr uint64_t kTlmmBase     = 0x0f100000ULL;
 constexpr uint64_t kSmmuBase     = 0x15000000ULL;
 constexpr uint32_t kSmmuSize     = 0x00100000u;
 constexpr uint64_t kRscBase      = 0x17a20000ULL;
-constexpr uint64_t kRscTcs       = 0x00000d00ULL;
 constexpr uint64_t kCmdDbBase    = 0x81c60000ULL;
 constexpr uint32_t kCmdDbSize    = 0x00020000u;
-constexpr unsigned kOwnedTcs     = 2;
 constexpr uint16_t kLevelNominal = 256;
 
 constexpr uint64_t kCamCcBase    = 0x0ade0000ULL;
@@ -122,7 +120,7 @@ constexpr uint32_t kCciIrqMask0       = 0x0c04u;
 constexpr uint32_t kCciIrqClear0      = 0x0c08u;
 constexpr uint32_t kCciIrqStatus0     = 0x0c0cu;
 constexpr uint32_t kCciIrqMask1       = 0x0c10u;
-constexpr uint32_t kCciIrqClear1      = 0x0c14u;
+constexpr uint32_t kCciIrqStatus1     = 0x0c18u;
 
 // CCI command opcodes (cam_cci_dev.h)
 constexpr uint32_t kCciCmdSetParam      = 1u;
@@ -302,8 +300,6 @@ struct CameraState {
     int32_t  err = 0;
     uint32_t rpmhMask = 0;
     uint32_t smmuStatus = 0;
-    uint32_t smmuBank = 0;
-    uint32_t smmuPages = 0;
     uint32_t gdscVal = 0;
     uint32_t pll0Mode = 0;
     uint32_t pll2Mode = 0;
@@ -335,7 +331,11 @@ struct CameraState {
     bool     railsLoaded = false;
     bool     subsysMapped = false;
     bool     clocksInit = false;
-    bool     smmuReady = false;
+    bool     captureClocks = false;
+    bool     fault = false;
+    unsigned held = 0;
+    uint32_t drvId = 0;
+    nx769j::CameraGrant grant{};
     bool     frontPresent = false;
     bool     rearPresent = false;
     // Active streaming state (single hardware IFE-lite0 shared on-demand between Rear/Front)
@@ -359,12 +359,11 @@ struct CameraState {
     uint32_t streamMeanB = 0;
     uint32_t streamYMin = 0;
     uint32_t streamYMax = 0;
-    uint32_t arcAddr[4]{};    // mxc, mmcx, mx, MM1
-    uint32_t arcNom[4]{};
-    uint32_t mm0Addr = 0;
+    uint32_t arcAddr[5]{};    // mxc, mmcx, mx, MM1, MM0
+    uint32_t arcNom[5]{};
     uint32_t ldoAddr[3]{};    // ldom5 VIO, ldom1 rear VDIG, ldoi2 CSI
     Window   gcc, camcc, cpas, camnoc, cci0, cci1, csiphy1, csiphy4, ifeLite0, rsc, smmu;
-    Window   gpio[14]; // CCI0/CCI1 pins plus front/rear sensor power pins
+    Window   gpio[12]; // CCI0/CCI1 pins plus front/rear sensor power pins
     OSSharedPtr<IOBufferMemoryDescriptor> dmaDesc[2];
     uint8_t *dmaVa[2]{};
     uint64_t dmaPa[2]{};
@@ -375,43 +374,24 @@ struct CameraState {
 };
 
 static CameraState gCam;
+// 0 available, 1 starting, 2 probe complete, 3 installing grant, 4 stopped.
 static uint32_t gStarted;
 
-static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals)
-{
-    if (!count || count > 4) return false;
-    if (!mapWindow(gCam.rsc, kRscBase, 0x10000u)) return false;
-    const auto layout = qcom_rsc_layout(rd(gCam.rsc, 0));
-    const uint32_t bit = 1u << kOwnedTcs;
-    const uint64_t tcs = kRscTcs;
-    const uint64_t own = tcs + kOwnedTcs * layout.tcs_stride;
+struct CameraRsc {
+    uint32_t read(unsigned offset) const { return rd(gCam.rsc, offset); }
+    void write(unsigned offset, uint32_t value) const { wr(gCam.rsc, offset, value); }
+    void delay() const { IODelay(10); }
+};
 
+static bool preflightDrv2()
+{
+    if (!mapWindow(gCam.rsc, kRscBase, 0x10000u)) return false;
     PadPlatformGuard guard(PadPlatformResource::Rpmh);
     if (!guard) return false;
-    const uint32_t irqEn = rd(gCam.rsc, tcs);
-    if (irqEn == UINT32_MAX || (rd(gCam.rsc, tcs + layout.irq_status) & bit) ||
-        rd(gCam.rsc, own + layout.status) != 1)
-        return false;
-
-    QcomRpmhWrite ops[32];
-    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addrs, vals, count, ops, 32);
-    if (!n) return false;
-    wr(gCam.rsc, tcs, irqEn | bit);
-    for (unsigned i = 0; i < n; ++i) wr(gCam.rsc, tcs + ops[i].offset, ops[i].value);
-    bool done = false;
-    for (unsigned i = 0; i < 3000; ++i) {
-        if ((rd(gCam.rsc, tcs + layout.irq_status) & bit) && rd(gCam.rsc, own + layout.status) == 1) {
-            done = true;
-            break;
-        }
-        IODelay(10);
-    }
-    wr(gCam.rsc, own + layout.control, 1u << 16);
-    n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32);
-    for (unsigned i = 0; i < n; ++i) wr(gCam.rsc, tcs + ops[i].offset, ops[i].value);
-    wr(gCam.rsc, own + layout.wait_for_cmpl, 0);
-    wr(gCam.rsc, tcs, (rd(gCam.rsc, tcs) & ~bit) | (irqEn & bit));
-    return done;
+    CameraRsc bus;
+    nx769j::CameraVotes<CameraRsc> votes{bus};
+    gCam.drvId = bus.read(0);
+    return votes.available();
 }
 
 static bool loadCmdDb()
@@ -425,31 +405,31 @@ static bool loadCmdDb()
             const uint32_t w = rd(dbw, i);
             memcpy(db + i, &w, 4);
         }
-        static const char *const kArcNames[4] = {"mxc.lvl", "mmcx.lvl", "mx.lvl", "MM1"};
-        for (unsigned i = 0; i < 4; ++i) {
+        static const char *const kArcNames[5] = {"mxc.lvl", "mmcx.lvl", "mx.lvl", "MM1", "MM0"};
+        for (unsigned i = 0; i < 5; ++i) {
             QcomRpmhResource res = {};
             if (qcom_cmd_db_find(db, kCmdDbSize, kArcNames[i], &res)) { ok = false; break; }
             gCam.arcAddr[i] = res.address;
             if (i < 3) {
-                if (qcom_rpmh_level_index(&res, kLevelNominal, &gCam.arcNom[i])) { ok = false; break; }
+                if (qcom_rpmh_level_index(&res, kLevelNominal, &gCam.arcNom[i]) ||
+                    res.levels[gCam.arcNom[i]] < kLevelNominal) { ok = false; break; }
             } else {
                 gCam.arcNom[i] = (1u << 30) | (1u << 29) | (0x20u << 14) | 0x20u;
             }
-            gCam.rpmhMask |= (1u << i);
+            gCam.rpmhMask |= 1u << (i == 4 ? 9 : i);
         }
         static const char *const kLdoNames[3] = {"ldom5", "ldom1", "ldoi2"};
         for (unsigned i = 0; i < 3 && ok; ++i) {
             QcomRpmhResource res = {};
             if (qcom_cmd_db_find(db, kCmdDbSize, kLdoNames[i], &res)) { ok = false; break; }
+            if ((res.address & 3u) || ((res.address >> 16) & 7u) != 4u) { ok = false; break; }
+            for (unsigned j = 0; j < i; ++j) {
+                const unsigned prior = gCam.ldoAddr[j];
+                if ((prior < res.address ? res.address - prior : prior - res.address) < 12) ok = false;
+            }
+            if (!ok) break;
             gCam.ldoAddr[i] = res.address;
             gCam.rpmhMask |= (1u << (4u + i));
-        }
-        if (ok) {
-            QcomRpmhResource mm0 = {};
-            if (qcom_cmd_db_find(db, kCmdDbSize, "MM0", &mm0) == 0) {
-                gCam.mm0Addr = mm0.address;
-                gCam.rpmhMask |= (1u << 9);
-            }
         }
     }
     unmapWindow(dbw);
@@ -458,23 +438,35 @@ static bool loadCmdDb()
     return ok;
 }
 
-static bool setVrmLdo(uint32_t baseAddr, uint32_t mv, bool enable)
+static bool cameraOwned(bool capture)
 {
-    if (!baseAddr) return false;
-    if (enable) {
-        const uint32_t a[3] = {baseAddr + 8u, baseAddr, baseAddr + 4u};
-        const uint32_t v[3] = {7u, mv, 1u};
-        return rpmhSend(3, a, v);
-    } else {
-        const uint32_t a[1] = {baseAddr + 4u};
-        const uint32_t v[1] = {0u};
-        return rpmhSend(1, a, v);
-    }
+    return gCam.grant.ready(gCam.arcAddr, gCam.arcNom, gCam.ldoAddr, capture);
+}
+
+static bool setVrmLdo(unsigned index, bool enable)
+{
+    const unsigned bit = 1u << index;
+    // The sensor program also unwinds the step that failed. Never disable
+    // a rail on which no enable transaction completed.
+    if (!enable && !(gCam.held & bit)) return true;
+    if ((enable && (gCam.held & bit)) || !cameraOwned(index == 2 || (gCam.held & 4u)))
+        return false;
+    const auto &prior = gCam.grant.prior[index];
+    const uint32_t a = prior.address;
+    static const uint32_t mv[] = {1800, 1104, 900};
+    CameraRsc bus;
+    nx769j::CameraVotes<CameraRsc> votes{bus};
+    const bool ok = enable ? votes.issue({a, a + 4}, {mv[index], 1})
+                           : votes.issue({a + 4, a}, {0, prior.mv});
+    if (ok) gCam.held ^= bit;
+    else if (!enable || nx769j_power::appsDrv2.owned(nx769j_power::Drv2::Camera))
+        gCam.fault = true;
+    return ok;
 }
 
 static bool setupCamSmmu()
 {
-    if (gCam.smmuReady) return true;
+    if (!cameraOwned(true)) { gCam.smmuStatus = 0x40000u; return false; }
     if (!mapWindow(gCam.smmu, kSmmuBase, kSmmuSize)) return false;
     PadPlatformGuard guard(PadPlatformResource::AppsSmmu);
     if (!guard) return false;
@@ -482,7 +474,7 @@ static bool setupCamSmmu()
     const uint32_t idr0 = rd(gCam.smmu, 0x20u);
     const uint32_t idr1 = rd(gCam.smmu, 0x24u);
     const uint32_t idr2 = rd(gCam.smmu, 0x28u);
-    const unsigned count = (idr0 & 255u) > 128u ? 128u : (idr0 & 255u);
+    const unsigned count = idr0 & 255u;
     const unsigned banks = idr1 & 255u;
     const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
     if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || (idr1 >> 31) ||
@@ -491,81 +483,10 @@ static bool setupCamSmmu()
         return false;
     }
 
-    bool usedBank[128]{};
-    for (unsigned i = 0; i < count; ++i) {
-        const uint32_t smr = rd(gCam.smmu, 0x800u + 4u * i);
-        if (!(smr & 0x80000000u)) continue;
-        const uint32_t s2cr = rd(gCam.smmu, 0xc00u + 4u * i);
-        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < banks)
-            usedBank[s2cr & 255u] = true;
-    }
-
-    unsigned bank = banks;
-    for (unsigned ub = 0; ub < banks; ++ub) {
-        if (usedBank[ub]) continue;
-        const uint32_t cb = (pages + ub) * 4096u;
-        const uint32_t sctlr = rd(gCam.smmu, cb);
-        const uint32_t cbar = rd(gCam.smmu, 0x1000u + 4u * ub);
-        const uint32_t cba2r = rd(gCam.smmu, 0x1800u + 4u * ub);
-        if (!(sctlr & 1u) && cbar == 0u && cba2r == 0u) {
-            bank = ub;
-            break;
-        }
-    }
-    if (bank >= banks) {
-        gCam.smmuStatus = 0x20000u;
-        return false;
-    }
-
-    const uint32_t cb = (pages + bank) * 4096u;
-    wr(gCam.smmu, cb, 0u);
-    wr(gCam.smmu, 0x1800u + 4u * bank, 1u);       // CBA2R.VA64 = 1
-    wr(gCam.smmu, 0x1000u + 4u * bank, 0x10000u); // CBAR.TYPE = S1_TRANS_S2_BYPASS
-    if (rd(gCam.smmu, cb) != 0u || rd(gCam.smmu, 0x1800u + 4u * bank) != 1u ||
-        rd(gCam.smmu, 0x1000u + 4u * bank) != 0x10000u) {
-        gCam.smmuStatus = 0x30000u | (bank << 8);
-        return false;
-    }
-
-    // msm_cam_smmu_ife: iommus = <0x52 0x800 0x20> -> install exact bypass SMRs for 0x800 and 0x820
-    static const uint16_t kCamSids[2] = {0x800u, 0x820u};
-    uint32_t mask = 0;
-    for (unsigned s = 0; s < 2; ++s) {
-        const uint16_t sid = kCamSids[s];
-        unsigned freeSlot = count;
-        bool reused = false, conflict = false;
-        for (unsigned i = 0; i < count; ++i) {
-            const uint32_t smr = rd(gCam.smmu, 0x800u + 4u * i);
-            if (!(smr & 0x80000000u)) {
-                if (freeSlot == count) freeSlot = i;
-                continue;
-            }
-            const uint16_t existingId = smr & 0x7fffu;
-            const uint16_t existingMask = (smr >> 16) & 0x7fffu;
-            if ((existingId & ~existingMask) == (sid & ~existingMask)) {
-                const uint32_t s2cr = rd(gCam.smmu, 0xc00u + 4u * i);
-                if ((((s2cr >> 16) & 3u) == 1u) || (s2cr == bank)) {
-                    reused = true;
-                } else {
-                    conflict = true;
-                }
-                break;
-            }
-        }
-        if (conflict || (!reused && freeSlot >= count)) continue;
-        if (!reused) {
-            wr(gCam.smmu, 0xc00u + 4u * freeSlot, bank);
-            if (rd(gCam.smmu, 0xc00u + 4u * freeSlot) != bank) continue;
-            wr(gCam.smmu, 0x800u + 4u * freeSlot, 0x80000000u | sid);
-            if (rd(gCam.smmu, 0x800u + 4u * freeSlot) != (0x80000000u | sid)) continue;
-        }
-        mask |= (1u << s);
-    }
-    gCam.smmuStatus = (bank << 8) | mask;
-    gCam.smmuBank = bank;
-    gCam.smmuPages = pages;
-    gCam.smmuReady = (mask == 3u);
-    return gCam.smmuReady;
+    // The board must already own both IFE routes. Never take an apparently
+    // unused bank or modify another driver's matching stream entry.
+    gCam.smmuStatus = nx769j::ifeRoutes(count, [](unsigned at) { return rd(gCam.smmu, at); });
+    return gCam.smmuStatus == 3u;
 }
 
 static bool allocDmaBuffer()
@@ -602,12 +523,11 @@ static bool allocDmaBuffer()
 static bool cbcrEnable(const Window &w, uint32_t off, bool on)
 {
     upd(w, off, 1u, on ? 1u : 0u);
-    if (!on) return true;
     for (unsigned i = 0; i < 1000; ++i) {
-        if (!(rd(w, off) & 0x80000000u)) return true;
+        if ((rd(w, off) & 0x80000001u) == (on ? 1u : 0x80000000u)) return true;
         IODelay(10);
     }
-    return !(rd(w, off) & 0x80000000u);
+    return false;
 }
 
 static bool rcgSet(uint32_t rcg, uint32_t srcSel, uint32_t hidDiv, uint32_t m = 0, uint32_t n = 0)
@@ -615,6 +535,7 @@ static bool rcgSet(uint32_t rcg, uint32_t srcSel, uint32_t hidDiv, uint32_t m = 
     upd(gCam.camcc, rcg, 2u, 2u);
     for (unsigned i = 0; i < 500; ++i) {
         if (!(rd(gCam.camcc, rcg) & 0x80000000u)) break;
+        if (i == 499) { upd(gCam.camcc, rcg, 2u, 0u); return false; }
         IODelay(2);
     }
     uint32_t cfg = ((srcSel & 7u) << 8) | (hidDiv & 0x1fu);
@@ -632,7 +553,7 @@ static bool rcgSet(uint32_t rcg, uint32_t srcSel, uint32_t hidDiv, uint32_t m = 
         IODelay(2);
     }
     upd(gCam.camcc, rcg, 2u, 0u);
-    return ok;
+    return ok && (rd(gCam.camcc, rcg + 4) & 0x10371fu) == cfg;
 }
 
 static bool enableCamPll0()
@@ -640,8 +561,9 @@ static bool enableCamPll0()
     const uint32_t p = kCamPll0;
     if ((rd(gCam.camcc, p + 0x04u) & 1u) && (rd(gCam.camcc, p + 0x00u) & 0x80000001u) == 0x80000001u) {
         gCam.pll0Mode = rd(gCam.camcc, p);
-        return true;
+        return (rd(gCam.camcc, p + 0x10) & 0xffffu) == 0x3eu && (rd(gCam.camcc, p + 0x14) & 0xffffu) == 0x8000u;
     }
+    if (rd(gCam.camcc, p) & 1u) return false;
     upd(gCam.camcc, p + 0x00u, 5u, 0u);
     wr(gCam.camcc, p + 0x04u, 0u);
     wr(gCam.camcc, p + 0x10u, 0x3eu | (0x44u << 16) | (0x44u << 24));
@@ -661,6 +583,7 @@ static bool enableCamPll0()
         if (rd(gCam.camcc, p + 0x00u) & 0x80000000u) break;
         IODelay(2);
     }
+    if (!(rd(gCam.camcc, p) & 0x80000000u)) return false;
     upd(gCam.camcc, p + 0x18u, 7u, 7u);
     upd(gCam.camcc, p + 0x00u, 1u, 1u);
     gCam.pll0Mode = rd(gCam.camcc, p);
@@ -673,8 +596,9 @@ static bool enableCamPll2()
     const uint32_t p = kCamPll2;
     if ((rd(gCam.camcc, p + 0x04u) & 1u) && (rd(gCam.camcc, p + 0x00u) & 0x80000001u) == 0x80000001u) {
         gCam.pll2Mode = rd(gCam.camcc, p);
-        return true;
+        return (rd(gCam.camcc, p + 0x10) & 0xffffu) == 0x32u;
     }
+    if (rd(gCam.camcc, p) & 1u) return false;
     upd(gCam.camcc, p + 0x00u, 7u, 0u);     // OUTCTRL=0, BYPASSNL=0, RESET_N=0
     wr(gCam.camcc, p + 0x04u, 0u);          // STANDBY
     wr(gCam.camcc, p + 0x1cu, 0x10000030u); // CONFIG_CTL
@@ -690,6 +614,7 @@ static bool enableCamPll2()
         if (rd(gCam.camcc, p + 0x00u) & 0x80000000u) break;
         IODelay(2);
     }
+    if (!(rd(gCam.camcc, p) & 0x80000000u)) return false;
     upd(gCam.camcc, p + 0x14u, 3u, 3u);     // OUT_MAIN | OUT_EVEN
     upd(gCam.camcc, p + 0x00u, 1u, 1u);     // OUTCTRL=1
     gCam.pll2Mode = rd(gCam.camcc, p);
@@ -698,27 +623,32 @@ static bool enableCamPll2()
 
 static bool mapCameraGpios()
 {
-    static const uint32_t kPins[14] = {113, 114, 115, 116, 117, 118, 102, 3, 110, 111, 104, 7, 97, 99};
-    for (unsigned i = 0; i < 14; ++i) {
+    static const uint32_t kPins[12] = {115, 116, 117, 118, 102, 3, 110, 111, 104, 7, 97, 99};
+    for (unsigned i = 0; i < 12; ++i) {
         if (!mapWindow(gCam.gpio[i], kTlmmBase + uint64_t(kPins[i]) * 0x1000ULL, 0x1000u))
             return false;
     }
     return true;
 }
 
-static void setPinMux(unsigned idx, uint32_t func, uint32_t pull, uint32_t drv, bool oe)
+static bool setPinMux(unsigned idx, uint32_t func, uint32_t pull, uint32_t drv, bool oe)
 {
-    uint32_t v = (pull & 3u) | ((func & 0xfu) << 2) | ((drv & 7u) << 6) | (oe ? (1u << 9) : 0u);
-    // gpio7 (idx 11) is an SM8650 EGPIO pin (pinctrl-pineapple.c: egpio_present=11, egpio_enable=12);
-    // BIT(12)=1 routes the pin to APPS TLMM (qcom,apps), BIT(12)=0 hands it to AON/LPASS!
-    if (idx == 11u) v |= (1u << 12);
-    wr(gCam.gpio[idx], 0, v);
+    // Preserve EGPIO ownership. GPIO3 and GPIO7 can both belong to LPASS.
+    const uint32_t before = rd(gCam.gpio[idx], 0);
+    if (before == UINT32_MAX || ((before & (1u << 11)) && !(before & (1u << 12)))) return false;
+    const uint32_t i2c = idx < 4 ? (1u << 13) : 0u;
+    const uint32_t mask = 0x3ffu | i2c;
+    const uint32_t v = pull | (func << 2) | (drv << 6) | (oe ? (1u << 9) : 0u) | i2c;
+    upd(gCam.gpio[idx], 0, mask, v);
+    return (rd(gCam.gpio[idx], 0) & mask) == v;
 }
 
-static void setGpioOut(unsigned idx, bool high)
+static bool setGpioOut(unsigned idx, bool high)
 {
-    wr(gCam.gpio[idx], 4, high ? 2u : 0u);
-    setPinMux(idx, 0, 0, 0, true);
+    const uint32_t before = rd(gCam.gpio[idx], 0);
+    if (before == UINT32_MAX || ((before & (1u << 11)) && !(before & (1u << 12)))) return false;
+    upd(gCam.gpio[idx], 4, 2, high ? 2u : 0u);
+    return setPinMux(idx, 0, 0, 0, true) && (rd(gCam.gpio[idx], 4) & 2u) == (high ? 2u : 0u);
 }
 
 static const Window &cciWindow(const CamSensor &sensor)
@@ -726,29 +656,84 @@ static const Window &cciWindow(const CamSensor &sensor)
     return sensor.cci == 1u ? gCam.cci1 : gCam.cci0;
 }
 
-static bool cciResetOne(const Window &cci)
+static bool cciIdle(const Window &cci, unsigned master)
 {
-    wr(cci, kCciIrqMask0, 0x7fff7ff7u);
-    wr(cci, kCciIrqMask1, 0x00dd0000u);
-    wr(cci, kCciIrqClear0, 0xffffffffu);
-    wr(cci, kCciIrqClear1, 0xffffffffu);
+    return !rd(cci, kCciQ0CurCnt + master * 0x200u) &&
+           !rd(cci, kCciQ0CurCnt + master * 0x200u + 0x100u) &&
+           !rd(cci, kCciM0ReadBufLvl + master * 0x100u);
+}
+
+static void cciAck(const Window &cci, uint32_t bits)
+{
+    if (!bits) return;
+    wr(cci, kCciIrqClear0, bits);
     wr(cci, kCciIrqGlobalClr, 1u);
-    wr(cci, kCciResetCmd, 0x0f73f3f7u);
+}
+
+static bool cciWaitAck(const Window &cci, unsigned bit)
+{
     for (unsigned i = 0; i < 2000; ++i) {
-        const uint32_t st = rd(cci, kCciIrqStatus0);
-        if (st & 0x01000000u) {
-            wr(cci, kCciIrqClear0, st);
-            wr(cci, kCciIrqGlobalClr, 1u);
-            return true;
+        const uint32_t irq = rd(cci, kCciIrqStatus0);
+        if (irq == UINT32_MAX) return false;
+        if (irq & bit) {
+            cciAck(cci, bit);
+            return !(rd(cci, kCciIrqStatus0) & bit);
         }
         IODelay(10);
     }
     return false;
 }
 
-static bool cciReset()
+static bool cciResetOne(const CamSensor &sensor, bool recover)
 {
-    return cciResetOne(gCam.cci0) && cciResetOne(gCam.cci1);
+    const auto &cci = cciWindow(sensor);
+    const unsigned master = sensor.master;
+    constexpr unsigned reset = 1u << 24;
+    const unsigned halt = 1u << (25 + master);
+    const unsigned mask = master ? 0x60ef7000u : 0x18000ef7u;
+    if (recover) {
+        if (rd(cci, kCciIrqStatus0) & (halt | reset)) return false;
+        wr(cci, kCciHaltReq, 1u << master);
+        if (!cciWaitAck(cci, halt)) return false;
+    } else {
+        if (!cciIdle(cci, master) || rd(cci, kCciIrqStatus0) || rd(cci, kCciIrqStatus1)) return false;
+        // Short ID reads fit in a single word. Do not request threshold interrupts.
+        if (rd(cci, kCciIrqMask1) & (master ? 0x100000u : 0x10000u)) return false;
+        upd(cci, kCciIrqMask0, mask | halt | reset, mask | halt | reset);
+        if ((rd(cci, kCciIrqMask0) & (mask | halt | reset)) != (mask | halt | reset)) return false;
+    }
+    if (rd(cci, kCciIrqStatus0) & reset) return false;
+    wr(cci, kCciResetCmd, master ? 0x3f001u : 0x3f1u);
+    return cciWaitAck(cci, reset) && cciIdle(cci, master);
+}
+
+static int cciExecute(const CamSensor &sensor, unsigned queue, unsigned words, uint32_t *outIrq)
+{
+    const auto &cci = cciWindow(sensor);
+    const unsigned master = sensor.master;
+    const unsigned qoff = master * 0x200u + queue * 0x100u;
+    const unsigned done = (queue ? 1u : 0x10u) << (master * 12u);
+    const unsigned errors = master ? 0x60ee6000u : 0x18000ee6u;
+    if (rd(cci, kCciQ0CurCnt + qoff) != words || rd(cci, kCciIrqStatus0)) {
+        gCam.fault = true;
+        return -EBUSY;
+    }
+    wr(cci, kCciQ0ExecCnt + qoff, words);
+    wr(cci, kCciQueueStart, 1u << (master * 2u + queue));
+    uint32_t irq = 0;
+    for (unsigned i = 0; i < 5000; ++i) {
+        irq = rd(cci, kCciIrqStatus0);
+        if (irq & (done | errors)) break;
+        IODelay(10);
+    }
+    if (outIrq) *outIrq = irq;
+    if (irq == UINT32_MAX) { gCam.fault = true; return -EIO; }
+    cciAck(cci, irq & (done | errors));
+    if ((irq & errors) || !(irq & done)) {
+        if (!cciResetOne(sensor, true)) gCam.fault = true;
+        return irq & errors ? -EIO : -ETIMEDOUT;
+    }
+    return 0;
 }
 
 static void cciConfigureTiming(const CamSensor &sensor)
@@ -758,7 +743,7 @@ static void cciConfigureTiming(const CamSensor &sensor)
     wr(cciWindow(sensor), kCciM0SdaCtl0 + off, (0x28u << 16) | 0x28u);
     wr(cciWindow(sensor), kCciM0SdaCtl1 + off, (0x16u << 16) | 0x23u);
     wr(cciWindow(sensor), kCciM0SdaCtl2 + off, 0x3eu);
-    wr(cciWindow(sensor), kCciM0MiscCtl + off, (1u << 8) | (6u << 4) | 3u);
+    wr(cciWindow(sensor), kCciM0MiscCtl + off, (6u << 4) | 3u);
 }
 
 static int32_t cciRead16(const CamSensor &sensor, uint16_t regAddr, uint8_t *outBuf, uint32_t nbytes, uint32_t *outIrq)
@@ -768,12 +753,8 @@ static int32_t cciRead16(const CamSensor &sensor, uint16_t regAddr, uint8_t *out
     const unsigned master = sensor.master;
     const uint32_t q = 1u;
     const uint32_t qoff = master * 0x200u + q * 0x100u;
-    const uint32_t rdDoneBit = (master == 0) ? 0x00000001u : 0x00001000u;
-    const uint32_t errMask   = (master == 0) ? 0x18000ee6u : 0x60ee6000u;
-
-    wr(cci, kCciIrqClear0, 0xffffffffu);
-    wr(cci, kCciIrqClear1, 0xffffffffu);
-    wr(cci, kCciIrqGlobalClr, 1u);
+    if (gCam.fault || !cciIdle(cci, master) || rd(cci, kCciIrqStatus0) ||
+        rd(cci, kCciIrqStatus1)) return -EBUSY;
     wr(cci, kCciQ0LoadData + qoff, kCciCmdLock);
     wr(cci, kCciQ0LoadData + qoff, kCciCmdSetParam | (uint32_t(sensor.sid7) << 4) | (3u << 16));
     const uint32_t addrCmd = (kCciCmdWriteDisableP | (2u << 4)) |
@@ -782,30 +763,10 @@ static int32_t cciRead16(const CamSensor &sensor, uint16_t regAddr, uint8_t *out
     wr(cci, kCciQ0LoadData + qoff, addrCmd);
     wr(cci, kCciQ0LoadData + qoff, kCciCmdRead | (nbytes << 4));
     wr(cci, kCciQ0LoadData + qoff, kCciCmdUnlock);
-    const uint32_t cnt = rd(cci, kCciQ0CurCnt + qoff);
-    wr(cci, kCciQ0ExecCnt + qoff, cnt);
-    wr(cci, kCciQueueStart, 1u << (master * 2u + q));
-    uint32_t st = 0;
-    for (unsigned i = 0; i < 5000; ++i) {
-        st = rd(cci, kCciIrqStatus0);
-        if (st & (rdDoneBit | errMask)) break;
-        IODelay(10);
-    }
-    if (outIrq) *outIrq = st;
-    wr(cci, kCciIrqClear0, st);
-    wr(cci, kCciIrqGlobalClr, 1u);
-    if (st & errMask) {
-        wr(cci, kCciHaltReq, 1u << master);
-        IODelay(500);
-        wr(cci, kCciResetCmd, (master == 0) ? 0x3f1u : 0x3f001u);
-        IODelay(500);
-        wr(cci, kCciIrqClear0, 0xffffffffu);
-        wr(cci, kCciIrqGlobalClr, 1u);
-        return -EIO;
-    }
-    if (!(st & rdDoneBit)) return -ETIMEDOUT;
+    const int rc = cciExecute(sensor, q, 5, outIrq);
+    if (rc) return rc;
     const uint32_t lvl = rd(cci, kCciM0ReadBufLvl + master * 0x100u);
-    if (lvl == 0) return -ENODATA;
+    if (lvl != 1) { gCam.fault = true; return -ENODATA; }
     const uint32_t word = rd(cci, kCciM0ReadData + master * 0x100u);
     for (uint32_t i = 0; i < nbytes; ++i)
         outBuf[i] = uint8_t((word >> ((i + 1u) * 8u)) & 0xffu);
@@ -821,39 +782,16 @@ static int32_t cciWrite16(const CamSensor &sensor, const CamRegWrite &entry)
     const unsigned master = sensor.master;
     const uint32_t q = 0u;
     const uint32_t qoff = master * 0x200u + q * 0x100u;
-    const uint32_t rptBit  = (master == 0) ? 0x00000010u : 0x00010000u;
-    const uint32_t errMask = (master == 0) ? 0x18000ee6u : 0x60ee6000u;
-
-    wr(cci, kCciIrqClear0, 0xffffffffu);
-    wr(cci, kCciIrqClear1, 0xffffffffu);
-    wr(cci, kCciIrqGlobalClr, 1u);
+    if (gCam.fault || !cciIdle(cci, master) || rd(cci, kCciIrqStatus0) ||
+        rd(cci, kCciIrqStatus1)) return -EBUSY;
     wr(cci, kCciQ0LoadData + qoff, kCciCmdLock);
     wr(cci, kCciQ0LoadData + qoff, kCciCmdSetParam | (uint32_t(sensor.sid7) << 4) | (3u << 16));
     for (unsigned i = 0; i < words; ++i)
         wr(cci, kCciQ0LoadData + qoff, payload[i]);
     wr(cci, kCciQ0LoadData + qoff, kCciCmdReport | (1u << 8) | (1u << 9));
     wr(cci, kCciQ0LoadData + qoff, kCciCmdUnlock);
-    const uint32_t cnt = rd(cci, kCciQ0CurCnt + qoff);
-    wr(cci, kCciQ0ExecCnt + qoff, cnt);
-    wr(cci, kCciQueueStart, 1u << (master * 2u + q));
-    uint32_t st = 0;
-    for (unsigned i = 0; i < 5000; ++i) {
-        st = rd(cci, kCciIrqStatus0);
-        if (st & (rptBit | errMask)) break;
-        IODelay(10);
-    }
-    wr(cci, kCciIrqClear0, st);
-    wr(cci, kCciIrqGlobalClr, 1u);
-    if (st & errMask) {
-        wr(cci, kCciHaltReq, 1u << master);
-        IODelay(500);
-        wr(cci, kCciResetCmd, (master == 0) ? 0x3f1u : 0x3f001u);
-        IODelay(500);
-        wr(cci, kCciIrqClear0, 0xffffffffu);
-        wr(cci, kCciIrqGlobalClr, 1u);
-        return -EIO;
-    }
-    if (!(st & rptBit)) return -ETIMEDOUT;
+    const int rc = cciExecute(sensor, q, 4 + words, nullptr);
+    if (rc) return rc;
     if (entry.delayUs) IODelay(entry.delayUs);
     if (entry.addr == 0x0103u && entry.val == 1u && entry.dataBytes == 1u)
         IOSleep(6); // OV16A1Q reset settle
@@ -880,21 +818,19 @@ static int startSensor(bool rear)
 {
     nx769j::Probe p = {};
     const int rc = nx769j::start(rear, p, cciRead16, cciWrite16);
-    recordProbe(rear, p);
+    if (rear) { gCam.rearId = p.id; gCam.rearRc = p.rc; gCam.rearIrq = p.irq; }
+    else { gCam.frontId = p.id; gCam.frontRc = p.rc; gCam.frontIrq = p.irq; }
     gCam.err = rc;
     return rc;
 }
 
-static bool ensureSubsysReady()
+static bool ensureSubsysReady(bool capture = true)
 {
     if (!loadCmdDb()) { gCam.err = -1; return false; }
 
-    // 1. Vote RPMh ARC + MNOC BCM rails (non-zero avg+peak BW on MM0 & MM1)
-    if (!rpmhSend(4, gCam.arcAddr, gCam.arcNom)) { gCam.err = -2; return false; }
-    if (gCam.mm0Addr) {
-        const uint32_t mm0Val = (1u << 30) | (1u << 29) | (0x20u << 14) | 0x20u;
-        (void)rpmhSend(1, &gCam.mm0Addr, &mm0Val);
-    }
+    if (gCam.fault || gCam.held || !preflightDrv2()) { gCam.err = -2; return false; }
+    if (!capture) gCam.stage = 2;
+    if (!cameraOwned(capture)) { gCam.err = -13; return false; }
 
     // 2. Map MMIO windows once
     if (!gCam.subsysMapped) {
@@ -927,68 +863,72 @@ static bool ensureSubsysReady()
 
         // 4. CAM_CC GDSC clock + XO + titan_top GDSC
         upd(gCam.camcc, kCamGdscClkCbcr, 1u, 1u);
-        (void)rcgSet(kCamXoRcg, 0, 1);
+        if (!rcgSet(kCamXoRcg, 0, 1)) { gCam.err = -7; return false; }
         upd(gCam.camcc, kCamTitanShiftCb, 1u, 1u);
         upd(gCam.camcc, kCamDrvXoCb, 1u, 1u);
         upd(gCam.camcc, kCamDrvAhbCb, 1u, 1u);
-        (void)cbcrEnable(gCam.camcc, kCamQdssDebugXoCb, true);
+        if (!cbcrEnable(gCam.camcc, kCamQdssDebugXoCb, true)) { gCam.err = -8; return false; }
         upd(gCam.camcc, kCamTitanTopGdscr, 1u | (1u << 11), (1u << 11));
         bool gdscOk = false;
         for (unsigned i = 0; i < 2000; ++i) {
             gCam.gdscVal = rd(gCam.camcc, kCamTitanTopGdscr);
-            if (gCam.gdscVal & 0x80000000u) { gdscOk = true; break; }
+            if (gCam.gdscVal != UINT32_MAX && (gCam.gdscVal & 0x80000000u)) { gdscOk = true; break; }
             IODelay(10);
         }
         if (!gdscOk) { gCam.err = -5; return false; }
 
         // 5. PLL0 & PLL2
         if (!enableCamPll0()) { gCam.err = -6; return false; }
-        (void)enableCamPll2();
+        if (!enableCamPll2()) { gCam.err = -12; return false; }
 
-        // 6. All CAM_CC RCGs + CBCRs (run once so active clocks are never glitched)
-        (void)rcgSet(kCamSlowAhbRcg, 2, 14);
-        (void)rcgSet(kCamFastAhbRcg, 2, 3);
-        (void)rcgSet(kCamNocAxiRtRcg, 2, 3);
-        (void)rcgSet(kCamCsidRcg, 1, 5);
-        (void)rcgSet(kCamIcpRcg, 3, 1);          // PLL0_OUT_ODD = 400 MHz (needed for CPAS qchannel WA)
-        // camcc-pineapple.c uses PLL0_OUT_EVEN / 16 for both CCI clocks.
-        if (!rcgSet(kCamCci0Rcg, 2, 31) || !rcgSet(kCamCci1Rcg, 2, 31)) {
+        // 37.5 MHz CCI, 19.2 MHz MCLK2 and 24 MHz MCLK4. Never retune a
+        // running sensor clock or switch an AON-owned camera to APPS.
+        if ((rd(gCam.camcc, kCamMclk2Cbcr) | rd(gCam.camcc, kCamMclk4Cbcr)) & 1u) {
+            gCam.err = -11;
+            return false;
+        }
+        if (!rcgSet(kCamSlowAhbRcg, 2, 14) || !rcgSet(kCamFastAhbRcg, 2, 3) ||
+            !rcgSet(kCamCci0Rcg, 2, 31) || !rcgSet(kCamCci1Rcg, 2, 31) ||
+            !rcgSet(kCamMclk2Rcg, 0, 1) || !rcgSet(kCamMclk4Rcg, 3, 19, 1, 4)) {
             gCam.err = -7;
             return false;
         }
-        (void)rcgSet(kCamCphyRxRcg, 1, 5);
-        (void)rcgSet(kCamCsi2TimerRcg, 1, 5);
-        (void)rcgSet(kCamCsi3TimerRcg, 1, 5);
-        (void)rcgSet(kCamIfeLiteRcg, 1, 5);
-        (void)rcgSet(kCamIfeLiteCsidRcg, 1, 5);
-        if (!rcgSet(kCamMclk2Rcg, 0, 1)) { gCam.err = -11; return false; }
-        if ((gCam.pll2Mode & 0x80000001u) == 0x80000001u &&
-            !rcgSet(kCamMclk4Rcg, 3, 19, 1, 4)) { gCam.err = -12; return false; }
-
-        (void)cbcrEnable(gCam.camcc, kCamCpasAhbCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamCoreAhbCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamCpasFastAhbCb, true);
-        (void)cbcrEnable(gCam.camcc, kCamNocXoCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamNocDcdXoCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamNocAxiRtCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamNocAxiNrtCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamCsidCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamIcpAhbCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamIcpCbcr, true);
-        if (!cbcrEnable(gCam.camcc, kCamCci0Cbcr, true) ||
-            !cbcrEnable(gCam.camcc, kCamCci1Cbcr, true)) {
-            gCam.err = -8;
+        const uint32_t branches[] = {kCamCpasAhbCbcr, kCamCoreAhbCbcr, kCamCpasFastAhbCb,
+                                     kCamCci0Cbcr, kCamCci1Cbcr};
+        for (auto branch : branches)
+            if (!cbcrEnable(gCam.camcc, branch, true)) { gCam.err = -8; return false; }
+        gCam.aonSel0 = rd(gCam.cpas, 0x01e0u);
+        gCam.aonSel1 = rd(gCam.cpas, 0x01e4u);
+        if ((gCam.aonSel0 | gCam.aonSel1) & 0x101u) { gCam.err = -14; return false; }
+        gCam.cpasVer = rd(gCam.cpas, 0);
+        gCam.cciVer = rd(gCam.cci0, kCciHwVersion);
+        if (!gCam.cciVer || gCam.cciVer == UINT32_MAX ||
+            rd(gCam.cci1, kCciHwVersion) != gCam.cciVer) { gCam.err = -9; return false; }
+        // CCI0 M1 (GPIO115/116), CCI1 M0 (GPIO117/118).
+        for (unsigned i = 0; i < 4; ++i)
+            if (!setPinMux(i, 1, 3, 0, false)) { gCam.err = -14; return false; }
+        if (!cciResetOne(kFrontSensor, false) || !cciResetOne(kRearSensor, false)) {
+            gCam.err = -9;
             return false;
         }
-        (void)cbcrEnable(gCam.camcc, kCamCsi2TimerCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamCsiphy2Cbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamCsi3TimerCbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamCsiphy3Cbcr, true);
-        (void)cbcrEnable(gCam.camcc, kCamIfeLiteAhbCb, true);
-        (void)cbcrEnable(gCam.camcc, kCamCpasIfeLiteCb, true);
-        (void)cbcrEnable(gCam.camcc, kCamIfeLiteCsidCb, true);
-        (void)cbcrEnable(gCam.camcc, kCamIfeLiteCphyCb, true);
-        (void)cbcrEnable(gCam.camcc, kCamIfeLiteCbcr, true);
+        cciConfigureTiming(kFrontSensor);
+        cciConfigureTiming(kRearSensor);
+        gCam.clocksInit = true;
+    }
+    if (capture && !gCam.captureClocks) {
+        if (!rcgSet(kCamNocAxiRtRcg, 2, 3) || !rcgSet(kCamCsidRcg, 1, 5) ||
+            !rcgSet(kCamIcpRcg, 3, 1) || !rcgSet(kCamCphyRxRcg, 1, 5) ||
+            !rcgSet(kCamCsi2TimerRcg, 1, 5) || !rcgSet(kCamCsi3TimerRcg, 1, 5) ||
+            !rcgSet(kCamIfeLiteRcg, 1, 5) || !rcgSet(kCamIfeLiteCsidRcg, 1, 5)) {
+            gCam.err = -7;
+            return false;
+        }
+        const uint32_t branches[] = {kCamNocXoCbcr, kCamNocDcdXoCbcr, kCamNocAxiRtCbcr,
+            kCamNocAxiNrtCbcr, kCamCsidCbcr, kCamIcpAhbCbcr, kCamIcpCbcr, kCamCsi2TimerCbcr,
+            kCamCsiphy2Cbcr, kCamCsi3TimerCbcr, kCamCsiphy3Cbcr, kCamIfeLiteAhbCb,
+            kCamCpasIfeLiteCb, kCamIfeLiteCsidCb, kCamIfeLiteCphyCb, kCamIfeLiteCbcr};
+        for (auto branch : branches)
+            if (!cbcrEnable(gCam.camcc, branch, true)) { gCam.err = -8; return false; }
 
         gCam.nocRcgCmd  = rd(gCam.camcc, kCamNocAxiRtRcg);
         gCam.nocRcgCfg  = rd(gCam.camcc, kCamNocAxiRtRcg + 4u);
@@ -1007,27 +947,10 @@ static bool ensureSubsysReady()
             IODelay(10);
         }
 
-        // 7. Select MainCamera over AON for CSIPHY4 / MCLK4 (cpastop 0x1e0 / 0x1e4)
-        upd(gCam.cpas, 0x01e0u, (1u << 0) | (1u << 8), 0u);
-        upd(gCam.cpas, 0x01e4u, (1u << 0) | (1u << 8), 0u);
-        gCam.aonSel0      = rd(gCam.cpas, 0x01e0u);
-        gCam.aonSel1      = rd(gCam.cpas, 0x01e4u);
-        gCam.cpasVer      = rd(gCam.cpas, 0x0000u);
-        gCam.cciVer       = rd(gCam.cci0, kCciHwVersion) | (rd(gCam.cci1, kCciHwVersion) << 16);
+        if (!(gCam.qchAfter & 1u) || gCam.qchAfter == UINT32_MAX) { gCam.err = -15; return false; }
         gCam.csidLite0Ver = rd(gCam.ifeLite0, 0x0000u);
         gCam.vfeLite0Ver  = rd(gCam.ifeLite0, 0x1000u);
-
-        // 8. CCI0 and CCI1 pins + reset + timing
-        setPinMux(0, 1, 3, 0, false); // gpio113 cci_i2c_sda0
-        setPinMux(1, 1, 3, 0, false); // gpio114 cci_i2c_scl0
-        setPinMux(2, 1, 3, 0, false); // gpio115 cci_i2c_sda1
-        setPinMux(3, 1, 3, 0, false); // gpio116 cci_i2c_scl1
-        setPinMux(4, 1, 3, 0, false); // gpio117 cci_i2c_sda2
-        setPinMux(5, 1, 3, 0, false); // gpio118 cci_i2c_scl2
-        if (!cciReset()) { gCam.err = -9; return false; }
-        cciConfigureTiming(kFrontSensor);
-        cciConfigureTiming(kRearSensor);
-        gCam.clocksInit = true;
+        gCam.captureClocks = true;
     }
     return true;
 }
@@ -1038,39 +961,40 @@ static bool powerSensor(bool rear, bool on, bool capture)
         return false; // OV16A1Q needs 24 MHz. No oscillator fallback.
     // ldoi3 is a proxy supply shared with UFS, DSI, PCIe and USB. Leave it
     // under platform ownership. Only ldoi2 is local to the CSI PHY group.
+    if (!cameraOwned(capture)) { gCam.fault = true; return false; }
+    if (on && (gCam.fault || gCam.held)) return false;
+    const unsigned pin = rear ? 4u : 8u; // MCLK, reset, custom1, standby
+    if (on && !setGpioOut(pin + 1, false)) { gCam.fault = true; return false; }
     if (capture && on) {
-        if (!setVrmLdo(gCam.ldoAddr[2], 900u, true)) {
-            (void)setVrmLdo(gCam.ldoAddr[2], 0, false);
-            return false;
-        }
+        if (!setVrmLdo(2, true)) return false;
         IOSleep(1);
     }
-    const unsigned pin = rear ? 6u : 10u; // MCLK, reset, custom1, standby
-    if (on) setGpioOut(pin + 1, false);
     bool ok = nx769j::power(rear, on, [&](const nx769j::PowerStep &step) {
         bool enabled = step.value != 0;
         bool done = true;
         switch (step.code) {
-            case nx769j::Custom1: setGpioOut(pin + 2, enabled); break;
-            case nx769j::Standby: setGpioOut(pin + 3, enabled); break;
-            case nx769j::Reset: setGpioOut(pin + 1, enabled); break;
+            case nx769j::Custom1: done = setGpioOut(pin + 2, enabled); break;
+            case nx769j::Standby: done = setGpioOut(pin + 3, enabled); break;
+            case nx769j::Reset: done = setGpioOut(pin + 1, enabled); break;
             case nx769j::Digital:
-                done = rear && setVrmLdo(gCam.ldoAddr[1], 1104u, enabled);
+                done = rear && setVrmLdo(1, enabled);
                 break;
             case nx769j::Io:
-                done = setVrmLdo(gCam.ldoAddr[0], 1800u, enabled);
+                done = setVrmLdo(0, enabled);
                 break;
             case nx769j::Mclk:
-                if (enabled) setPinMux(pin, 1, 0, 1, false);
-                done = cbcrEnable(gCam.camcc, rear ? kCamMclk2Cbcr : kCamMclk4Cbcr, enabled);
-                if (!enabled) setPinMux(pin, 1, 1, 1, false);
+                done = (!enabled || setPinMux(pin, 1, 0, 0, false)) &&
+                       cbcrEnable(gCam.camcc, rear ? kCamMclk2Cbcr : kCamMclk4Cbcr, enabled);
+                if (!enabled && done) done = setPinMux(pin, 1, 1, 0, false);
                 break;
         }
+        if (!done) gCam.fault = true;
         if (step.delayMs) IOSleep(step.delayMs);
         return done;
     });
-    if (capture && (!on || !ok) && !setVrmLdo(gCam.ldoAddr[2], 0, false)) ok = false;
-    return ok;
+    if (capture && (!on || !ok) && !setVrmLdo(2, false)) ok = false;
+    if ((!on || !ok) && gCam.held) gCam.fault = true;
+    return ok && !gCam.fault;
 }
 
 static void csiphyStart3LaneCphy(const Window &phy, uint8_t settleCnt)
@@ -1158,6 +1082,17 @@ static int stopCapture(bool rear, bool streaming)
     return rc ? rc : (off ? 0 : -EIO);
 }
 
+static bool waitCsidReset(const Window &ife)
+{
+    for (unsigned i = 0; i < 2000; ++i) {
+        const uint32_t irq = rd(ife, 0x007cu);
+        if (irq == UINT32_MAX) return false;
+        if (irq & 1u) return true;
+        IODelay(5);
+    }
+    return false;
+}
+
 static int32_t runCaptureTest(uint32_t sensorSel)
 {
     // 1/2: front/rear line-based WM0. 3/4: front/rear frame-based WM0.
@@ -1171,15 +1106,11 @@ static int32_t runCaptureTest(uint32_t sensorSel)
 
     IOLockLock(gCam.lock);
 
+    if (gCam.streamActive || gCam.fault) { IOLockUnlock(gCam.lock); return -EBUSY; }
     if (!setupCamSmmu()) { st.rc = -EIO; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
     if (!allocDmaBuffer()) { st.rc = -ENOMEM; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
     if (!ensureSubsysReady()) { st.rc = -EIO; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
     if (!powerSensor(rear, true, true)) { st.rc = -EIO; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
-
-    // Clear any stale Apps SMMU global/CB fault flags before capture
-    const uint32_t cbOff = (gCam.smmuPages + gCam.smmuBank) * 4096u;
-    wr(gCam.smmu, 0x48u, 0xffffffffu);
-    wr(gCam.smmu, cbOff + 0x58u, 0xffffffffu);
 
     st.dmaPa = gCam.dmaPa[0];
     const uint32_t frameBytes = st.stride * st.height;
@@ -1200,9 +1131,12 @@ static int32_t runCaptureTest(uint32_t sensorSel)
     wr(ife, 0x0204u, 0u); // CSI2 RX cfg1 off
     wr(ife, 0x000cu, (1u << 4) | 1u); // complete CSID, immediate
     wr(ife, 0x0010u, 2u);             // SW reset
-    for (unsigned i = 0; i < 2000; ++i) {
-        if (rd(ife, 0x007cu) & 1u) break;
-        IODelay(5);
+    if (!waitCsidReset(ife)) {
+        gCam.fault = true;
+        (void)stopCapture(rear, false);
+        gCam.err = -ETIMEDOUT;
+        IOLockUnlock(gCam.lock);
+        return -ETIMEDOUT;
     }
     wr(ife, 0x0084u, 0xffffffffu);
     wr(ife, 0x0094u, 0xffffffffu);
@@ -1318,7 +1252,7 @@ static int32_t runCaptureTest(uint32_t sensorSel)
     st.vfeTopIrq     = rd(ife, 0x101cu);
     st.smmuGfsr      = rd(gCam.smmu, 0x48u);
     st.smmuGfsynr1   = rd(gCam.smmu, 0x54u);
-    st.smmuCbFsr     = rd(gCam.smmu, cbOff + 0x58u);
+    // An inherited bypass route has no private context-bank faults.
     st.phySt0        = rd(phy, 0x00c0u);
     st.phySt1        = rd(phy, 0x00c4u);
     st.phySt2        = rd(phy, 0x1014u);
@@ -1538,22 +1472,24 @@ static bool bringUpSubsysForProbe()
 {
     IOLockLock(gCam.lock);
     gCam.stage = 1;
-    if (!ensureSubsysReady()) { IOLockUnlock(gCam.lock); return false; }
+    if (!ensureSubsysReady(false)) { IOLockUnlock(gCam.lock); return false; }
 
     gCam.stage = 11;
     if (powerSensor(false, true, false)) {
-        gCam.gpio7Diag = (rd(gCam.gpio[11], 0) & 0xffffu) | ((rd(gCam.gpio[11], 4) & 0xfu) << 16) |
-                         ((rd(gCam.gpio[10], 0) & 0xfffu) << 20);
+        gCam.gpio7Diag = (rd(gCam.gpio[9], 0) & 0xffffu) | ((rd(gCam.gpio[9], 4) & 0xfu) << 16) |
+                         ((rd(gCam.gpio[8], 0) & 0xfffu) << 20);
         recordProbe(false, nx769j::probe(kFrontSensor, cciRead16));
         if (!powerSensor(false, false, false)) { gCam.err = -10; IOLockUnlock(gCam.lock); return false; }
     } else recordProbe(false, {0, 0, -EIO});
 
+    if (gCam.fault || gCam.held) { gCam.err = -10; IOLockUnlock(gCam.lock); return false; }
     gCam.stage = 12;
     if (powerSensor(true, true, false)) {
         recordProbe(true, nx769j::probe(kRearSensor, cciRead16));
         if (!powerSensor(true, false, false)) { gCam.err = -10; IOLockUnlock(gCam.lock); return false; }
     } else recordProbe(true, {0, 0, -EIO});
 
+    if (gCam.fault || gCam.held) { gCam.err = -10; IOLockUnlock(gCam.lock); return false; }
     gCam.stage = 13;
     IOLockUnlock(gCam.lock);
     return true;
@@ -1562,27 +1498,50 @@ static bool bringUpSubsysForProbe()
 static void cameraWorker(void *, wait_result_t)
 {
     IOSleep(5000);
-    if (bringUpSubsysForProbe() && (gCam.frontPresent || gCam.rearPresent))
-        opd2404_uvc_start();
+    const bool ok = bringUpSubsysForProbe();
+    const bool capture = ok && (gCam.frontPresent || gCam.rearPresent) && setupCamSmmu();
+    printf("NX769J camera: probe stage=%u err=%d drv=0x%x rpmh=0x%x front=%u rear=%u capture=%u\n",
+           gCam.stage, gCam.err, gCam.drvId, gCam.rpmhMask, unsigned(gCam.frontPresent),
+           unsigned(gCam.rearPresent), unsigned(capture));
+    __atomic_store_n(&gStarted, ok ? 2u : 4u, __ATOMIC_RELEASE);
+    if (capture) opd2404_uvc_start();
     thread_terminate(current_thread());
 }
 
 } // namespace
+
+bool nx769j_camera_grant(const nx769j::CameraGrant &grant)
+{
+    uint32_t expected = 0;
+    if (!grant.owned ||
+        !__atomic_compare_exchange_n(&gStarted, &expected, 3u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return false;
+    const bool available = !gCam.grant.owned;
+    if (available) gCam.grant = grant;
+    __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+    return available;
+}
+
+extern "C" {
+void (*nx769j_camera_late)(void) = opd2404_camera_start;
+}
 
 extern "C" void opd2404_camera_start(void)
 {
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
-    gCam.lock = IOLockAlloc();
-    if (!gCam.lock) return;
+    if (!gCam.lock) gCam.lock = IOLockAlloc();
+    if (!gCam.lock) { __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE); return; }
     thread_t thr = nullptr;
     if (kernel_thread_start(cameraWorker, nullptr, &thr) == KERN_SUCCESS)
         thread_deallocate(thr);
+    else __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" bool opd2404_camera_is_present(uint32_t camIdx)
 {
+    if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) != 2) return false;
     if (camIdx == kOpdCamRear)  return gCam.rearPresent;
     if (camIdx == kOpdCamFront) return gCam.frontPresent;
     return false;
@@ -1590,19 +1549,15 @@ extern "C" bool opd2404_camera_is_present(uint32_t camIdx)
 
 extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
 {
-    if (!gCam.lock || camIdx >= kOpdCamCount) return EINVAL;
+    if (camIdx >= kOpdCamCount) return EINVAL;
+    if (!opd2404_camera_is_present(camIdx)) return ENODEV;
     IOLockLock(gCam.lock);
     if (gCam.streamActive) {
-        if (gCam.streamCamIdx == camIdx) {
-            IOLockUnlock(gCam.lock);
-            return 0;
-        }
         IOLockUnlock(gCam.lock);
-        opd2404_camera_stream_close(gCam.streamCamIdx);
-        IOLockLock(gCam.lock);
+        return EBUSY;
     }
 
-    if (!setupCamSmmu() || !allocDmaBuffer() || !ensureSubsysReady()) {
+    if (gCam.fault || !setupCamSmmu() || !allocDmaBuffer() || !ensureSubsysReady()) {
         IOLockUnlock(gCam.lock);
         return EIO;
     }
@@ -1639,9 +1594,12 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
     wr(ife, 0x0204u, 0u);
     wr(ife, 0x000cu, (1u << 4) | 1u);
     wr(ife, 0x0010u, 2u);
-    for (unsigned i = 0; i < 2000; ++i) {
-        if (rd(ife, 0x007cu) & 1u) break;
-        IODelay(5);
+    if (!waitCsidReset(ife)) {
+        gCam.fault = true;
+        (void)stopCapture(rear, false);
+        gCam.err = -ETIMEDOUT;
+        IOLockUnlock(gCam.lock);
+        return ETIMEDOUT;
     }
     wr(ife, 0x0084u, 0xffffffffu);
     wr(ife, 0x0094u, 0xffffffffu);
@@ -1714,7 +1672,13 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
 extern "C" int opd2404_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq)
 {
     if (!dstYuy2 || camIdx >= kOpdCamCount) return EINVAL;
-    if (!gCam.streamActive || gCam.streamCamIdx != camIdx) return ENODEV;
+    if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) != 2) return ENODEV;
+    struct Guard {
+        Guard() { IOLockLock(gCam.lock); }
+        ~Guard() { IOLockUnlock(gCam.lock); }
+    } guard;
+    if (!gCam.streamActive || gCam.streamCamIdx != camIdx ||
+        __atomic_load_n(&gCam.streamStopReq, __ATOMIC_ACQUIRE)) return ENODEV;
 
     const uint32_t wantPrev = outSeq ? *outSeq : 0u;
     uint32_t seq = __atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE);
@@ -1743,9 +1707,9 @@ extern "C" int opd2404_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2
 
 extern "C" void opd2404_camera_stream_close(uint32_t camIdx)
 {
-    if (!gCam.lock) return;
+    if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) != 2) return;
     IOLockLock(gCam.lock);
-    if (!gCam.streamActive || (camIdx < kOpdCamCount && gCam.streamCamIdx != camIdx)) {
+    if (!gCam.streamActive || gCam.streamCamIdx != camIdx) {
         IOLockUnlock(gCam.lock);
         return;
     }
@@ -1754,6 +1718,12 @@ extern "C" void opd2404_camera_stream_close(uint32_t camIdx)
         if (__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) break;
         IOSleep(2);
     }
+    if (!__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) {
+        // Leave the hardware and ownership intact until the worker exits.
+        gCam.err = -ETIMEDOUT;
+        IOLockUnlock(gCam.lock);
+        return;
+    }
     (void)stopCapture(gCam.streamCamIdx == kOpdCamRear, true);
     gCam.streamActive = false;
     IOLockUnlock(gCam.lock);
@@ -1761,18 +1731,18 @@ extern "C" void opd2404_camera_stream_close(uint32_t camIdx)
 
 extern "C" int opd2404_camera_capture_test(int sensorSel)
 {
-    if (!gCam.lock) return EINVAL;
+    if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) != 2) return ENODEV;
     if (sensorSel == 10 || sensorSel == 11) {
         // Live end-to-end streaming snapshot via exact UVC streaming path:
         // 10 = Rear S5KGN5SP03, 11 = Front OV16A1Q
         const uint32_t camIdx = (sensorSel == 10) ? kOpdCamRear : kOpdCamFront;
-        if (!gCam.snapYuy2) {
-            gCam.snapYuy2 = static_cast<uint8_t *>(IOMallocData(kOpdCamOutYuy2Bytes));
-            if (!gCam.snapYuy2) return ENOMEM;
-        }
-        gCam.snapBytes = 0;
         int rc = opd2404_camera_stream_open(camIdx);
         if (rc != 0) return rc;
+        if (!gCam.snapYuy2) {
+            gCam.snapYuy2 = static_cast<uint8_t *>(IOMallocData(kOpdCamOutYuy2Bytes));
+            if (!gCam.snapYuy2) { opd2404_camera_stream_close(camIdx); return ENOMEM; }
+        }
+        gCam.snapBytes = 0;
         uint32_t seq = 0;
         for (int f = 0; f < 25; ++f) {
             rc = opd2404_camera_stream_grab_yuy2(camIdx, gCam.snapYuy2, &seq);
@@ -1784,7 +1754,7 @@ extern "C" int opd2404_camera_capture_test(int sensorSel)
         return rc;
     }
     if (sensorSel < 1 || sensorSel > 4) return EINVAL;
-    if (gCam.streamActive) opd2404_camera_stream_close(gCam.streamCamIdx);
+    if (!opd2404_camera_is_present((sensorSel & 1) ? kOpdCamFront : kOpdCamRear)) return ENODEV;
     return -runCaptureTest(uint32_t(sensorSel));
 }
 
@@ -1798,9 +1768,15 @@ extern "C" const void *opd2404_camera_snapshot_buf(size_t *outLen)
 extern "C" size_t opd2404_camera_report(char *dst, size_t cap)
 {
     if (!dst || !cap) return 0;
+    const auto state = __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE);
+    if (state != 2u && state != 4u) {
+        const int n = snprintf(dst, cap, "NX769J camera: worker=%u\n", state);
+        return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1) : 0;
+    }
+    IOLockLock(gCam.lock);
     const auto &c = gCam.lastCap;
     int n = snprintf(dst, cap,
-        "NX769J camera: stage=%u err=%d rpmh=0x%x smmu=0x%x gdsc=0x%x pll0=0x%x pll2=0x%x "
+        "NX769J camera: stage=%u err=%d rpmh=0x%x drv=0x%x held=0x%x fault=%u smmu=0x%x gdsc=0x%x pll0=0x%x pll2=0x%x "
         "gcc_axi=0x%x/0x%x qch=0x%x->0x%x(c=0x%x) noc_rcg=0x%x/0x%x noc_clk=0x%x/0x%x/0x%x aon=0x%x/0x%x "
         "cpas=0x%x cci0=0x%x csid_lite0=0x%x vfe_lite0=0x%x "
         "front_ov16a1q=(rc=%d sid=0x%02x id=0x%04x irq=0x%x g7=0x%08x present=%u) "
@@ -1811,14 +1787,15 @@ extern "C" size_t opd2404_camera_report(char *dst, size_t cap)
         "vfe=(addr=0x%x rb=0x%x/0x%x ovf=0x%x vio=0x%x dbg=0x%x/0x%x/0x%x) "
         "noc=(err=0x%x sbm=0x%x log0=0x%x) smmu_flt=(gfsr=0x%x synr1=0x%x cbfsr=0x%x) phy=(0x%x,0x%x,0x%x clk=0x%x) sens_rb=0x%06x "
         "pix=(chg=%u min=%u max=%u avg=%u csum=0x%08x)\n",
-        gCam.stage, gCam.err, gCam.rpmhMask, gCam.smmuStatus, gCam.gdscVal, gCam.pll0Mode, gCam.pll2Mode,
+        gCam.stage, gCam.err, gCam.rpmhMask, gCam.drvId, gCam.held, unsigned(gCam.fault), gCam.smmuStatus, gCam.gdscVal, gCam.pll0Mode, gCam.pll2Mode,
         gCam.gccHfAxi, gCam.gccSfAxi, gCam.qchBefore, gCam.qchAfter, gCam.qchCtrl,
         gCam.nocRcgCmd, gCam.nocRcgCfg, gCam.nocRtCbcr, gCam.nocNrtCbcr, gCam.icpCbcr,
         gCam.aonSel0, gCam.aonSel1,
         gCam.cpasVer, gCam.cciVer, gCam.csidLite0Ver, gCam.vfeLite0Ver,
         gCam.frontRc, gCam.frontSid, gCam.frontId, gCam.frontIrq, gCam.gpio7Diag, unsigned(gCam.frontPresent),
         gCam.rearRc, unsigned(kRearSensor.sid7), gCam.rearId, gCam.rearIrq, unsigned(gCam.rearPresent),
-        unsigned(gCam.streamActive), gCam.streamCamIdx, gCam.streamSeq, gCam.streamFramesOk,
+        unsigned(gCam.streamActive), gCam.streamCamIdx, __atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gCam.streamFramesOk, __ATOMIC_ACQUIRE),
         gCam.ispGain, gCam.awbRGain, gCam.awbBGain,
         gCam.streamMeanR, gCam.streamMeanG, gCam.streamMeanB, gCam.streamYMin, gCam.streamYMax,
         c.rc, c.sensor, c.width, c.height, c.stride, (unsigned long long)c.dmaPa,
@@ -1828,6 +1805,7 @@ extern "C" size_t opd2404_camera_report(char *dst, size_t cap)
         c.nocErrVld, c.nocSbm, c.nocErrLog0,
         c.smmuGfsr, c.smmuGfsynr1, c.smmuCbFsr, c.phySt0, c.phySt1, c.phySt2, c.phyClkRb, c.sensRb,
         c.changedBytes, c.pixMin, c.pixMax, c.pixAvg, c.checksum);
+    IOLockUnlock(gCam.lock);
     size_t used = n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1) : 0;
     if (used + 1 < cap)
         used += opd2404_uvc_report(dst + used, cap - used);

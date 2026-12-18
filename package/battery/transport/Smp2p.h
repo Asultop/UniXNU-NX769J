@@ -21,7 +21,7 @@ public:
         unsigned slot = MaxEntries;
     };
 
-    Event observe(const uint8_t *item, size_t size) {
+    Event observe(const uint8_t *item, size_t size, bool newlyAllocated = false) {
         Event e = decode(item, size);
         if (e.valid && previous_.valid) {
             e.restart = e.features != previous_.features || e.ackFlags != previous_.ackFlags;
@@ -32,6 +32,11 @@ public:
                           (previous_.ready || ((e.changed & Ready) && !(previous_.value & (Fatal | StopAck))));
             }
         }
+        // A measured empty partition tail before authenticated PIL can date
+        // the first publication even if the DSP reached Ready before XNU.
+        if (newlyAllocated && e.valid && e.hasSlave && !previous_.hasSlave &&
+            !e.restart && !e.ackFlags && (e.value & (Fatal | Ready | StopAck)) == Ready)
+            e.ready = true;
         previous_ = e;
         return e;
     }

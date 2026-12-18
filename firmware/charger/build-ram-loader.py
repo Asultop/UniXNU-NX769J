@@ -25,7 +25,7 @@ def checked_replace(path, old, new):
     path.write_text(text.replace(old, new))
 
 
-def stage(core, mu, work):
+def stage(core, mu, work, base, late):
     component = core / 'drivers/DarwinBoot'
     head = subprocess.check_output(['git', '-C', component, 'rev-parse', 'HEAD'], text=True).strip()
     if head != '59fcf5d493a579d1a8a81b758a06686ff23f3910':
@@ -47,13 +47,62 @@ def stage(core, mu, work):
         shutil.copyfile(decoder / name, driver / name)
     shutil.copytree(decoder / 'Sdk', driver / 'Sdk')
     inf = driver / 'DarwinBoot.inf'
+    if late:
+        # Each driver allowed to coexist with the GLINK owner is identified
+        # by a file GUID from the original pinned FD. Keep the DXE core first.
+        ffs = runpy.run_path(str(ROOT / 'scripts/extract-uefi-drivers.py'))
+        rows = [r for r in ffs['flatten'](ffs['collect'](base)) if r['type'] in (5, 7, 9)]
+        if (len(rows) != 40 or rows[0]['name'] != 'DxeCore' or
+                len(set(r['guid'] for r in rows)) != len(rows)):
+            raise ValueError('Unexpected R24 loaded-image inventory')
+        (driver / 'NxAdspFv.inc').write_text(''.join(
+            '  {' + ','.join(hex(x) for x in bytes.fromhex(r['guid'])) + '},\n' for r in rows))
+        extra = ('NxAdspRuntime.c', 'NxAdspRuntime.h', 'NxAdspEdge.h', 'NxAdspBoard.c',
+                 'NxAdspBridge.h', 'Nx769jChargerMailbox.h', 'Nx769jChargerEvidence.c',
+                 'Nx769jChargerEvidence.h', 'NxAdspProviders.c', 'NxAdspProviders.h')
+        for name in extra:
+            source = HERE / 'owner' if name.startswith('NxAdspProviders') else HERE
+            shutil.copyfile(source / name, driver / name)
+        files += extra
+        incl = HERE.parent / 'Platforms/ZTE/nx769jPkg/Include'
+        for name in ('Nx769jBootLayout.h', 'Nx769jAndroidBoot.h'):
+            shutil.copyfile(incl / name, driver / name)
+        checked_replace(driver / 'Nx769jChargerEvidence.c', '../Platforms/ZTE/nx769jPkg/Include/', '')
+        checked_replace(inf, '[LibraryClasses]', '[LibraryClasses]\n  DevicePathLib\n  FdtLib\n  HobLib')
+        checked_replace(inf, '[Guids]', '[Guids]\n  gEfiHobMemoryAllocModuleGuid')
+        checked_replace(inf, '[Protocols]', '[Protocols]\n  gEfiFirmwareVolume2ProtocolGuid')
+        with inf.open('a') as stream:
+            stream.write('\n[BuildOptions]\n  *_*_*_CC_FLAGS = -DNX_ADSP_LATE\n')
+        checked_replace(pkg / 'DarwinBoot.dsc', '[LibraryClasses]',
+                        '[LibraryClasses]\n  FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf\n'
+                        '  HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf')
     checked_replace(inf, '[Sources]', '[Sources]\n  ' + '\n  '.join(files) +
                     '\n  LzmaDecompress.c\n  Sdk/C/LzmaDec.c')
     checked_replace(inf, '[Packages]', '[Packages]\n  MdeModulePkg/MdeModulePkg.dec\n  CryptoPkg/CryptoPkg.dec')
     checked_replace(inf, '[Protocols]', '[Protocols]\n  gEfiPartitionInfoProtocolGuid')
     checked_replace(driver / 'DarwinBoot.c', '#include "Launch.h"', '#include "Launch.h"\n#include "NxAdspRam.h"')
     anchor = '  Status = ReadBootVideo (Video);'
-    checked_replace(driver / 'DarwinBoot.c', anchor, (HERE / 'RamHandoff.inc').read_text() + '\n' + anchor)
+    source = driver / 'DarwinBoot.c'
+    if late:
+        checked_replace(source, '#include "NxAdspRam.h"',
+                        '#include "NxAdspRam.h"\n#include "NxAdspBridge.h"')
+        checked_replace(source, '  EFI_PHYSICAL_ADDRESS            Observer = 0;',
+                        '  EFI_PHYSICAL_ADDRESS            Observer = 0;\n'
+                        '  EFI_HANDLE AdspVolume = NULL;\n  BOOLEAN AdspLoaded = FALSE;\n'
+                        '  NX_ADSP_RUN AdspRun = {0};')
+        checked_replace(source, anchor, (HERE / 'StageAdsp.inc').read_text() + '\n' + anchor)
+        commit = '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");'
+        checked_replace(source, commit, (HERE / 'CommitAdsp.inc').read_text() + '\n' + commit)
+        start = '      UINT64 Mailbox = (Observer != 0) ? NxStartObserver (Observer) : 0;'
+        # Failed post-exit attestation leaves the mailbox preparing. XNU
+        # refuses both owners but can still bring up its console and watchdog.
+        checked_replace(source, start, '      if (AdspRun.Committed && NxAdspFinish (&AdspRun, Status)) {\n'
+                        '        DarwinFlush ((UINTN)AdspRun.Box, sizeof (*AdspRun.Box));\n'
+                        '      }\n' + start)
+        checked_replace(source, 'Fail:\n  if (Observer != 0)', 'Fail:\n'
+                        '  NxAdspAbort (AdspVolume, AdspLoaded, &AdspRun);\n  if (Observer != 0)')
+    else:
+        checked_replace(source, anchor, (HERE / 'RamHandoff.inc').read_text() + '\n' + anchor)
     checked_replace(pkg / 'DarwinBoot.dsc', '  Test/Validation.inf', '')
 
 
@@ -78,7 +127,7 @@ def build(core, mu, work, out):
     return pe
 
 
-def repack(core, mu, base, pe, out):
+def repack(core, mu, base, pe, out, stock=None, donor=None):
     sys.path.insert(0, str(core / 'scripts'))
     from unixnu import boot_template as bt
     tool = mu / 'BaseTools/Source/C/bin/LzmaCompress'
@@ -92,6 +141,10 @@ def repack(core, mu, base, pe, out):
 
     with patch.object(bt.lzma, 'compress', compress):
         fd, report = bt.replace_loader(base, pe, LOADER)
+    if stock:
+        from owner.ram_config import include_config
+        fd, config = include_config(bt, fd, donor.read_bytes(), stock.read_bytes(), compress)
+        print('PIL config', config)
     size = len(bt.compressed_volume(fd)[4]) - 8
     if size > 0x410000 or len(fd) != 0x300000 or report['preserved_modules'] < 39:
         raise ValueError(f'Unexpected firmware layout, expanded bytes {size:#x}')
@@ -103,7 +156,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('core', 'mu', 'base', 'out'):
         parser.add_argument('--' + option, required=True, type=Path)
+    parser.add_argument('--stock', type=Path, help='HyperOS4 uefi.img for the late provider build')
+    parser.add_argument('--donor', type=Path, help='matching donor for the Freeform config')
     args = parser.parse_args()
+    if bool(args.donor) != bool(args.stock):
+        parser.error('Specify both --stock and --donor for late provider support')
     base = args.base.read_bytes()
     if hashlib.sha256(base).hexdigest() != R24:
         parser.error('Expected the R24 normal FD')
@@ -111,5 +168,5 @@ if __name__ == '__main__':
     out.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='nx769j-ram-') as scratch:
         work = Path(scratch)
-        stage(core, mu, work)
-        repack(core, mu, base, build(core, mu, work, out), out)
+        stage(core, mu, work, base, bool(args.stock))
+        repack(core, mu, base, build(core, mu, work, out), out, args.stock, args.donor)

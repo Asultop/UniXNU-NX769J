@@ -146,8 +146,8 @@ ChosenAddress (CONST VOID *Fdt, INT32 Chosen, CONST CHAR8 *Name)
 }
 
 // Only the normal power-on layout has the entry shim's live ABL checksums.
-STATIC BOOLEAN
-NormalBoot (VOID)
+BOOLEAN
+NxAdspNormalBoot (VOID)
 {
   CONST struct nx_boot_info *Info = (VOID *)(UINTN)(NX_BASE + NX_INFO);
   UINT64 Packed;
@@ -342,7 +342,7 @@ Nx769jCollectChargerEvidence (CONST NX769J_CHARGER_MEDIA *Media, NX769J_CHARGER_
   if (!Media || !Media->Lun1 || !Media->Lun4 || !Media->Modem ||
       Media->Lun1 == Media->Lun4 || Media->Modem == Media->Lun1 || Media->Modem == Media->Lun4 ||
       !Boot->XnuAfterBds || !Boot->ExclusiveUfsHandoff || !Boot->AuditedPilDrivers ||
-      EfiGetCurrentTpl () != TPL_APPLICATION || !NormalBoot ()) {
+      EfiGetCurrentTpl () != TPL_APPLICATION || !NxAdspNormalBoot ()) {
     return EFI_ACCESS_DENIED;
   }
   UINTN Size = Sha256GetContextSize ();

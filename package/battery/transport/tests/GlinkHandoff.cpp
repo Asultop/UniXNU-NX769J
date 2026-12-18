@@ -161,6 +161,48 @@ static void invalid() {
 int main() {
     invalid();
     cycle();
+    // The remote peer may publish 443 and Ready between PIL and XNU.
+    // Only a verified empty allocation tail can date that first sample.
+    for (unsigned i = 0; i < 10; ++i) {
+        Board b;
+        assert(NxCaptureColdEdge(b.mem, sizeof(b.mem), &b.proof.Baseline));
+        b.appendPeerFirst();
+        b.in[9] = Smp2p::Ready;
+        assert(NxEdgeSnapshot(b.mem, sizeof(b.mem), 0));
+        assert(!NxEdgeSnapshot(b.mem, sizeof(b.mem), 1));
+        switch (i) {
+        case 0:
+            assert(b.bind() && b.tick() == Step::Progress);
+            b.in[9] = 0;
+            b.lost();
+            continue;
+        case 1: b.proof.Baseline.Words[2] -= 8; break;
+        case 2: b.proof.Baseline.Words[84] = 1; break;
+        case 3: b.in[9] |= Smp2p::Fatal; break;
+        case 4: b.in[9] |= Smp2p::StopAck; break;
+        case 5: b.in[4] = Smp2p::RestartDone; break;
+        case 6: b.d[0] = 8; break;
+        case 7: b.proof.Baseline = {}; break;
+        case 8: b.toc[12] = 64; break;
+        case 9: b.toc[11] = b.part[1] = 2; break;
+        }
+        b.denied();
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        Board b;
+        switch (i) {
+        case 0: b.d[1] = 8; break;
+        case 1: b.d[3] = 8; break;
+        case 2: b.addAp(); break;
+        case 3: b.appendPeerFirst(); break;
+        case 4: b.toc[2] = 2; b.toc[20] = b.Part; b.toc[21] = 32; break;
+        case 5: b.part[9] = 24; break;
+        case 6: b.part[4] -= 32; break;
+        case 7: b.toc[12] = 0; break;
+        }
+        assert(!NxCaptureColdEdge(b.mem, sizeof(b.mem), &b.proof.Baseline));
+        assert(!NxEdgeReceipt(&b.proof.Baseline));
+    }
     {
         Board b;
         b.appendPeerFirst();

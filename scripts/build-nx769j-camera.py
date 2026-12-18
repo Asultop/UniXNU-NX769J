@@ -177,6 +177,7 @@ def main() -> int:
         "tree": str(tree),
         "driver_inputs": {str(p.relative_to(ROOT)): sha256(p) for p in (
             ROOT / "package/QcomRpmh.c", ROOT / "package/QcomRpmh.h", ROOT / "package/usb/AppsSmmuLock.h",
+            ROOT / "package/battery/adsp/Drv2.h",
         )},
         "recipe_sha256": {p.name: sha256(p) for p in (c_recipe, cpp_recipe)},
         "objects": [path.name for path in objects],

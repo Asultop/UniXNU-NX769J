@@ -23,6 +23,23 @@ inputs = importlib.import_module((__package__ + '.' if __package__ else '') + 'p
 
 
 class WifiTests(unittest.TestCase):
+    def test_kiwi_release(self):
+        root = Path(__file__).resolve().parents[1]
+        public = root / 'out/r29-wifi/firmware'
+        modem = Path(os.environ.get('NX769J_FIRMWARE', 'D:/FastBOOT/NX769J')) / 'HyperOS4/Firmware/Firmware/modem.img'
+        if not modem.is_file() or not (public / 'm3.bin').is_file():
+            self.skipTest('requires the HyperOS4 release and WCN7850 hw2.0 firmware')
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'candidate'
+            files = inputs.stage_kiwi(modem, public, dest)
+            self.assertEqual({name: item['bytes'] for name, item in files.items()},
+                             {'amss.bin': 6365248, 'board.bin': 88704, 'm3.bin': 299660, 'regdb.bin': 24278})
+            self.assertEqual((dest / 'Notice.txt').read_bytes(), (public / 'Notice.txt').read_bytes())
+            (dest / 'm3.bin').write_bytes(b'wrong firmware')
+            with self.assertRaises(ValueError):
+                inputs.stage_kiwi(modem, dest, Path(tmp) / 'bad')
+            self.assertFalse((Path(tmp) / 'bad').exists())
+
     def test_transport(self):
         root = Path(__file__).resolve().parents[1]
         dtbs = [root / 'out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb',
@@ -31,6 +48,11 @@ class WifiTests(unittest.TestCase):
         if not profiles:
             self.skipTest('saved Android trees unavailable')
         report, header = profiles[0]
+        for path in dtbs:
+            if path.is_file():
+                radio = inputs.stock_fdt.tree(path.read_bytes())[wifi.RADIO]
+                self.assertEqual(radio['reg-names'], b'smmu_iova_ipa\0')
+                self.assertEqual(inputs.u32s(radio['reg']), [0xb0000000, 0x10000])
         for other, generated in profiles:
             self.assertEqual(report['transport'], other['transport'])
             self.assertEqual(header, generated)
@@ -48,11 +70,12 @@ class WifiTests(unittest.TestCase):
             (Path(tmp) / 'Nx769jWifiProfile.inc').write_text(header, encoding='utf8')
             exe = Path(tmp) / 'transport.exe'
             driver = root / 'drivers/Ath12kWifi'
+            staged = inputs.stage_pci(Path(tmp))
             flags = []
             if pinned := os.environ.get('NX_WIFI_PINNED'):
                 # Linux hosts need errno definitions before the shim shadows linux/errno.h.
                 flags += ['-DNX_WIFI_PCI', '-Wl,--gc-sections']
-                for source in (driver / 'src/nw_pci.c', root / 'package/tests/WifiTransportPci.c'):
+                for source in (staged, root / 'package/tests/WifiTransportPci.c'):
                     obj = Path(tmp) / (source.stem + '.o')
                     subprocess.run(['clang', '-std=gnu11', '-ffunction-sections', '-D_POSIX_C_SOURCE=200809L',
                                     '-include', 'asm-generic/errno.h', '-Wno-macro-redefined',
@@ -63,6 +86,30 @@ class WifiTests(unittest.TestCase):
                             '-I', str(driver / 'include'), *flags,
                             str(root / 'package/tests/WifiTransport.cpp'), '-o', str(exe)], check=True)
             subprocess.run([exe], check=True, timeout=5)
+
+            package = root / 'package'
+            link = Path(tmp) / 'pcie-link.exe'
+            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', tmp,
+                            '-I', driver / 'include', package / 'WifiPcieLink.cpp',
+                            package / 'tests/WifiPcieLink.cpp', '-o', link], check=True)
+            for scenario in ('normal', 'denied', 'ipa', 'clocks', 'reference', 'reset', 'warm', 'phy',
+                             'lost', 'pipe', 'atu', 'link', 'dll', 'foreign', 'window', 'endpoint',
+                             'active', 'crs', 'size', 'withdraw'):
+                with self.subTest(link=scenario):
+                    subprocess.run([link, scenario], check=True, timeout=5)
+            rpmh = Path(tmp) / 'rpmh.o'
+            subprocess.run([os.getenv('CC', 'gcc'), '-std=c11', '-c', package / 'QcomRpmh.c',
+                            '-o', rpmh], check=True)
+            runtime = Path(tmp) / 'runtime.exe'
+            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
+                            '-I', tmp, '-I', driver / 'include', *flags, rpmh,
+                            package / 'Nx769jWcnPower.cpp', package / 'WifiRuntime.cpp',
+                            package / 'tests/WifiRuntime.cpp', '-o', runtime], check=True)
+            for scenario in ('normal', 'link', 'bhi', 'no-rom', 'rddm', 'memory', 'control',
+                             'master', 'driver', 'msi', 'msi32', 'masked32', 'sync', 'double-free', 'timeout',
+                             'stuck', 'release'):
+                with self.subTest(scenario=scenario):
+                    subprocess.run([runtime, scenario], check=True, timeout=5)
 
     def test_firmware_pins(self):
         with tempfile.TemporaryDirectory() as tmp:

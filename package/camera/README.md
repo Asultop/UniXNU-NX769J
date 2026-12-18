@@ -136,6 +136,22 @@ separate output root and pass adapters.json as the kernel report.
 The candidate includes the driver but has no camera startup hook.
 Probe power and SMMU ownership must be established before activation.
 
+## R29 late probe
+
+The camera archive supplies an authenticated callback to the late display
+probe. The display-only build leaves the pointer empty. The worker waits
+five seconds and checks DRV2 and the command database before requesting
+power. A missing platform grant produces stage 2 and error -13 after a
+successful preflight. Check the CDC line beginning with NX769J camera.
+
+The platform must retain clock, TLMM, CCI and shared ARC/BCM ownership
+and report the prior AP requests on ldom5, ldom1 and ldoi2. The camera
+takes the platform lock followed by the DRV2 reservation. It uses TCS2
+and retains the reservation on an indeterminate command. The probe no
+longer assigns IFE streams or changes the AON mux. Streaming requires
+the platform to have established the matching 0x800 and 0x820 routes.
+The R29b image has the worker but lacks a live platform grant.
+
 ## Runtime boundary
 
 The host tests execute the power and CCI program against simulated callbacks.

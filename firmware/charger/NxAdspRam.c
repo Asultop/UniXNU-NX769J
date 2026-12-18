@@ -8,6 +8,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/PartitionInfo.h>
+#include <Library/DevicePathLib.h>
 #include "LzmaDecompressLibInternal.h"
 
 #define ARCHIVE_SIZE 10058456U
@@ -69,6 +70,65 @@ STATIC EFI_STATUS EFIAPI RamReset (EFI_BLOCK_IO_PROTOCOL *Io, BOOLEAN Extended) 
 STATIC EFI_STATUS EFIAPI RamFlush (EFI_BLOCK_IO_PROTOCOL *Io) { return EFI_SUCCESS; }
 STATIC EFI_BLOCK_IO_PROTOCOL mIo = { EFI_BLOCK_IO_PROTOCOL_REVISION, &mMedia,
                                      RamReset, RamRead, RamWrite, RamFlush };
+
+// The normal FD has only the board's startup FAT and this transient disk.
+// Check BlockIo before checking SFS: the vendor can connect an unmounted
+// disk itself. A third handle is never a harmless alternative source.
+BOOLEAN
+NxAdspRamSource (EFI_HANDLE Startup, EFI_HANDLE Volume)
+{
+  STATIC CONST EFI_GUID Boot = {0xbe200aa3,0x80db,0x4fe2,{0xa2,0x51,0x10,0xd1,0xa1,0x45,0x27,0xa0}};
+  EFI_HANDLE *Handles = NULL;
+  UINTN Count = 0;
+  if (!Startup || Startup == Volume || Volume != mHandle ||
+      (Volume && (!mBytes || mIo.Media != &mMedia || mIo.ReadBlocks != RamRead ||
+                  mIo.WriteBlocks != RamWrite || !mMedia.LogicalPartition ||
+                  mMedia.LastBlock != SECTORS - 1))) return FALSE;
+  if (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL,
+                               &Count, &Handles) != EFI_SUCCESS) return FALSE;
+  BOOLEAN Ok = Count == (Volume ? 2u : 1u);
+  UINTN Mask = 0;
+  for (UINTN I = 0; Ok && I < Count; ++I) {
+    EFI_HANDLE Handle = Handles[I];
+    EFI_BLOCK_IO_PROTOCOL *Io;
+    EFI_DEVICE_PATH_PROTOCOL *Path;
+    VOID *Marker = NULL;
+    if (gBS->HandleProtocol (Handle, &gEfiBlockIoProtocolGuid, (VOID **)&Io) != EFI_SUCCESS ||
+        !Io || !Io->Media || !Io->Media->MediaPresent || !Io->Media->ReadOnly ||
+        Io->Media->RemovableMedia || Io->Media->BlockSize != SECTOR ||
+        gBS->HandleProtocol (Handle, &gEfiDevicePathProtocolGuid, (VOID **)&Path) != EFI_SUCCESS ||
+        !Path || !IsDevicePathValid (Path, sizeof mPath)) {
+      Ok = FALSE;
+    } else if (Handle == Startup) {
+      Ok = !Io->Media->LogicalPartition && Io->Media->LastBlock == SIZE_128MB / SECTOR - 1 &&
+           Path->Type == HARDWARE_DEVICE_PATH && Path->SubType == HW_VENDOR_DP &&
+           DevicePathNodeLength (Path) == sizeof (VENDOR_DEVICE_PATH) &&
+           !CompareMem (&((VENDOR_DEVICE_PATH *)Path)->Guid, &Boot, sizeof Boot) &&
+           IsDevicePathEnd (NextDevicePathNode (Path));
+      Mask |= 1;
+    } else if (Handle == Volume) {
+      EFI_PARTITION_INFO_PROTOCOL *Part;
+      Ok = Io == &mIo && Path == &mPath.Vendor.Header &&
+           mPath.Disk.Header.Type == MEDIA_DEVICE_PATH && mPath.Disk.Header.SubType == MEDIA_HARDDRIVE_DP &&
+           DevicePathNodeLength (&mPath.Disk.Header) == sizeof mPath.Disk &&
+           mPath.Disk.PartitionNumber == 1 && !mPath.Disk.PartitionStart &&
+           mPath.Disk.PartitionSize == SECTORS &&
+           mPath.Disk.MBRType == MBR_TYPE_EFI_PARTITION_TABLE_HEADER &&
+           mPath.Disk.SignatureType == SIGNATURE_TYPE_GUID &&
+           !CompareMem (mPath.Disk.Signature, &mPartition, sizeof mPartition) &&
+           IsDevicePathEnd (&mPath.End) &&
+           gBS->HandleProtocol (Handle, &mType, &Marker) == EFI_SUCCESS &&
+           gBS->HandleProtocol (Handle, &gEfiPartitionInfoProtocolGuid, (VOID **)&Part) == EFI_SUCCESS &&
+           Part == &mInfo && Part->Type == PARTITION_TYPE_GPT && !Part->Info.Gpt.StartingLBA &&
+           Part->Info.Gpt.EndingLBA == SECTORS - 1 && Part->Info.Gpt.Attributes == BIT60 &&
+           !CompareMem (&Part->Info.Gpt.UniquePartitionGUID, &mPartition, sizeof mPartition) &&
+           !CompareMem (&Part->Info.Gpt.PartitionTypeGUID, &mType, sizeof mType);
+      Mask |= 2;
+    } else Ok = FALSE;
+  }
+  FreePool (Handles);
+  return Ok && Mask == (Volume ? 3u : 1u);
+}
 
 STATIC EFI_STATUS
 Load (EFI_FILE_PROTOCOL *Root)
