@@ -62,7 +62,7 @@ STATIC PUBLICATION mOutputs[COUNT];
 STATIC EFI_HANDLE mImages[COUNT];
 STATIC UINTN mStarted;
 STATIC UINT8 *mRaw;
-STATIC enum { Empty, Reading, Ready, Committed } mPhase;
+STATIC enum { Empty, Reading, Ready, Loading, Denied, Committed } mPhase;
 
 STATIC BOOLEAN
 Matches (CONST VOID *Buffer, UINTN Size, CONST UINT8 *Pin)
@@ -222,12 +222,26 @@ CheckSet (PUBLICATION *Env, UINTN Started)
   return EFI_SUCCESS;
 }
 
+BOOLEAN
+NxAdspDiscardDenied (VOID)
+{
+  if (mPhase != Denied || mStarted || !mRaw || EfiGetCurrentTpl () != TPL_APPLICATION)
+    return FALSE;
+  for (UINTN I = 0; I < COUNT; ++I)
+    if (mImages[I]) return FALSE;
+  // Keep the one-shot latch. Never retry a load the firmware rejected.
+  mPhase = Loading;
+  FreePool (mRaw);
+  mRaw = NULL;
+  return TRUE;
+}
+
 EFI_STATUS
 NxAdspProvidersStart (VOID)
 {
-  if (mPhase == Committed) return EFI_ALREADY_STARTED;
+  if (mPhase == Committed || mPhase == Loading || mPhase == Denied) return EFI_ALREADY_STARTED;
   if (mPhase != Ready) return EFI_NOT_READY;
-  mPhase = Committed;
+  mPhase = Loading;
   if (!gImageHandle || EfiGetCurrentTpl () != TPL_APPLICATION) return EFI_ACCESS_DENIED;
   if (!Audit (mRaw)) return EFI_SECURITY_VIOLATION;
 
@@ -259,6 +273,8 @@ NxAdspProvidersStart (VOID)
     }
     if (Status != EFI_SUCCESS) {
       Print (L"NX769J ADSP load %a %r\n", Row->Name, Status);
+      if (I == 0 && Status == EFI_ACCESS_DENIED && !mImages[0] && !mStarted)
+        mPhase = Denied;
       return Status;
     }
   }
@@ -268,6 +284,7 @@ NxAdspProvidersStart (VOID)
     Status = CheckSet (&Env, mStarted);
     if (Status != EFI_SUCCESS || mStarted == COUNT) return Status;
     if (EfiGetCurrentTpl () != TPL_APPLICATION) return EFI_ACCESS_DENIED;
+    mPhase = Committed;
     Status = gBS->StartImage (mImages[mStarted], NULL, NULL);
     if (Status != EFI_SUCCESS) {
       Print (L"NX769J ADSP start %a %r\n", Rows[mStarted].Name, Status);

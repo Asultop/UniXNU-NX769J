@@ -72,6 +72,31 @@
       goto Fail;
     }
     Status = NxAdspCommit (&AdspRun, Request->Volume, AdspVolume, Box, READ_SYSREG (cntvct_el0));
+#ifdef NX_RAIL_DIAGNOSTIC
+    // On this board the first vendor image can be refused by LoadImage.
+    // Respect the refusal. Only an empty image set may relinquish the RAM
+    // volume. Keep PREPARING so XNU cannot claim a second ADSP launch.
+    if (Status == EFI_ACCESS_DENIED && AdspRun.Committed && !AdspRun.Sealed &&
+        AdspRun.Box == Box && Box->State == NX_CHARGE_PREPARING && !Box->Endpoint &&
+        NxAdspDiscardDenied ()) {
+      AdspLoaded = FALSE;
+      Status = NxAdspRamClose (AdspVolume);
+      if (Status != EFI_SUCCESS) goto Fail;
+      AdspVolume = NULL;
+      if (!NxAdspRamSource (Request->Volume, NULL) || !NxAdspInventory (FALSE)) {
+        Status = EFI_SECURITY_VIOLATION;
+        goto Fail;
+      }
+      AdspRun.Committed = FALSE;
+      RailBox->Epoch = Box->Epoch;
+      RailBox->Result = 6;
+      RailBox->Status = EFI_ACCESS_DENIED;
+      DarwinFlush ((UINTN)RailBox, sizeof (*RailBox));
+      DarwinFlush ((UINTN)Box, sizeof (*Box));
+      Print (L"NX769J ADSP load refused before entry, continuing without PIL\n");
+    } else
+#endif
+    {
     if (Status != EFI_SUCCESS) {
       Print (L"NX769J ADSP handoff failed committed=%u %r\n", (UINT32)AdspRun.Committed, Status);
       goto Fail;
@@ -86,6 +111,7 @@
     Print (L"NX769J rail cache result=%u count=%u\n", RailBox->Result, RailBox->Count);
 #endif
     Print (L"NX769J ADSP FULL_ADSP submitted pending exit\n");
+    }
     Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
     if (Status != EFI_SUCCESS) goto Fail;
   }

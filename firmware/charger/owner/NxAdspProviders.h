@@ -7,6 +7,8 @@
 // Load and Discard operate on inert data at TPL_APPLICATION.
 EFI_STATUS NxAdspProvidersLoad (EFI_FILE_PROTOCOL *Root);
 EFI_STATUS NxAdspProvidersDiscard (VOID);
+// Only after a rejected first LoadImage with no loaded handle or entry.
+BOOLEAN NxAdspDiscardDenied (VOID);
 
 // Only the committed normal XNU handoff may call Start. The caller checks
 // ownership, configuration, memory and watchdog first. Even a failed start

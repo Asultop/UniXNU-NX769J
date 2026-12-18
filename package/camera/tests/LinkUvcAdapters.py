@@ -162,6 +162,24 @@ def rebuild(tree, obj, temp, jobs):
     for name in PATCHES:
         subprocess.run(['git', 'apply', HERE / name], cwd=temp, check=True,
                        env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(temp.parent)})
+    # On upstream clang the IIG fallback aliases a signed C++ member
+    # pointer as a C callback. Their arm64e discriminators differ. Emit a
+    # handler-typed thunk and keep the original C++ dispatch semantics.
+    iig_objects = set()
+    for generated in (obj / 'iokit/DEVELOPMENT/DriverKit').glob('*.iig.cpp'):
+        src = generated.read_text()
+        if 'SimpleMemberFunctionCast(' not in src:
+            continue
+        anchor = '#if __has_builtin(__builtin_load_member_function_pointer)'
+        require(src.count(anchor) == 1, f'Unexpected IIG dispatch macro in {generated}')
+        thunk = '''#if defined(__arm64e__) && __has_feature(ptrauth_calls)
+#define SimpleMemberFunctionCast(cfnty, self, func) static_cast<cfnty>([](auto *receiver, auto... args) { return (static_cast<__typeof__(self) *>(receiver)->*func)(args...); })
+#elif __has_builtin(__builtin_load_member_function_pointer)'''
+        new = temp / generated.name
+        new.write_text(src.replace(anchor, thunk))
+        roots.append({'type': 'file', 'name': str(generated), 'external-contents': str(new)})
+        iig_objects.add(generated.with_suffix('.cpo').name)
+    require('IOService.iig.cpo' in iig_objects, 'Missing IOService dispatch source')
     overlay = temp / 'overlay.json'
     overlay.write_text(json.dumps({'version': 0, 'use-external-names': False, 'roots': roots}))
     original = list(map(Path, (obj / 'link.filelist').read_text().splitlines()))
@@ -170,7 +188,7 @@ def rebuild(tree, obj, temp, jobs):
     for path in original:
         dep = path.with_suffix('.cpd' if path.suffix == '.cpo' else '.d')
         require(dep.is_file(), f'Missing dependency record for {path}')
-        if 'packet_var.h' in dep.read_text() or path.name in ('kpi_interface.o', 'log.o'):
+        if path.name in iig_objects or 'packet_var.h' in dep.read_text() or path.name in ('kpi_interface.o', 'log.o'):
             replacements[path] = temp / 'objects' / path.relative_to(obj)
     require({'packet_kern.o', 'dlil.o', 'kpi_interface.o', 'log.o', 'pbufpool_kern.o'} <=
             {p.name for p in replacements}, 'Incomplete packet header dependency graph')
@@ -190,7 +208,9 @@ def rebuild(tree, obj, temp, jobs):
         completed = subprocess.run(command, cwd=recipe['directory'], capture_output=True, text=True)
         require(not completed.returncode, f'{path}\n{completed.stderr[-1600:]}')
         check_object(result.read_bytes(), result.name)
-        if path.name not in ('log.o', 'kpi_interface.o'):
+        if path.name in iig_objects:
+            require('-fptrauth-function-pointer-type-discrimination' in command, 'Untyped IIG compile record')
+        elif path.name not in ('log.o', 'kpi_interface.o'):
             require('packet_var.h' in Path(str(result) + '.d').read_text(), f'Lost packet dependency {path}')
         return str(path.relative_to(obj)), digest(result)
 
