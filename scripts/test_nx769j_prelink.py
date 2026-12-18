@@ -1,6 +1,7 @@
 """D94AP layout checks independent of IPSW and macOS build inputs."""
 from pathlib import Path
 import runpy
+import struct
 from types import SimpleNamespace
 import unittest
 
@@ -8,6 +9,62 @@ import unittest
 fit = runpy.run_path(str(Path(__file__).with_name('prelink-nx769j-24A446.py')))['fit_last_const']
 LAST = '__LASTDATA_CONST'
 BASE = 0x100000
+
+
+class WifiLayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.place = runpy.run_path(str(Path(__file__).with_name('prelink-nx769j-24A446.py')))['fit_wifi']
+        raw = bytearray(144)
+        struct.pack_into('<II', raw, 56, 1, 1)
+        struct.pack_into('<II', raw, 128, 3, 3)
+        self.segments = {
+            '__NXWIFI_RO': dict(name='__NXWIFI_RO', size=0x20000, filesize=0x20000, command_offset=0),
+            '__NXWIFI_RW': dict(name='__NXWIFI_RW', size=0x4000, filesize=0x4000, command_offset=72),
+        }
+        self.reserved = [(0x200000, 0x210000)]
+        self.layout = SimpleNamespace(
+            native=SimpleNamespace(data=raw, segments=list(self.segments.values())),
+            cache=SimpleNamespace(data=bytes(raw)), segment=self.segments.__getitem__,
+            roots={'__PRELINK_TEXT': dict(command_offset=0), '__DATA': dict(command_offset=72)},
+            placements={'__TEXT': 0x100000, '__DATA': 0x300000},
+            occupied=self.reserved, end=lambda name: {'__TEXT': 0x180000, '__DATA': 0x380000}[name])
+        self.layout.reserve = self.layout.placements.__setitem__
+
+    def test_separate_permissions_and_existing_holes(self):
+        def hole(name, size):
+            self.assertIn((0x100000, 0x180000), self.layout.occupied)
+            self.assertIn((0x300000, 0x380000), self.layout.occupied)
+            self.assertIn(self.reserved[0], self.layout.occupied)
+            if name == '__PRELINK_TEXT':
+                self.assertEqual(size, 0x20000)
+                return 0x180000
+            self.assertEqual((name, size), ('__DATA', 0x4000))
+            self.assertIn((0x180000, 0x1a0000), self.layout.occupied)
+            return 0x380000
+        self.layout.hole = hole
+        self.place(self.layout)
+        self.assertEqual(self.layout.placements['__NXWIFI_RW'], 0x380000)
+        self.assertIs(self.layout.occupied, self.reserved)
+
+    def test_wrong_protection_and_size(self):
+        self.layout.hole = lambda name, size: 0x180000
+        for off in (56, 60, 128, 132):
+            self.layout.native.data[off] ^= 4
+            with self.assertRaisesRegex(ValueError, 'permissions'):
+                self.place(self.layout)
+            self.layout.native.data[off] ^= 4
+            self.assertIs(self.layout.occupied, self.reserved)
+        self.segments['__NXWIFI_RO']['filesize'] += 1
+        with self.assertRaisesRegex(ValueError, 'span'):
+            self.place(self.layout)
+
+    def test_incomplete_and_absent(self):
+        self.layout.native.segments.pop()
+        with self.assertRaisesRegex(ValueError, 'Incomplete'):
+            self.place(self.layout)
+        self.layout.native.segments.clear()
+        self.place(self.layout)
+        self.assertEqual(len(self.layout.placements), 2)
 
 
 class LastConstTest(unittest.TestCase):

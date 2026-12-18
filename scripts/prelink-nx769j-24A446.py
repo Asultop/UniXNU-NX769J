@@ -37,6 +37,35 @@ def fit_last_const(layout):
     layout.mapped[name] = room
 
 
+def fit_wifi(layout):
+    """Use separate permanent holes for WCN tables and mutable state."""
+    names = {s['name'] for s in layout.native.segments}
+    regions = {'__NXWIFI_RO': ('__PRELINK_TEXT', 1), '__NXWIFI_RW': ('__DATA', 3)}
+    if not names.intersection(regions):
+        return
+    if not names.issuperset(regions):
+        raise ValueError('Incomplete NX769J wireless layout')
+    occupied = layout.occupied
+    try:
+        # hole() normally runs before the kernel is placed. Avoid its
+        # existing mappings too, then let Layout.validate check all spans.
+        layout.occupied = occupied + [(at, layout.end(name)) for name, at in layout.placements.items()
+                                      if name in ('__TEXT', '__DATA')]
+        for name, (container, prot) in regions.items():
+            seg = layout.segment(name)
+            root = layout.roots[container]
+            for im, s in ((layout.native, seg), (layout.cache, root)):
+                if struct.unpack_from('<II', im.data, s['command_offset'] + 56) != (prot, prot):
+                    raise ValueError(f'Unexpected wireless permissions in {s["name"]}')
+            if not 0 < seg['size'] <= 0x40000 or seg['filesize'] > seg['size']:
+                raise ValueError(f'Unexpected wireless span in {name}')
+            at = layout.hole(container, seg['size'])
+            layout.reserve(name, at)
+            layout.occupied.append((at, at + seg['size']))
+    finally:
+        layout.occupied = occupied
+
+
 def stage_layout(kit):
     # Keep the upstream emitter and overlap checks. Both its byte copy and
     # Mach-O load command writer already use Layout.span for short mappings.
@@ -69,7 +98,11 @@ def stage_layout(kit):
     if source.count(marker) != 1:
         raise ValueError('Unexpected XnuPrelink constant placement')
     source = source.replace(marker, marker + '\n        fit_last_const(self)')
-    path.write_text(source + '\n\n' + inspect.getsource(fit_last_const))
+    data = "        self.reserve('__DATA', self.roots['__DATA']['va'])"
+    if source.count(data) != 1:
+        raise ValueError('Unexpected XnuPrelink data placement')
+    source = source.replace(data, data + '\n        fit_wifi(self)')
+    path.write_text(source + '\n\n' + inspect.getsource(fit_last_const) + '\n\n' + inspect.getsource(fit_wifi))
 
 
 def create_seeded_map(local, kernel, fileset, reference, seed, output):

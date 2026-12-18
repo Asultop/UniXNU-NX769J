@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,10 @@ def check_output(tree, dest, audit, bindings):
     names = {k: v for group in RESOLUTION.values() for k, v in group.items()}
     symbols = external_definitions(native)
     verify_map(pairing, {**audit['recovered'], **names}, symbols)
+    if 'wifi_archive' in compiled:
+        require({'_nw_wifi_start', '_nw_wifi_control_attach', '_nw_wifi_irq_pending',
+                 '_sheng_wcn_power_get', '_sheng_wcn_power_put'} <= symbols.keys(),
+                'Wireless providers missing from the native kernel')
 
     def placed_address(va):
         segment, = (s for s in native.segments if s['va'] <= va < s['va'] + s['size'])
@@ -83,6 +88,35 @@ def check_output(tree, dest, audit, bindings):
                 after.get(placed_address(slot)) == (placed_address(handler), 1, 0, 0, 0),
                 'Missing, redirected or unauthenticated late camera callback')
         print('Camera callback', hex(placed_address(slot)), '->', hex(placed_address(handler)))
+    if 'wifi_archive' in compiled:
+        # Prove that the move preserved data, permissions, target addresses
+        # and the complete pointer authentication fields in the emitted image.
+        fixups = native.fixups()
+        for name, container, prot in (('__NXWIFI_RO', '__PRELINK_TEXT', 1), ('__NXWIFI_RW', '__DATA', 3)):
+            source, = (s for s in native.segments if s['name'] == name)
+            placed, = (s for s in kernel.segments if s['name'] == name)
+            root, = (s for s in emitted.segments if s['name'] == container)
+            require(root['va'] <= placed['va'] and placed['va'] + placed['size'] <= root['va'] + root['size']
+                    and source['size'] == placed['size'] and placed_address(source['va']) == placed['va'],
+                    f'Missing wireless range {name}')
+            for im, seg in ((native, source), (kernel, placed), (emitted, root)):
+                require(struct.unpack_from('<II', im.data, seg['command_offset'] + 56) == (prot, prot),
+                        f'Wireless mapping protection changed in {name}')
+            raw = bytearray(native.read(source['va'], source['filesize'])).ljust(source['size'], b'\0')
+            final = bytearray(emitted.read(placed['va'], placed['size']))
+            expected = set()
+            for site, (target, *auth) in fixups.items():
+                off = site - source['va']
+                if not 0 <= off < source['size']:
+                    continue
+                at = placed['va'] + off
+                require(off + 8 <= source['size'] and after[at] == (placed_address(target), *auth),
+                        f'Wrong wireless relocation {at:#x}')
+                expected.add(at)
+                raw[off:off+8] = final[off:off+8] = bytes(8)
+            require(final == raw and expected == {a for a in after if placed['va'] <= a < placed['va'] + placed['size']},
+                    f'Wireless bytes or fixups differ in {name}')
+            print(name, hex(placed['va']), 'bytes', len(raw), 'fixups', len(expected))
     slots = {int(site, 16): (item['original'], owner) for item in json.loads(FIXTURE.read_bytes())
              for site, owner in item['sites'].items()}
     slots.update({SITES[key]: (key, owner) for owner, group in RESOLUTION.items() for key in group})
@@ -149,7 +183,7 @@ def rebuild(tree, obj, temp, jobs):
     return listing, hashes
 
 
-def link(tree, obj, listing, archive, dest, temp):
+def link(tree, obj, listing, archive, dest, temp, wifi=None):
     flags = shlex.split((obj / '.LDFLAGS').read_text().rstrip('\0'))
     tool_bin = Path(flags[0]).parent
     require((tool_bin / 'ld').is_file(), 'Expected the Mach-O toolchain next to the link driver')
@@ -159,12 +193,26 @@ def link(tree, obj, listing, archive, dest, temp):
             '-o' not in flags + libs, 'Unexpected kernel command')
     control = temp / 'control.native'
     native = dest / 'adapters.native'
+    if wifi:
+        # Move only this archive's data. Both new mappings retain their
+        # original access rights and live for the full kernel lifetime.
+        combined = temp / 'wireless.o'
+        command = [tool_bin / 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios',
+                   '27.0', '27.0', '-all_load']
+        for seg, sections, target in (('__TEXT', ('__cstring', '__const'), '__NXWIFI_RO'),
+                                      ('__DATA', ('__data', '__bss', '__common'), '__NXWIFI_RW')):
+            for section in sections:
+                command.extend(['-rename_section', seg, section, target, section])
+        subprocess.run([*command, '-o', combined, wifi], check=True, cwd=temp)
+        flags.extend(['-Wl,-segprot,__NXWIFI_RO,r--,r--', '-Wl,-segprot,__NXWIFI_RW,rw-,rw-'])
     for output in (control, native):
         command = flags.copy()
         if output == native:
             command.append('-Wl,-rename_section,__DATA_CONST,__assert,__TEXT,__assert')
         command.extend(['-filelist', listing, obj / 'version.o', obj / 'lastkerneldataconst.o',
                         obj / 'lastkernelconstructor.o', '-o', output, *libs, f'-Wl,-force_load,{archive}'])
+        if wifi:
+            command.append(combined)
         subprocess.run(command, cwd=temp, check=True)
         for tool in ('patch-macho-kernel-subtype.py', 'seal-source-crypto-kernel.py'):
             subprocess.run([sys.executable, tree / 'scripts' / tool, output], cwd=temp, check=True)
@@ -175,6 +223,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--wifi', type=Path, help='private NX769J Wi-Fi archive directory')
     parser.add_argument('-j', type=int, default=8)
     parser.add_argument('--verify-only', action='store_true')
     args = parser.parse_args()
@@ -204,14 +253,24 @@ def main():
     extended = dest / 'seed.json'
     extended.write_text(json.dumps(seed, sort_keys=True, indent=1) + '\n')
     obj = (tree / config['kernel']).parent
+    wifi = None
+    if args.wifi:
+        wifi = args.wifi.resolve() / 'libNX769JWifi.a'
+        record = json.loads((wifi.parent / 'wifi-archive.json').read_text())
+        require(record['component_objects'] == 125 and len(record['members']) == 128 and
+                digest(wifi) == record['archive_sha256'] and
+                record['kernel_sha256'] == digest(WORK / 'adapters/adapters.native'),
+                'Wi-Fi archive was not audited against the camera kernel')
     os.environ.update(UNIXNU_XNU_ARCH='arm64e', UNIXNU_IOS_VERSION='27.0', DARWIN_TRIPLE='arm64e-apple-ios27.0',
                       UNIXNU_SDKROOT=str(tree / '.cache/fakeroot'), PYTHONDONTWRITEBYTECODE='1')
     with tempfile.TemporaryDirectory(prefix='nx-camera-') as scratch:
         temp = Path(scratch)
         os.environ['TMPDIR'] = scratch
         listing, hashes = rebuild(tree, obj, temp, args.j)
-        control, native = link(tree, obj, listing, archive, dest, temp)
+        control, native = link(tree, obj, listing, archive, dest, temp, wifi)
         proof = check_native(tree, control, native, bindings)
+        if wifi:
+            proof['wifi_archive'] = digest(wifi)
         proof.update(compiled=hashes, patches={n: digest(HERE / n) for n in PATCHES}, native=digest(native))
         (dest / 'compile.json').write_text(json.dumps(proof, indent=2))
         (temp / 'build').mkdir()

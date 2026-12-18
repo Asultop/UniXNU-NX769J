@@ -17,7 +17,7 @@ OUT = ROOT / 'build/nx769j-battery'
 RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 
 
-def compile_command(record, destination, source):
+def compile_command(record, destination, source, tree=None):
     """The IOPlatformExpert compile line with this source and output, warnings as errors."""
     arguments, command, index = record['arguments'], [], 0
     if arguments.count(record['file']) != 1 or arguments.count('-o') != 1 or '-c' not in arguments:
@@ -42,7 +42,7 @@ def compile_command(record, destination, source):
     # The same warning set as build-nx769j-probes.py: XNU's own headers trip the rest.
     command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                 '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-unnecessary-virtual-specifier', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+                '-Wno-unnecessary-virtual-specifier', '-I', str((tree or ROOT) / '.cache/xnu-work/osfmk')]
     if '-Wno-missing-designated-field-initializers' in arguments:
         command.append('-Wno-missing-designated-field-initializers')
     return command

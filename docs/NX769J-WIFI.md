@@ -1,9 +1,46 @@
 # WCN7850 board adapter
 
-The 24A446 image still uses the passive survey in `package/WifiProbe.cpp`.
+The R30 24A446 candidate links Ath12kWifi and the NX769J board runtime.
+Radio startup still uses the passive survey in `package/WifiProbe.cpp`.
 `package/WifiTransport.h` implements board callbacks against
 `drivers/Ath12kWifi/include/nw_abi.h` for an owner that has already established
-PCIe0, the Apps SMMU mapping and the ITS route. No image selects this adapter.
+PCIe0, the Apps SMMU mapping and the ITS route. R30 has no live link owner.
+
+## R30 link
+
+Use the Linux toolchain, LLVM object tools and the staged camera link
+described in [the camera guide](../package/camera/README.md). Set TREE to
+the completed development tree and DEPS to a private directory containing
+linux, freebsd, wpa_supplicant-2.12 and its tarball. The two repositories
+must be at the exact revisions in the component source lock. A branch
+name alone does not pin a moving FreeBSD release branch. The recipe checks
+these inputs before compiling. The pinned driver tree stays unchanged.
+
+~~~sh
+export NX769J_CAMERA_WORKSPACE="$PWD/out/r29-camera"
+radio="$HOME/unixnu-out/nx769j-ath12k/R29/target3"
+python3 -B scripts/build-nx769j-wifi.py --tree "$TREE" --deps "$DEPS" \
+    --kernel "$NX769J_CAMERA_WORKSPACE/adapters/adapters.native" \
+    --dtb out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb --out "$radio"
+python3 -B package/camera/tests/LinkUvcAdapters.py --tree "$TREE" --wifi "$radio" \
+    --out "$NX769J_CAMERA_WORKSPACE/radio2"
+python3 -B package/camera/tests/LinkUvcAdapters.py --tree "$TREE" --wifi "$radio" \
+    --out "$NX769J_CAMERA_WORKSPACE/radio2" --verify-only
+~~~
+
+Supply new output directories on a rebuild. The locked sheng recipe
+compiles 125 production objects. The board adds the WCN power controller,
+PCIe link and wireless worker. Both normalized archive builds matched.
+R30 used the initial archive before the two board debug paths were
+normalized. The 38 imports resolve against the camera native kernel.
+
+Wireless strings and tables occupy 128 KiB in a read-only gap of the
+prelink text mapping. Mutable state occupies 16 KiB in a separate writable
+data gap. The placement keeps the original permissions. The verifier
+compares complete mapped bytes, 87 chained pointers and their authentication
+fields. Neither range is in disposable boot or loader memory. The normal
+boot image still needs the radio firmware files on Data and the worker's
+power, interrupt and link providers before station registration.
 
 ## Host checks
 
