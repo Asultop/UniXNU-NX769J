@@ -110,7 +110,13 @@ zero refused or error events.
 The fifth RGB565 preview, copy 595, is a complete Settings frame with readable
 text and the Apple Account card. Its SHA-256 is
 `5f1d2628d0a8baaa65dffec050615f1ab5a798c3868e8e52042b5c3ff2cba950`.
-Several icon tiles and the battery glyph remain unrendered, and UFS timeouts
-still make updates slow. These are separate GPU and storage problems and do not
-change the R37 proof that the framebuffer power transition reaches visible
-scanout.
+A later Home Screen frame at copy 1126 contains the wallpaper, the Settings
+icon and the Phone icon in the Dock. Its SHA-256 is
+`37494fa496bf3fee63ad552685ec2520254488ee41f753a2f9d30ac450350700`.
+Copy 1486 then shows a composed Control Center with readable controls and
+blurred wallpaper. Its SHA-256 is
+`d98779f91c020d18b4743027745fded6023edb1bda98fd1807c016a5a6c86aef`.
+These later frames rule out a general failure to compose icons or wallpaper.
+UFS timeouts still make updates slow, and the battery and radio state widgets
+remain functionally incomplete. Those are separate problems and do not change
+the R37 proof that the framebuffer power transition reaches visible scanout.
