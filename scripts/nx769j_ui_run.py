@@ -13,6 +13,7 @@ import time
 
 from nx769j_console_port import console_build
 from nx769j_display_rate import OBSERVER, PERF, TIMING, ACCESS, PRODUCER
+from nx769j_display_rate import panel_passes, pass_delta, pixel_proofs
 from nx769j_ui_fps import analyze
 
 PRESETS = {"desktop": ("left", "right"), "applib": ("up", "down"),
@@ -252,6 +253,7 @@ def summarize_pairs(paths):
             groups[ms].append(dict(path=str(directory), duration_ms=durations, hz=record["hz"],
                                     moving=checked["aggregate"]["moving"],
                                     movement=checked["movement"],
+                                    passes=pass_delta(panel_passes(data, pixel_proofs(data))),
                                     first_ms=checked["aggregate"]["touch_to_latch_p50_ms"],
                                     producer=producer_cost(data), conversion=conversion_cost(data)))
     result = {}
@@ -277,13 +279,15 @@ def summarize_pairs(paths):
                         swap_to_latch_p50_ms=latency("swap_to_latch_us"),
                         down_to_latch_p50_ms=latency("down_to_swap_us", "swap_to_latch_us"))
         misses = {}
+        stages = Counter()
         for run in runs:
+            stages.update(run["movement"]["edge_stages"])
             for slack, counts in run["movement"]["missed_by_slack_us"].items():
                 misses.setdefault(slack, Counter()).update(counts)
-        if any(sum(counts.values()) != beats-n for counts in misses.values()):
+        if sum(stages.values()) != beats-n or any(sum(counts.values()) != beats-n for counts in misses.values()):
             raise ValueError("missed edge accounting disagrees with the panel counter")
         result[str(speed)] = dict(runs=runs, intervals=n, seconds=round(seconds,6),
-                                  response=response, missed_by_slack_us=misses,
+                                  response=response, missed_by_slack_us=misses, edge_stages=stages,
                                   missed=beats-n, wall_fps=round(n*1e6/elapsed,3) if elapsed else None,
                                   conversion_mean=mean, fps=round(n/seconds,3) if seconds else None)
     return dict(speeds=result, excluded=skipped, gap_ms=gap)

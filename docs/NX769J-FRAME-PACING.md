@@ -109,6 +109,26 @@ request. Queueing, scheduling and the exact edge instant are unknown.
 Repeat with 500 microseconds of slack to check sensitivity. These
 groups do not establish the cause of a missed edge.
 
+## Trace panel passes and late frames
+
+Use the same capture for PASS, PIXEL and both SCAN samples. The signed
+plugin reports process-wide counters. Only retain records joined to a
+matching pixel proof. For each speed inspect `runs[].passes` between
+the first and last verified sequence. A null delta means that the
+capture cannot support the comparison. A zero `changed` delta means
+the routing experiment did not change any decisions in that interval.
+GMEM and SYSMEM count emitted passes. Draw and tile totals describe
+the original plans selected for rerouting. None of these values are
+per-frame GPU timings.
+
+For gaps of two to eight refresh periods, TL d records display entry,
+writer completion, conversion reply and the post timestamp. Check their
+order against the corresponding TL l and compare the differences to
+the reported durations. The `edge_stages` counts locate the outstanding
+stage at each estimated missed refresh. A missing, inconsistent or
+conflicting detail goes to `unknown`. Older recordings keep the
+duration-based analysis above.
+
 ## Compare with the R75 visual control
 
 * R75 boot_a SHA-256 is

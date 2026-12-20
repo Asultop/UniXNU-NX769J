@@ -1,0 +1,82 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -59,4 +59,29 @@
+ std::atomic<uint64_t> g_pm4_a740_high_tile_demoted{0};
+ std::atomic<uint64_t> g_pm4_msaa_gmem_emitted{0};
++
++// NX769J. Route only the linear panel attachment of the iOS compositor.
++// The caller already excludes feedback, barriers, MSAA and unsafe stores.
++static std::atomic<uint32_t> nxEligible{0}, nxChanged{0}, nxDraws{0}, nxTiles{0};
++static bool nxPhoneCompositor() {
++#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
++    static const bool ok = [] {
++        const char *name = getprogname();
++        return name && !std::strcmp(name, "backboardd");
++    }();
++    return ok;
++#else
++    return false;
++#endif
++}
++
++static bool nxPanelPass(const NmRenderPassBeginPayload &rp, bool indirect, uint32_t draws) {
++    if (rp.color_count != 1 || rp.has_depth_stencil || rp.sample_count > 1 ||
++        rp.render_width != 1116 || rp.render_height != 2480 || indirect || !draws) return false;
++    const auto &a = rp.colors[0];
++    return a.pixel_format == NM_FMT_RGBA16_FLOAT && a.layout == NM_LAYOUT_LINEAR &&
++        a.va && !(a.va & 63u) && a.width >= 1116 && a.height >= 2480 &&
++        a.stride_bytes == 8960 && a.size_bytes >= 8960ull * 2480 &&
++        a.store_action == NM_STORE_ACTION_STORE;
++}
+ 
+ void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
+@@ -3165,6 +3190,16 @@
+                                       (rp.color_count >= 2u || rp.has_depth_stencil ||
+                                        has_tiled_or_ubwc || has_stored_linear_color)));
++                                const bool panel = is_a750_chip && plan.total_tiles > 1u &&
++                                    nxPanelPass(rp, has_indirect_draw, early_draw_count) && nxPhoneCompositor();
++                                if (panel) {
++                                    nxEligible.fetch_add(1, std::memory_order_relaxed);
++                                    if (keep_a750_vsc_transient) {
++                                        nxChanged.fetch_add(1, std::memory_order_relaxed);
++                                        nxDraws.fetch_add(early_draw_count, std::memory_order_relaxed);
++                                        nxTiles.fetch_add(plan.total_tiles, std::memory_order_relaxed);
++                                    }
++                                }
+                                 if ((is_a750_chip || a740_prefer_sysmem_1x) &&
+-                                    !keep_a750_vsc_transient &&
++                                    (!keep_a750_vsc_transient || panel) &&
+                                     (has_tiled_or_ubwc || plan.total_tiles > 1u)) {
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+@@ -8576,4 +8611,13 @@
+ }
+ 
++void nx769j_pass_counts(uint32_t *v) {
++    v[0] = nm::pm4::nxEligible.load(std::memory_order_relaxed);
++    v[1] = nm::pm4::nxChanged.load(std::memory_order_relaxed);
++    v[2] = nm::pm4::nxDraws.load(std::memory_order_relaxed);
++    v[3] = nm::pm4::nxTiles.load(std::memory_order_relaxed);
++    v[4] = uint32_t(nm::pm4::g_pm4_gmem_emitted.load(std::memory_order_relaxed));
++    v[5] = uint32_t(nm::pm4::g_pm4_sysmem_emitted.load(std::memory_order_relaxed));
++}
++
+ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
+     if (!out_stats) return;
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -8,4 +8,5 @@
+ #include "NxNativeHalfCodes.h"
+ 
++extern "C" void nx769j_pass_counts(uint32_t *);
+ namespace nx_native_present {
+ #include "NxNativeScanoutMetallib.inc"
+@@ -433,4 +434,9 @@
+             if (presenter.prove(proof, s, retiredLease, retiredInput))
+                 (void)c.invoke(0x7001, &proof, sizeof(proof), nullptr, 0);
++            struct Passes { uint64_t seq; uint32_t counts[6]; };
++            static_assert(sizeof(Passes) == 32);
++            Passes passes = {s.sequence, {}};
++            nx769j_pass_counts(passes.counts);
++            (void)c.invoke(0x7001, &passes, sizeof(passes), nullptr, 0);
+         }
+         status = c.complete(s.sequence, completionStatus(result, directSlot), timing);

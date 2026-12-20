@@ -24,6 +24,17 @@ def swipe(t):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_edge_stage_cross_check(self):
+        base = swipe(100000) + latch(1, 1, 101000)
+        base += latch(2, 5, 141000, 104000, fence=10000, gpu=8000)
+        line = b"NX769J TL d n=2 enter=105000 fenced=115000 ready=123000 posted=128000\n"
+        def stages(tail):
+            return analyze(base+tail, 100)["movement"]["edge_stages"]
+        self.assertEqual(stages(line*2), dict(fence=1, transfer=1, latch=1))
+        for invalid in (b"", line[:-1], line.replace(b"115000", b"115500"),
+                        line+line.replace(b"128000", b"129000")):
+            self.assertEqual(stages(invalid), dict(unknown=3))
+
     def test_missed_edges_sum_hitches_and_include_uncertainty(self):
         data = swipe(100000) + latch(1, 0xffffffff, 101000)
         data += latch(2, 3, 141000, 111001, fence=10000, gpu=8000, copy=2000)

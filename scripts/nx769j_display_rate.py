@@ -42,6 +42,35 @@ PRODUCER = re.compile(rb"NX769J PRODUCER n=(\d+) scoped=(\d+) issue_us=(\d+) obs
                       rb"retire_us=(\d+) cp_us=(\d+) valid=(\d+)(?=[\r\n])")
 RENDER = re.compile(rb"NX769J RENDER phase=([01]) n=(\d+) roots=(\d+) owned_kib=(\d+)(?=[\r\n])")
 RESIDENT = re.compile(rb"NX769J WB phase=([01]) n=(\d{1,20}) resident_kib=(\d{1,20})(?=[\r\n])")
+PASS = re.compile(rb"NX769J PASS seq=(\d{1,10}) eligible=(\d{1,10}) changed=(\d{1,10}) "
+                  rb"draws=(\d{1,10}) tiles=(\d{1,10}) gmem=(\d{1,10}) sysmem=(\d{1,10})(?=[\r\n])")
+
+
+def panel_passes(data, proofs):
+    """Join cumulative process counters to sampled, verified swaps only."""
+    verified = {p["seq"] for p in proofs if p["status"] == "match"}
+    counters = {}
+    for match in PASS.finditer(data):
+        seq, *values = map(int, match.groups())
+        if seq not in verified:
+            continue
+        if counters.setdefault(seq, values) != values or max(values) > 0xffffffff:
+            counters[seq] = None
+    keys = ("eligible", "changed", "draws", "tiles", "gmem", "sysmem")
+    return [dict(seq=seq, **dict(zip(keys, row))) for seq, row in sorted(counters.items())
+            if row and row[1] <= row[0] and row[1] <= row[2] and row[1]*2 <= row[3]]
+
+
+def pass_delta(rows):
+    if len(rows) < 2 or any(b[k] < a[k] for a, b in zip(rows, rows[1:]) for k in a):
+        return None
+    first, last = rows[0], rows[-1]
+    if last["seq"] <= first["seq"]:
+        return None
+    return dict(first=first["seq"], last=last["seq"],
+                counts={k: last[k]-first[k] for k in first if k != "seq"})
+
+
 PACE = re.compile(rb"NX769J PACE n=(\d+) single=(\d+) fresh=(\d+) nudges=(\d+) staged=(\d+) "
                   rb"coarse=(\d+) fine=(\d+) unphased=(\d+)(?: retries=(\d+))?(?=[\r\n])")
 
@@ -144,6 +173,7 @@ def summarize(data):
     result["watchdog"] = watchdog(data)
     data = OBSERVER.sub(b"", data)
     result["pixel_proofs"] = pixel_proofs(data)
+    result["panel_passes"] = panel_passes(data, result["pixel_proofs"])
     result["coherence"] = []
     for row in dict.fromkeys(COHERENCE.findall(data)):
         dirty, resident, read, write, after, control, enabled = map(int, row)

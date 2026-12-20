@@ -233,6 +233,26 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
         return kIOReturnNotReady;
     if(nx769j_dpu_pipe_mask()!=3u || __atomic_load_n(&failed,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     if(op==NGP_METHOD_PRESENT) {
+        // Process-wide emitter counters are diagnostic only. A report cannot
+        // complete a swap, change its proof or extend a buffer lifetime.
+        struct Passes { uint64_t seq; uint32_t counts[6]; };
+        static_assert(sizeof(Passes)==32);
+        if(in && inSize==sizeof(Passes) && !outSize) {
+            Passes p{};
+            memcpy(&p,in,sizeof(p));
+            const unsigned key=__atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE);
+            if(!key || key>3 || !p.seq || p.seq>UINT32_MAX ||
+               p.seq!=__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE) ||
+               p.seq!=__atomic_load_n(&gcTimedSequence,__ATOMIC_ACQUIRE) ||
+               p.seq!=(__atomic_load_n(&pendingDigest[key-1],__ATOMIC_ACQUIRE)>>32))
+                return kIOReturnBadArgument;
+            static uint64_t reported=0;
+            if(__atomic_exchange_n(&reported,p.seq,__ATOMIC_ACQ_REL)==p.seq)return kIOReturnBusy;
+            const auto &v=p.counts;
+            IOLog("NX769J PASS seq=%u eligible=%u changed=%u draws=%u tiles=%u gmem=%u sysmem=%u\n",
+                  unsigned(p.seq),v[0],v[1],v[2],v[3],v[4],v[5]);
+            return kIOReturnSuccess;
+        }
         if(in && inSize==sizeof(nx769j_pixel::Proof) && !outSize) {
             nx769j_pixel::Proof p{};
             memcpy(&p,in,sizeof(p));

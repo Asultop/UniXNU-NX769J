@@ -43,6 +43,8 @@ POINT = re.compile(rb"NX769J TL p id=(\d{1,10}) phase=([1234]) x=(\d{1,10}) y=(\
                    rb"us=(\d{1,20})(?=[\r\n])")
 LATCH = re.compile(rb"NX769J TL l n=(\d{1,10}) frame=(\d{1,10}) us=(\d{1,20}) "
                    rb"fence=(\d{1,10}) gpu=(\d{1,10}) copy=(\d{1,10}) swap=(\d{1,20})(?=[\r\n])")
+DETAIL = re.compile(rb"NX769J TL d n=(\d{1,10}) enter=(\d{1,20}) fenced=(\d{1,20}) "
+                    rb"ready=(\d{1,20}) posted=(\d{1,20})(?=[\r\n])")
 U32 = (1 << 32) - 1
 U64 = (1 << 64) - 1
 GROUPS = ("moving", "post_release", "touch_anim")
@@ -183,6 +185,28 @@ def missed_beats(previous, current, beats, period_us, slack_us=0):
                 transfer=transfer-fence, unknown=missed-transfer)
 
 
+def timeline_details(data):
+    details = {}
+    for match in DETAIL.finditer(data):
+        n, *stamps = map(int, match.groups())
+        if details.setdefault(n, stamps) != stamps:
+            details[n] = None
+    return details
+
+
+def edge_stages(previous, current, beats, beat, stamps):
+    """Return the last observed stage before each estimated missed edge."""
+    if not 2 <= beats <= 8 or not stamps or not current.swap:
+        return Counter(unknown=beats-1)
+    entry, fenced, ready, posted = stamps
+    if (not current.swap <= entry <= fenced <= ready <= posted <= current.us
+            or abs(fenced-entry-current.fence) > 1 or abs(ready-fenced-current.gpu) > 1):
+        return Counter(unknown=beats-1)
+    stages = ("validation", "queue", "fence", "transfer", "post", "latch")
+    return Counter(stages[bisect_right([current.swap, *stamps], previous.us + i*beat)]
+                   for i in range(1, beats))
+
+
 def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     """Analyze a fresh capture. Empty groups have no FPS estimate."""
     if not math.isfinite(hz) or not 1 <= hz <= 1000:
@@ -192,6 +216,8 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
                    echoes=0, point_conflicts=0, latch_conflicts=0, cancelled=0, incomplete=0,
                    orphan_points=0, gaps=0, invalid_intervals=0)
     points, rows = _records(data, since_us, diag)
+    details = timeline_details(data)
+    stages = Counter()
     times = [r.us for r in rows]
     gestures = []
     totals = {name: [] for name in GROUPS}
@@ -240,6 +266,8 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
                 (onset if a.us-start < 100000 else later).append((n,b))
                 panel_time += observed
                 panel_beats += n
+                if n > 1:
+                    stages.update(edge_stages(a, b, n, beat, details.get(b.n)))
                 for slack, counts in misses.items():
                     counts.update(missed_beats(a, b, n, beat, int(slack)))
             groups["touch_anim"].append((n, b))
@@ -251,7 +279,7 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     aggregate.update(matched_periods=len(latencies), total_periods=len(gestures),
                      touch_to_latch_p50_ms=_quantile(sorted(latencies), .5) if latencies else None)
     movement = dict(early=_summary(onset,hz), later=_summary(later,hz), first_response=initial,
-                    missed_by_slack_us=misses,
+                    missed_by_slack_us=misses, edge_stages=stages,
                     observed_us=panel_time, beats=panel_beats,
                     wall_fps=round(len(totals["moving"])*1e6/panel_time,3) if panel_time else None)
     return dict(hz=hz, gestures=gestures, aggregate=aggregate, diagnostics=dict(diag),
