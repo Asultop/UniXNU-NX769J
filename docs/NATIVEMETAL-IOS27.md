@@ -212,6 +212,60 @@ The workloads differ. The high input comparison is exploratory. The
 software waits. No hardware timestamps were available. The age of the
 latest HID sample does not establish touch-to-photon latency.
 
+## R78 NativeMetal surface synchronization
+
+This experiment adapts the compositor rule in the NX789J t121 scanout
+notes and t125 frontend patch at revision `2399474bf91c`. It uses the
+existing Adreno 750 NativeMetal V2 renderer, PM4 emitter, GPU conversion
+and three leased display slots. R77's experimental pass routing moved
+out of the active series. The R77 kernel and loader are byte-identical.
+
+At commit, patch 0032 records writes identified by an IOSurface ID,
+fallback surface identity or explicit shadow write root. Only backboardd
+uses the additional fence wait. Anonymous no-copy buffers, the private
+conversion worker, command buffers with event waits and ordinary app
+clients retain their existing scheduling. The synchronous retirement
+path waits for the real fence and handles shadow writeback and the
+direct lease before dispatching completion callbacks in queue order.
+
+An eligible queued writer waits for its own finished submit sequence
+only when there is no other pending submission. The caller drops the
+condition lock while waiting. A 100 ms limit on this extra queue drain
+does not signal the GPU fence or release resources. Reentrant submit
+and callback paths skip that drain. The iOS 27 display family retains
+its existing retirement logic. No NX789J kernel object offsets apply.
+
+Run `scripts/test_nx769j_native_render_pace.py` with
+`NX769J_RENDER_SOURCE` pointing to the composed tree on macOS. Compare
+movement intervals from both swipe speeds, including the first response.
+An earlier fence wait can reduce the display wait while increasing the
+time before validation. Verify actual frame delivery and visual output.
+
+### Handset checkpoint
+
+R78 read back as `5f54537b88f7c06a033b5d2e1b30ed0da45cb1fe993246f880423a7e4973bafd`.
+The user reported normal rendering after checking the home screen,
+Control Center and Settings. Copy 77 matched the R68 lock reference in
+all 1,955,232 compared RGB565 pixels. The subsequent fourth preview had
+a CRC error and was excluded. Sparse checks cannot exclude transient
+artifacts. During extended R77 use two panel policy changes appeared
+after the original comparison. R78 withdraws that experiment and
+changes fence scheduling together, so the visual result alone cannot
+identify the cause of the R77 regression.
+
+| Swipe | R77 FPS | R78 FPS | R77 median display fence | R78 median display fence |
+| --- | ---: | ---: | ---: | ---: |
+| 360 ms | 46.351 | 44.339 | 9.764 ms | 0.002 ms |
+| 400 ms | 47.933 | 45.401 | 9.747 ms | 0.002 ms |
+
+The first R78 warmup lost CDC bytes. The comparison covers sessions
+2 through 4, with 18 contacts at each speed. The 405 movement intervals
+missed 139 refreshes. At the estimated edges 82 were pending validation,
+55 were in transfer, one was queued and one was awaiting latch. None
+were still waiting for the writer fence. Median down-to-latch times were
+99.75 and 105.31 ms. Keep this as a synchronization and visual checkpoint.
+The measured throughput remains below R76 and R77.
+
 ## R68 NativeMetal application and compositor build
 
 R68 uses the R65 kernel, the UniXNU loader and NativeMetal V2 in both

@@ -12,6 +12,10 @@ TEXT = PATCH.read_text(encoding="utf-8")
 POST = "\n".join(line[1:] for line in TEXT.splitlines()
                  if line.startswith((" ", "+")) and not line.startswith("+++"))
 POLICY = POST[POST.index("static inline bool nx_plain_render_submit"):POST.index("static BOOL nm_v2_use_realtime")]
+WRITER = PATCH.with_name("0032-ios27-surface-writer.patch").read_text(encoding="utf-8")
+SYNC = "\n".join(line[1:] for line in WRITER.splitlines()
+                 if line.startswith("+") and not line.startswith("+++"))
+SYNC = SYNC[SYNC.index("static inline bool nx_surface_write"):SYNC.index("    BOOL _nxSurfaceWriter")]
 SOURCE = Path(os.environ.get("NX769J_RENDER_SOURCE", "/mnt/d/Unixnu-build/native72/src"))
 MM = Path("objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm")
 CXX = shutil.which("clang++") or shutil.which("g++")
@@ -84,6 +88,7 @@ static int32_t nm_v2_batch_commit_with_seeds(void *, NmV2CommandBatch *, const N
 
 static NMV2DeviceState *nm_v2_state(NMV2DeviceState *d){return d;}
 static thread_local const void *tNMV2ActiveSubmitQueue;
+static thread_local const void *tNMV2ActiveCallbackQueue, *tNMV2ActiveScheduledCB, *tNMV2ActiveCompletedCB;
 struct NMV2ThreadPtrScope {
     const void **addr, *prior;
     NMV2ThreadPtrScope(const void **a, const void *now):addr(a),prior(*a){*addr=now;}
@@ -119,7 +124,7 @@ constexpr int MTLCommandBufferStatusCommitted=2;
 @public
     unsigned _status, _submitSeq, runs, overlapChecks;
     BOOL _enqueuedInQueue, _committedFlag, _waitFlagAtCommit, _hasEventWaits, _hasSegmentsAtCommit;
-    BOOL _hasShadowAtCommit, _queuedForSubmit, _fpTracked, lateShadow;
+    BOOL _hasShadowAtCommit, _queuedForSubmit, _fpTracked, lateShadow, _nxSurfaceWriter;
     NSArray *_segments, *_curBatchShadowSyncs, *_committedShadowWriteRoots;
     NSArray *_curBatchDeferredUboCopies, *_presentedDrawables;
     dispatch_block_t nested;
@@ -141,8 +146,9 @@ constexpr int MTLCommandBufferStatusCommitted=2;
     NMV2DeviceState *_device;
     unsigned _issuedSubmitSeq, _finishedSubmitSeq, _pendingSubmitCount, _pendingEventWaitSubmitCount;
     unsigned _queueCondWaiters;
-    BOOL _submitExecuting, _submitWorkerDispatched;
+    BOOL _submitExecuting, _submitWorkerDispatched, autoDrain;
 }
+- (void)_drainSubmitWorker;
 @end
 @implementation Queue
 - (instancetype)init {
@@ -158,6 +164,9 @@ constexpr int MTLCommandBufferStatusCommitted=2;
 - (void)_scheduleSubmitDrainLocked {
     assert(!_submitExecuting && !_submitWorkerDispatched);
     _submitWorkerDispatched=YES;
+    if(autoDrain) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        [self _drainSubmitWorker];
+    });
 }
 @SUBMIT@
 @end
@@ -242,12 +251,53 @@ int main() {
         [q _drainSubmitWorker];
         assert(second->runs==1 && q->_finishedSubmitSeq==2 && !q->_pendingSubmitCount);
         assert(!tNMV2ActiveSubmitQueue);
+        if (writerEnabled) {
+            Queue *sync=[Queue new];
+            sync->autoDrain=YES;
+            NMV2CommandBuffer *writer=[NMV2CommandBuffer new];
+            writer->_nxSurfaceWriter=YES;
+            [sync _commitBuffer:writer preferInline:NO];
+            [sync->_queueCond lock];
+            assert(writer->runs==1 && sync->_finishedSubmitSeq==1 && !sync->_queueCondWaiters);
+            [sync->_queueCond unlock];
+            Queue *blocked=[Queue new];
+            writer=[NMV2CommandBuffer new];
+            writer->_nxSurfaceWriter=YES;
+            [blocked _commitBuffer:writer preferInline:NO];
+            assert(!writer->runs && !blocked->_finishedSubmitSeq && !blocked->_queueCondWaiters);
+            [blocked _drainSubmitWorker];
+            assert(writer->runs==1 && blocked->_finishedSubmitSeq==1);
+        }
     }
 }
 """
 
 
 class RenderPolicy(unittest.TestCase):
+    @unittest.skipUnless(CXX, "requires a C++ compiler")
+    def test_surface_write_and_queue_guards(self):
+        code = """
+#include <cassert>
+#include <cstdint>
+#include <vector>
+struct NMV2PhysRange {uint32_t iosurfaceId; uint64_t fallbackSurfPtr, byteExtent;};
+""" + SYNC + """
+int main() {
+    for (unsigned m=0; m<128; ++m) {
+        const std::vector<NMV2PhysRange> writes={{0,0,8192},{m&16,m&32,m&64}};
+        const bool target = (m&8) || ((m&48) && (m&64));
+        assert(nx_sync_writer(m&1,m&2,m&4,m&8,writes)==((m&7)==1 && target));
+        assert(nx_drain_writer(m&1,m&2,m&4,m&8,m&16,m&32)==((m&63)==7));
+    }
+    assert(!nx_sync_writer(true,false,false,false,{}));
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder)/"writers"
+            subprocess.run([CXX, "-std=c++20", "-Wall", "-Werror", "-x", "c++", "-", "-o", str(exe)],
+                           input=code, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_critical_section(self):
         # The actual submission, pre-fault checks and epoch remain under the
         # lock. Sampling and sweep work follow both unlocks, including no lease.
@@ -314,7 +364,11 @@ int main() {
             seeds = text[start:text.index("- (void)_maybeTrimOnKernelPressure", start)]
             start = text.index("- (void)_commitBuffer:", text.index("@implementation NMV2CommandQueue\n"))
             commit = text[start:text.index("- (id<MTLCommandBuffer>)commandBuffer {", start)]
-            code = HARNESS.replace("@POLICY@", POLICY).replace("@SEEDS@", seeds).replace("@SUBMIT@", commit)
+            writer = "nx_drain_writer(" in commit
+            policy = POLICY + ("\nconstexpr bool writerEnabled=true;\n" +
+                               SYNC[SYNC.index("static inline bool nx_drain_writer"):]
+                               if writer else "\nconstexpr bool writerEnabled=false;\n")
+            code = HARNESS.replace("@POLICY@", policy).replace("@SEEDS@", seeds).replace("@SUBMIT@", commit)
             exe = Path(d) / "render"
             subprocess.run(["xcrun", "--sdk", "macosx", "clang++", "-std=c++20", "-fobjc-arc",
                             "-fblocks", "-framework", "Foundation", "-x", "objective-c++", "-", "-o", str(exe)],

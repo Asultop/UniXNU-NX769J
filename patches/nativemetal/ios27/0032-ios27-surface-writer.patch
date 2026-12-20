@@ -1,0 +1,92 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2287,6 +2287,26 @@
+     kNMV2ShadowAccessDirectRead  = 1u << 2,
+     kNMV2ShadowAccessDirectWrite = 1u << 3,
+ };
++
++// NX789J t121: sync the render server's surface writers only. Anonymous
++// no-copy imports include the BGRA conversion target and are not IOSurfaces.
++static inline bool nx_surface_write(const NMV2PhysRange &range) {
++    return range.byteExtent && (range.iosurfaceId || range.fallbackSurfPtr);
++}
++
++static inline bool nx_sync_writer(bool compositor, bool conversion, bool eventWait,
++                                  bool shadowWrite, const std::vector<NMV2PhysRange> &writes) {
++    if (!compositor || conversion || eventWait) return false;
++    if (shadowWrite) return true;
++    for (const auto &range : writes)
++        if (nx_surface_write(range)) return true;
++    return false;
++}
++
++static inline bool nx_drain_writer(bool fresh, bool writer, uint64_t sequence, bool waits,
++                                    bool onSubmit, bool reentrant) {
++    return fresh && writer && sequence && !waits && !onSubmit && !reentrant;
++}
+ 
+ struct NMV2DirectAccessRecord {
+     NMV2PhysRange range;
+@@ -10531,6 +10551,7 @@
+     BOOL _waitFlagAtCommit;
+     BOOL _hasSegmentsAtCommit;
+     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
++    BOOL _nxSurfaceWriter; // Frozen once with the commit-time access list.
+     BOOL _nxConversionOnly; // The private staging queue has one synchronous caller and no user handlers.
+     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+     uint64_t _submitSeq;
+@@ -20087,6 +20108,12 @@
+     // and `cb` reached `_readyToSubmit`. Any CB in the prefix with waits, segments, or shadow work
+     // stays on `_submitQueue` unless the caller is already on `commitQueue` (`_submitQueue`).
+     const BOOL onSubmitQ = [self _isOnSubmitQueue];
++    // Never drain an uncommitted prefix, an event dependency, the sole
++    // submitter, or a re-entrant callback. The sequence is immutable once queued.
++    const uint64_t nxDrain = nx_drain_writer(newlyCommitted, cb->_nxSurfaceWriter,
++        cb->_submitSeq, _pendingEventWaitSubmitCount != 0 || _pendingSubmitCount != 1, onSubmitQ,
++        tNMV2ActiveSubmitQueue || tNMV2ActiveCallbackQueue ||
++        tNMV2ActiveScheduledCB || tNMV2ActiveCompletedCB) ? cb->_submitSeq : 0;
+     if (preferInline && !_submitExecuting &&
+         tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
+         const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:cb];
+@@ -20193,6 +20220,21 @@
+             [self _scheduleSubmitDrainLocked];
+         }
+         if (_queueCondWaiters > 0u) [_queueCond broadcast];
++        [_queueCond unlock];
++    }
++    // Inline heads returned above have already retired the writer. For a
++    // queued writer, wait only for its submission sequence, never for a
++    // completed handler that may run on the caller's own serial queue.
++    if (nxDrain) {
++        // A blocked queue never fabricates a completion or releases a lease.
++        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:0.100];
++        [_queueCond lock];
++        while (_finishedSubmitSeq < nxDrain) {
++            ++_queueCondWaiters;
++            const BOOL woke = [_queueCond waitUntilDate:limit];
++            --_queueCondWaiters;
++            if (!woke) break;
++        }
+         [_queueCond unlock];
+     }
+ }
+@@ -21109,6 +21151,8 @@
+             }
+         }
+     }
++    _nxSurfaceWriter = nx_sync_writer(nx_display_scheduler(), _nxConversionOnly, _hasEventWaits,
++                                      explicitWrites.count != 0, writeRanges);
+     if (explicitWrites.count > 0 || !writeRanges.empty()) {
+         uint64_t cwId = 0ULL;
+         NSArray<NMV2IoSurfaceShadowRoot *> *registered =
+@@ -22556,7 +22600,9 @@
+         submittedFence = lastAsyncSegFence;
+     }
+     const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
+-    const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
++    // Use the existing lease-retirement path. Publish drawable callbacks
++    // in FIFO order only after the actual fence and shadow writebacks.
++    const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent || _nxSurfaceWriter;
+ 
+     // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on single-ring
+     // Adreno 750; default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake

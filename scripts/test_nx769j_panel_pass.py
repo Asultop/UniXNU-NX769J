@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = ROOT / "patches/nativemetal/ios27/0032-ios27-panel-pass.patch"
+PATCH = ROOT / "patches/nativemetal/ios27/experiments/0032-ios27-panel-pass.patch"
 CODE = "\n".join(x[1:] for x in PATCH.read_text(encoding="utf-8").splitlines()
                  if x.startswith("+") and not x.startswith("+++"))
 FIXTURE = """
