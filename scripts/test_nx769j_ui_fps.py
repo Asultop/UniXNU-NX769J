@@ -24,6 +24,17 @@ def swipe(t):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_missed_edges_sum_hitches_and_include_uncertainty(self):
+        data = swipe(100000) + latch(1, 0xffffffff, 101000)
+        data += latch(2, 3, 141000, 111001, fence=10000, gpu=8000, copy=2000)
+        result = analyze(data, 100)["movement"]["missed_by_slack_us"]
+        self.assertEqual(result["0"], dict(validation=1, fence=1, transfer=1, unknown=0))
+        self.assertEqual(result["500"], dict(validation=0, fence=1, transfer=1, unknown=1))
+
+    def test_missed_edges_without_swap_are_unknown(self):
+        data = swipe(100000) + latch(1, 1, 101000) + latch(2, 4, 131000, 0)
+        self.assertEqual(analyze(data, 100)["movement"]["missed_by_slack_us"]["0"]["unknown"], 2)
+
     def test_first_response_tracks_same_latch_and_excludes_precontact_swaps(self):
         data = swipe(100000) + latch(1, 1, 108000, 99000) + latch(2, 2, 124000, 115000)
         data += latch(3, 3, 141000, 132000) + swipe(200000) + latch(4, 10, 253000, 231000)

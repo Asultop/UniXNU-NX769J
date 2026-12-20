@@ -162,6 +162,27 @@ def _summary(intervals, hz):
                 top_long=sorted(hitches, key=lambda h: -h["beats"])[:6])
 
 
+def missed_beats(previous, current, beats, period_us, slack_us=0):
+    """Classify missed edges using the earliest possible end of each stage.
+
+    Kernel TL durations measure consecutive stages of the same request.
+    Validation can overlap the previous frame. Entry queue and latch delays
+    are unknown here. This is a lower bound and does not assign fault.
+    """
+    missed = beats - 1
+    def late(t):
+        # Count strictly earlier edges, including stalls without expanding
+        # an arbitrarily large counter span into a list.
+        return min(missed, max(0, math.ceil((t - previous.us - slack_us) / period_us) - 1))
+    if not missed or not current.swap:
+        return dict(validation=0, fence=0, transfer=0, unknown=missed)
+    validation = late(current.swap)
+    fence = late(current.swap + current.fence)
+    transfer = late(current.swap + current.fence + current.gpu + current.copy)
+    return dict(validation=validation, fence=fence-validation,
+                transfer=transfer-fence, unknown=missed-transfer)
+
+
 def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     """Analyze a fresh capture. Empty groups have no FPS estimate."""
     if not math.isfinite(hz) or not 1 <= hz <= 1000:
@@ -178,6 +199,7 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     later = []
     panel_time = 0
     panel_beats = 0
+    misses = {str(slack): Counter() for slack in (0, 500)}
     latencies = []
     initial = []
     for finger, start, end, moves, stop in _contacts(points, diag):
@@ -218,6 +240,8 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
                 (onset if a.us-start < 100000 else later).append((n,b))
                 panel_time += observed
                 panel_beats += n
+                for slack, counts in misses.items():
+                    counts.update(missed_beats(a, b, n, beat, int(slack)))
             groups["touch_anim"].append((n, b))
         for name in GROUPS:
             totals[name].extend(groups[name])
@@ -227,6 +251,7 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     aggregate.update(matched_periods=len(latencies), total_periods=len(gestures),
                      touch_to_latch_p50_ms=_quantile(sorted(latencies), .5) if latencies else None)
     movement = dict(early=_summary(onset,hz), later=_summary(later,hz), first_response=initial,
+                    missed_by_slack_us=misses,
                     observed_us=panel_time, beats=panel_beats,
                     wall_fps=round(len(totals["moving"])*1e6/panel_time,3) if panel_time else None)
     return dict(hz=hz, gestures=gestures, aggregate=aggregate, diagnostics=dict(diag),

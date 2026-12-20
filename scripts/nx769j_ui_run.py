@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Record one preset gesture sequence on a foreground NX769J test screen."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -275,8 +276,14 @@ def summarize_pairs(paths):
                         down_to_swap_p50_ms=latency("down_to_swap_us"),
                         swap_to_latch_p50_ms=latency("swap_to_latch_us"),
                         down_to_latch_p50_ms=latency("down_to_swap_us", "swap_to_latch_us"))
+        misses = {}
+        for run in runs:
+            for slack, counts in run["movement"]["missed_by_slack_us"].items():
+                misses.setdefault(slack, Counter()).update(counts)
+        if any(sum(counts.values()) != beats-n for counts in misses.values()):
+            raise ValueError("missed edge accounting disagrees with the panel counter")
         result[str(speed)] = dict(runs=runs, intervals=n, seconds=round(seconds,6),
-                                  response=response,
+                                  response=response, missed_by_slack_us=misses,
                                   missed=beats-n, wall_fps=round(n*1e6/elapsed,3) if elapsed else None,
                                   conversion_mean=mean, fps=round(n/seconds,3) if seconds else None)
     return dict(speeds=result, excluded=skipped, gap_ms=gap)

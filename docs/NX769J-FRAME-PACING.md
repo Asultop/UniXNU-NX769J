@@ -100,6 +100,15 @@ down-to-swap and swap-to-latch separately. Report missing contacts and
 keep individual timestamps. The sum of group medians need not equal the
 median of the total.
 
+For each skipped refresh, `missed_by_slack_us` compares the estimated
+edge to three lower bounds. They are the validation timestamp, that
+timestamp plus the fence wait, and the same sum plus GPU round trip
+and CPU copy time. Count the first bound that exceeds the edge. Leave
+the rest unknown. The kernel records these successive spans on one
+request. Queueing, scheduling and the exact edge instant are unknown.
+Repeat with 500 microseconds of slack to check sensitivity. These
+groups do not establish the cause of a missed edge.
+
 ## Compare with the R75 visual control
 
 * R75 boot_a SHA-256 is
@@ -111,6 +120,13 @@ median of the total.
   number. WB counts bytes of qualifying mappings per job. These counts
   can repeat a backing store and do not measure physical memory usage.
   Zero WB is a valid fallback. CP copies alone cannot validate rendering.
+* R76 reached 46.812 and 47.985 FPS in three paired runs. The user
+  confirmed normal desktop, scrolling and Control Center. All 72
+  sparse checks matched. Of 116 missed refreshes, the nominal bounds
+  classified 12 at validation, 34 at the fence and 48 at transfer,
+  leaving 22 unknown. With 500 microseconds of slack the counts were
+  11, 30, 43 and 32. Preserve the full first response distribution
+  when testing scheduling changes.
 * Preserve both the visual and timing evidence. If pictures regress,
   return to the control before trying another cache policy.
 
