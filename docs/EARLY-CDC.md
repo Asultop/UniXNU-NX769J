@@ -108,6 +108,7 @@ The port has no file transfer, process launch, tunnel or partition commands.
 | touch | Keep 1 ms polling for 96 iterations after activity |
 | desktop | Shorter interactive fallback and latch polls at 120 Hz |
 | both | Combine both experiments |
+| hold | R86 only. Keep the current GPU interactive vote for 650 ms after touch and check for two idle samples. The vote expires by 950 ms and thermal limits take priority. |
 
 The automated comparison owns both serial ports. End a standalone capture
 before starting it. Start on the main Home Screen and avoid physical touches

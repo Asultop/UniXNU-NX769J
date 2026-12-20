@@ -90,7 +90,7 @@ uint64_t nx769j_swipe_poll(void)
     }
     __asm__ volatile("dc ivac, %0\n\tdsb sy" :: "r"(&m->swipe_command) : "memory");
     uint64_t hot = __atomic_load_n(&m->hot_command, __ATOMIC_ACQUIRE);
-    if (hot != m->hot_ack && (hot >> 32) && (uint32_t)hot <= 3) {
+    if (hot != m->hot_ack && (hot >> 32) && (uint32_t)hot <= 4) {
         __atomic_store_n(&hot_profile, (unsigned)hot, __ATOMIC_RELEASE);
         __atomic_store_n(&m->hot_ack, hot, __ATOMIC_RELEASE);
         __asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(&m->hot_ack) : "memory");

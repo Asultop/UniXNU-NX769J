@@ -50,6 +50,10 @@ void nx769j_gpu_report(void);
 extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern "C" bool nx769j_gpu_render_cool(void) __attribute__((weak_import));
 extern "C" uint64_t nx769j_last_touch_abs(void) __attribute__((weak_import));
+#ifdef NX769J_HOT_RECOVERY
+extern "C" unsigned nx769j_hot_profile(void);
+extern "C" bool native_adreno_fences(uint32_t *, uint32_t *);
+#endif
 
 namespace {
 constexpr unsigned kLines = 40, kWidth = 168, kMaxMode = 11;
@@ -479,6 +483,13 @@ void displayVotes()
         uint64_t age=UINT64_MAX,touchAge=UINT64_MAX;
         if(since && now>=since)absolutetime_to_nanoseconds(now-since,&age);
         if(lastTouch && now>=lastTouch)absolutetime_to_nanoseconds(now-lastTouch,&touchAge);
+#ifdef NX769J_HOT_RECOVERY
+        const bool hold = interactive && nx769j_hot_profile() == 4;
+        touchAge = policy.animationAge(touchAge, hold, [] {
+            uint32_t submitted=0, retired=0;
+            return native_adreno_fences(&submitted, &retired) && submitted == retired;
+        });
+#endif
         unsigned free=0;
         if(!__atomic_compare_exchange_n(&gPerformanceOwner,&free,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))continue;
         const bool ok=policy.update(age,nx769j_gpu_render_cool(),[&](unsigned level) {
@@ -490,7 +501,8 @@ void displayVotes()
             size_t count=0;
             const unsigned rc=AdrenoHfiExchange(&gColdDevice.hfi,30,vote,3,1000,hfiWait,out,16,&count,&error);
             ++changes;
-            if(changes<=16 || !(changes%32) || perf==Policy::Interactive || rc || error)
+            if(changes<=16 || !(changes%32) || perf==Policy::Interactive || rc || error ||
+               (lastTouch && now >= lastTouch && touchAge < 1000000000ull))
                 printf("NX769J GPU display vote n=%u level=%u mhz=%u bw=%u rc=%u error=%x\n",
                        changes,perf,unsigned(gStartup.gpu[perf].hz/1000000),bw,rc,error);
             return !rc && !error;

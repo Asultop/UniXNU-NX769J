@@ -44,6 +44,22 @@ int main() {
     assert(drag.update(UINT64_MAX,true,ack,180000000) && count==4);
     assert(!drag.update(0,true,rejectHigh,5) && sent[4]==11 && sent[5]==1);
     assert(drag.update(0,true,ack,0) && count==6 && drag.blocked);
+    DisplayVote tail;
+    count=0;
+    auto idle=[] {return true;};
+    auto busy=[] {return false;};
+    assert(tail.animationAge(300000000,true,idle)==300000000);
+    assert(tail.update(0,true,ack,1) && tail.current==11);
+    assert(tail.animationAge(300000000,false,idle)==300000000);
+    assert(tail.animationAge(649999999,true,idle)==0);
+    assert(tail.animationAge(650000000,true,idle)==0);
+    assert(tail.animationAge(666000000,true,busy)==0);
+    assert(tail.animationAge(682000000,true,idle)==0);
+    assert(tail.animationAge(698000000,true,idle)==698000000);
+    assert(tail.animationAge(949999999,true,busy)==0);
+    assert(tail.animationAge(950000000,true,busy)==950000000);
+    assert(tail.update(0,false,ack,tail.animationAge(500000000,true,idle)));
+    assert(tail.current==1 && count==2);
 }
 """
         with tempfile.TemporaryDirectory() as directory:

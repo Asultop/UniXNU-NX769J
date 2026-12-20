@@ -69,7 +69,7 @@ class DualTests(unittest.TestCase):
     def test_updates(self):
         link = Link()
         self.assertTrue(hot.control(link, 'ping')['ready'])
-        for name in ('touch', 'desktop', 'both', 'base'):
+        for name in ('touch', 'desktop', 'both', 'hold', 'base'):
             self.assertEqual(hot.control(link, name)['profile'], name)
             self.assertEqual(hot.control(link, 'status')['profile'], name)
 

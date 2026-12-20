@@ -35,7 +35,7 @@ static inline int nx_hot_complete(struct nx_hot_reader *r, unsigned n)
     return 1;
 }
 
-/* One 64-bit mailbox store, with a nonzero sequence and two profile bits.
+/* One 64-bit mailbox store, with a nonzero sequence and a profile index.
  * ACK always reports the value applied by the Goodix worker. */
 static inline uint64_t nx_hot_handle(const struct nx_hot_packet *q, struct nx_hot_reply *out,
                                      int ready, uint64_t ack)
@@ -45,7 +45,7 @@ static inline uint64_t nx_hot_handle(const struct nx_hot_packet *q, struct nx_ho
     if (q->magic != 0x31544f48u || q->len > 4 || (q->len && q->len != 4) ||
         nx_hot_crc(&q->value, q->len) != q->crc) status = 22;
     else if (q->op == NX_HOT_SET) {
-        if (q->len != 4 || !q->seq || q->value > 3) status = 22;
+        if (q->len != 4 || !q->seq || q->value > 4) status = 22;
         else if (!ready) status = 16;
         else command = ((uint64_t)q->seq << 32) | q->value;
     } else if (q->op != NX_HOT_PING && q->op != NX_HOT_STATUS) status = 45;

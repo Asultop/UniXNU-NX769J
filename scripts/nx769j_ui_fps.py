@@ -87,6 +87,25 @@ def _records(data, since_us, diag):
                 or row.us > U64 or row.swap > row.us):
             diag["malformed"] += 1
             continue
+        # A preview line may cut off the timestamped IOLog copy. Use only
+        # the immediately following complete echo. Never join partial rows.
+        if match.start() and data[match.start()-1] == 10:
+            end = match.start()-1
+            split = data.rfind(b"\n", max(0, end-4608), end)
+            # Occasionally a trailing fragment of the swap timestamp also
+            # survives after the preview. Require it to match the full echo.
+            if split >= 0 and re.fullmatch(rb"[0-9]{1,20}\r?", data[split+1:end]):
+                suffix = data[split+1:end].rstrip(b"\r")
+                if match[7].endswith(suffix):
+                    split = data.rfind(b"\n", max(0, split-4608), split)
+            if split >= 0 and data.startswith(b"NX769J FB V3 ", split+1):
+                at = data.rfind(b"NX769J TL l n=", max(0, split-180), split)
+                if at >= 0:
+                    prefix = data[at:split].rstrip(b"\r")
+                    if (b" us" in prefix and match[0].startswith(prefix) and
+                            not LATCH.match(data, at)):
+                        diag["malformed"] -= 1
+                        diag["echoes"] += 1
         if row.us <= since_us:
             continue
         if row.n in latches:

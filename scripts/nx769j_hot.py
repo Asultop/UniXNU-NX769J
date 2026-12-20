@@ -13,7 +13,7 @@ if __package__:
 else:
     from nx769j_console_port import dual_interface, paired_ports
 
-PROFILES = ('base', 'touch', 'desktop', 'both')
+PROFILES = ('base', 'touch', 'desktop', 'both', 'hold')
 PING, STATUS, SET = 1, 0x7690, 0x7691
 
 

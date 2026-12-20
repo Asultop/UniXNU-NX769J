@@ -175,6 +175,9 @@ class Capture:
             self.drain(2 if i == len(measured)-1 else .8 if scene in ("cc", "nc") else gap_ms/1000)
         data = OBSERVER.sub(b"", bytes(self.data[begin:]))
         report = analyze(data, hz, since_us=start)
+        recoveries = sorted({(int(fence), int(step)) for fence, step in
+                             re.findall(rb"NX769J GPU recovery fence=(\d+) failed_step=(\d+)", data)})
+        report["recoveries"] = [dict(fence=f, failed_step=s) for f,s in recoveries]
         report.update(scene=scene, labels=measured, start_us=start, expected=ids,
                       gap_ms=800 if scene in ("cc","nc") else gap_ms,
                       prelude_bytes=self.prelude, offset=begin, analyzed_bytes=len(self.data)-begin,
@@ -239,6 +242,7 @@ def compare_profiles(session, update, rounds, hz, home, ms, gap_ms, candidate='b
         summary[name] = dict(fps=round(n / seconds, 3), intervals=n, seconds=seconds,
                              over_25ms=sum(row['over_25ms'] for row in rows))
     return dict(scene='desktop', warmup=warm, runs=runs, profiles=summary,
+                stall_free=not any(r['recoveries'] for r in [warm, *runs]),
                 complete=len(summary) == 2 and restored['profile'] == original['profile'],
                 screen_verified=False, hz=hz, restored=restored)
 
@@ -337,7 +341,7 @@ def main():
     parser.add_argument("--horizontal-ms", choices=(360,400), type=int, default=360,
                         help="desktop motion duration, or first measured speed for --compare")
     parser.add_argument("--compare", action="store_true", help="warm up and run both desktop speeds")
-    parser.add_argument("--hot-compare", nargs='?', const='both', choices=('touch', 'desktop', 'both'),
+    parser.add_argument("--hot-compare", nargs='?', const='both', choices=('touch', 'desktop', 'both', 'hold'),
                         help="compare against base in A/B/B/A order on dual ACM")
     parser.add_argument("--gap-ms", type=int, choices=(1200,2200), default=1200,
                         help="desktop inter-swipe interval. 2200 is an independent quiet control")
@@ -403,7 +407,7 @@ def main():
         for item in report.get("runs", [report]):
             moving = item["aggregate"]["moving"] or {}
             print(json.dumps(dict(scene=item["scene"], complete=item["complete"], profile=item.get("profile"),
-                                  ms=item["horizontal_ms"], fps=moving.get("fps"),
+                                  ms=item["horizontal_ms"], fps=moving.get("fps"), recoveries=item["recoveries"],
                                   p95_ms=moving.get("p95_ms"), conversion=item["conversion"],
                                   diagnostics=item["diagnostics"])))
         return 0 if report["complete"] else 2

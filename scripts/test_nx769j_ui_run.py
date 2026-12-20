@@ -39,6 +39,22 @@ class Fake:
 
 
 class Runner(unittest.TestCase):
+    def test_recovery_is_visible_even_with_complete_latches(self):
+        class WithRecovery(Fake):
+            def write(self, msg):
+                n = super().write(msg)
+                if msg.endswith(b"left360\n"):
+                    self.pending = 2 * b"NX769J GPU recovery fence=4833 failed_step=0\n" + self.pending
+                return n
+        cap = ui.Capture(WithRecovery(), io.BytesIO())
+        cap.drain = lambda seconds: None
+        def update(name):
+            return dict(profile='base' if name == 'status' else name, ready=True, applied=1)
+        data = ui.compare_profiles(cap, update, 1, 60, False, 360, 1200, 'hold')
+        self.assertTrue(data['complete'])
+        self.assertFalse(data['stall_free'])
+        self.assertEqual(data['runs'][1]['recoveries'], [dict(fence=4833, failed_step=0)])
+
     def test_hot_comparison_and_restore(self):
         cap = ui.Capture(Fake(), io.BytesIO())
         cap.drain = lambda seconds: None

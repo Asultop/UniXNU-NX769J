@@ -24,6 +24,19 @@ def swipe(t):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_interrupted_echo_is_not_an_extra_latch(self):
+        line = latch(7, 45, 20900)
+        preview = b"\nNX769J FB V3 5 546 178666856 402 1 e880c63a 0500068b\n"
+        prefix = line.split(b"us=")[0] + b"us"
+        result = analyze(prefix + preview + line, 100)
+        self.assertEqual(result["diagnostics"]["malformed"], 0)
+        self.assertEqual(result["diagnostics"]["echoes"], 1)
+        self.assertEqual(analyze(prefix + preview + b"20899\n" + line, 100)["diagnostics"]["echoes"], 1)
+        for data in (prefix + preview, prefix + preview + latch(8, 46, 30900),
+                     prefix + b"\n" + line, prefix + preview + b"skip\n" + line,
+                     prefix + preview + b"20898\n" + line):
+            self.assertEqual(analyze(data, 100)["diagnostics"]["malformed"], 1)
+
     def test_edge_stage_cross_check(self):
         base = swipe(100000) + latch(1, 1, 101000)
         base += latch(2, 5, 141000, 104000, fence=10000, gpu=8000)
