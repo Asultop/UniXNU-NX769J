@@ -8,6 +8,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <kern/task.h>
 #include <sys/proc.h>
@@ -16,6 +17,7 @@
 #include <sys/param.h>
 #include <mach/mach_time.h>
 #include "Nx769jHalfCopy.h"
+#include "Nx769jScanoutMode.h"
 #include "Nx769jVmReport.h"
 
 extern "C" {
@@ -31,9 +33,14 @@ __attribute__((weak)) void (*nx769j_camera_late)(void) = nullptr;
 __attribute__((weak)) void (*nx769j_wifi_late)(void) = nullptr;
 void nx769j_wifi_survey(void) __attribute__((weak));
 bool nx769j_dpu_qualify_probe(void);
+unsigned nx769j_dpu_pipe_mask(void);
 bool nx769j_panel_refresh_start(void);
 void nx769j_display_dpu_start(void);
 void nx769j_preview_start(void);
+void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
+IOService *native_gop_presenter_create(void);
+void native_gop_presenter_set_source(IOService *, IOService *);
+bool native_gop_gpu_offer(IOService *, void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t);
 void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *);
 void native_ufs_stats_text(char *, size_t);
 extern volatile uint32_t native_ufs_blocks_published, native_ufs_irq_mode, native_ufs_list_mode;
@@ -65,6 +72,9 @@ IOService *owner;
 // Borrow only during a copy callback. The component owns the live map.
 const volatile uint32_t *pixels;
 bool attempted;
+bool gpuRequested;
+bool presenterAttempted;
+IOService *gpuPresenter;
 uint32_t copies, retired, errors, accepted, rejected, clients, ticks, blanks;
 uint32_t vsyncEvents[6], clientEntries, prepares;
 // First timestamps are independent milestones. Opens can overlap and one
@@ -142,6 +152,13 @@ bool startDisplay(IOService *display, IOService *nub) {
     bool match = display->probe(nub, &score) == display;
     bool attached = match && display->attach(nub);
     if (attached) owner = display;
+    // NX789J keeps this capability set behind active hardware scanout. The
+    // compositor then hands one full-screen layer to the display instead of
+    // detaching YUV or multi-plane work onto a CPU-only fallback.
+    if (attached && nx769j_scanout_mode() == 2) {
+        display->setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+        display->setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse);
+    }
     bool started = attached && display->start(nub);
     printf("NX769J GOP disp0 match=%u attach=%u start=%u\n", match, attached, started);
     // registerPowerDriver's initial target does not always reach setPowerState
@@ -167,17 +184,23 @@ extern "C" {
 void native_legacy_display_probe(void) {
     if (attempted) return;
     attempted = true;
-    unsigned phase = 0, direct = 0, gpu = 0;
+    unsigned phase = 0, gpuHandoff = 0, gpuOffer = 0;
+    const unsigned direct = nx769j_scanout_mode();
     PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
-    PE_parse_boot_argn("dpu-scanout", &direct, sizeof(direct));
-    PE_parse_boot_argn("fb-gpu", &gpu, sizeof(gpu));
-    if (phase != 4 || (direct && direct != 2) || gpu || !geometry()) {
-        printf("NX769J GOP refused phase=%u direct=%u gpu=%u geometry=%d\n", phase, direct, gpu, geometry());
+    PE_parse_boot_argn("sheng-fb-gpu", &gpuHandoff, sizeof(gpuHandoff));
+    PE_parse_boot_argn("fb-gpu", &gpuOffer, sizeof(gpuOffer));
+    // Houji's primary layout separates presenter ownership
+    // (sheng-fb-gpu) from the component's GPU-copy mode (fb-gpu).
+    gpuRequested = gpuHandoff == 1;
+    if (phase != 4 || (direct && direct != 2) || gpuHandoff > 1 || gpuOffer > 1 || !geometry()) {
+        printf("NX769J GOP refused phase=%u direct=%u gpu=%u/%u geometry=%d\n",
+               phase, direct, gpuHandoff, gpuOffer, geometry());
         return;
     }
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) { printf("NX769J GOP no metaclass handle\n"); return; }
     native_legacy_display_static_init();
+    native_gop_presenter_static_init();
     auto status = OSMetaClass::postModLoad(handle);
     IOService *display = status ? nullptr : native_legacy_display_allocate();
     bool family = display && display->metaCast("IOMobileFramebufferLegacy") && display->metaCast("IOMobileFramebuffer");
@@ -202,8 +225,32 @@ void native_legacy_display_late_probe(void) {
     IOService *root = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
     printf("NX769J GOP IOSurface=0x%x root=%u\n", status, root != nullptr);
     IORegistryEntry *entry = root ? IORegistryEntry::fromPath("/arm-io/disp0", gIODTPlane) : nullptr;
-    const bool started = root && startDisplay(display, OSDynamicCast(IOService, entry));
+    IOService *nub = OSDynamicCast(IOService, entry);
+    const bool started = root && nub && startDisplay(display, nub);
     if (!started) display->release();
+    if (started && gpuRequested && !presenterAttempted) {
+        presenterAttempted = true;
+        IOService *presenter = native_gop_presenter_create();
+        IOService *home = IOService::getResourceService();
+        // Houji sets the source before init; the presenter retains no ownership
+        // of the nub and only reads it while start maps the GOP memory.
+        if (presenter && home) native_gop_presenter_set_source(presenter, nub);
+        bool initialized = presenter && presenter->init();
+        bool attached = false;
+        bool presenterStarted = false;
+        if (initialized && home) {
+            attached = presenter->attach(home);
+            presenterStarted = attached && presenter->start(home);
+        }
+        printf("NX769J GOP presenter create=%u init=%u attach=%u start=%u\n",
+               presenter != nullptr, initialized, attached, presenterStarted);
+        if (presenterStarted) {
+            gpuPresenter = presenter;
+        } else {
+            if (attached) presenter->detach(home);
+            OSSafeReleaseNULL(presenter);
+        }
+    }
     OSSafeReleaseNULL(entry);
     OSSafeReleaseNULL(root);
     OSSafeReleaseNULL(match);
@@ -217,11 +264,20 @@ bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, ui
         property(chosen, "display-scale", &scale, sizeof(scale)) && property(chosen, "display-rotation", &rotate, sizeof(rotate));
     OSSafeReleaseNULL(chosen);
     pixels = ok ? reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+    // Houji's primary GOP path never reads MDSS. Keep DPU/AHB qualification
+    // behind the explicit direct-scanout opt-in; the controlled GPU handoff
+    // below this mapping still uses the firmware framebuffer and CPU fallback.
+    const unsigned directMode = nx769j_scanout_mode();
     static bool checked;
     if (ok && !checked) {
         checked = true;
-        if (nx769j_dpu_qualify_probe() && nx769j_panel_refresh_start()) {
-            nx769j_display_dpu_start();
+        if (directMode == 2 && nx769j_dpu_qualify_probe()) {
+            // The paired Magic9 command-mode path already owns a contiguous
+            // splash reservation. Keep its firmware timing and translation.
+            if (nx769j_dpu_pipe_mask() == 3)
+                printf("NX769J DPU paired splash, retaining panel mode and SMMU\n");
+            else if (nx769j_panel_refresh_start())
+                nx769j_display_dpu_start();
         }
     }
     printf("NX769J GOP mapping=%u %ux%u row=%u bytes=%llu scale=%u\n", ok, width, height, kStride, kBytes, scale);
@@ -397,7 +453,11 @@ __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *
 
 // The static kernel linker requires definitions for the component's optional
 // weak imports. Report unavailable, never a completed fence or a mapped page.
-bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) { return false; }
+bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
+                             uint32_t width, uint32_t height, uint32_t format) {
+    return gpuPresenter &&
+        native_gop_gpu_offer(gpuPresenter, display, memory, stride, width, height, format);
+}
 void native_legacy_gpu_fallback_observed(int) {}
 // Optional WiFi archive supplies the strong survey; keep the display archive linkable without it.
 __attribute__((weak)) void nx769j_wifi_survey(void) {}

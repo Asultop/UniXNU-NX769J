@@ -6,27 +6,40 @@
 using addr64_t = uintptr_t;
 using IOOptionBits = unsigned;
 enum { kIODirectionInOut = 1, kIOMemoryMapperNone = 2, kIOMapAnywhere = 4,
-       kIOMapReadOnly = 8, kIOMapCopybackCache = 16, kernel_task = 1 };
+       kIOMapReadOnly = 8, kIOMapCopybackCache = 16, kIOMapDefaultCache = 0,
+       kIOMapWriteCombineCache = 32, kernel_task = 1 };
 struct OriginalLegacySwapRequest {};
 struct Page {
-    unsigned completed = 0, released = 0;
+    unsigned completed = 0, released = 0, lastMapOptions = 0;
     unsigned bytes = 8960 * 2480;
+    unsigned physical = 0;
+    unsigned getPhysicalAddress() { return physical; }
+    static Page *withRange(unsigned pa, unsigned size) {
+        static Page pages[3];
+        assert(pa > 0xe3940000 && uint64_t(pa)+size <= 0xe6440000);
+        const unsigned n=(pa-0xe3940000)/size-1;
+        assert(n<3);
+        pages[n].physical=pa;
+        pages[n].bytes=size;
+        return &pages[n];
+    }
     void complete() { ++completed; }
     void release() { ++released; }
     unsigned getLength() { return bytes; }
     void *getBytesNoCopy() { return this; }
     uintptr_t getVirtualAddress() { return reinterpret_cast<uintptr_t>(this); }
-    Page *map(unsigned) { return this; }
+    Page *map(unsigned options) { lastMapOptions = options; return this; }
     static Page *inTaskWithOptions(int, unsigned, unsigned, unsigned) { return nullptr; }
 };
 using IOBufferMemoryDescriptor = Page;
+using IODeviceMemory = Page;
 using IOMemoryDescriptor = Page;
 using IOMemoryMap = Page;
 #define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
 struct Display {
-    static constexpr unsigned kDirectSlots=4, kCtlFlush=0x16018, kVig[1]={0x5000}, kBootStride=4464,
+    static constexpr unsigned kDirectSlots=3, kCtlFlush=0x16018, kVig[2]={0x5000,0x7000}, kBootStride=4464,
                               kBootIova=0xe3940000;
-    struct DirectSlot { Page *memory, *surface; uint32_t iova; } directSlots[4]{};
+    struct DirectSlot { Page *memory, *surface; uint32_t iova; } directSlots[3]{};
     struct Pin { int slot=-1; bool isPinnedSlot(int i) const { return slot==i; } } snapshotPin;
     uint32_t regs[0x37000 / 4]{}, *mdp=regs;
     uint32_t nx769j_display_dpu_state=0x80000001;
@@ -44,7 +57,7 @@ struct Display {
         ++unmaps;
         return unmapOk;
     }
-    int directSlot(Page *p, Page *) { return p==nxBuffers[0] ? 0 : 1; }
+    int directSlot(Page *p, Page *) { return p==nxBuffers[0] ? 0 : p==nxBuffers[1] ? 1 : 2; }
     void IOFreeData(void *, unsigned) {}
     void flush_dcache64(addr64_t, unsigned, bool) { ++flushes; }
     bool convertHalfRows(void *dst, unsigned size, unsigned stride, const void *, unsigned src,
@@ -55,7 +68,7 @@ struct Display {
         return true;
     }
     void flip(unsigned iova, unsigned stride) {
-        assert(stride==4464 && flushes==2*conversions+fills && conversions+fills==1);
+        assert(stride==4464 && flushes==(nxSplash?1:2)*conversions+fills && conversions+fills==1);
         regs[(kVig[0]+0x14)/4]=iova;
         nxArmLatch();
         ++flips;
@@ -71,6 +84,15 @@ struct Display {
         ++blanks;
     }
     uint64_t mach_absolute_time() { return 1; }
+    void nx769j_bgra_copy_observed(uint64_t, uint64_t, const uint32_t *, uint64_t,
+                                   uint64_t,uint64_t,uint64_t,uint32_t,uint32_t) {}
+    bool native_legacy_copy_pixels(void *dst,unsigned size,unsigned stride,const void *,unsigned span,
+                                   uint64_t pitch,unsigned w,unsigned h) {
+        assert(dst && stride==4464 && size==4464*2480 && pitch==4480);
+        assert(w==1116 && h==2480 && span==4480*2479+4464);
+        ++conversions;
+        return true;
+    }
     void nx769j_half_staged(uint64_t, uint64_t, const uint32_t *) {}
     void noteScanTaken(const OriginalLegacySwapRequest *, Page *) {}
     void native_legacy_swap_stage(unsigned) {}
@@ -84,6 +106,7 @@ struct Display {
 
 int main() {
     Display d;
+    d.nxPipeMask=1;
     Page front, back, source;
     OriginalLegacySwapRequest request;
     d.nxBuffers[0]=&front;
@@ -101,6 +124,8 @@ int main() {
     d.regs[d.kCtlFlush/4]=0;
     assert(!d.nxPresentHalf(&request,&source,4464,1116,2480));
     assert(d.nxPresentHalf(&request,&source,8960,1116,2480));
+    assert(source.lastMapOptions == (kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache));
+    assert((source.lastMapOptions & kIOMapCopybackCache) == 0);
     assert(d.flips==1 && d.pendingSlot==1 && d.shownSlot==0);
     assert(d.nxLatchPending(1,false) && d.nxLatchPending(1,true));
     assert(d.nxLatchPending(1,true) && d.native_legacy_direct[3]==1);
@@ -136,6 +161,7 @@ int main() {
     assert(!d.nxIdle(0));
 
     Display blank;
+    blank.nxPipeMask=1;
     blank.nxBuffers[0]=&front;
     blank.nxBuffers[1]=&back;
     blank.directSlots[0]={&front,&front,0x10000000};
@@ -201,4 +227,54 @@ int main() {
     assert(!blank.nxBootLatched());
     blank.regs[0x360a4/4]++;
     assert(blank.nxBootLatched());
+
+    Display split;
+    Page third;
+    split.nxPipeMask=3;
+    auto &left=split.regs[(split.kVig[0]+0x14)/4];
+    auto &right=split.regs[(split.kVig[1]+0x14)/4];
+    split.nxBuffers[0]=&front;
+    split.nxBuffers[1]=&back;
+    split.nxBuffers[2]=&third;
+    split.directSlots[0]={&front,&front,0x10000000};
+    split.directSlots[1]={&back,&back,0x12000000};
+    split.directSlots[2]={&third,&third,0x14000000};
+    left=right=split.kBootIova;
+    int slot=-1;
+    for(int i=0;i<6;++i) {
+        assert(split.nxBackBuffer(4464*2480,slot)==split.nxBuffers[i%3] && slot==i%3);
+        split.pendingSlot=slot;
+        split.nxArmLatch();
+        left=split.directSlots[slot].iova;
+        split.regs[split.nxIntfFrame/4]++;
+        assert(split.nxLatchPending(0,false) && !split.nxIdle((slot+1)%3));
+        right=left;
+        assert(split.nxLatchPending(2,false));
+        assert(!split.nxLatchPending(0,false));
+        split.shownSlot=slot;
+        split.pendingSlot=-1;
+    }
+    assert(split.nxConfirmed==6);
+    Display splash;
+    splash.nxPipeMask=3;
+    splash.nxSplash=true;
+    splash.nx769j_display_dpu_state=0;
+    splash.regs[(splash.kVig[0]+0x14)/4]=splash.kBootIova;
+    splash.regs[(splash.kVig[1]+0x14)/4]=splash.kBootIova;
+    for(int i=0;i<6;++i) {
+        auto *page=splash.nxBackBuffer(4464*2480,slot);
+        assert(page && slot==i%3 && splash.nxDestination(slot)==page);
+        assert(page->physical==splash.kBootIova+splash.nxSpan*(slot+1));
+        assert(page->lastMapOptions==(kIOMapAnywhere|kIOMapWriteCombineCache));
+        splash.regs[(splash.kVig[0]+0x14)/4]=page->physical;
+        splash.regs[(splash.kVig[1]+0x14)/4]=page->physical;
+        splash.shownSlot=slot;
+        assert(!splash.nxReleaseSlot(slot));
+    }
+    assert(splash.nxReleaseSlot(0) && !splash.unmaps);
+    splash.nxNextPage=1;
+    assert(!splash.nxPresentPixels(&request,&source,4463,1116,2480,false));
+    assert(splash.nxPresentPixels(&request,&source,4480,1116,2480,false));
+    assert(splash.pendingSlot==1 && splash.flips==1);
+    assert(source.lastMapOptions==(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache));
 }

@@ -11,8 +11,10 @@ constructor. XNU runs the constructor after loading IOMobileGraphicsFamily.
 The fileset retains the original IOSurface and IOHIDFamily. The 20F66
 replacement classes are not linked.
 
-`LegacyDisplayProbe.cpp` attaches once, after IOBSD and IOCoreSurfaceRoot
-are present. It uses the existing `/arm-io/disp0` service, not an additional
+`Nx769jScanoutMode.cpp` is the single parser and default for `dpu-scanout`.
+The default is 0. The R45 experiment explicitly sets `dpu-scanout=2`.
+`LegacyDisplayProbe.cpp`
+attaches once, after IOBSD and IOCoreSurfaceRoot are present. It uses the existing `/arm-io/disp0` service, not an additional
 `display-subsystem` child. The expected firmware scanout is 1116 by 2480
 at `0xe3940000`, stride 4464, depth 32, no rotation. The default IOSurface
 can have a larger stride. The CPU path copies the visible rectangle only.
@@ -27,7 +29,13 @@ restores the original tear timing and auto-refresh settings. An
 unconfirmed rollback leaves direct scanout disabled. The panel still needs
 hardware validation. See [DPU handoff checks](dpu/README.md).
 
-The single VIG and CTL0 offsets are relative to MDSS at `0x0ae00000`.
+VIG0, VIG1 and CTL0 offsets are relative to MDSS at `0x0ae00000`.
+The tested command-mode handoff has two 558-pixel slices and one DSI link.
+The paired path preserves firmware refresh timing and translation, checks TE
+and frame progression, and submits both slice addresses through one flush.
+It reserves page zero for the firmware fallback and uses three 64 KiB-aligned
+pages in the 43 MiB splash region with `outside-splash-tail=0`.
+The following display SMMU path applies to single-pipe configurations.
 The display owns the `0x1c00` stream only when its disabled stage-1 context
 passes the shared-bank and alias checks. The SM8650 lock serializes
 context setup. The page tables cover the firmware splash and scanout slots.
@@ -37,7 +45,7 @@ the previous frame visible. If direct scanout is off, the GOP timer stops
 polling after 250 ms and leaves the pending swap for a retry or family
 cancellation. Global fences cover only work already submitted to the GPU.
 The provider can scan out BGRA directly
-and converts RGhA into one of two idle BGRA buffers. R32 fills a blank
+and converts RGhA into an idle BGRA buffer. R32 fills a blank
 frame on an idle page when available. It samples INTF1 after the CTL0
 flush write. R36 follows the NX769J DPU 10 frame source. Automatic refresh
 or programmable fetch selects the MDP counter at INTF1 offset `0xa4`.

@@ -8,8 +8,8 @@
 // deviation. That port is a dual-DSI 3000x2120 tablet with four 750-pixel VIG
 // slices, a 738-pixel line and a KTZ8866 I2C backlight. None of that geometry
 // is carried over here: its INTF1/INTF2 pair becomes the one interface wired to
-// DSI0, its four fetch pipes become one, and its 750-pixel slice becomes the
-// whole active width. What is reused is the register roles and the arithmetic
+// DSI0, fetching the full width through one VIG or two equal VIG slices.
+// What is reused is the register roles and the arithmetic
 // that maps a geometry onto them.
 //
 // Every panel number is a caller argument (Panel) and there are no defaults.
@@ -53,10 +53,12 @@ enum class Verdict : uint32_t {
     VigOrigin,      // a fetch pipe does not start at its slice column
     VigBase,        // a fetch pipe does not read the inherited buffer
     VigStride,      // a fetch pipe stride is not the panel stride
+    VigFormat,      // two slices disagree on pixel layout
     DsiCommandMode, // DSI0 is not enabled in command mode
     IntfDisabled,   // the interface wired to DSI0 is not enabled
     IntfExtra,      // an interface beyond the link count is enabled
     IntfTotal,      // the interface frame total is not htotal * vtotal
+    TearSync,       // command mode needs stable TE and automatic refresh
     LineCount,      // the line counter is outside the programmed frame
     FrameStuck,     // the frame counter did not advance across the window
 };
@@ -80,10 +82,12 @@ inline const char *name(Verdict verdict)
     case Verdict::VigOrigin: return "vig-origin";
     case Verdict::VigBase: return "vig-base";
     case Verdict::VigStride: return "vig-stride";
+    case Verdict::VigFormat: return "vig-format";
     case Verdict::DsiCommandMode: return "dsi-command-mode";
     case Verdict::IntfDisabled: return "intf-disabled";
     case Verdict::IntfExtra: return "intf-extra";
     case Verdict::IntfTotal: return "intf-total";
+    case Verdict::TearSync: return "tear-sync";
     case Verdict::LineCount: return "line-count";
     case Verdict::FrameStuck: return "frame-stuck";
     }
@@ -216,6 +220,8 @@ struct Counters {
     uint32_t ctlFlush2; // CTL_FLUSH after the window
     uint32_t ctlIntf;   // CTL interface bitmap
     uint32_t ctlFetch;  // CTL fetch bitmap
+    uint32_t ctlFetch2; // board handoff rechecks the bitmap after the window
+    uint32_t pipeMask;  // qualified CTL_FLUSH bits, zero on refusal
     uint32_t ctlDsc;    // CTL DSC bitmap, reported only
     uint32_t vigSz;     // pipe 0 size
     uint32_t vigSxy;    // pipe 0 source x/y
@@ -223,11 +229,14 @@ struct Counters {
     uint32_t vigStr;    // pipe 0 source stride
     uint32_t vigFmt;    // pipe 0 format, reported only
     uint32_t vigPat;    // pipe 0 pattern, reported only
+    uint32_t vig1Sz, vig1Sxy, vig1Adr, vig1Str, vig1Fmt, vig1Pat;
     uint32_t lmOp;      // mixer 0 op mode, reported only
     uint32_t dsiCtrl;   // DSI_CTRL of controller 0
     uint32_t intfEnable;// interface wired to the first link
     uint32_t intfTotal; // interface frame total
     uint32_t intfCount; // interface counter enable, reported only
+    bool commandMode;   // R44b has DSI command mode with video timing disabled
+    uint32_t tearEnable[2], tearVsync[2], autoRefresh[2], intfFrame[2];
     uint32_t frame[2];  // INTF_FRAME_COUNT in each sample
     uint32_t line[2];   // INTF_LINE_COUNT low 16 bits in each sample
     uint32_t frames;    // frame[1] - frame[0], wrapping
@@ -275,12 +284,12 @@ inline bool within(uint64_t base, uint32_t length, uint64_t address, uint32_t si
 //   line counter in frame     PadDpuScanout.inc:2068-2074
 //   frame counter advances    PadDpuScanout.inc:1719-1722, 2061
 template <class Read, class Settle>
-Verdict qualify(Read &read, Settle &settle, const Layout &layout, const Panel &panel,
-                uint32_t windowNs, Counters &report)
+Verdict qualify(Read &read, Settle &settle, const Layout &layout, Panel panel,
+                uint32_t windowNs, Counters &report, bool detectPair = false)
 {
     report = Counters{};
     report.windowNs = windowNs;
-    const Expect want = expect(layout, panel);
+    Expect want = expect(layout, panel);
     if (!want.sliceWidth) return Verdict::Spec;
 
     bool outside = false, dead = false;
@@ -329,9 +338,19 @@ Verdict qualify(Read &read, Settle &settle, const Layout &layout, const Panel &p
     report.ctlIntf = mdss(layout.ctl, layout.ctlStride, 0, layout.ctlIntfOff);
     if (report.ctlIntf != want.intfMask) return Verdict::CtlIntfMask;
     report.ctlFetch = mdss(layout.ctl, layout.ctlStride, 0, layout.ctlFetchOff);
+    if (outside) return Verdict::NoWindow;
+    if (dead) return Verdict::Unmapped;
+    // R40 read 0x30000 on the single DSI link. Only VIG0 plus VIG1 is
+    // eligible for a split. Both pipes must then prove the same backing.
+    if (detectPair && panel.pipes == 1 && panel.links == 1 && report.ctlFetch == 0x30000u) {
+        panel.pipes = 2;
+        want = expect(layout, panel);
+        if (!want.sliceWidth || want.flushPipes != 3u) return Verdict::Spec;
+    }
     if (report.ctlFetch != want.fetchPipes) return Verdict::CtlFetchPipes;
     report.ctlDsc = mdss(layout.ctl, layout.ctlStride, 0, layout.ctlDscOff);
 
+    Verdict geometry = Verdict::Ok;
     for (uint32_t i = 0; i < panel.pipes; ++i) {
         const uint32_t size = mdss(layout.vig, layout.vigStride, i, layout.vigSzOff);
         const uint32_t origin = mdss(layout.vig, layout.vigStride, i, layout.vigSxyOff);
@@ -348,12 +367,23 @@ Verdict qualify(Read &read, Settle &settle, const Layout &layout, const Panel &p
             report.vigStr = stride;
             report.vigFmt = format;
             report.vigPat = pattern;
+        } else if (i == 1) {
+            report.vig1Sz = size;
+            report.vig1Sxy = origin;
+            report.vig1Adr = address;
+            report.vig1Str = stride;
+            report.vig1Fmt = format;
+            report.vig1Pat = pattern;
         }
-        if (size != want.vigSz) return Verdict::VigGeometry;
-        if (origin != i * want.sliceWidth) return Verdict::VigOrigin;
-        if (uint64_t(address) != panel.scanoutBase) return Verdict::VigBase;
-        if (stride != panel.stride) return Verdict::VigStride;
+        // Preserve both snapshots even if the first slice is unexpected.
+        if (geometry != Verdict::Ok) continue;
+        if (size != want.vigSz) geometry = Verdict::VigGeometry;
+        else if (origin != i * want.sliceWidth) geometry = Verdict::VigOrigin;
+        else if (uint64_t(address) != panel.scanoutBase) geometry = Verdict::VigBase;
+        else if (stride != panel.stride) geometry = Verdict::VigStride;
+        else if (format != report.vigFmt || pattern != report.vigPat) geometry = Verdict::VigFormat;
     }
+    if (geometry != Verdict::Ok) return geometry;
 
     report.lmOp = mdss(layout.lm, layout.lmStride, 0, layout.lmOpOff);
     report.dsiCtrl = at(layout.dsiBase, layout.dsiLength, 0, 0, 0, layout.dsiCtrlOff);
@@ -366,7 +396,15 @@ Verdict qualify(Read &read, Settle &settle, const Layout &layout, const Panel &p
         if (i == panel.firstIntf) report.intfEnable = enabled;
         const bool wired = i >= panel.firstIntf && i < panel.firstIntf + panel.links;
         if (wired) {
-            if (enabled != layout.intfEnabled) return Verdict::IntfDisabled;
+            // R44b: timing engine disabled on INTF1. Accept only the observed
+            // dual VIG command-mode handoff and prove TE is running below.
+            if (enabled == 0 && detectPair && panel.firstIntf == 0 && panel.links == 1 &&
+                panel.pipes == 2 && panel.hActive == 1116 && panel.vActive == 2480 &&
+                panel.scanoutBase == 0xe3940000u && panel.stride == 4464 &&
+                report.ctlDsc == 3 && report.dsiCtrl == 0x1f5 &&
+                report.vigFmt == 0x237ff && report.vigPat == 0x3020001)
+                report.commandMode = true;
+            else if (enabled != layout.intfEnabled) return Verdict::IntfDisabled;
         } else if (enabled) {
             return Verdict::IntfExtra;
         }
@@ -374,27 +412,58 @@ Verdict qualify(Read &read, Settle &settle, const Layout &layout, const Panel &p
     if (outside) return Verdict::NoWindow;
     if (dead) return Verdict::Unmapped;
 
-    report.intfTotal = mdss(layout.intf, layout.intfStride, panel.firstIntf, layout.intfTotalOff);
-    if (report.intfTotal != want.intfTotal) return Verdict::IntfTotal;
-    report.intfCount = mdss(layout.intf, layout.intfStride, panel.firstIntf, layout.intfCountOff);
-    report.frame[0] = mdss(layout.intf, layout.intfStride, panel.firstIntf, layout.intfFrameOff);
-    report.line[0] = mdss(layout.intf, layout.intfStride, panel.firstIntf, layout.intfLineOff) & 0xffffu;
-    if (report.line[0] >= panel.vTotal) return Verdict::LineCount;
+    const auto intf = [&](uint32_t offset) {
+        return mdss(layout.intf, layout.intfStride, panel.firstIntf, offset);
+    };
+    // SM8650 sde_hw_intf_get_frame_count selects MDP_FRAME_COUNT when
+    // automatic refresh is active. TE line counts have a different epoch
+    // from the video engine. Keep them for diagnostics only.
+    const auto sample = [&](unsigned index) {
+        if (report.commandMode) {
+            report.tearEnable[index] = intf(0x284);
+            report.tearVsync[index] = intf(0x288);
+            report.autoRefresh[index] = intf(0x2b4);
+            report.frame[index] = intf(0xa4);
+            report.intfFrame[index] = intf(layout.intfFrameOff);
+            report.line[index] = intf(0x2b0);
+        } else {
+            report.frame[index] = intf(layout.intfFrameOff);
+            report.line[index] = intf(layout.intfLineOff) & 0xffffu;
+        }
+    };
+    if (!report.commandMode) {
+        report.intfTotal = intf(layout.intfTotalOff);
+        if (report.intfTotal != want.intfTotal) return Verdict::IntfTotal;
+        report.intfCount = intf(layout.intfCountOff);
+    }
+    sample(0);
+    if (outside) return Verdict::NoWindow;
+    if (dead) return Verdict::Unmapped;
+    if (!report.commandMode && report.line[0] >= panel.vTotal) return Verdict::LineCount;
 
     settle(windowNs);
 
     report.ctlFlush2 = mdss(layout.ctl, layout.ctlStride, 0, layout.ctlFlushOff);
-    report.frame[1] = mdss(layout.intf, layout.intfStride, panel.firstIntf, layout.intfFrameOff);
-    report.line[1] = mdss(layout.intf, layout.intfStride, panel.firstIntf, layout.intfLineOff) & 0xffffu;
+    if (detectPair) report.ctlFetch2 = mdss(layout.ctl, layout.ctlStride, 0, layout.ctlFetchOff);
+    sample(1);
     if (outside) return Verdict::NoWindow;
     if (dead) return Verdict::Unmapped;
     if (report.ctlFlush2 & want.flushPipes) return Verdict::CtlFlushPipe;
     if (report.ctlFlush2) return Verdict::CtlFlushOther;
-    if (report.line[1] >= panel.vTotal) return Verdict::LineCount;
-
+    if (detectPair && report.ctlFetch2 != report.ctlFetch) return Verdict::CtlFetchPipes;
     report.frames = report.frame[1] - report.frame[0];
-    if (!report.frames) return Verdict::FrameStuck;
+    if (report.commandMode) {
+        // TE_CHECK_EN bit 0, VSYNC_COUNTER_EN bit 19, a nonzero divider
+        // and AUTOREFRESH_CONFIG bit 31 with a nonzero frame count.
+        if (!(report.tearEnable[0] & 1u) || !(report.tearVsync[0] & 0x80000u) ||
+            !(report.tearVsync[0] & 0x7ffffu) || !(report.autoRefresh[0] & 0x80000000u) ||
+            !(report.autoRefresh[0] & 0xffffu) || report.tearEnable[0] != report.tearEnable[1] ||
+            report.tearVsync[0] != report.tearVsync[1] || report.autoRefresh[0] != report.autoRefresh[1])
+            return Verdict::TearSync;
+    } else if (report.line[1] >= panel.vTotal) return Verdict::LineCount;
+    if (!report.frames || report.frames >= 0x80000000u) return Verdict::FrameStuck;
     report.milliHz = milliHz(report.frames, windowNs);
+    report.pipeMask = want.flushPipes;
     return Verdict::Ok;
 }
 

@@ -1,4 +1,4 @@
-"""Patch GopFramebuffer direct scanout for the NX769J SM8650 single VIG path.
+"""Patch GopFramebuffer for the firmware-qualified NX769J SM8650 VIG layout.
 
 The pinned upstream driver targets DPU 9.2. NX769J uses the SM8650 DPU 10
 layout documented by drivers/Unixnu-sm8650-common/kits/Sm8650Platform/Sm8650Mdss.h.
@@ -28,16 +28,18 @@ OLD_FLIP = """    void flip(uint32_t iova,uint32_t stride) {
     }"""
 NEW_FLIP = """    void flip(uint32_t iova,uint32_t stride) {
         shownStride=stride;
-        // NX769J is one full-width VIG. Never program the unused second pipe.
-        mdp[(kVig[0]+0x14)/4]=iova;
-        mdp[(kVig[0]+0x24)/4]=stride&0xffff;
+        // Preserve each qualified slice's geometry and switch both in one flush.
+        for(unsigned pipe=0;pipe<2;++pipe)if(nxPipeMask&(1u<<pipe)) {
+            mdp[(kVig[pipe]+0x14)/4]=iova;
+            mdp[(kVig[pipe]+0x24)/4]=stride&0xffff;
+        }
         __asm__ volatile("dsb sy" ::: "memory");
-        mdp[kCtlFlush/4]=1u;
+        mdp[kCtlFlush/4]=nxPipeMask;
         __asm__ volatile("dsb sy" ::: "memory");
         nxArmLatch();
     }"""
 OLD_START = 'unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));'
-NEW_START = 'unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));'
+NEW_START = 'unsigned mode=nx769j_scanout_mode();'
 OLD_HALF_MODE = 'unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));'
 NEW_HALF_MODE = 'unsigned mode=2;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));'
 OLD_REFRESH = '''extern "C" __attribute__((weak)) unsigned native_legacy_refresh_hz(void) {
@@ -70,6 +72,8 @@ def patch(text: str) -> str:
                          '#include <IOKit/IOLib.h>\n#include <IOKit/IOBufferMemoryDescriptor.h>\n#include <kern/task.h>',
                          "buffer support")
     text = _replace_once(text, OLD_REFRESH, '''extern "C" unsigned native_legacy_refresh_hz(void);
+extern "C" unsigned nx769j_scanout_mode(void);
+extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "measured refresh")
     timing = 'unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;'
     if text.count(timing) != 2:
@@ -77,7 +81,21 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = text.replace(timing, 'unsigned hz=native_legacy_refresh_hz();')
     # kVig and kCtlFlush are relative to MDSS, not the upstream MDP subwindow.
     text = _replace_once(text, "withRange(0xae01000,0x8f000)", "withRange(0xae00000,0x84000)", "MDSS")
-    text = _replace_once(text, "(flush&0x3)!=0", "(flush&1u)!=0", "single pipe latch")
+    text = _replace_once(text, "(flush&0x3)!=0", "(flush&nxPipeMask)!=0", "qualified pipe latch")
+    text = _replace_once(text, "static constexpr unsigned kDirectSlots=4;",
+                         "static constexpr unsigned kDirectSlots=3;", "three scanout slots")
+    text = _replace_once(text, "if(mode<2 || !&nx769j_display_dpu_map || !&nx769j_display_dpu_state || !(nx769j_display_dpu_state>>31) || !primary)return;",
+                         """if(mode<2 || !primary)return;
+        nxPipeMask=nx769j_dpu_pipe_mask();
+        if(nxPipeMask==3u) {
+            unsigned outside=1;
+            if(!PE_parse_boot_argn("outside-splash-tail",&outside,sizeof(outside)) || outside)return;
+            nxSplash=true;
+        } else if(!&nx769j_display_dpu_map || !&nx769j_display_dpu_state || !(nx769j_display_dpu_state>>31))return;""",
+                         "reserved command-mode scanout")
+    text = _replace_once(text, "        directOn=true;", '''        if(!nxMatches(kBootIova))return;
+        IOLog("NX769J DPU direct slots=%u mask=0x%x\\n",kDirectSlots,nxPipeMask);
+        directOn=true;''', "qualified VIG activation")
     text = _replace_once(text, "if(pending && !late){armLatchTimer(false);return;}",
                          """if(nxLatchPending(flush,late)) {
             if(late)latchTimer->setTimeoutUS(4000);
@@ -161,7 +179,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                          "", "single global fence")
     text = _replace_once(text, "    void startDirect() {", STAGING.read_text(encoding="utf-8") +
                          "\n    void startDirect() {", "staging buffers")
-    text = _replace_once(text, "        ++directClock;", """        if(!surface || !memory || !memory->getLength() ||
+    text = _replace_once(text, "        ++directClock;", """        if(nxSplash || !surface || !memory || !memory->getLength() ||
            memory->getLength()>8192ull*4096 || !nxReady())return -1;
         ++directClock;""", "slot size")
     text = _replace_once(text, "if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;",
@@ -174,7 +192,10 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             if(!pa || (pa&0xfff) || !length || (length<left && (length&4095u)) ||
                pa>UINT64_MAX-length || (length+4095u)/4096u>8192u-count){ok=false;break;}""", "page bounds")
     text = _replace_once(text, "        if(directOn && !half && !gpuBypass && latchRequest)stat(5);",
-                         """        if(half && directOn && !gpuBypass && !latchRequest && nxReady()) {
+                         """        if(nxSplash && directOn && !gpuBypass && !latchRequest &&
+           format==0x42475241 && !planes &&
+           nxPresentPixels(request,memory,sourceStride,width,height,false))return;
+        if(half && directOn && !gpuBypass && !latchRequest && nxReady()) {
             if(nxPresentHalf(request,memory,sourceStride,width,height))return;
         }
         if(directOn && !half && !gpuBypass && latchRequest)stat(5);""", "half presentation")

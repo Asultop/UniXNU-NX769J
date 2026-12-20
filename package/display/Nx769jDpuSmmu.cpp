@@ -8,6 +8,7 @@
 #include <libkern/libkern.h>
 
 #include "Nx769jDpuSmmu.h"
+#include "Nx769jScanoutMode.h"
 #include "../usb/AppsSmmuLock.h"
 
 extern "C" {
@@ -171,9 +172,9 @@ extern "C" void nx769j_display_dpu_start(void)
 {
     using namespace nx769j_dpu_smmu;
     if (__atomic_exchange_n(&gStarted, true, __ATOMIC_ACQ_REL)) return;
-    uint32_t enabled = 1, coherent = 1, walkCoherent = 0, directMode = 2;
+    uint32_t enabled = 1, coherent = 1, walkCoherent = 0;
+    const uint32_t directMode = nx769j_scanout_mode();
     PE_parse_boot_argn("nx769j-display-smmu", &enabled, sizeof(enabled));
-    PE_parse_boot_argn("dpu-scanout", &directMode, sizeof(directMode));
     if (directMode != 2 || enabled != 1) {
         printf("NX769J DISPLAY SMMU start=skipped direct=%u enabled=%u\n", directMode, enabled);
         return;

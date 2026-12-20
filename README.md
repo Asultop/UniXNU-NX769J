@@ -29,16 +29,14 @@ as provenance and are not current status.
 See the [R24 integration report](docs/NX769J-R24.md) for the tested image hashes,
 menu behavior and remaining device checks.
 
-## NativeMetal 24A446 status
+## AdrenoMetal and metal2vulkan on 24A446
 
-The [user-space record](docs/NATIVEMETAL-IOS27-USERLAND.md) binds the current
-results to exact images. Three probe-only cold boots pass all seven original
-render cases. The system-client run 13 adds guarded compute and records 484
-backboardd submissions and retirements with zero drops. Panel captures show
-the Home Screen with application icons and Calendar widget text. Weather
-remains white, Settings interaction is unverified, and final wait attribution
-requires the follow-up counters. Full system and application GPU support is
-still in progress. Data remains volatile in these supervised GPU trials.
+This branch builds the [NX789J frontend port](docs/NX769J-M2V.md) for
+Adreno 750 with Mesa Turnip and the NX769J NativeAdreno ABI. The iOS bundle
+keeps the name NativeAdrenoMetal for Metal device discovery. The paired DPU
+path rotates three BGRA pages in the firmware display reservation. RGhA frames
+still need conversion. Check the release-specific CDC evidence before drawing
+conclusions about rendering quality or performance.
 
 ## iOS 27.0.1 kernel diagnostics
 
@@ -52,8 +50,7 @@ verified the signed OS and SystemOS policies, selected `disk3s1` and mounted
 CPU1 still answered over USB and returned the phone to 9008 after FEED stopped.
 The dedicated `unixnu` partition now holds 24A446. The complete previous
 32 GiB partition and matching boot image are backed up. The initial diagnostic
-configuration disabled Adreno and persistent Data. The supervised NativeMetal
-configuration now executes Adreno 750 Metal work, as described below. With volatile Data, the [timed GOP samples](docs/EARLY-CDC.md#d94ap-ram-run-13)
+configuration disabled Adreno and persistent Data. With volatile Data, the [timed GOP samples](docs/EARLY-CDC.md#d94ap-ram-run-13)
 show the swipe prompt. SpringBoard later aborted on that run. The operator
 reached the Home Screen on [run 19](docs/EARLY-CDC.md#d94ap-ram-runs-18-and-19),
 with only Settings and Phone visible. [Later trials](docs/EARLY-CDC.md#d94ap-ram-runs-20-to-22)

@@ -1,0 +1,375 @@
+schema_version = 1
+
+[paths]
+release_root = "D:/Unixnu-build/out/releases"
+candidate_root = "D:/Unixnu-build/candidates"
+build_root = "D:/Unixnu-build/out"
+repo_wsl = "/mnt/c/AsulTop/UniXNU-NX769J-DPSK"
+core_wsl = "/home/alivn/unixnu/UniXNU"
+kernel_out_root_wsl = "/home/alivn/unixnu-out"
+
+[tools]
+wsl_distro = "Ubuntu-24.04"
+mac_host = "127.0.0.1"
+mac_port = 5555
+mac_user = "asultop"
+mac_identity_file = "C:/Users/Alivn/.ssh/id_ed25519"
+http_proxy = "http://127.0.0.1:7897"
+avbtool = "D:/Unixnu-build/out/a-probe-20261211-002813/tools/avbtool.py"
+
+[handoff]
+root = "D:/Unixnu-build/handoffs"
+max_bytes = 262144
+max_items = 256
+statuses = ["planned", "in_progress", "implemented", "blocked", "failed", "reviewed", "host_verified", "device_verified", "superseded", "not_applicable"]
+
+[device]
+cdc_vid = "1209"
+cdc_pid = "316d"
+edl_vid = "05c6"
+edl_pid = "9008"
+expected_location = "1-2.2"
+install_report = "handset-1/record.json"
+adb_reboot_edl = false
+require_android_v4 = true
+require_installer_artifacts = true
+boot_image_bytes = 100663296
+boot_header_version = 4
+boot_header_size = 1584
+capture_import_max_bytes = 536870912
+capture_import_roots = ["D:/Unixnu-build/out", "D:/Unixnu-build/candidates"]
+capture_max_seconds = 86400
+capture_max_bytes = 536870912
+lease_path = "D:/Unixnu-build/.device.lock"
+lease_timeout_ms = 30000
+command_log_tail_bytes = 32768
+command_log_tail_lines = 30
+
+[source]
+files = [
+  "board.toml",
+  "configs/pipeline.toml",
+  "tools/nx769j_pipeline.py",
+  "tools/nx769j_data_provision.py",
+  "scripts/test_nx769j_pipeline.py",
+  "scripts/probe-usb-console.py",
+  "scripts/test_probe_usb_console.py",
+  "scripts/check-host-suite.py",
+  "docs/NX769J-PIPELINE.md",
+  "porting.toml",
+  "dts/nx769j.dts",
+  "patches/xnu-12377/series",
+  "patches/xnu-12377/nx769j-exec-inject.patch",
+  "patches/xnu-12377/nx769j-exec-inject-default.patch",
+  "scripts/patch-nx769j-charger-watchdog.py",
+  "patches/m2v-frontend/Cargo.toml",
+  "patches/m2v-frontend/Cargo.lock",
+  "patches/m2v-frontend/nx769j-plugin.patch",
+  "patches/m2v-frontend/nx769j-gpu35.patch",
+  "patches/m2v-frontend/nx769j-layouts.patch",
+  "patches/m2v-frontend/gpu35.py",
+  "patches/xnu-12377/nx769j-bgra-env.patch",
+  "package/display/Nx769jScanout.inc",
+  "package/display/Nx769jHalfCopy.h",
+  "package/display/LegacyDisplayProbe.cpp",
+  "scripts/build-nx769j-sheng-ufs.py",
+  "scripts/build-nx769j-m2v-frontend.sh",
+  "scripts/build-nx769j-turnip-ios27.sh",
+  "scripts/build-nx769j-metal2vulkan.py",
+  "scripts/test_nx769j_metal2vulkan.py",
+  "scripts/test_nx769j_turnip.py",
+  "scripts/nx769j_edl_session.py",
+  "scripts/test_nx769j_edl_session.py",
+  "scripts/build-power-on-image.py",
+]
+
+[profiles.host]
+description = "Fast host verification used while iterating"
+
+[[profiles.host.tests]]
+name = "ufs"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_ufs", "-v"]
+
+[[profiles.host.tests]]
+name = "metal2vulkan"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_metal2vulkan", "scripts.test_nx769j_turnip", "-v"]
+
+[[profiles.host.tests]]
+name = "edl-session"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_edl_session", "-v"]
+
+[[profiles.host.tests]]
+name = "display"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_dpu_qualify", "-v"]
+
+[[profiles.host.tests]]
+name = "camera"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_camera", "scripts.test_nx769j_camera_stream", "-v"]
+
+[[profiles.host.tests]]
+name = "battery"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_battery", "-v"]
+
+[[profiles.host.tests]]
+name = "audio"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_audio", "-v"]
+
+[[profiles.host.tests]]
+name = "wifi-provider"
+command = ["python", "scripts/test_nx769j_wifi_provider.py"]
+
+[[profiles.host.tests]]
+name = "kernel-abi"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_kernel_abi", "-v"]
+
+[[profiles.host.tests]]
+name = "menu"
+command = ["python", "scripts/test_nx769j_menu_source.py", "-v"]
+
+[[profiles.host.tests]]
+name = "storage-userland"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_root", "scripts.test_nx769j_storage_desktop", "scripts.test_nx769j_userland_ui", "-v"]
+
+[[profiles.host.tests]]
+name = "panel-refresh"
+command = ["python", "scripts/test_nx769j_panel_refresh.py"]
+
+[[profiles.host.tests]]
+name = "charger-watchdog"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_charger_watchdog", "-v"]
+
+[[profiles.host.tests]]
+name = "pipeline"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_pipeline", "-v"]
+
+[profiles.m2v]
+description = "Check the NX789J GPU35 port renderer built for NX769J Adreno 750 and iOS 27.0.1"
+release = "r47-m2v-artifacts"
+
+[[profiles.m2v.tests]]
+name = "metal2vulkan"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_metal2vulkan", "scripts.test_nx769j_turnip", "-v"]
+env = { NX769J_TURNIP_DYLIB = "D:/Unixnu-build/m2v-exp/turnip/g23/compat/libvulkan_freedreno.dylib" }
+
+# Check the two inputs named by signed47/signed.json before packaging.
+[[profiles.m2v.artifacts]]
+name = "adrenometal"
+kind = "build"
+path = "D:/Unixnu-build/m2v-exp/frontend35/next/NativeAdrenoMetal"
+bytes = 12661576
+sha256 = "f2ab1e4422b1be0881c2b8b88a62426c908461f796d056d50e1a150a4d520396"
+role = "AdrenoMetal frontend linked with metal2vulkan"
+
+[[profiles.m2v.artifacts]]
+name = "turnip"
+kind = "build"
+path = "D:/Unixnu-build/m2v-exp/turnip/g23/compat/libvulkan_freedreno.dylib"
+bytes = 13897168
+sha256 = "6bcb5d8a781c733081d4e8997c7f21723fae3895b8e19e921df1537a0dd34ca1"
+role = "Turnip for the NX769J NativeAdreno ABI"
+
+[[profiles.m2v.artifacts]]
+name = "gpu-addon"
+kind = "package"
+path = "D:/Unixnu-build/m2v-exp/signed47/gpuaddon"
+bytes = 11159176
+sha256 = "d195e87bcf0acbc18bcaa7ecfdc08ddcd9ab9e5fad21ef622337703b2a07366a"
+role = "Signed GPU35 port renderer with the R40 system services and Wi-Fi firmware"
+
+[[profiles.m2v.artifacts]]
+name = "owner-trust"
+kind = "package"
+path = "D:/Unixnu-build/m2v-exp/signed47/owner-trust.bundle"
+bytes = 95036
+sha256 = "23441f524507190219d32580386dd894d7f21f3706975998e2cebd76726d7709"
+role = "Owner trust bundle for the GPU35 port plugin and Turnip library"
+depends_on = ["gpu-addon"]
+
+[[profiles.m2v.artifacts]]
+name = "signing-receipt"
+kind = "package"
+path = "D:/Unixnu-build/m2v-exp/signed47/signed.json"
+bytes = 691
+sha256 = "24e69cd9ae5c8181326db162b7e1301cc00d628acd082a5c69e2c9f4f9d0f143"
+role = "Renderer input hashes, signed bundle hashes and CDHashes"
+depends_on = ["gpu-addon", "owner-trust"]
+
+[profiles.r38]
+description = "Historical R38 build and hardware evidence"
+release = "r38-artifacts"
+candidate = "r38-gpu"
+candidate_artifact = "current-boot"
+
+[[profiles.r38.stages]]
+name = "configure"
+kind = "build"
+runner = "wsl"
+cwd = "{core_wsl}"
+command = ["./unixnu", "defconfig", "nx769j_ios27_ram_defconfig", "--device", "{repo_wsl}", "--out", "{kernel_out_wsl}"]
+timeout = 900
+
+[[profiles.r38.stages]]
+name = "kernel"
+kind = "build"
+runner = "wsl"
+cwd = "{core_wsl}"
+command = ["./unixnu", "build", "kernel", "--device", "{repo_wsl}", "--out", "{kernel_out_wsl}", "-j", "10"]
+timeout = 3600
+
+[[profiles.r38.artifacts]]
+name = "combined-fileset"
+kind = "package"
+path = "D:/Unixnu-build/out/r38-final/combined/link/adapters.macho"
+bytes = 93945856
+sha256 = "61185d237dabe78399ac812584af44bc5f64fe2771458148e1d49015c53a4ee4"
+role = "camera and Wi-Fi combined prelink"
+
+[[profiles.r38.artifacts]]
+name = "combined-report"
+kind = "package"
+path = "D:/Unixnu-build/out/r38-final/combined/link/adapters.json"
+bytes = 107399
+sha256 = "87211cbba1846ec8369c17f53b240e32bef39c0f5a41dfb2ce86ffd95ee02310"
+role = "strict combined prelink report"
+depends_on = ["combined-fileset"]
+
+[[profiles.r38.artifacts]]
+name = "gpu-addon"
+kind = "package"
+path = "D:/Unixnu-build/out/r38-final/gpu/gpuaddon"
+bytes = 3893936
+sha256 = "b869be4c51f96cc8810cc1feccea17d37196c30dd5d5fec7ae87c4a9a10c4823"
+role = "signed NativeMetal addon"
+
+[[profiles.r38.artifacts]]
+name = "owner-trust"
+kind = "package"
+path = "D:/Unixnu-build/out/r38-final/gpu/owner-trust.bundle"
+bytes = 95012
+sha256 = "1fa325d301a38e33bc07b67f64f701911ee803a99740a9ee1c52c6758cd7162b"
+role = "owner trust bundle including GPU and storage modules"
+depends_on = ["gpu-addon"]
+
+[[profiles.r38.artifacts]]
+name = "payload"
+kind = "package"
+path = "D:/Unixnu-build/out/r38-final/payload/payload.img"
+bytes = 134217728
+sha256 = "c10d17ed4c30e8a6d4cc6d2eb8403621202f0475211040b68f013eb1b8d55e4d"
+role = "128 MiB payload FAT"
+depends_on = ["combined-fileset", "gpu-addon", "owner-trust"]
+
+[[profiles.r38.artifacts]]
+name = "payload-report"
+kind = "package"
+path = "D:/Unixnu-build/out/r38-final/payload/payload.json"
+bytes = 1752
+sha256 = "d518ea7d63d7f8b0e9c217d68edbdc0cef083d1bc14c98db75ae8520ac9b937c"
+role = "payload membership and hash report"
+depends_on = ["payload"]
+
+[[profiles.r38.artifacts]]
+name = "loader-fd"
+kind = "package"
+path = "D:/Unixnu-build/out/r38-final/loader-r38b/normal.fd"
+bytes = 3145728
+sha256 = "b360d0f1106ce084eea65e1f84e7691be89264e92529147b84a5295e7119b7d3"
+role = "DarwinBoot and embedded menu FD"
+depends_on = ["combined-fileset"]
+
+[[profiles.r38.artifacts]]
+name = "current-boot"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/boot.img"
+bytes = 100663296
+sha256 = "a669150717aefa69f54140377bac76a5e69bae58b9abc8e9cff1e812e25e586c"
+role = "R38 96 MiB v4 GPU presenter image"
+depends_on = ["payload", "loader-fd"]
+
+[[profiles.r38.artifacts]]
+name = "current-installer"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/install-gpu.py"
+bytes = 4047
+sha256 = "e05b95ca29c862afcdab5978c56473b18534f6606a13cf007c3b2bdad8ab06c4"
+role = "boot_a installer bound to the R38 image"
+depends_on = ["current-boot"]
+
+[[profiles.r38.artifacts]]
+name = "cpu-gop-rollback"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-final/boot-r38-cpu-gop.img"
+bytes = 100663296
+sha256 = "06f82807258804cd8b246834b3560fb7e0372480e963f0e23378e65c4bf46655"
+role = "R38 CPU GOP fallback image"
+
+[[profiles.r38.artifacts]]
+name = "r37f-rollback"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r37f/boot.img"
+bytes = 100663296
+sha256 = "31c66115d34f6fc65e1e9c49db8b4fbe26f4c777415dfa9ee8ef45323e79c2b3"
+role = "last hardware-verified R37 fallback"
+
+[[profiles.r38.artifacts]]
+name = "installer-report"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/handset-2/record.json"
+bytes = 1143
+sha256 = "dbc453df0d3d08970676945382e6313ec827d191b57bb4c5026305d03624bf4c"
+role = "R38 installer proof report"
+depends_on = ["current-boot", "current-installer"]
+
+[[profiles.r38.artifacts]]
+name = "proof-boot-backup"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/handset-2/backup/boot-before.img"
+bytes = 100663296
+sha256 = "06f82807258804cd8b246834b3560fb7e0372480e963f0e23378e65c4bf46655"
+role = "boot_a backup before R38 GPU write"
+depends_on = ["installer-report"]
+
+[[profiles.r38.artifacts]]
+name = "proof-install-readback"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/handset-2/install-readback/boot-after.img"
+bytes = 100663296
+sha256 = "a669150717aefa69f54140377bac76a5e69bae58b9abc8e9cff1e812e25e586c"
+role = "full boot_a readback after R38 GPU write"
+depends_on = ["installer-report", "current-boot"]
+
+[[profiles.r38.artifacts]]
+name = "proof-recovery-before"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/handset-2/recovery-readback/recovery.img"
+bytes = 104857600
+sha256 = "cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b"
+role = "recovery_a before boot_a write"
+depends_on = ["installer-report"]
+
+[[profiles.r38.artifacts]]
+name = "proof-recovery-after"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/handset-2/recovery-after/recovery-after.img"
+bytes = 104857600
+sha256 = "cbd81f25fa8b6746e26eb2eaf5deec9a13ab1e08965b18fda867cc601030df6b"
+role = "recovery_a unchanged after boot_a write"
+depends_on = ["proof-recovery-before"]
+
+[[profiles.r38.artifacts]]
+name = "proof-gpt-before"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/handset-2/geometry/gpt4.bin"
+bytes = 24576
+sha256 = "29e76dcb0ee2ba8b4735bbc2682148d6c9e2537072ffcf92d9ade89e92636716"
+role = "LUN4 primary GPT before write"
+depends_on = ["installer-report"]
+
+[[profiles.r38.artifacts]]
+name = "proof-gpt-after"
+kind = "package"
+path = "D:/Unixnu-build/candidates/r38-gpu/handset-2/gpt-after/gpt4-after.bin"
+bytes = 24576
+sha256 = "29e76dcb0ee2ba8b4735bbc2682148d6c9e2537072ffcf92d9ade89e92636716"
+role = "LUN4 primary GPT unchanged after write"
+depends_on = ["proof-gpt-before"]

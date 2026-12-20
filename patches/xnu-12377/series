@@ -25,3 +25,4 @@ window-outside-memory-adoption.patch
 nx769j-memory-16g.patch
 nx769j-storage-service.patch
 nx769j-wifi-association-event.patch
+nx769j-bgra-env.patch

@@ -15,6 +15,7 @@ import json
 import os
 import queue
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -27,6 +28,7 @@ import xml.etree.ElementTree as ET
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 try:
     from serial.tools import list_ports
@@ -246,12 +248,13 @@ def run_tool(toolkit, port, directory, exe, args, marker, timeout, xml=None, cre
     return directory
 
 
-def attach_and_configure(toolkit, port, programmer, round_dir):
-    run_tool(toolkit, port, round_dir / 'attach', 'QSaharaServer.exe',
-             ['-t', '8', '-s', '13:' + str(programmer)],
-             b'Successfully uploaded all images', 30)
-    run_tool(toolkit, port, round_dir / 'configure', 'fh_loader.exe',
-             ['--configure'], b'Storage type set to value UFS', 20)
+def attach_and_configure(toolkit, port, programmer, round_dir, *, expected=PROGRAMMER_SHA256):
+    # Installers also load this file with spec_from_file_location outside sys.path.
+    session = runpy.run_path(str(HERE / 'nx769j_edl_session.py'))
+    tools = SimpleNamespace(PROGRAMMER_SHA256=expected, sha256=sha256,
+                            edl_ports=edl_ports, run_tool=run_tool)
+    return session['attach_and_configure'](tools, toolkit, port, programmer, round_dir,
+                                           location=port.location)
 
 
 def read_partitions(toolkit, port, round_dir, name, parts):
@@ -465,7 +468,8 @@ def do_round(args, toolkit, programmer, round_dir):
         'programmer': str(programmer),
         'programmer_sha256': sha256(programmer),
     }
-    attach_and_configure(toolkit, start_port, programmer, round_dir)
+    record['edl_session'] = attach_and_configure(toolkit, start_port, programmer, round_dir,
+                                                 expected=args.programmer_sha256.lower())
 
     gpt_dir = read_partitions(toolkit, start_port, round_dir, 'geometry',
                               [('PrimaryGPT', 4, 0, 6, 'gpt4.bin')])
@@ -547,7 +551,8 @@ def run_final_boot(args, toolkit, programmer, round_dir):
     start_port = require_edl(timeout=args.edl_wait)
     location = str(start_port.location)
     round_dir.mkdir(parents=True, exist_ok=False)
-    attach_and_configure(toolkit, start_port, programmer, round_dir)
+    session = attach_and_configure(toolkit, start_port, programmer, round_dir,
+                                   expected=args.programmer_sha256.lower())
     gpt_dir = read_partitions(toolkit, start_port, round_dir, 'geometry',
                               [('PrimaryGPT', 4, 0, 6, 'gpt4.bin')])
     gpt4 = parse_gpt4((gpt_dir / 'gpt4.bin').read_bytes())
@@ -627,7 +632,7 @@ def run_final_boot(args, toolkit, programmer, round_dir):
     if info is None:
         info = parse_cdc(raw_path.read_bytes() if raw_path.is_file() else b'')
     record = {
-        'partition': target, 'slot': slot, 'backup_sha256': backup_sha,
+        'partition': target, 'slot': slot, 'backup_sha256': backup_sha, 'edl_session': session,
         'candidate_sha256': candidate_sha, 'readback_sha256': readback_sha,
         'usb_location': location, 'probe_pid': proc.pid, 'probe_log': str(probe_log),
         'raw': str(raw_path), 'cdc_edl_sent': False,

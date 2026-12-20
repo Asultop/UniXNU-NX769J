@@ -1,0 +1,296 @@
+--- a/build/g1-RedwoodMetalPlugin.mm
++++ b/build/g1-RedwoodMetalPlugin.mm
+@@ -384,6 +384,7 @@
+     setenv("METAL2VULKAN_COMPILE_ON_ASKING_THREAD", "1", 0);
+     // M5.0 / M6.2..M6.5 + G1/M3 adaptive tiering (32 MiB render-server / 16 MiB 3D games / 4 MiB daemons).
+     configureM50RuntimeEnv(isRenderServer, isGameApp);
++    setenv("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE", "1", 1);
+     if (isRenderServer) {
+         setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+         setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+@@ -408,11 +409,11 @@
+
+     static char candidates[4][512];
+     memset(candidates, 0, sizeof candidates);
+-    const char *rwShared = "/private/var/mobile/Library/Caches/com.nx769j.m2v-g1/";
++    const char *rwShared = "/private/var/mobile/Library/Caches/com.nx769j.m2v-g35/";
+     if (getuid() == 501 && !(getenv("NB_SHARED_CACHE") && !strcmp(getenv("NB_SHARED_CACHE"), "0"))) {
+         bool allowed = true;
+         if (sandbox_check(getpid(), nullptr, 0) == 1 &&
+-            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, "/private/var/mobile/Library/Caches/com.nx769j.m2v-g1/.probe") != 0)
++            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, "/private/var/mobile/Library/Caches/com.nx769j.m2v-g35/.probe") != 0)
+             allowed = false;
+         if (allowed) {
+             mkdir("/private/var/mobile/Library/Caches", 0755);
+@@ -473,7 +474,7 @@
+     }
+
+     // NativeAdreno ABI 2 owns host imports. RedwoodGPU surface callbacks do not apply.
+-    consoleLog("nx769j-m2v: opened client=%s pid=%d device=%s\n", me, getpid(),
++    consoleLog("nx769j-m2v: opened gpu35-port client=%s pid=%d device=%s\n", me, getpid(),
+                [[(id<MTLDevice>)device name] UTF8String] ?: "unknown");
+
+     native_bridge_metal_problem_hook = [](const char *problem) {
+@@ -501,7 +502,7 @@
+     }
+
+     if (isRenderServer) {
+-        consoleLog("nx769j-m2v: backboardd opened AdrenoMetal a4f768f6+PR79+PR84 G1 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s)\n",
++        consoleLog("nx769j-m2v: backboardd opened AdrenoMetal a4f768f6 GPU35-port + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",
+--- a/AdrenoMetal-a4f768f6/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal-a4f768f6/NativeBridgeMetalFrontend.mm
+@@ -416,6 +416,8 @@
+ #include <sys/stat.h>
+ #include <limits.h>
+ #include "bridge/NativeMetalObjects.h"
++extern "C" uint64_t nmb_texture_gpu_resource_id(const NmbTexture *);
++extern "C" uint64_t nmb_sampler_gpu_resource_id(const NmbSampler *);
+ #include "SharedShaderCache.h"
+ #include "QueuePriority.h"
+ #include "RenderWorkerScheduling.h"
+@@ -2414,8 +2416,18 @@
+ - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
+                                     error:(NSError **)error;
+ @end
+-@interface NBArgumentEncoder : NBObject
+-@property(nonatomic) NmbArgumentEncoder *handle;
++// NX769J uses the runtime's Tier 2 GPU addresses and resource IDs. Descriptor
++// offsets are packed in declaration order. Reflected fields keep their AIR offsets.
++struct NXArgumentSlot { NSUInteger offset; MTLDataType type; };
++@interface NBArgumentEncoder : NBObject {
++ std::unordered_map<NSUInteger,NXArgumentSlot> slots;
++ id<MTLBuffer> target;
++ NSUInteger start;
++}
++@property(nonatomic) NSUInteger encodedLength;
++@property(nonatomic) NSUInteger alignment;
+++ (instancetype)fromDescriptors:(NSArray<MTLArgumentDescriptor *> *)descriptors;
+++ (instancetype)fromBinding:(MTLArgument *)binding;
+ @end
+ @interface NBFunction : NBObject
+ @property(nonatomic) NmbFunction *handle;
+@@ -2425,6 +2437,15 @@
+ @property(nonatomic) std::string constantsText;   // name:type:hex of each constant value it was specialized with (the journal's)
+ @property(nonatomic,strong) NBLibrary *library;      // where it came from (stitching reads its bitcode), and the values it was
+ @property(nonatomic,strong) NSData *bitCodeHashData;
++@property(nonatomic,strong) id appleReflectionObject;
++@property(nonatomic) BOOL appleReflectionObjectResolved;
++@property(nonatomic,strong) id appleReflectionFunction;
++@property(nonatomic) BOOL appleReflectionFunctionResolved;
++@property(nonatomic,strong) MTLType *cachedReturnType;
++@property(nonatomic) BOOL returnTypeResolved;
++@property(nonatomic,strong) NSArray *cachedArguments;
++@property(nonatomic) BOOL argumentsResolved;
++
+ @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
+ @end
+ @interface NBFunctionConstant : NSObject
+@@ -2462,9 +2483,12 @@
+ }
+ @implementation NBFunction
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index {
+- NmbArgumentEncoder *handle=nmb_function_new_argument_encoder(_handle,index);
+- if(!handle){NBLOG(@"native-metal: function argument encoder refused: %@",lastError());return nil;}
+- NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=handle;return (id<MTLArgumentEncoder>)encoder;
++ for(id binding in [(id)self arguments]) {
++  if([binding respondsToSelector:@selector(index)] && [binding respondsToSelector:@selector(bufferStructType)] &&
++     [(MTLArgument *)binding index]==index && [(MTLArgument *)binding type]==MTLArgumentTypeBuffer)
++   return (id<MTLArgumentEncoder>)[NBArgumentEncoder fromBinding:binding];
++ }
++ return nil;
+ }
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index reflection:(MTLAutoreleasedArgument *)reflection {
+  if(reflection)*reflection=nil;
+@@ -2483,6 +2507,7 @@
+  }
+  return attributes;
+ }
++- (NSArray *)importedLibraries {return @[];}
+ - (NSArray *)vertexAttributes {return self.functionType==MTLFunctionTypeVertex?[self stageInputAttributes]:nil;}
+ - (NSDictionary<NSString *,MTLFunctionConstant *> *)functionConstantsDictionary {
+  NSMutableDictionary *result=[NSMutableDictionary dictionary];
+@@ -2955,23 +2980,72 @@
+  return cachedFn;
+ }
+ @implementation NBArgumentEncoder
+-- (void)dealloc {nmb_argument_encoder_release(_handle);}
+-- (NSUInteger)encodedLength {return nmb_argument_encoder_encoded_length(_handle);}
+-- (NSUInteger)alignment {return nmb_argument_encoder_alignment(_handle);}
+-- (void)setArgumentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+- if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: foreign argument buffer");return;}
+- if(!nmb_argument_encoder_set_argument_buffer(_handle,buffer?[(NBBuffer *)buffer handle]:nullptr,offset))
+-  NBLOG(@"native-metal: setArgumentBuffer: %@",lastError());
+-}
+-- (void)setArgumentBuffer:(id<MTLBuffer>)buffer startOffset:(NSUInteger)startOffset arrayElement:(NSUInteger)arrayElement {
+- if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: foreign argument buffer");return;}
+- if(!nmb_argument_encoder_set_argument_buffer_array(_handle,buffer?[(NBBuffer *)buffer handle]:nullptr,startOffset,arrayElement))
+-  NBLOG(@"native-metal: setArgumentBuffer:arrayElement: %@",lastError());
+-}
+-- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+- if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: foreign buffer argument");return;}
+- if(!nmb_argument_encoder_set_buffer(_handle,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,index))
+-  NBLOG(@"native-metal: encode buffer argument: %@",lastError());
++static NSUInteger nxSlotSize(MTLDataType type) {
++ switch(type) {
++  case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler: return 8;
++  case MTLDataTypeUInt: case MTLDataTypeInt: case MTLDataTypeFloat: return 4;
++  case MTLDataTypeUInt2: case MTLDataTypeInt2: case MTLDataTypeFloat2: return 8;
++  case MTLDataTypeUInt3: case MTLDataTypeInt3: case MTLDataTypeFloat3:
++  case MTLDataTypeUInt4: case MTLDataTypeInt4: case MTLDataTypeFloat4: return 16;
++  case MTLDataTypeHalf: case MTLDataTypeShort: case MTLDataTypeUShort: return 2;
++  case MTLDataTypeBool: case MTLDataTypeChar: case MTLDataTypeUChar: return 1;
++  default: return 0;
++ }
++}
++- (BOOL)addType:(MTLDataType)t index:(NSUInteger)i offset:(NSUInteger)o count:(NSUInteger)n stride:(NSUInteger)stride {
++ const NSUInteger bytes=nxSlotSize(t), limit=1u<<24;
++ if(!bytes || !n || n>65536 || i>65536-n || slots.size()>65536-n ||
++    stride<bytes || o>limit || stride>(limit-o)/n)return NO;
++ for(NSUInteger x=0;x<n;x++)if(!slots.emplace(i+x,NXArgumentSlot{o+x*stride,t}).second)return NO;
++ self.encodedLength=std::max(self.encodedLength,o+n*stride);
++ return YES;
++}
+++ (instancetype)fromDescriptors:(NSArray<MTLArgumentDescriptor *> *)descriptors {
++ if(!descriptors.count)return nil;
++ NBArgumentEncoder *e=[self new]; e.alignment=8;
++ for(MTLArgumentDescriptor *d in descriptors) {
++  NSUInteger bytes=nxSlotSize(d.dataType), align=std::max(bytes,d.constantBlockAlignment);
++  if(!bytes || align>4096 || (align&(align-1)))return nil;
++  e.alignment=std::max(e.alignment,align);
++  NSUInteger offset=(e.encodedLength+align-1)&~(align-1);
++  if(![e addType:d.dataType index:d.index offset:offset count:d.arrayLength?:1 stride:bytes])return nil;
++ }
++ e.encodedLength=(e.encodedLength+e.alignment-1)&~(e.alignment-1);
++ return e;
++}
+++ (instancetype)fromBinding:(MTLArgument *)binding {
++ NSArray *members=binding.bufferStructType.members;
++ if(!members.count || !binding.bufferDataSize)return nil;
++ NBArgumentEncoder *e=[self new];e.alignment=binding.bufferAlignment?:8;
++ for(MTLStructMember *m in members) {
++  MTLArrayType *a=m.dataType==MTLDataTypeArray?m.arrayType:nil;
++  MTLDataType t=a?a.elementType:m.dataType;
++  if((a && a.argumentIndexStride!=1) || ![e addType:t index:m.argumentIndex offset:m.offset
++       count:a?a.arrayLength:1 stride:a?a.stride:nxSlotSize(t)])return nil;
++ }
++ if(e.encodedLength>binding.bufferDataSize)return nil;
++ e.encodedLength=binding.bufferDataSize;
++ return e;
++}
++- (void)setArgumentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o {
++ target=nil;
++ if(!b || ![(id)b isKindOfClass:[NBBuffer class]] || !self.alignment || o%self.alignment ||
++    o>b.length || self.encodedLength>b.length-o || !b.contents)return;
++ target=b; start=o;
++}
++- (void)setArgumentBuffer:(id<MTLBuffer>)b startOffset:(NSUInteger)o arrayElement:(NSUInteger)i {
++ target=nil;
++ if(!self.encodedLength || i>(NSUIntegerMax-o)/self.encodedLength)return;
++ [self setArgumentBuffer:b offset:o+i*self.encodedLength];
++}
++- (void)write:(uint64_t)value type:(MTLDataType)t index:(NSUInteger)i {
++ auto it=slots.find(i);
++ if(!target || it==slots.end() || it->second.type!=t)return;
++ if(void *p=target.contents)memcpy((char *)p+start+it->second.offset,&value,sizeof(value));
++}
++- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
++ if(b && (![(id)b isKindOfClass:[NBBuffer class]] || o>b.length || !b.gpuAddress || b.gpuAddress>UINT64_MAX-o))return;
++ [self write:b?b.gpuAddress+o:0 type:MTLDataTypePointer index:i];
+ }
+ - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
+  if(range.length && (!buffers || !offsets)){NBLOG(@"native-metal: nil buffers/offsets array");return;}
+@@ -2979,8 +3053,7 @@
+ }
+ - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){NBLOG(@"native-metal: foreign texture argument");return;}
+- if(!nmb_argument_encoder_set_texture(_handle,texture?[(NBTexture *)texture handle]:nullptr,index))
+-  NBLOG(@"native-metal: encode texture argument: %@",lastError());
++ [self write:texture?texture.gpuResourceID._impl:0 type:MTLDataTypeTexture index:index];
+ }
+ - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range {
+  if(range.length && !textures){NBLOG(@"native-metal: nil textures array");return;}
+@@ -2988,22 +3061,23 @@
+ }
+ - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){NBLOG(@"native-metal: foreign sampler argument");return;}
+- if(!nmb_argument_encoder_set_sampler(_handle,sampler?[(NBSampler *)sampler handle]:nullptr,index))
+-  NBLOG(@"native-metal: encode sampler argument: %@",lastError());
++ [self write:sampler?sampler.gpuResourceID._impl:0 type:MTLDataTypeSampler index:index];
+ }
+ - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range {
+  if(range.length && !samplers){NBLOG(@"native-metal: nil samplers array");return;}
+  for(NSUInteger i=0;i<range.length;++i)[self setSamplerState:samplers[i] atIndex:range.location+i];
+ }
+ - (void *)constantDataAtIndex:(NSUInteger)index {
+- void *data=nmb_argument_encoder_constant_data(_handle,index);
+- if(!data)NBLOG(@"native-metal: constantDataAtIndex: %@",lastError());
+- return data;
++ auto it=slots.find(index);
++ if(!target || it==slots.end())return nullptr;
++ const MTLDataType t=it->second.type;
++ if(t==MTLDataTypePointer || t==MTLDataTypeTexture || t==MTLDataTypeSampler)return nullptr;
++ void *p=target.contents;
++ return p?(char *)p+start+it->second.offset:nullptr;
+ }
+ - (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
+- NmbArgumentEncoder *nested=nmb_argument_encoder_new_for_buffer(_handle,index);
+- if(!nested)return nil;
+- NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=nested;return (id<MTLArgumentEncoder>)encoder;
++ // Nested pointer layouts need their own reflection, never infer them.
++ (void)index; return nil;
+ }
+ @end
+ @interface NBDepthStencil : NBObject
+@@ -6818,7 +6892,9 @@
+   _cpuProf.objcFlushCalls=tCpuProfFlushCalls-_cpuProf.flushCallsStart;
+   _cpuProf.objcEndEncFlushes=tCpuProfEndEncFlushes-_cpuProf.endEncFlushStart;
+  }
+- ENCODE([self submit]);
++ __unsafe_unretained NBCommandBuffer *cb=self;
++ encodeLaterPinned(cb,[cb]{[cb submit];},__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
++
+  encodeFlush();
+  // NX789J / MiniIOMobileFramebuffer scanout synchronization (trial-121):
+  // Waiting only on the render server's surface-writing command buffers eliminates tearing
+@@ -9560,16 +9636,7 @@
+ }
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+  if(!arguments || !arguments.count)return nil;
+- std::vector<NmbArgumentDescriptor> descs;
+- descs.reserve(arguments.count);
+- for(MTLArgumentDescriptor *d in arguments) {
+-  if(!d)return nil;
+-  descs.push_back({(uint64_t)d.dataType,(uint64_t)d.index,(uint64_t)d.arrayLength,(uint64_t)d.access,
+-                   (uint64_t)d.textureType,(uint64_t)d.constantBlockAlignment});
+- }
+- NmbArgumentEncoder *handle=nmb_device_new_argument_encoder(gDevice,descs.data(),(uint32_t)descs.size());
+- if(!handle){NBLOG(@"native-metal: newArgumentEncoderWithArguments refused: %@",lastError());return nil;}
+- NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=handle;return (id<MTLArgumentEncoder>)encoder;
++ return (id<MTLArgumentEncoder>)[NBArgumentEncoder fromDescriptors:arguments];
+ }
+ - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d {
+  auto face=[](MTLStencilDescriptor *s)->NmbStencil {
+--- a/AdrenoMetal-a4f768f6/bridge/NativeMetalObjects.rs
++++ b/AdrenoMetal-a4f768f6/bridge/NativeMetalObjects.rs
+@@ -4381,3 +4381,18 @@
+         std::fs::remove_dir_all(root).unwrap();
+     }
+ }
++
++// Tier 2 argument-buffer handles are the IDs allocated by the Vulkan runtime.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_texture_gpu_resource_id(texture: *const NmbTexture) -> u64 {
++    guard(0, || {
++        let resource = &get(texture)?.0;
++        resource.pin();
++        Ok(resource.live()?.gpu_resource_id().to_bits())
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_sampler_gpu_resource_id(sampler: *const NmbSampler) -> u64 {
++    guard(0, || Ok(get(sampler)?.0.gpu_resource_id().to_bits()))
++}

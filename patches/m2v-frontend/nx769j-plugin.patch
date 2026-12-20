@@ -1,0 +1,252 @@
+--- a/g1-RedwoodMetalPlugin.mm
++++ b/g1-RedwoodMetalPlugin.mm
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: MIT
+-// RedwoodMetal plugin for SM8750 / Adreno 830 / iOS 26
+-// (RedwoodGPU + Turnip G1 T1..T5 + AdrenoMetal a4f768f6+PR79+PR84 + metal2vulkan 87a869f7+0001..0014+0096, gpu-opt G1).
++// NX769J Metal frontend for SM8650 / Adreno 750 / iOS 27.
++// (NativeAdreno + Turnip + AdrenoMetal a4f768f6+PR79+PR84 + metal2vulkan 87a869f7+0001..0014+0096, gpu-opt G1).
+ #import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
+ #import <CoreFoundation/CoreFoundation.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+@@ -47,7 +48,7 @@
+     va_end(ap);
+     if (n <= 0) return;
+     if ((size_t)n >= sizeof text) n = (int)(sizeof text - 1);
+-    if (int fd = open("/dev/console", O_WRONLY); fd >= 0) {
++    if (int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK); fd >= 0) {
+         (void)write(fd, text, (size_t)n);
+         close(fd);
+     }
+@@ -116,17 +117,6 @@
+         strstr(execPath, ".appex/"))
+         return false;
+
+-    // Hot-deployed benchmarks / 3D stress apps under /private/var/redwood-hot/ or /var/redwood-hot/
+-    // (may run as uid 0 via hotd or uid 501).
+-    if (strstr(execPath, "/redwood-hot/") != nullptr)
+-        return true;
+-
+-    // User-installed / bundled / rootless-jb apps under standard iOS app roots
+-    // (uicache-registered games in /var/jb/Applications/ run as uid 501 mobile).
+-    if (!strncmp(execPath, "/var/jb/Applications/", 21) ||
+-        !strncmp(execPath, "/private/var/jb/Applications/", 29))
+-        return true;
+-
+     if (uid == 501) {
+         if (!strncmp(execPath, "/var/containers/Bundle/Application/", 35) ||
+             !strncmp(execPath, "/private/var/containers/Bundle/Application/", 43) ||
+@@ -137,8 +127,7 @@
+ }
+
+ static bool turnipLibraryPath(char *path, size_t size) {
+-    snprintf(path, size, "%s", "/redwood/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib");
+-    if (access(path, R_OK) == 0) return true;
++    path[0] = 0;
+     Dl_info info = {};
+     if (dladdr(reinterpret_cast<const void *>(&turnipLibraryPath), &info) && info.dli_fname) {
+         snprintf(path, size, "%s", info.dli_fname);
+@@ -151,13 +140,10 @@
+ }
+
+ static bool requestedPath(const char *name, char *path, size_t size) {
+-    snprintf(path, size, "/redwood/lib/%s", name);
+-    if (access(path, R_OK) == 0) return true;
+     Dl_info info = {};
+     if (dladdr(reinterpret_cast<const void *>(&requestedPath), &info) && info.dli_fname) {
+         snprintf(path, size, "%s", info.dli_fname);
+-        char *bundle = strstr(path, "/RedwoodMetal.bundle/");
+-        if (!bundle) bundle = strstr(path, "/NativeAdrenoMetal.bundle/");
++        char *bundle = strstr(path, "/NativeAdrenoMetal.bundle/");
+         if (bundle) {
+             snprintf(bundle + 1, size - size_t(bundle + 1 - path), "%s", name);
+             if (access(path, R_OK) == 0) return true;
+@@ -166,25 +152,50 @@
+     return false;
+ }
+
++// Match the exact executable name against the board addon's client list.
++// During an exec swap argv[0] can still name the original daemon.
+ static bool listedClient() {
+-    char path[1024];
+-    if (!requestedPath("NativeAdrenoMetal.clients", path, sizeof path)) return true;
+-    FILE *f = fopen(path, "r");
+-    if (!f) return true;
+-    const char *me = getprogname();
+-    char line[128];
+-    bool ok = false;
+-    while (fgets(line, sizeof line, f)) {
+-        line[strcspn(line, "\r\n")] = 0;
+-        if (!line[0] || line[0] == '#') continue;
+-        if (!strcmp(line, "*") || (me && !strcmp(line, me))) {
+-            ok = true;
+-            break;
+-        }
+-    }
+-    fclose(f);
+-    return ok;
+-}
++    char path[1024] = {};
++    uint32_t size = sizeof(path);
++    if (_NSGetExecutablePath(path, &size) != 0) return false;
++    const char *leaf = strrchr(path, '/');
++    if (!leaf || !leaf[1]) return false;
++    FILE *file = fopen("/System/Library/Extensions/NativeAdrenoMetal.clients", "r");
++    if (!file) return false;
++    char clients[1025];
++    size_t n = fread(clients, 1, sizeof(clients), file);
++    bool valid = n && n < sizeof(clients) && !ferror(file) && !memchr(clients, 0, n);
++    fclose(file);
++    if (!valid) return false;
++    clients[n] = 0;
++    char *state = nullptr;
++    for (char *name = strtok_r(clients, " ,\t\r\n", &state); name;
++         name = strtok_r(nullptr, " ,\t\r\n", &state)) {
++        if (strcmp(name, leaf + 1) == 0) return true;
++        if (strcmp(name, "*") == 0) return true;
++        if (strcmp(name, "@ios-apps") != 0) continue;
++        // Reuse SnapMetal's container-app admission, opt-in through the board list.
++        static const char *const roots[] = {
++            "/private/var/containers/Bundle/Application/",
++            "/var/containers/Bundle/Application/",
++            "/private/var/staged_system_apps/",
++            "/Applications/",
++            "/System/Applications/",
++            "/System/Cryptexes/OS/Applications/"
++        };
++        for (const char *root : roots) {
++            const size_t length = strlen(root);
++            if (strncmp(path, root, length) == 0 && strstr(path + length, ".app/"))
++                return true;
++        }
++        // These Apple graphics helpers run user applications' GPU workloads.
++        if (strncmp(path, "/System/Library/", 16) == 0 &&
++            (strstr(path, "/GPUExtension.appex/") ||
++             strstr(path, "/WebContentExtension.appex/"))) return true;
++    }
++    return false;
++}
++
+
+ // Run native_bridge_metal_open on a dedicated 2 MiB stack thread: dyld's dlopen of libvulkan_freedreno.dylib
+ // allocates a ~440 KiB stack frame, which overflows iOS's 512 KiB GCD worker thread stacks (SIGBUS in
+@@ -238,7 +249,7 @@
+     // M4.6..M5.0 runtime optimizations promoted to default ON with =0 boot-arg kill-switches.
+     // Keep OPT-B1 dynamic attachment feedback loop default OFF (opt in via m2v-dyn-fb=1 or per-app env)
+     // so desktop preserves 93 us idle GPU time and zero artifacts while A/B testing with Turnip OPT-B1.
+-    if (bootArgSet("m2v-dyn-fb=1")) unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
++    if (!bootArgSet("m2v-dyn-fb=0")) unsetenv("METAL2VULKAN_DYN_FEEDBACK_LOOP");
+     else setenv("METAL2VULKAN_DYN_FEEDBACK_LOOP", "0", 0);
+
+     if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
+@@ -347,7 +358,6 @@
+ }
+
+ static id clientDevice(unsigned port) {
+-    if (!listedClient()) return nil;
+     static std::mutex gOpenLock;
+     static id gDeviceObj;
+     std::lock_guard<std::mutex> hold(gOpenLock);
+@@ -363,7 +373,7 @@
+     const bool big = isRenderServer || !strcmp(me, "SpringBoard");
+
+     setenv("MESA_LOG_FILE", "/dev/console", 0);
+-    // Runtime v2 zero-copy host-page import via Turnip RW_HOST (paired with RedwoodGPU P6 readonly support).
++    // Import host pages with the NativeAdreno ABI.
+     setenv("TU_DARWIN_HOST_IMPORT", "1", 0);
+     // Turnip compiles pipelines inline on the calling thread; skip redundant relay thread hop.
+     setenv("METAL2VULKAN_COMPILE_ON_ASKING_THREAD", "1", 0);
+@@ -374,16 +384,14 @@
+         setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+         setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+         setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+-        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+-    }
+-    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    }
+     if (strstr(me, "Poster")) {
+         setenv("NB_MIN_COMMIT_MS", "100", 0);
+     }
+
+     static char turnip[1024];
+     if (!turnipLibraryPath(turnip, sizeof turnip)) {
+-        consoleLog("gpu2-metal[%s %d]: no-turnip %s\n", me, getpid(), turnip);
++        consoleLog("nx769j-m2v: [%s %d]: no-turnip %s\n", me, getpid(), turnip);
+         return nil;
+     }
+
+@@ -395,11 +403,11 @@
+
+     static char candidates[4][512];
+     memset(candidates, 0, sizeof candidates);
+-    const char *rwShared = "/private/var/mobile/Library/Caches/com.redwood.m2v-shared/";
++    const char *rwShared = "/private/var/mobile/Library/Caches/com.nx769j.m2v-g1/";
+     if (getuid() == 501 && !(getenv("NB_SHARED_CACHE") && !strcmp(getenv("NB_SHARED_CACHE"), "0"))) {
+         bool allowed = true;
+         if (sandbox_check(getpid(), nullptr, 0) == 1 &&
+-            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, "/private/var/mobile/Library/Caches/com.redwood.m2v-shared/.probe") != 0)
++            sandbox_check(getpid(), "file-write-create", 1 | 0x40000000, "/private/var/mobile/Library/Caches/com.nx769j.m2v-g1/.probe") != 0)
+             allowed = false;
+         if (allowed) {
+             mkdir("/private/var/mobile/Library/Caches", 0755);
+@@ -455,22 +463,13 @@
+         device = openDeviceSafeStack(turnip, path, registryID, lastError, sizeof lastError);
+     }
+     if (!device) {
+-        consoleLog("gpu2-metal[%s %d]: %s %s\n", me, getpid(), usable ? "no-device" : "no-cachedir", lastError);
++        consoleLog("nx769j-m2v: [%s %d]: %s %s\n", me, getpid(), usable ? "no-device" : "no-cachedir", lastError);
+         return nil;
+     }
+
+-    // Wire Turnip's RedwoodGPU surface-ID registration (into Rust HostMapping::alias), G2 selective RW_HOST flush, and device-lost reason hooks.
+-    if (void *library = dlopen(turnip, RTLD_NOW | RTLD_NOLOAD)) {
+-        if (auto note = (void (*)(uint32_t, const void *, uint64_t))dlsym(library, "tu_darwin_note_surface"))
+-            native_bridge_metal_set_surface_note(note);
+-        if (auto touch = (void (*)(const void *, uint64_t))dlsym(library, "tu_darwin_touch_host")) {
+-            native_bridge_metal_set_host_touch(touch);
+-            setenv("TU_DARWIN_HOST_SELECTIVE", "1", 0);
+-        }
+-        if (auto lost = (const char *(*)(void))dlsym(library, "tu_darwin_lost_reason"))
+-            native_bridge_metal_set_lost_reason(lost);
+-        dlclose(library);
+-    }
++    // NativeAdreno ABI 2 owns host imports. RedwoodGPU surface callbacks do not apply.
++    consoleLog("nx769j-m2v: opened client=%s pid=%d device=%s\n", me, getpid(),
++               [[(id<MTLDevice>)device name] UTF8String] ?: "unknown");
+
+     native_bridge_metal_problem_hook = [](const char *problem) {
+         if (!problem || !problem[0]) return;
+@@ -478,11 +477,11 @@
+         if (strstr(problem, "BinaryArchiveMiss")) return;
+         static std::atomic<unsigned> printed{0};
+         if (printed.fetch_add(1, std::memory_order_relaxed) < 6)
+-            consoleLog("gpu2-metal[%s %d]: problem: %s\n", getprogname(), getpid(), problem);
++            consoleLog("nx769j-m2v: [%s %d]: problem: %s\n", getprogname(), getpid(), problem);
+     };
+     char problem[200] = {};
+     if (native_bridge_metal_first_problem(problem, sizeof problem) && problem[0] && !strstr(problem, "BinaryArchiveMiss"))
+-        consoleLog("gpu2-metal[%s %d]: problem: %s\n", me, getpid(), problem);
++        consoleLog("nx769j-m2v: [%s %d]: problem: %s\n", me, getpid(), problem);
+
+     if (isGameApp) {
+         consoleLog("redwood-metal[%s %d]: game-tier active (BLOCK_MB=%s IDLE_MS=%s LOW_MB=%s SHADER_MB=%s MESA_MAX=%s QOS=%s AUTOTUNE=%s CACHE=%s)\n",
+@@ -497,7 +496,7 @@
+     }
+
+     if (isRenderServer) {
+-        consoleLog("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84 G1 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s)\n",
++        consoleLog("nx769j-m2v: backboardd opened AdrenoMetal a4f768f6+PR79+PR84 G1 + m2v 87a869f7+0001..0014+0096 (cache=%s TU_DEBUG=%s TU_AUTOTUNE=%s BLOCK_MB=%s DYN_FB=%s INLINE=%s PASS_FUSION=%s FB_INPASS=%s LAZY_STAGING=%s TRIM=%s IDLE_MS=%s LOW_MB=%s HOST_IMPORT=%s)\n",
+                    gCacheDirectory.c_str(), getenv("TU_DEBUG") ?: "", getenv("TU_AUTOTUNE_ALGO") ?: "bw",
+                    getenv("M2V_BLOCK_MB") ?: "4", getenv("METAL2VULKAN_DYN_FEEDBACK_LOOP") ?: "1",
+                    getenv("METAL2VULKAN_INLINE_ENCODE") ?: "0", getenv("METAL2VULKAN_PASS_FUSION") ?: "0",
+@@ -533,7 +532,7 @@
+ @implementation NativeAdrenoMetalDevice
+ - (id)initWithAcceleratorPort:(unsigned)port {
+     self = [super init];
+-    if (!self || !port) return nil;
++    if (!self || !port || !redwood::listedClient()) return nil;
+     {
+         static char chosen[128];
+         const char *flags = "nocb";

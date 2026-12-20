@@ -1,9 +1,7 @@
 # GPU
 
-The current [24A446 NativeMetal record](../../docs/NATIVEMETAL-IOS27-USERLAND.md)
-contains the active hardware results. The sections below also preserve earlier
-bring-up modes. Run 13 executes real backboardd GPU jobs and presents Home Screen
-frames. Full application and widget behavior remains in progress.
+The [24A446 AdrenoMetal record](../../docs/NX769J-M2V.md) describes the current
+build and handset results. The sections below preserve earlier bring-up modes.
 
 With `nx769j-gpu-diag=1`, job counters read process names through a 64-byte
 buffer. Exact names remain separate, poster-family processes aggregate as

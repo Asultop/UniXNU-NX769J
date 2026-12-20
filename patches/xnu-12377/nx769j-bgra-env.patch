@@ -1,0 +1,44 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7102,6 +7102,41 @@
+ 	/* Note where the args ends and env begins. */
+ 	imgp->ip_endargv = imgp->ip_strendp;
+ 	imgp->ip_envc = 0;
++
++	/* Set SDR preferences before QuartzCore first reads the environment.
++	 * Only the real compositor on the experimental direct scanout path
++	 * receives these hints. The display must still check the surface format.
++	 */
++	if (imgp->ip_strings != NULL &&
++	    strcmp(imgp->ip_strings, EXECUTABLE_KEY "/usr/libexec/backboardd") == 0) {
++		uint32_t mode = 0;
++
++		if (PE_parse_boot_argn("dpu-scanout", &mode, sizeof(mode)) && mode == 2) {
++			static const char *const options[] = {
++				"CA_DISABLE_FRAMEBUFFER_COMPRESSION=1",
++				"CA_DISPLAY_EDR_HEADROOM=1",
++				"CA_FRAMEBUFFER_EDR_HEADROOM=1",
++				"CA_FP16_MIN_HEADROOM=1e30",
++				"CA_ALLOW_EDR_MIRRORING=0",
++				"CA_USE_IOMFB_EDRFACTOR=0",
++				"CA_FORCE_FP16_FRAMEBUFFER=0",
++			};
++
++			for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(options[i]), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++			}
++			printf("NX769J backboardd SDR environment requested for dpu-scanout=2\n");
++		}
++	}
+
+ 	/* Now, get the environment */
+ 	while (envv != 0LL) {

@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in the pinned NativeLegacyDisplay class. The DPU can fetch
 // BGRA directly. RGhA requires conversion into an idle, retained BGRA page.
-    IOBufferMemoryDescriptor *nxBuffers[2]={};
+    IOBufferMemoryDescriptor *nxBuffers[3]={};
+    IOMemoryMap *nxMaps[3]={};
+    bool nxSplash=false;
+    static constexpr unsigned nxSpan=(kBootStride*2480u+65535u)&~65535u;
+    static_assert(4ull*nxSpan<=0x02b00000ull,"keep all three pages inside cont_splash_region");
+    unsigned nxNextPage=0;
+    unsigned nxPipeMask=0;
+    bool nxMatches(uint32_t iova) const {
+        if(!mdp || !iova || (nxPipeMask!=1u && nxPipeMask!=3u))return false;
+        for(unsigned pipe=0;pipe<2;++pipe)
+            if((nxPipeMask&(1u<<pipe)) && mdp[(kVig[pipe]+0x14)/4]!=iova)return false;
+        return true;
+    }
     bool nxSlowLatch=false;
     unsigned nxConfirmed=0;
     bool nxBootPending=false;
@@ -55,7 +67,7 @@
     bool nxBootLatched() {
         if(!nxBootPending)return true;
         if(!mdp || !nxFrameAdvanced(nxReadLatchFrame()) ||
-           (mdp[kCtlFlush/4]&1u) || mdp[(kVig[0]+0x14)/4]!=kBootIova)
+           (mdp[kCtlFlush/4]&nxPipeMask) || !nxMatches(kBootIova))
             return false;
         nxBootPending=false;
         directBoot=true;
@@ -67,8 +79,8 @@
         const uint32_t frame=nxReadLatchFrame();
         const bool mismatch=pendingSlot<0 || pendingSlot>=int(kDirectSlots) ||
             !directSlots[pendingSlot].iova ||
-            mdp[(kVig[0]+0x14)/4]!=directSlots[pendingSlot].iova;
-        if((flush&1u) || mismatch || !nxFrameAdvanced(frame)) {
+            !nxMatches(directSlots[pendingSlot].iova);
+        if((flush&nxPipeMask) || mismatch || !nxFrameAdvanced(frame)) {
             if(late && !nxSlowLatch) {
                 nxSlowLatch=true;
                 native_legacy_direct[3]=native_legacy_direct[3]+1;
@@ -78,28 +90,35 @@
             return true;
         }
         nxSlowLatch=false;
-        if(++nxConfirmed==1 || nxConfirmed%3600==0)
+        if(++nxConfirmed<=3 || nxConfirmed%120==0)
             IOLog("NX769J DPU latch confirmed=%u slot=%d frame=%u..%u\n",nxConfirmed,pendingSlot,nxSubmitFrame,frame);
         return false;
     }
 
     bool nxReady() const {
-        return mdp && (__atomic_load_n(&nx769j_display_dpu_state,__ATOMIC_ACQUIRE)&0x80000000u);
+        return mdp && (nxPipeMask==1u || nxPipeMask==3u) &&
+            (nxSplash || (__atomic_load_n(&nx769j_display_dpu_state,__ATOMIC_ACQUIRE)&0x80000000u));
     }
 
     bool nxIdle(unsigned index) const {
         if(nxBootPending || !nxReady() || index>=kDirectSlots || int(index)==shownSlot ||
            int(index)==pendingSlot || int(index)==stagedSlot || snapshotPin.isPinnedSlot(int(index)))
             return false;
-        if(mdp[kCtlFlush/4]&1u)return false;
+        if(mdp[kCtlFlush/4]&nxPipeMask)return false;
         const uint32_t active=mdp[(kVig[0]+0x14)/4];
-        return active && active!=UINT32_MAX && active!=directSlots[index].iova;
+        return active!=UINT32_MAX && active!=directSlots[index].iova && nxMatches(active);
     }
 
     bool nxReleaseSlot(unsigned index) {
         if(!nxIdle(index))return false;
         DirectSlot &entry=directSlots[index];
         if(!entry.memory)return true;
+        if(nxSplash) {
+            OSSafeReleaseNULL(nxMaps[index]);
+            OSSafeReleaseNULL(entry.memory);
+            entry={};
+            return true;
+        }
         if(!nx769j_display_dpu_map(index,nullptr,0))return false;
         entry.memory->complete();
         OSSafeReleaseNULL(entry.memory);
@@ -117,20 +136,59 @@
         OSSafeReleaseNULL(mdpMap);
     }
 
-    IOBufferMemoryDescriptor *nxBackBuffer(unsigned bytes,int &slot) {
+    // Keep page zero available to firmware and the GOP fallback at all times.
+    // The two VIGs share a base and use different source X coordinates.
+    bool nxMapSplash(unsigned index) {
+        if(index>=kDirectSlots || !nxSplash || !nxIdle(index))return false;
+        auto &entry=directSlots[index];
+        const uint32_t pa=kBootIova+nxSpan*(index+1);
+        if(nxMaps[index])return entry.memory && entry.iova==pa;
+        auto *memory=IODeviceMemory::withRange(pa,nxSpan);
+        if(!memory)return false;
+        auto *view=memory->map(kIOMapAnywhere|kIOMapWriteCombineCache);
+        if(!view || !view->getVirtualAddress() || view->getLength()!=nxSpan ||
+           view->getPhysicalAddress()!=pa) {
+            OSSafeReleaseNULL(view);
+            memory->release();
+            return false;
+        }
+        nxMaps[index]=view;
+        entry.memory=memory;
+        entry.iova=pa;
+        IOLog("NX769J DPU splash slot=%u address=0x%x bytes=%u\n",index,pa,nxSpan);
+        return true;
+    }
+
+    void *nxDestination(unsigned slot) {
+        if(nxSplash)return reinterpret_cast<void *>(nxMaps[slot]->getVirtualAddress());
+        return static_cast<IOBufferMemoryDescriptor *>(directSlots[slot].memory)->getBytesNoCopy();
+    }
+
+    IOMemoryDescriptor *nxBackBuffer(unsigned bytes,int &slot) {
         if(!nxReady() || latchRequest || stagedRequest || nxBootPending)return nullptr;
-        for(auto &page:nxBuffers) {
+        for(unsigned attempt=0;attempt<3;++attempt) {
+            unsigned index=(nxNextPage+attempt)%3;
+            if(nxSplash) {
+                if(bytes>nxSpan || !nxMapSplash(index))continue;
+                nxNextPage=(index+1)%3;
+                slot=int(index);
+                return directSlots[index].memory;
+            }
+            auto &page=nxBuffers[index];
             if(!page)page=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
                 static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone),
                 (bytes+4095u)&~4095u,4096);
             if(!page || page->getLength()<bytes || !page->getBytesNoCopy())continue;
             slot=directSlot(page,page);
-            if(slot>=0 && nxIdle(unsigned(slot)))return page;
+            if(slot>=0 && nxIdle(unsigned(slot))) {
+                nxNextPage=(index+1)%3;
+                return page;
+            }
         }
         return nullptr;
     }
 
-    void nxSubmit(const OriginalLegacySwapRequest *request,IOBufferMemoryDescriptor *page,int slot) {
+    void nxSubmit(const OriginalLegacySwapRequest *request,IOMemoryDescriptor *page,int slot) {
         noteScanTaken(request,page);
         native_legacy_swap_stage(1);
         flip(directSlots[slot].iova,kBootStride);
@@ -153,10 +211,10 @@
         int slot=-1;
         auto *page=nxBackBuffer(bytes,slot);
         if(!page)return false;
-        void *dst=page->getBytesNoCopy();
+        void *dst=nxDestination(unsigned(slot));
         if(!native_legacy_fill_pixels(dst,bytes,kBootStride,width,height,0xff000000u) ||
            !nxIdle(unsigned(slot)))return false;
-        flush_dcache64(reinterpret_cast<addr64_t>(dst),bytes,false);
+        if(!nxSplash)flush_dcache64(reinterpret_cast<addr64_t>(dst),bytes,false);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         nxSubmit(request,page,slot);
         native_legacy_frame_observed(1,0,0,0,0,0);
@@ -164,34 +222,53 @@
         return true;
     }
 
-    bool nxPresentHalf(const OriginalLegacySwapRequest *request,IOMemoryDescriptor *memory,
-                       uint64_t srcStride,uint32_t width,uint32_t height) {
+    bool nxPresentPixels(const OriginalLegacySwapRequest *request,IOMemoryDescriptor *memory,
+                         uint64_t srcStride,uint32_t width,uint32_t height,bool half) {
+        const uint64_t row=uint64_t(width)*(half?8u:4u);
         if(width!=1116 || height!=2480 || !nxReady() || latchRequest || stagedRequest ||
-           srcStride<8ull*width || srcStride>UINT32_MAX/height ||
-           srcStride*(height-1)+8ull*width>memory->getLength())return false;
+           srcStride<row || srcStride>UINT32_MAX/height ||
+           srcStride*(height-1)+row>memory->getLength())return false;
         constexpr unsigned bytes=kBootStride*2480u;
         int slot=-1;
-        if(auto *page=nxBackBuffer(bytes,slot)) {
-            IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
-            const unsigned span=unsigned(srcStride*(height-1)+8ull*width);
-            if(!source || !source->getVirtualAddress() || source->getLength()<span) {
-                OSSafeReleaseNULL(source);
-                return false;
-            }
-            void *destination=page->getBytesNoCopy();
-            const uint64_t begin=mach_absolute_time();
-            flush_dcache64(addr64_t(source->getVirtualAddress()),span,false);
-            const bool converted=convertHalfRows(destination,bytes,kBootStride,
-                reinterpret_cast<const void *>(source->getVirtualAddress()),span,srcStride,width,height);
-            source->release();
-            if(!converted || !nxIdle(unsigned(slot)))return false;
-            flush_dcache64(reinterpret_cast<addr64_t>(destination),bytes,false);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            const uint64_t end=mach_absolute_time();
-            nx769j_half_staged(end-begin,bytes,static_cast<const uint32_t *>(destination));
-            countFormat(9);
-            nxSubmit(request,page,slot);
-            return true;
+        auto *page=nxBackBuffer(bytes,slot);
+        if(!page)return false;
+        // Use the original GOP read-only mapping policy for the paired Magic9
+        // path after the global GPU fence. Invalidate before every read.
+        const auto cache=nxSplash?kIOMapCopybackCache:kIOMapDefaultCache;
+        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|cache);
+        const unsigned span=unsigned(srcStride*(height-1)+row);
+        if(!source || !source->getVirtualAddress() || source->getLength()<span) {
+            OSSafeReleaseNULL(source);
+            return false;
         }
-        return false;
+        void *destination=nxDestination(unsigned(slot));
+        const uint64_t begin=mach_absolute_time();
+        flush_dcache64(addr64_t(source->getVirtualAddress()),span,false);
+        const auto *pixels=reinterpret_cast<const uint32_t *>(source->getVirtualAddress());
+        const uint64_t ready=mach_absolute_time();
+        const bool converted=half?
+            convertHalfRows(destination,bytes,kBootStride,pixels,span,srcStride,width,height):
+            native_legacy_copy_pixels(destination,bytes,kBootStride,pixels,span,srcStride,width,height);
+        const uint64_t copied=mach_absolute_time();
+        if(!converted || !nxIdle(unsigned(slot))) {
+            source->release();
+            return false;
+        }
+        if(!nxSplash)flush_dcache64(reinterpret_cast<addr64_t>(destination),bytes,false);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if(nxConfirmed<3 || nxConfirmed%120==0)
+            IOLog("NX769J DPU output=BGRA stride=%u source=%s pitch=%u slot=%d invalidate_ticks=%llu convert_ticks=%llu\n",
+                  kBootStride,half?"RGhA":"BGRA",unsigned(srcStride),slot,
+                  (unsigned long long)(ready-begin),(unsigned long long)(copied-ready));
+        if(half)nx769j_half_staged(mach_absolute_time()-begin,bytes,static_cast<const uint32_t *>(destination));
+        else nx769j_bgra_copy_observed(copied-ready,bytes,pixels,span,srcStride,width,height,0x42475241,0);
+        source->release();
+        countFormat(half?9:8);
+        nxSubmit(request,page,slot);
+        return true;
+    }
+
+    bool nxPresentHalf(const OriginalLegacySwapRequest *request,IOMemoryDescriptor *memory,
+                       uint64_t srcStride,uint32_t width,uint32_t height) {
+        return nxPresentPixels(request,memory,srcStride,width,height,true);
     }

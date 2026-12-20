@@ -72,14 +72,34 @@ def patch_embedded_fat(bundle: bytes, work: Path) -> tuple[bytes, str]:
 
 
 def build(source: Path, output: Path, avbtool: Path, report_path: Path | None) -> dict:
+    def patch_adt(bundle, work):
+        patched, digest = patch_embedded_fat(bundle, work)
+        return patched, {"adt_member": MEMBER, "adt_sha256": digest,
+                         "property": "/filesystems/DoNotUseSEP=1"}
+
+    return repack(source, output, avbtool, report_path, patch_adt)
+
+
+def repack(source: Path, output: Path, avbtool: Path, report_path: Path | None, edit,
+           *, firmware=None) -> dict:
+    """Rebuild the Android envelope after a verified edit of the embedded FAT."""
     require(source.is_file() and avbtool.is_file(), "Missing source image or avbtool")
     require(not output.exists(), "Output must be a new file")
+    require(report_path is None or (not report_path.exists() and report_path.resolve() != output.resolve()),
+            "Report must be a new, separate file")
     image = source.read_bytes()
     header, bundle, tail = unpack_boot(image)
     before_bundle = sha256(bundle)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp_name:
         work = Path(tmp_name)
-        patched, adt_digest = patch_embedded_fat(bundle, work)
+        patched, details = edit(bundle, work)
+        require(len(patched) == len(bundle) and patched[:FAT_OFFSET] == bundle[:FAT_OFFSET],
+                "Entry, firmware or FAT size changed")
+        if firmware is not None:
+            start = 0x2820000 + 192
+            require(len(firmware) == 3 << 20, "Unexpected NX769J FD size")
+            patched = patched[:start] + firmware + patched[start + len(firmware):]
+            details["fd_sha256"] = sha256(firmware)
         compressed = zlib.compress(patched, 9, wbits=31) + tail
         preimage = bytearray(header + padded(compressed))
         struct.pack_into("<I", preimage, 8, len(compressed))
@@ -100,13 +120,7 @@ def build(source: Path, output: Path, avbtool: Path, report_path: Path | None) -
     require(len(result) == PARTITION_SIZE, "Repacked image size changed")
     out_header, out_bundle, out_tail = unpack_boot(result)
     require(out_header[:8] == header[:8] and out_header[12:] == header[12:] and out_tail == tail, "Header or transport DTB changed")
-    require(out_bundle[:FAT_OFFSET] == bundle[:FAT_OFFSET], "Entry or firmware changed")
-    from pyfatfs.PyFatFS import PyFatFS
-    with tempfile.TemporaryDirectory(dir=output.parent) as tmp_name:
-        verify = Path(tmp_name) / "verify.fat"
-        verify.write_bytes(out_bundle[FAT_OFFSET:])
-        with PyFatFS(str(verify), read_only=True) as volume:
-            check_marker(volume.readbytes(MEMBER))
+    require(out_bundle == patched, "Repacked bundle differs from the verified edit")
     output.write_bytes(result)
     report = {
         "source": str(source.resolve()),
@@ -115,9 +129,7 @@ def build(source: Path, output: Path, avbtool: Path, report_path: Path | None) -
         "output_sha256": sha256(result),
         "bundle_sha256_before": before_bundle,
         "bundle_sha256_after": sha256(out_bundle),
-        "adt_member": MEMBER,
-        "adt_sha256": adt_digest,
-        "property": "/filesystems/DoNotUseSEP=1",
+        **details,
     }
     if report_path:
         require(not report_path.exists(), "Report must be a new file")

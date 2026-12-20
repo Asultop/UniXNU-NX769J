@@ -61,6 +61,45 @@ void allHalfCodes() {
             "aligned even-width statistics are wrong");
 }
 
+void realPanel();
+
+void encodedCurveProof() {
+    std::array<uint8_t, 32768> encoded{};
+    unsigned thresholds = 0;
+    uint8_t expected = 0;
+    for (uint32_t bits = 0; bits < encoded.size(); ++bits) {
+        if (bits < 0x7c00) {
+            while (thresholds < 255 && bits >= Nx769jHalfCopy::kEncodedThresholds[thresholds]) {
+                ++thresholds;
+                ++expected;
+            }
+            encoded[bits] = expected;
+        } else {
+            encoded[bits] = bits == 0x7c00 ? 255 : 0;
+        }
+    }
+    require(Nx769jHalfCopy::encodedTable(encoded.data()),
+            "the exact encoded threshold curve was rejected");
+    const auto saved = table;
+    table = encoded;
+    allHalfCodes();
+    realPanel();
+    const uint64_t rgba[] = {0x3c00000000003c00ull, 0x3c003c0000000000ull, 0x3c0000003c000000ull};
+    alignas(8) uint8_t rows[52]{};
+    std::memcpy(rows + 1, rgba, 24);
+    std::memcpy(rows + 27, rgba, 24);
+    alignas(8) uint32_t dst[9]{};
+    require(convert(dst+1, 28, 16, rows+1, 50, 26, 3, 2, encoded.data()), "unaligned RGhA");
+    for (unsigned j : {1u,5u})
+        require(dst[j]==0xffff0000 && dst[j+1]==0xff0000ff && dst[j+2]==0xff00ff00,
+                "RGhA channels must become opaque BGRA");
+    require(!dst[0] && !dst[4] && !dst[8], "BGRA padding");
+    table = saved;
+    encoded[0x3800] ^= 1;
+    require(!Nx769jHalfCopy::encodedTable(encoded.data()),
+            "a mutated encoded curve was accepted");
+}
+
 void opaqueBlackPairs() {
     constexpr uint32_t width = 1116, height = 64;
     constexpr uint64_t sourceStride = width * 8, destinationStride = width * 4;
@@ -216,6 +255,7 @@ void rejectedRanges() {
 int main() {
     for (uint32_t bits = 0; bits < table.size(); ++bits) table[bits] = uint8_t((bits * 37u + 11u) & 0xffu);
     allHalfCodes();
+    encodedCurveProof();
     independentSigns();
     opaqueBlackPairs();
     opaqueWhiteQuads();

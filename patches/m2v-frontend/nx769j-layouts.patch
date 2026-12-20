@@ -1,0 +1,512 @@
+--- a/AdrenoMetal-a4f768f6/bridge/NativeMetalLibrary.rs
++++ b/AdrenoMetal-a4f768f6/bridge/NativeMetalLibrary.rs
+@@ -46,6 +46,8 @@
+ #[derive(Clone)]
+ pub struct Function {
+     descriptor: FunctionDescriptor,
++    // Scope by specialized function. Changing library or constants creates a new cache.
++    pub(crate) layouts: std::sync::Arc<crate::objects::NxLayouts<u32>>,
+     linked_name: Option<String>,
+     properties: OnceLock<Result<FunctionProperties, Error>>,
+     constants: OnceLock<Result<Box<[(String, FunctionConstant)]>, Error>>,
+@@ -55,6 +57,7 @@
+     fn new(function: metal2vulkan::library::Function) -> Self {
+         Self {
+             descriptor: FunctionDescriptor::new(function),
++            layouts: Default::default(),
+             linked_name: None,
+             properties: OnceLock::new(),
+             constants: OnceLock::new(),
+--- a/AdrenoMetal-a4f768f6/bridge/NativeMetalObjects.rs
++++ b/AdrenoMetal-a4f768f6/bridge/NativeMetalObjects.rs
+@@ -1932,7 +1932,7 @@
+
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_compute_pipeline_max_threads(pipeline: *const NmbComputePipeline) -> u64 {
+-    guard(0, || Ok(get(pipeline)?.0.max_total_threads_per_threadgroup() as u64))
++    guard(0, || Ok(get(pipeline)?.0.reported_max_threads() as u64))
+ }
+
+ #[unsafe(no_mangle)]
+@@ -4396,3 +4396,177 @@
+ pub extern "C" fn nmb_sampler_gpu_resource_id(sampler: *const NmbSampler) -> u64 {
+     guard(0, || Ok(get(sampler)?.0.gpu_resource_id().to_bits()))
+ }
++
++use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType};
++
++type NxLayout = Arc<ArgumentBufferLayout>;
++
++// Keep a hot last-used entry and a bounded table per key domain. Never hold
++// the table lock through an AIR decode. Only immutable layouts cross encoders.
++type NxEntries<K> = (Option<(K, NxLayout)>, std::collections::HashMap<K, NxLayout>);
++pub(crate) struct NxLayouts<K>(Mutex<NxEntries<K>>);
++
++impl<K> Default for NxLayouts<K> {
++    fn default() -> Self { Self(Mutex::new((None, std::collections::HashMap::new()))) }
++}
++
++impl<K: Eq + std::hash::Hash + Clone> NxLayouts<K> {
++    fn find(&self, key: K, make: impl FnOnce() -> Result<ArgumentBufferLayout, String>) -> Result<NxLayout, String> {
++        {
++            let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some((id, value)) = &entries.0 {
++                if id == &key { return Ok(value.clone()); }
++            }
++            if let Some(value) = entries.1.get(&key).cloned() {
++                entries.0 = Some((key, value.clone()));
++                return Ok(value);
++            }
++        }
++        let value = Arc::new(make()?);
++        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        if entries.1.len() >= 64 { entries.1.clear(); }
++        let value = entries.1.entry(key.clone()).or_insert(value).clone();
++        entries.0 = Some((key, value.clone()));
++        Ok(value)
++    }
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn nx_layout_for_function(function: *const NmbFunction, index: u64) -> *mut NxLayout {
++    guard(std::ptr::null_mut(), || {
++        let function = &get(function)?.0;
++        let index = u32::try_from(index).map_err(e("argument index"))?;
++        function.layouts.find(index, || {
++            let d = function.function_descriptor();
++            d.function.argument_buffer_layout(index, &d.constants, &metal2vulkan::Budget::standard())
++                .map_err(e("function argument layout"))
++        }).map(boxed)
++    })
++}
++
++// The frontend supplies six 64-bit Metal descriptor fields per record.
++#[unsafe(no_mangle)]
++extern "C" fn nx_layout_for_descriptors(input: *const [u64; 6], count: usize) -> *mut NxLayout {
++    guard(std::ptr::null_mut(), || {
++        if input.is_null() || count == 0 || count > 4096 { return Err("argument descriptor count".into()); }
++        // SAFETY: the frontend owns an array of count records for this call.
++        let input = unsafe { std::slice::from_raw_parts(input, count) };
++        let mut descs = Vec::with_capacity(count);
++        for &[kind, idx, length, access, texture, align] in input {
++            let mut d = ArgumentDescriptor::new(raw(kind, "argument type")?, u32::try_from(idx).map_err(e("argument id"))?);
++            d.array_length = u32::try_from(length).map_err(e("argument length"))?;
++            d.access = raw(access, "argument access")?;
++            if d.data_type == DataType::Texture { d.texture_type = raw(texture, "texture type")?; }
++            d.constant_block_alignment = u32::try_from(align).map_err(e("argument alignment"))?;
++            descs.push(d);
++        }
++        static TABLE: std::sync::OnceLock<NxLayouts<Vec<ArgumentDescriptor>>> = std::sync::OnceLock::new();
++        TABLE.get_or_init(Default::default).find(descs.clone(), || {
++            ArgumentBufferLayout::from_descriptors(&descs).map_err(e("argument descriptors"))
++        }).map(boxed)
++    })
++}
++
++fn nx_slot(layout: &ArgumentBufferLayout, index: u32) -> Option<(u64, ArgumentType, Option<NxLayout>)> {
++    layout.members.iter().rev().find_map(|m| {
++        let rel = index.checked_sub(m.id)?;
++        let per = m.ids_per_element.max(1);
++        let element = rel / per;
++        if element >= m.count { return None; }
++        let offset = m.offset.checked_add(m.stride.checked_mul(u64::from(element))?)?;
++        if offset.checked_add(m.size)? > layout.encoded_length { return None; }
++        if m.ty == ArgumentType::Struct {
++            let (child, ty, nested) = nx_slot(m.layout.as_ref()?, rel % per)?;
++            return Some((offset.checked_add(child)?, ty, nested));
++        }
++        Some((offset, m.ty, m.layout.clone()))
++    })
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn nx_layout_nested(layout: *const NxLayout, index: u64) -> *mut NxLayout {
++    guard(std::ptr::null_mut(), || {
++        let index = u32::try_from(index).map_err(e("nested index"))?;
++        match nx_slot(get(layout)?, index) {
++            Some((_, ArgumentType::Buffer, Some(child))) => Ok(boxed(child)),
++            _ => Err("no nested argument buffer".into()),
++        }
++    })
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn nx_layout_offset(layout: *const NxLayout, index: u64, kind: u32) -> u64 {
++    guard(u64::MAX, || {
++        let index = u32::try_from(index).map_err(e("argument index"))?;
++        let required = match kind {
++            1 => ArgumentType::Buffer, 2 => ArgumentType::Texture, 3 => ArgumentType::Sampler,
++            4 => ArgumentType::Constant, _ => return Err("unknown argument kind".into()),
++        };
++        let layout = get(layout)?;
++        match nx_slot(layout, index) {
++            Some((offset, ty, _)) if ty == required && offset.checked_add(if kind == 4 { 1 } else { 8 })
++                .is_some_and(|end| end <= layout.encoded_length) => Ok(offset),
++            _ => Err("argument index or type mismatch".into()),
++        }
++    })
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn nx_layout_length(layout: *const NxLayout) -> u64 {
++    guard(0, || Ok(get(layout)?.encoded_length))
++}
++#[unsafe(no_mangle)]
++extern "C" fn nx_layout_alignment(layout: *const NxLayout) -> u64 {
++    guard(0, || Ok(get(layout)?.alignment))
++}
++#[unsafe(no_mangle)]
++extern "C" fn nx_layout_release(layout: *mut NxLayout) { release(layout) }
++
++#[cfg(test)]
++mod nx_layout_tests {
++    use super::*;
++
++    fn descriptor(ty: DataType, index: u32) -> ArgumentDescriptor {
++        ArgumentDescriptor::new(ty, index)
++    }
++
++    #[test]
++    fn array_offsets_and_types_are_checked() {
++        let mut textures = descriptor(DataType::Texture, 3);
++        textures.array_length = 2;
++        let layout = Arc::new(ArgumentBufferLayout::from_descriptors(&[textures,
++            descriptor(DataType::Sampler, 5), descriptor(DataType::Pointer, 6)]).unwrap());
++        assert_eq!(nx_layout_offset(&layout, 3, 2), 0);
++        assert_eq!(nx_layout_offset(&layout, 4, 2), 8);
++        assert_eq!(nx_layout_offset(&layout, 5, 3), 16);
++        assert_eq!(nx_layout_offset(&layout, 6, 1), 24);
++        assert_eq!(nx_layout_offset(&layout, 6, 4), u64::MAX);
++        assert_eq!(nx_layout_offset(&layout, u64::MAX, 2), u64::MAX);
++        assert!(nx_layout_nested(&layout, 6).is_null());
++    }
++
++    #[test]
++    fn nested_layout_keeps_a_live_reference() {
++        let child = Arc::new(ArgumentBufferLayout::from_descriptors(&[descriptor(DataType::Sampler, 8)]).unwrap());
++        let mut layout = ArgumentBufferLayout::from_descriptors(&[descriptor(DataType::Pointer, 2)]).unwrap();
++        layout.members[0].layout = Some(child);
++        let nested = nx_layout_nested(&Arc::new(layout), 2);
++        assert!(!nested.is_null());
++        assert_eq!(nx_layout_offset(nested, 8, 3), 0);
++        nx_layout_release(nested);
++    }
++
++    #[test]
++    fn hot_and_table_cache_survive_eviction() {
++        let cache = NxLayouts::default();
++        let make = || ArgumentBufferLayout::from_descriptors(&[descriptor(DataType::UInt, 3)])
++            .map_err(e("test"));
++        let first = cache.find(1, make).unwrap();
++        assert!(Arc::ptr_eq(&first, &cache.find(1, || panic!()).unwrap()));
++        cache.find(2, make).unwrap();
++        assert!(Arc::ptr_eq(&first, &cache.find(1, || panic!()).unwrap()));
++        for i in 3..70 { cache.find(i, make).unwrap(); }
++        assert_eq!(nx_layout_offset(&first, 3, 4), 0);
++        assert!(!Arc::ptr_eq(&first, &cache.find(1, make).unwrap()));
++    }
++}
+--- a/AdrenoMetal-a4f768f6/bridge/NativeMetalPipelines.rs
++++ b/AdrenoMetal-a4f768f6/bridge/NativeMetalPipelines.rs
+@@ -55,7 +55,9 @@
+         .map_err(|e| refused.unwrap_or_else(|| format!("compute pipeline: {e:?}")))?;
+     raw.finish_pipeline()
+         .map_err(|e| format!("compute pipeline finish: {e:?}"))?;
++    let reported_max_threads = nx_reported_threads(&raw);
+     Ok(ComputePipelineState {
++        reported_max_threads,
+         raw,
+         ownership: crate::ownership::Ownership::new(held.iter().map(|r| r.owner()).collect()),
+     })
+@@ -82,6 +84,7 @@
+
+ #[derive(Clone)]
+ pub struct ComputePipelineState {
++    reported_max_threads: u32,
+     raw: rt::ComputePipelineState,
+     pub(crate) ownership: std::sync::Arc<crate::ownership::Ownership>,
+ }
+@@ -102,3 +105,40 @@
+         &self.raw
+     }
+ }
++
++impl ComputePipelineState {
++    pub fn reported_max_threads(&self) -> u32 {
++        self.reported_max_threads
++    }
++}
++
++// Use one dispatch_variant probe at state creation. Preserve the true maximum
++// for kernels without barriers, fixed shapes, or unsupported workgroup layouts.
++// The limit is advisory for client tuning. Never resize an encoded dispatch.
++fn nx_thread_limit(
++    max: u32, required: [u32; 3], barrier: bool, supported: impl FnOnce(u32) -> bool,
++) -> u32 {
++    if max > 256 && required == [0; 3] && barrier && supported(256) { 256 } else { max }
++}
++
++fn nx_reported_threads(raw: &rt::ComputePipelineState) -> u32 {
++    nx_thread_limit(
++        raw.max_total_threads_per_threadgroup(), raw.required_threads_per_threadgroup(),
++        raw.nx_workgroup_barrier(),
++        |threads| raw.dispatch_variant(rt::Dispatch::Threadgroups([1; 3]), [threads, 1, 1],
++                                       &[], [1; 2]).is_some(),
++    )
++}
++
++#[cfg(test)]
++mod nx_cap_tests {
++    use super::nx_thread_limit;
++    #[test]
++    fn fixed_or_unsupported_shapes_are_preserved() {
++        assert_eq!(nx_thread_limit(1024, [0; 3], true, |n| n == 256), 256);
++        assert_eq!(nx_thread_limit(1024, [0; 3], true, |_| false), 1024);
++        assert_eq!(nx_thread_limit(1024, [32, 16, 1], true, |_| panic!()), 1024);
++        assert_eq!(nx_thread_limit(1024, [0; 3], false, |_| panic!()), 1024);
++        assert_eq!(nx_thread_limit(128, [0; 3], true, |_| panic!()), 128);
++    }
++}
+--- a/AdrenoMetal-a4f768f6/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal-a4f768f6/NativeBridgeMetalFrontend.mm
+@@ -2416,18 +2416,26 @@
+ - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
+                                     error:(NSError **)error;
+ @end
+-// NX769J uses the runtime's Tier 2 GPU addresses and resource IDs. Descriptor
+-// offsets are packed in declaration order. Reflected fields keep their AIR offsets.
+-struct NXArgumentSlot { NSUInteger offset; MTLDataType type; };
++// The layout lives in the translator. Keep one Arc handle per encoder.
++struct NXLayout;
++extern "C" {
++ NXLayout *nx_layout_for_function(const NmbFunction *, uint64_t);
++ NXLayout *nx_layout_for_descriptors(const uint64_t (*)[6], size_t);
++ NXLayout *nx_layout_nested(const NXLayout *, uint64_t);
++ uint64_t nx_layout_offset(const NXLayout *, uint64_t, uint32_t);
++ uint64_t nx_layout_length(const NXLayout *);
++ uint64_t nx_layout_alignment(const NXLayout *);
++ void nx_layout_release(NXLayout *);
++}
+ @interface NBArgumentEncoder : NBObject {
+- std::unordered_map<NSUInteger,NXArgumentSlot> slots;
++ NXLayout *layout;
+  id<MTLBuffer> target;
+  NSUInteger start;
+ }
+ @property(nonatomic) NSUInteger encodedLength;
+ @property(nonatomic) NSUInteger alignment;
+ + (instancetype)fromDescriptors:(NSArray<MTLArgumentDescriptor *> *)descriptors;
+-+ (instancetype)fromBinding:(MTLArgument *)binding;
+++ (instancetype)takeLayout:(NXLayout *)value;
+ @end
+ @interface NBFunction : NBObject
+ @property(nonatomic) NmbFunction *handle;
+@@ -2483,12 +2491,7 @@
+ }
+ @implementation NBFunction
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index {
+- for(id binding in [(id)self arguments]) {
+-  if([binding respondsToSelector:@selector(index)] && [binding respondsToSelector:@selector(bufferStructType)] &&
+-     [(MTLArgument *)binding index]==index && [(MTLArgument *)binding type]==MTLArgumentTypeBuffer)
+-   return (id<MTLArgumentEncoder>)[NBArgumentEncoder fromBinding:binding];
+- }
+- return nil;
++ return (id<MTLArgumentEncoder>)[NBArgumentEncoder takeLayout:nx_layout_for_function(_handle,index)];
+ }
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)index reflection:(MTLAutoreleasedArgument *)reflection {
+  if(reflection)*reflection=nil;
+@@ -2980,52 +2983,27 @@
+  return cachedFn;
+ }
+ @implementation NBArgumentEncoder
+-static NSUInteger nxSlotSize(MTLDataType type) {
+- switch(type) {
+-  case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler: return 8;
+-  case MTLDataTypeUInt: case MTLDataTypeInt: case MTLDataTypeFloat: return 4;
+-  case MTLDataTypeUInt2: case MTLDataTypeInt2: case MTLDataTypeFloat2: return 8;
+-  case MTLDataTypeUInt3: case MTLDataTypeInt3: case MTLDataTypeFloat3:
+-  case MTLDataTypeUInt4: case MTLDataTypeInt4: case MTLDataTypeFloat4: return 16;
+-  case MTLDataTypeHalf: case MTLDataTypeShort: case MTLDataTypeUShort: return 2;
+-  case MTLDataTypeBool: case MTLDataTypeChar: case MTLDataTypeUChar: return 1;
+-  default: return 0;
+- }
+-}
+-- (BOOL)addType:(MTLDataType)t index:(NSUInteger)i offset:(NSUInteger)o count:(NSUInteger)n stride:(NSUInteger)stride {
+- const NSUInteger bytes=nxSlotSize(t), limit=1u<<24;
+- if(!bytes || !n || n>65536 || i>65536-n || slots.size()>65536-n ||
+-    stride<bytes || o>limit || stride>(limit-o)/n)return NO;
+- for(NSUInteger x=0;x<n;x++)if(!slots.emplace(i+x,NXArgumentSlot{o+x*stride,t}).second)return NO;
+- self.encodedLength=std::max(self.encodedLength,o+n*stride);
+- return YES;
++- (void)dealloc {nx_layout_release(layout);}
+++ (instancetype)takeLayout:(NXLayout *)value {
++ if(!value)return nil;
++ NBArgumentEncoder *e=[self new];
++ if(!e){nx_layout_release(value);return nil;}
++ e->layout=value;
++ e.encodedLength=nx_layout_length(value);
++ e.alignment=nx_layout_alignment(value);
++ if(!e.encodedLength || !e.alignment)return nil;
++ return e;
+ }
+ + (instancetype)fromDescriptors:(NSArray<MTLArgumentDescriptor *> *)descriptors {
+- if(!descriptors.count)return nil;
+- NBArgumentEncoder *e=[self new]; e.alignment=8;
++ if(!descriptors.count || descriptors.count>4096)return nil;
++ std::vector<std::array<uint64_t,6>> data;
++ data.reserve(descriptors.count);
+  for(MTLArgumentDescriptor *d in descriptors) {
+-  NSUInteger bytes=nxSlotSize(d.dataType), align=std::max(bytes,d.constantBlockAlignment);
+-  if(!bytes || align>4096 || (align&(align-1)))return nil;
+-  e.alignment=std::max(e.alignment,align);
+-  NSUInteger offset=(e.encodedLength+align-1)&~(align-1);
+-  if(![e addType:d.dataType index:d.index offset:offset count:d.arrayLength?:1 stride:bytes])return nil;
+- }
+- e.encodedLength=(e.encodedLength+e.alignment-1)&~(e.alignment-1);
+- return e;
+-}
+-+ (instancetype)fromBinding:(MTLArgument *)binding {
+- NSArray *members=binding.bufferStructType.members;
+- if(!members.count || !binding.bufferDataSize)return nil;
+- NBArgumentEncoder *e=[self new];e.alignment=binding.bufferAlignment?:8;
+- for(MTLStructMember *m in members) {
+-  MTLArrayType *a=m.dataType==MTLDataTypeArray?m.arrayType:nil;
+-  MTLDataType t=a?a.elementType:m.dataType;
+-  if((a && a.argumentIndexStride!=1) || ![e addType:t index:m.argumentIndex offset:m.offset
+-       count:a?a.arrayLength:1 stride:a?a.stride:nxSlotSize(t)])return nil;
+- }
+- if(e.encodedLength>binding.bufferDataSize)return nil;
+- e.encodedLength=binding.bufferDataSize;
+- return e;
++  data.push_back({(uint64_t)d.dataType,d.index,d.arrayLength,(uint64_t)d.access,
++                  (uint64_t)d.textureType,d.constantBlockAlignment});
++ }
++ static_assert(sizeof(data[0])==6*sizeof(uint64_t));
++ return [self takeLayout:nx_layout_for_descriptors(reinterpret_cast<const uint64_t (*)[6]>(data.data()),data.size())];
+ }
+ - (void)setArgumentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o {
+  target=nil;
+@@ -3039,9 +3017,11 @@
+  [self setArgumentBuffer:b offset:o+i*self.encodedLength];
+ }
+ - (void)write:(uint64_t)value type:(MTLDataType)t index:(NSUInteger)i {
+- auto it=slots.find(i);
+- if(!target || it==slots.end() || it->second.type!=t)return;
+- if(void *p=target.contents)memcpy((char *)p+start+it->second.offset,&value,sizeof(value));
++ if(!target)return;
++ uint32_t kind=t==MTLDataTypePointer?1:t==MTLDataTypeTexture?2:t==MTLDataTypeSampler?3:0;
++ uint64_t offset=nx_layout_offset(layout,i,kind);
++ if(offset==UINT64_MAX)return;
++ if(void *p=target.contents)memcpy((char *)p+start+offset,&value,sizeof(value));
+ }
+ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+  if(b && (![(id)b isKindOfClass:[NBBuffer class]] || o>b.length || !b.gpuAddress || b.gpuAddress>UINT64_MAX-o))return;
+@@ -3068,16 +3048,14 @@
+  for(NSUInteger i=0;i<range.length;++i)[self setSamplerState:samplers[i] atIndex:range.location+i];
+ }
+ - (void *)constantDataAtIndex:(NSUInteger)index {
+- auto it=slots.find(index);
+- if(!target || it==slots.end())return nullptr;
+- const MTLDataType t=it->second.type;
+- if(t==MTLDataTypePointer || t==MTLDataTypeTexture || t==MTLDataTypeSampler)return nullptr;
++ if(!target)return nullptr;
++ uint64_t offset=nx_layout_offset(layout,index,4);
++ if(offset==UINT64_MAX)return nullptr;
+  void *p=target.contents;
+- return p?(char *)p+start+it->second.offset:nullptr;
++ return p?(char *)p+start+offset:nullptr;
+ }
+ - (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
+- // Nested pointer layouts need their own reflection, never infer them.
+- (void)index; return nil;
++ return (id<MTLArgumentEncoder>)[NBArgumentEncoder takeLayout:nx_layout_nested(layout,index)];
+ }
+ @end
+ @interface NBDepthStencil : NBObject
+--- a/build/g1-RedwoodMetalPlugin.mm
++++ b/build/g1-RedwoodMetalPlugin.mm
+@@ -384,7 +384,6 @@
+     setenv("METAL2VULKAN_COMPILE_ON_ASKING_THREAD", "1", 0);
+     // M5.0 / M6.2..M6.5 + G1/M3 adaptive tiering (32 MiB render-server / 16 MiB 3D games / 4 MiB daemons).
+     configureM50RuntimeEnv(isRenderServer, isGameApp);
+-    setenv("METAL2VULKAN_LENIENT_ATTACHMENT_USAGE", "1", 1);
+     if (isRenderServer) {
+         setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+         setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+@@ -539,6 +538,19 @@
+ - (id)initWithAcceleratorPort:(unsigned)port {
+     self = [super init];
+     if (!self || !port || !redwood::listedClient()) return nil;
++    if (nativeIsRenderServer()) {
++        // Register process-local defaults before the first plugin environment
++        // override. Never mutate preferences in another process or on disk.
++        static std::once_flag defaults;
++        std::call_once(defaults, [] {
++            [[NSUserDefaults standardUserDefaults] registerDefaults:@{
++                @"CAEnableDeepFramebuffer": @NO,
++                @"CAEnableFramebufferCompression": @NO,
++                @"CAEnableIOSurfaceCompression": @NO,
++            }];
++            redwood::consoleLog("nx769j-m2v: backboardd SDR defaults registered\n");
++        });
++    }
+     {
+         static char chosen[128];
+         const char *flags = "nocb";
+--- a/metal2vulkan-87a869f7/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/metal2vulkan-87a869f7/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -2134,6 +2134,12 @@
+         Some((variant, kernel.is_made(variant.key())))
+     }
+
++    /// True only for an explicit workgroup control barrier in the compiled
++    /// SPIR-V. The whole kernel is queried once when the Metal state is built.
++    pub fn nx_workgroup_barrier(&self) -> bool {
++        nx_has_workgroup_barrier(self.inner.compiled.whole.code.words())
++    }
++
+     /// `maxTotalThreadsPerThreadgroup`: the translator's answer for the device, which is Metal's
+     /// limit or less where the device holds fewer threads in a workgroup; for a descriptor with
+     /// `requiredThreadsPerThreadgroup`, that size's threads, as Metal answers. A dispatch of
+@@ -2733,3 +2739,41 @@
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++
++// Detect OpControlBarrier (224) with execution scope Workgroup (constant 2).
++// Skip the five-word module header and operands, including embedded debug text.
++fn nx_has_workgroup_barrier(words: &[u32]) -> bool {
++    if words.len() < 5 || words[0] != 0x07230203 { return false; }
++    let mut scopes = Vec::new();
++    let mut body = &words[5..];
++    while let Some(&header) = body.first() {
++        let count = (header >> 16) as usize;
++        if count == 0 || count > body.len() { return false; }
++        match (header & 0xffff, count) {
++            (43, 4) if body[3] == 2 => scopes.push(body[2]),
++            (224, 4) if scopes.contains(&body[1]) => return true,
++            _ => {}
++        }
++        body = &body[count..];
++    }
++    false
++}
++
++#[cfg(test)]
++mod nx_barrier_tests {
++    use super::nx_has_workgroup_barrier;
++
++    #[test]
++    fn scope_and_word_count_are_checked() {
++        let mut words = [0x07230203,0,0,0,0, 4<<16|43,1,5,2, 4<<16|224,5,2,3];
++        assert!(nx_has_workgroup_barrier(&words));
++        words[8] = 3;
++        assert!(!nx_has_workgroup_barrier(&words));
++        words[8] = 2;
++        words[10] = 9;
++        assert!(!nx_has_workgroup_barrier(&words));
++        words[9] = 0;
++        assert!(!nx_has_workgroup_barrier(&words));
++        assert!(!nx_has_workgroup_barrier(&words[..4]));
++    }
++}

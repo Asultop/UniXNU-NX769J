@@ -13,6 +13,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 namespace dpu = nx769j_dpu;
 
@@ -37,7 +38,7 @@ constexpr uint32_t kLine = 1200u;
 // Counters unmodified from the offset the layout names.
 constexpr uint32_t kMarker = 0xa5a5a5a5u;
 
-constexpr unsigned kRegisters = 24;
+constexpr unsigned kRegisters = 32;
 constexpr unsigned kVerdicts = unsigned(dpu::Verdict::FrameStuck) + 1u;
 
 bool gSeen[kVerdicts];
@@ -141,13 +142,13 @@ Model state(const dpu::Layout &layout, const dpu::Panel &panel)
 // The settle callback is the only thing that advances the frame counter, which is
 // what a real wait would do on hardware.
 dpu::Verdict run(const dpu::Layout &layout, const dpu::Panel &panel, Model &model, uint32_t delta,
-                 dpu::Counters &counters)
+                 dpu::Counters &counters, bool detectPair = false)
 {
     const uint64_t frame = interface(layout, panel.firstIntf, layout.intfFrameOff);
     auto settle = [&](uint32_t) {
         if (delta) model.patch(frame, model.get(frame) + delta);
     };
-    return dpu::qualify(model, settle, layout, panel, kWindowNs, counters);
+    return dpu::qualify(model, settle, layout, panel, kWindowNs, counters, detectPair);
 }
 
 void line(const char *label, dpu::Verdict verdict, const dpu::Counters &counters)
@@ -191,9 +192,11 @@ int main()
     assert(dpu::milliHz(3, 50000000u) == 60000u && dpu::milliHz(0, 50000000u) == 0u);
     assert(dpu::milliHz(1, 0) == 0u);
     assert(sm8650_mdss_ahb_live(1u));
-    assert(sm8650_mdss_ahb_live(1u | (1u << 31) | (1u << 2)));
+    assert(sm8650_mdss_ahb_live(1u | (1u << 31) | (1u << 1)));
+    assert(sm8650_mdss_ahb_live(0x80000003u));
     assert(!sm8650_mdss_ahb_live(0u));
     assert(!sm8650_mdss_ahb_live(1u << 31));
+    assert(!sm8650_mdss_ahb_live(1u | (1u << 31)));
     assert(sm8650_mdss_core_live(1u << 16));
     assert(!sm8650_mdss_core_live(1u << 15));
     assert(!sm8650_mdss_core_live((1u << 15) | (1u << 16)));
@@ -215,6 +218,119 @@ int main()
         assert(counters.frame[0] == kFrame0 && counters.frame[1] == kFrame0 + kFrameDelta);
         assert(counters.frames == kFrameDelta && counters.milliHz == 60000 && counters.windowNs == kWindowNs);
         line("matching", dpu::Verdict::Ok, counters);
+    }
+
+    // The boot probe starts with a single-link descriptor and discovers
+    // the actual VIG count after the power and CTL checks.
+    {
+        dpu::Panel split = panel;
+        split.pipes = 2;
+        dpu::Counters counters;
+        Model model = state(layout, panel);
+        assert(run(layout, panel, model, 3, counters, true) == dpu::Verdict::Ok);
+        assert(counters.pipeMask == 1 && model.missing == 0);
+        model = state(layout, split);
+        model.patch(layout.gccBase + layout.gccDispAhbOff, 0x80000003u);
+        model.patch(layout.dispCcBase + layout.mdssGdscrOff, 0x04070000u);
+        assert(run(layout, panel, model, 6, counters, true) == dpu::Verdict::Ok);
+        assert(model.reads == 31 && model.missing == 0 && counters.milliHz == 120000);
+        assert(counters.ctlFetch == 0x30000 && counters.ctlFetch2 == 0x30000 && counters.pipeMask == 3);
+        assert(counters.vigSz == 0x09b0022eu && counters.vig1Sz == counters.vigSz);
+        assert(counters.vigSxy == 0 && counters.vig1Sxy == 558);
+        assert(counters.vigAdr == 0xe3940000 && counters.vig1Adr == counters.vigAdr);
+        assert(counters.vigStr == 4464 && counters.vig1Str == counters.vigStr);
+        line("dual VIG 558+558", dpu::Verdict::Ok, counters);
+
+        struct Change { uint32_t offset, value; dpu::Verdict verdict; };
+        const Change changes[] = {
+            {layout.vigSzOff, want.vigSz, dpu::Verdict::VigGeometry},
+            {layout.vigSxyOff, 123u, dpu::Verdict::VigOrigin},
+            {layout.vigAdrOff, 0xe3940000u + 558u * 4u, dpu::Verdict::VigBase},
+            {layout.vigStrOff, 4480u, dpu::Verdict::VigStride},
+            {layout.vigFmtOff, 0, dpu::Verdict::VigFormat},
+            {layout.vigPatOff, 0, dpu::Verdict::VigFormat},
+        };
+        for (unsigned pipe = 0; pipe < 2; ++pipe) {
+            for (const Change &change : changes) {
+                model = state(layout, split);
+                model.patch(block(layout, layout.vig, layout.vigStride, pipe, change.offset), change.value);
+                assert(run(layout, panel, model, 6, counters, true) == change.verdict);
+                assert(counters.pipeMask == 0 && counters.vig1Sz && model.missing == 0);
+            }
+        }
+        line("slice format mismatch", dpu::Verdict::VigFormat, counters);
+        const uint64_t frame = interface(layout, 0, layout.intfFrameOff);
+        const uint64_t fetch = block(layout, layout.ctl, layout.ctlStride, 0, layout.ctlFetchOff);
+        model = state(layout, split);
+        auto changePipes = [&](uint32_t) {
+            model.patch(frame, kFrame0 + 3);
+            model.patch(fetch, 0x10000);
+        };
+        assert(dpu::qualify(model, changePipes, layout, panel, kWindowNs, counters, true) ==
+               dpu::Verdict::CtlFetchPipes);
+        assert(counters.pipeMask == 0);
+        model = state(layout, split);
+        assert(run(layout, panel, model, UINT32_MAX, counters, true) == dpu::Verdict::FrameStuck);
+        assert(!counters.pipeMask);
+        model.patch(frame, UINT32_MAX - 1);
+        assert(run(layout, panel, model, 3, counters, true) == dpu::Verdict::Ok);
+        assert(counters.frames == 3 && counters.pipeMask == 3);
+        model.patch(fetch, 0x20000);
+        assert(run(layout, panel, model, 3, counters, true) == dpu::Verdict::CtlFetchPipes);
+        assert(!counters.pipeMask);
+    }
+
+    // R44b reported the two VIG slices, DSC and DSI control below.
+    // The TE words and frame advances are simulated fixtures.
+    {
+        dpu::Panel split = panel;
+        split.pipes = 2;
+        Model command = state(layout, split);
+        const auto intf = [&](uint32_t offset) { return interface(layout, 0, offset); };
+        command.patch(block(layout, layout.ctl, layout.ctlStride, 0, layout.ctlDscOff), 3);
+        command.patch(layout.dsiBase + layout.dsiCtrlOff, 0x1f5);
+        for (unsigned i = 0; i < 2; ++i) {
+            command.patch(block(layout, layout.vig, layout.vigStride, i, layout.vigFmtOff), 0x237ff);
+            command.patch(block(layout, layout.vig, layout.vigStride, i, layout.vigPatOff), 0x3020001);
+        }
+        command.patch(intf(layout.intfEnableOff), 0);
+        command.patch(intf(layout.intfTotalOff), UINT32_MAX);
+        command.patch(intf(layout.intfLineOff), UINT32_MAX);
+        command.set(intf(0x284), 9);
+        command.set(intf(0x288), 0x180064);
+        command.set(intf(0x2b4), 0x80000001);
+        command.set(intf(0xa4), 200);
+        command.set(intf(0x2b0), 0xffff);
+        dpu::Counters counters;
+        Model model = command;
+        auto advance = [&](uint32_t) { model.patch(intf(0xa4), 203); };
+        auto check = [&]() {
+            return dpu::qualify(model, advance, layout, panel, kWindowNs, counters, true);
+        };
+        assert(check() == dpu::Verdict::Ok);
+        assert(counters.commandMode && counters.pipeMask == 3 && counters.frames == 3);
+        assert(counters.intfFrame[0] == counters.intfFrame[1] && !model.missing);
+        line("R44b command TE", dpu::Verdict::Ok, counters);
+        model = command;
+        assert(run(layout, panel, model, 3, counters, true) == dpu::Verdict::FrameStuck);
+        assert(!counters.pipeMask);
+        for (unsigned offset : {0x284u, 0x288u, 0x2b4u}) {
+            model = command;
+            model.patch(intf(offset), 0);
+            assert(check() == dpu::Verdict::TearSync && !counters.pipeMask);
+        }
+        model = command;
+        auto change = [&](uint32_t ns) {
+            advance(ns);
+            model.patch(intf(0x2b4), 0x80000002);
+        };
+        assert(dpu::qualify(model, change, layout, panel, kWindowNs, counters, true) ==
+               dpu::Verdict::TearSync);
+        assert(!counters.pipeMask);
+        line("TE changed", dpu::Verdict::TearSync, counters);
+        model = command;
+        model.patch(layout.dsiBase + layout.dsiCtrlOff, 0x5);
+        assert(check() == dpu::Verdict::IntfDisabled && !counters.pipeMask);
     }
 
     // 2. The display AHB branch is off. PadDpuScanout.inc:896-903 refuses it
@@ -437,7 +553,7 @@ int main()
     // Every refusal verdict has a case above, so a new verdict cannot be added
     // without a demonstration here.
     for (unsigned i = 1; i < kVerdicts; ++i) assert(gSeen[i] && "uncovered verdict");
-    assert(gRefusals == 21u); // one run per refusal verdict, plus the late flush above
+    assert(gRefusals == 23u); // one logged run per refusal verdict, plus the late flush above
     std::printf("PASS NX769J DPU qualification accepts the matching state and refuses %u deviations, "
                 "one per verdict, with nothing written\n",
                 gRefusals);

@@ -44,7 +44,7 @@ struct IODeviceMemory {
 """,
             "IOKit/IOLib.h": "#pragma once\nstruct IOLock {};\nIOLock *IOLockAlloc();\nvoid IOLockFree(IOLock *);\nvoid IOLockLock(IOLock *);\nvoid IOLockUnlock(IOLock *);\nvoid IODelay(unsigned);\n",
             "kern/task.h": "#pragma once\nextern void *kernel_task;\n",
-            "pexpert/pexpert.h": "#pragma once\nbool PE_parse_boot_argn(const char *, void *, unsigned);\n",
+            "pexpert/pexpert.h": "#pragma once\nextern \"C\" int PE_parse_boot_argn(const char *, void *, unsigned);\n",
             "libkern/libkern.h": "#pragma once\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n",
         }
         root = Path(tmp) / "stubs"
@@ -55,6 +55,7 @@ struct IODeviceMemory {
         subprocess.run([
             compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-Dweak_import=weak",
             "-I", str(root), "-I", str(ROOT / "package/display"),
+            str(ROOT / "package/display/Nx769jScanoutMode.cpp"),
             str(ROOT / "package/display/Nx769jDpuSmmu.cpp"),
             str(ROOT / "package/tests/Nx769jDpuSmmu.cpp"), "-o", str(binary),
         ], check=True, timeout=120)
@@ -63,8 +64,44 @@ struct IODeviceMemory {
                      "unmap-timeout", "context-lost", "sync-timeout"):
             subprocess.run([str(binary), case], check=True, timeout=30)
 
+        # The upstream GopFramebuffer patch and the SMMU owner must return the
+        # same safe CPU mode when dpu-scanout is absent. Device R40 proved that
+        # anonymous DPU staging reaches 9008 before its first swap.
+        mode_source = Path(tmp) / "scanout-mode.cpp"
+        mode_source.write_text(r"""
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include "Nx769jScanoutMode.h"
+static const char *boot_arg;
+extern "C" int PE_parse_boot_argn(const char *key, void *out, unsigned size)
+{
+    assert(std::strcmp(key, "dpu-scanout") == 0 && size == sizeof(unsigned));
+    if (!boot_arg) return 0;
+    *static_cast<unsigned *>(out) = unsigned(std::strtoul(boot_arg, nullptr, 0));
+    return 1;
+}
+int main()
+{
+    boot_arg = nullptr; assert(nx769j_scanout_mode() == 0);
+    boot_arg = "0"; assert(nx769j_scanout_mode() == 0);
+    boot_arg = "1"; assert(nx769j_scanout_mode() == 1);
+    boot_arg = "2"; assert(nx769j_scanout_mode() == 2);
+    boot_arg = "3"; assert(nx769j_scanout_mode() == 3);
+}
+""", encoding="ascii")
+        mode_binary = Path(tmp) / "scanout-mode"
+        subprocess.run([
+            compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
+            "-I", str(root), "-I", str(ROOT / "package/display"),
+            str(mode_source), str(ROOT / "package/display/Nx769jScanoutMode.cpp"),
+            "-o", str(mode_binary),
+        ], check=True, timeout=120)
+        subprocess.run([str(mode_binary)], check=True, timeout=30)
+
     builder = (ROOT / "scripts/build-gop-legacy-display-27.py").read_text(encoding="utf-8")
     assert "Nx769jDpuSmmu.o" in builder
+    assert "Nx769jScanoutMode.o" in builder
     assert "nx769j_display_dpu_start" in (ROOT / "package/display/LegacyDisplayProbe.cpp").read_text(encoding="utf-8")
 
 

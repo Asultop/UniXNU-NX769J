@@ -264,8 +264,14 @@ def compile_c(src, dst, extra=(), recipe='osfmk/DEVELOPMENT/startup.o.json'):
 # Stage the board scanout and conversion callbacks in a private source copy.
 gop = ROOT / 'drivers/GopFramebuffer'
 original = gop / 'NativeLegacyDisplay.cpp'
+presenter = gop / 'NativeGOPPresenter.cpp'
+native_gop_wire = gop / 'NativeGOPWire.h'
 require(sha(original) == '59b4473102808d2ccf8e946d35e813e251f94c0de42fba6de97859c4b9641643',
         'Review the D94AP source map lifetime before changing the GOP revision')
+require(sha(presenter) == '6260912583decf8c4374085c5021cffa2f59898fd5c2873d75871196839dab66',
+        'Review the NativeGOPPresenter handoff revision')
+require(sha(native_gop_wire) == '6e28d74dbf9c4a3df7fcf497e308830b45a7e7fa5d316be13e8af35324d3d3ec',
+        'Review the NativeGOPWire ABI revision')
 declaration = 'extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);'
 callback = 'native_legacy_copy_timing_observed(copyEnd-copyStart,stored);'
 half_callback = 'native_legacy_copy_timing_observed(copyEnd-copyStart,length);'
@@ -400,6 +406,16 @@ object_editor = ROOT / 'scripts/macho-object-edit.py'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
+# Houji's primary wiring treats NativeGOPPresenter as a separate driver
+# object, removes its constructor section, and invokes its static initializer
+# exactly once from native_legacy_display_probe.
+run([sys.executable, ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'])
+presenter_build = ROOT / 'build/native-gop-presenter'
+presenter_obj = presenter_build / 'NativeGOPPresenter.o'
+check_object(presenter_obj.read_bytes(), 'NativeGOPPresenter')
+presenter_late = OUT / 'NativeGOPPresenter.late.o'
+run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp', presenter_obj, presenter_late])
 
 # AppleKeyStoreState is built by the preceding catalog recipe. Do not link
 # the standalone archive as well: the component must initialize exactly once.
@@ -413,8 +429,10 @@ run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
 state = ROOT / 'kits/nx769j/KeyStoreBoard.cpp'
 compile_cpp(state, OUT / 'KeyStoreBoard.o', extra=('-DNX769J_D94AP_RAM_EVENTS=1',))
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
+scanout_mode = ROOT / 'kits/nx769j/display/Nx769jScanoutMode.cpp'
 panel_refresh = ROOT / 'kits/nx769j/display/Nx769jPanelRefresh.cpp'
 dpu_smmu = ROOT / 'kits/nx769j/display/Nx769jDpuSmmu.cpp'
+compile_cpp(scanout_mode, OUT / 'Nx769jScanoutMode.o')
 compile_cpp(panel_refresh, OUT / 'Nx769jPanelRefresh.o')
 compile_cpp(dpu_smmu, OUT / 'Nx769jDpuSmmu.o')
 dpu = source.parent / 'dpu/DpuQualifyProbe.cpp'
@@ -586,7 +604,8 @@ print(f'NX769J HID: {len(hid_slots)} IOHIDDevice slots, {len(hid_bindings)} orig
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
-     OUT / 'LegacyDisplayProbe.o', OUT / 'Nx769jPanelRefresh.o', OUT / 'Nx769jDpuSmmu.o',
+     presenter_late, OUT / 'LegacyDisplayProbe.o', OUT / 'Nx769jScanoutMode.o',
+     OUT / 'Nx769jPanelRefresh.o', OUT / 'Nx769jDpuSmmu.o',
      OUT / 'DpuQualifyProbe.o', OUT / 'Sm8650Gcc.o',
      OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
      OUT / 'ObserverEpss.o', OUT / 'PeerService.o', OUT / 'GpuSurvey.o', OUT / 'WifiProbe.o',
@@ -597,7 +616,9 @@ sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
            wifi.with_name('WcnPower.h'), wifi.with_name('BootResetCore.h'), wifi.with_name('SmmuBypass.h'),
            gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')), Path(__file__).with_name('nx769j_gpu_firmware.py'),
            adsp / 'Survey.cpp', peer, *sorted(adsp.glob('*.h')), *sorted((adsp.parent / 'transport').glob('*.h')),
-           original, staged, *sorted(gop.glob('Native*.h')), source, source.with_name('Nx769jHalfCopy.h'),
+           original, staged, presenter, *sorted(gop.glob('Native*.h')), source,
+           source.with_name('Nx769jHalfCopy.h'),
+           source.with_name('Nx769jScanoutMode.cpp'), source.with_name('Nx769jScanoutMode.h'),
            source.with_name('Nx769jVmReport.h'), source.with_name('Nx769jScanout.inc'),
            source.parent.parent / 'usb/AppsSmmuLock.h', panel_refresh,
            panel_refresh.with_name('Nx769jPanelRefresh.h'),

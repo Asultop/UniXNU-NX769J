@@ -1,0 +1,17 @@
+[package]
+name = "native-metal-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib","rlib"]
+path = "../AdrenoMetal-a4f768f6/bridge/NativeMetalBridge.rs"
+
+[dependencies]
+metal2vulkan = { path = "../metal2vulkan-87a869f7/crates/metal2vulkan", features = ["ash"] }
+metal2vulkan-runtime = { path = "../metal2vulkan-87a869f7/crates/metal2vulkan-runtime" }
+libc = "0.2"
+sha2 = { version = "0.11", default-features = false }
