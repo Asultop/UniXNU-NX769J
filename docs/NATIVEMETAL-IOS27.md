@@ -76,6 +76,25 @@ reported normal display output and smoother interaction. The highest
 periodic CPU1 temperature sample was 75.3 C. These samples do not verify
 the thermal stop in hardware or determine why earlier boots reset.
 
+## R61 display fence qualification
+
+The comparison used [UniXNU-sheng at 2b40a2c](https://github.com/UniXNU/UniXNU-sheng/tree/2b40a2c0536be2c24b99a9dc94255519741e6e66).
+Its DPU9 backend delegates producer waits to NativeLegacyDisplay. On this
+DPU10 handoff the RGhA IOSurface is the producer target and the BGRA
+splash page is only the destination. Compare each pending writer through
+the captured global fence with the source descriptor's physical pages.
+Use the global wait for incomplete plans, unmapped buffers, unavailable
+scratch, excessive work, alias overlap or recovery. No CPU address or
+descriptor pointer survives the query. The latch and conversion waits
+remain independent.
+
+The driver invalidates its idle proof on submit and publishes a new one
+only when the last job completes cache maintenance and releases its VM
+holds. The display may use this proof during lock contention. GPU recovery
+or a poisoned submission disables it. The CDC FENCE row counts completed
+checks, lock-busy polls, idle proofs, surface queries, disjoint results
+and pending polls. Poll counts can exceed the frame count.
+
 ## Source pins
 
 | Input | Revision |

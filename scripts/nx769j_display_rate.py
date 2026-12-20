@@ -19,6 +19,8 @@ TOUCH = re.compile(rb"NX769J TOUCH (?:latency|rate) [^\r\n]*")
 PERF = re.compile(rb"NX769J GC perf n=(\d+) wall_us=(\d+) gpu_us=(\d+) stamps=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
                   rb"cache_us=(\d+) submit_kib=(\d+) acquire_kib=(\d+) jobs=(\d+)")
 TIMING = re.compile(rb"NX769J GC timing n=(\d+) encode_us=(\d+) submit_us=(\d+) clipped=(\d+)")
+FENCE = re.compile(rb"NX769J FENCE n=(\d+) busy=(\d+) idle=(\d+) queries=(\d+) clear=(\d+) "
+                   rb"pending=(\d+)(?=[\r\n])")
 ACCESS = re.compile(rb"NX769J ACCESS n=(\d+) scoped=(\d+)/(\d+) imports_kib=(\d+)/(\d+) "
                     rb"owned_kib=(\d+)/(\d+) walked=(\d+)/(\d+) full=(\d+)/(\d+)(?=[\r\n])")
 OBSERVER = re.compile(rb"\r\nNX769J WD (?:CPU1 seen=0x([0-9a-f]{16}) left_ms=0x([0-9a-f]{16})"
@@ -67,6 +69,12 @@ def summarize(data):
     result = {"offscreen": [], "active_windows": [], "counter_intervals": [], "swap_intervals": []}
     result["watchdog"] = watchdog(data)
     data = OBSERVER.sub(b"", data)
+    result["fence"] = []
+    for row in dict.fromkeys(FENCE.findall(data)):
+        n, busy, idle, queries, clear, pending = map(int, row)
+        if n and idle <= busy and clear <= queries:
+            result["fence"].append(dict(completed=n, lock_busy_polls=busy, idle_proofs=idle,
+                                        surface_queries=queries, disjoint=clear, pending_polls=pending))
     flow = {int(row[0]): list(map(int, row[1:])) for row in FLOW.findall(data)}
     result["touch"] = []
     result["gpu_cost"] = []

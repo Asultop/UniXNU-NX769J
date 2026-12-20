@@ -77,6 +77,8 @@ extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" uint64_t nx769j_last_touch_abs(void);
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
 extern "C" void nx769j_gc_disable(void);
+extern "C" bool nx769j_display_idle(uint32_t *);
+extern "C" bool nx769j_surface_clear(IOMemoryDescriptor *,uint64_t *,uint32_t);
 extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "measured refresh")
     timing = 'unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;'
     if text.count(timing) != 2:
@@ -129,7 +131,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             directToBoot();
             directOn=false;
         }""", "cancel stalled scanout")
-    # Our Adreno revision has global progress but no per-surface or IRQ provider.
+    # Unlike sheng's direct path, the staged source is not a DPU slot.
+    # Test the actual IOSurface pages below, never the destination splash page.
     text = _replace_once(text, "const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);",
                          "const bool useE1Query=false;", "global fences")
     text = _replace_once(text, "gopFenceIrq=(irqMode!=0);", "gopFenceIrq=false;", "poll progress")
@@ -144,6 +147,40 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             return true;
         }
         if(known && !fenceCaptured) {""", "unpublished GPU")
+    text = _replace_once(text, "    bool traceGpuComplete=false;", """    bool traceGpuComplete=false;
+    unsigned nxFenceFrames=0,nxBusy=0,nxIdleHits=0,nxQueries=0,nxClear=0,nxPending=0;""",
+                         "display fence counters")
+    text = _replace_once(text, "E1Snapshot *outE1=nullptr) {",
+                         "E1Snapshot *outE1=nullptr,IOMemoryDescriptor *source=nullptr) {",
+                         "staged fence descriptor")
+    text = _replace_once(text, "        if(known && !fenceCaptured) {",
+                         """        if(!known && detail[2]==1) {
+            ++nxBusy;
+            uint32_t idle=0;
+            if(gopSurfaceFence && nxSplash && nx769j_display_idle(&idle)) {
+                ++nxIdleHits;
+                submitted=retired=idle;
+                known=true;
+            }
+        }
+        const bool capture=known && !fenceCaptured;
+        if(capture) {""", "idle proof during lock contention")
+    ready = "const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;"
+    text = _replace_once(text, ready, """bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
+        // One bounded lookup per swap, outside the GPU lock. If any import
+        // is unresolved, preserve the original frozen target and poll it.
+        if(!ready && capture && gopSurfaceFence && nxSplash && source && directPages) {
+            ++nxQueries;
+            if(nx769j_surface_clear(source,directPages,fenceTarget)) {
+                ++nxClear;
+                ready=true;
+            }
+        }
+        if(known && !ready)++nxPending;
+        if(ready && (++nxFenceFrames<=3 || !(nxFenceFrames%64))) {
+            IOLog("NX769J FENCE n=%u busy=%u idle=%u queries=%u clear=%u pending=%u\\n",
+                  nxFenceFrames,nxBusy,nxIdleHits,nxQueries,nxClear,nxPending);
+        }""", "per-source writer fence")
     # A rejected DPU handoff still leaves the CPU reading compositor surfaces.
     # Keep the fence timer until stop() even when the latch timer cannot start.
     text = _replace_once(text, NEW_START, """if(!primary)return;
@@ -190,7 +227,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                              "validated touch")
     text = _replace_once(text, "        if(!gpuWrote(request,nullptr,&pendingE1)) {",
                          """        nxEnter(request);
-        if(!gpuWrote(request,nullptr,&pendingE1)) {""", "fence entry")
+        if(!gpuWrote(request,nullptr,&pendingE1,memory)) {""", "fence entry")
     text = _replace_once(text, "        noteSurface(surface,memory);\n        const uint32_t format=",
                          """        nxFenceDone=mach_absolute_time();
         noteSurface(surface,memory);

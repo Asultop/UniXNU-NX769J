@@ -6,6 +6,12 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_display_fence_proofs_are_distinct_from_poll_counts(self):
+        line = b"NX769J FENCE n=64 busy=831 idle=41 queries=9 clear=4 pending=12\r\n"
+        [row] = summarize(line + line + line.replace(b"clear=4", b"clear=11") + line[:-3])["fence"]
+        self.assertEqual(row, dict(completed=64, lock_busy_polls=831, idle_proofs=41,
+                                   surface_queries=9, disjoint=4, pending_polls=12))
+
     def test_cpu1_records_preserve_split_gpu_rows_and_reset_flags(self):
         def sample(beat, peak):
             return (f"\r\nNX769J WD CPU1 seen=0x{beat:016x} left_ms=0x{14901:016x} "
