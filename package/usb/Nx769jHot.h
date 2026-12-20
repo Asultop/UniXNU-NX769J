@@ -8,16 +8,31 @@ enum { NX_HOT_PING = 1, NX_HOT_STATUS = 0x7690, NX_HOT_SET = 0x7691 };
 struct nx_hot_packet { uint32_t magic, op, seq, len, crc, value; };
 struct nx_hot_reply { uint32_t magic, status, seq, len, crc, data[4]; };
 struct nx_hot_reader { struct nx_hot_packet packet; unsigned used; };
+enum { NX_HOT_HEADER = 20 };
+_Static_assert(offsetof(struct nx_hot_packet, value) == NX_HOT_HEADER, "HOT1 header");
+_Static_assert(offsetof(struct nx_hot_reply, data) == NX_HOT_HEADER, "HOTR header");
 
-static inline uint32_t nx_hot_crc(const void *src, unsigned size)
+/* IEEE CRC32 with a 16-entry table. Initialize the running value with ~0u
+ * and complement it only once, after the final fragment. */
+static inline uint32_t nx_hot_update_crc(uint32_t crc, const void *src, unsigned size)
 {
     const uint8_t *p = (const uint8_t *)src;
-    uint32_t crc = ~0u;
+    static const uint32_t table[] = {
+        0,          0x1db71064, 0x3b6e20c8, 0x26d930ac,
+        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
+    };
     while (size--) {
         crc ^= *p++;
-        for (unsigned i = 0; i < 8; ++i) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
+        crc = (crc >> 4) ^ table[crc & 15];
+        crc = (crc >> 4) ^ table[crc & 15];
     }
-    return ~crc;
+    return crc;
+}
+static inline uint32_t nx_hot_crc(const void *src, unsigned size)
+{
+    return ~nx_hot_update_crc(~0u, src, size);
 }
 
 /* The reader never consumes bytes from a subsequent request. A bad length

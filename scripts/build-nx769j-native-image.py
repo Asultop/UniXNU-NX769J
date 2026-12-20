@@ -170,6 +170,39 @@ def replace_addon(original, files, plugin=None):
     return addon
 
 
+def add_boot_tokens(menu, tokens):
+    """Append unique, conflict-free diagnostics within the menu argument limit."""
+    lines = [line for line in menu.splitlines() if b'args = "' in line]
+    check(len(lines) == 1 and lines[0].startswith(b'args = "') and lines[0].endswith(b'"'),
+          "Diagnostic argument line")
+    line = lines[0]
+    additions = []
+    for token in tokens:
+        if token in line:
+            continue
+        key = token.lstrip().split(b'=', 1)[0] + b'='
+        check(key not in line, f"Conflicting diagnostic token {key.decode()}")
+        additions.append(token)
+    if not additions:
+        return menu
+    replaced = line[:-1] + b''.join(additions) + b'"'
+    check(len(replaced[8:-1]) < 1000, "Panel argument capacity")
+    return menu.replace(line, replaced, 1)
+
+
+def add_diagnostic_tokens(menu, kernel):
+    """Add the lazy screenshot command, compacting a redundant EDL token."""
+    diagnostics = []
+    if b"nx769j-quiet" in kernel and b" nx769j-shot=1" not in menu:
+        # panic-edl already enables the EDL request path in Nx769jCdc.c.
+        if (b" nx769j-edl-request=1" in menu and b" nx769j-panic-edl=1" in menu):
+            menu = menu.replace(b" nx769j-edl-request=1", b"", 1)
+            check(b" nx769j-edl-request=1" not in menu and b" nx769j-panic-edl=1" in menu,
+                  "EDL token compaction")
+        diagnostics.append(b" nx769j-shot=1")
+    return add_boot_tokens(menu, diagnostics)
+
+
 def panel_menu(menu, hz, kernel):
     """Request a paired mode only on a kernel that verifies both windows."""
     check(hz in (60, 120), "Unsupported paired panel target")
@@ -183,7 +216,7 @@ def panel_menu(menu, hz, kernel):
     lines = [line for line in changed.splitlines() if b" vsync=120 " in line]
     check(len(lines) == 1 and lines[0].startswith(b'args = "') and lines[0].endswith(b'"')
           and len(lines[0][8:-1]) < 1000, "Panel argument capacity")
-    return changed
+    return add_diagnostic_tokens(changed, kernel)
 
 
 def image(args):

@@ -742,6 +742,19 @@ class MarkerCaptureTest(unittest.TestCase):
                 self.assertEqual(capture((port.vid, port.pid), None, Path(tmp) / 'log', .01, build='24A446'), 1)
                 opened.assert_not_called()
 
+    def test_capture_byte_limit_is_enforced(self):
+        capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
+        g = capture.__globals__
+        port = SimpleNamespace(vid=0x1209, pid=0x316d, device='COM20', serial_number='NX769J-24A446')
+        with tempfile.TemporaryDirectory() as tmp,             patch.dict(g, usb_ports=lambda: [port]),             patch.object(g['serial'], 'Serial') as opened:
+            opened.return_value.in_waiting = 128
+            opened.return_value.read.side_effect = [b'abcdefgh']
+            destination = Path(tmp) / 'limited'
+            self.assertEqual(capture(g['CDC'], None, destination, 2, max_bytes=5), 1)
+            self.assertEqual(destination.read_bytes(), b'abcde')
+        with self.assertRaises(ValueError):
+            capture(g['CDC'], None, Path('unused'), 1, max_bytes=0)
+
     def test_early_handoff_does_not_satisfy_bootstrap(self):
         capture = runpy.run_path(str(Path(__file__).with_name('probe-usb-console.py')))['capture']
         g = capture.__globals__

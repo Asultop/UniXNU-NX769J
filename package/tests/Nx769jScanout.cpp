@@ -5,6 +5,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include "../usb/Nx769jScreenshot.h"
+extern "C" void nx769j_shot_arm(void *) {}
 static uint32_t tracing;
 static unsigned profile;
 static unsigned nx769j_hot_profile() { return profile; }

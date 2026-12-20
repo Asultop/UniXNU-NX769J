@@ -1,6 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in the pinned NativeLegacyDisplay class. The DPU can fetch
 // BGRA directly. RGhA requires conversion into an idle, retained BGRA page.
+    bool nxCaptureRGB(uint8_t *out) {
+        if(!out || !nxSplash || shownSlot<0 || shownSlot>=3 || !nxMaps[shownSlot] ||
+           !directSlots[shownSlot].iova || !nxMatches(directSlots[shownSlot].iova))return false;
+        const unsigned span=unsigned(kBootStride*NX_SHOT_HEIGHT);
+        if(nxMaps[shownSlot]->getLength()<span)return false;
+        auto *pixels=reinterpret_cast<const volatile uint32_t *>(nxMaps[shownSlot]->getVirtualAddress());
+        if(!pixels)return false;
+        flush_dcache64(addr64_t(const_cast<uint32_t *>(pixels)),span,false);
+        for(unsigned y=0;y<NX_SHOT_HEIGHT;++y)
+            nx_shot_rgb_row(out+y*NX_SHOT_WIDTH*3u,
+                            reinterpret_cast<const volatile uint32_t *>(
+                                reinterpret_cast<const volatile uint8_t *>(pixels)+uint64_t(y)*kBootStride),
+                            NX_SHOT_WIDTH);
+        return true;
+    }
+    bool nxShotArmed=false;
     IOBufferMemoryDescriptor *nxBuffers[3]={};
     IOMemoryMap *nxMaps[3]={};
     bool nxSplash=false;
@@ -374,6 +390,7 @@
     }
 
     void nxSubmit(const OriginalLegacySwapRequest *request,IOMemoryDescriptor *page,int slot) {
+        if(!nxShotArmed) { nxShotArmed=true; nx769j_shot_arm(this); }
         noteScanTaken(request,page);
         native_legacy_swap_stage(1);
         flip(directSlots[slot].iova,kBootStride);

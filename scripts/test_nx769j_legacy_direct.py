@@ -310,6 +310,14 @@ int main() {
         self.assertEqual(patched.count("gpuWrote(request,"), 1)
         head = patched[patched.index("    void kickOnce()"):]
         self.assertLess(head.index("gpuWrote(request,"), head.index("descriptor->readBytes("))
+        scanout = (ROOT / 'package/display/Nx769jScanout.inc').read_text(encoding='utf-8')
+        probe = (ROOT / 'package/display/LegacyDisplayProbe.cpp').read_text(encoding='utf-8')
+        builder = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text(encoding='utf-8')
+        self.assertIn('bool nxCaptureRGB(uint8_t *out)', scanout)
+        self.assertIn('nx769j_shot_arm(this)', scanout)
+        self.assertIn('nx769j_shot_request(void)', probe)
+        self.assertIn('nx769j_scanout_capture(panel, captureRGB)', probe)
+        self.assertIn('nx769j_scanout_capture(void *panel, uint8_t *out)', builder)
 
     def test_gop_fence_wait(self):
         compiler = shutil.which("clang++") or shutil.which("g++")

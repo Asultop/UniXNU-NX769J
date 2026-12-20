@@ -20,6 +20,7 @@
 #include "Nx769jHalfCopy.h"
 #include "Nx769jScanoutMode.h"
 #include "Nx769jVmReport.h"
+#include "../usb/Nx769jScreenshot.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -40,6 +41,7 @@ bool nx769j_panel_refresh_start(void);
 bool nx769j_paired_refresh_start(void);
 void nx769j_display_dpu_start(void);
 void nx769j_preview_start(void);
+bool nx769j_scanout_capture(void *, uint8_t *);
 void nx769j_gc_status(void);
 void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 IOService *native_gop_presenter_create(void);
@@ -76,6 +78,9 @@ IOService *owner;
 unsigned swapStage;
 // Borrow only during a copy callback. The component owns the live map.
 const volatile uint32_t *pixels;
+void *capturePanel;
+uint8_t *captureRGB;
+uint32_t captureState, captureFrames;
 bool attempted;
 bool gpuRequested;
 bool presenterAttempted;
@@ -85,6 +90,43 @@ uint32_t vsyncEvents[6], clientEntries, prepares;
 // First timestamps are independent milestones. Opens can overlap and one
 // swap can prepare scanout twice. Never pair callbacks by array index.
 uint64_t firstOpen, firstClient, firstValidation, firstPrepare, firstCopy, firstRetire;
+extern "C" void nx769j_shot_arm(void *panel) {
+    unsigned enabled = 0;
+    if (panel && PE_parse_boot_argn("nx769j-shot", &enabled, sizeof(enabled)) && enabled == 1)
+        __atomic_store_n(&capturePanel, panel, __ATOMIC_RELEASE);
+}
+
+extern "C" int nx769j_shot_request(void) {
+    void *panel = __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE);
+    unsigned idle = 0;
+    if (!panel || !__atomic_compare_exchange_n(&captureState, &idle, 1u, false,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 0;
+    if (!captureRGB) captureRGB = static_cast<uint8_t *>(IOMallocData(NX_SHOT_BYTES));
+    const bool copied = captureRGB && nx769j_scanout_capture(panel, captureRGB);
+    if (copied) ++captureFrames;
+    __atomic_store_n(&captureState, copied ? 2u : 0u, __ATOMIC_RELEASE);
+    return copied ? 1 : 0;
+}
+
+extern "C" const uint8_t *nx769j_shot_result(void) {
+    return __atomic_load_n(&captureState, __ATOMIC_ACQUIRE) == 2u ? captureRGB : nullptr;
+}
+
+extern "C" void nx769j_shot_release(void) {
+    __atomic_store_n(&captureState, 0u, __ATOMIC_RELEASE);
+    if (captureRGB) IOFreeData(captureRGB, NX_SHOT_BYTES);
+    captureRGB = nullptr;
+}
+
+extern "C" unsigned nx769j_shot_state(void) {
+    return __atomic_load_n(&captureState, __ATOMIC_ACQUIRE);
+}
+
+extern "C" unsigned long long nx769j_shot_frames(void) {
+    return __atomic_load_n(&captureFrames, __ATOMIC_ACQUIRE);
+}
+
 void stamp(uint64_t &target, uint64_t now) {
     uint64_t zero = 0;
     __atomic_compare_exchange_n(&target, &zero, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);

@@ -57,7 +57,7 @@ struct dwc3 {
     uint64_t dropped, tx_completed;
     uint8_t device_descriptor[18], manufacturer[64], product[64], serial[64];
 #ifdef NX769J_DUAL_CDC
-    uint8_t hot_dtr, hot_control, hot_coding[7];
+    uint8_t hot_dtr, hot_control, hot_coding[7], hot_final;
     uint32_t hot_generation, hot_offset, hot_left, hot_tx;
 #endif
 };
@@ -242,14 +242,29 @@ static int end_transfer(struct dwc3 *d, unsigned ep)
     d->active[ep] = 0;
     return 0;
 }
+#ifdef NX769J_DUAL_CDC
+_Static_assert(DWC3_HOT_BYTES == EP_BUFFER_BYTES, "HOT block exceeds DMA slot");
+static void hot_reset(struct dwc3 *d)
+{
+    d->hot_dtr = d->hot_final = 0;
+    d->hot_offset = d->hot_left = d->hot_tx = 0;
+    ++d->hot_generation;
+}
+void dwc3_hot_abort(struct dwc3 *d)
+{
+    /* Never reuse a slot after a failed ENDTRANSFER. Let the existing
+     * controller restart path handle that exceptional case. */
+    if (end_transfer(d, EP_HOT_OUT) || end_transfer(d, EP_HOT_IN)) d->failed = -4;
+    hot_reset(d);
+}
+#endif
 static int end_noncontrol(struct dwc3 *d)
 {
     unsigned ep;
     for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) if (end_transfer(d, ep)) return -4;
     d->zlp_pending = 0;
 #ifdef NX769J_DUAL_CDC
-    d->hot_dtr = d->hot_offset = d->hot_left = d->hot_tx = 0;
-    ++d->hot_generation;
+    hot_reset(d);
 #endif
     return 0;
 }
@@ -354,9 +369,8 @@ static int setup_request(struct dwc3 *d)
     d->hot_control = 0;
     if (index == 2 && d->configured && s[0] == 0x21 && s[1] == 0x22 && !length && value <= 3) {
         if (d->hot_dtr && !(value & 1)) {
-            if (end_transfer(d, EP_HOT_OUT) || end_transfer(d, EP_HOT_IN)) return -4;
-            d->hot_offset = d->hot_left = d->hot_tx = 0;
-            ++d->hot_generation;
+            dwc3_hot_abort(d);
+            if (d->failed) return d->failed;
         }
         d->hot_dtr = value & 1;
         ok = 1;
@@ -475,7 +489,7 @@ static int pump(struct dwc3 *d)
 #ifdef NX769J_DUAL_CDC
     if (d->hot_dtr && !d->hot_left && !d->active[EP_HOT_OUT] &&
         transfer(d, EP_HOT_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
-    if (d->hot_dtr && d->hot_tx && !d->active[EP_HOT_IN] &&
+    if (d->hot_dtr && dwc3_hot_pending(d) && !d->active[EP_HOT_IN] &&
         transfer(d, EP_HOT_IN, DWC3_TRBCTL_NORMAL, d->hot_tx)) return -4;
 #endif
     if (!d->dtr || d->active[EP_IN]) return 0;
@@ -551,6 +565,15 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         sync(d, trb(d, ep), 64, DWC3_FROM_DEVICE);
         residual = trb(d, ep)->size & DWC3_TRB_SIZE_MASK;
         d->active[ep] = 0;
+#ifdef NX769J_DUAL_CDC
+        if ((ep == EP_HOT_OUT || ep == EP_HOT_IN) &&
+            ((status & DEPEVT_STATUS_BUSERR) ||
+             DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK ||
+             residual > (ep == EP_HOT_IN ? d->hot_tx : EP_BUFFER_BYTES))) {
+            dwc3_hot_abort(d);
+            return d->failed;
+        }
+#endif
         if (status & DEPEVT_STATUS_BUSERR) return -8;
         if (ep < 2 && DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) == DWC3_TRBSTS_SETUP_PENDING)
             return setup_phase(d);
@@ -558,14 +581,20 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) return -8;
 #ifdef NX769J_DUAL_CDC
         if (ep == EP_HOT_OUT) {
-            if (residual > EP_BUFFER_BYTES) return -8;
             sync(d, buffer(d, ep), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
             d->hot_offset = 0;
             d->hot_left = EP_BUFFER_BYTES - residual;
         }
         if (ep == EP_HOT_IN) {
-            if (residual > d->hot_tx) return -8;
-            d->hot_tx = 0;
+            /* Base termination on the last completed suffix. Leave hot_final
+             * set with zero bytes only when a zero packet is still due. */
+            if (!residual)
+                d->hot_final = d->hot_final && d->hot_tx && d->hot_tx % d->packet_size == 0;
+            if (residual && residual != d->hot_tx) {
+                uint8_t *p = buffer(d, ep);
+                copy(p, p + d->hot_tx - residual, residual);
+            }
+            d->hot_tx = residual;
         }
 #endif
         if (ep == EP_OUT) {
@@ -704,8 +733,7 @@ static int controller_init(struct dwc3 *d)
     }
 #ifdef NX769J_DUAL_CDC
     copy(d->hot_coding, d->line_coding, 7);
-    d->hot_dtr = d->hot_tx = d->hot_left = d->hot_offset = 0;
-    ++d->hot_generation;
+    hot_reset(d);
 #endif
     wr(d, DWC3_DALEPENA, 3);
     d->initialized = 1;
@@ -715,21 +743,28 @@ fail:
 }
 #ifdef NX769J_DUAL_CDC
 uint32_t dwc3_hot_session(const struct dwc3 *d) { return d->hot_generation; }
+int dwc3_hot_pending(const struct dwc3 *d) { return d->hot_tx || d->hot_final; }
 size_t dwc3_hot_read(struct dwc3 *d, void *dst, size_t bytes)
 {
-    if (!d->configured || !d->hot_dtr || !dst || d->hot_tx || !d->hot_left) return 0;
+    if (!d->configured || !d->hot_dtr || !dst || dwc3_hot_pending(d) || !d->hot_left) return 0;
     if (bytes > d->hot_left) bytes = d->hot_left;
     copy(dst, buffer(d, EP_HOT_OUT) + d->hot_offset, bytes);
     d->hot_offset += bytes;
     d->hot_left -= bytes;
     return bytes;
 }
-int dwc3_hot_reply(struct dwc3 *d, const void *src, size_t bytes)
+int dwc3_hot_write(struct dwc3 *d, const void *src, size_t bytes, int final)
 {
-    if (!d->configured || !d->hot_dtr || d->hot_tx || !src || !bytes || bytes >= 64) return 0;
+    if (!d->configured || !d->hot_dtr || dwc3_hot_pending(d) ||
+        !src || !bytes || bytes > EP_BUFFER_BYTES) return 0;
     copy(buffer(d, EP_HOT_IN), src, bytes);
     d->hot_tx = (uint32_t)bytes;
+    d->hot_final = !!final;
     return 1;
+}
+int dwc3_hot_reply(struct dwc3 *d, const void *src, size_t bytes)
+{
+    return dwc3_hot_write(d, src, bytes, 1);
 }
 #endif
 int dwc3_start(struct dwc3 *d)
@@ -827,6 +862,9 @@ int dwc3_stop(struct dwc3 *d)
     if (!d || !d->initialized) return -1;
     d->dtr = d->configured = 0;
     rx_reset(d);
+#ifdef NX769J_DUAL_CDC
+    hot_reset(d);
+#endif
     for (ep = 0; ep < EP_COUNT; ep++) {
         if (end_transfer(d, ep)) return -4;
     }

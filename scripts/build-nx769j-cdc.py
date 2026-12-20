@@ -38,9 +38,10 @@ def build(record, sources, out):
             else:
                 command.append(str(sources / (name + '.c')) if arg == record['file'] else arg)
         if build_id == '24A446':
-            command.extend(['-DNX769J_CDC_EARLY=1', '-DNX769J_CDC_BUILD="24A446"'])
+            command.extend(['-DNX769J_CDC_EARLY=1', '-DNX769J_CDC_LATE_FEATURES=1', '-DNX769J_CDC_BUILD="24A446"'])
         if panel:
             command.append('-DNX769J_BOOT_PANEL=1')
+        command.append(f'-ffile-prefix-map={DEVICE}=/nx769j')
         subprocess.run(command, cwd=record['directory'], check=True)
         data = obj.read_bytes()
         check_object(data, name)

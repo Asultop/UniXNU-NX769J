@@ -127,7 +127,9 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
 def capture(identity, port_name, output, seconds, require_xnu_marker=False, watchdog=False, build=None,
             *, early=False, verify_return=False, location=None, verify_unfed=False, watchdog_acks=None,
             until_fault=False, edl_on_fault=False, edl_on_ui_loop=False, edl_at_end=False, thermal_stop_c=None,
-            reboot_output=None):
+            reboot_output=None, max_bytes=None):
+    if max_bytes is not None and max_bytes <= 0:
+        raise ValueError('--max-bytes must be positive')
     if reboot_output is not None:
         if not until_fault or not location:
             raise ValueError('--reboot-out requires --watchdog-until-fault and --location')
@@ -255,8 +257,17 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
                 break
             if data:
                 last_rx = time.monotonic()
-                log.write(data)
-                log.flush()
+                if max_bytes is not None and count + len(data) > max_bytes:
+                    remaining = max_bytes - count
+                    data = data[:remaining]
+                    report(f'Capture byte limit {max_bytes} reached. Stopping observation.')
+                if data:
+                    log.write(data)
+                    log.flush()
+                if max_bytes is not None and count + len(data) >= max_bytes:
+                    count += len(data)
+                    safety_stop = 'capture-byte-limit'
+                    break
                 if not count:
                     report('Received first bytes.')
                 count += len(data)
@@ -397,6 +408,7 @@ def main():
                         help='save up to 12 s from a fresh same-path 24A446 CDC without FEED or GO')
     parser.add_argument('--port', help='also match this port name on composite devices')
     parser.add_argument('--out', type=Path, help='new raw log file')
+    parser.add_argument('--max-bytes', type=int, help='stop after retaining this many console bytes')
     parser.add_argument('--seconds', type=int,
                         help='total time including enumeration (145 until fault, 120 with 24A446 watchdog, '
                              'otherwise 90)')
@@ -434,7 +446,8 @@ def main():
         if (args.out or args.port or args.require_xnu_marker or args.watchdog or args.build
                 or args.location or args.early or args.verify_watchdog_return or args.verify_unfed_return
                 or args.watchdog_acks is not None or args.watchdog_until_fault or args.edl_on_fault
-                or args.edl_on_ui_loop or args.edl_at_end or args.thermal_stop_c is not None or args.reboot_out):
+                or args.edl_on_ui_loop or args.edl_at_end or args.thermal_stop_c is not None or args.reboot_out
+                or args.max_bytes is not None):
             parser.error('capture options require --usb-id')
         for p in usb_ports():
             role = ' (EDL)' if (p.vid, p.pid) == EDL else ''
@@ -455,7 +468,8 @@ def main():
                        verify_unfed=args.verify_unfed_return, watchdog_acks=args.watchdog_acks,
                        until_fault=args.watchdog_until_fault, edl_on_fault=args.edl_on_fault,
                        edl_on_ui_loop=args.edl_on_ui_loop, edl_at_end=args.edl_at_end,
-                       thermal_stop_c=args.thermal_stop_c, reboot_output=args.reboot_out)
+                       thermal_stop_c=args.thermal_stop_c, reboot_output=args.reboot_out,
+                       max_bytes=args.max_bytes)
     except (ValueError, OSError) as error:
         parser.exit(2, f'{error}\n')
 

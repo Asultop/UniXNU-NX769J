@@ -32,6 +32,15 @@ class Link(io.BytesIO):
 
 
 class ScreenTest(unittest.TestCase):
+    def test_console_discovery_uses_paired_composite_ports(self):
+        item = type('Port', (), {'device': 'COM31'})()
+        with patch('serial.tools.list_ports.comports', return_value=[item]), \
+                patch.object(screen, 'paired_ports', return_value=[item]) as paired, \
+                patch.object(screen, 'is_console', return_value=True):
+            self.assertEqual(screen.console_ports('com31'), [item])
+            paired.assert_called_once()
+            self.assertEqual(screen.console_ports('COM30'), [])
+
     def test_record_and_replay(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(screen, 'WIDTH', 3), patch.object(screen, 'HEIGHT', 1), \

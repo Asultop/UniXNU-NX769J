@@ -12,7 +12,7 @@ import tempfile
 import time
 import zlib
 
-from nx769j_console_port import is_console
+from nx769j_console_port import is_console, paired_ports
 from nx769j_cdc_watchdog import HostWatchdog
 
 WIDTH, HEIGHT, CHUNK = 1116, 2480, 3072
@@ -181,6 +181,12 @@ def save_png(path, pixels):
             tmp.unlink(missing_ok=True)
 
 
+def console_ports(port=None):
+    from serial.tools import list_ports
+    return [item for item in paired_ports(list_ports.comports()) if is_console(item)
+            and (not port or item.device.casefold() == port.casefold())]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', help='restrict auto-detection to this COM port')
@@ -203,9 +209,7 @@ def main():
         return
     digest = console_digest(args.console_log) if args.sidecar else None
     import serial
-    from serial.tools import list_ports
-    ports = [p for p in list_ports.comports() if is_console(p) and
-             (not args.port or p.device.casefold() == args.port.casefold())]
+    ports = console_ports(args.port)
     if len(ports) != 1:
         raise RuntimeError('Expected one NX769J-20F66 CDC device (1209:316d), not an EDL port.')
     token = secrets.token_hex(4).encode('ascii')

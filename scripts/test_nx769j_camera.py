@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import runpy
 import shutil
 import struct
 import subprocess
@@ -29,6 +30,20 @@ spec.loader.exec_module(camera)
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_private_relink_path_mapping_is_stable(self):
+        tests = ROOT / "package/camera/tests"
+        sys.path.insert(0, str(tests))
+        try:
+            linker = runpy.run_path(str(tests / "LinkUvcAdapters.py"))
+        finally:
+            sys.path.remove(str(tests))
+        root = ROOT / "out" / "nx-build-r87-stream-round1"
+        command = linker["stable_compile_paths"](["clang", "source.c"], root)
+        self.assertEqual(command[:-1], ["clang", "source.c"])
+        self.assertEqual(command[-1], f"-ffile-prefix-map={root}=/unixnu")
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            linker["stable_compile_paths"](["clang", "source.c"], Path("relative"))
+
     def test_compile_recipe_redirects_all_outputs(self):
         spec = importlib.util.spec_from_file_location("camera_build", ROOT / "scripts/build-nx769j-camera.py")
         builder = importlib.util.module_from_spec(spec)
@@ -73,6 +88,44 @@ class RuntimeTests(unittest.TestCase):
                             "-DCAMERA_RUNTIME", "-I", work, SOURCE.parent / "tests/CameraPower.cpp",
                             obj, "-o", exe], check=True)
             subprocess.run([exe], check=True, timeout=10)
+
+    def test_board_camera_grant_scope(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        body = source[source.index("static bool ensureSubsysReady"):]
+        preflight = body.index("if (!preflightDrv2())")
+        grant = body.index("if (!installBoardCameraGrant())")
+        owned = body.index("if (!cameraOwned(capture))")
+        self.assertLess(preflight, grant)
+        self.assertLess(grant, owned)
+        self.assertIn("gCam.owner.resetClaimable & resetPins", source)
+        self.assertIn("gCam.owner.authorizeResets(resetPins)", source)
+        self.assertIn("gCam.grant = grant;\n    gBoardCameraOwned = true;", source)
+        self.assertIn("if (reset && !gCam.owner.acquireReset", source)
+        self.assertIn("board grant rejected gcc=", source)
+        owner = (SOURCE.parent / "Nx769jCameraOwner.h").read_text(encoding="utf-8")
+        for marker in ("kRearResetPin = 5u", "kFrontResetPin = 9u",
+                       "savedReset[idx] = {cfg, io, true}", "write(0, claimed)",
+                       "write(0, saved.cfg)"):
+            self.assertIn(marker, owner)
+
+    def test_houji_sm8650_camera_topology_boundary(self):
+        houji = ROOT / "3rds" / "UniXNU-houji-ios27-hannana26"
+        dts = houji / "dts" / "houji.dts"
+        policy = houji / "package" / "BootWatchdogPolicy.c"
+        if not dts.is_file() or not policy.is_file():
+            self.skipTest("Houji SM8650 camera reference is unavailable")
+        tree = dts.read_text(encoding="utf-8")
+        for marker in ("qcom,cci0@ac15000", "qcom,cci1@ac16000",
+                       "qcom,csiphy2@ace8000", "qcom,csiphy3@acea000",
+                       "reg-cam-base = <0x15000>", "compatible = \"qcom,vfe-lite880\""):
+            self.assertIn(marker, tree)
+        # Houji is topology-only here: it has no camera owner or FigCapture
+        # userland implementation and disables cameracaptured deliberately.
+        self.assertFalse((houji / "package" / "camera").exists())
+        self.assertIn("sheng-disable-jobs=com.apple.cameracaptured",
+                      policy.read_text(encoding="utf-8"))
+        self.assertIn("Houji contributes the SM8650 CCI0/1, CSIPHY and VFE-lite0 topology",
+                      SOURCE.read_text(encoding="utf-8"))
 
     def test_hlos_camera_voters(self):
         sys.path.insert(0, str(MODULE.parent))

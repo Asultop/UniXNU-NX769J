@@ -46,9 +46,18 @@ class NativeImage(unittest.TestCase):
     def test_measured_panel_request(self):
         edit = M["panel_menu"]
         menu = b'args = "a vsync=60 dpu-scanout=2"\n'
-        kernel = b"NX769J PANEL paired target=120 result=%s"
+        kernel = b"NX769J PANEL paired target=120 result=%s NX769J SHOT1 nx769j-quiet"
+        expected = menu.replace(b"vsync=60", b"vsync=120")
+        expected = expected.replace(b'dpu-scanout=2"', b'dpu-scanout=2 nx769j-shot=1"')
         self.assertEqual(edit(menu, 60, None), menu)
-        self.assertEqual(edit(menu, 120, kernel), menu.replace(b"vsync=60", b"vsync=120"))
+        self.assertEqual(edit(menu, 120, kernel), expected)
+        self.assertEqual(M["add_boot_tokens"](edit(menu, 120, kernel), [b" nx769j-shot=1"]),
+                         edit(menu, 120, kernel))
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            M["add_boot_tokens"](b'args = " nx769j-shot=0"\n', [b" nx769j-shot=1"])
+        packed = b'args = " nx769j-panic-edl=1 nx769j-edl-request=1"\n'
+        compact = M["add_diagnostic_tokens"](packed, b"nx769j-quiet")
+        self.assertEqual(compact, b'args = " nx769j-panic-edl=1 nx769j-shot=1"\n')
         for text, target, image in ((menu, 90, kernel), (menu, 120, None), (menu, 120, b"old"),
                                     (menu*2, 120, kernel), (menu.replace(b"a ", b"x"*1000+b" "), 120, kernel)):
             with self.assertRaises(ValueError):

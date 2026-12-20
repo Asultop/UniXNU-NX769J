@@ -265,6 +265,10 @@ void IOSleep(unsigned) {}
 void *IOMallocZeroData(size_t n) { return calloc(1, n); }
 void IOFreeData(void *p, size_t) { free(p); }
 bool timingOnly;
+bool traceActive;
+uint64_t lastTouch;
+extern "C" uint32_t nx769j_ui_trace_active() { return traceActive ? 1u : 0u; }
+extern "C" uint64_t nx769j_last_touch_abs() { return lastTouch; }
 bool PE_parse_boot_argn(const char *name, unsigned *v, size_t) {
     *v = 1;
     return timingOnly || strcmp(name, "nx769j-fb-timing") != 0;
@@ -305,12 +309,20 @@ int main(int argc, char **) {
     image[0] = 0;
     assert(!nx769j_preview_copy(image,1116,2480,11));
     assert(produced == 2 && handedOff);
-    assert(send(queue->frames[0],1));
+    unsigned sendRow = 0;
+    traceActive = true;
+    assert(send(queue->frames[0],1,sendRow) == SendResult::Paused);
+    assert(sendRow == 0);
+    traceActive = false;
+    assert(send(queue->frames[0],1,sendRow) == SendResult::Complete);
+    assert(sendRow == height);
     consumed = 1;
     assert(!nx769j_preview_copy(image,1116,2480,12));
     assert(produced == 3);
-    assert(send(queue->frames[1],2));
-    assert(send(queue->frames[0],3));
+    sendRow = 0;
+    assert(send(queue->frames[1],2,sendRow) == SendResult::Complete);
+    sendRow = 0;
+    assert(send(queue->frames[0],3,sendRow) == SendResult::Complete);
     // Simulate a drained, freed preview queue. Edge observation must not
     // read it or depend on the USB worker completing a new sample.
     produced = consumed = limit;

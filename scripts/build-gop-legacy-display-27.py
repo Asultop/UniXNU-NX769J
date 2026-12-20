@@ -231,7 +231,8 @@ def compile_cpp(src, dst, extra=()):
             cmd.append(value)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+            '-Wno-missing-designated-field-initializers', '-Wno-reorder-init-list',
+            '-Wno-deprecated-enum-enum-conversion',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / '.cache/fakeroot/usr/include'), *extra]
     run(cmd, cwd=r['directory'])
     check_object(dst.read_bytes(), src.stem)
@@ -291,6 +292,17 @@ text = text.replace(declaration, declaration + '\nextern "C" bool nx769j_half_co
                     '\nextern "C" void nx769j_half_copy_observed(uint64_t,uint64_t);')
 text = text.replace(half_callback, 'nx769j_half_copy_observed(copyEnd-copyStart,length);')
 text = patch_direct_scanout(text)
+include = '#include <IOKit/IOLib.h>'
+require(text.count(include) == 1, 'Expected one IOLib include')
+declarations = ('\n#include "../../kits/nx769j/usb/Nx769jScreenshot.h"'
+                '\nextern "C" void nx769j_shot_arm(void *);'
+                '\nextern "C" bool nx769j_scanout_capture(void *, uint8_t *);')
+text = text.replace(include, include + declarations, 1)
+text += """
+extern "C" bool nx769j_scanout_capture(void *panel, uint8_t *out) {
+    return panel && out && static_cast<NativeLegacyDisplay *>(panel)->nxCaptureRGB(out);
+}
+"""
 staged = OUT / original.name
 text = text.replace(declaration, declaration + '\nextern "C" void nx769j_bgra_copy_observed('
                     'uint64_t,uint64_t,const uint32_t *,uint64_t,uint64_t,uint64_t,uint64_t,uint32_t,uint32_t);')

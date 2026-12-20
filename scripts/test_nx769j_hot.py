@@ -38,6 +38,16 @@ class Link:
 
 
 class DualTests(unittest.TestCase):
+    def test_kernel_archive_retains_late_console_services(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / 'package/usb/Nx769jCdc.c').read_text(encoding='utf-8')
+        builder = (root / 'scripts/build-nx769j-cdc.py').read_text(encoding='utf-8')
+        self.assertEqual(source.count('#if !defined(NX769J_CDC_EARLY) || defined(NX769J_CDC_LATE_FEATURES)'), 10)
+        self.assertIn('-DNX769J_CDC_LATE_FEATURES=1', builder)
+        self.assertIn('-ffile-prefix-map={DEVICE}=/nx769j', builder)
+        self.assertIn('NX769J SHOT1 ', source)
+        self.assertNotIn('if (keyinject) key_byte', source)
+
     def test_windows_incomplete_location(self):
         import sys
         module = sys.modules[hot.paired_ports.__module__]

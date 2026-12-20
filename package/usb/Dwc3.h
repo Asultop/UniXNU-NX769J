@@ -49,11 +49,16 @@ struct dwc3_platform {
 
 struct dwc3;
 #ifdef NX769J_DUAL_CDC
-/* One short request/reply at a time, independent of console DTR and RX.
- * The observer owns both calls. Session changes invalidate partial messages. */
+/* One DMA block at a time, independent of console DTR and RX. The observer
+ * serializes these calls with poll. A new session cancels both directions. */
+#define DWC3_HOT_BYTES 4096u
 uint32_t dwc3_hot_session(const struct dwc3 *d);
 size_t dwc3_hot_read(struct dwc3 *d, void *dst, size_t bytes);
+int dwc3_hot_pending(const struct dwc3 *d);
+int dwc3_hot_write(struct dwc3 *d, const void *src, size_t bytes, int final);
 int dwc3_hot_reply(struct dwc3 *d, const void *src, size_t bytes);
+/* On loss of framing, wait for a new DTR assertion on the data port. */
+void dwc3_hot_abort(struct dwc3 *d);
 #endif
 size_t dwc3_context_bytes(void);
 /* Platform must have already established device role, PHY/clocks, power and

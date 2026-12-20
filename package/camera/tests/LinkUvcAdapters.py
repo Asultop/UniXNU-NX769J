@@ -43,6 +43,14 @@ SITES = {
 }
 
 
+def stable_compile_paths(command, tree):
+    """Keep source paths and cstrings independent of the private build root."""
+    root = Path(tree)
+    if not root.is_absolute():
+        raise ValueError('private build root must be absolute')
+    return [*command, f'-ffile-prefix-map={root}=/unixnu']
+
+
 def check_output(tree, dest, audit, bindings):
     """Read actual chained pointers from the emitted file, including authentication fields."""
     sys.path.insert(0, str(tree / 'kits/XnuPrelink'))
@@ -217,7 +225,8 @@ def rebuild(tree, obj, temp, jobs):
         if path in block_objects or path.name in iig_objects:
             command.extend(['-Xclang', '-fptrauth-block-descriptor-pointers'])
         command.extend(['-ivfsoverlay', str(overlay), '-MD', '-MF', str(result) + '.d'])
-        completed = subprocess.run(command, cwd=recipe['directory'], capture_output=True, text=True)
+        completed = subprocess.run(stable_compile_paths(command, tree), cwd=recipe['directory'],
+                                   capture_output=True, text=True)
         require(not completed.returncode, f'{path}\n{completed.stderr[-1600:]}')
         check_object(result.read_bytes(), result.name)
         if path.name in iig_objects:

@@ -351,10 +351,10 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
 """ + surface, "fence before surface access")
     text = _replace_once(text, "            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}\n",
                          "", "single global fence")
-    text = _replace_once(text, "    void startDirect() {", STAGING.read_text(encoding="utf-8") +
+    text = _replace_once(text, "    void startDirect() {", "public:\n" + STAGING.read_text(encoding="utf-8") +
                          "\n" + STAGING.with_name("Nx769jDirectTarget.inc").read_text(encoding="utf-8") +
                          "\n" + STAGING.with_name("Nx769jOverlap.inc").read_text(encoding="utf-8") +
-                         "\n    void startDirect() {", "staging buffers")
+                         "\nprivate:\n    void startDirect() {", "staging buffers")
     text = _replace_once(text, "    uint64_t validatedAtMach[8];",
                          "    uint64_t nxHid[8];\n    uint64_t validatedAtMach[8];", "touch stamp")
     for index in ("i", "0"):

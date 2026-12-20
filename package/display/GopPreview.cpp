@@ -8,6 +8,8 @@
 
 extern "C" void nx769j_preview_status(void);
 extern "C" int nx769j_cdc_preview_row(const char *, unsigned);
+extern "C" uint32_t nx769j_ui_trace_active(void);
+extern "C" uint64_t nx769j_last_touch_abs(void);
 
 namespace {
 constexpr unsigned width = 1116, height = 2480, limit = 7;
@@ -67,6 +69,21 @@ uint64_t deviceUs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000;
+}
+
+// R86 measured 148-155 ms for a full uncached readback. Give diagnostic
+// gesture records priority through the entire trace, including the lift.
+// A physical swipe has no trace token. Allow the post-lift animation to
+// settle before capturing a new preview or resuming an existing one.
+bool interactionBusy() {
+    if (nx769j_ui_trace_active()) return true;
+    const uint64_t touch = nx769j_last_touch_abs();
+    if (!touch) return false;
+    const uint64_t now = mach_absolute_time();
+    if (now < touch) return true;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - touch, &ns);
+    return ns < 250000000ULL;
 }
 
 // The display work loop serializes CPU copies and clears. Keep each closed
@@ -153,10 +170,13 @@ unsigned encode(const uint16_t *row, uint16_t *out) {
     return n;
 }
 
-bool send(const Preview &frame, uint32_t sequence) {
+enum class SendResult { Paused, Complete, Failed };
+
+SendResult send(const Preview &frame, uint32_t sequence, unsigned &y) {
     static const char hex[] = "0123456789abcdef";
     char *line = queue->line;
-    for (unsigned y = 0; y < height;) {
+    for (; y < height;) {
+        if (interactionBusy()) return SendResult::Paused;
         unsigned end = y + 1;
         while (end < height && !memcmp(frame.rows[y], frame.rows[end], sizeof(frame.rows[y]))) end++;
         const uint32_t header[] = {sequence, frame.copy, (uint32_t)frame.us, (uint32_t)(frame.us >> 32),
@@ -167,7 +187,7 @@ bool send(const Preview &frame, uint32_t sequence) {
         uint32_t sum = ~crc(crc(~0u, header, sizeof(header)), pixels, size);
         int n = snprintf(line, 96, "\nNX769J FB V3 %u %u %llu %u %u %08x ", sequence, frame.copy,
                          (unsigned long long)frame.us, y, end - y, sum);
-        if (n < 1 || n >= 96) return false;
+        if (n < 1 || n >= 96) return SendResult::Failed;
         for (unsigned i = 0; i < size; i++) {
             line[n++] = hex[pixels[i] >> 4];
             line[n++] = hex[pixels[i] & 15];
@@ -175,28 +195,39 @@ bool send(const Preview &frame, uint32_t sequence) {
         line[n++] = '\n';
         // Only this worker may retry a busy mailbox. Console and panic
         // writers never wait. Do not duplicate a successfully published row.
-        for (unsigned attempt = 0; !nx769j_cdc_preview_row(line, (unsigned)n); ++attempt) {
-            if (attempt == 7) return false;
+        for (unsigned attempt = 0;; ++attempt) {
+            if (interactionBusy()) return SendResult::Paused;
+            if (nx769j_cdc_preview_row(line, (unsigned)n)) break;
+            if (attempt == 7) return SendResult::Failed;
             IOSleep(1);
         }
         // Leave room for kernel messages, watchdog ACKs and recovery traffic.
         y = end;
         IOSleep(1 + (unsigned)n / 384);
     }
-    return true;
+    return SendResult::Complete;
 }
 
 void worker(void *, wait_result_t) {
     uint32_t i = queue ? 0 : limit;
+    unsigned row = 0;
     uint64_t start = mach_absolute_time();
     for (;;) {
         if (i < limit && __atomic_load_n(&produced, __ATOMIC_ACQUIRE) != i) {
-            if (!send(queue->frames[i & 1], i + 1)) printf("NX769J GOP incomplete=%u\n", i + 1);
-            __atomic_store_n(&consumed, ++i, __ATOMIC_RELEASE);
-            if (i == limit) {
-                // The last release publication was the producer's final access.
-                IOFreeData(queue, sizeof(Queue));
-                queue = nullptr;
+            const auto result = send(queue->frames[i & 1], i + 1, row);
+            if (result == SendResult::Paused) {
+                // Retain the frame and the first unsent row. Return to the
+                // outer loop so a long gesture run still gets status reports.
+                IOSleep(25);
+            } else {
+                if (result == SendResult::Failed) printf("NX769J GOP incomplete=%u\n", i + 1);
+                row = 0;
+                __atomic_store_n(&consumed, ++i, __ATOMIC_RELEASE);
+                if (i == limit) {
+                    // The last release publication was the producer's final access.
+                    IOFreeData(queue, sizeof(Queue));
+                    queue = nullptr;
+                }
             }
         } else {
             IOSleep(i == limit ? 1000 : 100);
@@ -274,12 +305,19 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
     // RAM45 exhausted five samples before Settings activated. Keep two later views.
     constexpr uint64_t spacing[limit] = {0, 0, 2, 10, 30, 25, 30};
     if (index < limit && (!index || !logo) && us >= nextAttempt &&
-        us - last >= spacing[index] * 1000000ULL && index - __atomic_load_n(&consumed, __ATOMIC_ACQUIRE) < 2) {
+        us - last >= spacing[index] * 1000000ULL && index - __atomic_load_n(&consumed, __ATOMIC_ACQUIRE) < 2 &&
+        !interactionBusy()) {
         Preview &frame = queue->frames[index & 1];
         frame.us = us;
         frame.copy = copy;
         // Both the padded BGRA source and the packed GOP contain 1116 visible pixels.
         for (unsigned y = 0; y < height; y++) {
+            // A contact can arrive while reading an idle frame. Stop at
+            // the next strip, leaving this unpublished slot producer-owned.
+            if ((y & 31u) == 31u && interactionBusy()) {
+                __atomic_store_n(&sampling, 0, __ATOMIC_RELEASE);
+                return logo;
+            }
             const auto row = pixels + y * pitch;
             if (!(reinterpret_cast<uintptr_t>(row) & 7)) {
                 using Pair = uint64_t __attribute__((may_alias));

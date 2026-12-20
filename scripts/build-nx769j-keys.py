@@ -41,7 +41,8 @@ def compile_command(record, destination, source):
             command.append('-DNX769J_KEY_HID=1')
     # The same warning set as build-nx769j-probes.py: XNU's own headers trip the rest.
     return command + ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
-                      '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                      '-Wno-missing-designated-field-initializers', '-Wno-reorder-init-list',
+                      '-Wno-deprecated-enum-enum-conversion',
                       '-Wno-unnecessary-virtual-specifier', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
 
 

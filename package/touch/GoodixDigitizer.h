@@ -54,8 +54,9 @@ struct DigitizerDelivery {
     uint16_t pending = 0;
     unsigned budget = 0, stalled = 0, presses = 0, lifts = 0, refused = 0, retries = 0;
 
+private:
     template<class Send>
-    bool submit(const ContactFrame &frame, const Send &send) {
+    bool commit(const ContactFrame &frame, const Send &send) {
         DigitizerReport report;
         ContactFrame next;
         unsigned started = 0, ended = 0;
@@ -89,6 +90,15 @@ struct DigitizerDelivery {
         return true;
     }
 
+public:
+    template<class Send>
+    bool submit(const ContactFrame &frame, const Send &send) {
+        // Finish the old stroke first. A reused ID might be a one-frame
+        // tap, so submit its fresh tip now if HID accepted the lift.
+        if ((pending & frame.mask) && !commit(frame, send)) return false;
+        return commit(frame, send);
+    }
+
     // Preserve accepted survivors at their last coordinates. Never replay
     // a rejected press or movement. The polling worker owns all state.
     template<class Send>
@@ -103,7 +113,7 @@ struct DigitizerDelivery {
         }
         --budget;
         ++retries;
-        submit(delivered, send);
+        commit(delivered, send);
     }
 };
 } // namespace nx769j_touch
