@@ -12,6 +12,8 @@ static uint64_t mach_absolute_time() { return clockNs; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static unsigned copies;
 static unsigned beats, trips;
+static unsigned thermalFlags;
+extern "C" void nx769j_thermal_sample(int, unsigned flags) { thermalFlags=flags; }
 extern "C" void nx769j_kernel_heartbeat(unsigned trip) {
     if (trip) ++trips;
     else ++beats;
@@ -19,8 +21,9 @@ extern "C" void nx769j_kernel_heartbeat(unsigned trip) {
 extern "C" uint32_t nx769j_gop_copy_number(void) { return copies; }
 static unsigned gpuSubmits;
 extern "C" uint32_t nx769j_compositor_submits(void) { return gpuSubmits; }
-static bool control, bcl;
-static unsigned badSid, polls[8];
+static bool control, bcl, full = true, fullSpecified;
+static unsigned badSid, polls[8], wakes;
+extern "C" void nx769j_smp_wake(void) { ++wakes; }
 static uint8_t bclRegs[8][256];
 static bool currentTimeout;
 extern "C" nx769j_bcl::Current nx769j_bcl_current(uint8_t *out) {
@@ -49,6 +52,11 @@ static bool PE_parse_boot_argn(const char *name, unsigned *out, unsigned size) {
     if (!std::strcmp(name, "nx769j-epss")) {
         *out = control;
         return control;
+    }
+    if (!std::strcmp(name, "nx769j-opp-full")) {
+        assert(size == sizeof(*out));
+        *out = full ? 1 : 0;
+        return fullSpecified;
     }
     assert(!std::strcmp(name, "nx769j-opp-ro") && size == sizeof(*out));
     *out = option;
@@ -91,6 +99,18 @@ static void processor_cpu_load_info(processor *cpu, unsigned ticks[4]) {
 #include "../ObserverEpss.cpp"
 
 static void checkGovernor() {
+    lastWake = 0;
+    touchStart = 0;
+    wakes = 0;
+    nx769j_opp_touch(clockNs);
+    assert(touchStart == clockNs && wakes == 1);
+    // A rejected wake window still renews the houji boost window.
+    nx769j_opp_touch(clockNs + 7999999);
+    assert(touchStart == clockNs + 7999999 && wakes == 1);
+    nx769j_opp_touch(clockNs + 16000000);
+    assert(touchStart == clockNs + 16000000 && wakes == 2);
+    lastWake = 0;
+    touchStart = 0;
     // EPSS uses cc < first_cc. cc == 1 alone is insufficient.
     using nx769j_epss::decode;
     assert(!decode(0x40010023, 1).boost && decode(0x40020023, 3).boost);
@@ -217,9 +237,9 @@ static void checkGovernor() {
                 for (unsigned d = 1; d < 4; ++d) {
                     const auto &p = policies[d];
                     const auto &lut = tables[d];
-                    const unsigned top = expected == Minimum ? 0 : expected == Third ? lut.highest / 3 :
-                                         expected == Half ? lut.highest / 2 : lut.highest * 3 / 4;
-                    assert(!p.failed && p.ceiling == lut.atMost(top) && p.current == p.ceiling);
+                    const unsigned supplyRow = lut.atMost(supply.cap(lut.highest));
+                    const unsigned ceiling = supplyRow < p.thermal.row ? supplyRow : p.thermal.row;
+                    assert(!p.failed && p.ceiling == ceiling && p.current <= p.ceiling);
                     assert(domains[d * 1024 + 0x320/4] == lut.index[p.current]);
                 }
                 assert(domains[0x320/4] == 18);
@@ -292,6 +312,28 @@ static void checkGovernor() {
     assert(beats == 1 && !trips);
     // EPSS alone can govern the CPU but cannot grant GPU or ADSP power.
     assert(!nx769j_opp_cx_ready() && !nx769j_adsp_power_ready());
+    if (full) {
+        for (unsigned d = 1; d < 4; ++d) {
+            const auto &p = policies[d];
+            const auto &lut = tables[d];
+            assert(!p.failed && p.current == lut.rows - 1 && p.ceiling == lut.rows - 1);
+        }
+        for (auto &word : sensors) word = (1u << 21) | 850;
+        clockNs += 100000001;
+        nx769j_opp_tick(1);
+        assert(!trips && !thermalFlags);
+        for (unsigned d = 1; d < 4; ++d) assert(policies[d].ceiling == tables[d].rows - 1);
+        clockNs += 100000001;
+        nx769j_opp_tick(1);
+        assert(!trips);
+        for (unsigned d = 1; d < 4; ++d) assert(policies[d].ceiling < tables[d].rows - 1);
+        for (unsigned i = 0; i < 9; ++i) {
+            clockNs += 100000001;
+            nx769j_opp_tick(1);
+        }
+        assert(trips == 1 && thermalFlags == 1);
+        return;
+    }
     const int gpu = temperature[4];
     temperature[4] = 700;
     assert(!nx769j_opp_cx_ready());
@@ -308,18 +350,30 @@ static void checkGovernor() {
     for (int i = 0; i < 4; ++i) tick(0);
     for (unsigned d = 1; d < 4; ++d) assert(policies[d].current == 0);
     tick(1u << 6);
-    assert(policies[2].current == policies[2].ceiling && policies[3].current == 0);
+    assert(policies[2].current == tables[2].atLeast(tables[2].highest * 3 / 5));
+    assert(policies[2].current < policies[2].ceiling && policies[3].current == 0);
+    const unsigned wakesBeforeDrag = wakes;
     nx769j_opp_touch(clockNs);
-    auto burst = touchStart;
-    for (int i = 0; i < 6; ++i) { tick(0); nx769j_opp_touch(clockNs); }
-    assert(touchStart == burst && policies[2].hints && !policies[1].hints);
+    for (int i = 0; i < 6; ++i) {
+        clockNs += 50000000;
+        tick(0);
+        nx769j_opp_touch(clockNs);
+        assert(touchStart == clockNs);
+    }
+    for (unsigned d = 1; d < 4; ++d) {
+        assert(policies[d].hints && policies[d].current == policies[d].ceiling);
+        assert(!policies[d].failed);
+    }
+    assert(wakes == wakesBeforeDrag + 7);
     ++copies; tick(1u << 3); ++copies; tick(0);
-    assert(policies[3].hints && !policies[1].hints);
-    for (int i = 0; i < 12; ++i) tick(0);
-    const unsigned hints = policies[3].hints;
+    assert(policies[3].hints);
+    // The houji boost lasts one second after the final accepted report.
+    for (int i = 0; i < 21; ++i) tick(0);
+    const unsigned hints = policies[3].hints, otherHints = policies[1].hints;
     ++gpuSubmits;
     tick(1u << 3);
-    assert(lastSubmitAt == clockNs && policies[3].hints == hints + 1 && !policies[1].hints);
+    assert(lastSubmitAt == clockNs && policies[3].hints == hints + 1);
+    assert(policies[1].hints == otherHints + 1);
     for (int i = 0; i < 6; ++i) tick(0);
     const unsigned expired = policies[3].hints;
     tick(1u << 3);
@@ -340,7 +394,7 @@ static void checkGovernor() {
     sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 849;
     tick(0xff); tick(0xff);
     assert(!trips && beats > before);
-    sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 850;
+    sensors[1024 + 0xa0/4 + 2] = (1u << 21) | 900;
     tick(0xff); tick(0xff);
     assert(trips == 1);
     nx769j_opp_tick(0);
@@ -348,8 +402,15 @@ static void checkGovernor() {
 }
 
 int main(int argc, char **argv) {
+    const bool fullRun = argc > 1 && !std::strcmp(argv[1], "full");
+    const bool conservativeRun = argc > 1 && !std::strcmp(argv[1], "conservative");
     bcl = argc > 1 && !std::strcmp(argv[1], "bcl");
-    if (bcl || (argc > 1 && !std::strcmp(argv[1], "control"))) { checkGovernor(); return 0; }
+    fullSpecified = conservativeRun || (argc > 1 && !std::strcmp(argv[1], "control"));
+    if (fullSpecified) full = false;
+    if (bcl || fullRun || fullSpecified || (argc > 1 && !std::strcmp(argv[1], "control"))) {
+        checkGovernor();
+        return 0;
+    }
     if (argc > 1 && !std::strcmp(argv[1], "off")) option = 0;
     failTm = argc > 1 && !std::strcmp(argv[1], "no-tm");
     for (unsigned d = 0; d < 4; ++d) {

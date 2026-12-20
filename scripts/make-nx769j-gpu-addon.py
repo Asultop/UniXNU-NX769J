@@ -4,7 +4,7 @@ that lets AMFI run it.
 
   make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT [--clients NAME,... | --system-clients]
   make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT --vktest-only SIGNED_DIR
-  For 24A446 use build-nx769j-metal2vulkan.py sign and image. [--clients NAME,...]
+  make-nx769j-gpu-addon.py TRUST_IN ADDON_OUT TRUST_OUT --nmv2 SIGNED_DIR [--clients NAME,...]
 
 The addon is UniXNU's NGPUADD2 file (scripts/make-gpu-addon.py layout: "NGPUADD2", u32 count, u32 0, u64 total bytes; per file
 u32 path bytes with its NUL, u32 mode, u64 size, u64 compressed size, the path padded to 8, the zlib stream padded to 8). The
@@ -169,6 +169,90 @@ def verify_packed_files(body, entries):
         subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
 
 
+def native_metal_clients(extra=None):
+    names = ['vktest']
+    if extra is not None:
+        if extra == '*':
+            return ['*']
+        for name in extra.split(','):
+            if name != '@ios-apps' and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}', name):
+                raise ValueError(f'invalid NativeMetal executable name: {name!r}')
+            if name not in names:
+                names.append(name)
+    if sum(len(name) + 1 for name in names) > 1024:
+        raise ValueError('NativeMetal client file exceeds the 1024-byte plugin limit')
+    return names
+
+
+def native_metal_v2_files(directory, clients=None, open_settings=False):
+    names = native_metal_clients(clients)
+    # NativeMetal V2 is an arm64e iOS 27 build. The signed input directory is flat:
+    # NativeAdrenoMetal.bundle/ (executable, Info.plist, _CodeSignature/CodeResources)
+    # and vktest (nm-gpubench renamed so the kernel's existing job trace matches it).
+    directory = directory.resolve()
+    bundle = directory / 'NativeAdrenoMetal.bundle'
+    plugin = bundle / 'NativeAdrenoMetal'
+    plist_path = bundle / 'Info.plist'
+    seal = bundle / '_CodeSignature/CodeResources'
+    probe = directory / 'vktest'
+    for path in (plugin, plist_path, seal, probe):
+        if not path.is_file():
+            raise SystemExit(f'missing signed NativeMetal V2 input: {path}')
+    for path in (bundle, probe):
+        subprocess.run(['codesign', '--verify', '--strict', str(path)], check=True)
+    for path in (plugin, probe):
+        archs = subprocess.check_output(['lipo', '-archs', str(path)], text=True).split()
+        if archs != ['arm64e']:
+            raise SystemExit(f'{path.name}: expected arm64e, got {archs!r}')
+    info = plistlib.loads(plist_path.read_bytes())
+    expected = {'CFBundleName': 'NativeAdrenoMetal', 'CFBundleExecutable': 'NativeAdrenoMetal',
+                'NSPrincipalClass': 'NativeAdrenoMetalDevice',
+                'MetalPluginClassName': 'NativeAdrenoMetalDevice'}
+    for key, want in expected.items():
+        if info.get(key) != want:
+            raise SystemExit(f'{plist_path}: {key} must be {want!r}, got {info.get(key)!r}')
+    raw = subprocess.check_output(['codesign', '-d', '--entitlements', '-', '--xml', str(probe)],
+                                  stderr=subprocess.PIPE)
+    entitlements = plistlib.loads(raw)
+    if entitlements.get('com.apple.private.security.no-container') is not True:
+        raise SystemExit('vktest: missing com.apple.private.security.no-container')
+    if entitlements.get('com.apple.private.memorystatus') is not True:
+        raise SystemExit('vktest: missing memorystatus entitlement for the probe budget')
+    classes = entitlements.get('com.apple.security.iokit-user-client-class') or []
+    required = {'AGXDeviceUserClient', 'IOSurfaceRootUserClient'}
+    if not required.issubset(set(classes)):
+        raise SystemExit(f'vktest: expected signed user clients {sorted(required)!r}, got {classes!r}')
+    label = 'org.unixnu.nx769j.vktest'
+    environment = {'NM_GPU_TIMESTAMPS': '1'}
+    if open_settings:
+        if entitlements.get('com.apple.springboard.launchapplications') is not True:
+            raise SystemExit('vktest: missing application-launch entitlement for Settings smoke')
+        environment['NXNM_OPEN_SETTINGS'] = '1'
+    job = plistlib.dumps(dict(
+        Label=label,
+        ProgramArguments=['/private/var/ngpu/bin/vktest'],
+        EnvironmentVariables=environment,
+        RunAtLoad=True, UserName='mobile', StandardOutPath='/dev/console',
+        StandardErrorPath='/dev/console'))
+    entries = [
+        ('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', 0o755, plugin.read_bytes()),
+        ('addons/NativeAdrenoMetal.bundle/Info.plist', 0o644, plist_path.read_bytes()),
+        ('addons/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources', 0o644, seal.read_bytes()),
+        ('addons/NativeAdrenoMetal.publish', 0o644, b'NativeMetalV2 iOS27\n'),
+        ('addons/NativeAdrenoMetal.clients', 0o644, ('\n'.join(names) + '\n').encode()),
+        ('bin/vktest', 0o755, probe.read_bytes()),
+        (f'daemons/{label}.plist', 0o644, job),
+        ('addons/NativeAdrenoMetal.manifest', 0o644,
+         ('format NGPUADD2\nbackend NativeMetalV2\nabi 2\nbundle NativeAdrenoMetal\n'
+          'probe nm-gpubench\nclients ' + ','.join(names) + '\n').encode()),
+    ]
+    if open_settings:
+        entries.append(('addons/NativeAdrenoMetal.ui-test', 0o644, b'Settings\n'))
+    body = b''.join(inline(name, mode, data) for name, mode, data in entries)
+    verify_packed_files(body, entries)
+    return body, len(entries), [plugin, probe]
+
+
 def vulkan_files(directory):
     client = directory / 'vktest'
     library = directory / 'libvulkan_freedreno.dylib'
@@ -195,19 +279,34 @@ def main():
     parser.add_argument('trust_in', type=Path)
     parser.add_argument('addon_out', type=Path)
     parser.add_argument('trust_out', type=Path)
+    parser.add_argument('--open-settings', action='store_true',
+                        help='after the NativeMetal probe, ask SpringBoard to open Settings')
     parser.add_argument('--system-clients', action='store_true',
-                        help='add backboardd and SpringBoard to the test clients')
+                        help='admit all Metal clients through the service-scoped Sheng policy')
     mode = parser.add_mutually_exclusive_group()
     clients = 'vktest,mtltest'
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--clients', help='executable names and optional @ios-apps selector')
+    selection.add_argument('--clients', help='executable names and optional @ios-apps selector (NMV2 always includes vktest)')
     mode.add_argument('--vktest-only', type=Path, metavar='SIGNED_DIR')
+    mode.add_argument('--nmv2', type=Path, metavar='SIGNED_DIR',
+                      help='signed arm64e NativeMetal V2 bundle plus vktest probe directory')
     args = parser.parse_args()
+    if args.open_settings and args.nmv2 is None:
+        parser.error('--open-settings requires --nmv2')
     trust_in, addon_out, trust_out = args.trust_in, args.addon_out, args.trust_out
     if args.vktest_only is not None:
         if args.clients is not None or args.system_clients:
             parser.error('--vktest-only does not include a Metal plugin')
         body, count, executables = vulkan_files(args.vktest_only)
+    elif args.nmv2 is not None:
+        if args.system_clients:
+            if args.clients is not None:
+                parser.error('--system-clients cannot be combined with --clients')
+            args.clients = '*'
+        try:
+            body, count, executables = native_metal_v2_files(args.nmv2, args.clients, args.open_settings)
+        except ValueError as exc:
+            parser.error(str(exc))
     else:
         if args.system_clients:
             clients += ',backboardd,SpringBoard'

@@ -1,0 +1,129 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -37107,14 +37107,119 @@
+     return f;
+ }
+ 
++// Houji's 24A446 GPU path supports native NMBAR002 archives in AdrenoMetal but
++// rejects every foreign Apple archive. NX769J NativeMetal V2 cannot parse
++// NMBAR002, so it keeps the same foreign-file refusal by default. An explicit
++// experiment may admit only ImageIO's archive as an empty object.
++static NSURL *nm_v2_normalize_archive_file_url(NSURL *url) {
++    if (!url) return nil;
++    if (url.isFileURL) return url;
++    if (url.scheme.length || url.host.length) return nil;
++    NSString *path = url.path;
++    if (!path.length || ![path hasPrefix:@"/"]) return nil;
++    return [NSURL fileURLWithPath:path];
++}
++
++static bool nm_v2_foreign_archive_magic(const uint8_t magic[8], ssize_t got) {
++    if (got != 8 || memcmp(magic, "NMBAR002", 8) == 0) return false;
++    if (magic[0] == 0xcf && magic[1] == 0xfa && magic[2] == 0xed && magic[3] == 0xfe) return true;
++    if (magic[0] == 0xca && magic[1] == 0xfe && magic[2] == 0xba &&
++        (magic[3] == 0xbe || magic[3] == 0xbf)) return true;
++    if ((magic[0] == 0xbe || magic[0] == 0xbf) && magic[1] == 0xba &&
++        magic[2] == 0xfe && magic[3] == 0xca) return true;
++    return false;
++}
++
++static bool nm_v2_imageio_empty_archive_path(const char *path) {
++    if (!path || path[0] != '/' || strstr(path, "/..")) return false;
++    static constexpr const char *allowed[] = {
++        "/System/Library/Frameworks/ImageIO.framework/archive.metallib",
++        "/System/Cryptexes/OS/System/Library/Frameworks/ImageIO.framework/archive.metallib",
++        "/private/preboot/Cryptexes/OS/System/Library/Frameworks/ImageIO.framework/archive.metallib",
++    };
++    for (const char *candidate : allowed)
++        if (strcmp(path, candidate) == 0) return true;
++    return false;
++}
++
++static bool nm_v2_allow_system_imageio_archive() {
++    static const bool allow = [] {
++        const char *value = getenv("NATIVE_METAL_ALLOW_SYSTEM_IMAGEIO_ARCHIVE");
++        return value && value[0] == '1' && value[1] == '\0';
++    }();
++    return allow;
++}
++
++static bool nm_v2_refuse_system_foreign_archives() {
++    static const bool refuse = [] {
++        const char *value = getenv("NATIVE_METAL_REFUSE_SYSTEM_FOREIGN_ARCHIVE");
++        return value && value[0] == '1' && value[1] == '\0';
++    }();
++    return refuse;
++}
++
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
+                                                  error:(NSError **)error {
+-    (void)descriptor;
+-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
+-    if (error) {
+-        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+-    }
+-    return nil;
++    NSURL *fileURL = descriptor.url ? nm_v2_normalize_archive_file_url(descriptor.url) : nil;
++    if (descriptor.url && !fileURL) {
++        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"a file URL is required");
++        return nil;
++    }
++
++    bool openEmptySystemArchive = false;
++    if (fileURL) {
++        const char *path = fileURL.fileSystemRepresentation;
++        const int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
++        if (fd >= 0) {
++            struct stat st = {};
++            const bool regular = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
++            uint8_t magic[8] = {};
++            const ssize_t got = regular ? pread(fd, magic, sizeof(magic), 0) : -1;
++            char resolved[1024] = {};
++            const char *canonical = nullptr;
++            const bool foreign = nm_v2_foreign_archive_magic(magic, got);
++            if (foreign) {
++#ifdef F_GETPATH
++                if (fcntl(fd, F_GETPATH, resolved) == 0 && resolved[0] == '/')
++                    canonical = resolved;
++#endif
++                if (!canonical) canonical = realpath(path, resolved);
++            }
++            close(fd);
++            if (foreign) {
++                const bool rootReadOnly = st.st_uid == 0 && (st.st_mode & 0002) == 0;
++                const bool allowed = !nm_v2_refuse_system_foreign_archives() &&
++                    nm_v2_allow_system_imageio_archive() && rootReadOnly && canonical &&
++                    nm_v2_imageio_empty_archive_path(canonical);
++                if (allowed) {
++                    static std::atomic<unsigned> accepted{0};
++                    if (accepted.fetch_add(1, std::memory_order_relaxed) < 8)
++                        fprintf(stderr, "[NM-V2] ImageIO binary archive opened empty: %s\n", canonical);
++                    openEmptySystemArchive = true;
++                } else {
++                    static std::atomic<unsigned> refused{0};
++                    if (refused.fetch_add(1, std::memory_order_relaxed) < 4)
++                        fprintf(stderr, "[NM-V2] foreign binary archive refused: %s\n",
++                                canonical ? canonical : "unresolved path");
++                    if (error)
++                        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                               @"foreign binary archive is unsupported");
++                    return nil;
++                }
++            }
++        }
++    }
++
++    if (!openEmptySystemArchive) {
++        if (error)
++            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
++        return nil;
++    }
++    NMV2BinaryArchive *archive = [NMV2BinaryArchive new];
++    if (!archive) return nil;
++    archive->_device = (id<MTLDevice>)self;
++    if (error) *error = nil;
++    return archive;
+ }
+ 
+ // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /

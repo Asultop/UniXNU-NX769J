@@ -1,8 +1,36 @@
 # NativeMetal V2 on iOS 27 (24A446)
 
-> Current status: read [NATIVEMETAL-IOS27-USERLAND.md](NATIVEMETAL-IOS27-USERLAND.md)
-> first. It supersedes the early hardware and handoff records. The
-> [documentation index](README.md) identifies the current and historical files.
+## R54-based NativeMetal branch
+
+Start from the local tag `nx769j-r54-stable` (d46e568). The reference boot
+SHA-256 is `d535f9c9200e9421fd54bdd55c0c0adfc4221ee3b1a3489ad3d72498c2d50b6b`.
+Keep the R54 kernel ABI, 60 Hz paired pipes and three splash slots. The
+NativeMetal plugin has no Turnip library in its addon. The Rust backend
+submits PM4 through NativeAdreno ABI 2 and can use the kernel's 60-entry
+method 19 for imported memory.
+
+Apply the full series before building. Patch 0016 embeds a Metal compute
+shader for the RGhA to BGRA conversion, including the source stride of
+8960 and output stride of 4464. Backboardd owns the worker. The kernel
+copies the result to an available splash page after completion and verifies
+the latch. R54 timing fields remain in use. The bridge's completion time
+does not measure GPU cycles, so the presenter reports unsupported hardware
+timestamps. Patch 0017 fixes deferred sampler LOD parameters, resource
+barrier selection and render pipeline function lookup.
+
+After the Mac build below, use `python scripts/build-nx769j-native-image.py
+--source R54_BOOT --build BUILD_OUT --output OUT/boot.img --avbtool AVBTOOL
+--report OUT/repack.json`. Supply `--kernel adapters.macho --watchdog-loader
+LOADER_DIR` for a strictly linked thermal and reset diagnostic build.
+The loader must pin the same expanded kernel. The image retains the R54
+client list, storage service, networking configuration and Data seed.
+
+Run `scripts/test_nx769j_nativemetal_sdk.py --audit SOURCE BOARD_INCLUDE
+GENERATED_INCLUDE` on the compiler host. The iPhoneOS 26.5 audit found
+489 direct selector matches out of 603 across 25 paired protocols. Another
+49 protocols lack a direct pair. Optional and inherited methods require
+individual checks. This metric does not establish runtime compatibility.
+Read [the earlier runs](NATIVEMETAL-IOS27-USERLAND.md) as historical evidence.
 
 ## Source pins
 

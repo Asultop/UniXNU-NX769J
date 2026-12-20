@@ -148,6 +148,39 @@ static int flag(const char *arg)
 /* The SMP sampler is the sole writer. CPU1 reads this cache line with the
  * MMU off, even when DWC3 has no host. A thermal trip stays latched. */
 static unsigned kernel_watchdog;
+static volatile uint32_t smp_wake_pending;
+static uintptr_t smp_wake_event;
+
+void nx769j_smp_wake(void)
+{
+    if (!__atomic_exchange_n(&smp_wake_pending, 1u, __ATOMIC_ACQ_REL))
+        thread_wakeup((event_t)&smp_wake_event);
+}
+
+static void smp_wait(unsigned ms)
+{
+    for (;;) {
+        if (__atomic_exchange_n(&smp_wake_pending, 0u, __ATOMIC_ACQ_REL)) return;
+        wait_result_t result = assert_wait_timeout((event_t)&smp_wake_event, THREAD_UNINT,
+                                                   ms, NSEC_PER_MSEC);
+        if (result != THREAD_WAITING) continue;
+        if (__atomic_exchange_n(&smp_wake_pending, 0u, __ATOMIC_ACQ_REL))
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        else
+            thread_block(THREAD_CONTINUE_NULL);
+        return;
+    }
+}
+
+void nx769j_thermal_sample(int peak, unsigned flags);
+void nx769j_thermal_sample(int peak, unsigned flags)
+{
+    if (!kernel_watchdog || nx769j_cdc_mailbox.heartbeat == NX_WD_TRIP) return;
+    nx769j_cdc_mailbox.peak_dC = peak;
+    nx769j_cdc_mailbox.thermal_flags = flags;
+    __asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(&nx769j_cdc_mailbox.heartbeat) : "memory");
+}
+
 void nx769j_kernel_heartbeat(unsigned trip);
 void nx769j_kernel_heartbeat(unsigned trip)
 {
@@ -159,7 +192,7 @@ void nx769j_kernel_heartbeat(unsigned trip)
     *beat = trip ? NX_WD_TRIP : next;
     __asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(beat) : "memory");
     if (trip || next == 1 || next % 100 == 0)
-        printf("NX769J WD kernel beat=%u trip=%u limit_dC=850\n", *beat, trip);
+        printf("NX769J WD kernel beat=%u trip=%u limit_dC=900 warn_dC=850\n", *beat, trip);
 }
 
 // Keep policy sampling independent of boot text painting and GOP ownership.
@@ -167,15 +200,21 @@ static void smp_worker(void *unused, wait_result_t result)
 {
     unsigned control = flag("nx769j-epss") && !flag("nx769j-opp-ro");
     kernel_watchdog = control && flag("nx769j-kick");
-    unsigned interval = control ? 50 : 250;
+    const unsigned interval = control ? 50 : 250;
     unsigned next = 1000;
-    unsigned elapsed = 0;
+    uint64_t elapsedNs = 0;
+    uint64_t cycle = mach_absolute_time();
     for (;;) {
-        IOSleep(interval);
-        elapsed += interval;
-        unsigned report = elapsed >= next;
+        smp_wait(interval);
+        const uint64_t now = mach_absolute_time();
+        uint64_t deltaNs = 0;
+        absolutetime_to_nanoseconds(now - cycle, &deltaNs);
+        cycle = now;
+        elapsedNs += deltaNs;
+        const uint64_t target = (uint64_t)next * NSEC_PER_MSEC;
+        const unsigned report = elapsedNs >= target;
         if (report) {
-            elapsed = 0;
+            elapsedNs -= target;
             next = next == 1000 ? 3000 : 5000;
         }
         nx_observer_smp_sample(report ? nx769j_cdc_busy_count() : 0, report, control);

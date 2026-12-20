@@ -5,6 +5,8 @@
 
 namespace nx769j_gpu {
 
+extern "C" void nx769j_smp_wake(void) __attribute__((weak));
+
 // Keep repeated probe invocations from displacing the compositor counters.
 class GpuJobOwners {
 public:
@@ -93,6 +95,8 @@ public:
         const uint64_t last = (uint64_t(uint32_t(pid)) << 32) | fence;
         __atomic_store_n(&counter.last, last, __ATOMIC_RELAXED);
         __atomic_add_fetch(&counter.count, 1u, __ATOMIC_RELEASE);
+        if (owner == Backboardd && stage == Submitted && nx769j_smp_wake)
+            nx769j_smp_wake();
     }
 
     Sample read(unsigned owner, Stage stage) const

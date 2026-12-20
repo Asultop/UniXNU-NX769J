@@ -25,6 +25,8 @@ extern "C" void nx769j_opp_touch(uint64_t now);
 extern "C" void nx769j_opp_tick(unsigned ready);
 extern "C" void nx769j_opp_report(unsigned ready, unsigned active);
 extern "C" void nx769j_kernel_heartbeat(unsigned trip);
+extern "C" void nx769j_thermal_sample(int peak, unsigned flags);
+extern "C" void nx769j_smp_wake(void) __attribute__((weak));
 
 namespace {
 namespace ts = nx769j_tsens;
@@ -178,11 +180,14 @@ struct IdleLoad {
     }
 };
 IdleLoad fastLoads[kCpus];
-uint64_t touchStart, lastTouch, lastFrame, lastSample, lastThermal, lastSupplyReport;
+constexpr uint64_t kTouchBoostNs = 1000000000ULL;
+constexpr uint64_t kTouchWakeNs = 16000000ULL;
+uint64_t touchStart, lastWake, lastFrame, lastSample, lastThermal, lastSupplyReport;
 unsigned lastCopy, frameHistory;
 unsigned lastSubmits;
 uint64_t lastSubmitAt;
 int temperature[ts::Groups];
+ts::ThermalStop thermalStop;
 
 uint64_t nsSince(uint64_t now, uint64_t then) {
     if (!then || now < then) return UINT64_MAX;
@@ -216,6 +221,7 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
     const unsigned power = lut.atMost(supply.cap(lut.highest));
     p.ceiling = power < p.thermal.row ? power : p.thermal.row;
     unsigned target = p.choose(lut, busy, touch, frames);
+    if (thermalStop.active && target > p.current) target = p.current;
     unsigned raw = lut.index[target];
     if (req == raw) return;
     if (!lut.containsRequest(raw) || readReg(regs, ep::lutOffset(raw)) != lut.words[raw] ||
@@ -258,11 +264,18 @@ extern "C" unsigned nx769j_opp_cx_ready(void) {
     return 0;
 }
 
-// Goodix has a single producer. A long drag must not renew the burst hint.
+// Goodix has a single producer. Follow houji by renewing the boost on every
+// accepted report. Coalesce only the worker wake to houji's 16 ms cadence.
 extern "C" void nx769j_opp_touch(uint64_t now) {
-    if (nsSince(now, lastTouch) >= 80000000)
-        __atomic_store_n(&touchStart, now, __ATOMIC_RELEASE);
-    lastTouch = now;
+    __atomic_store_n(&touchStart, now, __ATOMIC_RELEASE);
+    if (nsSince(now, lastWake) >= kTouchWakeNs) {
+        lastWake = now;
+#ifdef NX769J_OPP_HOST_TEST
+        nx769j_smp_wake();
+#else
+        if (nx769j_smp_wake) nx769j_smp_wake();
+#endif
+    }
 }
 
 extern "C" void nx769j_opp_tick(unsigned ready) {
@@ -284,19 +297,27 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     const bool sample = nsSince(now, lastThermal) >= 100000000;
     if (sample) {
         unsigned retries = 0;
+        const auto elapsedNs = nsSince(now, lastThermal);
         lastThermal = now;
         for (unsigned i = 0; i < ts::Groups; ++i)
             temperature[i] = ts::hottest(i, [](unsigned off) { return readReg(tm, off); }, retries);
-        bool valid = true, hot = false;
+        bool valid = true;
+        int peak = ts::Missing;
         for (int t : temperature) {
             valid &= t != ts::Missing;
-            hot |= t >= ts::PolicyTrip;
+            if (t > peak) peak = t;
         }
-        if (hot || supply.tripped()) nx769j_kernel_heartbeat(1);
+        const bool stop = thermalStop.update(peak, valid, late, elapsedNs);
+        nx769j_thermal_sample(peak, unsigned(stop) | (unsigned(supply.tripped()) << 1) |
+            (unsigned(!valid) << 2) | (unsigned(late) << 3));
+        if (stop || supply.tripped()) nx769j_kernel_heartbeat(1);
         else if (valid && !late) nx769j_kernel_heartbeat(0);
         // An incomplete sample can hide a hot spot anywhere on the die.
-        if (!valid || hot || late) {
+        if (!valid || stop || late) {
             for (auto &v : temperature) v = ts::Missing;
+        } else if (thermalStop.active) {
+            // Include little-core and GPU hot spots in the performance cap.
+            for (auto &v : temperature) if (v < peak) v = peak;
         }
     }
     const auto copy = nx769j_gop_copy_number();
@@ -311,7 +332,7 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     lastSubmits = submits;
     const bool frames = nsSince(now, lastFrame) < 200000000 ||
                         (lastSubmitAt && nsSince(now, lastSubmitAt) < 300000000);
-    const bool touch = nsSince(now, __atomic_load_n(&touchStart, __ATOMIC_ACQUIRE)) < 240000000;
+    const bool touch = nsSince(now, __atomic_load_n(&touchStart, __ATOMIC_ACQUIRE)) < kTouchBoostNs;
     int busy[kDomains] = {-1, -1, -1, -1};
     for (unsigned i = 1; i < kCpus; ++i) {
         if (late) fastLoads[i] = {};
@@ -337,10 +358,18 @@ extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {
         unsigned opt = 0;
         enabled = PE_parse_boot_argn("nx769j-opp-ro", &opt, sizeof(opt)) && opt == 1;
         control = !enabled && PE_parse_boot_argn("nx769j-epss", &opt, sizeof(opt)) && opt == 1;
+        // Match houji's default of using every non-turbo factory row.
+        // nx769j-opp-full=0 retains the explicit 75% bring-up fallback.
+        bool full = true;
+        opt = 0;
+        if (control && PE_parse_boot_argn("nx769j-opp-full", &opt, sizeof(opt)))
+            full = opt != 0;
+        for (auto &policy : policies) policy.conservative = !full;
         supply.enabled = control && PE_parse_boot_argn("nx769j-bcl", &opt, sizeof(opt)) && opt == 1;
         enabled = enabled || control;
         if (!enabled) return;
-        printf("NX769J OPP governor=%u\n", unsigned(control));
+        printf("NX769J OPP governor=%u ceiling=%s touch_ms=1000 wake_ms=16\n",
+               unsigned(control), full ? "full" : "conservative");
         tm = reinterpret_cast<Regs>(ml_io_map_with_prot(ts::Base, ts::Banks * ts::Stride, VM_PROT_READ));
     }
     if (!enabled) return;

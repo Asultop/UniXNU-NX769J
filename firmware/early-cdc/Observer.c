@@ -203,14 +203,30 @@ void observer(struct nx_diag_handoff *h)
         barrier(NULL);
     }
     unsigned generation = 0, connected = 0;
-    uint64_t overflow = 0, retry = 0;
+    uint64_t overflow = 0, retry = 0, next_wd = 0;
     for (;;) {
         uint64_t now = counter_ticks();
+        const uint32_t sample = m->heartbeat;
+        const unsigned fault = !!m->reached[30] | (!!m->reached[31] << 1);
         if (kernel_watchdog)
-            nx_wd_kernel_step(&deadline, &heartbeat, m->heartbeat, now, counter_hz,
-                              m->reached[30] || m->reached[31]);
+            nx_wd_kernel_step(&deadline, &heartbeat, sample, now, counter_hz, fault);
         if (now >= deadline && now >= retry) {
             retry = now + 5 * counter_hz;
+            // Send directly from CPU1. The XNU ring can be stalled or full.
+            // Bound the last transmit attempt even when the cable disappears.
+            if (live && connected && dwc3_ready(dev)) {
+                emit("\r\nNX769J WD RESET ");
+                emit(!kernel_watchdog ? "host" : fault ? "fault" :
+                     sample == NX_WD_TRIP ? "trip" : heartbeat ? "stale" : "boot");
+                number(" seen=0x", heartbeat);
+                number(" fault=0x", fault);
+                number(" peak_dC=0x", (uint32_t)m->peak_dC);
+                number(" thermal=0x", m->thermal_flags);
+                emit("\r\n");
+                const uint64_t stop = counter_ticks() + counter_hz / 200;
+                while (dwc3_ready(dev) && dwc3_queued(dev) && counter_ticks() < stop)
+                    if (dwc3_poll(dev, 32) < 0) break;
+            }
             const char *failure = nx_edl_reset(edl_smc_quiet);
             if (live) { emit("\r\nNX769J WD EDL ERROR "); emit(failure); emit("\r\n"); }
         }
@@ -236,6 +252,16 @@ void observer(struct nx_diag_handoff *h)
                 seen = 0;
             }
             if (connected && !pending) {
+                if (kernel_watchdog && now < deadline && now >= next_wd &&
+                    dwc3_queued(dev) <= DWC3_TX_BYTES - 512) {
+                    next_wd = now + counter_hz * 2;
+                    number("\r\nNX769J WD CPU1 seen=0x", heartbeat);
+                    number(" left_ms=0x", (deadline - now) * 1000 / counter_hz);
+                    number(" fault=0x", fault);
+                    number(" peak_dC=0x", (uint32_t)m->peak_dC);
+                    number(" thermal=0x", m->thermal_flags);
+                    emit("\r\n");
+                }
                 uint8_t bytes[64];
                 size_t count = dwc3_read(dev, bytes, sizeof(bytes));
                 for (size_t i = 0; i < count && !pending; ++i) input(bytes[i]);

@@ -10,7 +10,26 @@ constexpr uint64_t Base = 0x0c228000;
 constexpr unsigned Stride = 0x1000, Banks = 3, Groups = 5;
 constexpr uint32_t Valid = 1u << 21;
 constexpr int Missing = -401; // Temperatures are in tenths of a degree Celsius.
-constexpr int PolicyTrip = 850; // 85.0 C selects the minimum EPSS row immediately.
+constexpr int PolicyTrip = 850; // SoC warning band, independent of skin temperature.
+constexpr int PeakTrip = 900;   // Hard stop for a single SoC TSENS sample.
+struct ThermalStop {
+    bool active = false, consecutive = false;
+    uint64_t hotNs = 0;
+    bool update(int peak, bool valid, bool late, uint64_t elapsedNs) {
+        if (peak >= PeakTrip || ((active || peak >= PolicyTrip) && (!valid || late))) return true;
+        if (peak < PolicyTrip - 20) {
+            active = false;
+            hotNs = 0;
+        } else if (peak >= PolicyTrip) {
+            if (consecutive) hotNs += elapsedNs;
+            active = true;
+        } else {
+            hotNs = 0;
+        }
+        consecutive = peak >= PolicyTrip;
+        return hotNs >= 1000000000ULL;
+    }
+};
 struct Group {
     unsigned bank, mask;
 };
@@ -53,7 +72,7 @@ int hottest(unsigned id, Read read, unsigned &retries)
 // index into that filtered list, never an EPSS hardware index. Sample at 100 ms.
 struct Limit {
     unsigned row, cool, warm;
-    bool started;
+    bool started, elevated;
     unsigned update(unsigned rows, int t)
     {
         constexpr int trip = 700;
@@ -64,13 +83,16 @@ struct Limit {
             started = true;
         }
         if (row > top) row = top;
-        if (t == Missing || t >= PolicyTrip) {
+        if (t == Missing || t >= PeakTrip) {
             row = cool = warm = 0;
+            elevated = false;
         } else if (t >= trip + 60) {
             const unsigned step = t >= trip + 120 ? 4 : 2;
-            row = row > step ? row - step : 0;
+            if (elevated) row = row > step ? row - step : 0;
+            elevated = true;
             cool = warm = 0;
         } else if (t >= trip) {
+            if (t < trip + 40) elevated = false;
             cool = 0;
             if (++warm >= 2) {
                 const unsigned floor = (rows * 6 + 9) / 10 - 1;
@@ -78,6 +100,7 @@ struct Limit {
                 warm = 0;
             }
         } else {
+            elevated = false;
             warm = 0;
             if (t >= trip - 40) cool = 0;
             else if (++cool >= 8) {

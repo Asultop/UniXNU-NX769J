@@ -1,0 +1,81 @@
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -36,6 +36,15 @@
+ #include <string>
+ #include <utility>
+ #include <vector>
++
++@protocol NXNMApplicationService <NSObject>
+++ (id)sharedService;
++- (void)openApplication:(NSString *)identifier options:(NSDictionary *)options
++            clientPort:(mach_port_t)port withResult:(void (^)(NSError *))result;
++- (mach_port_t)createClientPort;
++- (void)cleanupClientPort:(mach_port_t)port;
++- (int)pidForApplication:(NSString *)identifier;
++@end
+ 
+ namespace {
+ 
+@@ -465,12 +474,60 @@
+         nxStage("ui-launch=UNAVAILABLE app=com.apple.Preferences");
+         return;
+     }
+-    int status=launch(CFSTR("com.apple.Preferences"),false);
++    using LaunchOptions = int (*)(CFStringRef, CFDictionaryRef, Boolean);
++    LaunchOptions launchOptions=(LaunchOptions)dlsym(service,"SBSLaunchApplicationWithIdentifierAndLaunchOptions");
++    const CFStringRef *unlock=(const CFStringRef *)dlsym(service,"SBSApplicationLaunchOptionUnlockDeviceKey");
++    NSDictionary *options=(unlock && *unlock) ? @{(__bridge NSString *)*unlock:@YES} : @{};
++    int status=launchOptions ? launchOptions(CFSTR("com.apple.Preferences"),(__bridge CFDictionaryRef)options,false) :
++        launch(CFSTR("com.apple.Preferences"),false);
+     char message[128];
+     snprintf(message,sizeof(message),"ui-launch=%d app=com.apple.Preferences",status);
+     nxStage(message);
++    using Describe = CFStringRef (*)(int);
++    Describe describe=(Describe)dlsym(service,"SBSApplicationLaunchingErrorString");
++    if (status && describe) {
++        CFStringRef reason=describe(status);
++        char detail[384]={};
++        if (reason && CFStringGetCString(reason,detail,sizeof(detail),kCFStringEncodingUTF8)) {
++            fprintf(stderr,"NXNM ui-launch-error=%s\n",detail);
++        }
++    }
++    // Reuse the FBSSystemService launch interface described in frida-core's
++    // src/darwin/springboard.h. No injection or bootstrap interception is used.
++    if (status) {
++        void *fbs=dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",RTLD_NOW|RTLD_LOCAL);
++        Class type=fbs ? NSClassFromString(@"FBSSystemService") : Nil;
++        id<NXNMApplicationService> manager=type ? [(id<NXNMApplicationService>)type sharedService] : nil;
++        if (manager && [manager respondsToSelector:@selector(openApplication:options:clientPort:withResult:)]) {
++            __block BOOL finished=NO;
++            __block NSError *failure=nil;
++            const CFStringRef *unlock=(const CFStringRef *)dlsym(fbs,"FBSOpenApplicationOptionKeyUnlockDevice");
++            NSDictionary *options=(unlock && *unlock) ? @{(__bridge NSString *)*unlock:@YES} : @{};
++            mach_port_t port=[manager createClientPort];
++            [manager openApplication:@"com.apple.Preferences" options:options clientPort:port withResult:^(NSError *error) {
++                failure=error;
++                finished=YES;
++            }];
++            NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:15];
++            while (!finished && deadline.timeIntervalSinceNow>0)
++                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
++            [manager cleanupClientPort:port];
++            int pid=[manager respondsToSelector:@selector(pidForApplication:)] ?
++                [manager pidForApplication:@"com.apple.Preferences"] : 0;
++            NSString *detail=[[failure description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
++            fprintf(stderr,"NXNM ui-fbs completed=%d pid=%d error=%s\n",finished,pid,detail.UTF8String ?: "none");
++        } else nxStage("ui-fbs=UNAVAILABLE");
++    }
++    sleep(5);
++    using Frontmost = CFStringRef (*)(void);
++    Frontmost frontmost=(Frontmost)dlsym(service,"SBSCopyFrontmostApplicationDisplayIdentifier");
++    CFStringRef front=frontmost ? frontmost() : nullptr;
++    char name[256]={};
++    if (front && CFStringGetCString(front,name,sizeof(name),kCFStringEncodingUTF8))
++        fprintf(stderr,"NXNM ui-frontmost=%s\n",name);
++    if (front) CFRelease(front);
+     // Keep this attachment alive while the host records the app and compositor.
+-    sleep(60);
++    sleep(55);
+ }
+ 
+ static void nxCompute(Ctx &c) {

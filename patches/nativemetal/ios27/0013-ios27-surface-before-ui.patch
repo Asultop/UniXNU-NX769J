@@ -1,0 +1,11 @@
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -1781,7 +1781,7 @@
+         }
+         fprintf(stderr, "\noverall: %s\n", allPass ? "PASS" : "FAIL");
+         fflush(stdout);
+-        if (allPass) { nxOpenSettings(); nxSurface(ctx); }
++        if (allPass) { nxSurface(ctx); nxOpenSettings(); }
+         return allPass ? 0 : 1;
+     }
+ }

@@ -1,0 +1,172 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -18758,8 +18758,24 @@
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromFragmentStageWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+     return [self newVisibleFunctionTableWithDescriptor:descriptor stage:MTLRenderStageFragment];
+ }
++// iOS 26+ lookup by Metal IR name. Resolve the stage before testing
++// aliases so a fragment function can never satisfy a vertex request.
++- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
++    if (!name.length || (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment)) return nil;
++    NMV2Function *primary = (stage == MTLRenderStageVertex) ? _vertexFunction : _fragmentFunction;
++    if (primary && ([[primary name] isEqualToString:name] || [primary->_name isEqualToString:name]))
++        return [self functionHandleWithFunction:primary stage:stage];
++    NSArray<NMV2Function *> *linked =
++        (stage == MTLRenderStageVertex) ? _vertexLinkedFunctions : _fragmentLinkedFunctions;
++    for (NMV2Function *fn in linked) {
++        if ([[fn name] isEqualToString:name] || [fn->_name isEqualToString:name])
++            return [self functionHandleWithFunction:fn stage:stage];
++    }
++    return nil;
++}
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+                                               stage:(MTLRenderStages)stage {
++    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) return nil;
+     if (![function isKindOfClass:[NMV2Function class]]) return nil;
+     NMV2Function *fn = (NMV2Function *)function;
+     NSString *fnSym = [fn name];
+@@ -25999,6 +26015,27 @@
+ }
+ @end
+ 
++// A texture or heap alias may need CCU visibility. Classify before saving
++// a deferred operation so it never points into a caller-owned array.
++static MTLBarrierScope nm_v2_resource_barrier_scope(const id<MTLResource> *resources, NSUInteger count) {
++    BOOL allStandaloneBuffers = (resources != nullptr && count > 0);
++    for (NSUInteger i = 0; allStandaloneBuffers && i < count; ++i) {
++        id<MTLResource> res = resources[i];
++        if (!res) continue;
++        if (![res isKindOfClass:[NMV2Buffer class]]) {
++            allStandaloneBuffers = NO;
++            break;
++        }
++        NMV2Buffer *buf = (NMV2Buffer *)res;
++        if (buf->_heap != nil || buf->_aliasable) {
++            allStandaloneBuffers = NO;
++            break;
++        }
++    }
++    return allStandaloneBuffers ? MTLBarrierScopeBuffers
++                                : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
++}
++
+ @implementation NMV2ComputeCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -26072,23 +26109,7 @@
+     }
+ }
+ - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count {
+-    BOOL allStandaloneBuffers = (resources != nullptr && count > 0);
+-    for (NSUInteger i = 0; allStandaloneBuffers && i < count; ++i) {
+-        id<MTLResource> res = resources[i];
+-        if (!res) continue;
+-        if (![res isKindOfClass:[NMV2Buffer class]]) {
+-            allStandaloneBuffers = NO;
+-            break;
+-        }
+-        NMV2Buffer *buf = (NMV2Buffer *)res;
+-        if (buf->_heap != nil || buf->_aliasable) {
+-            allStandaloneBuffers = NO;
+-            break;
+-        }
+-    }
+-    [self memoryBarrierWithScope:allStandaloneBuffers
+-                                     ? MTLBarrierScopeBuffers
+-                                     : (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
++    [self memoryBarrierWithScope:nm_v2_resource_barrier_scope(resources, count)];
+ }
+ - (void)setThreadgroupDistributionMode:(NSInteger)mode { (void)mode; }
+ - (void)setThreadgroupDistributionModeWithClusterGroupIndex:(uint32_t)clusterGroupIndex { (void)clusterGroupIndex; }
+@@ -27883,8 +27904,8 @@
+                              count:(NSUInteger)count
+                        afterStages:(MTLRenderStages)after
+                       beforeStages:(MTLRenderStages)before {
+-    (void)resources; (void)count;
+-    [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
++    [self memoryBarrierWithScope:nm_v2_resource_barrier_scope(resources, count)
++                     afterStages:after beforeStages:before];
+ }
+ - (void)textureBarrier {
+     [self memoryBarrierWithScope:NMV2_BARRIER_SCOPE_RENDER_TARGETS
+@@ -30517,12 +30538,16 @@
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexSamplerState:sampler atIndex:index]; }];
+ }
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp;
+-    [self setVertexSamplerState:sampler atIndex:index];
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e setVertexSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp
++              atIndex:index];
++    }];
+ }
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp lodBias:(float)lodBias atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
+-    [self setVertexSamplerState:sampler atIndex:index];
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e setVertexSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp
++              lodBias:lodBias atIndex:index];
++    }];
+ }
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+     if (!samplers || range.length == 0) return;
+@@ -30539,8 +30564,11 @@
+                   lodMinClamps:(const float [__nonnull])lodMinClamps
+                   lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                      withRange:(NSRange)range {
+-    (void)lodMinClamps; (void)lodMaxClamps;
+-    [self setVertexSamplerStates:samplers withRange:range];
++    // Capture each value now. The caller's arrays need not survive replay.
++    for (NSUInteger i = 0; i < range.length; ++i) {
++        [self setVertexSamplerState:(samplers ? samplers[i] : nil) lodMinClamp:lodMinClamps[i]
++                   lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
++    }
+ }
+ - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexVisibleFunctionTable:functionTable atBufferIndex:bufferIndex]; }];
+@@ -30606,12 +30634,16 @@
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentSamplerState:sampler atIndex:index]; }];
+ }
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp;
+-    [self setFragmentSamplerState:sampler atIndex:index];
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e setFragmentSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp
++              atIndex:index];
++    }];
+ }
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp lodBias:(float)lodBias atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
+-    [self setFragmentSamplerState:sampler atIndex:index];
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e setFragmentSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp
++              lodBias:lodBias atIndex:index];
++    }];
+ }
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+     if (!samplers || range.length == 0) return;
+@@ -30628,8 +30660,11 @@
+                     lodMinClamps:(const float [__nonnull])lodMinClamps
+                     lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                        withRange:(NSRange)range {
+-    (void)lodMinClamps; (void)lodMaxClamps;
+-    [self setFragmentSamplerStates:samplers withRange:range];
++    // Capture each value now. The caller's arrays need not survive replay.
++    for (NSUInteger i = 0; i < range.length; ++i) {
++        [self setFragmentSamplerState:(samplers ? samplers[i] : nil) lodMinClamp:lodMinClamps[i]
++                   lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
++    }
+ }
+ - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentVisibleFunctionTable:functionTable atBufferIndex:bufferIndex]; }];
+@@ -30735,8 +30770,8 @@
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e memoryBarrierWithScope:scope afterStages:after beforeStages:before]; }];
+ }
+ - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+-    (void)resources; (void)count;
+-    [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
++    [self memoryBarrierWithScope:nm_v2_resource_barrier_scope(resources, count)
++                     afterStages:after beforeStages:before];
+ }
+ - (void)textureBarrier {
+     [self _push:^(NMV2RenderCommandEncoder *e) {

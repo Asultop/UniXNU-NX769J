@@ -36,8 +36,8 @@ extern void nx769j_spmi_command(const char *line);
 /* The battery service owns its own console grammar; the weak reference keeps this
  * archive independent of whether it is linked. */
 extern void Nx769jBatteryCommand(const char *line) __attribute__((weak));
-extern void Nx769jBatteryBoot(void) __attribute__((weak));
 #endif
+extern void Nx769jBatteryBoot(void) __attribute__((weak));
 static struct nx_wd watchdog;
 static struct nx_wd_line feed_line;
 static struct nx_tx_watch tx_watch;
@@ -770,14 +770,11 @@ void nx769j_cdc_start(void)
     if (!start_controller()) return;
     static const char marker[] = "NX769J XNU " NX769J_CDC_BUILD " kernel_bootstrap_thread irqs on\r\n";
     nx769j_cdc_console(marker, sizeof(marker) - 1);
-#ifndef NX769J_CDC_EARLY
-    /* The gauge's address was identified on this board, so the battery path can arm
-     * without a typed command. Weak, because a build without the battery component
-     * still has to enumerate. */
+    /* The early CDC build still needs the IOPMPowerSource service. The PMIC
+     * sampler publishes the first reading independently of the ADSP handoff. */
     if (Nx769jBatteryBoot != NULL) {
         Nx769jBatteryBoot();
     }
-#endif
     /* Service EP0 before AMFI can park this CPU. Hand over to the worker once
      * the host has consumed the marker or the twelve-second window expires. */
     log_enumeration("poll begin");

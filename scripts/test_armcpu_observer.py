@@ -60,6 +60,28 @@ int main(void) {
                             '-o', str(binary)], check=True)
             subprocess.run([binary], check=True, timeout=5)
 
+    def test_activity_wakes_the_epss_sampler(self):
+        root = Path(__file__).resolve().parents[1]
+        panel = (root / 'package/usb/Nx769jPanel.c').read_text(encoding='utf-8')
+        observer = (root / 'package/cpu/ObserverEpss.cpp').read_text(encoding='utf-8')
+        owners = (root / 'package/gpu/GpuJobOwners.h').read_text(encoding='utf-8')
+        start = panel.index('static void smp_wait(')
+        worker = panel[start:panel.index('static unsigned enabled;', start)]
+        self.assertIn('assert_wait_timeout', worker)
+        self.assertIn('thread_wakeup', panel[:start])
+        self.assertIn('smp_wait(interval)', worker)
+        self.assertIn('if (nx769j_smp_wake) nx769j_smp_wake();', observer)
+        self.assertIn('owner == Backboardd && stage == Submitted && nx769j_smp_wake', owners)
+        self.assertIn('kTouchBoostNs = 1000000000ULL', observer)
+        self.assertIn('kTouchWakeNs = 16000000ULL', observer)
+        self.assertIn('bool full = true;', observer)
+        self.assertIn('nx769j-opp-full=0 retains', observer)
+        # houji keeps the watchdog backend separate. An input/GPU wake may
+        # advance the governor but must not create a watchdog feed itself.
+        wake = panel[panel.index('void nx769j_smp_wake(void)'):start]
+        self.assertNotIn('nx769j_kernel_heartbeat', wake)
+        self.assertIn('kernel_watchdog = control && flag("nx769j-kick");', worker)
+
     def test_opp_read_only_after_smp(self):
         cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
         if not cxx:
@@ -86,7 +108,12 @@ int main(void) {
             self.assertIn(b'BCL low sid=7 mv=3238 samples=4', guarded)
             self.assertNotIn(b'BCL trip sid=1', guarded)
             raw = subprocess.check_output([binary], timeout=5)
+            full_run = subprocess.check_output([binary, 'full'], timeout=5)
+            conservative = subprocess.check_output([binary, 'conservative'], timeout=5)
         self.assertLess(raw.index(b'THERM n=1 '), raw.index(b'OPP mapped'))
+        self.assertIn(b'OPP mapped epss=1 tm=1', full_run)
+        self.assertIn(b'ceiling=full touch_ms=1000 wake_ms=16', full_run)
+        self.assertIn(b'ceiling=conservative touch_ms=1000 wake_ms=16', conservative)
         self.assertNotIn(b'OPP n=1 ', raw)
         for d, expected in enumerate((0, 50, 60, 30)):
             self.assertIn(f'OPP n=3 d={d} khz={960000 + 19200 * d} busy={expected} '.encode(), raw)

@@ -104,8 +104,8 @@ struct Table {
 
 struct Policy {
     nx769j_tsens::Limit thermal;
-    unsigned current, low, quiet, ceiling, votes, last, hints;
-    bool started, failed;
+    unsigned current, low, ceiling, votes, last, hints;
+    bool conservative, started, failed;
 
     bool start(const Table &lut, unsigned request) {
         if (!lut.containsRequest(request)) return false;
@@ -114,30 +114,30 @@ struct Policy {
         for (unsigned i = 0; i < lut.rows; ++i)
             if (lut.index[i] == request) current = i;
         last = request;
-        quiet = 5;
         started = true;
         return true;
     }
     void temperature(const Table &lut, int deciC) {
-        // Stay below 75% of the non-boost top during undervoltage bring-up.
-        unsigned top = lut.atMost(lut.highest * 3 / 4);
-        ceiling = thermal.update(top + 1, deciC);
+        // Houji governs the full non-turbo table. Keep the NX769J 75% cap as
+        // an explicit bring-up fallback, without making it the default.
+        const unsigned rows = conservative ? lut.atMost(lut.highest * 3 / 4) + 1 : lut.rows;
+        ceiling = thermal.update(rows, deciC);
     }
     unsigned choose(const Table &lut, int busy, bool touch, bool frames) {
-        // Samples are 50 ms apart. Only active clusters get interaction
-        // headroom, and a missing tick interval cannot cause a promotion.
+        // Follow houji: 1.25x demand, a 60% hispeed target above 90% busy,
+        // a 60% frame floor and the full thermal/supply ceiling for touch.
         unsigned want = current;
-        if (busy < 10) {
-            if (quiet < 5) ++quiet;
-        } else quiet = 0;
         if (busy >= 0 && busy <= 100) {
-            want = busy >= 90 ? ceiling : lut.atLeast(lut.khz[current] * unsigned(busy) / 80);
-            if (quiet < 5 && (touch || frames)) {
-                const unsigned floor = lut.atLeast(lut.highest * 3 / 5);
-                if (want < floor) want = floor;
-                ++hints;
-            }
+            want = lut.atLeast(lut.khz[current] * unsigned(busy) / 80);
+            const unsigned hispeed = lut.atLeast(lut.highest * 3 / 5);
+            if (busy >= 90 && want < hispeed) want = hispeed;
         }
+        if (frames) {
+            const unsigned floor = lut.atLeast(lut.highest * 3 / 5);
+            if (want < floor) want = floor;
+        }
+        if (touch) want = ceiling;
+        if (touch || frames) ++hints;
         if (current > ceiling) {
             low = 0;
             return ceiling;

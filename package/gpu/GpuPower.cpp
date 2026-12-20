@@ -559,9 +559,16 @@ nx769j_gpu_start(void)
 	if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
-	thread_t report;
-	if (kernel_thread_start(gpuHeartbeat, nullptr, &report) == KERN_SUCCESS) {
-		thread_deallocate(report);
+	// A full GPU report walks MMIO, the CP ring and every submitted SQE. Keep
+	// that diagnostic available explicitly, but do not run it on a live desktop
+	// unless the boot arguments request it.
+	int heartbeat = 1;
+	PE_parse_boot_argn("nx769j-gpu-heartbeat", &heartbeat, sizeof(heartbeat));
+	if (heartbeat) {
+		thread_t report;
+		if (kernel_thread_start(gpuHeartbeat, nullptr, &report) == KERN_SUCCESS) {
+			thread_deallocate(report);
+		}
 	}
 }
 

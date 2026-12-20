@@ -16,7 +16,9 @@ struct nx_early_console {
     uint64_t lr, x0, x1;
     uint32_t reached[32];
     uint32_t heartbeat;
-    uint8_t pad[60];
+    int32_t peak_dC;
+    uint32_t thermal_flags;
+    uint8_t pad[52];
     uint8_t text[NX_EARLY_BYTES];
 };
 _Static_assert(offsetof(struct nx_early_console, reached) == 64, "start.s marks");
