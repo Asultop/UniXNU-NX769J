@@ -180,7 +180,7 @@
     // frame number. This estimates a *poll time*, never a latch or a VSync.
     unsigned nxCoarseChecks=0,nxFineChecks=0,nxUnsyncedChecks=0;
     unsigned nxPaceDelay(uint64_t now,unsigned hz) {
-        if(!nxSplash || nxPipeMask!=3 || hz!=60 || nxSubmitSource!=nxMdpFrame)return 0;
+        if(!nxSplash || nxPipeMask!=3 || (hz!=60 && hz!=120) || nxSubmitSource!=nxMdpFrame)return 0;
         const auto &r=nxRate;
         const uint32_t delta=nxSubmitFrame-r.frame;
         if(r.source!=nxSubmitSource || !r.last || r.last>now || delta>3 ||

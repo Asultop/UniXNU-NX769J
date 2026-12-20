@@ -159,7 +159,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             if(!late && nxReview)nxReviewQueue();
             if(late)latchTimer->setTimeoutUS(4000);
             else if(nxReview)latchTimer->setTimeoutUS(100);
-            else if(nxSplash && nxPipeMask==3 && vsyncHz==60 && nxSubmitSource==nxMdpFrame)
+            else if(nxSplash && nxPipeMask==3 && (vsyncHz==60 || vsyncHz==120) && nxSubmitSource==nxMdpFrame)
                 armLatchTimer(false);
             else if(unsigned delay=nxRetryUs(vsyncHz))latchTimer->setTimeoutUS(delay);
             else armLatchTimer(false);

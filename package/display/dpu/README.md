@@ -184,11 +184,23 @@ endpoint, adding four reads to the 24 in the generic qualification fixture.
 Run `python -B scripts/test_nx769j_panel_refresh.py` to check that a
 stationary selected counter or a change of source blocks qualification.
 
-`Nx769jPanelRefresh.h` sends the complete stateful Magic9 60/90/120 Hz switch
-arrays and measures the selected counter. It is host tested with a register model,
-including command-engine busy checks and rollback to the 60 Hz set. It does not
-make the physical panel rate a verified fact until a device run reports the
-expected frame delta and visible output.
+`Nx769jPanelRefresh.h` contains the Magic9 60/90/120 Hz switch arrays.
+For paired command mode, first confirm the R45 splash state and normalize
+the inherited divisor to one. The test image requests 120 Hz explicitly.
+The switch checks the 60 Hz baseline, pauses automatic transfers, waits
+for DSI0 idle, then sends all 38 LP packets. It changes the tear counter
+from 125 to 62 while preserving its high bits and resumes automatic fetch.
+It keeps the inherited PHY, DSC, SMMU and both VIG source offsets.
+
+The driver publishes 120 Hz only after two consecutive 250 ms MDP counter
+windows qualify. A failed send or measurement selects the complete 36-packet
+60 Hz set and restores the trigger, tear counter and automatic fetch. If
+recovery cannot be confirmed, mapping fails. A busy controller before the
+switch leaves the panel at the qualified base rate. The host register
+model covers these failure cases. R82 exercised the successful path on
+the phone. Its two windows recorded 30 and 31 advances. The 75 longer
+windows ranged from 120.64 to 120.76 Hz. The counter measures the display
+controller. The test includes no independent optical measurement.
 
 ## Not covered
 

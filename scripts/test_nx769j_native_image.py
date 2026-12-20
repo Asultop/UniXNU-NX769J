@@ -9,6 +9,17 @@ M = runpy.run_path(str(Path(__file__).with_name("build-nx769j-native-image.py"))
 
 
 class NativeImage(unittest.TestCase):
+    def test_measured_panel_request(self):
+        edit = M["panel_menu"]
+        menu = b'args = "a vsync=60 dpu-scanout=2"\n'
+        kernel = b"NX769J PANEL paired target=120 result=%s"
+        self.assertEqual(edit(menu, 60, None), menu)
+        self.assertEqual(edit(menu, 120, kernel), menu.replace(b"vsync=60", b"vsync=120"))
+        for text, target, image in ((menu, 90, kernel), (menu, 120, None), (menu, 120, b"old"),
+                                    (menu*2, 120, kernel), (menu.replace(b"a ", b"x"*1000+b" "), 120, kernel)):
+            with self.assertRaises(ValueError):
+                edit(text, target, image)
+
     def test_reject_unpinned_control(self):
         with self.assertRaises(ValueError):
             M["replace_gpu_module"](b"unrelated", ["11"*20, "22"*20])

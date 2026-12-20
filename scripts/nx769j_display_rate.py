@@ -6,6 +6,25 @@ import re
 
 PIXEL = re.compile(rb"NX769J PIXEL seq=(\d+) slot=([012]) samples=2790 bad=(\d+) x=(\d+) y=(\d+) "
                    rb"src=([0-9a-f]+) dst=([0-9a-f]+) expect=([0-9a-f]+)(?=[\r\n])")
+PANEL = re.compile(rb"NX769J PANEL paired target=120 result=([a-z-]+) packets=(\d+) "
+                   rb"first=(\d+)/(\d+) final=(\d+)/(\d+) published=(60|120) trig=")
+
+
+def paired_panel(data):
+    """Keep panel commands, measured counter advancement and advertised rate separate."""
+    reports = list(dict.fromkeys(PANEL.findall(data)))
+    if len(reports) != 1:
+        return None
+    status, *values = reports[0]
+    packets, first, first_us, last, last_us, published = map(int, values)
+    windows = [(first, first_us), (last, last_us)]
+    verified = (status == b"ok" and packets == 38 and published == 120 and
+                all(240000 <= us <= 300000 and abs(n*1000000-us*120) <= 1000000
+                    for n, us in windows))
+    return dict(requested_hz=120, result=status.decode(), packets=packets,
+                published_hz=published, windows=windows, verified_120=verified)
+
+
 SCAN = re.compile(rb"NX769J SCAN seq=(\d+) slot=([012]) latched=([01]) hash=([0-9a-f]+) equal=([01])(?=[\r\n])")
 
 
@@ -172,6 +191,7 @@ def summarize(data):
     result = {"offscreen": [], "active_windows": [], "counter_intervals": [], "swap_intervals": []}
     result["watchdog"] = watchdog(data)
     data = OBSERVER.sub(b"", data)
+    result["paired_panel"] = paired_panel(data)
     result["pixel_proofs"] = pixel_proofs(data)
     result["panel_passes"] = panel_passes(data, result["pixel_proofs"])
     result["coherence"] = []

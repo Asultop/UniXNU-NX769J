@@ -278,10 +278,10 @@ bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, ui
         checked = true;
         if (directMode == 2 && nx769j_dpu_qualify_probe()) {
             // The paired Magic9 command-mode path already owns a contiguous
-            // splash reservation. Keep its firmware timing and translation.
+            // splash reservation. Keep its firmware mapping across mode changes.
             if (nx769j_dpu_pipe_mask() == 3) {
                 if(!nx769j_paired_refresh_start())return false;
-                printf("NX769J DPU paired splash, retaining DSI timing and SMMU\n");
+                printf("NX769J DPU paired splash, retaining SMMU\n");
             }
             else if (nx769j_panel_refresh_start())
                 nx769j_display_dpu_start();

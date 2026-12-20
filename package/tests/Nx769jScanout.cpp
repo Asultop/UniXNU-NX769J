@@ -309,7 +309,11 @@ int main() {
         assert(pace.nxPaceDelay(1000+15100,60)==100);
         assert(pace.nxPaceDelay(1000+16680,60)==100);
         assert(pace.nxPaceDelay(1000+49999,60)==100);
-        assert(!pace.nxPaceDelay(1001,120) && !pace.nxPaceDelay(1001,0));
+        assert(pace.nxPaceDelay(1001,120)==1600);
+        assert(pace.nxPaceDelay(1000+6200,120)==333);
+        assert(pace.nxPaceDelay(1000+6600,120)==100);
+        assert(pace.nxPaceDelay(1000+8340,120)==100);
+        assert(!pace.nxPaceDelay(1001,90) && !pace.nxPaceDelay(1001,0));
         assert(pace.nxPaceDelay(999,60)==200);
         pace.nxSubmitFrame=101;
         assert(pace.nxPaceDelay(1000+18000,60)==1600);

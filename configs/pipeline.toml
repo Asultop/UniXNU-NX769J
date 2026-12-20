@@ -145,9 +145,9 @@ command = ["python", "-m", "unittest", "scripts.test_nx769j_pipeline", "-v"]
 
 # Both gates validate the same complete, already built hardware checkpoint.
 [profiles.nativemetal]
-description = "R81 NativeMetal 24d15979 with Mercury compatibility"
-release = "r81-mercury-artifacts"
-candidate = "r81-mercury"
+description = "R82 Magic9 paired 120 Hz request with measured recovery"
+release = "r82-hz120-artifacts"
+candidate = "r82-hz120"
 candidate_artifact = "native-boot"
 
 [[profiles.nativemetal.tests]]
@@ -164,9 +164,9 @@ role = "Signed arm64e NativeMetal V2 bundle executable"
 
 [[profiles.nativemetal.artifacts]]
 name = "native-kernel"
-path = "D:/Unixnu-build/out/r77-panel/adapters.macho"
+path = "D:/Unixnu-build/out/r82-hz120/adapters.macho"
 bytes = 93978624
-sha256 = "aa6ffe1eed060c452b39f05a5c6bebd94dc919882b547a5b6402472aa45846e8"
+sha256 = "fa895227d9e1d38cbe5d540494af99b0ffb8c0034ca6fec76f35df11a4d0cbc6"
 role = "Linked D94AP kernel with page batches"
 
 [[profiles.nativemetal.artifacts]]
@@ -179,17 +179,17 @@ depends_on = ["native-plugin"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-loader"
-path = "D:/Unixnu-build/out/r77-panel/loader3/normal.fd"
+path = "D:/Unixnu-build/out/r82-hz120/loader3/normal.fd"
 bytes = 3145728
-sha256 = "ba6a6a5ae1fa13bb78d5e45bbe7765e72fc99b40966a055476a3bb66473e214a"
+sha256 = "1950df60396bfb4684107d3a685d8bee0fb8d20bea4e24b1205f9c112c653cdb"
 role = "DarwinBoot and physical watchdog observer"
 depends_on = ["native-kernel"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-boot"
-path = "D:/Unixnu-build/candidates/r81-mercury/boot.img"
+path = "D:/Unixnu-build/candidates/r82-hz120/boot.img"
 bytes = 100663296
-sha256 = "6a8f5a7889f8d98b1f000e9b155b6bcf1483d19ac4b026e96ceccd99357c72be"
+sha256 = "55655f148c5fef078683486c930306cce73d5b881f7e74e6e925e4298c76ee44"
 role = "Android v4 boot image"
 depends_on = ["native-loader", "native-receipt"]
 

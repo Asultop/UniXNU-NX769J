@@ -6,6 +6,18 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_paired_panel_needs_both_windows(self):
+        line = (b"NX769J PANEL paired target=120 result=ok packets=38 "
+                b"first=30/251022 final=31/251021 published=120 trig=80000004\n")
+        self.assertTrue(summarize(line*2)["paired_panel"]["verified_120"])
+        for sample in (line.replace(b"first=30", b"first=15"),
+                       line.replace(b"final=31", b"final=15"),
+                       line.replace(b"251021", b"501021"),
+                       line.replace(b"packets=38", b"packets=37"),
+                       line.replace(b"published=120", b"published=60")):
+            self.assertFalse(summarize(sample)["paired_panel"]["verified_120"])
+            self.assertIsNone(summarize(line+sample)["paired_panel"])
+
     def test_resident_bytes_are_per_phase(self):
         row = b"NX769J WB phase=0 n=64 resident_kib=65536\r\n"
         data = row * 2 + b"NX769J WB phase=1 n=64 resident_kib=0\n"

@@ -36,6 +36,7 @@ constexpr uint64_t kMdssBase = 0x0ae00000ull;
 constexpr uint64_t kIntfBase = kMdssBase + 0x36000ull;
 constexpr uint32_t kDsiCtrl = 0x004;
 constexpr uint32_t kDsiStatus = 0x008;
+constexpr uint32_t kDsiTriggerControl = 0x084;
 constexpr uint32_t kDsiCmdTrigger = 0x090;
 constexpr uint32_t kDsiCmdDmaCtrl = 0x110;
 constexpr uint32_t kDsiCmdModeDma = 0x15c;
@@ -130,6 +131,8 @@ struct Switcher {
     uint32_t frames = 0;
     uint32_t packets = 0;
     uint32_t frameOffset = 0;
+    uint32_t firstFrames = 0, firstUs = 0, trigger = 0;
+    bool paired = false;
 
     bool commandIdle()
     {
@@ -149,7 +152,9 @@ struct Switcher {
         if (!commandIdle()) return false;
 
         const uint32_t dma = read(kDsiBase + kDsiDma);
-        const uint32_t dma1 = read(kDsiBase + kDsiDma1);
+        // The paired DSI0 FIFO path uses only the DMA registers from
+        // dsi_ctrl_hw_cmn_kickoff_fifo_command.
+        const uint32_t dma1 = paired ? 0 : read(kDsiBase + kDsiDma1);
         const uint32_t oldLength = read(kDsiBase + kDsiDmaLength);
         const uint32_t interrupts = read(kDsiBase + kDsiCmdDmaCtrl);
         if (dma == UINT32_MAX || dma1 == UINT32_MAX || oldLength == UINT32_MAX ||
@@ -176,7 +181,7 @@ struct Switcher {
         // not part of DSI_DMA_CMD_LENGTH or the packet's payload length.
         if ((1u + words) & 1u) write(kDsiBase + kDsiCmdDmaData, 0);
         write(kDsiBase + kDsiDma, (dma & ~0xc0000000u) | 0x14000000u);
-        write(kDsiBase + kDsiDma1, dma1 & ~2u);
+        if (!paired) write(kDsiBase + kDsiDma1, dma1 & ~2u);
         write(kDsiBase + kDsiDmaLength, 4u + words * 4u);
         write(kDsiBase + kDsiCmdTrigger, 1u);
 
@@ -197,7 +202,7 @@ struct Switcher {
         delay(1);
         write(kDsiBase + kDsiCmdReset, 0u);
         write(kDsiBase + kDsiDma, dma);
-        write(kDsiBase + kDsiDma1, dma1);
+        if (!paired) write(kDsiBase + kDsiDma1, dma1);
         write(kDsiBase + kDsiDmaLength, oldLength);
         if (complete && packet.waitMs) delay(uint32_t(packet.waitMs) * 1000u);
         return complete;
@@ -210,6 +215,89 @@ struct Switcher {
             ++packets;
         }
         return true;
+    }
+
+    // Called only after AutoCadence verified the paired 60 Hz handoff.
+    // Check the same MDP counter over two independent windows. A successful
+    // FIFO command alone says nothing about the panel's new cadence.
+    bool pairedWindow(uint32_t hz, uint32_t tear) {
+        auto valid = [&]() {
+            return read(kIntfBase + kIntfAutoRefresh) == 0x80000001u &&
+                   read(kIntfBase + kIntfTearVsync) == tear &&
+                   read(kIntfBase + 0x284) == 9 &&
+                   read(kMdssBase + 0x160fc) == 0x30000u &&
+                   !read(kMdssBase + 0x16018) &&
+                   read(kMdssBase + 0x5014) == 0xe3940000u &&
+                   read(kMdssBase + 0x7014) == 0xe3940000u;
+        };
+        if (!valid()) return false;
+        FrameWindow window{};
+        const uint64_t start = clockUs();
+        const uint32_t a = window.sample(read);
+        delay(250000);
+        const uint32_t b = window.sample(read);
+        const uint64_t elapsed = clockUs() - start;
+        frameOffset = window.offset;
+        frames = b - a;
+        elapsedUs = elapsed > UINT32_MAX ? UINT32_MAX : uint32_t(elapsed);
+        if (a == UINT32_MAX || b == UINT32_MAX || frameOffset != kIntfMdpFrame ||
+            !valid() || elapsed < 240000 || elapsed > 300000) return false;
+        const uint64_t observed = uint64_t(frames) * 1000000, expected = elapsed * hz;
+        return observed + 1000000 >= expected && observed <= expected + 1000000;
+    }
+
+    Result paired120() {
+        constexpr uint64_t ar = kIntfBase + kIntfAutoRefresh;
+        constexpr uint64_t vs = kIntfBase + kIntfTearVsync;
+        constexpr uint64_t trig = kDsiBase + kDsiTriggerControl;
+        constexpr uint32_t base = 0x18007du;
+        constexpr uint32_t fast = (base & ~0x7ffffu) | ((base & 0x7ffffu) / 2u);
+        paired = true;
+        trigger = read(trig);
+        if (!clockUs || trigger == UINT32_MAX || !pairedWindow(60, base) ||
+            !commandIdle()) return result = Result::Busy;
+        previousHz = measuredHz = 60;
+        write(ar, 1);
+        delay(20000);
+        if (read(ar) != 1 || !commandIdle()) {
+            write(ar, 0x80000001u);
+            return result = Result::Busy;
+        }
+        // Only the DMA trigger selector is temporarily owned here.
+        const uint32_t software = (trigger & ~15u) | 4u;
+        if (software != trigger) write(trig, software);
+        if (read(trig) != software) {
+            write(trig, trigger);
+            write(ar, 0x80000001u);
+            return result = Result::Busy;
+        }
+        bool sent = sendSet(kNx769jSwitch120, sizeof(kNx769jSwitch120)/sizeof(kNx769jSwitch120[0]));
+        if (sent) {
+            write(vs, fast);
+            write(ar, 0x80000001u);
+            delay(50000);
+            const bool first = pairedWindow(120, fast);
+            firstFrames = frames;
+            firstUs = elapsedUs;
+            if (first && pairedWindow(120, fast)) {
+                if (software != trigger) write(trig, trigger);
+                measuredHz = 120;
+                return result = Result::Ok;
+            }
+            write(ar, 1);
+            delay(20000);
+        }
+        const bool restored = read(ar) == 1 && commandIdle() &&
+            sendSet(kNx769jSwitch60, sizeof(kNx769jSwitch60)/sizeof(kNx769jSwitch60[0]));
+        if (software != trigger) write(trig, trigger);
+        write(vs, base);
+        write(ar, 0x80000001u);
+        delay(50000);
+        if (!restored || !pairedWindow(60, base)) {
+            measuredHz = 0;
+            return result = Result::RollbackFailed;
+        }
+        return result = sent ? Result::Measure : Result::SendFailed;
     }
 
     static uint32_t rawHz(uint32_t sampledFrames)

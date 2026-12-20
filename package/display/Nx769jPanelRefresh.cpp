@@ -75,9 +75,10 @@ extern "C" bool nx769j_measured_fixed_refresh(void)
 
 extern "C" bool nx769j_paired_refresh_start(void)
 {
+    __atomic_store_n(&gHz, 60u, __ATOMIC_RELEASE);
     __atomic_store_n(&gPairedMeasured, 0u, __ATOMIC_RELEASE);
     unsigned target=0;
-    if(!PE_parse_boot_argn("vsync",&target,sizeof(target)) || target!=60)return true;
+    if(!PE_parse_boot_argn("vsync",&target,sizeof(target)) || (target!=60 && target!=120))return true;
     gMdss=mapWindow(nx769j_panel::kMdssBase,0x84000);
     if(!gMdss)return false;
     nx769j_panel::AutoCadence cadence{};
@@ -86,12 +87,35 @@ extern "C" bool nx769j_paired_refresh_start(void)
     // The measured display property remains opt-in for diagnosis.
     unsigned publish=0;
     PE_parse_boot_argn("nx769j-fixed-refresh",&publish,sizeof(publish));
-    if (publish==1 && ok && cadence.finalValue==0x80000001)
+    if (target==60 && publish==1 && ok && cadence.finalValue==0x80000001)
         __atomic_store_n(&gPairedMeasured,60u,__ATOMIC_RELEASE);
     printf("NX769J DPU cadence target=60 measured=%u ar=%x..%x attempted=%u before=%u/%llu after=%u/%llu\n",
            unsigned(ok),cadence.saved,cadence.finalValue,unsigned(cadence.attempted),cadence.before,
            (unsigned long long)cadence.beforeUs,cadence.after,(unsigned long long)cadence.afterUs);
+    bool recovered=true;
+    if (target==120 && ok && cadence.finalValue==0x80000001) {
+        gDsi=mapWindow(nx769j_panel::kDsiBase,0x1000);
+        if (gDsi) {
+            auto wait=[](uint32_t us) {
+                if (us>=1000 && !(us%1000)) IOSleep(us/1000);
+                else delayUs(us);
+            };
+            nx769j_panel::Switcher<decltype(read32),decltype(write32),decltype(wait)>
+                sw{read32,write32,wait,clockUs};
+            const auto result=sw.paired120();
+            recovered=result!=nx769j_panel::Result::RollbackFailed;
+            if (result==nx769j_panel::Result::Ok && sw.measuredHz==120)
+                __atomic_store_n(&gHz,120u,__ATOMIC_RELEASE);
+            printf("NX769J PANEL paired target=120 result=%s packets=%u first=%u/%u final=%u/%u published=%u trig=%x ctrl=%x status=%x irq=%x\n",
+                   nx769j_panel::name(result),sw.packets,sw.firstFrames,sw.firstUs,sw.frames,sw.elapsedUs,
+                   native_legacy_refresh_hz(),sw.trigger,read32(nx769j_panel::kDsiBase+nx769j_panel::kDsiCtrl),
+                   read32(nx769j_panel::kDsiBase+nx769j_panel::kDsiStatus),
+                   read32(nx769j_panel::kDsiBase+nx769j_panel::kDsiCmdDmaCtrl));
+            OSSafeReleaseNULL(gDsi);
+        } else printf("NX769J PANEL paired target=120 result=map-failed published=60\n");
+    }
     OSSafeReleaseNULL(gMdss);
+    if(!recovered)return false;
     return ok || (cadence.attempted && cadence.finalValue==cadence.saved) ||
            (!cadence.attempted && cadence.saved==0x80000002);
 }

@@ -109,6 +109,22 @@ def replace_addon(original, files, plugin=None):
     return addon
 
 
+def panel_menu(menu, hz, kernel):
+    """Request a paired mode only on a kernel that verifies both windows."""
+    check(hz in (60, 120), "Unsupported paired panel target")
+    token = b" vsync=60 "
+    check(menu.count(token) == 1 and menu.count(b" vsync=") == 1, "Unexpected base vsync")
+    if hz == 60:
+        return menu
+    check(kernel and b"NX769J PANEL paired target=120 result=%s" in kernel,
+          "Missing paired 120 Hz kernel")
+    changed = menu.replace(token, b" vsync=120 ")
+    lines = [line for line in changed.splitlines() if b" vsync=120 " in line]
+    check(len(lines) == 1 and lines[0].startswith(b'args = "') and lines[0].endswith(b'"')
+          and len(lines[0][8:-1]) < 1000, "Panel argument capacity")
+    return changed
+
+
 def image(args):
     from pyfatfs.PyFatFS import PyFatFS
     boot = runpy.run_path(str(HERE / "repack-nx769j-boot-adt.py"))
@@ -119,6 +135,8 @@ def image(args):
     direct = b"NX769J NATIVEPRESENT frames=%u seq=%llu slot=%u" in files[PLUGIN][1]
     check(not direct or args.kernel, "Direct scanout needs the matching kernel")
     firmware = None
+    panel_hz = getattr(args, "panel_hz", 60)
+    binary = None
     kernel_digest = R54_KERNEL
     if args.kernel:
         check(args.watchdog_loader, "Use the matching loader for a replacement kernel")
@@ -160,6 +178,9 @@ def image(args):
                           b" armcpu-diagnostics=1", b" nx769j-kick=1", b" nx769j-epss=1"):
                 check(menu.count(token) == 1, "Missing R54 scanout option")
             changes = {prefix+"gpuaddon": addon, prefix+"trustcache": trust}
+            requested = panel_menu(menu, panel_hz, binary)
+            if requested != menu:
+                changes["/EFI/UniXNU/unixnu.toml"] = requested
             if args.kernel:
                 proof = json.loads(args.kernel.with_suffix(".json").read_bytes())
                 check(proof["candidate_written"] and proof["mapping_complete"] and
@@ -178,12 +199,14 @@ def image(args):
         check(after == {**original, **{p: sha(data) for p, data in changes.items()}}, "FAT member mismatch")
         return bundle[:offset] + fat.read_bytes(), dict(control="R54", backend="NativeMetalV2",
               changed_files=sorted(changes), members=after, cdhash=ids, kernel_sha256=kernel_digest,
+              requested_panel_hz=panel_hz,
               native_packer_sha256=sha((core / "scripts/make-gpu-addon.py").read_bytes()) if core else None)
     return boot["repack"](args.source, args.output, args.avbtool, args.report, edit, firmware=firmware)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--panel-hz", type=int, choices=(60, 120), default=60)
     parser.add_argument("--core", type=Path, default=os.environ.get("UNIXNU_ROOT"),
                         help="UniXNU checkout for the native --publish --no-daemon addon")
     parser.add_argument("--watchdog-loader", type=Path, help="kernel-pinned FD with CPU1 reset reports")

@@ -88,6 +88,49 @@ void seed(Model &model) {
 } // namespace
 
 int main() {
+    for(unsigned fault=0;fault<7;++fault) {
+        using namespace nx769j_panel;
+        Model m; seed(m);
+        m.put(kIntfBase+kIntfAutoRefresh,0x80000001);
+        m.put(kIntfBase+0x284,9);
+        m.put(kIntfBase+kIntfTearVsync,0x18007d);
+        m.put(kMdssBase+0x160fc,0x30000);
+        m.put(kMdssBase+0x5014,0xe3940000);
+        m.put(kMdssBase+0x7014,fault==1?0:0xe3940000);
+        m.put(kDsiBase+kDsiTriggerControl,0x80000002);
+        if(fault==2)m.rate=30;
+        if(fault==3)m.failedTriggers=1;
+        if(fault==6)m.failedTriggers=2;
+        m.changeAt=38;
+        m.switchRate=fault==4?60:120;
+        static uint64_t now;
+        now=0;
+        unsigned windows=0;
+        auto read=[&](uint64_t a){return m.get(a);};
+        auto write=[&](uint64_t a,uint32_t v){
+            if(a==kDsiBase+kDsiCmdTrigger){
+                assert(m.get(kIntfBase+kIntfAutoRefresh)==1);
+                assert(m.get(kDsiBase+kDsiTriggerControl)==0x80000004);
+            }
+            m.put(a,v);
+        };
+        auto delay=[&](uint32_t us){
+            if(us==250000 && ++windows==3 && fault==5)m.rate=60;
+            now+=us;
+            m.wait(us);
+        };
+        Switcher<decltype(read),decltype(write),decltype(delay)> sw{read,write,delay,[](){return now;}};
+        auto result=sw.paired120();
+        assert(m.get(kDsiBase+kDsiTriggerControl)==0x80000002);
+        assert(m.get(kIntfBase+kIntfAutoRefresh)==0x80000001);
+        assert(m.get(kIntfBase+kIntfTearVsync)==(fault?0x18007du:0x18003eu));
+        if(!fault)assert(result==Result::Ok && sw.measuredHz==120 && sw.firstFrames==30 &&
+                         sw.frames==30 && sw.packets==38 && windows==3);
+        if(fault==1 || fault==2)assert(result==Result::Busy && !m.triggers);
+        if(fault==3)assert(result==Result::SendFailed && sw.measuredHz==60 && m.triggers==37);
+        if(fault==4 || fault==5)assert(result==Result::Measure && sw.measuredHz==60 && m.triggers==74);
+        if(fault==6)assert(result==Result::RollbackFailed && !sw.measuredHz);
+    }
     for(unsigned mode=0;mode<6;mode++) {
         using namespace nx769j_panel;
         uint32_t ar=mode==3?0x80000001u:0x80000002u,frame=UINT32_MAX-3;

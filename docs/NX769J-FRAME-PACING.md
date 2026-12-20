@@ -4,6 +4,25 @@ These checks apply to D94AP, iOS 27.0.1 (24A446), NativeMetal V2,
 the paired Magic9 pipes and the UniXNU boot path. Use a separate
 candidate and release directory on D: for each hardware image.
 
+## R82 paired 120 Hz test
+
+Build the NativeMetal image with `--panel-hz 120` and the matching
+kernel and DarwinBoot loader. Omitting this option retains the R81
+60 Hz request. Check `paired_panel.verified_120`, the reported VSync rate
+and the MDP counter in long RATE windows before selecting a rate for
+gesture analysis. R82 used `--hz 120.69` from the first three long
+windows. Use the actual measured value for other boots, including a
+possible recovery at 60 Hz.
+
+R82 and R81 use the same signed GPU bundle. At 120 Hz the three
+complete pairs (sessions 1, 4 and 5) delivered 716 intervals in
+10.510933 seconds across 36 swipes. Elapsed FPS rose from 57.37 to
+68.12. Median first response fell from 102.79 to 80.68 ms. Sessions
+2 and 3 had preview data interrupting 360 ms telemetry. Including
+their intact 400 ms groups gave 68.32 FPS across 48 swipes. The wider
+touch windows averaged 60.88 FPS. A refresh opportunity can repeat
+the previously displayed frame.
+
 ## Record the control
 
 1. Check the device worktree HEAD, status, source pins and the ordered
@@ -78,8 +97,8 @@ before these commands and resume it afterward. Keep the initial
 background capture separate from the measured sessions.
 
 ```powershell
-python scripts/nx769j_ui_run.py --scene desktop --compare --horizontal-ms 360 --tail 15 --out RUN1
-python scripts/nx769j_ui_run.py --scene desktop --compare --horizontal-ms 400 --tail 15 --out RUN2
+python scripts/nx769j_ui_run.py --scene desktop --hz 120.69 --compare --horizontal-ms 360 --tail 15 --out RUN1
+python scripts/nx769j_ui_run.py --scene desktop --hz 120.69 --compare --horizontal-ms 400 --tail 15 --out RUN2
 python scripts/nx769j_ui_run.py --summarize RUN1 RUN2
 python scripts/nx769j_display_rate.py RUN1/cdc.raw
 python scripts/nx769j_gop_preview.py RUN1/cdc.raw --out RUN1/panel
