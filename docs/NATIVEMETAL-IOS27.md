@@ -11,9 +11,9 @@ method 19 for imported memory.
 
 Apply the full series before building. Patch 0016 embeds a Metal compute
 shader for the RGhA to BGRA conversion, including the source stride of
-8960 and output stride of 4464. Backboardd owns the worker. The kernel
-copies the result to an available splash page after completion and verifies
-the latch. R54 timing fields remain in use. The bridge's completion time
+8960 and output stride of 4464. Backboardd owns the worker. Patch 0021
+targets an available splash page directly. The kernel verifies the latch
+and retains the staged path for unavailable leases. The bridge's completion time
 does not measure GPU cycles, so the presenter reports unsupported hardware
 timestamps. Patch 0017 fixes deferred sampler LOD parameters, resource
 barrier selection and render pipeline function lookup.
@@ -161,6 +161,56 @@ The gestures and recording durations differed. R63 activated Preferences
 at 165.86 s. The capture through 692 swaps showed no GOP errors, CPU fallback
 or Preferences exit. The shorter run does not rule out the long-duration
 Preferences watchdog exit seen on R62.
+
+## R64 cache qualification and direct scanout
+
+Before publishing Adreno, run four 4 KiB CP copies with separate controls.
+Require at least 48 of 64 dirty and resident lines in the noncoherent
+controls and all 1024 expected words in each data check. A pass enables
+write-back inner-shareable mappings for driver-owned, CPU-cacheable,
+GPU-read-only system buffers. Keep explicit maintenance for writable
+buffers and ordinary imports. The CP test does not qualify render writes.
+
+The display work loop grants backboardd one idle slot per sequence. It
+excludes the firmware page, visible and pending flips, pinned pages and
+quarantined slots. The three task mappings persist. The lease is a protocol
+check, with no per-frame hardware unmap. The first use tests colors in
+each slot. After the conversion fence retires, check the task, sequence,
+slot and display state before programming the flip. Quarantine an
+uncertain completion. Never present an unacknowledged buffer.
+
+Image `7abb7bee91dc5006eedbddb2c04db204b34e44377d12c87c2fdbdeff8f5a759e`
+matched the full boot_a readback. R64 recorded 64 dirty and 63 resident
+lines and all four word checks passed. The release capture reports
+owned-ro=1. Detailed counts of skipped maintenance were unavailable.
+All three slots were imported. DIRECT reached 1344 with staging=0 and
+unsafe=0. GOP reported no errors through 1356 swaps. No conversion failure,
+watchdog reset or Preferences exit appeared in this capture.
+
+Run `python scripts/nx769j_display_rate.py CAPTURE` on each release.
+The extended R63 baseline includes subsequent activity before the R64
+flash. Both runs use paired RATE and FLOW windows with recent input.
+The secondary high_input subset requires at least five HID samples and
+900 ms per window. One R64 window lacked usable flow data.
+
+| Metric | R63 extended | R64 |
+| --- | ---: | ---: |
+| Motion intervals | 801 | 1021 |
+| Motion FPS | 22.83 | 22.87 |
+| Over 16.667 ms | 85.27% | 76.10% |
+| Final CPU invalidate and copy ms | 3.38 | 0 |
+| Producer fence ms | 9.56 | 10.21 |
+| Conversion round trip ms | 12.83 | 12.75 |
+| Latch ms | 11.14 | 11.32 |
+| Latest HID age at latch ms | 49.86 | 54.51 |
+| High input intervals | 566 | 561 |
+| High input FPS | 24.05 | 27.35 |
+| High input latest HID age at latch ms | 49.99 | 45.23 |
+
+The workloads differ. The high input comparison is exploratory. The
+60.33 Hz display counter measures scanout cadence. GPU round trips include
+software waits. No hardware timestamps were available. The age of the
+latest HID sample does not establish touch-to-photon latency.
 
 ## Source pins
 

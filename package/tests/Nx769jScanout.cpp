@@ -44,7 +44,9 @@ struct Display {
     static constexpr unsigned kDirectSlots=3, kCtlFlush=0x16018, kVig[2]={0x5000,0x7000}, kBootStride=4464,
                               kBootIova=0xe3940000;
     struct DirectSlot { Page *memory, *surface; uint32_t iova; } directSlots[3]{};
-    struct Pin { int slot=-1; bool isPinnedSlot(int i) const { return slot==i; } } snapshotPin;
+    struct Pin { int slot=-1; bool isPinnedSlot(int i) const { return slot==i; }
+        bool hasDeferredRetire()const{return false;}
+    } snapshotPin;
     uint32_t regs[0x37000 / 4]{}, *mdp=regs;
     uint32_t nx769j_display_dpu_state=0x80000001;
     Page *mdpMap=nullptr;
@@ -72,7 +74,9 @@ struct Display {
         return true;
     }
     void flip(unsigned iova, unsigned stride) {
-        assert(stride==4464 && flushes==(nxSplash?1:2)*conversions+fills && conversions+fills==1);
+        assert(stride==4464 && flushes==(nxSplash?1:2)*conversions+fills);
+        if(nxDirectFrames)assert(!conversions && !fills);
+        else assert(conversions+fills==1);
         regs[(kVig[0]+0x14)/4]=iova;
         nxArmLatch();
         ++flips;
@@ -104,8 +108,19 @@ struct Display {
     void stat(unsigned) {}
     void note(unsigned, int, const OriginalLegacySwapRequest *) {}
     void noteFlipDelay(const OriginalLegacySwapRequest *) {}
-    void armLatchTimer(bool) { assert(latchRequest && transferred && pendingSlot==1); }
+    void armLatchTimer(bool) { assert(latchRequest && transferred && (nxDirectFrames || pendingSlot==1)); }
+    int reserved=-1;
+    bool directOn=true,accept=true;
+    const OriginalLegacySwapRequest *head=nullptr;
+    const OriginalLegacySwapRequest *pendingSwapRequest() const {return head;}
+    bool isValidated(const OriginalLegacySwapRequest *r) const {return r==head;}
+    unsigned halfOfferFormat()const{return 3;}
+    bool native_legacy_gpu_offer(Display *,Page *,uint64_t,unsigned,unsigned,unsigned){return accept;}
+    bool nx769j_gc_reserve(unsigned i) {assert(reserved<0);reserved=int(i);return true;}
+    int nx769j_gc_release_slot() {int i=reserved;reserved=-1;return i;}
+    Page *nx769j_gc_target(){return nullptr;}
 #include "../display/Nx769jScanout.inc"
+#include "../display/Nx769jDirectTarget.inc"
 };
 
 int main() {
@@ -113,6 +128,38 @@ int main() {
     d.nxPipeMask=1;
     Page front, back, source;
     OriginalLegacySwapRequest request;
+    {
+        Display direct;
+        direct.nxSplash=true;
+        direct.nxPipeMask=3;
+        direct.head=&request;
+        auto &l=direct.regs[(direct.kVig[0]+0x14)/4];
+        auto &r=direct.regs[(direct.kVig[1]+0x14)/4];
+        l=r=direct.kBootIova;
+        for(int i=0;i<9;++i) {
+            assert(direct.nxOfferFrame(&source,8960) && direct.reserved==i%3);
+            assert(!direct.nxIdle(i%3) && !direct.nxOfferFrame(&source,8960));
+            direct.nxFinishLease(0);
+            assert(!direct.nxIdle(i%3));
+            assert(direct.nxShowResult(&request) && direct.pendingSlot==i%3 && direct.flips==unsigned(i+1));
+            assert(!direct.nxLeaseAvailable(i%3));
+            r=l;
+            assert(direct.nxLeaseAvailable((i+1)%3));
+            direct.snapshotPin.slot=(i+1)%3;
+            assert(!direct.nxLeaseAvailable((i+1)%3));
+            direct.snapshotPin.slot=-1;
+            direct.shownSlot=direct.pendingSlot;direct.pendingSlot=-1;direct.latchRequest=nullptr;
+        }
+        assert(direct.nxDirectFrames==9 && !direct.conversions && !direct.flushes);
+        direct.accept=false;
+        assert(!direct.nxOfferFrame(&source,8960) && direct.reserved==-1);
+        direct.accept=true;
+        assert(direct.nxOfferFrame(&source,8960));
+        const int lost=direct.reserved;
+        direct.nxFinishLease(1);
+        assert(!direct.nxIdle(lost) && !direct.nxLeaseAvailable(lost) && direct.nxDelivered==-1);
+        assert(direct.nxOfferFrame(&source,8960) && direct.reserved!=lost);
+    }
     d.nxBuffers[0]=&front;
     d.nxBuffers[1]=&back;
     d.directSlots[0]={&front,&front,0x10000000};

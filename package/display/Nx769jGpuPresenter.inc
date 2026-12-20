@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Compile the pinned presenter with a board-local destination. The Adreno
-// client never receives the physical display reservation.
+// Only the registered backboardd task receives a per-swap slot address.
+// The boot page is never part of this handoff.
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
 #define native_gop_handoff_call nx769j_gop_dispatch
 #define native_gop_handoff_memory nx769j_unused_boot_memory
 #include <NativeGOPPresenter.cpp>
@@ -35,6 +36,48 @@ uint64_t gcSequence,gcTimedSequence,gcBegin,gcCache,gcSubmit,gcAcquire;
 uint32_t gcJobs;
 uint64_t gcWallUs,gcCacheUs,gcSubmitKiB,gcAcquireKiB,gcGpuUs,gcCalls;
 unsigned gcCounter,gcStampStatus[5];
+
+struct SlotMapping {uint64_t address,bytes;uint32_t slot,reserved;};
+static_assert(sizeof(SlotMapping)==24 && allocation==11071488);
+constexpr uint64_t slotBase=0xe43d0000,slotStep=0xa90000;
+static_assert(slotBase+2*slotStep+allocation<=0xe6440000);
+IOMemoryMap *views[3];
+uint64_t slotVA[3],issuedSequence;
+unsigned reservedSlot,askedSlot,completedSlot,directOff,slotBusy;
+
+IOReturn leaseSlot(task_t task,uint64_t seq,void *out) {
+    if(!seq || __atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE)!=seq)return kIOReturnNotReady;
+    const unsigned key=__atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE);
+    if(!key || key>3 || __atomic_load_n(&directOff,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+    if(__atomic_exchange_n(&slotBusy,1u,__ATOMIC_ACQ_REL))return kIOReturnBusy;
+    const unsigned slot=key-1;
+    const uint64_t pa=slotBase+slot*slotStep;
+    IOReturn rc=kIOReturnNotReady;
+    if(!views[slot]) {
+        auto *mem=IODeviceMemory::withRange(pa,allocation);
+        auto *view=mem?mem->createMappingInTask(task,0,kIOMapAnywhere|kIOMapWriteCombineCache):nullptr;
+        if(mem)mem->release();
+        if(view && view->getPhysicalAddress()==pa && view->getLength()==allocation &&
+           view->getVirtualAddress() && !(view->getVirtualAddress()&4095u)) {
+            views[slot]=view;
+            __atomic_store_n(&slotVA[slot],uint64_t(view->getVirtualAddress()),__ATOMIC_RELEASE);
+            IOLog("NX769J DIRECT mapped slot=%u bytes=%u\n",slot,allocation);
+        } else {
+            if(view)view->release();
+            __atomic_store_n(&directOff,1u,__ATOMIC_RELEASE);
+            IOLog("NX769J DIRECT map failed slot=%u\n",slot);
+        }
+    }
+    if(views[slot] && __atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE)==seq &&
+       __atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE)==key) {
+        const SlotMapping reply={__atomic_load_n(&slotVA[slot],__ATOMIC_ACQUIRE),allocation,slot,0};
+        memcpy(out,&reply,sizeof(reply));
+        __atomic_store_n(&askedSlot,key,__ATOMIC_RELEASE);
+        rc=kIOReturnSuccess;
+    }
+    __atomic_store_n(&slotBusy,0u,__ATOMIC_RELEASE);
+    return rc;
+}
 
 void beginCounters(uint64_t sequence) {
     __atomic_store_n(&gcBegin,mach_absolute_time(),__ATOMIC_RELAXED);
@@ -95,6 +138,39 @@ extern "C" void nx769j_display_client_opened(void) {
 }
 
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void) { return nullptr; }
+extern "C" bool nx769j_gc_lease_pa(void *task,uint64_t address,uint64_t bytes,uint64_t *pa);
+extern "C" bool nx769j_gc_pa_active(uint64_t pa);
+extern "C" bool nx769j_gc_reserve(unsigned slot);
+extern "C" int nx769j_gc_release_slot(void);
+
+extern "C" bool nx769j_gc_pa_active(uint64_t pa) {
+    const unsigned key=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE);
+    return key && key<=3 && pa==slotBase+(key-1)*slotStep &&
+           __atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE)==key &&
+           __atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE)!=0;
+}
+extern "C" bool nx769j_gc_lease_pa(void *task,uint64_t address,uint64_t bytes,uint64_t *pa) {
+    if(!task || task!=current_task() || task!=__atomic_load_n(&compositor,__ATOMIC_ACQUIRE) ||
+       !pa || bytes!=allocation || !address)return false;
+    const unsigned key=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE);
+    if(!key || key>3 || address!=__atomic_load_n(&slotVA[key-1],__ATOMIC_ACQUIRE))return false;
+    const uint64_t base=slotBase+(key-1)*slotStep;
+    if(!nx769j_gc_pa_active(base))return false;
+    *pa=base;
+    return true;
+}
+extern "C" bool nx769j_gc_reserve(unsigned slot) {
+    if(slot>=3 || __atomic_load_n(&directOff,__ATOMIC_ACQUIRE))return false;
+    unsigned idle=0;
+    return __atomic_compare_exchange_n(&reservedSlot,&idle,slot+1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+}
+extern "C" int nx769j_gc_release_slot(void) {
+    __atomic_store_n(&issuedSequence,0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&askedSlot,0u,__ATOMIC_RELEASE);
+    const unsigned done=__atomic_exchange_n(&completedSlot,0u,__ATOMIC_ACQ_REL);
+    const unsigned slot=__atomic_exchange_n(&reservedSlot,0u,__ATOMIC_ACQ_REL);
+    return slot && done==slot ? int(slot-1) : -1;
+}
 extern "C" void nx769j_gc_disable(void) {
     __atomic_store_n(&failed,1u,__ATOMIC_RELEASE);
 }
@@ -110,6 +186,11 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
         return kIOReturnNotReady;
     if(nx769j_dpu_pipe_mask()!=3u || __atomic_load_n(&failed,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     if(op==NGP_METHOD_PRESENT) {
+        if(in && inSize==sizeof(uint64_t) && out && outSize==sizeof(SlotMapping)) {
+            uint64_t seq=0;
+            memcpy(&seq,in,sizeof(seq));
+            return leaseSlot(task,seq,out);
+        }
         if(in && inSize==sizeof(GpuStamp) && !outSize) {
             GpuStamp stamp={};
             memcpy(&stamp,in,sizeof(stamp));
@@ -155,6 +236,18 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
     NGPComplete q={};
     if(op==NGP_METHOD_COMPLETE_SWAP && in && inSize==sizeof(NGPComplete)) {
         memcpy(&q,in,sizeof(q));
+        const unsigned key=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE);
+        if(q.status>=0x4e580100u && q.status<=0x4e580102u) {
+            if(!q.sequence || q.sequence!=__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE) ||
+               key!=q.status-0x4e580100u+1 || key!=__atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE))
+                return kIOReturnBadArgument;
+            __atomic_store_n(&completedSlot,key,__ATOMIC_RELEASE);
+            q.status=0;
+            in=&q;
+        } else if(key && q.sequence && q.sequence==__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&directOff,1u,__ATOMIC_RELEASE);
+            IOLog("NX769J DIRECT fallback slot=%u status=%u\n",key-1,q.status);
+        }
         if(q.status)IOLog("NX769J GC failure stage=%u sequence=%llu\n",q.status,(unsigned long long)q.sequence);
         if(!q.sequence && q.status) {nx769j_gc_disable();return kIOReturnSuccess;}
     }
@@ -162,6 +255,7 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
     if(op==NGP_METHOD_WAIT_SWAP && !result && out && outSize==sizeof(NGPSwap)) {
         NGPSwap swap={};
         memcpy(&swap,out,sizeof(swap));
+        __atomic_store_n(&issuedSequence,swap.sequence,__ATOMIC_RELEASE);
         beginCounters(swap.sequence);
     }
     if(op==NGP_METHOD_MODE)IOLog("NX769J GC mode status=0x%x\n",result);

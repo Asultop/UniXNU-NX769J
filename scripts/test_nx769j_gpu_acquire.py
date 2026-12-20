@@ -16,6 +16,7 @@ class CompletionTests(unittest.TestCase):
         start = cpp.index('IOReturn NativeAdrenoVm::acquireImported()')
         body = cpp[start:cpp.index('\n}', start) + 2]
         harness = r"""
+#include "Nx769jGpuCoherence.h"
 #include <cassert>
 #include <cstddef>
 using IOReturn = int;
@@ -28,6 +29,7 @@ struct Buffer {
     bool system() const { return sys; }
     bool imported() const { return imp; }
     bool writeCombined() const { return wc; }
+    bool ownerUncached() const { return wc; }
     size_t bytes() const { return 8192; }
     int acquireDeviceWrites(size_t off,size_t n,unsigned phase) {
         assert(imp && !off && n==bytes() && phase==3);
@@ -41,12 +43,11 @@ struct Buffer {
     }
 };
 struct NativeAdrenoVm {
-    struct Mapping { Buffer *memory; unsigned permissions, writeback; };
+    struct Mapping { Buffer *memory; unsigned permissions, writeback, shareability=3; };
     bool attached_=true, poisoned_=false;
     Mapping mappings_[8]{};
     size_t high_=8;
-    bool coherentMapping(unsigned mode) { return mode!=0; }
-    bool importedUntouched(const Buffer *) { return false; }
+    bool coherentMapping(const Mapping &m) const { return nx769j_coherence::skip(m,1); }
     IOReturn fail(int status) { return status; }
     IOReturn acquireImported();
 };
@@ -59,9 +60,16 @@ int main() {
     vm.mappings_[2]={&wc,3,0};
     vm.mappings_[3]={&kernel,3,0};
     vm.mappings_[4]={&ro,1,0};
-    vm.mappings_[5]={&coherent,3,1};
+    vm.mappings_[5]={&coherent,1,1};
+    assert(vm.coherentMapping(vm.mappings_[5]));
     assert(vm.acquireImported()==0 && imp.imports==1 && sys.cleans==1);
     assert(!wc.cleans && !kernel.cleans && !ro.cleans && !coherent.cleans);
+    // WB alone must not exempt GPU writes or any imported mapping.
+    vm.mappings_[5].permissions=3;
+    vm.mappings_[1].writeback=1;
+    assert(!vm.coherentMapping(vm.mappings_[5]) && !vm.coherentMapping(vm.mappings_[1]));
+    assert(vm.acquireImported()==0 && coherent.cleans==1 && imp.imports==2);
+    assert(!native_adreno_coherent_skips[3]);
     sys.error=1;
     assert(vm.acquireImported()==ArmSmmu4KIoError);
     vm.poisoned_=true;
@@ -69,9 +77,10 @@ int main() {
 }
 """
         with tempfile.TemporaryDirectory() as work:
-            exe = Path(work) / 'retire'
-            subprocess.run([shutil.which('clang++') or 'c++', '-std=c++17', '-Wall',
-                            '-Werror', '-x', 'c++', '-', '-o', exe],
+            exe = Path(work) / 'retire.exe'
+            subprocess.run([shutil.which('clang++') or shutil.which('g++') or 'c++', '-std=c++17', '-Wall',
+                            '-Werror', '-I', str(Path(__file__).resolve().parents[1] / 'package/gpu'),
+                            '-x', 'c++', '-', '-o', exe],
                            input=harness, text=True, check=True)
             subprocess.run([exe], check=True, cwd=work)
 

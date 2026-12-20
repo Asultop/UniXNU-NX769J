@@ -1,0 +1,139 @@
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -6,16 +6,12 @@
+     int (*native_adreno_line_audit)(uint64_t,size_t,uint32_t *,uint32_t *);}
+ #include <string.h>
+ #include <IOKit/IOLib.h>
+-/* 1 once the board proved the GPU's cacheable inner-shareable accesses coherent with the CPU's caches in both directions (the A740's
+- * ADRENO_QUIRK_HAS_CACHED_COHERENT behind the dma-coherent GPU SMMU, which Linux maps with IOMMU_CACHE): a mapping with write-back
+- * attributes then needs no CPU cache maintenance. 0 keeps every mapping maintained as before. Counters: maintenance passes skipped for
+- * coherent mappings at map, unmap, submission and completion. */
++#include "Nx769jGpuCoherence.h"
++// Gate each mapping. A qualified CP read never exempts NC imports or GPU writes.
+ extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
+-static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
+-/* GPU-written imports (render targets) are mapped non-coherent (the GPU stopped inside its end-of-pass clean writing them through
+- * write-back mappings), and the CPU never touches their pixels while the GPU owns them: they were cleaned when mapped and need no
+- * maintenance per submission, which cost about 60 ms per frame. */
+-static bool importedUntouched(const NativeAdrenoMemory *memory) {return memory->imported() && native_adreno_io_coherent;}
++template<class Mapping> static bool coherentMapping(const Mapping &mapping) {
++    return nx769j_coherence::skip(mapping,native_adreno_io_coherent);
++}
+ /* Mappings of one cache/shareability/privilege class may share pages; only pages shared across classes refuse. */
+ static unsigned aliasClass(unsigned permissions,unsigned writeback,unsigned shareability)
+ {return writeback|(shareability<<1)|((permissions&ArmSmmu4KPrivileged)?8u:0u);}
+@@ -199,7 +195,7 @@
+ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
+     unsigned permissions,unsigned writeback,unsigned shareability,bool exclusive) const
+ {
+-    if(!memory || upper>1 || !regions_[upper].arena || !memory->backed() || memory->quarantined() ||
++    if(!memory || (writeback && memory->imported()) || upper>1 || !regions_[upper].arena || !memory->backed() || memory->quarantined() ||
+         !memory->bytes() || !memory->spanCount() || !(permissions&ArmSmmu4KRead) || (permissions&~15u) ||
+         writeback>1 || (shareability!=2 && shareability!=3))return kIOReturnBadArgument;
+     const ArmSmmu4KLiveArena *a=regions_[upper].arena;
+@@ -319,7 +315,7 @@
+     }
+     if(!record) {memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
+     *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0,upper};++objects_;
+-    if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
++    if(coherentMapping(*record))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
+     else {
+         checked=memory->publishForDevice(0,memory->bytes(),permissions&ArmSmmu4KWrite,distrust_write_combined_);
+         if(checked)return fail(ArmSmmu4KIoError);
+@@ -379,7 +375,7 @@
+     if(status)return fail(status);
+     clock.lap(1,1);
+     const unsigned upper=record->upper;
+-    if(coherentMapping(record->writeback))native_adreno_coherent_skips[1]=native_adreno_coherent_skips[1]+1;
++    if(coherentMapping(*record))native_adreno_coherent_skips[1]=native_adreno_coherent_skips[1]+1;
+     else if(record->permissions&ArmSmmu4KWrite) {
+         if(record->memory->acquireDeviceWrites(0,record->memory->bytes())!=kIOReturnSuccess)
+             return fail(ArmSmmu4KIoError);
+@@ -451,7 +447,7 @@
+     Mapping *m=find(handle);
+     if(!m || m->memory->imported())return kIOReturnBadArgument;
+     if(!m->deviceOnly)return kIOReturnSuccess;
+-    if((m->permissions&ArmSmmu4KWrite) && !coherentMapping(m->writeback) &&
++    if((m->permissions&ArmSmmu4KWrite) && !coherentMapping(*m) &&
+        m->memory->acquireDeviceWrites(0,m->memory->bytes(),NativeAdrenoPhaseComplete))
+         return fail(ArmSmmu4KIoError);
+     owned_.add(uint32_t(m-mappings_),[&](uint32_t i)->nx769j_access::Link & {return mappings_[i].ownedLink;});
+@@ -471,7 +467,10 @@
+         const Mapping &m=mappings_[at-1];
+         at=m.ownedLink.next;
+         if(!m.memory || m.memory->imported())return fail(ArmSmmu4KStateMismatch);
+-        if(coherentMapping(m.writeback))continue;
++        if(coherentMapping(m)) {
++            if(!completion)native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;
++            continue;
++        }
+         if(completion && (!(m.permissions&ArmSmmu4KWrite) || !m.memory->system() ||
+                           m.memory->writeCombined()))continue;
+         if(m.memory->publishForDevice(0,m.memory->bytes(),true,
+@@ -485,7 +484,7 @@
+         const Mapping *m=find(r.handle);
+         if(!m || !m->memory->imported() || !r.valid(m->memory->bytes()))
+             return fail(ArmSmmu4KStateMismatch);
+-        if(coherentMapping(m->writeback) || importedUntouched(m->memory))continue;
++        if(coherentMapping(*m))continue;
+         const bool writes=(r.access&nx769j_access::Write)!=0;
+         if(completion && !writes)continue;
+         const IOReturn status=completion?
+@@ -536,7 +535,7 @@
+     for(size_t i=0;i<high_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory)continue;
+-        if(coherentMapping(m.writeback) || importedUntouched(m.memory)) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
++        if(coherentMapping(m)) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
+         if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_,NativeAdrenoPhaseSubmit))return fail(ArmSmmu4KIoError);
+     }
+     return kIOReturnSuccess;
+@@ -552,12 +551,12 @@
+         // This ABI has no per-job write ranges. Preserve dirty CPU lines in
+         // unrelated buffers while dropping stale clean lines before retirement.
+         if(!m.memory->imported()) {
+-            if(m.memory->system() && !m.memory->writeCombined() && !coherentMapping(m.writeback) &&
++            if(m.memory->system() && !m.memory->writeCombined() && !coherentMapping(m) &&
+                m.memory->publishForDevice(0,m.memory->bytes(),true,false,NativeAdrenoPhaseComplete))
+                 return fail(ArmSmmu4KIoError);
+             continue;
+         }
+-        if(coherentMapping(m.writeback) || importedUntouched(m.memory)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
++        if(coherentMapping(m)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
+         if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError);
+     }
+     return kIOReturnSuccess;
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -2,6 +2,7 @@
+ #include "NativeGpuTrace.h"
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoUserClient.h"
++#include "Nx769jGpuCoherence.h"
+ #include <kern/task.h>
+ #include <sys/resource_private.h>   /* PRIO_DARWIN_GPU_*: the process's GPU role, set by the system */
+ extern "C" volatile uint32_t native_adreno_trace_stage;
+@@ -326,14 +327,15 @@
+     uint64_t handle=0;
+     /* Memory the owner maps read-only could only be pinned for reading: the GPU gets the read half of what was asked. */
+     const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;
+-    /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
+-     * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
+-     * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
+-    /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
+-     * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
+-    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+-    const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
+-        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle,!entry->everExposed);
++    // Never advertise global coherence or map imports WB. Only owned read-only
++    // command buffers can opt in after this boot's paired CP controls.
++    const bool coherent=nx769j_coherence::eligible(&entry->memory,permissions,native_adreno_io_coherent);
++    if(request->writeback && (!coherent || request->shareability!=3))return kIOReturnBadArgument;
++    IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
++        coherent?1u:0u,coherent?3u:request->shareability,&handle,!entry->everExposed);
++    if(status==kIOReturnBadArgument && coherent && !request->writeback && !handle)
++        status=vm_->map(&entry->memory,0,request->iova,permissions,
++            0,request->shareability,&handle,!entry->everExposed);
+     if(status)return status;
+     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
+     if(end>window_peak_)window_peak_=end;

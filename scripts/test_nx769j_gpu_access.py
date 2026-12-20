@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 HARNESS = r"""
 #include "Nx769jGpuAccess.h"
+#include "Nx769jGpuCoherence.h"
+static unsigned native_adreno_coherent_skips[4]{};
 #include <cassert>
 using namespace nx769j_access;
 using IOReturn = int;
@@ -24,6 +26,7 @@ struct Buffer {
     bool imported()const{return imp;}
     bool system()const{return sys;}
     bool writeCombined()const{return wc;}
+    bool ownerUncached()const{return wc;}
     size_t bytes()const{return 128*4096;}
     int acquireDeviceWrites(size_t o,size_t l,unsigned phase) {
         assert(phase==5);
@@ -36,12 +39,12 @@ struct Buffer {
 };
 struct NativeAdrenoVm {
     bool attached_=true,poisoned_=false,distrust_write_combined_=false;
-    struct Mapping {Buffer *memory;unsigned writeback,permissions;Link ownedLink;bool deviceOnly=false;};
+    struct Mapping {Buffer *memory;unsigned writeback,permissions;Link ownedLink;bool deviceOnly=false;unsigned shareability=3;};
     Mapping mappings_[128]{};
     List owned_{};
     size_t high_=128,objects_=6;
-    bool coherentMapping(unsigned wb)const{return wb==1;}
-    bool importedUntouched(Buffer *)const{return false;}
+    bool qualified=false;
+    bool coherentMapping(const Mapping &m)const{return nx769j_coherence::skip(m,qualified);}
     int fail(int reason){return reason;}
     Mapping *find(uint64_t h){return h && h<=128 && mappings_[h-1].memory?&mappings_[h-1]:nullptr;}
     int exposeToCpu(uint64_t);
@@ -91,6 +94,16 @@ int main() {
     assert(nx769j_gpu_access_stats[6]==5 && nx769j_gpu_access_stats[8]==128);
     assert(plan.resolve(3,0,nullptr,resolve) && plan.complete && !plan.count);
     assert(vm.maintainPlan(plan,false)==0 && a.sends==3 && b.sends==2 && !other.sends);
+    // Keep the conservative path until the hardware controls have passed.
+    vm.mappings_[125].writeback=1;
+    assert(vm.maintainPlan(plan,false)==0 && b.sends==3);
+    vm.qualified=true;
+    assert(vm.maintainPlan(plan,false)==0 && b.sends==3 && native_adreno_coherent_skips[2]==1);
+    vm.mappings_[125].shareability=2;
+    assert(vm.maintainPlan(plan,false)==0 && b.sends==4);
+    vm.mappings_[125].shareability=3;
+    vm.mappings_[125].permissions=3;
+    assert(vm.maintainPlan(plan,false)==0 && b.sends==5);
     assert(vm.owned_.remove(0,slot) && vm.owned_.remove(125,slot) && !vm.owned_.head);
     vm.mappings_[3].deviceOnly=true;
     assert(vm.maintainPlan(plan,false)==0 && vm.maintainPlan(plan,true)==0 && !dead.sends);
@@ -187,6 +200,20 @@ int main(){
         additions = "\n".join(line[1:] for line in patch.splitlines() if line.startswith(("+", " ")))
         start = additions.index("IOReturn NativeAdrenoVm::exposeToCpu")
         body = additions[start:additions.index("\n}", additions.index("IOReturn NativeAdrenoVm::maintainPlan")) + 2]
+        # Reconstruct the three R64 changes over the earlier access patch.
+        # Check the resulting methods against the full staged driver when provided.
+        coherent = (ROOT / "patches/drivers/Adreno740/nx769j-zzzz-ios27-coherence.patch").read_text()
+        applied = 0
+        for hunk in re.split(r"^@@ .*?@@.*?\n", coherent.split("--- a/NativeAdrenoUserClient.cpp")[0],
+                             flags=re.MULTILINE)[1:]:
+            before = "\n".join(line[1:] for line in hunk.splitlines() if line.startswith((" ", "-")))
+            if before not in body:
+                continue
+            self.assertEqual(body.count(before), 1)
+            after = "\n".join(line[1:] for line in hunk.splitlines() if line.startswith((" ", "+")))
+            body = body.replace(before, after)
+            applied += 1
+        self.assertEqual(applied, 3)
         tree = os.environ.get("NX769J_ADRENO_VM")
         if tree:
             self.assertIn(body, Path(tree).read_text())

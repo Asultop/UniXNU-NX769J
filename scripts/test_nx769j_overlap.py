@@ -32,6 +32,12 @@ struct Display {
     bool gpuBypass=false,gpuRetired=false,nxDraining=false,transferred=true;
     bool fenceCaptured=false,fenceReady=true,worker=true,accept=true,due=true,success=true;
     unsigned offers=0,flips=0,kicks=0;
+    int nxDelivered=-1;
+    void nxFinishLease(int) {}
+    bool nxShowResult(Req r){return nxPresentPixels(r,&target,kBootStride,1116,2480,false);}
+    bool nxOfferFrame(IOMemoryDescriptor *m,uint64_t stride) {
+        return native_legacy_gpu_offer(this,m,stride,1116,2480,halfOfferFormat());
+    }
     uint64_t fenceSince=0,nxOffered=0,nxEntry=0,nxGpuDone=0,nxFenceDone=0,clock=100;
     struct {uint64_t begin=1;} nxRate;
     Req nxHead=&a;

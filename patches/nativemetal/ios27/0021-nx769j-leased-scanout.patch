@@ -1,0 +1,181 @@
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -126,6 +126,34 @@
+            (s.address + rounded(s.bytes) <= out.address || out.address + out.bytes <= s.address);
+ }
+
++// The display owns slot selection. A reply grants one write for this swap
++// into a stable process mapping. A cached buffer is not a lease.
++struct Lease { uint64_t address, bytes; uint32_t slot, reserved; };
++static_assert(sizeof(Lease) == 24);
++constexpr uint32_t kDirect = 0x4e580100u;
++constexpr unsigned kSlots = 3;
++
++static bool overlaps(const Staging &a, const Staging &b) {
++    return a.address < b.address + b.bytes && b.address < a.address + a.bytes;
++}
++static bool validLease(const Lease &reply, const NGPSwap &s, const Staging &staging,
++                       const Staging (&mapped)[kSlots]) {
++    const Staging view{reply.address, reply.bytes};
++    if (reply.slot >= kSlots || reply.reserved || !validMapping(view) ||
++        !validFrame(s, staging) || overlaps(view, staging) ||
++        overlaps(view, {s.address, rounded(s.bytes)})) return false;
++    for (unsigned i = 0; i < kSlots; ++i) {
++        if (!mapped[i].address) continue;
++        if (i == reply.slot) {
++            if (mapped[i].address != view.address || mapped[i].bytes != view.bytes) return false;
++        } else if (overlaps(view, mapped[i])) return false;
++    }
++    return true;
++}
++static uint32_t completionStatus(uint32_t error, unsigned slot) {
++    return error ? error : slot < kSlots ? (kDirect | slot) : 0u;
++}
++
+ class Presenter {
+     struct Import {
+         uint32_t mapping;
+@@ -139,6 +167,35 @@
+     id<MTLCommandQueue> queue;
+     id<MTLComputePipelineState> pipeline;
+     Staging output;
++    Staging mapped[kSlots] = {};
++    id<MTLBuffer> direct[kSlots] = {};
++    id<MTLBuffer> sample;
++    bool verified[kSlots] = {};
++
++    id<MTLBuffer> importLease(const Lease &reply, const NGPSwap &s) {
++        if (!validLease(reply, s, output, mapped)) return nil;
++        const unsigned slot = reply.slot;
++        for (const auto &input : sources)
++            if (input.buffer && overlaps({input.address, rounded(input.bytes)},
++                                         {reply.address, reply.bytes})) return nil;
++        if (direct[slot]) return direct[slot];
++        void *p = (void *)(uintptr_t)reply.address;
++        id<MTLBuffer> object = [device newBufferWithBytesNoCopy:p length:reply.bytes
++            options:MTLResourceStorageModeShared deallocator:nil];
++        if (![(id)object isKindOfClass:[NMV2Buffer class]]) return nil;
++        // Reject shadow copies, RO aliases and larger enclosing pins. Do not
++        // call -contents here: NativeMetal treats that as CPU dirtying.
++        NMV2Buffer *buffer = (NMV2Buffer *)object;
++        NMV2NoCopyImportRoot *root = buffer->_noCopyRoot;
++        if (!root || !buffer->_isHostImport || buffer->_isGpuRo ||
++            !buffer->_res.token_id || !root->_res.token_id ||
++            buffer->_res.cpu_ptr != p || buffer->_noCopyPtr != p ||
++            buffer->_noCopyLen != reply.bytes || root->_pageBase != reply.address ||
++            root->_pinBytes != reply.bytes || !(root->_gpuAccessMask & 2u)) return nil;
++        mapped[slot] = {reply.address, reply.bytes};
++        direct[slot] = object;
++        return object;
++    }
+
+     id<MTLBuffer> source(const NGPSwap &s) {
+         Import *oldest = &sources[0];
+@@ -155,14 +212,15 @@
+         return input;
+     }
+
+-    bool dispatch(id<MTLBuffer> input, bool encoded, uint32_t width, uint32_t height, uint32_t stride) {
++    bool dispatch(id<MTLBuffer> input, bool encoded, uint32_t width, uint32_t height, uint32_t stride,
++                  id<MTLBuffer> destination) {
+         id<MTLCommandBuffer> cb = [queue commandBuffer];
+         id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+         if (!encoder) return false;
+         const uint32_t params[] = {width, height, stride / 4, uint32_t(kStride / 4)};
+         [encoder setComputePipelineState:pipeline];
+         [encoder setBuffer:input offset:0 atIndex:0];
+-        [encoder setBuffer:target offset:0 atIndex:1];
++        [encoder setBuffer:destination offset:0 atIndex:1];
+         [encoder setBuffer:tables[encoded] offset:0 atIndex:2];
+         [encoder setBytes:params length:sizeof(params) atIndex:3];
+         [encoder dispatchThreadgroups:MTLSizeMake((width + 15) / 16, (height + 7) / 8, 1)
+@@ -176,7 +234,13 @@
+         [cb commit];
+         [cb waitUntilCompleted];
+         afterWaitUs = nowUs();
+-        return cb.status == MTLCommandBufferStatusCompleted;
++        if (cb.status != MTLCommandBufferStatusCompleted) return false;
++        if (destination == target) return true;
++        // Only the private compute command can authorize a direct flip.
++        // Never expose a successful no-op or a merely scheduled command.
++        if (![(id)cb isKindOfClass:[NMV2CommandBuffer class]]) return false;
++        NMV2CommandBuffer *native = (NMV2CommandBuffer *)cb;
++        return native->_fenceValue != 0 && native->_gpuFenceRetired;
+     }
+ public:
+     uint64_t beforeCommitUs = 0, afterWaitUs = 0;
+@@ -201,21 +265,42 @@
+             for (uint32_t i = 0; i < 65536; ++i) table[i] = native_half::code(uint16_t(i), t != 0);
+         }
+         // Verify red and blue in ordinary staging RAM before enabling the first swap.
+-        id<MTLBuffer> sample = [device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
++        sample = [device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+         auto *words = static_cast<uint64_t *>(sample.contents);
+         if (!words) return 8;
+         memset(words, 0, 1024);
+         words[0] = 0x3c00;
+         words[127] = 0x3c0000000000ULL;
+-        if (!dispatch(sample, true, 16, 8, 128)) return 9;
++        if (!dispatch(sample, true, 16, 8, 128, target)) return 9;
+         auto *pixels = (const volatile uint32_t *)(uintptr_t)output.address;
+         return pixels[0] == 0xffff0000u && pixels[7 * kWidth + 15] == 0xff0000ffu ? 0 : 10;
+     }
+-    uint32_t present(const NGPSwap &s) {
++    uint32_t present(Channel &c, const NGPSwap &s, unsigned &directSlot) {
++        for (const Staging &view : mapped)
++            if (view.address && overlaps(view, {s.address, rounded(s.bytes)})) return 12;
+         id<MTLBuffer> input = source(s);
+         if (!input) return 13;
+-        return dispatch(input, s.format == NGP_RGBA16F_ENCODED, s.width, s.height,
+-                        uint32_t(s.stride)) ? 0 : 14;
++        Lease reply = {};
++        id<MTLBuffer> destination = nil;
++        if (c.invoke(0x7001, &s.sequence, sizeof(s.sequence), &reply, sizeof(reply)) == 0) {
++            @try { destination = importLease(reply, s); }
++            @catch (NSException *exception) { destination = nil; }
++        }
++        if (destination && !verified[reply.slot]) {
++            // The kernel keeps this page off screen until it receives an
++            // affirmative completion for the entire surface, never this probe.
++            if (!dispatch(sample, true, 16, 8, 128, destination)) return 14;
++            const auto *pixels = (const volatile uint32_t *)(uintptr_t)reply.address;
++            if (pixels[0] != 0xffff0000u || pixels[7 * kWidth + 15] != 0xff0000ffu) {
++                destination = nil;
++            } else {
++                verified[reply.slot] = true;
++            }
++        }
++        if (!dispatch(input, s.format == NGP_RGBA16F_ENCODED, s.width, s.height,
++                      uint32_t(s.stride), destination ?: target)) return 14;
++        if (destination) directSlot = reply.slot;
++        return 0;
+     }
+ };
+
+@@ -241,9 +326,10 @@
+         if (status) return c.fail(11, status);
+         const uint64_t began = nowUs();
+         presenter.beforeCommitUs = presenter.afterWaitUs = 0;
++        unsigned directSlot = kSlots;
+         uint32_t result = 12;
+         @try {
+-            if (validFrame(s, out)) result = presenter.present(s);
++            if (validFrame(s, out)) result = presenter.present(c, s, directSlot);
+         } @catch (NSException *exception) {
+             result = 15;
+         }
+@@ -255,11 +341,11 @@
+         // timestamp selectors. Report unsupported rather than counting them as GPU ticks.
+         const GpuReport report = {s.sequence, 0, 2};
+         const uint32_t diagnostic = c.invoke(0x7001, &report, sizeof(report), nullptr, 0);
+-        status = c.complete(s.sequence, result, timing);
++        status = c.complete(s.sequence, completionStatus(result, directSlot), timing);
+         ++frames;
+         if (status || result || frames == 1 || !(frames % 240))
+-            NSLog(@"NX769J NATIVEPRESENT frames=%u seq=%llu fmt=%u us=%llu pre_10us=%u commit_wait_10us=%u gpu_us=%u valid=%u diag=%x stage=%u status=%x",
+-                  frames, s.sequence, s.format, copied - began, timing & 0xffffu, timing >> 16,
++            NSLog(@"NX769J NATIVEPRESENT frames=%u seq=%llu slot=%u fmt=%u us=%llu pre_10us=%u commit_wait_10us=%u gpu_us=%u valid=%u diag=%x stage=%u status=%x",
++                  frames, s.sequence, directSlot, s.format, copied - began, timing & 0xffffu, timing >> 16,
+                   report.gpuUs, report.valid, diagnostic, result, status);
+         if (status) return c.fail(17, status);
+         if (result) return;

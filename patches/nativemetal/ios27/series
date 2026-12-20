@@ -18,3 +18,4 @@
 0018-rust.patch
 0019-nx769j-display-scheduler.patch
 0020-ios27-linear-blit.patch
+0021-nx769j-leased-scanout.patch

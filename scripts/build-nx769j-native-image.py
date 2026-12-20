@@ -90,11 +90,17 @@ def image(args):
     boot = runpy.run_path(str(HERE / "repack-nx769j-boot-adt.py"))
     check(sha(args.source.read_bytes()) == R54, "Use the verified R54 boot image")
     files, ids = signed_inputs(args.build)
+    direct = b"NX769J NATIVEPRESENT frames=%u seq=%llu slot=%u" in files[PLUGIN][1]
+    check(not direct or args.kernel, "Direct scanout needs the matching kernel")
     firmware = None
     kernel_digest = R54_KERNEL
     if args.kernel:
         check(args.watchdog_loader, "Use the matching loader for a replacement kernel")
         binary = args.kernel.read_bytes()
+        check(direct == (b"NX769J DIRECT n=" in binary), "Display lease ABI mismatch")
+        if direct:
+            check(b"NX769J GPU splash import" in binary and b"coh NC dirty=" in binary,
+                  "Incomplete R64 GPU memory policy")
         check(all(x in binary for x in (b"NX769J GC worker ready", b"NX769J InterfaceNamer stage=",
                                         b"NX769J WD kernel beat=", b"NX769J ACCESS n=")),
               "Missing R54 display, network or watchdog components")

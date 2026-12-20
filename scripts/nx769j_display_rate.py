@@ -24,6 +24,9 @@ TOUCH = re.compile(rb"NX769J TOUCH (?:latency|rate) [^\r\n]*")
 PERF = re.compile(rb"NX769J GC perf n=(\d+) wall_us=(\d+) gpu_us=(\d+) stamps=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
                   rb"cache_us=(\d+) submit_kib=(\d+) acquire_kib=(\d+) jobs=(\d+)")
 TIMING = re.compile(rb"NX769J GC timing n=(\d+) encode_us=(\d+) submit_us=(\d+) clipped=(\d+)")
+COHERENCE = re.compile(rb"NX769J GPU coh NC dirty=(\d+) resident=(\d+) read=(\d+) "
+                       rb"write=(\d+)/(\d+) control=(\d+) owned-ro=([01])(?=[\r\n])")
+DIRECT = re.compile(rb"NX769J DIRECT n=(\d+) slot=([012]) staging=(\d+) unsafe=([0-7])(?=[\r\n])")
 FENCE = re.compile(rb"NX769J FENCE n=(\d+) busy=(\d+) idle=(\d+) queries=(\d+) clear=(\d+) "
                    rb"pending=(\d+)(?=[\r\n])")
 VOTE = re.compile(rb"NX769J GPU display vote n=(\d+) level=(\d+) mhz=(\d+) bw=(\d+) "
@@ -95,6 +98,16 @@ def summarize(data):
     result = {"offscreen": [], "active_windows": [], "counter_intervals": [], "swap_intervals": []}
     result["watchdog"] = watchdog(data)
     data = OBSERVER.sub(b"", data)
+    result["coherence"] = []
+    for row in dict.fromkeys(COHERENCE.findall(data)):
+        dirty, resident, read, write, after, control, enabled = map(int, row)
+        valid = 48 <= dirty <= 64 and 48 <= resident <= 64 and read == write == after == control == 1024
+        result["coherence"].append(dict(dirty_lines=dirty, resident_lines=resident, read=read,
+                                        write=write, after=after, control=control, passed=valid,
+                                        enabled=bool(enabled)))
+    result["direct"] = [dict(n=n, slot=slot, staging=staging, unsafe=unsafe)
+                        for n, slot, staging, unsafe in (map(int, row) for row in dict.fromkeys(DIRECT.findall(data)))
+                        if n]
     result["fence"] = []
     result["display_votes"] = []
     for row in dict.fromkeys(VOTE.findall(data)):
@@ -213,6 +226,11 @@ def summarize(data):
                     retired_per_s=round(retired / (t-start), 2)))
         previous = t, values
     result["motion"] = motion_summary(result["active_windows"])
+    # Secondary comparison for sustained input. Keep the full motion set
+    # above so that slow, sparsely sampled windows remain visible.
+    result["high_input"] = motion_summary(
+        w for w in result["active_windows"]
+        if w["elapsed_us"] >= 900000 and w.get("latest_hid", {}).get("n", 0) >= 5)
     return result
 
 

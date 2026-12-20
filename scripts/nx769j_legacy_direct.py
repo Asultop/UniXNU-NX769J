@@ -77,6 +77,8 @@ extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" uint64_t nx769j_last_touch_abs(void);
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
 extern "C" void nx769j_gc_disable(void);
+extern "C" bool nx769j_gc_reserve(unsigned);
+extern "C" int nx769j_gc_release_slot(void);
 extern "C" bool nx769j_display_idle(uint32_t *);
 extern "C" bool nx769j_surface_ticket(IOMemoryDescriptor *,uint64_t *,uint32_t,uint32_t *);
 extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "measured refresh")
@@ -228,6 +230,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = _replace_once(text, "            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}\n",
                          "", "single global fence")
     text = _replace_once(text, "    void startDirect() {", STAGING.read_text(encoding="utf-8") +
+                         "\n" + STAGING.with_name("Nx769jDirectTarget.inc").read_text(encoding="utf-8") +
                          "\n" + STAGING.with_name("Nx769jOverlap.inc").read_text(encoding="utf-8") +
                          "\n    void startDirect() {", "staging buffers")
     text = _replace_once(text, "    uint64_t validatedAtMach[8];",
@@ -293,20 +296,21 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         if(nxOffered) {
             fenceTimer->cancelTimeout();
             nxOffered=0;
+            nxFinishLease(status);
             if(nxNext.request) {nxReply(request,status);return;}
             nxGpuDone=mach_absolute_time();
             if(request!=pendingSwapRequest() || !isValidated(request)) {
-                transferred=false;nxGpuDone=0;kickSwapQueue();return;
+                nxDelivered=-1;transferred=false;nxGpuDone=0;kickSwapQueue();return;
             }
-            auto *target=nx769j_gc_target();
-            if(!status && target && nxPresentPixels(request,target,kBootStride,1116,2480,false))return;
-            IOLog("NX769J GC fallback status=0x%x target=%u\\n",status,unsigned(target!=nullptr));
+            if(!status && nxShowResult(request))return;
+            IOLog("NX769J GC fallback status=0x%x target=%u\\n",status,unsigned(nx769j_gc_target()!=nullptr));
             if(!nxDraining)nx769j_gc_disable();
             transferred=false;nxGpuDone=0;kickSwapQueue();return;
         }
         if(gpuRetired) {""", "completed BGRA")
     text = _replace_once(text, "        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;",
-                         """        nxCancelNext();
+                         """        nxFinishLease(kIOReturnAborted);
+        nxCancelNext();
         if(nxOffered){nx769j_gc_disable();nxOffered=0;}
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;""", "cancel conversion")
     text = _replace_once(text, "        ++directClock;", """        if(nxSplash || !surface || !memory || !memory->getLength() ||
@@ -333,7 +337,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                          """            if(nxSplash && !nxDraining && fenceTimer && nx769j_gc_target() &&
                width==1116 && height==2480 && sourceStride>=8928 && sourceStride<=UINT32_MAX/height &&
                sourceStride*(height-1)+8928<=memory->getLength() &&
-               native_legacy_gpu_offer(this,memory,sourceStride,width,height,halfOfferFormat())) {
+               nxOfferFrame(memory,sourceStride)) {
                 gpuRequest=request;gpuRetired=false;transferred=true;
                 nxOffered=mach_absolute_time();
                 fenceTimer->setTimeoutUS(250000);
@@ -341,7 +345,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             }
             if(nxPresentHalf(request,memory,sourceStride,width,height))return;""", "GPU conversion")
     text = _replace_once(text, "            d->disarmFenceWatch();",
-                         "            d->nxCancelNext();\n            d->disarmFenceWatch();", "cancel queued conversion")
+                         "            d->nxFinishLease(kIOReturnAborted);\n            d->nxCancelNext();\n            d->disarmFenceWatch();", "cancel queued conversion")
     text = _replace_once(text, "        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "        nxStopScanout();\n        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "release scanout")

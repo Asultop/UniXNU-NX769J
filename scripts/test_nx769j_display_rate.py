@@ -6,6 +6,29 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_high_input_preserves_sparse_windows_in_full_summary(self):
+        def sample(end, elapsed, touches):
+            return (f"NX769J RATE end={end} format=RGhA n=10 us={elapsed} mdp=55 counter=360a4 "
+                    "cache=0 convert=0 post=0 latch=100000 max=120000 late=10\n"
+                    f"NX769J FLOW end={end} n=10 producer=0 queue=0 fence=0 gpu_n=10 "
+                    f"gpu=100000 map=0 touches={touches} age=0 to_latch=10000 peak=10000\n").encode()
+        sparse = sample(1000000, 900000, 4) + sample(2000000, 899999, 5)
+        self.assertIsNone(summarize(sparse)["high_input"])
+        result = summarize(sparse + sample(3000000, 900000, 5))
+        self.assertEqual(result["high_input"]["frames"], 10)
+        self.assertEqual(result["motion"]["frames"], 30)
+
+    def test_coherent_control_failure_and_direct_slot_counts(self):
+        coh = (b"NX769J GPU coh NC dirty=64 resident=63 read=1024 write=1024/1024 "
+               b"control=1024 owned-ro=1\n")
+        frame = b"NX769J DIRECT n=64 slot=2 staging=3 unsafe=0\r\n"
+        report = summarize(coh + coh + frame + frame + frame.replace(b"slot=2", b"slot=3"))
+        self.assertEqual(report["direct"], [dict(n=64, slot=2, staging=3, unsafe=0)])
+        self.assertTrue(report["coherence"][0]["passed"])
+        for bad in (coh.replace(b"63", b"47"), coh.replace(b"1024/", b"0/")):
+            self.assertFalse(summarize(bad)["coherence"][0]["passed"])
+        self.assertFalse(summarize(frame[:-2])["direct"])
+
     def test_pipe_pairs_exact_windows_and_preserves_stage_durations(self):
         rate = (b"NX769J RATE end=700000 format=RGhA n=2 us=24000 mdp=2 counter=360a4 "
                 b"cache=1000 convert=2000 post=1000 latch=16000 max=14000 late=0\n")

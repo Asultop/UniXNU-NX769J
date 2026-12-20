@@ -31,6 +31,10 @@ extern "C" {
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoVm.h"
 #include "GpuBridge.h"
+#if NX769J_GPU_WAIT_RESULTS
+#include "Nx769jGpuCoherence.h"
+extern "C" volatile uint32_t native_adreno_coherent_skips[4];
+#endif
 #include "GpuJobOwners.h"
 #include "Sm8650Gpu.h"
 
@@ -242,6 +246,96 @@ bool probeTransfer(NativeAdrenoRing *ring, unsigned pass)
 	return correct == kPixels && guard == 0;
 }
 
+#if NX769J_GPU_WAIT_RESULTS
+// The CP accesses only freshly allocated scratch. Use distinct NC references
+// instead of creating a second CPU mapping with incompatible attributes.
+// Inconclusive cache evidence selects maintained mappings. A lost fence or
+// unsafe unmap stops publication and leaves the scratch held for reset.
+static NativeAdrenoMemory coherencePages[8];
+static bool qualifyCoherence(NativeAdrenoVm *vm, NativeAdrenoRing *ring)
+{
+    using namespace nx769j_coherence;
+    static_assert(Words * sizeof(uint32_t) == GpuPageBytes, "coherence page");
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    if ((4u << ((ctr >> 16) & 15)) != 64 || ring->lastSubmitted() != ring->completedFence()) {
+        say("coh skipped: line size or ring busy");
+        return true;
+    }
+    uint64_t handles[8]{};
+    volatile uint32_t *page[8]{};
+    uint32_t words[28]{};
+    Evidence e{};
+    auto cleanup = [&]() {
+        for (unsigned i = 8; i-- > 0;) {
+            if (handles[i] && vm->unmap(handles[i])) return false;
+            if (coherencePages[i].backed() && coherencePages[i].release()) return false;
+        }
+        return true;
+    };
+    auto address = [](unsigned i) { return uint64_t(GpuClientVaStart) + uint64_t(i) * GpuPageBytes; };
+    for (unsigned i = 0; i < 8; ++i) {
+        auto &bo = coherencePages[i];
+        // Pair 0 NC read control, pair 1 WB source, pair 2 WB destination,
+        // pair 3 NC write control. All CPU views are normal cached mappings.
+        const bool wb = i == 2 || i == 5;
+        if (bo.allocate(GpuPageBytes, 40, true, GpuPageBytes) || !bo.mapping() ||
+            bo.writeCombined() || bo.imported() || bo.spanCount() != 1 ||
+            vm->map(&bo, 0, address(i), (i & 1) ? 3 : 1, wb ? 1 : 0, wb ? 3 : 2, &handles[i])) {
+            say("coh setup refused page=%u", i);
+            return cleanup();
+        }
+        page[i] = static_cast<volatile uint32_t *>(bo.mapping());
+        for (unsigned w = 0; w < Words; ++w) page[i][w] = marker(i, w);
+        if (NativeAdrenoMaintainOwnedPages(bo.mapping(), GpuPageBytes, NativeAdrenoClean)) return cleanup();
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t *cmd = words + i * 7;
+        if (AdrenoPM4Type7(0x75, 5, cmd) != AdrenoPM4Success ||
+            AdrenoPM4Type7(0x12, 0, cmd + 6) != AdrenoPM4Success) return cleanup();
+        const uint64_t src = address(i * 2), dst = address(i * 2 + 1);
+        cmd[1] = Words;
+        cmd[2] = uint32_t(src); cmd[3] = uint32_t(src >> 32);
+        cmd[4] = uint32_t(dst); cmd[5] = uint32_t(dst >> 32);
+    }
+    const auto clock = commandClock();
+    uint32_t fence = 0, seen = 0;
+    for (unsigned w = 0; w < Words; ++w) {
+        page[0][w] = marker(8, w);
+        page[2][w] = marker(9, w);
+        (void)page[5][w];
+        (void)page[7][w];
+    }
+    __builtin_arm_dsb(0xf);
+    // Submit::submit would clean the sources and invalidate the controls.
+    if (ring->submit(words, 28, &fence) || !fence ||
+        ring->wait(fence, &clock, 200000, &seen) || seen != fence || ring->completedFence() != fence) {
+        say("coh fence uncertain issued=%u seen=%u", fence, seen);
+        return false;
+    }
+    __builtin_arm_dsb(0xf);
+    for (unsigned w = 0; w < Words; ++w) {
+        e.writeNew += page[5][w] == marker(4, w);
+        if (!(w & 15)) e.residentLines += page[7][w] == marker(7, w);
+    }
+    for (unsigned i = 1; i < 8; i += 2)
+        if (coherencePages[i].acquireDeviceWrites(0, GpuPageBytes)) return cleanup();
+    __builtin_arm_dsb(0xf);
+    for (unsigned w = 0; w < Words; ++w) {
+        if (!(w & 15)) e.dirtyLines += page[1][w] == marker(0, w);
+        e.readNew += page[3][w] == marker(9, w);
+        e.writeAfter += page[5][w] == marker(4, w);
+        e.controlNew += page[7][w] == marker(6, w);
+    }
+    if (!cleanup()) return false;
+    native_adreno_io_coherent = e.passed() ? 1u : 0u;
+    say("coh NC dirty=%u resident=%u read=%u write=%u/%u control=%u owned-ro=%u",
+        e.dirtyLines, e.residentLines, e.readNew, e.writeNew, e.writeAfter, e.controlNew,
+        unsigned(native_adreno_io_coherent));
+    return true;
+}
+#endif
+
 bool probeClient(NativeAdrenoVm *vm, NativeAdrenoRing *ring, unsigned ias)
 {
 	progress(0xc3);
@@ -289,6 +383,16 @@ publish()
 		say("publish: submit allocation failed");
 		return false;
 	}
+#if NX769J_GPU_WAIT_RESULTS
+	unsigned qualify = 1;
+	PE_parse_boot_argn("nx769j-coh", &qualify, sizeof(qualify));
+	native_adreno_io_coherent = 0;
+	native_adreno_owned_coherent = 0;
+	if (qualify == 1 && !native_adreno_wc_enabled && !qualifyCoherence(vm, ring)) {
+		say("coh unsafe retirement, GPU unpublished");
+		return false;
+	}
+#endif
 	const IOReturn attached = gSubmit->attach(vm, ring);
 	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
 	const unsigned ias = NativeAdrenoGpuContextInputBits();
@@ -420,6 +524,11 @@ publishReport()
 	    unsigned(native_adreno_owned_coherent), unsigned(native_adreno_io_coherent),
 	    (unsigned long long)phase[0], (unsigned long long)phase[1],
 	    unsigned(native_adreno_wc_audit[5]), unsigned(native_adreno_wc_distrusted));
+#if NX769J_GPU_WAIT_RESULTS
+	printf("NX769J GPU coh owned-ro=%u skip map/unmap/publish/acquire=%u/%u/%u/%u\n",
+	    unsigned(native_adreno_io_coherent), native_adreno_coherent_skips[0], native_adreno_coherent_skips[1],
+	    native_adreno_coherent_skips[2], native_adreno_coherent_skips[3]);
+#endif
 	if (native_adreno_line_audit)
 		printf("NX769J GPU WC audit count %u lines %u dirty %u stale %u error %x\n",
 		    native_adreno_wc_audit[0], native_adreno_wc_audit[1], native_adreno_wc_audit[2],

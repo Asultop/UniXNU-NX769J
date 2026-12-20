@@ -1,0 +1,157 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -48,4 +48,7 @@
+     IOBufferMemoryDescriptor *descriptor_=nullptr;
+     IOMemoryDescriptor *imported_=nullptr;
++    // A single WC splash span can outlive an individual presentation.
++    // It has no pageable descriptor and gains no additional CPU alias.
++    uint64_t leased_pa_=0;
+     bool read_only_=false;
+     /* An import whose every page the pmap holds non-cacheable (iPadOS 27's display surfaces are write-combined): nothing to maintain. */
+@@ -97,5 +100,6 @@
+      * forgets it. The process address spaces' page tables come from such blocks, reserved cacheable at bring-up. */
+     IOReturn borrow(void *mapping,uint64_t physical,size_t bytes);
+-    bool imported() const {return imported_!=nullptr;}
++    bool imported() const {return imported_!=nullptr || leased_pa_!=0;}
++    uint64_t leasedPa() const {return leased_pa_;}
+     /* Memory from allocateSystem: the VM owns its pages' attribute, and its client views map the descriptor. */
+     bool system() const {return system_;}
+@@ -113,5 +117,5 @@
+     IOReturn reassertWriteCombined(uint32_t *reset) const
+     {return write_combined_ && span_count_ && !system_?NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
+-    bool backed() const {return descriptor_ || imported_ || borrowed_;}
++    bool backed() const {return descriptor_ || imported() || borrowed_;}
+     /* Refuses device references/quarantine; only clears ownership after real
+      * descriptor complete() succeeds. No automatic reset or resource recycling. */
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -231,4 +231,27 @@
+     return range;
+ }
++
++extern "C" bool nx769j_gc_lease_pa(void *,uint64_t,uint64_t,uint64_t *);
++extern "C" bool nx769j_gc_pa_active(uint64_t);
++namespace {
++constexpr uint64_t nxSplashStart=0xe3940000ull;
++constexpr uint64_t nxSplashEnd=nxSplashStart+0x02b00000ull;
++constexpr uint64_t nxFrameBytes=4464ull*2480;
++constexpr uint64_t nxPageBytes=(nxFrameBytes+4095)&~4095ull;
++constexpr uint64_t nxSlotStride=(nxFrameBytes+65535)&~65535ull;
++static_assert(nxSplashStart+4*nxSlotStride<=nxSplashEnd);
++uint32_t nxClaimed[3];
++
++int nxLeaseSlot(uint64_t pa)
++{
++    for(unsigned i=0;i<3;++i)
++        if(pa==nxSplashStart+(i+1)*nxSlotStride)return int(i);
++    return -1;
++}
++bool nxSplashPage(uint64_t pa)
++{
++    return pa>=nxSplashStart && pa<nxSplashEnd;
++}
++}
+ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes,unsigned bits,size_t budget)
+ {
+@@ -244,4 +267,27 @@
+     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
+     const uint64_t limit=UINT64_C(1)<<bits;
++    // The display provider owns the physical pages. It resolves only the
++    // currently granted render-server view. Never wire the device pager,
++    // construct a second alias, zero the output, or accept a supplied PA.
++    uint64_t pa=0;
++    if(bytes==nxPageBytes && nx769j_gc_lease_pa(task,address,bytes,&pa)) {
++        const int slot=nxLeaseSlot(pa);
++        if(slot<0 || pa>=limit || bytes>limit-pa || !nx769j_gc_pa_active(pa))
++            return kIOReturnNotPermitted;
++        if(__atomic_exchange_n(&nxClaimed[slot],1u,__ATOMIC_ACQ_REL))return kIOReturnBusy;
++        spans_=IONewData(NativeAdrenoPhysicalSpan,1);
++        if(!spans_) {
++            __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++            return kIOReturnNoMemory;
++        }
++        spans_[0]={0,pa,bytes};
++        span_capacity_=span_count_=1;
++        leased_pa_=pa;
++        bytes_=bytes;
++        prepared_=owner_uncached_=true;
++        native_adreno_import_stage=19;
++        printf("NX769J GPU splash import slot=%d bytes=%llu\n",slot,(unsigned long long)bytes);
++        return kIOReturnSuccess;
++    }
+     imported_=importRange(address,bytes,kIODirectionInOut,task);
+     native_adreno_import_stage=14;
+@@ -270,4 +316,7 @@
+         IOByteCount length=0;
+         addr64_t physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
++        // Ordinary imports may not reach any splash page, including
++        // a shorter alias of an already imported display slot.
++        if(nxSplashPage(physical)) {status=kIOReturnNotPermitted;goto failed;}
+         if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
+             {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
+@@ -357,4 +406,11 @@
+     if(owned_) {noteOwned(spans_,span_count_,false);owned_=false;}
+     if(system_) {noteSystem(-(int64_t)bytes_);system_=false;}
++    if(leased_pa_) {
++        const int slot=nxLeaseSlot(leased_pa_);
++        if(slot<0)return kIOReturnNotReady;
++        leased_pa_=0;
++        prepared_=false;
++        __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++    }
+     if(borrowed_) {borrowed_=false;prepared_=false;}
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+@@ -387,5 +443,5 @@
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+     /* Pages every CPU mapping holds non-cacheable carry no line to clean. */
+-    if(imported_ && owner_uncached_)return kIOReturnSuccess;
++    if(imported() && owner_uncached_)return kIOReturnSuccess;
+     if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);}
+     if(write_combined_) {  /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
+@@ -403,5 +459,5 @@
+     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+-    if(imported_ && owner_uncached_)return kIOReturnSuccess;
++    if(imported() && owner_uncached_)return kIOReturnSuccess;
+     /* Imported pages may hold the owner's unrelated dirty lines next to the GPU's writes: clean as well as invalidate. */
+     if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);}
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -6,4 +6,5 @@
+ #include <sys/resource_private.h>   /* PRIO_DARWIN_GPU_*: the process's GPU role, set by the system */
+ extern "C" volatile uint32_t native_adreno_trace_stage;
++extern "C" bool nx769j_gc_pa_active(uint64_t);
+ /* 0 keeps user BOs cacheable and maintained before every submission (int-070..097); the board sets it from the sheng-gpu-wc boot argument. */
+ /* sheng-gpu-owned-coherent=1: the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping) instead of
+@@ -313,4 +314,7 @@
+     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+     if(entry->mapped_state)return kIOReturnBusy;
++    if(entry->memory.leasedPa() && (!nx769j_gc_pa_active(entry->memory.leasedPa()) ||
++       request->writeback || request->shareability!=2 || request->permissions!=3))
++        return kIOReturnNotPermitted;
+     const uint64_t end=request->iova+entry->memory.bytes();
+     if(window_bytes_ && (request->iova<window_start_ || end<request->iova || end>window_start_+window_bytes_)) {
+@@ -443,4 +447,5 @@
+             return kIOReturnBadArgument;
+         }
++        if(entry->memory.leasedPa())return kIOReturnNotPermitted;
+         if(entry->imported)hasPlan=false; // imported IB requires full maintenance
+         buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
+@@ -630,4 +635,17 @@
+         memcpy(&packet_,input,input_size);
+         const bool manifest=method==nx769j_access::Method;
++        // A stale explicit output must never degrade to an unscoped
++        // submission. Ordinary jobs in this shared compositor VM can use
++        // method 5 without referring to a cached output at all.
++        if(manifest) {
++            for(unsigned i=0;i<packet_.count && i<nx769j_access::Max;++i) {
++                Entry *entry=find(packet_.ranges[i].handle);
++                if(entry && entry->memory.leasedPa() &&
++                   (!entry->mapped_state || entry->unreleasable ||
++                    !packet_.ranges[i].valid(entry->memory.bytes()) ||
++                    !nx769j_gc_pa_active(entry->memory.leasedPa())))
++                    return kIOReturnNotPermitted;
++            }
++        }
+         if(manifest && !plan_.resolve(packet_.flags,packet_.count,packet_.ranges,
+             [&](nx769j_access::Range &r) {

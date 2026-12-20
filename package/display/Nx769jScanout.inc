@@ -7,6 +7,8 @@
     static constexpr unsigned nxSpan=(kBootStride*2480u+65535u)&~65535u;
     static_assert(4ull*nxSpan<=0x02b00000ull,"keep all three pages inside cont_splash_region");
     unsigned nxNextPage=0;
+    int nxLease=-1,nxDelivered=-1;
+    unsigned nxUnsafe=0,nxDirectFrames=0,nxStagingFrames=0;
     bool nxDraining=false;
     unsigned nxPipeMask=0;
     bool nxMatches(uint32_t iova) const {
@@ -207,7 +209,8 @@
     }
 
     bool nxIdle(unsigned index) const {
-        if(nxBootPending || !nxReady() || index>=kDirectSlots || int(index)==shownSlot ||
+        if(nxBootPending || !nxReady() || index>=kDirectSlots || (nxUnsafe&(1u<<index)) ||
+           int(index)==nxLease || int(index)==nxDelivered || int(index)==shownSlot ||
            int(index)==pendingSlot || int(index)==stagedSlot || snapshotPin.isPinnedSlot(int(index)))
             return false;
         if(mdp[kCtlFlush/4]&nxPipeMask)return false;

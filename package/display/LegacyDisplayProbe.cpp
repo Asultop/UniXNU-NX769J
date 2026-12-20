@@ -392,7 +392,8 @@ void nx769j_bgra_copy_observed(uint64_t delta, uint64_t bytes, const uint32_t *s
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
     if (hz && delta <= UINT64_MAX / 1000000) copyTime.add(delta * 1000000 / hz);
     if (report) {
-        printf("NX769J GOP cpu-copy=%u bytes=%llu cached=%u\n", copy, bytes, sourceCopies);
+        if(delta) printf("NX769J GOP cpu-copy=%u bytes=%llu cached=%u\n", copy, bytes, sourceCopies);
+        else printf("NX769J GOP direct-frame=%u bytes=%llu\n", copy, bytes);
         copyTime.report("copy");
         gapTime.report("gap");
         probeTime.report("probe");

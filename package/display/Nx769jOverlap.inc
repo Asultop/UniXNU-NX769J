@@ -10,6 +10,7 @@
 
     void nxCancelNext() {
         if(!nxNext.request)return;
+        nxDelivered=-1;
         ++nxAborted;
         if(fenceFor==nxNext.request) {
             disarmFenceWatch();
@@ -56,8 +57,7 @@
         nxFenceDone=next.fenced;
         nxGpuDone=next.done;
         pendingE1=next.proof;
-        auto *target=nx769j_gc_target();
-        if(target && nxPresentPixels(next.request,target,kBootStride,1116,2480,false))return true;
+        if(nxShowResult(next.request))return true;
         ++nxAborted;
         nxHead=nullptr;
         nxGpuDone=0;
@@ -106,7 +106,7 @@
         if(!gpuWrote(next,nullptr,&nxNext.proof,memory))return;
         nxNext.fenced=mach_absolute_time();
         noteSurface(surface,memory);
-        if(!native_legacy_gpu_offer(this,memory,stride,1116,2480,halfOfferFormat())) {
+        if(!nxOfferFrame(memory,stride)) {
             nxRetryHead();
             return;
         }
