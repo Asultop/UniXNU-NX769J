@@ -74,6 +74,9 @@ def patch(text: str) -> str:
     text = _replace_once(text, OLD_REFRESH, '''extern "C" unsigned native_legacy_refresh_hz(void);
 extern "C" unsigned nx769j_scanout_mode(void);
 extern "C" unsigned nx769j_dpu_pipe_mask(void);
+extern "C" uint64_t nx769j_last_touch_abs(void);
+extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
+extern "C" void nx769j_gc_disable(void);
 extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "measured refresh")
     timing = 'unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;'
     if text.count(timing) != 2:
@@ -179,6 +182,63 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                          "", "single global fence")
     text = _replace_once(text, "    void startDirect() {", STAGING.read_text(encoding="utf-8") +
                          "\n    void startDirect() {", "staging buffers")
+    text = _replace_once(text, "    uint64_t validatedAtMach[8];",
+                         "    uint64_t nxHid[8];\n    uint64_t validatedAtMach[8];", "touch stamp")
+    for index in ("i", "0"):
+        anchor = f"validatedAtMach[{index}]=mt;"
+        text = _replace_once(text, anchor, anchor + f"nxHid[{index}]=nx769j_last_touch_abs();",
+                             "validated touch")
+    text = _replace_once(text, "        if(!gpuWrote(request,nullptr,&pendingE1)) {",
+                         """        nxEnter(request);
+        if(!gpuWrote(request,nullptr,&pendingE1)) {""", "fence entry")
+    text = _replace_once(text, "        noteSurface(surface,memory);\n        const uint32_t format=",
+                         """        nxFenceDone=mach_absolute_time();
+        noteSurface(surface,memory);
+        const uint32_t format=""", "fence end")
+    # This port never offers the fallback boot buffer. Only a completed
+    # conversion into the private target can reach a three-slot flip.
+    begin = text.index("        if(!gpuBypass && native_legacy_gpu_offer(")
+    end = text.index("        // Surfaces may be write-combined", begin)
+    text = text[:begin] + text[end:]
+    text = _replace_once(text, "    void fenceTick(bool fromIrq=false) {",
+                         """    void fenceTick(bool fromIrq=false) {
+        if(gpuRequest && nxOffered) {
+            uint64_t ns=0;
+            absolutetime_to_nanoseconds(mach_absolute_time()-nxOffered,&ns);
+            if(ns<250000000ull){fenceTimer->setTimeoutUS(unsigned((250000000ull-ns)/1000)+1);return;}
+            nxDraining=true;
+            finishGpuSwap(kIOReturnTimeout);
+            return;
+        }""", "bounded presenter wait")
+    text = _replace_once(text, "    void finishGpuSwap(int status) {",
+                         """    void finishGpuSwap(int status) {
+        if(nxDraining && !gpuRequest) {
+            // A late reply belongs to a discarded frame. The private buffer
+            // is reusable only after the worker has acknowledged completion.
+            if(status)nx769j_gc_disable();
+            IOLog("NX769J GC drained status=0x%x\\n",status);
+            nxDraining=false;
+            return;
+        }""", "discard stale reply")
+    text = _replace_once(text, "        gpuRequest=nullptr;\n        if(gpuRetired) {",
+                         """        gpuRequest=nullptr;
+        if(nxOffered) {
+            fenceTimer->cancelTimeout();
+            nxOffered=0;
+            nxGpuDone=mach_absolute_time();
+            if(request!=pendingSwapRequest() || !isValidated(request)) {
+                transferred=false;nxGpuDone=0;kickSwapQueue();return;
+            }
+            auto *target=nx769j_gc_target();
+            if(!status && target && nxPresentPixels(request,target,kBootStride,1116,2480,false))return;
+            IOLog("NX769J GC fallback status=0x%x target=%u\\n",status,unsigned(target!=nullptr));
+            if(!nxDraining)nx769j_gc_disable();
+            transferred=false;nxGpuDone=0;kickSwapQueue();return;
+        }
+        if(gpuRetired) {""", "completed BGRA")
+    text = _replace_once(text, "        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;",
+                         """        if(nxOffered){nx769j_gc_disable();nxOffered=0;}
+        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;""", "cancel conversion")
     text = _replace_once(text, "        ++directClock;", """        if(nxSplash || !surface || !memory || !memory->getLength() ||
            memory->getLength()>8192ull*4096 || !nxReady())return -1;
         ++directClock;""", "slot size")
@@ -199,6 +259,17 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             if(nxPresentHalf(request,memory,sourceStride,width,height))return;
         }
         if(directOn && !half && !gpuBypass && latchRequest)stat(5);""", "half presentation")
+    text = _replace_once(text, "            if(nxPresentHalf(request,memory,sourceStride,width,height))return;",
+                         """            if(nxSplash && !nxDraining && fenceTimer && nx769j_gc_target() &&
+               width==1116 && height==2480 && sourceStride>=8928 && sourceStride<=UINT32_MAX/height &&
+               sourceStride*(height-1)+8928<=memory->getLength() &&
+               native_legacy_gpu_offer(this,memory,sourceStride,width,height,halfOfferFormat())) {
+                gpuRequest=request;gpuRetired=false;transferred=true;
+                nxOffered=mach_absolute_time();
+                fenceTimer->setTimeoutUS(250000);
+                return;
+            }
+            if(nxPresentHalf(request,memory,sourceStride,width,height))return;""", "GPU conversion")
     text = _replace_once(text, "        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "        nxStopScanout();\n        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "release scanout")

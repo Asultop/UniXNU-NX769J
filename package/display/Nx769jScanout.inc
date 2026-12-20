@@ -7,6 +7,7 @@
     static constexpr unsigned nxSpan=(kBootStride*2480u+65535u)&~65535u;
     static_assert(4ull*nxSpan<=0x02b00000ull,"keep all three pages inside cont_splash_region");
     unsigned nxNextPage=0;
+    bool nxDraining=false;
     unsigned nxPipeMask=0;
     bool nxMatches(uint32_t iova) const {
         if(!mdp || !iova || (nxPipeMask!=1u && nxPipeMask!=3u))return false;
@@ -21,6 +22,22 @@
     // register. Sample the counter after posting FLUSH on every flip.
     static constexpr unsigned nxIntfFrame=0x360ac, nxIntfLine=0x360b0, nxMdpFrame=0x360a4;
     uint32_t nxSubmitFrame=0, nxSubmitSource=0;
+    uint64_t nxOffered=0,nxGpuDone=0,nxFenceDone=0,nxEntry=0,nxValidated=0,nxTouch=0;
+    const OriginalLegacySwapRequest *nxHead=nullptr;
+    struct NxWait {
+        uint64_t producer=0,queue=0,fence=0,gpu=0,map=0,age=0,touchLatch=0,maxAge=0;
+        unsigned n=0,touches=0,gpuFrames=0;
+    } nxWait;
+    uint64_t nxLastTouch=0;
+    void nxEnter(const OriginalLegacySwapRequest *request) {
+        const uint64_t validation=validatedMachAt(request);
+        if(nxHead==request && validation==nxValidated)return;
+        nxHead=request;
+        nxValidated=validation;
+        nxEntry=mach_absolute_time();
+        nxTouch=nxGpuDone=nxFenceDone=0;
+        for(unsigned i=0;i<8;++i)if(validated[i]==request){nxTouch=nxHid[i];break;}
+    }
 
     // The display work loop serializes submission and latch. Count only
     // completed, nonblank frames. Keep idle gaps out of active windows.
@@ -47,6 +64,28 @@
         const bool active=gap && gap<=500000 && r.source==nxSubmitSource &&
             r.lastHalf==r.half && r.last<=r.begin && delta<0x80000000u;
         if(active) {
+            // Partition the time before the actual pixel transfer. A validation
+            // can precede the previous latch. Charge that overlap only once.
+            const uint64_t start=nxValidated>r.last?nxValidated:r.last;
+            if(nxValidated && start<=nxEntry && nxEntry<=nxFenceDone && nxFenceDone<=r.begin &&
+               (!nxGpuDone || (nxGpuDone>=nxFenceDone && nxGpuDone<=r.begin))) {
+                auto &w=nxWait;
+                ++w.n;
+                w.producer+=micros(start-r.last);
+                w.queue+=micros(nxEntry-start);
+                w.fence+=micros(nxFenceDone-nxEntry);
+                if(nxGpuDone){++w.gpuFrames;w.gpu+=micros(nxGpuDone-nxFenceDone);}
+                w.map+=micros(r.begin-(nxGpuDone?nxGpuDone:nxFenceDone));
+                if(nxTouch && nxTouch>nxLastTouch && nxTouch<=nxValidated &&
+                   micros(nxValidated-nxTouch)<=250000) {
+                    ++w.touches;
+                    nxLastTouch=nxTouch;
+                    w.age+=micros(nxValidated-nxTouch);
+                    const uint64_t age=micros(now-nxTouch);
+                    w.touchLatch+=age;
+                    if(age>w.maxAge)w.maxAge=age;
+                }
+            }
             r.elapsed+=gap;
             r.cache+=micros(r.ready-r.begin);
             r.convert+=micros(r.copied-r.ready);
@@ -58,6 +97,13 @@
             ++r.count;
         }
         if((!active || r.elapsed>=1000000) && r.count) {
+            const auto &w=nxWait;
+            IOLog("NX769J FLOW end=%llu n=%u producer=%llu queue=%llu fence=%llu gpu_n=%u gpu=%llu map=%llu touches=%u age=%llu to_latch=%llu peak=%llu\n",
+                  (unsigned long long)micros(!active?r.last:now),w.n,
+                  (unsigned long long)w.producer,(unsigned long long)w.queue,(unsigned long long)w.fence,
+                  w.gpuFrames,(unsigned long long)w.gpu,(unsigned long long)w.map,w.touches,
+                  (unsigned long long)w.age,(unsigned long long)w.touchLatch,(unsigned long long)w.maxAge);
+            nxWait={};
             IOLog("NX769J RATE end=%llu format=%s n=%u us=%llu mdp=%u counter=%x cache=%llu convert=%llu post=%llu latch=%llu max=%llu late=%u\n",
                   (unsigned long long)micros(r.last && !active?r.last:now),r.lastHalf?"RGhA":"BGRA",
                   r.count,(unsigned long long)r.elapsed,r.advances,r.source,
@@ -72,6 +118,8 @@
         r.frame=frame;
         r.source=nxSubmitSource;
         r.begin=0;
+        nxHead=nullptr;
+        nxGpuDone=0;
     }
 
     // Match the DPU 10 counter selected by the panel measurement. A
@@ -270,7 +318,7 @@
            !nxIdle(unsigned(slot)))return false;
         if(!nxSplash)flush_dcache64(reinterpret_cast<addr64_t>(dst),bytes,false);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        nxRate={};
+        nxRate={};nxWait={};nxHead=nullptr;nxGpuDone=0;
         nxSubmit(request,page,slot);
         native_legacy_frame_observed(1,0,0,0,0,0);
         stat(8);note(8,slot,request);

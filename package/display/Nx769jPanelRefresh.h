@@ -49,6 +49,49 @@ constexpr uint32_t kIntfMdpFrame = 0x0a4;
 constexpr uint32_t kIntfFrame = 0x0ac;
 constexpr uint32_t kIntfTearVsync = 0x288;
 constexpr uint32_t kIntfAutoRefresh = 0x2b4;
+// Magic9 command mode. The DPU can skip every second TE even while the
+// panel timing is unchanged. Only touch the divisor on the R45 handoff.
+struct AutoCadence {
+    uint32_t before=0,after=0,saved=0,finalValue=0;
+    uint64_t beforeUs=0,afterUs=0;
+    bool attempted=false;
+    template<class Read,class Write,class Wait,class Time>
+    bool run(Read read,Write write,Wait wait,Time now) {
+        constexpr uint64_t ar=kIntfBase+kIntfAutoRefresh;
+        const auto stable=[&](uint32_t value) {
+            return read(ar)==value && read(kIntfBase+0x284)==9 &&
+                   read(kIntfBase+kIntfTearVsync)==0x18007d &&
+                   read(kMdssBase+0x160fc)==0x30000 && !read(kMdssBase+0x16018) &&
+                   read(kMdssBase+0x5014)==0xe3940000 && read(kMdssBase+0x7014)==0xe3940000;
+        };
+        auto measure=[&](uint32_t value,uint32_t hz,uint32_t &frames,uint64_t &us) {
+            if(!stable(value))return false;
+            const uint64_t start=now();
+            const auto first=read(kIntfBase+kIntfMdpFrame);
+            wait(250);
+            const auto last=read(kIntfBase+kIntfMdpFrame);
+            us=now()-start;
+            frames=last-first;
+            if(!stable(value) || first==UINT32_MAX || last==UINT32_MAX ||
+               us<240000 || us>300000)return false;
+            const uint64_t expected=us*hz,observed=uint64_t(frames)*1000000;
+            return observed+1000000>=expected && observed<=expected+1000000;
+        };
+        finalValue=saved=read(ar);
+        if(saved==0x80000001)return measure(saved,60,after,afterUs);
+        if(saved!=0x80000002 || !measure(saved,30,before,beforeUs))return false;
+        attempted=true;
+        write(ar,0x80000001);
+        wait(50);
+        if(measure(0x80000001,60,after,afterUs)) {
+            finalValue=0x80000001;
+            return true;
+        }
+        write(ar,saved);
+        finalValue=read(ar);
+        return false;
+    }
+};
 constexpr uint32_t kMeasureUs = 120000;
 // The earliest change in the accepted floor/ceil pairs occurs at 11/90 s.
 constexpr uint32_t kMaxMeasureUs = 11000000u / 90u;

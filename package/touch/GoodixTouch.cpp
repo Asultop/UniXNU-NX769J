@@ -15,6 +15,7 @@
 #include "GoodixContacts.h"
 #ifdef NX769J_HID_27
 #include "GoodixDigitizer.h"
+#include "Nx769jTouchRate.h"
 #include <mach/mach_time.h>
 #endif
 
@@ -135,6 +136,35 @@ uint32_t read_touch_addr()
 
 #ifdef NX769J_HID_27
 DigitizerDelivery delivery;
+TouchRate rate{};
+uint64_t lastTouchAbs;
+
+unsigned long long micros(uint64_t ticks)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / 1000;
+}
+
+void report_rate()
+{
+	auto &w = rate.window;
+	if (w.samples) {
+		auto avg = [](const TouchInterval &t) { return t.count ? micros(t.sum) / t.count : 0ULL; };
+		printf("NX769J TOUCH rate polls=%u samples=%u accepted=%u updates=%u "
+		    "poll_gap_us=%u/%llu/%llu sample_gap_us=%u/%llu/%llu hid_gap_us=%u/%llu/%llu\n",
+		    w.polls, w.samples, w.accepted, w.updates,
+		    w.pollGap.count, avg(w.pollGap), micros(w.pollGap.peak),
+		    w.sampleGap.count, avg(w.sampleGap), micros(w.sampleGap.peak),
+		    w.hidGap.count, avg(w.hidGap), micros(w.hidGap.peak));
+		printf("NX769J TOUCH latency poll_sample_us=%u/%llu/%llu sample_hid_us=%u/%llu/%llu "
+		    "poll_hid_us=%u/%llu/%llu\n",
+		    w.pollSample.count, avg(w.pollSample), micros(w.pollSample.peak),
+		    w.sampleHid.count, avg(w.sampleHid), micros(w.sampleHid.peak),
+		    w.pollHid.count, avg(w.pollHid), micros(w.pollHid.peak));
+	}
+	w = {};
+}
 
 bool send_report(const DigitizerReport &report)
 {
@@ -146,6 +176,7 @@ void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = f
 	static EdgeContact edges[kMaxContacts];
 	static unsigned logged;
 	const uint64_t now = mach_absolute_time();
+	rate.sample(now, reset ? 0 : frame.mask);
 	DigitizerReport report;
 	contacts.update(frame, [&](const Contact &contact, bool down, bool first) {
 		report.append(contact, down);
@@ -159,7 +190,12 @@ void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = f
 	});
 	if (!report.count()) return;
 	bool accepted = delivery.submit(frame, send_report);
-	if (accepted && !reset && delivery.delivered.count) nx769j_opp_touch(now);
+	if (accepted && !reset) {
+		const uint64_t done = mach_absolute_time();
+		if (rate.delivered(done, delivery.delivered))
+			__atomic_store_n(&lastTouchAbs, done, __ATOMIC_RELEASE);
+		if (delivery.delivered.count) nx769j_opp_touch(now);
+	}
 	for (unsigned i = 0; i < report.count(); ++i) {
 		const auto *finger = report.bytes + 1 + 6 * i;
 		EdgeContact &edge = edges[finger[1]];
@@ -247,11 +283,13 @@ void worker(void *, wait_result_t)
 #ifdef NX769J_HID_27
 		delivery.retry(send_report);
 		if (gPolls % 2500 == 0) {
+			report_rate();
 			nx769j_touch_report();
 			printf("NX769J TOUCH delivery presses=%u lifts=%u active=%u pending=%x refused=%u retries=%u\n",
 			    delivery.presses, delivery.lifts, delivery.delivered.count, unsigned(delivery.pending),
 			    delivery.refused, delivery.retries);
 		}
+		rate.poll(mach_absolute_time());
 #endif
 		if (irq_pending()) {
 			handle_event(contacts);
@@ -316,6 +354,13 @@ void line(const char *fmt, ...)
 }
 
 } // namespace nx769j_touch
+
+#ifdef NX769J_HID_27
+extern "C" uint64_t nx769j_last_touch_abs(void)
+{
+	return __atomic_load_n(&nx769j_touch::lastTouchAbs, __ATOMIC_ACQUIRE);
+}
+#endif
 
 void
 nx769j_touch_start(void)

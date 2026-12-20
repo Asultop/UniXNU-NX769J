@@ -88,6 +88,38 @@ void seed(Model &model) {
 } // namespace
 
 int main() {
+    for(unsigned mode=0;mode<6;mode++) {
+        using namespace nx769j_panel;
+        uint32_t ar=mode==3?0x80000001u:0x80000002u,frame=UINT32_MAX-3;
+        unsigned writes=0;
+        uint64_t time=100;
+        auto read=[&](uint64_t address)->uint32_t {
+            if(address==kIntfBase+kIntfAutoRefresh)return ar;
+            if(address==kIntfBase+0x284)return mode==2?0:9;
+            if(address==kIntfBase+kIntfTearVsync)return 0x18007d;
+            if(address==kIntfBase+kIntfMdpFrame)return frame;
+            if(address==kMdssBase+0x160fc)return 0x30000;
+            if(address==kMdssBase+0x16018)return 0;
+            if(address==kMdssBase+0x5014 || address==kMdssBase+0x7014)return 0xe3940000;
+            assert(false);return 0;
+        };
+        auto write=[&](uint64_t addr,uint32_t value) {
+            assert(addr==kIntfBase+kIntfAutoRefresh);
+            ++writes;
+            if(mode!=4)ar=value;
+        };
+        auto wait=[&](unsigned ms) {
+            time+=ms*1000u;
+            if(ms==250) {
+                if(mode==5)time+=100000;
+                frame+=ar==0x80000001 && mode!=1?15:8;
+            }
+        };
+        AutoCadence sample{};
+        assert(sample.run(read,write,wait,[&](){return time;})==(mode==0 || mode==3));
+        assert(writes==(mode==0?1u:mode==1 || mode==4?2u:0u));
+        assert(ar==((mode==0 || mode==3)?0x80000001u:0x80000002u));
+    }
     {
         auto classify = [](uint32_t frames, uint32_t target) {
             return nx769j_panel::Switcher<Model, Model, Model>::classify(frames, target);

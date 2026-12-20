@@ -409,9 +409,13 @@ run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
 # Houji's primary wiring treats NativeGOPPresenter as a separate driver
 # object, removes its constructor section, and invokes its static initializer
 # exactly once from native_legacy_display_probe.
-run([sys.executable, ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'])
 presenter_build = ROOT / 'build/native-gop-presenter'
+presenter_build.mkdir(exist_ok=True)
+wrapper = source.with_name('Nx769jGpuPresenter.inc')
+converted_presenter = presenter_build / 'NativeGOPPresenter.cpp'
+converted_presenter.write_bytes(wrapper.read_bytes())
 presenter_obj = presenter_build / 'NativeGOPPresenter.o'
+compile_cpp(converted_presenter, presenter_obj, extra=('-I', str(gop)))
 check_object(presenter_obj.read_bytes(), 'NativeGOPPresenter')
 presenter_late = OUT / 'NativeGOPPresenter.late.o'
 run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
@@ -628,7 +632,8 @@ sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
            platform_headers / 'Sm8650Gcc.c', platform_headers / 'Sm8650GeniUart.h',
            platform_headers / 'Sm8650QupDma.h',
            opp, opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
-           hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')), Path(__file__).resolve()]
+           hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')),
+           touch / 'Nx769jTouchRate.h', wrapper, Path(__file__).resolve()]
 
 
 def source_name(path):

@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Compile the pinned presenter with a board-local destination. The Adreno
+// client never receives the physical display reservation.
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#define native_gop_handoff_call nx769j_gop_dispatch
+#define native_gop_handoff_memory nx769j_unused_boot_memory
+#include <NativeGOPPresenter.cpp>
+#undef native_gop_handoff_call
+#undef native_gop_handoff_memory
+
+extern "C" void proc_selfname(char *,int);
+extern "C" unsigned nx769j_dpu_pipe_mask(void);
+// Global counters, so the deltas include any concurrent clients. Keep these
+// separate from the worker's own command buffer timestamps.
+extern "C" volatile uint64_t native_adreno_cache_stats[5];
+extern "C" volatile uint64_t native_adreno_maint_phase[8][2];
+extern "C" volatile uint32_t native_adreno_submit_ibs[4];
+namespace {
+constexpr unsigned frameBytes=4464u*2480u;
+constexpr unsigned allocation=(frameBytes+4095u)&~4095u;
+struct Mapping {uint64_t address,bytes;};
+static_assert(sizeof(Mapping)==16);
+// One successful framebuffer client owns the conversion path for the boot.
+// If it goes away, retain the mappings until teardown and use CPU fallback.
+task_t compositor;
+IOBufferMemoryDescriptor *target;
+IOMemoryMap *targetView;
+unsigned preparing,failed,ready,completed;
+unsigned phaseCount,clipped;
+uint64_t encodeUs,submitUs;
+struct GpuStamp { uint64_t sequence; uint32_t gpuUs,valid; };
+static_assert(sizeof(GpuStamp)==16);
+uint64_t gcSequence,gcTimedSequence,gcBegin,gcCache,gcSubmit,gcAcquire;
+uint32_t gcJobs;
+uint64_t gcWallUs,gcCacheUs,gcSubmitKiB,gcAcquireKiB,gcGpuUs,gcCalls;
+unsigned gcCounter,gcStampStatus[5];
+
+void beginCounters(uint64_t sequence) {
+    __atomic_store_n(&gcBegin,mach_absolute_time(),__ATOMIC_RELAXED);
+    __atomic_store_n(&gcCache,__atomic_load_n(&native_adreno_cache_stats[0],__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_store_n(&gcSubmit,__atomic_load_n(&native_adreno_maint_phase[3][1],__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_store_n(&gcAcquire,__atomic_load_n(&native_adreno_maint_phase[5][1],__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_store_n(&gcJobs,__atomic_load_n(&native_adreno_submit_ibs[0],__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_store_n(&gcSequence,sequence,__ATOMIC_RELEASE);
+}
+IOReturn endCounters(GpuStamp sample) {
+    if(!sample.sequence || sample.valid>4 || (sample.valid!=1 && sample.gpuUs) ||
+       (sample.valid==1 && (!sample.gpuUs || sample.gpuUs>10000000)))return kIOReturnBadArgument;
+    uint64_t expected=sample.sequence;
+    if(!__atomic_compare_exchange_n(&gcSequence,&expected,0,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+        return kIOReturnBadArgument;
+    const uint64_t ticks=mach_absolute_time()-__atomic_load_n(&gcBegin,__ATOMIC_RELAXED);
+    const uint64_t maintenance=__atomic_load_n(&native_adreno_cache_stats[0],__ATOMIC_RELAXED)-
+        __atomic_load_n(&gcCache,__ATOMIC_RELAXED);
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(ticks,&ns);
+    __atomic_fetch_add(&gcWallUs,ns/1000,__ATOMIC_RELAXED);
+    absolutetime_to_nanoseconds(maintenance,&ns);
+    __atomic_fetch_add(&gcCacheUs,ns/1000,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gcSubmitKiB,__atomic_load_n(&native_adreno_maint_phase[3][1],__ATOMIC_RELAXED)-
+                       __atomic_load_n(&gcSubmit,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gcAcquireKiB,__atomic_load_n(&native_adreno_maint_phase[5][1],__ATOMIC_RELAXED)-
+                       __atomic_load_n(&gcAcquire,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gcCalls,__atomic_load_n(&native_adreno_submit_ibs[0],__ATOMIC_RELAXED)-
+                       __atomic_load_n(&gcJobs,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gcGpuUs,sample.gpuUs,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gcStampStatus[sample.valid],1u,__ATOMIC_RELAXED);
+    __atomic_store_n(&gcTimedSequence,sample.sequence,__ATOMIC_RELEASE);
+    const unsigned n=__atomic_add_fetch(&gcCounter,1u,__ATOMIC_RELAXED);
+    if(n<=3 || !(n%16)) {
+        auto get=[](uint64_t &value){return (unsigned long long)__atomic_load_n(&value,__ATOMIC_RELAXED);};
+        auto count=[](unsigned i){return __atomic_load_n(&gcStampStatus[i],__ATOMIC_RELAXED);};
+        IOLog("NX769J GC perf n=%u wall_us=%llu gpu_us=%llu stamps=%u/%u/%u/%u/%u cache_us=%llu submit_kib=%llu acquire_kib=%llu jobs=%llu\n",
+              n,get(gcWallUs),get(gcGpuUs),count(0),count(1),count(2),count(3),count(4),
+              get(gcCacheUs),get(gcSubmitKiB),get(gcAcquireKiB),get(gcCalls));
+    }
+    return kIOReturnSuccess;
+}
+}
+
+extern "C" void nx769j_display_client_opened(void) {
+    if(__atomic_load_n(&compositor,__ATOMIC_ACQUIRE))return;
+    char name[32]={};
+    proc_selfname(name,sizeof(name));
+    if(strcmp(name,"backboardd"))return;
+    task_t task=current_task(),none=nullptr;
+    task_reference(task);
+    if(!__atomic_compare_exchange_n(&compositor,&none,task,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
+        task_deallocate(task);
+    else IOLog("NX769J GC compositor pid=%d\n",proc_selfpid());
+}
+
+extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void) { return nullptr; }
+extern "C" void nx769j_gc_disable(void) {
+    __atomic_store_n(&failed,1u,__ATOMIC_RELEASE);
+}
+extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void) {
+    if(__atomic_load_n(&failed,__ATOMIC_ACQUIRE) || !__atomic_load_n(&ready,__ATOMIC_ACQUIRE))
+        return nullptr;
+    return target;
+}
+
+extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,
+                                            void *out,size_t outSize) {
+    if(!task || task!=current_task() || task!=__atomic_load_n(&compositor,__ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
+    if(nx769j_dpu_pipe_mask()!=3u || __atomic_load_n(&failed,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+    if(op==NGP_METHOD_PRESENT) {
+        if(in && inSize==sizeof(GpuStamp) && !outSize) {
+            GpuStamp stamp={};
+            memcpy(&stamp,in,sizeof(stamp));
+            return endCounters(stamp);
+        }
+        if(inSize || !out || outSize!=sizeof(Mapping))return kIOReturnBadArgument;
+        NGPMode mode={};
+        if(nx769j_gop_dispatch(NGP_METHOD_MODE,task,nullptr,0,&mode,sizeof(mode))!=kIOReturnSuccess ||
+           mode.width!=1116 || mode.height!=2480 || mode.stride!=4464 || mode.bytes!=frameBytes)
+            return kIOReturnNotReady;
+        if(__atomic_exchange_n(&preparing,1u,__ATOMIC_ACQ_REL))return kIOReturnBusy;
+        if(!target) {
+            const IOOptionBits flags=static_cast<IOOptionBits>(kIODirectionInOut)|
+                static_cast<IOOptionBits>(kIOMemoryMapperNone)|static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+            target=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,flags,allocation,4096);
+            if(!target || !target->getBytesNoCopy()) {
+                OSSafeReleaseNULL(target);
+                __atomic_store_n(&preparing,0u,__ATOMIC_RELEASE);
+                return kIOReturnNoMemory;
+            }
+            bzero(target->getBytesNoCopy(),allocation);
+            targetView=target->createMappingInTask(task,0,kIOMapAnywhere);
+            if(!targetView || !targetView->getVirtualAddress() ||
+               (targetView->getVirtualAddress()&4095u) || targetView->getLength()!=allocation) {
+                OSSafeReleaseNULL(targetView);
+                OSSafeReleaseNULL(target);
+                __atomic_store_n(&preparing,0u,__ATOMIC_RELEASE);
+                return kIOReturnNoMemory;
+            }
+            IOLog("NX769J GC target bytes=%u pitch=4464\n",allocation);
+        }
+        Mapping result={targetView->getVirtualAddress(),allocation};
+        memcpy(out,&result,sizeof(result));
+        __atomic_store_n(&preparing,0u,__ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }
+    if(op==NGP_METHOD_WAIT_SWAP) {
+        if(!__atomic_load_n(&preparing,__ATOMIC_ACQUIRE) && targetView &&
+           !__atomic_exchange_n(&ready,1u,__ATOMIC_ACQ_REL))
+            IOLog("NX769J GC worker ready pid=%d\n",proc_selfpid());
+        if(!nx769j_gc_target())return kIOReturnNotReady;
+    }
+    NGPComplete q={};
+    if(op==NGP_METHOD_COMPLETE_SWAP && in && inSize==sizeof(NGPComplete)) {
+        memcpy(&q,in,sizeof(q));
+        if(q.status)IOLog("NX769J GC failure stage=%u sequence=%llu\n",q.status,(unsigned long long)q.sequence);
+        if(!q.sequence && q.status) {nx769j_gc_disable();return kIOReturnSuccess;}
+    }
+    IOReturn result=nx769j_gop_dispatch(op,task,in,inSize,out,outSize);
+    if(op==NGP_METHOD_WAIT_SWAP && !result && out && outSize==sizeof(NGPSwap)) {
+        NGPSwap swap={};
+        memcpy(&swap,out,sizeof(swap));
+        beginCounters(swap.sequence);
+    }
+    if(op==NGP_METHOD_MODE)IOLog("NX769J GC mode status=0x%x\n",result);
+    if(op==NGP_METHOD_COMPLETE_SWAP && !result && !q.status) {
+        unsigned n=__atomic_add_fetch(&completed,1u,__ATOMIC_RELAXED);
+        if(n<=3 || !(n%120))IOLog("NX769J GC replies=%u\n",n);
+        if(q.reserved) {
+            const unsigned encode=q.reserved&65535u,submit=q.reserved>>16;
+            const unsigned unit=__atomic_load_n(&gcTimedSequence,__ATOMIC_ACQUIRE)==q.sequence?10u:1u;
+            __atomic_fetch_add(&encodeUs,encode*unit,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&submitUs,submit*unit,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&clipped,unsigned(encode==65535u || submit==65535u),__ATOMIC_RELAXED);
+            const unsigned count=__atomic_add_fetch(&phaseCount,1u,__ATOMIC_RELAXED);
+            if(count<=3 || !(count%16))
+                IOLog("NX769J GC timing n=%u encode_us=%llu submit_us=%llu clipped=%u\n",count,
+                      (unsigned long long)__atomic_load_n(&encodeUs,__ATOMIC_RELAXED),
+                      (unsigned long long)__atomic_load_n(&submitUs,__ATOMIC_RELAXED),
+                      __atomic_load_n(&clipped,__ATOMIC_RELAXED));
+        }
+    }
+    return result;
+}

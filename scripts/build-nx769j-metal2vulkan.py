@@ -204,6 +204,22 @@ def scanout_files(fs, kernel):
     return changes
 
 
+def presenter_menu(text, kernel, plugin, paired60=False):
+    check(sha(text) == "374e468cd446efd90ca0e6521601976769610523e01c75af921f8b9a5c7d3b57",
+          "Use the paired R45 scanout control menu")
+    check(b"NX769J GC worker ready" in kernel and b"NX769J FLOW end=" in kernel and
+          b"NX769J TOUCH latency" in kernel and b"NX769J M2VPRESENT" in plugin,
+          "Missing GPU conversion producer, consumer or timing markers")
+    changed = text.replace(b" dpu-scanout=2", b" dpu-scanout=2 fb-gpu=1")
+    if paired60:
+        check(text.count(b" vsync=120") == 1 and b"NX769J DPU cadence target=60" in kernel,
+              "Missing the measured command-mode cadence path")
+        changed = changed.replace(b" vsync=120", b" vsync=60")
+    check(changed.count(b" fb-gpu=1") == 1 and len(changed.split(b'args = "')[1].split(b'"')[0]) <= 1000,
+          "Invalid GPU conversion arguments")
+    return changed
+
+
 def image(args):
     from pyfatfs.PyFatFS import PyFatFS
     boot = runpy.run_path(str(HERE / "repack-nx769j-boot-adt.py"))
@@ -233,6 +249,11 @@ def image(args):
                 changes.update(scanout_files(fs, kernel))
                 check(sha(kernel.read_bytes()) == digest, "Kernel changed during repack")
                 details["kernel_sha256"] = digest
+            if getattr(args, "gpu_convert", False):
+                check(kernel and renderer, "GPU conversion needs matched kernel and plugin")
+                menu = "/EFI/UniXNU/unixnu.toml"
+                changes[menu] = presenter_menu(fs.readbytes(menu), kernel.read_bytes(), entries(addon)[PLUGIN][1],
+                                               args.paired60)
             wanted = {p: sha(fs.readbytes(p)) for p in fs.walk.files()}
             cluster = fs.fs.bytes_per_cluster
             bpb = fs.fs.bpb_header
@@ -264,11 +285,15 @@ def main():
         cmd = commands.add_parser(name)
         cmd.set_defaults(func=func)
         if name == "image":
+            cmd.add_argument("--gpu-convert", action="store_true")
+            cmd.add_argument("--paired60", action="store_true")
             cmd.add_argument("--kernel", type=Path)
             cmd.add_argument("--loader", type=Path)
         for flag in flags:
             cmd.add_argument("--" + flag, required=True, type=Path)
     args = parser.parse_args()
+    if getattr(args, "paired60", False) and not args.gpu_convert:
+        parser.error("--paired60 requires --gpu-convert")
     print(json.dumps(args.func(args), indent=2))
 
 

@@ -16,15 +16,16 @@ native_pmap_user_mappings(unsigned int, void **, uint64_t *, char *)
 	return 0;
 }
 
-// NativeAdrenoPublish: the GOP framebuffer hand-off of GopFramebuffer (scanout straight from GPU buffers). This board's
-// display is package/display (SweetFramebuffer); the plugin falls back to its own present path.
-IOReturn
+// NativeAdrenoPublish: the GOP framebuffer hand-off of GopFramebuffer. The
+// controlled fb-gpu build links NativeGOPPresenter.o, whose strong definitions
+// replace these CPU-fallback stubs. A CPU-only build keeps the weak answers.
+__attribute__((weak)) IOReturn
 native_gop_handoff_call(uint32_t, task_t, const void *, size_t, void *, size_t)
 {
 	return kIOReturnUnsupported;
 }
 
-IOMemoryDescriptor *
+__attribute__((weak)) IOMemoryDescriptor *
 native_gop_handoff_memory(void)
 {
 	return nullptr;

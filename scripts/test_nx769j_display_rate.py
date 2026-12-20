@@ -6,6 +6,28 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_cost_counts_only_available_stamps(self):
+        data = (b"NX769J GC perf n=3 wall_us=150000 gpu_us=1800 stamps=0/2/0/1/0 "
+                b"cache_us=75000 submit_kib=30720 acquire_kib=61440 jobs=8\n"
+                b"NX769J GC timing n=3 encode_us=1500 submit_us=148000 clipped=0\n")
+        [row] = summarize(data + data)["gpu_cost"]
+        self.assertEqual((row["gpu_ms"], row["global_cache_ms"], row["global_submit_mib"]), (0.9, 25, 10))
+        self.assertEqual(row["commit_wait_ms"], 49.333)
+        empty = data.replace(b"0/2/0/1/0", b"0/0/0/3/0").replace(b"gpu_us=1800", b"gpu_us=0")
+        self.assertIsNone(summarize(empty)["gpu_cost"][0]["gpu_ms"])
+
+    def test_complete_flow_only(self):
+        rate = (b"NX769J RATE end=900 format=BGRA n=5 us=1000000 mdp=30 counter=360a4 "
+                b"cache=50000 convert=30000 post=20000 latch=100000 max=290000 late=5\n")
+        flow = (b"NX769J FLOW end=900 n=5 producer=450000 queue=50000 fence=40000 "
+                b"gpu_n=5 gpu=210000 map=50000 touches=2 age=8000 to_latch=180000 peak=120000\n")
+        result = summarize(rate + flow + flow)["active_windows"][0]
+        self.assertEqual(result["flow_ms"]["before_validation"], 90)
+        self.assertEqual(result["flow_ms"]["gpu_roundtrip"], 42)
+        self.assertEqual(result["latest_hid"]["latch_ms"], 90)
+        for bad in (b"n=0", b"n=1"):
+            self.assertNotIn("flow_ms", summarize(rate + flow.replace(b"n=5", bad))["active_windows"][0])
+
     def test_swap_deltas_skip_duplicates_idle_and_resets(self):
         def row(t, n):
             return (f"[ {t}.00]: NX769J GOP totals swaps={n} refused=0 copies={n} "

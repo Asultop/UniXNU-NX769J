@@ -33,8 +33,10 @@ __attribute__((weak)) void (*nx769j_camera_late)(void) = nullptr;
 __attribute__((weak)) void (*nx769j_wifi_late)(void) = nullptr;
 void nx769j_wifi_survey(void) __attribute__((weak));
 bool nx769j_dpu_qualify_probe(void);
+void nx769j_display_client_opened(void);
 unsigned nx769j_dpu_pipe_mask(void);
 bool nx769j_panel_refresh_start(void);
+bool nx769j_paired_refresh_start(void);
 void nx769j_display_dpu_start(void);
 void nx769j_preview_start(void);
 void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
@@ -191,7 +193,7 @@ void native_legacy_display_probe(void) {
     PE_parse_boot_argn("fb-gpu", &gpuOffer, sizeof(gpuOffer));
     // Houji's primary layout separates presenter ownership
     // (sheng-fb-gpu) from the component's GPU-copy mode (fb-gpu).
-    gpuRequested = gpuHandoff == 1;
+    gpuRequested = gpuHandoff == 1 || (direct == 2 && gpuOffer == 1);
     if (phase != 4 || (direct && direct != 2) || gpuHandoff > 1 || gpuOffer > 1 || !geometry()) {
         printf("NX769J GOP refused phase=%u direct=%u gpu=%u/%u geometry=%d\n",
                phase, direct, gpuHandoff, gpuOffer, geometry());
@@ -274,8 +276,10 @@ bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, ui
         if (directMode == 2 && nx769j_dpu_qualify_probe()) {
             // The paired Magic9 command-mode path already owns a contiguous
             // splash reservation. Keep its firmware timing and translation.
-            if (nx769j_dpu_pipe_mask() == 3)
-                printf("NX769J DPU paired splash, retaining panel mode and SMMU\n");
+            if (nx769j_dpu_pipe_mask() == 3) {
+                if(!nx769j_paired_refresh_start())return false;
+                printf("NX769J DPU paired splash, retaining DSI timing and SMMU\n");
+            }
             else if (nx769j_panel_refresh_start())
                 nx769j_display_dpu_start();
         }
@@ -293,6 +297,7 @@ void native_legacy_client_enter(task_t, uint32_t) {
     if (__atomic_add_fetch(&clientEntries, 1, __ATOMIC_RELAXED) == 1) stamp(firstOpen, mach_absolute_time());
 }
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
+    if(gpuRequested && client && !status)nx769j_display_client_opened();
     if (client && !status && !__atomic_load_n(&firstClient, __ATOMIC_RELAXED)) stamp(firstClient, mach_absolute_time());
     if (sample(clients, 64)) printf("NX769J GOP client pid=%d status=0x%x open=%u\n", proc_selfpid(), status, client != nullptr);
 }

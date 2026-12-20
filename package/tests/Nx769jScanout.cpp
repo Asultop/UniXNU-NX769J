@@ -38,6 +38,9 @@ using IOMemoryDescriptor = Page;
 using IOMemoryMap = Page;
 #define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
 struct Display {
+    const OriginalLegacySwapRequest *validated[8]={};
+    uint64_t nxHid[8]={};
+    uint64_t validatedMachAt(const OriginalLegacySwapRequest *) const { return 0; }
     static constexpr unsigned kDirectSlots=3, kCtlFlush=0x16018, kVig[2]={0x5000,0x7000}, kBootStride=4464,
                               kBootIova=0xe3940000;
     struct DirectSlot { Page *memory, *surface; uint32_t iova; } directSlots[3]{};
@@ -290,11 +293,20 @@ int main() {
         rate.nxRateComplete(end,frame);
     };
     sample(20000,0xfffffffeu);
+    rate.nxValidated=21000;
+    rate.nxEntry=21200;
+    rate.nxFenceDone=21400;
+    rate.nxGpuDone=22400;
+    rate.nxTouch=19900;
     sample(36666,0);
+    assert(rate.nxWait.n==1 && rate.nxWait.producer==1000 && rate.nxWait.queue==200);
+    assert(rate.nxWait.fence==200 && rate.nxWait.gpu==1000 && rate.nxWait.map==266);
+    assert(rate.nxWait.touches==1 && rate.nxWait.age==1100 && rate.nxWait.touchLatch==16766);
     auto &r=rate.nxRate;
     assert(r.count==1 && r.elapsed==16666 && r.advances==2 && r.late==0);
     assert(r.cache==1000 && r.convert==8000 && r.post==1000 && r.latch==4000);
     sample(70000,2);
+    assert(rate.nxWait.touches==1);
     assert(r.count==2 && r.late==1 && r.peak==33334);
     sample(800000,44);
     assert(!r.count && !r.advances && !r.elapsed);

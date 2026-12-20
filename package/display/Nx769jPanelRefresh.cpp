@@ -67,6 +67,22 @@ extern "C" unsigned native_legacy_refresh_hz(void)
     return __atomic_load_n(&gHz, __ATOMIC_ACQUIRE);
 }
 
+extern "C" bool nx769j_paired_refresh_start(void)
+{
+    unsigned target=0;
+    if(!PE_parse_boot_argn("vsync",&target,sizeof(target)) || target!=60)return true;
+    gMdss=mapWindow(nx769j_panel::kMdssBase,0x84000);
+    if(!gMdss)return false;
+    nx769j_panel::AutoCadence cadence{};
+    const bool ok=cadence.run(read32,write32,[](unsigned ms){IOSleep(ms);},clockUs);
+    printf("NX769J DPU cadence target=60 measured=%u ar=%x..%x attempted=%u before=%u/%llu after=%u/%llu\n",
+           unsigned(ok),cadence.saved,cadence.finalValue,unsigned(cadence.attempted),cadence.before,
+           (unsigned long long)cadence.beforeUs,cadence.after,(unsigned long long)cadence.afterUs);
+    OSSafeReleaseNULL(gMdss);
+    return ok || (cadence.attempted && cadence.finalValue==cadence.saved) ||
+           (!cadence.attempted && cadence.saved==0x80000002);
+}
+
 extern "C" bool nx769j_panel_refresh_start(void)
 {
     uint32_t target = 120;

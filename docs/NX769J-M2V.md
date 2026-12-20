@@ -48,8 +48,9 @@ has 1116 by 2480 visible BGRA pixels and 4464 bytes per row. Preserve the boot
 buffer and both VIG source offsets. A switch requires the flush bits to clear,
 both addresses to match and the selected frame counter to advance. The original
 RGhA source uses 8960 bytes per row. Its 32 padding bytes must be skipped.
-The CPU still performs conversion for that format. Report the source format,
-the DPU latch count and observed panel quality separately.
+R45 through R48 performed this conversion on the CPU. The R49 and later
+presenter builds offer RGhA to a GPU worker and copy the resulting BGRA bytes
+to an idle display page. The CPU converter is retained for failed offers.
 
 R47 recorded `output=BGRA stride=4464 source=RGhA pitch=8960` on the
 second boot. The new read-only source mapping follows the original GOP
@@ -121,3 +122,56 @@ The handset returned to 9008 during interaction. The last CDC messages
 included a watchdog beat with trip=0 and a touch event. No panic or explicit
 EDL request was recorded. The boot partition was restored from the full R47
 backup. Treat R48 as a diagnostic image with unresolved resets.
+
+## R49 to R51 GPU conversion and display timing
+
+Use `bash scripts/build-nx769j-m2v-present.sh R47_BUILD GOP_FRAMEBUFFER_DIR OUT`
+on the Mac. Sign the resulting plugin with the matching Turnip library.
+The image command takes `--gpu-convert --paired60` with a new kernel,
+DarwinBoot directory and signed addon. The build defaults to the R51 worker.
+Use `NX769J_PRESENT_VERSION=49` or `50` to replay an earlier worker.
+
+The backboardd worker imports a page-aligned 11071488-byte shared target.
+It checks a 16 by 8 red and blue test before accepting real swaps. The
+kernel waits for completion before transferring the visible 11070720 bytes
+to a splash slot. This retains a CPU copy. An unanswered offer expires after
+250 ms. R49 disabled conversion after one timeout. R50 and later keep the
+target unavailable until the late completion is discarded. A failed worker
+continues on the CPU path. Look for GC fallback, drained and failure in CDC.
+
+Only the measured dual-pipe Magic9 handoff is eligible for the auto-refresh
+interval change. Check the old and new MDP counter rate over 250 ms, leave
+the panel commands and clocks alone, and restore the old interval if the
+new rate does not match. R50 and R51 both measured 15 increments over
+approximately 251 ms. This is a display controller measurement.
+
+### R51 handset sample
+
+Image `0a35a0089d387ca8254a543effed03ce8361f131f5327d880976b32dafd20af2`
+on 24A446 used an Adreno 750 and a 1116 by 2480 paired scanout. In the
+captured 169 active frame intervals all 169 used GPU conversion, with
+6.94 new frames per second and 60.34 MDP increments per second. A separate
+cumulative sample of 176 GPU replies had 176 valid timestamp pairs.
+
+| Frame stage | Mean ms |
+| --- | ---: |
+| Previous latch to validation, clamped for overlap | 37.881 |
+| Queue and fence | 2.137 |
+| Conversion request through worker return | 90.823 |
+| Destination mapping and source cache maintenance | 0.803 |
+| BGRA copy and postprocessing | 1.580 |
+| Waiting for the next confirmed latch | 10.920 |
+
+The GPU timestamp interval averaged 3.276 ms. The worker measured 88.587 ms
+from commit to completed return. Global driver cache counters increased by
+70.458 ms, 553.519 MiB at submit and 497.366 MiB at completion per sampled
+worker interval. These cumulative counters include concurrent work and may
+overlap the GPU. Do not add them to the table above. The next test should
+attribute cache work to each VM and submitted buffer set before changing
+the noncoherent memory policy.
+
+Goodix recorded 1086 reports with mean poll-to-HID time 0.556 ms and peak
+0.927 ms. Across 37 frames correlated with fresh motion, the last delivered
+touch preceded validation by 46.175 ms and latch by 158.038 ms on average.
+This measures event age, without proving which event produced a given pixel.
+The timestamp excludes any sensor delay before the poll.

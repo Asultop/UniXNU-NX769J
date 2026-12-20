@@ -47,6 +47,7 @@ struct Display {
     Timer timer, *fenceTimer = &timer;
     bool directOn = false, fenceWakeSource = false, transferred = false;
     uint32_t lastFenceWaitUs = 0, reads = 0, refused = 0;
+    uint64_t nxFenceDone = 0;
     void disarmFenceWatch() {}
     uint64_t nowUs() { return ticks / 1000; }
     int traceId(const OriginalLegacySwapRequest *) { return 0; }
