@@ -4,6 +4,7 @@
 #include <cstdint>
 
 using addr64_t = uintptr_t;
+static void absolutetime_to_nanoseconds(uint64_t ticks,uint64_t *ns) { *ns=ticks*1000; }
 using IOOptionBits = unsigned;
 enum { kIODirectionInOut = 1, kIOMemoryMapperNone = 2, kIOMapAnywhere = 4,
        kIOMapReadOnly = 8, kIOMapCopybackCache = 16, kIOMapDefaultCache = 0,
@@ -277,4 +278,30 @@ int main() {
     assert(splash.nxPresentPixels(&request,&source,4480,1116,2480,false));
     assert(splash.pendingSlot==1 && splash.flips==1);
     assert(source.lastMapOptions==(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache));
+    Display rate;
+    rate.nxSubmitSource=rate.nxMdpFrame;
+    auto sample=[&](uint64_t end,uint32_t frame) {
+        auto &r=rate.nxRate;
+        r.begin=end-14000;
+        r.ready=end-13000;
+        r.copied=end-5000;
+        r.posted=end-4000;
+        r.half=true;
+        rate.nxRateComplete(end,frame);
+    };
+    sample(20000,0xfffffffeu);
+    sample(36666,0);
+    auto &r=rate.nxRate;
+    assert(r.count==1 && r.elapsed==16666 && r.advances==2 && r.late==0);
+    assert(r.cache==1000 && r.convert==8000 && r.post==1000 && r.latch==4000);
+    sample(70000,2);
+    assert(r.count==2 && r.late==1 && r.peak==33334);
+    sample(800000,44);
+    assert(!r.count && !r.advances && !r.elapsed);
+    sample(830000,45);
+    rate.nxSubmitSource=rate.nxIntfFrame;
+    sample(860000,8000);
+    assert(!r.count && !r.elapsed);
+    rate.nxRateComplete(880000,8001);
+    assert(!r.last);
 }

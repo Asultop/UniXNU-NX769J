@@ -70,3 +70,54 @@ The separate NativeMetal V2 WAIT_SWAP and COMPLETE_SWAP experiment and its
 IOSurface use-count fixtures were archived outside this branch before R47.
 The G1 and GPU35 builds use the AdrenoMetal command-buffer and Turnip paths.
 The old renderer binary and its trust entry are absent from these addons.
+
+## R48 rate experiment
+
+Build the diagnostic plugin on the Mac from the R47 source and object tree
+with `bash scripts/build-nx769j-m2v-bench.sh R47_BUILD OUT`. Use its unsigned
+plugin for the normal signing step. The production frontend build omits this
+experiment. The diagnostic plugin runs once per SpringBoard process, starting
+20 seconds after Metal device creation.
+
+Each format gets a private command queue and a shared 1116 by 2480 texture.
+After a green warmup, clear and store alternating blue and red frames. Wait
+for each completion before submitting the next frame. Measure three batches
+of 24 frames. Read the first pixel of the warmup and the last pixel of the
+last frame outside the timed batches. Require both comparisons, 72 completed
+frames, nonzero elapsed time and a successful result. This measures a simple
+offscreen workload including delivery of callbacks. It excludes UI shading,
+composition, scanout conversion and DPU latch time.
+
+Run `python scripts/nx769j_display_rate.py CAPTURE` on one raw attachment.
+The display work loop measures consecutive confirmed frames, excludes blanks
+and separates gaps over 500 ms, format changes and counter-source changes.
+The first latch establishes the baseline. Each RATE record reports sums in
+microseconds for completed intervals. Cache maintenance, pixel conversion,
+post-conversion work and latch wait are measured separately. The remainder
+includes producer waits, idle time, scheduling and mapping. The counter rate
+is the advancement of the DPU frame register, independent of how many new
+buffers it accepted. It cannot identify the OLED refresh rate on its own.
+The longer GOP intervals include idle time. Use matched gestures and keep
+the offscreen benchmark outside the interaction sample.
+
+### Handset results for R48 7947d968
+
+The first start returned to 9008 before the first rendered frame. A full
+readback matched the candidate. The second boot used the same image and
+completed the benchmark. BGRA8Unorm took 743593 us for 72 frames (96.83/s).
+RGBA16Float took 872177 us (82.55/s). All four sampled pixels matched.
+The BGRA batches ranged from 58.70 to 194.05 frames/s, so the mean does
+not guarantee any particular deadline.
+
+After the benchmark ended, 73 active intervals starting after 157 seconds
+of uptime occupied 12.526 seconds in total (5.83 new latches/s). The DPU
+counter advanced at 30.18 Hz. The mean interval was 171.59 ms, with 7.86 ms
+of source cache maintenance, 49.61 ms of RGhA conversion, 1.07 ms of other
+work before posting and 19.22 ms waiting for latch confirmation. The other
+93.84 ms occurred outside these stages. The frame samples cannot attribute
+that remainder to the GPU alone. Every measured interval exceeded 16.67 ms.
+
+The handset returned to 9008 during interaction. The last CDC messages
+included a watchdog beat with trip=0 and a touch event. No panic or explicit
+EDL request was recorded. The boot partition was restored from the full R47
+backup. Treat R48 as a diagnostic image with unresolved resets.

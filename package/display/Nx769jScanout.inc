@@ -22,6 +22,58 @@
     static constexpr unsigned nxIntfFrame=0x360ac, nxIntfLine=0x360b0, nxMdpFrame=0x360a4;
     uint32_t nxSubmitFrame=0, nxSubmitSource=0;
 
+    // The display work loop serializes submission and latch. Count only
+    // completed, nonblank frames. Keep idle gaps out of active windows.
+    struct NxRate {
+        uint64_t begin=0, ready=0, copied=0, posted=0, last=0;
+        uint64_t elapsed=0, cache=0, convert=0, post=0, latch=0, peak=0;
+        uint32_t source=0, frame=0, advances=0, count=0, late=0;
+        bool half=false, lastHalf=false;
+    } nxRate;
+
+    void nxRateComplete(uint64_t now,uint32_t frame) {
+        auto &r=nxRate;
+        if(!r.begin || r.begin>r.ready || r.ready>r.copied || r.copied>r.posted || r.posted>now) {
+            r={};
+            return;
+        }
+        auto micros=[](uint64_t ticks) {
+            uint64_t ns=0;
+            absolutetime_to_nanoseconds(ticks,&ns);
+            return ns/1000;
+        };
+        const uint64_t gap=r.last && now>r.last?micros(now-r.last):0;
+        const uint32_t delta=frame-r.frame;
+        const bool active=gap && gap<=500000 && r.source==nxSubmitSource &&
+            r.lastHalf==r.half && r.last<=r.begin && delta<0x80000000u;
+        if(active) {
+            r.elapsed+=gap;
+            r.cache+=micros(r.ready-r.begin);
+            r.convert+=micros(r.copied-r.ready);
+            r.post+=micros(r.posted-r.copied);
+            r.latch+=micros(now-r.posted);
+            r.advances+=delta;
+            if(gap>r.peak)r.peak=gap;
+            r.late+=gap>16667;
+            ++r.count;
+        }
+        if((!active || r.elapsed>=1000000) && r.count) {
+            IOLog("NX769J RATE end=%llu format=%s n=%u us=%llu mdp=%u counter=%x cache=%llu convert=%llu post=%llu latch=%llu max=%llu late=%u\n",
+                  (unsigned long long)micros(r.last && !active?r.last:now),r.lastHalf?"RGhA":"BGRA",
+                  r.count,(unsigned long long)r.elapsed,r.advances,r.source,
+                  (unsigned long long)r.cache,(unsigned long long)r.convert,
+                  (unsigned long long)r.post,(unsigned long long)r.latch,
+                  (unsigned long long)r.peak,r.late);
+            r.elapsed=r.cache=r.convert=r.post=r.latch=r.peak=0;
+            r.count=r.advances=r.late=0;
+        }
+        r.last=now;
+        r.lastHalf=r.half;
+        r.frame=frame;
+        r.source=nxSubmitSource;
+        r.begin=0;
+    }
+
     // Match the DPU 10 counter selected by the panel measurement. A
     // changed source needs a fresh baseline before we can retire a page.
     unsigned nxFrameSource() const {
@@ -90,6 +142,7 @@
             return true;
         }
         nxSlowLatch=false;
+        nxRateComplete(mach_absolute_time(),frame);
         if(++nxConfirmed<=3 || nxConfirmed%120==0)
             IOLog("NX769J DPU latch confirmed=%u slot=%d frame=%u..%u\n",nxConfirmed,pendingSlot,nxSubmitFrame,frame);
         return false;
@@ -200,6 +253,7 @@
         latchRequest=request;
         transferred=true;
         latchStart=mach_absolute_time();
+        nxRate.posted=latchStart;
         armLatchTimer(true);
     }
 
@@ -216,6 +270,7 @@
            !nxIdle(unsigned(slot)))return false;
         if(!nxSplash)flush_dcache64(reinterpret_cast<addr64_t>(dst),bytes,false);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        nxRate={};
         nxSubmit(request,page,slot);
         native_legacy_frame_observed(1,0,0,0,0,0);
         stat(8);note(8,slot,request);
@@ -264,6 +319,10 @@
         else nx769j_bgra_copy_observed(copied-ready,bytes,pixels,span,srcStride,width,height,0x42475241,0);
         source->release();
         countFormat(half?9:8);
+        nxRate.begin=begin;
+        nxRate.ready=ready;
+        nxRate.copied=copied;
+        nxRate.half=half;
         nxSubmit(request,page,slot);
         return true;
     }
