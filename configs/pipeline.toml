@@ -145,21 +145,21 @@ command = ["python", "-m", "unittest", "scripts.test_nx769j_pipeline", "-v"]
 
 # Both gates validate the same complete, already built hardware checkpoint.
 [profiles.nativemetal]
-description = "R78 NativeMetal compositor IOSurface fence retirement"
-release = "r78-writer-artifacts"
-candidate = "r78-writer"
+description = "R81 NativeMetal 24d15979 with Mercury compatibility"
+release = "r81-mercury-artifacts"
+candidate = "r81-mercury"
 candidate_artifact = "native-boot"
 
 [[profiles.nativemetal.tests]]
 name = "native-metal"
-command = ["python", "-X", "utf8", "-m", "unittest", "scripts.test_nx769j_nativemetal", "scripts.test_nx769j_nativemetal_present", "scripts.test_nx769j_nativemetal_sdk", "scripts.test_nx769j_nativemetal_blit", "scripts.test_nx769j_nativemetal_scheduler", "scripts.test_nx769j_native_image", "scripts.test_nx769j_display_rate", "scripts.test_nx769j_legacy_direct", "scripts.test_nx769j_gpu_display_vote", "scripts.test_nx769j_surface_ticket", "scripts.test_nx769j_overlap", "scripts.test_nx769j_nativemetal_lease", "scripts.test_nx769j_gpu_splash", "scripts.test_nx769j_gpu_coherence", "scripts.test_nx769j_native_pipeline_api", "scripts.test_nx769j_native_command_sync", "scripts.test_nx769j_native_lru", "scripts.test_nx769j_native_blit_api", "scripts.test_nx769j_ui_run", "scripts.test_nx769j_ui_fps", "scripts.test_nx769j_cp_timing", "scripts.test_nx769j_shader_cache", "scripts.test_nx769j_producer", "scripts.test_nx769j_gpu_display_vote", "scripts.test_nx769j_native_render_pace", "-v"]
-env = { NX769J_R65_OBJC = "D:/Unixnu-build/native68/base.mm", NX769J_NATIVEMETAL_SOURCE = "D:/Unixnu-build/native58/pin", NX769J_NATIVE_BUILD = "D:/Unixnu-build/native72/r78a", NX769J_R54 = "D:/Unixnu-build/releases/r54-stable" }
+command = ["python", "-X", "utf8", "-m", "unittest", "scripts.test_nx769j_nativemetal", "scripts.test_nx769j_nativemetal_present", "scripts.test_nx769j_nativemetal_sdk", "scripts.test_nx769j_nativemetal_blit", "scripts.test_nx769j_nativemetal_scheduler", "scripts.test_nx769j_native_image", "scripts.test_nx769j_display_rate", "scripts.test_nx769j_legacy_direct", "scripts.test_nx769j_gpu_display_vote", "scripts.test_nx769j_surface_ticket", "scripts.test_nx769j_overlap", "scripts.test_nx769j_nativemetal_lease", "scripts.test_nx769j_gpu_splash", "scripts.test_nx769j_gpu_coherence", "scripts.test_nx769j_native_pipeline_api", "scripts.test_nx769j_native_command_sync", "scripts.test_nx769j_native_lru", "scripts.test_nx769j_native_blit_api", "scripts.test_nx769j_ui_run", "scripts.test_nx769j_ui_fps", "scripts.test_nx769j_cp_timing", "scripts.test_nx769j_shader_cache", "scripts.test_nx769j_producer", "scripts.test_nx769j_nativemetal_backend", "scripts.test_nx769j_nativemetal_store", "scripts.test_nx769j_native_render_pace", "-v"]
+env = { NX769J_NATIVE_CORE = "D:/Unixnu-build/native79/core", NX769J_R65_OBJC = "D:/Unixnu-build/native68/base.mm", NX769J_NATIVEMETAL_SOURCE = "D:/Unixnu-build/native79/pin", NX769J_NATIVE_BUILD = "D:/Unixnu-build/native79/r81a", NX769J_R54 = "D:/Unixnu-build/releases/r54-stable" }
 
 [[profiles.nativemetal.artifacts]]
 name = "native-plugin"
-path = "D:/Unixnu-build/native72/r78a/signed/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
-bytes = 16915728
-sha256 = "7b903a7bec1dfe5fc36f7c0e41eb1e103c86ef1e0c3ed2f3d145f2122fe095c9"
+path = "D:/Unixnu-build/native79/r81a/signed/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+bytes = 18309168
+sha256 = "8f33a5497bd5b1cd2abba03c9325abed552c58439dacfdb5f34caeaee6191851"
 role = "Signed arm64e NativeMetal V2 bundle executable"
 
 [[profiles.nativemetal.artifacts]]
@@ -171,9 +171,9 @@ role = "Linked D94AP kernel with page batches"
 
 [[profiles.nativemetal.artifacts]]
 name = "native-receipt"
-path = "D:/Unixnu-build/native72/r78a/manifest.json"
-bytes = 3268
-sha256 = "a3b874d04713dba198cb840ef447adb4835d944eadf4dd2bb38227c922ee9234"
+path = "D:/Unixnu-build/native79/r81a/manifest.json"
+bytes = 3260
+sha256 = "9958aa93f367fe116cdaaafaec59e6ecf76bd67a1ddd6e7ab638c87e6170ad78"
 role = "NativeMetal V2 shader, plugin, probe and ABI receipt"
 depends_on = ["native-plugin"]
 
@@ -187,9 +187,9 @@ depends_on = ["native-kernel"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-boot"
-path = "D:/Unixnu-build/candidates/r78-writer/boot.img"
+path = "D:/Unixnu-build/candidates/r81-mercury/boot.img"
 bytes = 100663296
-sha256 = "5f54537b88f7c06a033b5d2e1b30ed0da45cb1fe993246f880423a7e4973bafd"
+sha256 = "6a8f5a7889f8d98b1f000e9b155b6bcf1483d19ac4b026e96ceccd99357c72be"
 role = "Android v4 boot image"
 depends_on = ["native-loader", "native-receipt"]
 

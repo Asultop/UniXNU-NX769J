@@ -3,9 +3,13 @@
 from pathlib import Path
 import argparse
 import json
+import os
 import plistlib
 import runpy
 import struct
+import subprocess
+import sys
+import tempfile
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -68,12 +72,32 @@ def signed_inputs(build):
     return files, ids
 
 
-def replace_addon(original, files):
+def sheng_plugin(core, build, files):
+    """Use the same flat iOS addon entry point as sheng's pack27-gpu.sh."""
+    tool = core.resolve() / "scripts/make-gpu-addon.py"
+    check(tool.is_file(), "Missing UniXNU addon builder")
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "native.bin"
+        subprocess.run([sys.executable, str(tool), "--publish", "--no-daemon", str(path)],
+                       env=dict(os.environ, ADRENO_PLUGIN_DIR=str((build / "signed").resolve())),
+                       check=True, stdout=subprocess.DEVNULL)
+        result = entries(path.read_bytes())
+    expected = {name: value for name, value in files.items() if name != PROBE}
+    expected[board["PUBLISH"]] = (0o644, b"1\n")
+    check(result == expected, "Unexpected native plugin layout or signature")
+    return result
+
+
+def replace_addon(original, files, plugin=None):
     check(sha(original) == BASE_ADDON and set(files) == set(REPLACEMENTS), "Wrong R54 or native inputs")
     members = entries(original)
     del members[board["TURNIP"]]
-    members.update(files)
-    members[board["PUBLISH"]] = (0o644, b"NativeMetalV2 iOS27\n")
+    if plugin is None:
+        members.update(files)
+        members[board["PUBLISH"]] = (0o644, b"NativeMetalV2 iOS27\n")
+    else:
+        members.update(plugin)
+        members[PROBE] = files[PROBE]
     manifest = members[board["MANIFEST"]][1]
     check(manifest.count(board["BACKEND"]) == 1, "Unexpected base renderer")
     members[board["MANIFEST"]] = (0o644, manifest.replace(board["BACKEND"], b"NativeMetalV2"))
@@ -90,6 +114,8 @@ def image(args):
     boot = runpy.run_path(str(HERE / "repack-nx769j-boot-adt.py"))
     check(sha(args.source.read_bytes()) == R54, "Use the verified R54 boot image")
     files, ids = signed_inputs(args.build)
+    core = getattr(args, "core", None)
+    plugin = sheng_plugin(core, args.build, files) if core else None
     direct = b"NX769J NATIVEPRESENT frames=%u seq=%llu slot=%u" in files[PLUGIN][1]
     check(not direct or args.kernel, "Direct scanout needs the matching kernel")
     firmware = None
@@ -127,7 +153,7 @@ def image(args):
         prefix = board["PREFIX"]
         with PyFatFS(str(fat), read_only=True) as fs:
             original = {p: sha(fs.readbytes(p)) for p in fs.walk.files()}
-            addon = replace_addon(fs.readbytes(prefix+"gpuaddon"), files)
+            addon = replace_addon(fs.readbytes(prefix+"gpuaddon"), files, plugin)
             trust = replace_gpu_module(fs.readbytes(prefix+"trustcache"), ids)
             menu = fs.readbytes("/EFI/UniXNU/unixnu.toml")
             for token in (b" fb-gpu=1", b" dpu-scanout=2", b" vsync=60",
@@ -151,12 +177,15 @@ def image(args):
             after = {p: sha(fs.readbytes(p)) for p in fs.walk.files()}
         check(after == {**original, **{p: sha(data) for p, data in changes.items()}}, "FAT member mismatch")
         return bundle[:offset] + fat.read_bytes(), dict(control="R54", backend="NativeMetalV2",
-              changed_files=sorted(changes), members=after, cdhash=ids, kernel_sha256=kernel_digest)
+              changed_files=sorted(changes), members=after, cdhash=ids, kernel_sha256=kernel_digest,
+              native_packer_sha256=sha((core / "scripts/make-gpu-addon.py").read_bytes()) if core else None)
     return boot["repack"](args.source, args.output, args.avbtool, args.report, edit, firmware=firmware)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core", type=Path, default=os.environ.get("UNIXNU_ROOT"),
+                        help="UniXNU checkout for the native --publish --no-daemon addon")
     parser.add_argument("--watchdog-loader", type=Path, help="kernel-pinned FD with CPU1 reset reports")
     parser.add_argument("--kernel", type=Path, help="strictly linked 24A446 image and sibling JSON report")
     for flag in ("source", "build", "output", "avbtool", "report"):

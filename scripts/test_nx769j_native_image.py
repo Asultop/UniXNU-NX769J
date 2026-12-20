@@ -34,6 +34,16 @@ class NativeImage(unittest.TestCase):
         for key in base.keys() & native.keys():
             if key not in files and key not in (M["board"]["PUBLISH"], M["board"]["MANIFEST"]):
                 self.assertEqual(base[key], native[key], key)
+        if os.environ.get("NX769J_NATIVE_CORE"):
+            core = Path(os.environ["NX769J_NATIVE_CORE"])
+            plugin = M["sheng_plugin"](core, root, files)
+            actual = M["entries"](M["replace_addon"](addon, files, plugin))
+            native[M["board"]["PUBLISH"]] = (0o644, b"1\n")
+            self.assertEqual(actual, native)
+            changed = dict(files)
+            changed[M["PLUGIN"]] = (0o755, b"other")
+            with self.assertRaisesRegex(ValueError, "layout or signature"):
+                M["sheng_plugin"](core, root, changed)
         mixed = dict(files)
         mixed[M["PLUGIN"]] = base[M["PLUGIN"]]
         with self.assertRaisesRegex(ValueError, "Native addon validation"):

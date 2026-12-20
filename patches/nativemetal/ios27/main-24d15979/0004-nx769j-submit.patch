@@ -1,0 +1,365 @@
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -178,6 +178,32 @@
+ 
+ // SAFETY: `XnuAdrenoBackend` owns all mapped BO views exclusively (`&mut self`).
+ unsafe impl Send for XnuBo {}
++
++// NX769J method 19 still carries the original compact import list.
++// Use only the unused IB records for full owned handles. IB handles
++// themselves are already present and get added by the kernel.
++const NX_RENDER: u32 = 1 << 25;
++fn nx_pack_roots(sub: &mut NativeAdrenoAbiSubmit, roots: &mut Vec<u64>) -> bool {
++    let n = sub.buffer_count as usize;
++    if n == 0 || n >= sub.buffers.len() || roots.is_empty() || roots.contains(&0) {
++        return false;
++    }
++    roots.sort_unstable();
++    roots.dedup();
++    let spare = &mut sub.buffers[n..];
++    if roots.len() >= spare.len() * 3 { return false; }
++    spare[0].handle = 0x4e58_524d_0000_0000 | roots.len() as u64;
++    for (index, &handle) in roots.iter().enumerate() {
++        let word = index + 1;
++        let dst = &mut spare[word / 3];
++        match word % 3 {
++            0 => dst.handle = handle,
++            1 => dst.iova = handle,
++            _ => dst.bytes = handle,
++        }
++    }
++    true
++}
+ 
+ #[derive(Debug)]
+ struct PendingIbBo {
+@@ -713,6 +739,99 @@
+             submit_used_spans: Vec::new(),
+             submit_ib2_place_map: metal_plan::FxHashMap::default(),
+         })
++    }
++
++    // Resolve NX769J's Method 19 extensions under the registry lock, after
++    // IB upload. Method 21 and ordinary submissions keep the upstream wire.
++    pub fn nx_scope_prepared(
++        &self,
++        prep: &mut PreparedKernelSubmit,
++        segments: &[IbSubmitSegment<'_>],
++        leases: &[ScopedImportAccess],
++        nx_scanout: bool,
++        nx_render: Option<[Option<NmResourceToken>; 3]>,
++    ) {
++        if !prep.use_manifest || prep.manifest_flex_active || prep.kernel_has_seed ||
++           !prep.imports_all_valid || prep.nx_flags != 0 || prep.sub.buffer_count == 0 {
++            return;
++        }
++        let max_entries = NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES;
++        if prep.resolved_imports.len() > max_entries { return; }
++        let scoped_imports = Some(leases);
++        let resolved_imports = &mut prep.resolved_imports;
++        let sub = &mut prep.sub;
++        let ring_commit = prep.ring_commit;
++        let uploaded = &prep.uploaded;
++        let mut nx_flags = 0u32;
++        const NX_OWNED: u32 = 1 << 24;
++        if nx_scanout && self.params.flags & NX_OWNED != 0
++            && segments.len() == 1
++            && segments[0].ib2_words.is_empty() && segments[0].ib2_patches.is_empty()
++        {
++            let command = if let Some((start, _, _)) = ring_commit {
++                self.pm4_ring.as_ref().and_then(|ring| {
++                    (ring.as_generation == self.address_space_generation &&
++                     ring.iova.checked_add(start as u64) == Some(sub.buffers[0].iova))
++                        .then_some((ring.handle, ring.size_bytes as u64))
++                })
++            } else {
++                uploaded.first().map(|b| (b.0,b.4))
++            };
++            if let (Some(leases), Some((ib_handle,ib_bytes))) = (scoped_imports,command) {
++                let mut extra = Vec::new();
++                let ok = leases.len() < max_entries && leases.iter().all(|entry| {
++                    let Some(bo) = self.bos.get(&entry.token.id) else { return false };
++                    if bo.is_imported {
++                        return resolved_imports.iter().any(|r| r.0 == bo.handle);
++                    }
++                    if bo.size_bytes == 0 || bo.size_bytes & 4095 != 0 ||
++                       bo.size_bytes >> 12 > u64::from(access_flags::PAGE_COUNT_MASK) ||
++                       bo.handle == 0 || bo.handle == ib_handle {
++                        return false;
++                    }
++                    extra.push((bo.handle,(bo.size_bytes >> 12) as u32,entry.is_write,0u64));
++                    true
++                });
++                // Preserve full BO extents, including a shared upload arena.
++                if ok && extra.len() >= 2 && ib_handle != 0 && ib_handle == sub.buffers[0].handle
++                    && ib_bytes != 0 && ib_bytes & 4095 == 0
++                    && ib_bytes >> 12 <= u64::from(access_flags::PAGE_COUNT_MASK)
++                    && resolved_imports.len() == 2
++                    && resolved_imports.iter().any(|r| r.1 == 5425)
++                    && resolved_imports.iter().any(|r| r.1 == 2703 && r.2)
++                    && resolved_imports.len() + extra.len() < max_entries {
++                    resolved_imports.extend(extra);
++                    resolved_imports.push((ib_handle,(ib_bytes >> 12) as u32,false,0));
++                    nx_flags = NX_OWNED;
++                }
++            }
++        }
++        // Preserve the original submission on every uncertain
++        // dependency. Never truncate the set or touch a live IB.
++        if !nx_scanout && nx_flags == 0
++            && self.params.flags & NX_RENDER != 0 {
++            if let (Some(extra),Some(leases)) = (nx_render,scoped_imports) {
++                let mut roots = Vec::with_capacity(leases.len().min(384)+3);
++                let mut valid = true;
++                for token in leases.iter().map(|l| l.token).chain(extra.iter().flatten().copied()) {
++                    let Some(bo) = self.bos.get(&token.id) else { valid=false; break; };
++                    if bo.token != token || bo.as_generation != self.address_space_generation {
++                        valid=false; break;
++                    }
++                    if bo.is_imported {
++                        if !resolved_imports.iter().any(|r| r.0==bo.handle) {
++                            valid=false; break;
++                        }
++                    } else {
++                        roots.push(bo.handle);
++                    }
++                }
++                if valid && nx_pack_roots(sub,&mut roots) {
++                    nx_flags = NX_RENDER;
++                }
++            }
++        }
++        prep.nx_flags = nx_flags;
+     }
+ 
+     pub fn status_page_active(&self) -> bool {
+@@ -4121,6 +4240,7 @@
+             0
+         };
+         Ok(PreparedKernelSubmit {
++            nx_flags: 0,
+             sub,
+             resolved_imports,
+             imports_all_valid,
+@@ -4753,6 +4873,7 @@
+ 
+ /// Prepared kernel submission payload handed across the unlocked `IOKit` submit ioctl window.
+ pub struct PreparedKernelSubmit {
++    nx_flags: u32,
+     sub: NativeAdrenoAbiSubmit,
+     resolved_imports: Vec<(u64, u32, bool, u64)>,
+     imports_all_valid: bool,
+@@ -4890,7 +5011,7 @@
+         };
+         let mut mreq = NativeAdrenoAbiSubmitManifest {
+             base: prep.sub,
+-            manifest_flags: manifest_flags::HAS_MANIFEST
++            manifest_flags: manifest_flags::HAS_MANIFEST | prep.nx_flags
+                 | if complete { manifest_flags::COMPLETE } else { 0 }
+                 | if prep.kernel_has_seed { manifest_flags::HAS_CPU_TAGS } else { 0 }
+                 | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9,7 +9,7 @@
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::ffi::c_void;
+ use std::panic::{catch_unwind, AssertUnwindSafe};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
+ 
+ #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+@@ -1703,7 +1703,15 @@
+     }
+ }
+ 
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_batch_mark_nx_scanout(batch: *mut NmV2CommandBatch) {
++    if let Some(batch) = unsafe { batch.as_ref() } {
++        batch.nx_scanout.store(true, Ordering::Release);
++    }
++}
++
+ pub struct NmV2CommandBatch {
++    nx_scanout: AtomicBool,
+     owner_device_id: u64,
+     plan: FastMutex<CommandPlan>,
+ }
+@@ -5042,6 +5050,7 @@
+         let bid = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+         let plan = d.checkout_plan(bid);
+         let batch = Box::new(NmV2CommandBatch {
++            nx_scanout: AtomicBool::new(false),
+             owner_device_id: d.device_id,
+             plan: FastMutex::new(plan),
+         });
+@@ -10477,6 +10486,22 @@
+     })
+ }
+ 
++// The upstream snapshot can add ancestor leases without a new descriptor.
++// Check each descriptor against the actual pinned root set before packing.
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++fn nx_direct_commands(vecs: &metal_plan::PreparedVecs, leases: usize) -> bool {
++    if vecs.resources.is_empty() || leases == 0 { return false; }
++    let mut draw = false;
++    for op in &vecs.commands {
++        match op.opcode {
++            11 | 40 | 41 => draw = true, // direct dispatch, draw or indexed draw
++            0..=2 | 10 | 13 | 20..=26 | 30..=33 | 42..=51 | 54 | 55 => (),
++            _ => return false,
++        }
++    }
++    draw
++}
++
+ fn batch_commit_impl(
+     dev: *mut NmV2Device,
+     batch: *mut NmV2CommandBatch,
+@@ -10527,6 +10552,8 @@
+         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
++    let nx_scanout = b.nx_scanout.swap(false, Ordering::AcqRel)
++        && d.chip_id == native_metal_schema::ADRENO750_CHIP_ID && oq_scratch.is_none();
+         let mut prepared_vecs_opt = Some(d.checkout_prepared_vecs());
+         let mut plan_to_checkin: Option<CommandPlan> = None;
+         // Probe profiler env/trigger files strictly OUTSIDE `d.inner.lock()` so VFS `stat()`
+@@ -10860,7 +10887,7 @@
+             let mut lrz_reset = false;
+             let mut vsc_va = 0u64;
+             let mut vsc_bytes = 0u32;
+-            let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
++            let lrz_invals = if nx_scanout || g.pending_lrz_invalidations.is_empty() {
+                 Vec::new()
+             } else {
+                 core::mem::take(&mut g.pending_lrz_invalidations)
+@@ -10871,7 +10898,7 @@
+                 let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {
+                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+                 });
+-                if !lrz_disabled {
++                if !nx_scanout && !lrz_disabled {
+                     // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
+                     // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
+                     let has_depth_rp = opt_prepared.as_ref().map_or_else(
+@@ -10968,7 +10995,7 @@
+                 } else {
+                     !is_a750
+                 };
+-                if !vsc_disabled {
++                if !nx_scanout && !vsc_disabled {
+                     let has_rp = opt_prepared.as_ref().map_or_else(
+                         || taken_plan.pass_count() > 0,
+                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
+@@ -11705,13 +11732,18 @@
+         };
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let seg_res = &borrowed_pm4.0;
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++        let nx_direct = !nx_scanout && d.chip_id == native_metal_schema::ADRENO750_CHIP_ID
++            && nx_direct_commands(&recycled_vecs, frozen.leases.len());
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
++        let nx_direct = false;
+ 
+         // Return `wire_buf` right after emission; `recycled_vecs` & `scratch` are returned by
+         // `scratch_guard` once Phase 3a finishes (after `d.inner` drops) to reuse `pending_cache_prep`
+         // capacity and read `written_view_roots` with zero allocations.
+         #[cfg(not(any(test, feature = "host-mock")))]
+         d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+-        if used_unlocked {
++        if used_unlocked || nx_direct {
+             scratch_guard.recycled_vecs = Some(recycled_vecs);
+         } else {
+             d.checkin_prepared_vecs(recycled_vecs);
+@@ -12144,15 +12176,16 @@
+         // HashMap probes per submit down to 0..3 entries!
+         let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
+         scoped_imports.clear();
+-        if g.backend.has_imported_bos() && prepared_submit.leases().may_have_imported() {
++        let nx_scope = nx_scanout || nx_direct;
++        if nx_scope || (g.backend.has_imported_bos() && prepared_submit.leases().may_have_imported()) {
+             for (tok, access) in prepared_submit.leases().iter() {
+-                if fast_phase3 && (tok.id & VIEW_TOKEN_TAG) != 0
++                if !nx_scope && fast_phase3 && (tok.id & VIEW_TOKEN_TAG) != 0
+                     && (!has_imported_views || !g.imported_view_ids.contains(&tok.id))
+                 {
+                     continue;
+                 }
+                 let root_tok = g.root_bo_token(tok);
+-                if !g.backend.is_imported_id(root_tok.id) {
++                if !nx_scope && !g.backend.is_imported_id(root_tok.id) {
+                     continue;
+                 }
+                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+@@ -12425,7 +12458,7 @@
+                     if !pre_pin_leases {
+                         g.registry.pin_prepared_leases(prepared_submit.leases());
+                     }
+-                    let prep = match g.backend.prepare_submit_ib_segments_with_manifest(
++                    let mut prep = match g.backend.prepare_submit_ib_segments_with_manifest(
+                         &submit_segs,
+                         &scoped_imports,
+                         None,
+@@ -12440,6 +12473,61 @@
+                             return NM_V2_ERR_BACKEND;
+                         }
+                     };
++                    // Only the fixed nx_present compute kernel has a closed
++                    // binding set. Its explicit leases include shader and
++                    // private memory, descriptor/data arenas, LUT and layout.
++                    // No render, indirect, occlusion or profile storage.
++                    let owned = nx_scanout && has_compute && !has_render
++                        && seg_res.segment_count == 1 && seg_res.ib2_word_count == 0
++                        && lrz_scratch_va == 0 && vsc_bo_va == 0 && prof_ts_va == 0
++                        && prepared_submit.leases().iter()
++                            .any(|(_, access)| access & metal_plan::ACCESS_EXEC != 0);
++                    // Include every ancestor-expanded root. The implicit
++                    // arenas below are not normal Metal resources. Validate
++                    // their live identity against the exact emission VAs.
++                    let render = (|| -> Option<[Option<NmResourceToken>; 3]> {
++                        if !nx_direct || !(has_compute || has_render)
++                            || !prepared_submit.leases().iter().any(|(_, a)| a & metal_plan::ACCESS_EXEC != 0)
++                        { return None; }
++                        for desc in &scratch_guard.recycled_vecs.as_ref()?.resources {
++                            let root = g.root_bo_token(desc.token);
++                            if !scoped_imports.iter().any(|s| s.token == root) { return None; }
++                            let live = g.backend.bo_descriptor(root)?.gpu_addr;
++                            let view = desc.gpu_addr;
++                            if view.address_space_generation != as_gen || view.size_bytes == 0 ||
++                               view.va.checked_sub(live.va)?.checked_add(view.size_bytes)? > live.size_bytes {
++                                return None;
++                            }
++                        }
++                        if let Some((tok,va,size)) = oq_scratch {
++                            let root = g.root_bo_token(tok);
++                            let addr = g.backend.bo_descriptor(root)?.gpu_addr;
++                            if !scoped_imports.iter().any(|s| s.token == root && s.is_write)
++                                || va.checked_sub(addr.va)?.checked_add(u64::from(size))? > addr.size_bytes
++                            { return None; }
++                        }
++                        let mut extra = [None; 3];
++                        for (out, slot, va, size) in [
++                            (0, g.lrz_scratch_bo, lrz_scratch_va, lrz_scratch_bytes),
++                            (1, g.vsc_bo, vsc_bo_va, vsc_bo_bytes),
++                        ] {
++                            if va == 0 && size == 0 { continue; }
++                            let (generation, token, base, bytes) = slot?;
++                            let addr = g.backend.bo_descriptor(token)?.gpu_addr;
++                            if va == 0 || size == 0 || generation != as_gen || base != va ||
++                               bytes != size || addr.va != base || addr.size_bytes < u64::from(bytes)
++                            { return None; }
++                            extra[out] = Some(token);
++                        }
++                        if prof_ts_va != 0 || prof_ts_tok.is_some() {
++                            let tok = prof_ts_tok?;
++                            let addr = g.backend.bo_descriptor(tok)?.gpu_addr;
++                            if addr.va != prof_ts_va || addr.size_bytes < 16384 { return None; }
++                            extra[2] = Some(tok);
++                        }
++                        Some(extra)
++                    })();
++                    g.backend.nx_scope_prepared(&mut prep, &submit_segs, &scoped_imports, owned, render);
+                     drop(borrowed_pm4);
+                     drop(g);
+                     let outcome = backend_xnu_adreno::execute_prepared_submit_tunnel_raw(

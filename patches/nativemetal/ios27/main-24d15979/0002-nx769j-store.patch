@@ -1,0 +1,59 @@
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -581,6 +581,12 @@
+         return true;
+     }
+     if (att.load_action == NM_LOAD_ACTION_LOAD) return false;
++    // Allocation slack is not part of a linear attachment's render rectangle.
++    // Clear/DontCare do not load padding, so a block store would replace it with
++    // unrelated GMEM bytes. Reuse Mesa's exact-rectangle CP_BLIT in this case.
++    if (att.layout == NM_LAYOUT_LINEAR) {
++        return aligned_w > render_w || aligned_h > render_h;
++    }
+     return (aligned_w > render_w && att.width > render_w) ||
+            (aligned_h > render_h && att.height > render_h);
+ }
+@@ -3044,6 +3050,13 @@
+             (store_act == NM_STORE_ACTION_STORE ||
+              store_act == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+         if (!stores_att || load_act == NM_LOAD_ACTION_LOAD) return false;
++        // A full CLEAR overwrites every pixel of an interior aligned bin.
++        // Edge bins retain their padding preloads. Keep the existing rules
++        // for clipped resolves and packed or separate depth/stencil aspects.
++        if (!clip && load_act == NM_LOAD_ACTION_CLEAR && x2 < rp.render_width && y2 < rp.render_height &&
++            plan.bin_w % NM_A740_GMEM_ALIGN_W == 0 && plan.bin_h % NM_A740_GMEM_ALIGN_H == 0 &&
++            att.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8 && att.pixel_format != NM_FMT_STENCIL8 &&
++            !(att.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL)) return false;
+         const bool x_spills = (plan.resolve_w_aligned > rp.render_width) && (att.width > rp.render_width);
+         const bool y_spills = (plan.resolve_h_aligned > rp.render_height) && (att.height > rp.render_height);
+         return x_spills || y_spills;
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -11135,10 +11135,25 @@
+         rp_msaa.colors[0].size_bytes = 1216ULL * 4ULL * 150ULL;
+         assert(nm_a740_plan_gmem_tiles(&rp_msaa, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+ 
+-        // 300x152 padded to the 16x4 grid keeps the fast BLIT_EVENT_STORE.
++        // Extra row capacity does not authorize overwriting horizontal padding.
+         const auto rp_padded = make_1x_rp(300u, 152u, 1216u, 1216ULL * 152ULL, NM_LOAD_ACTION_CLEAR);
+         const auto cp = emit_pass(rp_padded);
+-        assert(cp.gmem && cp.cp_blits == 0u && cp.fast_stores == cp.tiles);
++        assert(cp.gmem && cp.cp_blits == cp.tiles && cp.fast_stores == 0u);
++    }
++
++    // NX769J run 15. A 63x47 IOSurface has stride 320 and allocation 16384.
++    // All 64x48 fast-store blocks fit, but 111 words lie outside the visible
++    // rectangle. Clear/DontCare must preserve those words with exact stores.
++    for (uint16_t load : {NM_LOAD_ACTION_CLEAR, NM_LOAD_ACTION_DONT_CARE}) {
++        const auto rp = make_1x_rp(63u, 47u, 320u, 16384u, load);
++        const auto c = emit_pass(rp);
++        assert(c.gmem && c.tiles == 1u && c.cp_blits == 1u && c.fast_stores == 0u);
++        assert(c.dest_br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 62u, .y = 46u).value));
++    }
++    {
++        const auto rp = make_1x_rp(64u, 48u, 320u, 16384u, NM_LOAD_ACTION_CLEAR);
++        const auto c = emit_pass(rp);
++        assert(c.gmem && c.fast_stores == c.tiles && c.cp_blits == 0u);
+     }
+ 
+     // 2. Cleared 31x29 render area inside a 64x64 attachment (linear and UBWC4): the 32x32

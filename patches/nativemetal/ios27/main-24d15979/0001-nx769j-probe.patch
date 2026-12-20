@@ -1,0 +1,430 @@
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -15,8 +15,17 @@
+ 
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#import <IOSurface/IOSurfaceRef.h>
++#include <sys/sysctl.h>
+ 
+ #include <mach/mach_time.h>
++
++#include <fcntl.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <signal.h>
++#include <time.h>
++#include <unistd.h>
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -31,7 +40,40 @@
+ #include <utility>
+ #include <vector>
+ 
++@protocol NXNMApplicationService <NSObject>
+++ (id)sharedService;
++- (void)openApplication:(NSString *)identifier options:(NSDictionary *)options
++            clientPort:(mach_port_t)port withResult:(void (^)(NSError *))result;
++- (mach_port_t)createClientPort;
++- (void)cleanupClientPort:(mach_port_t)port;
++- (int)pidForApplication:(NSString *)identifier;
++@end
++
+ namespace {
++
++static uint64_t nxMonotonicUs() {
++    struct timespec now = {};
++    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
++    return uint64_t(now.tv_sec) * 1000000ULL + uint64_t(now.tv_nsec) / 1000ULL;
++}
++
++static bool nxProcessAlive(int pid) {
++    if (pid <= 0) return false;
++    if (!kill(pid, 0)) return true;
++    return errno == EPERM;
++}
++
++static NSString *nxFrontmostApplication(void *service) {
++    using Frontmost = CFStringRef (*)(void);
++    Frontmost frontmost = service ? (Frontmost)dlsym(service, "SBSCopyFrontmostApplicationDisplayIdentifier") : nullptr;
++    CFStringRef front = frontmost ? frontmost() : nullptr;
++    char name[256] = {};
++    NSString *result = nil;
++    if (front && CFStringGetCString(front, name, sizeof(name), kCFStringEncodingUTF8))
++        result = [NSString stringWithUTF8String:name];
++    if (front) CFRelease(front);
++    return result;
++}
+ 
+ // ============================================================================
+ // Shaders
+@@ -40,6 +82,11 @@
+ const char *kShaderSource = R"MSL(
+ #include <metal_stdlib>
+ using namespace metal;
++
++// Reuse the NX769J mtltest fill kernel over 4096 words.
++kernel void nx_fill(device uint *words [[buffer(0)]], uint i [[thread_position_in_grid]]) {
++    words[i] = i * 3u + 0x1000u;
++}
+ 
+ struct FsTri { float4 pos [[position]]; };
+ 
+@@ -349,16 +396,319 @@
+     return p;
+ }
+ 
++
++static void nxStage(const char *message) {
++    char line[400];
++    int n = snprintf(line, sizeof(line), "NXNM %s\n", message);
++    if (n > 0) (void)write(STDERR_FILENO, line, std::min((size_t)n, sizeof(line) - 1));
++}
++
++// The launchd job may restart. Claim this RAM boot once, before allocating any GPU resources.
++static int nxClaimBoot() {
++    char session[64] = {};
++    size_t length = sizeof(session) - 1;
++    if (sysctlbyname("kern.bootsessionuuid", session, &length, nullptr, 0) ||
++        strlen(session) != 36 || strspn(session, "0123456789abcdefABCDEF-") != 36)
++        return -1;
++    char path[96];
++    snprintf(path, sizeof(path), "/private/var/tmp/nx769j-nmgpubench-%s", session);
++    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
++    if (fd < 0) return errno == EEXIST ? 0 : -1;
++    close(fd);
++    return 1;
++}
++
++// XNU 12377 bsd/sys/kern_memorystatus.h. Preserve fatal enforcement for both limits.
++static bool nxMemlimit() {
++    struct Properties {
++        int32_t active;
++        uint32_t activeAttr;
++        int32_t inactive;
++        uint32_t inactiveAttr;
++    };
++    static_assert(sizeof(Properties) == 16);
++    constexpr uint32_t setLimits = 7, getLimits = 8, fatal = 1;
++    constexpr int32_t budget = 256;
++    using Control = int (*)(uint32_t, int32_t, uint32_t, void *, size_t);
++    auto control = (Control)dlsym(RTLD_DEFAULT, "memorystatus_control");
++    if (!control) return false;
++    Properties before{}, after{}, wanted{budget, fatal, budget, fatal};
++    if (control(getLimits, getpid(), 0, &before, sizeof(before))) return false;
++    errno = 0;
++    int rc = control(setLimits, getpid(), 0, &wanted, sizeof(wanted));
++    int savedErrno = errno;
++    int readback = control(getLimits, getpid(), 0, &after, sizeof(after));
++    char line[180];
++    snprintf(line, sizeof(line), "stage=memory-limit before=%d/%d set=%d errno=%d after=%d/%d get=%d",
++             before.active, before.inactive, rc, savedErrno, after.active, after.inactive, readback);
++    nxStage(line);
++    return !rc && !readback && after.active == budget && after.inactive == budget &&
++           (after.activeAttr & fatal) && (after.inactiveAttr & fatal);
++}
++
++static void nxClear(id<MTLDevice> dev) {
++    MTLTextureDescriptor *td = [MTLTextureDescriptor
++        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
++    td.storageMode = MTLStorageModeShared;
++    td.usage = MTLTextureUsageRenderTarget;
++    id<MTLTexture> texture = [dev newTextureWithDescriptor:td];
++    id<MTLCommandQueue> queue = [dev newCommandQueue];
++    if (!texture || !queue) fail("NXNM clear resources");
++    uint8_t poison[16*16*4];
++    memset(poison, 0xa5, sizeof(poison));
++    [texture replaceRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0 withBytes:poison bytesPerRow:64];
++    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++    pass.colorAttachments[0].texture = texture;
++    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
++    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.25,0.5,0.75,1.0);
++    id<MTLCommandBuffer> command = [queue commandBuffer];
++    id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
++    if (!encoder) fail("NXNM clear encoder");
++    [encoder endEncoding];
++    nxStage("stage=clear-submit");
++    [command commit];
++    [command waitUntilCompleted];
++    if (command.status != MTLCommandBufferStatusCompleted) fail("NXNM clear completion", command.error);
++    uint8_t pixels[16*16*4];
++    memset(pixels, 0xa5, sizeof(pixels));
++    [texture getBytes:pixels bytesPerRow:64 fromRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0];
++    unsigned wrong=0;
++    for (unsigned i=0;i<256;++i) {
++        const uint8_t *p=pixels+4*i;
++        wrong += !(p[0]>=63 && p[0]<=65 && p[1]>=127 && p[1]<=129 &&
++                   p[2]>=190 && p[2]<=192 && p[3]==255);
++    }
++    fprintf(stderr,"NXNM first=%u,%u,%u,%u\n",pixels[0],pixels[1],pixels[2],pixels[3]);
++    char result[96];
++    snprintf(result,sizeof(result),"result=%s pixels=256 wrong=%u",wrong?"FAIL":"PASS",wrong);
++    nxStage(result);
++    if (wrong) fail("NXNM GPU clear readback");
++}
++
++
++// Optional unattended launch through the system application service.
++// This runs after all original GPU tests and leaves the app process unchanged.
++static void nxOpenSettings() {
++    const char *enabled=getenv("NXNM_OPEN_SETTINGS");
++    if ((!enabled || strcmp(enabled,"1")) &&
++        access("/System/Library/Extensions/NativeAdrenoMetal.ui-test",R_OK)) return;
++    while ([NSProcessInfo processInfo].systemUptime < 240.0) usleep(100000);
++    const uint64_t begin=nxMonotonicUs();
++    void *service=dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW|RTLD_LOCAL);
++    using Launch = int (*)(CFStringRef, Boolean);
++    Launch launch=service ? (Launch)dlsym(service,"SBSLaunchApplicationWithIdentifier") : nullptr;
++    if (!launch) {
++        nxStage("ui-launch=UNAVAILABLE app=com.apple.Preferences");
++        return;
++    }
++    using LaunchOptions = int (*)(CFStringRef, CFDictionaryRef, Boolean);
++    LaunchOptions launchOptions=(LaunchOptions)dlsym(service,"SBSLaunchApplicationWithIdentifierAndLaunchOptions");
++    const CFStringRef *unlock=(const CFStringRef *)dlsym(service,"SBSApplicationLaunchOptionUnlockDeviceKey");
++    NSDictionary *options=(unlock && *unlock) ? @{(__bridge NSString *)*unlock:@YES} : @{};
++    int status=launchOptions ? launchOptions(CFSTR("com.apple.Preferences"),(__bridge CFDictionaryRef)options,false) :
++        launch(CFSTR("com.apple.Preferences"),false);
++    const uint64_t sbsReturn=nxMonotonicUs();
++    char message[160];
++    snprintf(message,sizeof(message),"ui-launch=%d app=com.apple.Preferences",status);
++    nxStage(message);
++    fprintf(stderr,"NXNM ui-stage=sbs-return status=%d elapsed_us=%llu\n",status,
++        (unsigned long long)(sbsReturn-begin));
++    using Describe = CFStringRef (*)(int);
++    Describe describe=(Describe)dlsym(service,"SBSApplicationLaunchingErrorString");
++    if (status && describe) {
++        CFStringRef reason=describe(status);
++        char detail[384]={};
++        if (reason && CFStringGetCString(reason,detail,sizeof(detail),kCFStringEncodingUTF8))
++            fprintf(stderr,"NXNM ui-launch-error=%s\n",detail);
++    }
++
++    // FBSSystemService supplies the process identity and a callback when the
++    // SpringBoard launch API returns an error. A successful SBS launch is
++    // followed by a bounded PID poll instead of a duplicate open request.
++    void *fbs=dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",RTLD_NOW|RTLD_LOCAL);
++    Class type=fbs ? NSClassFromString(@"FBSSystemService") : Nil;
++    id<NXNMApplicationService> manager=type ? [(id<NXNMApplicationService>)type sharedService] : nil;
++    int pid=0;
++    if (manager) {
++        if (status && [manager respondsToSelector:@selector(openApplication:options:clientPort:withResult:)]) {
++            __block BOOL finished=NO;
++            __block NSError *failure=nil;
++            const CFStringRef *fbsUnlock=(const CFStringRef *)dlsym(fbs,"FBSOpenApplicationOptionKeyUnlockDevice");
++            NSDictionary *fbsOptions=(fbsUnlock && *fbsUnlock) ? @{(__bridge NSString *)*fbsUnlock:@YES} : @{};
++            mach_port_t port=[manager createClientPort];
++            const uint64_t fbsStart=nxMonotonicUs();
++            fprintf(stderr,"NXNM ui-stage=fbs-request elapsed_us=%llu\n",
++                (unsigned long long)(fbsStart-begin));
++            [manager openApplication:@"com.apple.Preferences" options:fbsOptions clientPort:port withResult:^(NSError *error) {
++                failure=error;
++                finished=YES;
++            }];
++            NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:15];
++            while (!finished && deadline.timeIntervalSinceNow>0)
++                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
++            [manager cleanupClientPort:port];
++            pid=[manager respondsToSelector:@selector(pidForApplication:)] ?
++                [manager pidForApplication:@"com.apple.Preferences"] : 0;
++            NSString *detail=[[failure description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
++            fprintf(stderr,"NXNM ui-stage=fbs-callback completed=%d pid=%d elapsed_us=%llu error=%s\n",
++                finished,pid,(unsigned long long)(nxMonotonicUs()-begin),detail.UTF8String ?: "none");
++        } else if (!status && [manager respondsToSelector:@selector(pidForApplication:)]) {
++            NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:10];
++            while (!pid && deadline.timeIntervalSinceNow>0) {
++                pid=[manager pidForApplication:@"com.apple.Preferences"];
++                if (!pid) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
++            }
++            fprintf(stderr,"NXNM ui-stage=fbs-pid status=%d pid=%d elapsed_us=%llu\n",
++                status,pid,(unsigned long long)(nxMonotonicUs()-begin));
++        }
++    } else nxStage("ui-fbs=UNAVAILABLE");
++
++    // A white Settings frame that disappears is a process-liveness failure.
++    // Record identity and frontmost changes without injecting input or
++    // changing process state. Monitoring stays bounded to 30 seconds.
++    int previousPid=-1, previousAlive=-1;
++    char previousFront[256]={};
++    for (int second=0; second<30; ++second) {
++        if (manager && [manager respondsToSelector:@selector(pidForApplication:)])
++            pid=[manager pidForApplication:@"com.apple.Preferences"];
++        const int alive=nxProcessAlive(pid) ? 1 : 0;
++        NSString *front=nxFrontmostApplication(service);
++        const char *frontName=front.UTF8String ?: "none";
++        if (second==0 || second==5 || second==15 || second==29 ||
++            pid!=previousPid || alive!=previousAlive || strcmp(frontName,previousFront)) {
++            fprintf(stderr,"NXNM ui-monitor second=%d pid=%d alive=%d frontmost=%s elapsed_us=%llu\n",
++                second,pid,alive,frontName,(unsigned long long)(nxMonotonicUs()-begin));
++            previousPid=pid;
++            previousAlive=alive;
++            snprintf(previousFront,sizeof(previousFront),"%s",frontName);
++        }
++        sleep(1);
++    }
++    sleep(20);
++}
++
++// Reuse mtlshare.m's IOSurface import and padded-row checks at a bounded size.
++static void nxSurface(Ctx &c) {
++    constexpr size_t width=63,height=47,stride=320,allocation=16384;
++    constexpr uint32_t poison=0xa5a5a5a5u,expected=0xff4080bfu;
++    NSDictionary *properties=@{(__bridge NSString *)kIOSurfaceWidth:@(width),
++        (__bridge NSString *)kIOSurfaceHeight:@(height),
++        (__bridge NSString *)kIOSurfaceBytesPerElement:@4,
++        (__bridge NSString *)kIOSurfaceBytesPerRow:@(stride),
++        (__bridge NSString *)kIOSurfaceAllocSize:@(allocation),
++        (__bridge NSString *)kIOSurfacePixelFormat:@(0x42475241u)};
++    IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)properties);
++    if (!surface || IOSurfaceLock(surface,0,nullptr)) fail("NXNM surface create/lock");
++    auto *base=(uint32_t *)IOSurfaceGetBaseAddress(surface);
++    if (!base || IOSurfaceGetAllocSize(surface)!=allocation || IOSurfaceGetBytesPerRow(surface)!=stride)
++        fail("NXNM surface geometry");
++    std::fill(base,base+allocation/4,poison);
++    if (IOSurfaceUnlock(surface,0,nullptr)) fail("NXNM surface initialize");
++    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++        width:width height:height mipmapped:NO];
++    desc.storageMode=MTLStorageModeShared;
++    desc.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
++    id<MTLTexture> target=[c.dev newTextureWithDescriptor:desc iosurface:surface plane:0];
++    if (!target) fail("NXNM surface import");
++    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
++    pass.colorAttachments[0].texture=target;
++    pass.colorAttachments[0].loadAction=MTLLoadActionClear;
++    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
++    pass.colorAttachments[0].clearColor=MTLClearColorMake(0.25,0.5,0.75,1);
++    id<MTLCommandBuffer> command=[c.q commandBuffer];
++    id<MTLRenderCommandEncoder> render=[command renderCommandEncoderWithDescriptor:pass];
++    if (!render) fail("NXNM surface render encoder");
++    [render endEncoding];[command commit];[command waitUntilCompleted];
++    if (command.status!=MTLCommandBufferStatusCompleted) fail("NXNM surface render",command.error);
++    unsigned wrong=0,padding=0;
++    if (IOSurfaceLock(surface,kIOSurfaceLockReadOnly,nullptr)) fail("NXNM surface read lock");
++    base=(uint32_t *)IOSurfaceGetBaseAddress(surface);
++    for(size_t y=0;y<height;++y) {
++        for(size_t x=0;x<width;++x) wrong+=base[y*stride/4+x]!=expected;
++        for(size_t x=width;x<stride/4;++x) padding+=base[y*stride/4+x]!=poison;
++    }
++    for(size_t x=stride*height/4;x<allocation/4;++x) padding+=base[x]!=poison;
++    if (IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,nullptr)) fail("NXNM surface read unlock");
++    IOSurfaceRef looked=IOSurfaceLookup(IOSurfaceGetID(surface));
++    id<MTLTexture> shared=looked ? [c.dev newTextureWithDescriptor:desc iosurface:looked plane:0] : nil;
++    id<MTLTexture> copy=[c.dev newTextureWithDescriptor:desc];
++    if (!looked || !shared || !copy) fail("NXNM surface lookup/import");
++    command=[c.q commandBuffer];
++    id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
++    if (!blit) fail("NXNM surface blit encoder");
++    [blit copyFromTexture:shared sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
++        sourceSize:MTLSizeMake(width,height,1) toTexture:copy destinationSlice:0 destinationLevel:0
++        destinationOrigin:MTLOriginMake(0,0,0)];
++    [blit endEncoding];[command commit];[command waitUntilCompleted];
++    if(command.status!=MTLCommandBufferStatusCompleted) fail("NXNM surface blit",command.error);
++    std::vector<uint32_t> pixels(width*height,poison);
++    [copy getBytes:pixels.data() bytesPerRow:width*4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
++    unsigned blitWrong=0;
++    for(uint32_t pixel:pixels) blitWrong+=pixel!=expected;
++    char message[160];
++    snprintf(message,sizeof(message),"surface=%s pixels=2961 shared_wrong=%u blit_wrong=%u padding=%u",
++        (wrong||blitWrong||padding)?"FAIL":"PASS",wrong,blitWrong,padding);
++    nxStage(message);
++    CFRelease(looked);CFRelease(surface);
++    if (wrong||blitWrong||padding) fail("NXNM IOSurface shared/blit readback");
++}
++
++static void nxCompute(Ctx &c) {
++    constexpr size_t count=4096, guard=64, total=count+2*guard;
++    constexpr uint32_t poison=0xa5a5a5a5u;
++    NSError *error=nil;
++    id<MTLFunction> function=[c.lib newFunctionWithName:@"nx_fill"];
++    id<MTLComputePipelineState> pipeline=function ?
++        [c.dev newComputePipelineStateWithFunction:function error:&error] : nil;
++    if (!pipeline) fail("NXNM compute pipeline",error);
++    id<MTLBuffer> buffer=[c.dev newBufferWithLength:total*sizeof(uint32_t)
++                                         options:MTLResourceStorageModeShared];
++    if (!buffer || !buffer.contents) fail("NXNM compute allocation");
++    uint32_t *mapped=(uint32_t *)buffer.contents;
++    std::fill(mapped,mapped+total,poison);
++    id<MTLCommandBuffer> command=[c.q commandBuffer];
++    id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
++    if (!encoder) fail("NXNM compute encoder");
++    [encoder setComputePipelineState:pipeline];
++    [encoder setBuffer:buffer offset:guard*sizeof(uint32_t) atIndex:0];
++    [encoder dispatchThreadgroups:MTLSizeMake(64,1,1)
++            threadsPerThreadgroup:MTLSizeMake(64,1,1)];
++    [encoder endEncoding];
++    nxStage("stage=compute-submit");
++    [command commit];
++    [command waitUntilCompleted];
++    if (command.status!=MTLCommandBufferStatusCompleted)
++        fail("NXNM compute completion",command.error);
++    const uint32_t *words=(const uint32_t *)buffer.contents;
++    unsigned wrong=0, damaged=0;
++    for (size_t i=0;i<count;++i) wrong+=words[guard+i]!=(uint32_t)i*3u+0x1000u;
++    for (size_t i=0;i<guard;++i)
++        damaged+=words[i]!=poison || words[guard+count+i]!=poison;
++    char line[128];
++    snprintf(line,sizeof(line),"compute=%s words=4096 wrong=%u guards=%u",
++             (wrong || damaged)?"FAIL":"PASS",wrong,damaged);
++    nxStage(line);
++    if (wrong || damaged) fail("NXNM compute readback");
++}
++
+ void initContext(Ctx &c) {
++    nxStage("stage=system-discovery");
+     c.dev = MTLCreateSystemDefaultDevice();
++    nxStage(c.dev ? "stage=system-discovery result=PASS" : "stage=system-discovery result=FAIL");
+     if (!c.dev) fail("MTLCreateSystemDefaultDevice returned nil");
++    nxStage("stage=device-ready");
++    if (![c.dev.name containsString:@"Adreno 750"]) fail("unexpected Metal device");
++    nxClear(c.dev);
+     c.q = [c.dev newCommandQueue];
+     if (!c.q) fail("newCommandQueue returned nil");
+     MTLCompileOptions *opt = [MTLCompileOptions new];
+     opt.mathMode = MTLMathModeSafe;  // IEEE behaviour so CPU references stay exact
+     NSError *err = nil;
++    nxStage("stage=shader-compile");
+     c.lib = [c.dev newLibraryWithSource:@(kShaderSource) options:opt error:&err];
+     if (!c.lib) fail("shader compile", err);
++    nxCompute(c);
+     const MTLPixelFormat bgra = MTLPixelFormatBGRA8Unorm;
+     c.pBlend = makePipeline(c, "fs_tri_vs", "const_fs", bgra, BlendMode::HalfSrcAlpha);
+     c.pBlendDepth = makePipeline(c, "fs_tri_vs", "const_fs", bgra, BlendMode::HalfSrcAlpha,
+@@ -1349,6 +1699,27 @@
+ }  // namespace
+ 
+ int main(int argc, char **argv) {
++    /* Keep the benchmark report on the serial console when launchd's job has no stdio paths. */
++    int console_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++    if (console_fd >= 0) {
++        dup2(console_fd, STDOUT_FILENO);
++        dup2(console_fd, STDERR_FILENO);
++        if (console_fd > STDERR_FILENO) close(console_fd);
++    }
++    const int claim = nxClaimBoot();
++    if (claim == 0) {
++        nxStage("stage=already-run");
++        return 0;
++    }
++    if (claim < 0) {
++        nxStage("stage=boot-claim result=FAIL");
++        return 3;
++    }
++    nxStage("stage=entry");
++    if (!nxMemlimit()) {
++        nxStage("stage=memory-limit result=FAIL");
++        return 3;
++    }
+     @autoreleasepool {
+         initClock();
+         Config cfg;
+@@ -1466,6 +1837,8 @@
+             fprintf(stderr, "\nJSON written to %s\n", cfg.jsonPath.c_str());
+         }
+         fprintf(stderr, "\noverall: %s\n", allPass ? "PASS" : "FAIL");
++        fflush(stdout);
++        if (allPass) { nxSurface(ctx); nxOpenSettings(); }
+         return allPass ? 0 : 1;
+     }
+ }

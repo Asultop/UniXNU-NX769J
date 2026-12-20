@@ -13,7 +13,7 @@ RELATIVE = Path('cpp/pm4-a740/src/gmem_a740.cpp')
 class ExactStore(unittest.TestCase):
     def test_padding_capacity_does_not_authorize_clear_overwrite(self):
         source = Path(os.environ.get('NX769J_NATIVEMETAL_SOURCE', ROOT /
-            '.cache/nativemetal-review/NativeMetal-aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9'))
+            '.cache/nativemetal-review/NativeMetal-24d15979cf470f90b312c2c5db42f41a80638e0b'))
         if not (source / RELATIVE).is_file():
             self.skipTest('provide pinned NativeMetal source')
         compiler = shutil.which('clang++') or shutil.which('c++') or shutil.which('g++')
@@ -25,7 +25,7 @@ class ExactStore(unittest.TestCase):
             path = work / RELATIVE
             path.parent.mkdir(parents=True)
             shutil.copyfile(source / RELATIVE, path)
-            patch = ROOT / 'patches/nativemetal/ios27/0012-ios27-exact-linear-store.patch'
+            patch = ROOT / 'patches/nativemetal/ios27/main-24d15979/0002-nx769j-store.patch'
             if patch.exists():
                 subprocess.run(['git', '-c', 'core.autocrlf=false', 'apply', '--include=' + RELATIVE.as_posix(), str(patch)],
                                cwd=work, check=True)

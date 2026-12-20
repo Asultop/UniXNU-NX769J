@@ -1,9 +1,9 @@
 {
   "nativemetal": {
     "repository": "https://github.com/UniXNU/NativeMetal.git",
-    "commit": "aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9",
+    "commit": "24d15979cf470f90b312c2c5db42f41a80638e0b",
     "patches": "patches/nativemetal/ios27",
-    "note": "NativeMetal V2 source pin for the iOS 27 Adreno 750 experiment. Patches adapt the ObjC++ plugin and nm-gpubench probe to the arm64e iOS 27 runtime."
+    "note": "NativeMetal V2 upstream main after PR 88. Retain the NX769J Method 19 manifest, inline surface retirement and GPU scanout worker on iOS 27."
   },
   "mesa": {
     "repository": "https://gitlab.freedesktop.org/mesa/mesa.git",

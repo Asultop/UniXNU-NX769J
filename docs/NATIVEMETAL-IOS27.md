@@ -1,6 +1,73 @@
 # NativeMetal V2 on iOS 27 (24A446)
 
-## R54-based NativeMetal branch
+## Current baseline
+
+R79 through R81 use [NativeMetal main after PR 88](https://github.com/UniXNU/NativeMetal/commit/24d15979cf470f90b312c2c5db42f41a80638e0b).
+Only the six patches under `main-24d15979/` listed in `series` apply.
+The older patches remain historical fixtures. Rebuild Rust, PM4, AIR,
+the frontend and the probe together. AIR C ABI 6 and cache version 12
+replace ABI 5 and cache version 11. Do not reuse an R78 Rust archive.
+
+The native device factory and IOKit transport come from upstream. As in
+[sheng](https://github.com/UniXNU/UniXNU-sheng/blob/4c68819/scripts/pack27-gpu.sh),
+the iOS bundle publishes NativeAdrenoMetalDevice. Pass `--core UNIXNU` to
+the image builder or set `UNIXNU_ROOT`. The builder runs the core
+`scripts/make-gpu-addon.py --publish --no-daemon` with the signed plugin
+directory and verifies the extracted files before preserving the board's
+other payload members. The R79 reference used UniXNU `c0748a38` for this
+step. The standalone archive path remains available without either option.
+
+The iOS 27 D94AP driver accepts the compact Method 19 manifest.
+NX769J includes the validated owned handles during the locked preparation
+step. Upstream releases the device lock around IOKit submission and
+finishes the prepared job afterward. Do not add the compact extension
+to a Method 21 or CPU-tagged request. Keep the client list, linear
+RGhA conversion, leased BGRA pages and paired Magic9 display timing.
+The R78 surface writer policy excludes conversion and surface writes from
+command buffer coalescing. Entry points without a hardware implementation
+can return nil. SDK selector counts alone cannot prove API compatibility.
+
+### R81 hardware checkpoint
+
+The R79 lock and home wallpaper had dark blocks. R80 restored the
+render list by verifying descriptor roots against the actual leases.
+Using linear color textures for Mercury alone changed the blocks into
+streaks. R81 also keeps its private texture mappings accessible, skips
+owned texture pool reuse, disables command buffer coalescing and requests
+conservative clear, synchronization, VSC, compute tile and disk cache
+policies for MercuryPosterExtension only. The combined change does not
+identify which individual setting caused the artifact.
+
+The R81 boot_a readback was
+`6a8f5a7889f8d98b1f000e9b155b6bcf1483d19ac4b026e96ceccd99357c72be`.
+Only the addon and trust members changed from the R78 boot payload.
+The SDK audit matched 503 of 603 selectors in 25 protocols. The driver
+still reports MTLBinaryArchive as unsupported.
+
+Four lock screen previews showed a smooth gradient. All differed from
+R78 copy 77 in the upper reference strip. The raw mean absolute channel
+difference across the fixed comparison rectangle was 0.604 on a 0 to
+255 scale, versus 71.186 for R80. This is an unregistered comparison.
+Preview 7 crossed a CDC reconnect and was incomplete.
+
+| Three paired runs | 360 ms | 400 ms |
+| --- | ---: | ---: |
+| Confirmed movement intervals | 257 | 299 |
+| Missed refresh periods | 16 | 13 |
+| Display counter FPS | 56.794 | 57.816 |
+| Elapsed time FPS | 56.825 | 57.851 |
+| Median touch to first confirmed swap in ms | 101.303 | 103.614 |
+| Mean GPU conversion in ms | 0.789 | 0.780 |
+
+The user confirmed normal lock screen, home screen and Control Center.
+All 36 gestures completed with no excluded groups. Across both speeds,
+556 intervals over 9.691190 seconds gave 57.372 FPS, up from 44.942 on
+R78. Median time from contact to the first confirmed swap was 102.79 ms.
+The wider touch windows in the archived log cover 2459 frames over
+55.419319 seconds, including gaps between motions. They averaged
+44.371 FPS. These measurements do not establish a sustained 60 FPS.
+
+## Historical R54-based NativeMetal branch
 
 Start from the local tag `nx769j-r54-stable` (d46e568). The reference boot
 SHA-256 is `d535f9c9200e9421fd54bdd55c0c0adfc4221ee3b1a3489ad3d72498c2d50b6b`.
@@ -424,7 +491,7 @@ arrived about 33 ms apart.
 
 | Input | Revision |
 | --- | --- |
-| NativeMetal V2 | UniXNU/NativeMetal `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9` |
+| NativeMetal V2 | UniXNU/NativeMetal `24d15979cf470f90b312c2c5db42f41a80638e0b` |
 | Mesa compiler | `85fda3b36405bcaea8bffc64aa4f2651dc90770d` |
 | Target | arm64e, iphoneos, deployment target 26.5 |
 | Kernel fixture | D94AP 24A446, XNU 12377.121.6, arm64e |

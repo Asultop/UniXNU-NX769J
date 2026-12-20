@@ -49,7 +49,7 @@ class TestPinsAndPatchSeries(unittest.TestCase):
 
     def test_pins_match_device_experiment(self):
         pins = json.loads(PINS.read_text(encoding="utf-8"))
-        self.assertEqual(pins["nativemetal"]["commit"], "aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9")
+        self.assertEqual(pins["nativemetal"]["commit"], "24d15979cf470f90b312c2c5db42f41a80638e0b")
         self.assertEqual(pins["mesa"]["commit"], "85fda3b36405bcaea8bffc64aa4f2651dc90770d")
         self.assertEqual(pins["target"], {
             "platform": "iphoneos", "architecture": "arm64e",
@@ -60,7 +60,7 @@ class TestPinsAndPatchSeries(unittest.TestCase):
         self.assertEqual(len(pins["mesa_archives"]), 9)
 
     def test_complete_ordered_series_applies_to_pristine_source(self):
-        pin = "aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9"
+        pin = "24d15979cf470f90b312c2c5db42f41a80638e0b"
         source = Path(os.environ.get("NX769J_NATIVEMETAL_SOURCE",
                                     DEVICE / ".cache/nativemetal-review" / f"NativeMetal-{pin}"))
         if not source.is_dir() or not shutil.which("git"):
@@ -102,6 +102,22 @@ class TestPinsAndPatchSeries(unittest.TestCase):
             self.assertTrue('strcmp(name, "@ios-apps") != 0' in plugin, "Missing opt-in application selector")
             self.assertIn('strstr(path + length, ".app/")', plugin)
             self.assertIn("WebContentExtension.appex", plugin)
+            for method in ("nx_sync_writer(", "nx_drain_writer(", "nx_native_present::start",
+                           "functionHandleWithName:(NSString *)name stage:", "nx_binary_cache_key(",
+                           "nm_air_cache_prewarm(", "nm_v2_batch_mark_nx_scanout(_batch)",
+                           "!cb->_nxSurfaceWriter && !cb->_nxConversionOnly", "nm_v2_is_compositor_name",
+                           'strcmp(name, "MercuryPosterExtension") == 0',
+                           "sDisableHeapTiled || nx_linear_poster()",
+                           "(isDepthStencil || !nx_linear_poster()) && !sDisableUbwc"):
+                self.assertIn(method, plugin)
+            ffi = (root / "rust/native-metal-v2-ffi/src/lib.rs").read_text(encoding="utf-8")
+            submit = ffi.index("let mut prep = match g.backend.prepare_submit_ib_segments_with_manifest")
+            scoped = ffi.index("g.backend.nx_scope_prepared(", submit)
+            unlocked = ffi.index("drop(g);", scoped)
+            ioctl = ffi.index("execute_prepared_submit_tunnel_raw(", unlocked)
+            self.assertLess(ioctl, ffi.index("finish_prepared_submit(prep, outcome)", ioctl))
+            self.assertIn("if used_unlocked || nx_direct", ffi)
+            self.assertIn("if !scoped_imports.iter().any(|s| s.token == root) { return None; }", ffi)
             # Verify the real composed series, whose later patches change the
             # reverse context of early probe patches.
             # First invocation records an already patched snapshot if needed.
@@ -126,37 +142,61 @@ class TestPinsAndPatchSeries(unittest.TestCase):
         fetch = load("fetch-nx769j-nativemetal.py")
         patches = fetch.read_series(DEVICE / "patches/nativemetal/ios27")
         paths = [p.name for p in patches]
-        self.assertEqual(paths[:15], [
-            "0001-ios27-arm64-adaptation.patch",
-            "0002-probe-console-output.patch",
-            "0003-ios-xnu-backend.patch",
-            "0004-ios27-metal-validation.patch",
-            "0005-ios27-metal-clients.patch",
-            "0006-ios27-app-clients.patch",
-            "0007-ios27-metal-compute.patch",
-            "0008-ios27-system-apps.patch",
-            "0009-ios27-settings-smoke.patch",
-            "0010-ios27-settings-result.patch",
-            "0011-ios27-surface-validation.patch",
-            "0012-ios27-exact-linear-store.patch",
-            "0013-ios27-surface-before-ui.patch",
-            "0014-ios27-settings-timing.patch",
-            "0015-ios27-system-archives.patch",
-        ])
-        self.assertEqual([name[:4] for name in paths], [f"{i:04d}" for i in range(1, len(paths)+1)])
-        self.assertIn("/dev/console", patches[1].read_text(encoding="utf-8"))
-        self.assertIn("nx_client_enabled", patches[4].read_text(encoding="utf-8"))
-        self.assertIn('strcmp(name, "@ios-apps")', patches[5].read_text(encoding="utf-8"))
-        self.assertIn('kernel void nx_fill', patches[6].read_text(encoding="utf-8"))
-        settings_timing = patches[13].read_text(encoding="utf-8")
-        self.assertIn("ui-stage=sbs-return", settings_timing)
-        self.assertIn("ui-monitor second=", settings_timing)
-        self.assertIn("for (int second=0; second<30; ++second)", settings_timing)
+        self.assertEqual(paths, [f"{i:04}-nx769j-{name}.patch" for i, name in enumerate(
+            ("probe", "store", "cache", "submit", "scanout", "frontend"), 1)])
+        text = [p.read_text(encoding="utf-8") for p in patches]
+        for item, entries in zip(text, (
+                ("nxClaimBoot()", "nxMemlimit()", "MTLCreateSystemDefaultDevice"),
+                ("return aligned_w > render_w || aligned_h > render_h;", "cpp/pm4-a740"),
+                ("nm_air_cache_prewarm", "nm_air_cache_lookup_recent"),
+                ("nx_scope_prepared", "nm_v2_batch_mark_nx_scanout", "nx_pack_roots"),
+                ("NativeGopScanout.h", "native_half", "nx_present"),
+                ("nx_client_enabled", "native_present::start", "nx_sync_writer", "_nxConversionOnly"))):
+            for entry in entries:
+                self.assertIn(entry, item)
+
+    @unittest.skipUnless(shutil.which("clang++") or shutil.which("g++"), "C++ compiler required")
+    def test_mercury_compatibility_is_process_local(self):
+        frontend = load("fetch-nx769j-nativemetal.py").read_series(
+            DEVICE / "patches/nativemetal/ios27")[-1].read_text(encoding="utf-8")
+        text = "\n".join(line[1:] for line in frontend.splitlines()
+                         if line.startswith("+") and not line.startswith("+++"))
+        start = text.index("static inline bool nx_linear_poster()")
+        predicate = text[start:text.index("\n}", start)+2]
+        code = r"""
+#include <cstdint>
+#include <cstring>
+#define TARGET_OS_IPHONE 1
+static const char *path, *program;
+static const char *getprogname() {return program;}
+static int _NSGetExecutablePath(char *out, uint32_t *size) {
+    if (!path[0] || strlen(path)>=*size) return -1;
+    strcpy(out,path);
+    return 0;
+}
+""" + predicate + r"""
+int main(int argc,char **argv) {
+    if (argc!=3) return 2;
+    path=argv[1];program=argv[2];
+    return nx_linear_poster()?0:1;
+}
+"""
+        name = "MercuryPosterExtension"
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp)/"poster.exe"
+            subprocess.run([shutil.which("clang++") or shutil.which("g++"), "-std=c++17",
+                            "-x", "c++", "-", "-o", str(exe)], input=code, text=True, check=True)
+            for path, fallback, expected in (
+                    (f"/Extensions/{name}.appex/{name}", "other", 0),
+                    ("", name, 0), ("", "backboardd", 1), ("/sbin/backboardd", name, 1),
+                    ("/Applications/SpringBoard", name, 1), ("/Extensions/"+name+"Helper", name, 1)):
+                with self.subTest(path=path, fallback=fallback):
+                    self.assertEqual(subprocess.run([str(exe), path, fallback]).returncode, expected)
 
 
 class TestNativeMetalBuildAndPackaging(unittest.TestCase):
     def test_surface_readback_catches_pixels_row_padding_and_tail(self):
-        text = (DEVICE / "patches/nativemetal/ios27/0011-ios27-surface-validation.patch").read_text()
+        text = (DEVICE / "patches/nativemetal/ios27/main-24d15979/0001-nx769j-probe.patch").read_text()
         added = "\n".join(line[1:] for line in text.splitlines()
                           if line.startswith("+") and not line.startswith("+++"))
         begin = added.index("    unsigned wrong=0,padding=0;")
@@ -283,7 +323,7 @@ int main() {
         self.assertEqual(packer.native_metal_clients("Foo,Bar,vktest,Foo"), ["vktest", "Foo", "Bar"])
         self.assertEqual(packer.native_metal_clients("@ios-apps"), ["vktest", "@ios-apps"])
         self.assertEqual(packer.native_metal_clients("*"), ["*"])
-        clients_patch = (DEVICE / "patches/nativemetal/ios27/0006-ios27-app-clients.patch").read_text(encoding="utf-8")
+        clients_patch = (DEVICE / "patches/nativemetal/ios27/main-24d15979/0006-nx769j-frontend.patch").read_text(encoding="utf-8")
         self.assertIn('strcmp(name, "*") == 0', clients_patch)
         self.assertEqual(packer.native_metal_clients(
             "backboardd,SpringBoard,WidgetRenderer_Default,WidgetRenderer_Home,@ios-apps"),
@@ -301,7 +341,7 @@ int main() {
         entitlements = plistlib.loads((directory / "nmgpubench.entitlements").read_bytes())
         self.assertTrue(entitlements["com.apple.private.memorystatus"])
         self.assertNotIn("com.apple.private.security.no-sandbox", entitlements)
-        patch = (directory / "0004-ios27-metal-validation.patch").read_text(encoding="utf-8")
+        patch = (directory / "main-24d15979/0001-nx769j-probe.patch").read_text(encoding="utf-8")
         self.assertIn("setLimits = 7, getLimits = 8", patch)
         self.assertIn("control(setLimits, getpid(), 0, &wanted, sizeof(wanted))", patch)
         self.assertIn("control(getLimits, getpid(), 0, &after, sizeof(after))", patch)

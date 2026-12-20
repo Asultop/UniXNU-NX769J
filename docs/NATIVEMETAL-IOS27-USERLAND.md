@@ -14,7 +14,7 @@ current commits, were refreshed on December 16, 2026.
 
 | Source | Reused evidence or implementation |
 | --- | --- |
-| `UniXNU/NativeMetal` at `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9` | The selected source is still the current upstream head. Its A750 PM4, compiler and frontend remain selected. |
+| `UniXNU/NativeMetal` at `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9` | Historical userland baseline through R78. See [the active source pins](NATIVEMETAL-IOS27.md#source-pins). |
 | `UniXNU/UniXNU` at `0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff` | Existing `scripts/rust-pac-rewrite.py` and its tests on the build host |
 | `limingerf/UniXNU-tb710fu` at `2ce678dbdbb8f03245ecf314974767bce957d94c` | arm64e builder, Rust callback import renaming and PAC rewrite sequence. Its PAC rewriter is byte-identical to the selected official copy. |
 | `gdsjzh/SnapMetal` at `d181bb6957f6918f802ef61dfc66a107d37178bb` | iOS arm64e build and `_MTLDevice` factory implementation |

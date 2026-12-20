@@ -7,7 +7,7 @@ iOS 27.0.1 `24A446`, D94AP and XNU `12377.121.6`.
 
 | Repository | Reviewed revision | Reusable implementation | Integration boundary |
 | --- | --- | --- | --- |
-| `UniXNU/NativeMetal` | `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9` | Native Metal frontend, AIR to NIR to IR3 compiler, A750 PM4, GMEM and NativeAdrenoABI v2 transport | The selected source already recognizes A750. Its Rust production gates originally selected IOKit only on macOS. |
+| `UniXNU/NativeMetal` | `24d15979cf470f90b312c2c5db42f41a80638e0b` | Metal frontend, AIR to NIR to IR3 compiler, A750 PM4, GMEM and NativeAdrenoABI v2 transport | R79 uses upstream iOS IOKit selection and backboardd support. |
 | `breezeczz/UniXNU-caihong` | `cc0a82ec2bb4796e007ac712348a45fdab13546a` | `drivers/PadNativeMetal`, `scripts/build_pad_native_metal_r3.py`, `package/PadA750*` | SM8650/A750 macOS integration. Keep NX769J rails, firmware, display geometry and iOS ABI bindings. |
 | `limingerf/UniXNU-tb710fu` | `2ce678dbdbb8f03245ecf314974767bce957d94c` | `scripts/build-tb710fu-native-metal-v2.py` and fourteen `patches/native-metal/` patches | Its builder pins the same Caihong revision and Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. Review each patch against the newer selected NativeMetal source before applying it. |
 | `gdsjzh/SnapMetal`, branch `adreno750` | `d181bb6957f6918f802ef61dfc66a107d37178bb` | iOS 27 A750 Metal frontend, AIR compiler, PM4, native KMD transport and device probes | Its Houji ABI document specifies `IOAcceleratorES`, open type `0x4147` and NativeAdrenoABI v2. Xiaomi display hooks are board-specific. |
@@ -108,5 +108,5 @@ The later [user-space record](NATIVEMETAL-IOS27-USERLAND.md) supersedes the
 early vktest PAC failure. It records repeated correct readback, seven passing
 render scenarios, guarded compute and actual backboardd submissions on NX769J.
 Home Screen evidence and the remaining Weather and Settings checkpoints are
-recorded separately. The selected upstream NativeMetal HEAD was rechecked
-with `git ls-remote` on December 16 and remains `aaaa1f9b`.
+recorded separately. The December 16 reference was `aaaa1f9b`. R79
+uses the December 20 mainline revision listed above.
