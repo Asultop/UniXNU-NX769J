@@ -1,0 +1,424 @@
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -66,6 +66,14 @@
+                                     const NmAirCacheKey *key,
+                                     const NmAirCompiledShader *shader);
+ 
++/* NX769J runtime. A null directory selects the in-process tier alone.
++ * The synchronous API above remains available for cache-only verification. */
++NmAirCacheStatus nm_air_cache_lookup_recent(const char *dir, uint32_t chip,
++                                            const NmAirCacheKey *key, NmAirCompiledShader *out);
++void nm_air_cache_remember(const char *dir, const NmAirCacheKey *key,
++                           const NmAirCompiledShader *shader);
++void nm_air_cache_prewarm(const char *dir, uint32_t chip);
++
+ /* Convenience helper: check cache_dir first (unless NM_AIR_FLAG_CAPTURE_DISASM or
+  * NM_AIR_FLAG_CAPTURE_NIR is set), compile via nm_air_compile() on miss, and atomically store
+  * on NM_AIR_OK. Never caches Contract 7 errors. */
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -17,6 +17,7 @@
+ #include <mutex>
+ #include <sys/mman.h>
+ #ifdef __APPLE__
++#include <dispatch/dispatch.h>
+ #include <sys/param.h>
+ #include <sys/mount.h>
+ #else
+@@ -481,6 +482,79 @@
+ 
+ } // namespace
+ 
++// Keep only encoded blobs here. Every lookup goes through the existing decoder,
++// yielding an independent IR3 allocation and owned reflection tables.
++namespace {
++using NXBlob = std::shared_ptr<const std::vector<uint8_t>>;
++constexpr size_t kNXResidentBytes = 4u << 20;
++constexpr size_t kNXQueuedBytes = 1u << 20;
++constexpr size_t kNXMaxBlob = 256u << 10;
++constexpr size_t kNXMaxResident = 128;
++constexpr size_t kNXWarmCount = 48;
++struct NXSlot {
++    NXBlob blob;
++    uint64_t age;
++};
++struct NXShaderCache {
++    std::mutex lock;
++    std::map<std::string, NXSlot> entries;
++    uint64_t age = 0;
++    size_t bytes = 0;
++    size_t pending = 0;
++    size_t queued = 0;
++    bool warming = false;
++};
++
++// No static destructor can race an asynchronous cache write at process exit.
++static NXShaderCache &nx_cache() {
++    static auto *cache = new NXShaderCache;
++    return *cache;
++}
++
++static std::string nx_key(const char *dir, const NmAirCacheKey &key) {
++    std::string id(dir ? dir : "");
++    id.push_back('\0');
++    id.append(reinterpret_cast<const char *>(key.bytes), sizeof(key.bytes));
++    return id;
++}
++
++static NXBlob nx_lookup(const std::string &id) {
++    auto &c = nx_cache();
++    std::lock_guard<std::mutex> guard(c.lock);
++    auto it = c.entries.find(id);
++    if (it == c.entries.end()) return {};
++    it->second.age = ++c.age;
++    return it->second.blob;
++}
++
++static void nx_admit(const std::string &id, const NXBlob &blob, bool background) {
++    if (blob->size() > kNXMaxBlob) return;
++    auto &c = nx_cache();
++    std::lock_guard<std::mutex> guard(c.lock);
++    if (c.entries.count(id)) return;
++    while (c.entries.size() >= kNXMaxResident || c.bytes + blob->size() > kNXResidentBytes) {
++        // Read-ahead must never evict a shader requested by the foreground.
++        if (background) return;
++        auto victim = std::min_element(c.entries.begin(), c.entries.end(),
++            [](const auto &a, const auto &b) { return a.second.age < b.second.age; });
++        c.bytes -= victim->second.blob->size();
++        c.entries.erase(victim);
++    }
++    c.bytes += blob->size();
++    c.entries.emplace(id, NXSlot{blob, background ? 0 : ++c.age});
++}
++
++static void nx_queue(void *ctx, void (*fn)(void *)) {
++#ifdef __APPLE__
++    static dispatch_queue_t q = dispatch_queue_create("org.unixnu.nx769j.air",
++        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++    dispatch_async_f(q, ctx, fn);
++#else
++    fn(ctx);
++#endif
++}
++} // namespace
++
+ extern "C" {
+ 
+ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+@@ -736,10 +810,9 @@
+     return NM_AIR_OK;
+ }
+ 
+-NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+-                                    const NmAirCacheKey *key,
+-                                    const NmAirCompiledShader *shader) {
+-    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
++static NmAirCacheStatus nx_encode(const NmAirCacheKey *key, const NmAirCompiledShader *shader,
++                                  std::vector<uint8_t> &file_buf) {
++    if (!valid_hex_key(key) || !shader ||
+         !shader->ir3_bytes || shader->ir3_byte_count == 0) {
+         return NM_AIR_CACHE_ERR_INVALID;
+     }
+@@ -856,7 +929,6 @@
+     if (payload.size() > kMaxCacheFileBytes - 128u) {
+         return NM_AIR_CACHE_ERR_INVALID;
+     }
+-    std::vector<uint8_t> file_buf;
+     file_buf.reserve(128 + payload.size());
+     put_u32(file_buf, kCacheMagic);
+     put_u32(file_buf, NM_AIR_CACHE_FORMAT_VERSION);
+@@ -889,6 +961,11 @@
+     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
+     put_bytes(file_buf, payload.data(), payload.size());
+ 
++    return NM_AIR_CACHE_STORED;
++}
++
++static NmAirCacheStatus nx_persist(const char *cache_dir, const NmAirCacheKey *key,
++                                   const std::vector<uint8_t> &file_buf) {
+     const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
+     const std::string sub = cache_subdir_path(cache_dir, *key);
+     if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+@@ -1106,17 +1183,19 @@
+     return NM_AIR_CACHE_HIT;
+ }
+ 
+-NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
+-                                   uint32_t chip_id,
+-                                   const NmAirCacheKey *key,
+-                                   NmAirCompiledShader *out_shader) {
+-    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
+-        return NM_AIR_CACHE_ERR_INVALID;
+-    }
++static NmAirCacheStatus nx_load(const char *cache_dir, uint32_t chip_id,
++                                const NmAirCacheKey *key, NmAirCompiledShader *out_shader,
++                                bool recent, bool background) {
++    if (!valid_hex_key(key) || !out_shader) return NM_AIR_CACHE_ERR_INVALID;
+     std::memset(out_shader, 0, sizeof(*out_shader));
+-
++    const std::string id = recent ? nx_key(cache_dir, *key) : std::string();
++    if (recent) {
++        if (auto bytes = nx_lookup(id))
++            return decode_cache_blob(bytes->data(), bytes->size(), chip_id, key, out_shader);
++    }
++    if (!cache_dir || !cache_dir[0]) return recent ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_INVALID;
+     const std::string final_path = cache_entry_path(cache_dir, *key);
+-    const int fd = ::open(final_path.c_str(), O_RDONLY);
++    const int fd = ::open(final_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+     if (fd < 0) {
+         return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+     }
+@@ -1125,7 +1204,7 @@
+         (void)::close(fd);
+         return NM_AIR_CACHE_ERR_IO;
+     }
+-    if (st.st_size < 128 || static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
++    if (st.st_size < 128 || static_cast<size_t>(st.st_size) > (background ? kNXMaxBlob : kMaxCacheFileBytes)) {
+         (void)::close(fd);
+         return NM_AIR_CACHE_ERR_CORRUPT;
+     }
+@@ -1143,7 +1222,128 @@
+     }
+     (void)::close(fd);
+     if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
+-    return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
++    auto status = decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
++    if (recent && status == NM_AIR_CACHE_HIT && raw.size() <= kNXMaxBlob)
++        nx_admit(id, std::make_shared<std::vector<uint8_t>>(std::move(raw)), background);
++    return status;
++}
++
++NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
++                                    const NmAirCacheKey *key,
++                                    const NmAirCompiledShader *shader) {
++    if (!cache_dir || !cache_dir[0]) return NM_AIR_CACHE_ERR_INVALID;
++    std::vector<uint8_t> bytes;
++    auto result = nx_encode(key, shader, bytes);
++    return result == NM_AIR_CACHE_STORED ? nx_persist(cache_dir, key, bytes) : result;
++}
++
++NmAirCacheStatus nm_air_cache_load(const char *cache_dir, uint32_t chip_id,
++                                   const NmAirCacheKey *key, NmAirCompiledShader *out_shader) {
++    return nx_load(cache_dir, chip_id, key, out_shader, false, false);
++}
++
++NmAirCacheStatus nm_air_cache_lookup_recent(const char *dir, uint32_t chip,
++                                            const NmAirCacheKey *key, NmAirCompiledShader *out) {
++    return nx_load(dir, chip, key, out, true, false);
++}
++
++namespace {
++// The advisory index holds keys only. Never trust a path, count or GPU payload
++// from it. The noncanonical decimal suffix cannot alias a shader's prefix.
++static std::string nx_index(const std::string &dir) {
++    return dir + "/functions00000000000000000000.data";
++}
++
++struct NXWrite {
++    std::string dir;
++    NmAirCacheKey key;
++    NXBlob blob;
++};
++
++static void nx_flush(void *context) {
++    std::unique_ptr<NXWrite> work(static_cast<NXWrite *>(context));
++    if (nx_persist(work->dir.c_str(), &work->key, *work->blob) == NM_AIR_CACHE_STORED) {
++        // One bounded ring of 32-byte keys per cache. A torn hint is harmless:
++        // each selected shader must pass key, chip, revision and digest checks.
++        const auto path = nx_index(work->dir);
++        int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
++        if (fd >= 0) {
++            struct stat s{};
++            if (::fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_nlink == 1 &&
++                s.st_uid == ::geteuid() && s.st_size <= off_t(32 * kNXWarmCount)) {
++                const auto index = key_prefix_u64(work->key) % kNXWarmCount;
++                (void)::pwrite(fd, work->key.bytes, 32, index * 32);
++            }
++            (void)::close(fd);
++        }
++    }
++    auto &c = nx_cache();
++    std::lock_guard<std::mutex> guard(c.lock);
++    c.pending -= work->blob->size();
++    --c.queued;
++}
++
++struct NXWarm {
++    std::string dir;
++    uint32_t chip;
++};
++
++static void nx_read_ahead(void *context) {
++    std::unique_ptr<NXWarm> work(static_cast<NXWarm *>(context));
++    auto path = nx_index(work->dir);
++    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
++    if (fd < 0) return;
++    uint8_t hints[kNXWarmCount][32]{};
++    struct stat s{};
++    const bool valid = ::fstat(fd, &s) == 0 && S_ISREG(s.st_mode) &&
++                       s.st_uid == ::geteuid() && s.st_size > 0 && s.st_size % 32 == 0 &&
++                       s.st_size <= off_t(sizeof(hints));
++    const ssize_t count = valid ? ::read(fd, hints, sizeof(hints)) : -1;
++    (void)::close(fd);
++    if (count <= 0 || count != s.st_size) return;
++    static constexpr char hex[] = "0123456789abcdef";
++    for (size_t i = 0; i < static_cast<size_t>(count) / 32; ++i) {
++        NmAirCacheKey key{};
++        if (std::memcmp(hints[i], key.bytes, 32) == 0) continue;
++        std::memcpy(key.bytes, hints[i], 32);
++        if (key_prefix_u64(key) % kNXWarmCount != i) continue;
++        for (unsigned j = 0; j < 32; ++j) {
++            key.hex[j * 2] = hex[key.bytes[j] >> 4];
++            key.hex[j * 2 + 1] = hex[key.bytes[j] & 15];
++        }
++        NmAirCompiledShader out{};
++        if (nx_load(work->dir.c_str(), work->chip, &key, &out, true, true) == NM_AIR_CACHE_HIT)
++            nm_air_shader_free(&out);
++    }
++}
++} // namespace
++
++void nm_air_cache_prewarm(const char *dir, uint32_t chip) {
++    if (!dir || !*dir) return;
++    auto &c = nx_cache();
++    {
++        std::lock_guard<std::mutex> guard(c.lock);
++        if (c.warming) return;
++        c.warming = true;
++    }
++    nx_queue(new NXWarm{dir, chip}, nx_read_ahead);
++}
++
++void nm_air_cache_remember(const char *dir, const NmAirCacheKey *key,
++                           const NmAirCompiledShader *shader) {
++    if (!shader || shader->ir3_byte_count > kNXMaxBlob) return;
++    auto bytes = std::make_shared<std::vector<uint8_t>>();
++    if (nx_encode(key, shader, *bytes) != NM_AIR_CACHE_STORED || bytes->size() > kNXMaxBlob) return;
++    nx_admit(nx_key(dir, *key), bytes, false);
++    if (!dir || !*dir) return;
++    auto &c = nx_cache();
++    {
++        std::lock_guard<std::mutex> guard(c.lock);
++        if (c.queued >= 32 || c.pending + bytes->size() > kNXQueuedBytes) return;
++        c.pending += bytes->size();
++        ++c.queued;
++    }
++    nx_queue(new NXWrite{dir, *key, bytes}, nx_flush);
+ }
+ 
+ namespace {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -552,6 +552,16 @@
+     NSString *userCaches =
+         NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+     if (userCaches.length > 0) {
++#if TARGET_OS_IPHONE
++        // Some iOS clients have NSCachesDirectory but no DARWIN_USER_CACHE_DIR.
++        // Use their own bundle's Metal cache and verify the permitted filename.
++        if (bundleId.length && metalSandboxPrefix && !strcmp(metalSandboxPrefix, "functions")) {
++            NSString *appCache = [userCaches stringByAppendingPathComponent:bundleId];
++            NSString *metalDir = [[appCache stringByAppendingPathComponent:@"com.apple.metal"]
++                                  stringByAppendingPathComponent:subName];
++            if (tryDir(metalDir, metalSandboxPrefix, YES)) return metalDir;
++        }
++#endif
+         NSString *dir = [userCaches stringByAppendingPathComponent:subName];
+         if (tryDir(dir, nullptr, NO)) return dir;
+     }
+@@ -579,6 +589,17 @@
+ #endif
+ 
+ #if NM_V2_HAS_AIR_CACHE
++static bool nx_live_air_cache() {
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++    const char *disabled = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
++    const char *only = getenv("NATIVE_METAL_AIR_CACHE_ONLY");
++    const char *overrideDir = getenv("NATIVE_METAL_CACHE_DIR");
++    return !(disabled && disabled[0] == '1') && !(only && only[0] == '1') && !(overrideDir && *overrideDir);
++#else
++    return false;
++#endif
++}
++
+ static const char *nm_v2_air_cache_dir(void) {
+     static char sCacheDir[1024] = {0};
+     static BOOL sCacheEnabled = NO;
+@@ -686,6 +707,11 @@
+         sState.store(1, std::memory_order_release);
+         return kSysCachePath;
+     }
++#if TARGET_OS_IPHONE
++    // The mounted bundle set is fixed before Metal discovery on this board.
++    // Avoid one failed macOS GPU-cache path lookup for every iOS shader.
++    sState.store(-1, std::memory_order_release);
++#endif
+     return nullptr;
+ }
+ #endif
+@@ -16731,13 +16757,15 @@
+         bool haveKey = false;
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
++        const bool runtimeCache = !captureDebug && nx_live_air_cache();
++        if (!captureDebug && (runtimeCache || cacheDir || sysCacheDir || seedPack || seedDir)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+         }
+-        if (haveKey && cacheDir) {
+-            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++        if (haveKey && (cacheDir || runtimeCache)) {
++            auto lookup = runtimeCache ? nm_air_cache_lookup_recent : nm_air_cache_load;
++            if (lookup(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+                 sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+@@ -16783,7 +16811,7 @@
+             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
+             if (q == 1u || (q & 31u) == 0u) {
+                 os_log(nm_v2_os_log(),
+-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u",
++                       "nmv2-air-cache q=%u local=%u sys=%u pack=%u seed=%u cold=%u",
+                        q,
+                        sAirCacheWritableHits.load(std::memory_order_relaxed),
+                        sAirCacheSysHits.load(std::memory_order_relaxed),
+@@ -16817,7 +16845,9 @@
+                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                     }
+                 }
+-                if (ast == NM_AIR_OK && haveKey && cacheDir) {
++                if (ast == NM_AIR_OK && haveKey && runtimeCache) {
++                    nm_air_cache_remember(cacheDir, &cacheKey, &compiled);
++                } else if (ast == NM_AIR_OK && haveKey && cacheDir) {
+                     // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                     (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                 }
+@@ -38279,6 +38309,10 @@
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     nm_v2_fill_base_limits(deviceObj);
++#if NM_V2_HAS_AIR_CACHE && TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++    if (nx_live_air_cache())
++        nm_air_cache_prewarm(nm_v2_air_cache_dir(), nm_v2_state_chip_id(state));
++#endif
+ #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+     char nxPath[1024] = {};
+     uint32_t nxSize = sizeof(nxPath);
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2513,6 +2513,13 @@
+             (store_act == NM_STORE_ACTION_STORE ||
+              store_act == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+         if (!stores_att || load_act == NM_LOAD_ACTION_LOAD) return false;
++        // A full CLEAR overwrites every pixel of an interior aligned bin.
++        // Edge bins retain their padding preloads. Keep the existing rules
++        // for clipped resolves and packed or separate depth/stencil aspects.
++        if (!clip && load_act == NM_LOAD_ACTION_CLEAR && x2 < rp.render_width && y2 < rp.render_height &&
++            plan.bin_w % NM_A740_GMEM_ALIGN_W == 0 && plan.bin_h % NM_A740_GMEM_ALIGN_H == 0 &&
++            att.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8 && att.pixel_format != NM_FMT_STENCIL8 &&
++            !(att.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL)) return false;
+         const bool x_spills = (plan.resolve_w_aligned > rp.render_width) && (att.width > rp.render_width);
+         const bool y_spills = (plan.resolve_h_aligned > rp.render_height) && (att.height > rp.render_height);
+         return x_spills || y_spills;

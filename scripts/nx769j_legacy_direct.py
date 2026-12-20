@@ -76,6 +76,7 @@ extern "C" unsigned nx769j_scanout_mode(void);
 extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" uint64_t nx769j_last_touch_abs(void);
 extern "C" uint32_t nx769j_ui_trace_active(void);
+extern "C" unsigned nx769j_display_consume(void *);
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
 extern "C" void nx769j_gc_disable(void);
 extern "C" bool nx769j_gc_reserve(unsigned);
@@ -138,7 +139,33 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     # Test the actual IOSurface pages below, never the destination splash page.
     text = _replace_once(text, "const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);",
                          "const bool useE1Query=false;", "global fences")
-    text = _replace_once(text, "gopFenceIrq=(irqMode!=0);", "gopFenceIrq=false;", "poll progress")
+    # This board uses a software IOInterruptEventSource. An unlock or a
+    # successful wait is a reason to poll, never proof that the next swap
+    # is complete. Keep the existing boot switch for timer-only comparisons.
+    text = _replace_once(text, "gopFenceIrq=(irqMode!=0);",
+                         "gopFenceIrq=(irqMode!=0 && nxSplash);", "display wake switch")
+    text = _replace_once(text, "        static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);",
+                         """        auto *d=static_cast<NativeLegacyDisplay *>(owner);
+        const unsigned hint=nx769j_display_consume(d);
+        if(!hint || !d->fenceWatchArmed || !d->fenceFor || d->gpuRequest || d->nxOffered) {
+            ++d->nxWakeStale;
+            return;
+        }
+        if(hint==1)++d->nxWakeLock;else ++d->nxWakeFence;
+        d->fenceTick(true);""", "consume software wake")
+    text = _replace_once(text, "if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);",
+                         "if(fenceWakeSource && &native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,this);",
+                         "detach wake context")
+    text = _replace_once(text, "gopFenceIrq && known && fenceCaptured && fenceWakeSource",
+                         "gopFenceIrq && ((known && fenceCaptured) || detail[2]==1) && fenceWakeSource",
+                         "watch contention and completion")
+    text = _replace_once(text, """            fenceWatchArmed=true;
+            native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
+            fenceTimer->setTimeoutUS(12000);""",
+                         """            fenceWatchArmed=true;
+            ++nxWakeArms;
+            native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],known?fenceTarget:0,useSurf);
+            fenceTimer->setTimeoutUS(known?400:200);""", "bound the software wake fallback")
     # Owner counts require nx769j-gpu-diag=1. The pinned Adreno740 provider
     # reports state 0 before publication, 1 for busy, 2 for a valid snapshot
     # and 3 for a failed query. The CPU-only board stub also reports 0.
@@ -152,7 +179,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         if(known && !fenceCaptured) {""", "unpublished GPU")
     text = _replace_once(text, "    bool traceGpuComplete=false;", """    bool traceGpuComplete=false;
     unsigned nxFenceFrames=0,nxBusy=0,nxIdleHits=0,nxQueries=0,nxClear=0,nxPending=0;
-    unsigned nxKnownTickets=0,nxNarrowed=0;""",
+    unsigned nxKnownTickets=0,nxNarrowed=0;
+    unsigned nxWakeArms=0,nxWakeLock=0,nxWakeFence=0,nxWakeStale=0;""",
                          "display fence counters")
     text = _replace_once(text, "E1Snapshot *outE1=nullptr) {",
                          "E1Snapshot *outE1=nullptr,IOMemoryDescriptor *source=nullptr) {",
@@ -215,9 +243,9 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);""", "independent latch timer")
     # A busy provider must not be mistaken for a completed render. Bound timer
     # retries on GOP and leave the head to the family's normal timeout handling.
-    text = _replace_once(text, "        const bool useIrq=gopFenceIrq && known",
+    text = _replace_once(text, "        const bool useIrq=gopFenceIrq &&",
                          """        if(!fenceTimer || (!directOn && fenceSlow))return false;
-        const bool useIrq=gopFenceIrq && known""", "GOP retry bound")
+        const bool useIrq=gopFenceIrq &&""", "GOP retry bound")
     # Global progress does not require a mapped DPU slot. Check once before
     # even the diagnostic centre-pixel read, regardless of presentation mode.
     surface = """        noteSurface(surface,memory);
@@ -258,9 +286,13 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         if(nxSplash)nxTryNext();""", "offer queued successor after flip")
     text = _replace_once(text, "        nxRateComplete(mach_absolute_time(),frame);",
                          """        nxRateComplete(mach_absolute_time(),frame);
-        if(nxConfirmed<3 || !((nxConfirmed+1)%64))
+        if(nxConfirmed<3 || !((nxConfirmed+1)%64)) {
+            IOLog("NX769J WAKE n=%u source=%u arms=%u lock=%u fence=%u timer=%llu stale=%u\\n",
+                  nxConfirmed+1,unsigned(fenceWakeSource!=nullptr),nxWakeArms,nxWakeLock,nxWakeFence,
+                  (unsigned long long)native_legacy_e1_stats[13],nxWakeStale);
             IOLog("NX769J STAGE n=%u eligible=%u offered=%u early=%u late=%u aborted=%u\\n",
-                  nxConfirmed+1,nxEligible,nxOffers,nxEarly,nxLate,nxAborted);""", "staging metrics")
+                  nxConfirmed+1,nxEligible,nxOffers,nxEarly,nxLate,nxAborted);
+        }""", "staging metrics")
     text = _replace_once(text, "    void tryStageNext() {", """    void tryStageNext() {
         if(nxSplash) {nxTryNext();return;}""", "splash overlap")
     text = _replace_once(text, "        if(stagedRequest && !stagedReady) {",
@@ -300,7 +332,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             nxFinishLease(status);
             if(nxNext.request) {nxReply(request,status);return;}
             nxGpuDone=mach_absolute_time();
-            if(request!=pendingSwapRequest() || !isValidated(request)) {
+            if(request!=pendingSwapRequest() || !isValidated(request) ||
+               request!=nxHead || nxValidated!=validatedMachAt(request)) {
                 nxDelivered=-1;transferred=false;nxGpuDone=0;kickSwapQueue();return;
             }
             if(!status && nxShowResult(request))return;
@@ -345,8 +378,24 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                 return;
             }
             if(nxPresentHalf(request,memory,sourceStride,width,height))return;""", "GPU conversion")
+    # Stop must not revoke the request outside the work-loop gate while
+    # its completion or a posted wake is validating the same pointer.
+    text = _replace_once(text, """        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        gpuRequest=nullptr;gpuRetired=false;
+""", "", "move cancellation to the work loop")
     text = _replace_once(text, "            d->disarmFenceWatch();",
-                         "            d->nxFinishLease(kIOReturnAborted);\n            d->nxCancelNext();\n            d->disarmFenceWatch();", "cancel queued conversion")
+                         """            d->disarmFenceWatch();
+            if(d->fenceTimer)d->fenceTimer->cancelTimeout();
+            if(d->latchTimer)d->latchTimer->cancelTimeout();
+            d->nxFinishLease(kIOReturnAborted);
+            d->nxCancelNext();
+            if(d->nxOffered){nx769j_gc_disable();d->nxOffered=0;}
+            d->gpuRequest=nullptr;d->gpuRetired=false;d->transferred=false;
+            d->nxHead=nullptr;d->nxDelivered=-1;
+            for(unsigned i=0;i<8;++i) {
+                d->validated[i]=nullptr;d->validatedAt[i]=0;d->validatedAtMach[i]=0;
+                d->traceRequestIds[i]=0;d->nxHid[i]=0;
+            }""", "cancel queued conversion")
     text = _replace_once(text, "        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "        nxStopScanout();\n        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "release scanout")

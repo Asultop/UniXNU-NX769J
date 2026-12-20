@@ -101,6 +101,13 @@ def image(args):
         if direct:
             check(b"NX769J GPU splash import" in binary and b"coh NC dirty=" in binary,
                   "Incomplete R64 GPU memory policy")
+        if b"stamp_kind=" in files[PLUGIN][1]:
+            check(all(x in binary for x in (b"NX769J WAKE n=", b"CP timing enabled=",
+                                            b"NX769J OWNED phase=", b"NX769J TL l n=")),
+                  "Missing R71 fence, timing or BO support")
+            check(all(x in files[PLUGIN][1] for x in (b"nm_v2_batch_mark_nx_scanout",
+                                                      b"nm_air_cache_prewarm")),
+                  "Incomplete R71 graphics plugin")
         check(all(x in binary for x in (b"NX769J GC worker ready", b"NX769J InterfaceNamer stage=",
                                         b"NX769J WD kernel beat=", b"NX769J ACCESS n=")),
               "Missing R54 display, network or watchdog components")
@@ -108,6 +115,8 @@ def image(args):
     if args.watchdog_loader:
         firmware = board["paired_fd"](args.watchdog_loader, kernel_digest)
         loader = (args.watchdog_loader / "DarwinBoot.efi").read_bytes()
+        if b"stamp_kind=" in files[PLUGIN][1]:
+            check(b"left360" in loader and b"right360" in loader, "Missing R71 gesture pair")
         check(all(marker in loader for marker in (b"NX769J WD RESET ", b"NX769J WD CPU1 seen=")),
               "Missing CPU1 expiry and sampling diagnostics")
 

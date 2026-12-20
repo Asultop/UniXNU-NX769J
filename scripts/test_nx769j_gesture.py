@@ -28,7 +28,7 @@ int main() {
     assert(!reports && !replay.id && !nx769j_ui_trace_active());
     uint64_t t = 70000000;
     step(t++, 4, NX_SWIPE_PING);
-    for (unsigned op = NX_SWIPE_LEFT; op <= NX_SWIPE_NEXT; ++op) {
+    for (unsigned op = NX_SWIPE_LEFT; op <= NX_SWIPE_RIGHT360; ++op) {
         auto path = SwipePath::get(op);
         unsigned token = 100 + op;
         step(t, token, op);
@@ -47,7 +47,7 @@ int main() {
         step(t++);
         assert(!nx769j_ui_trace_active());
     }
-    assert(delivery.presses == 10 && delivery.lifts == 10);
+    assert(delivery.presses == 12 && delivery.lifts == 12);
     // Physical input cancels the automation before submitting real ID zero.
     ContactTracker hw;
     ContactFrame finger{};
@@ -57,7 +57,7 @@ int main() {
     step(t += 30000);
     assert(replay.samples == 2); // skip missed 8 and 16 ms slots
     publish(hw, finger);
-    assert(!replay.id && !nx769j_ui_trace_active() && delivery.lifts == 11);
+    assert(!replay.id && !nx769j_ui_trace_active() && delivery.lifts == 13);
     assert(delivery.delivered.count == 1 && delivery.delivered.points[0].x == 322);
     step(t += 1000, 202, NX_SWIPE_PING, hw.touching());
     publish(hw, ContactFrame{});
@@ -109,6 +109,9 @@ int main(void) {
     assert(!LINE("NX769J SWIPE 0 left\n"));
     assert(!LINE("NX769J SWIPE 01 left\n"));
     assert(!LINE("NX769J SWIPE 12 tap\n"));
+    assert(LINE("NX769J SWIPE 999999999 right360\n") == nx_swipe_word(999999999, NX_SWIPE_RIGHT360, 0));
+    assert(LINE("NX769J SWIPE 14 left360\n") == nx_swipe_word(14, NX_SWIPE_LEFT360, 0));
+    assert(!LINE("NX769J SWIPE 14 left361\n"));
     assert(!LINE("NX769J SWIPE 1000000000 left\n"));
     assert(!LINE("NX769J SWIPE 123 left over\n"));
     assert(!LINE("NX769J SWIPE 123 le\0ft\n"));
@@ -166,9 +169,11 @@ class GestureTests(unittest.TestCase):
     def test_hid_and_trace(self):
         log = self.compile_run(STUBS + REPLAY, True)
         events = re.findall(r"NX769J SWIPE id=(\d+) event=(\w+) us=\d+ samples=(\d+)", log)
-        self.assertEqual(sum(e == "end" for _, e, _ in events), 10)
+        self.assertEqual(sum(e == "end" for _, e, _ in events), 12)
         self.assertEqual(sum(e == "cancel" for _, e, _ in events), 5)
         self.assertIn(("103", "end", "52"), events)
+        self.assertIn(("113", "end", "47"), events)
+        self.assertIn(("114", "end", "47"), events)
         self.assertIn(("202", "busy", "0"), events)
         self.assertIn(("203", "refused", "0"), events)
         self.assertIn(("205", "refused", "0"), events)

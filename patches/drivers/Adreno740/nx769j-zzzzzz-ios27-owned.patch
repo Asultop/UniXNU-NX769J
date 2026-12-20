@@ -1,0 +1,117 @@
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -207,7 +207,7 @@
+     if(!open_)return kIOReturnNotReady;
+     params->abi_version=NativeAdrenoAbiVersion;
+     params->input_bits=input_bits_;params->output_bits=output_bits_;
+-    params->flags=nx769j_access::Capability|NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
++    params->flags=nx769j_access::Capability|nx769j_access::Owned|NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
+         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u);params->max_bo_bytes=maxBoBytes();
+     return kIOReturnSuccess;
+ }
+@@ -649,16 +649,20 @@
+                     return kIOReturnNotPermitted;
+             }
+         }
+-        if(manifest && !plan_.resolve(packet_.flags,packet_.count,packet_.ranges,
++        nx769j_access::Scanout scope{};
++        const bool nxOwned=manifest && (packet_.flags&nx769j_access::Owned);
++        if(manifest && (!plan_.resolve(packet_.flags,packet_.count,packet_.ranges,
+             [&](nx769j_access::Range &r) {
+                 Entry *entry=find(r.handle);
+-                if(!entry || !entry->mapped_state || !entry->imported || entry->unreleasable)return false;
++                if(!entry || !entry->mapped_state || (!entry->imported && !nxOwned) || entry->unreleasable)return false;
++                if(nxOwned && !scope.include(r,entry->memory.bytes(),entry->imported,
++                            packet_.base.buffers[0].handle==r.handle))return false;
+                 r.handle=entry->mapped;
+                 uint64_t va=0;size_t bytes=0;unsigned p=0;
+                 if(vm_->describe(r.handle,&va,&bytes,&p) || !r.valid(bytes))return false;
+                 return (!(r.access&nx769j_access::Read) || (p&ArmSmmu4KRead)) &&
+                        (!(r.access&nx769j_access::Write) || (p&ArmSmmu4KWrite));
+-            })) {
++            }) || (nxOwned && (packet_.base.buffer_count!=1 || !scope.valid())))) {
+             ++invalidCount_;
+             if(invalidCount_<=3)printf("NX769J ACCESS invalid pid=%d flags=%x count=%u\n",
+                                       proc_selfpid(),packet_.flags,packet_.count);
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -128,6 +128,7 @@
+     bool excludesSurface(const nx769j_access::Plan &,const nx769j_fence::Surface &,unsigned &) const;
+     IOReturn publishMapped();
+     IOReturn maintainPlan(const nx769j_access::Plan &,bool completion);
++    IOReturn maintainJob(const nx769j_access::Plan &,bool completion);
+     /* The submit path saw a CPU-cached word that DRAM did not hold yet in a client's BO: from now on write-combined BOs are maintained
+      * like any other (sticky; the safe behaviour of int-070..097). */
+     void distrustWriteCombined() {distrust_write_combined_=true;}
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -356,7 +356,7 @@
+     IOReturn status=kIOReturnSuccess;
+     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
+     // Acquire completion writes before dropping the final mapping holds.
+-    if(job.plan.complete?vm->maintainPlan(job.plan,true):vm->acquireImported())return poison();
++    if(job.plan.complete?vm->maintainJob(job.plan,true):vm->acquireImported())return poison();
+     for(size_t i=0;i<job.count;++i) {
+         IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);
+         if(retired)status=retired;else ++stats_.references_retired;
+@@ -522,7 +522,7 @@
+     static uint32_t coherence_turn;
+     const bool sample=!(coherence_turn++&63);
+     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
+-    IOReturn status=plan?vm_->maintainPlan(*plan,false):vm_->publishMapped();
++    IOReturn status=plan?vm_->maintainJob(*plan,false):vm_->publishMapped();
+     if(!status && sample) {
+         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
+         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -499,6 +499,49 @@
+     __atomic_fetch_add(&nx769j_gpu_access_stats[4+phase],owned>>10,__ATOMIC_RELAXED);
+     __atomic_fetch_add(&nx769j_gpu_access_stats[6+phase],visited+plan.count,__ATOMIC_RELAXED);
+     __atomic_fetch_add(&nx769j_gpu_access_stats[8+phase],high_,__ATOMIC_RELAXED);
++    return kIOReturnSuccess;
++}
++// Both phases use the identical handle snapshot retained by NativeAdrenoSubmit.
++// Legacy method 19 keeps the original full owned walk. A missing hold after
++// acceptance is an invariant violation, never permission to skip the buffer.
++IOReturn NativeAdrenoVm::maintainJob(const nx769j_access::Plan &plan,bool completion)
++{
++    if(!plan.owned)return maintainPlan(plan,completion);
++    if(!attached_ || poisoned_ || !plan.complete || plan.count<5 || plan.count>nx769j_access::Max)
++        return kIOReturnNotReady;
++    uint64_t imports=0,owned=0;
++    for(unsigned i=0;i<plan.count;++i) {
++        const auto &r=plan.entries[i];
++        const Mapping *m=find(r.handle);
++        if(!m || !m->jobs || !m->memory || !r.valid(m->memory->bytes()) ||
++           r.offset || r.length()!=m->memory->bytes())return fail(ArmSmmu4KStateMismatch);
++        const bool writes=(r.access&nx769j_access::Write)!=0;
++        if(completion && !writes)continue;
++        if(coherentMapping(*m))continue;
++        const bool imported=m->memory->imported();
++        if(!imported && (m->deviceOnly || (completion &&
++           (!m->memory->system() || m->memory->writeCombined()))))continue;
++        IOReturn status;
++        if(imported && completion)
++            status=m->memory->acquireDeviceWrites(0,r.length(),NativeAdrenoPhaseComplete);
++        else
++            status=m->memory->publishForDevice(0,r.length(),writes,
++                completion?false:distrust_write_combined_,
++                completion?NativeAdrenoPhaseComplete:NativeAdrenoPhaseSubmit);
++        if(status)return fail(ArmSmmu4KIoError);
++        (imported?imports:owned)+=r.length();
++    }
++    const unsigned phase=completion?1u:0u;
++    __atomic_fetch_add(&nx769j_gpu_access_stats[phase],1,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&nx769j_gpu_access_stats[2+phase],imports>>10,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&nx769j_gpu_access_stats[4+phase],owned>>10,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&nx769j_gpu_access_stats[6+phase],plan.count,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&nx769j_gpu_access_stats[8+phase],high_,__ATOMIC_RELAXED);
++    static uint64_t seen[2],total[2];
++    const uint64_t kib=__atomic_add_fetch(&total[phase],owned>>10,__ATOMIC_RELAXED);
++    const uint64_t n=__atomic_add_fetch(&seen[phase],1,__ATOMIC_RELAXED);
++    if(n<=2 || !(n%64))IOLog("NX769J OWNED phase=%u n=%llu ranges=%u owned_kib=%llu\n",
++        phase,(unsigned long long)n,plan.count,(unsigned long long)kib);
+     return kIOReturnSuccess;
+ }
+ bool NativeAdrenoVm::surfaceWrites(const nx769j_access::Plan &plan,const nx769j_fence::Surface &surface,

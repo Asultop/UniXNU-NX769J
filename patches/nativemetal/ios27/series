@@ -23,3 +23,6 @@
 0023-ios27-command-sync.patch
 0024-ios27-blit-api.patch
 0025-ios27-pipeline-lru.patch
+0026-ios27-owned-bo.patch
+0027-ios27-shader-cache.patch
+0028-ios27-cp-clock.patch

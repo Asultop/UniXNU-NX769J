@@ -4,6 +4,10 @@ import json
 from pathlib import Path
 import re
 
+WAKE = re.compile(rb"NX769J WAKE n=(\d+) source=([01]) arms=(\d+) lock=(\d+) fence=(\d+) timer=(\d+) stale=(\d+)(?=[\r\n])")
+OWNED = re.compile(rb"NX769J OWNED phase=([01]) n=(\d+) ranges=(\d+) owned_kib=(\d+)(?=[\r\n])")
+CP_CLOCK = re.compile(rb"NX769J GPU CP timing enabled=([01]) state=([0-9a-f]+) hz=(\d+)(?=[\r\n])")
+
 
 WINDOW = re.compile(rb"NX769J RATE end=(\d+) format=(RGhA|BGRA) n=(\d+) us=(\d+) mdp=(\d+) "
                     rb"counter=([a-fA-F0-9]+) cache=(\d+) convert=(\d+) post=(\d+) latch=(\d+) "
@@ -132,6 +136,14 @@ def summarize(data):
                         (map(int, row) for row in dict.fromkeys(TICKET.findall(data))) if n]
     result["touch"] = []
     result["gpu_cost"] = []
+    result["cp_clock"] = [dict(enabled=bool(int(on)), state=int(state,16), hz=int(hz))
+                          for on,state,hz in dict.fromkeys(CP_CLOCK.findall(data))]
+    result["wake"] = [dict(n=n, source=source, arms=arms, lock=busy, fence=fence, timer=timer, stale=stale)
+                      for n,source,arms,busy,fence,timer,stale in
+                      (map(int,row) for row in dict.fromkeys(WAKE.findall(data))) if n]
+    result["owned"] = [dict(phase=phase, n=n, ranges=ranges, owned_kib=kib, mean_kib=round(kib/n,2))
+                       for phase,n,ranges,kib in (map(int,row) for row in dict.fromkeys(OWNED.findall(data)))
+                       if n and 5 <= ranges <= 60]
     # Driver-wide snapshots can include other processes and outstanding fences.
     # Keep both phases separate, independent of the conversion reply count.
     result["gpu_access"] = []

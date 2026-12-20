@@ -43,6 +43,27 @@ follow the [K90 ui-fps scenes](https://github.com/iola1999/hackios-redmi-k90-ann
 `home` is a short swipe from the bottom edge. The interface has no tap,
 arbitrary coordinate, key or repeat command.
 
+On R71 the desktop runner defaults to `left360` and `right360`. They
+cover the same 70% of the screen width at y=55% in 360 ms instead of
+400 ms. The 8 ms sampler generates 47 reports including lift in a
+delay-free run. Use `--horizontal-ms 400` for earlier firmware.
+
+On the first desktop page, with the background CDC reader stopped, run
+
+```sh
+python scripts/nx769j_ui_run.py --scene desktop --compare --out RUN1
+python scripts/nx769j_ui_run.py --scene desktop --compare --horizontal-ms 400 --out RUN2
+python scripts/nx769j_ui_run.py --summarize RUN1 RUN2
+```
+
+Each session first warms up with a 400 ms pair. The two measured runs
+use separate time windows on one connection. Renewing the handshake
+does not insert or repeat a gesture. The offline command checks capture
+hashes, rejects duplicates, replays the saved extents and sums panel
+time before dividing total intervals by time. Incomplete speed groups
+remain in the record but have no weight in the summary. Inspect the
+screen before interpreting a preset name as a verified scene.
+
 The touch worker samples a single linear motion every 8 ms using absolute
 deadlines. A real contact, sensor reset, matching `cancel`, USB session reset
 or EDL preparation interrupts playback and disarms it. Wait for `event=end`

@@ -1,4 +1,7 @@
 import io
+import hashlib
+import json
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -21,7 +24,8 @@ class Fake:
         if self.refuse:
             event = "refused"
         if event == "end":
-            for phase, x, dt in [(1, 10, 0), (2, 99, 17000), (3, 200, 55000)]:
+            duration = 360000 if preset.endswith("360") else 400000
+            for phase, x, dt in [(1, 10, 0), (2, 99, 17000), (3, 200, duration)]:
                 self.pending += f"NX769J TL p id={token} phase={phase} x={x} y=12 us={begin+dt}\n".encode()
             for n, dt in enumerate([10000, 26667, 43333]):
                 self.pending += (f"NX769J TL l n={begin+n} frame={n} us={begin+dt} "
@@ -35,6 +39,54 @@ class Fake:
 
 
 class Runner(unittest.TestCase):
+    def test_two_speeds_keep_distinct_windows(self):
+        for first in (360, 400):
+            cap = ui.Capture(Fake(), io.BytesIO())
+            cap.drain = lambda seconds: None
+            data = cap.compare(1, 60, False, first)
+            self.assertTrue(data["complete"], data)
+            a,b = data["runs"]
+            self.assertEqual([a["horizontal_ms"], b["horizontal_ms"]], [first,760-first])
+            self.assertTrue(set(a["expected"]).isdisjoint(b["expected"]))
+            self.assertLessEqual(a["offset"]+a["analyzed_bytes"], b["offset"])
+            self.assertEqual(a["gestures"][0]["duration_ms"],first)
+        self.assertEqual(ui.plan("desktop",1,2,360)[1],["left360","right360"])
+        self.assertEqual(ui.plan("cc",1,2,360)[1],["cc","close"])
+        with self.assertRaises(ValueError):
+            ui.plan("desktop",1,2,250)
+
+    def test_verify_pairs_and_refuse_duplicate_or_replaced_evidence(self):
+        cap = ui.Capture(Fake(),io.BytesIO())
+        cap.drain = lambda seconds: None
+        pair = cap.compare(1,60,False,360)
+        pair["sha256"] = hashlib.sha256(cap.data).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p/"cdc.raw").write_bytes(cap.data)
+            (p/"result.json").write_text(json.dumps(pair))
+            summary = ui.summarize_pairs([p])
+            self.assertEqual(summary["speeds"]["360"]["fps"],60)
+            self.assertEqual(summary["speeds"]["400"]["fps"],60)
+            with self.assertRaises(ValueError):
+                ui.summarize_pairs([p,p])
+            pair["runs"][0]["complete"] = False
+            (p/"result.json").write_text(json.dumps(pair))
+            self.assertIsNone(ui.summarize_pairs([p])["speeds"]["360"]["fps"])
+            (p/"cdc.raw").write_bytes(cap.data[:-1])
+            with self.assertRaises(ValueError):
+                ui.summarize_pairs([p])
+
+    def test_cost_deltas_require_matching_counters(self):
+        def batch(n, t):
+            return (f"NX769J GC perf n={n} wall_us={t} gpu_us={t} stamps=0/{n}/0/0/0 cache_us={t} submit_kib={n} acquire_kib={n} jobs={n}\n"
+                    f"NX769J GC timing n={n} encode_us=0 submit_us={t} clipped=0\n"
+                    f"NX769J ACCESS n={n} scoped={n}/{n} imports_kib=0/0 owned_kib={n}/{n} walked=0/0 full=0/0\n").encode()
+        data=batch(16,1000)*2+batch(32,17000)
+        self.assertEqual(ui.conversion_cost(data)["gpu_interval_ms"],1)
+        self.assertEqual(ui.conversion_cost(data)["conversions"],16)
+        self.assertIsNone(ui.conversion_cost(data+batch(32,18000)))
+        self.assertIsNone(ui.conversion_cost(batch(16,10000)+batch(32,200)))
+
     def test_plans(self):
         self.assertEqual(ui.plan("desktop")[1], ["left","right"] * 3)
         self.assertEqual(ui.plan("applib", 1), (["next","next"], ["up","down"], ["home"]))

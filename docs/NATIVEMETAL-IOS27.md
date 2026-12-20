@@ -271,6 +271,60 @@ run and the Control Center run lacked valid intervals for all gestures.
 The capture also contains a task switcher frame. No test inferred the
 foreground scene from the preset name.
 
+## R71 combined build
+
+Use the complete 28-patch series. Rebuild the arm64e Rust FFI and
+backend for 0026. Recompile the AIR cache, PM4 emitter and Objective-C++
+frontend for 0027 and 0028. Use the matching kernel, DarwinBoot observer
+and signed addon in the nativemetal profile. The build checks the
+presentation ABI and both fast gesture strings before packing.
+
+* R69 narrows owned-buffer maintenance for a complete, single-dispatch
+  display conversion. Method 19 negotiates bit 24 and retains the
+  imported surfaces, owned roots and command upload through retirement.
+  Incomplete jobs use conservative maintenance. Ordinary application
+  drawing still walks owned mappings.
+* The ring samples the 19.2 MHz CP counter on either side of the user
+  command buffers. Match the conversion sequence, submitting PID and
+  retired fence. Reject overwrites, replays and invalid tick intervals.
+  This interval ends before the final BV rendezvous. It excludes host
+  encoding, display latch and subsequent CPU cache work.
+* R70 posts one-shot IOKit software events after lock release or a
+  successful fence wait. The display thread still checks the fence.
+  Timer retries remain active. The board does not unmask a physical
+  GPU interrupt.
+* R71 bounds the in-memory shader cache to 128 entries and 4 MiB. A
+  serial utility queue writes verified blobs when storage is available.
+  Read-ahead uses up to 48 recent keys. The GMEM change skips unnecessary
+  preloads only for eligible interior clear tiles. Explicit loads and
+  edge contents remain protected.
+
+### Handset evidence
+
+The only boot_a write for R69 through R71 matched
+`be2ff66e7f17b425109f350110d612d49ed3b4c4b5fb130bfc09919563c55f0d`.
+The R68 backup, LUN4 GPT and recovery matched. The lock screen and home
+screen captures showed gradient wallpaper. The last sampled counters
+showed 1471 GOP swaps without errors and 1456 valid CP samples averaging
+1.421 ms. At 1408 conversions the seven-range plan averaged 2560 KiB
+of owned buffers on submission and zero on completion. The wake counters
+showed 1278 lock events, one fence event and 50612 timer checks.
+
+| Desktop swipe | Valid sets | Motion intervals | FPS | Commit and wait | Global cache time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| R68 400 ms | 1 | 38 | 26.35 | 13.31 ms | 9.25 ms |
+| R71 400 ms | 3 | 146 | 32.99 | 5.81 ms | 1.51 ms |
+| R71 360 ms | 3 | 113 | 31.13 | 5.48 ms | 1.41 ms |
+
+Five sessions ran both speeds in alternating order. One speed group
+lacked complete movement coverage and three had malformed timeline
+records. The runner excludes each affected speed group independently.
+FPS uses total movement intervals divided by elapsed panel time.
+Conversion costs use matching counter endpoints in each accepted run
+and include concurrent clients. These measurements do not isolate the
+effect of individual patches. The disk cache restart test ran on the
+host. A second phone boot would be needed to measure persistent hits.
+
 ## Source pins
 
 | Input | Revision |

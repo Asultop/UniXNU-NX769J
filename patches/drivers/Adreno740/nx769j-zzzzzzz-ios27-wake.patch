@@ -1,0 +1,27 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -569,11 +569,15 @@
+     }
+     clock[LockSince]=mach_absolute_time();
+ }
++// NX769J has no RBBM interrupt owner. A successful wait and a driver
++// unlock can wake a software event. Never call the listener under g.lock.
++extern "C" void nx769j_display_progress(uint32_t) __attribute__((weak_import));
+ static void unlockTimed(uint64_t *clock)
+ {
+     const uint64_t now=mach_absolute_time();
+     IOLockUnlock(g.lock);
+     if(clock)clock[LockHeld]+=now-clock[LockSince];
++    if(&nx769j_display_progress)nx769j_display_progress(0);
+ }
+ static uint32_t microseconds(uint64_t from,uint64_t to)
+ {
+@@ -643,6 +647,8 @@
+                 break;
+             }
+         }
++        if(status==kIOReturnSuccess && poll.fence && poll.fence<=UINT32_MAX && &nx769j_display_progress)
++            nx769j_display_progress(uint32_t(poll.fence));
+         const unsigned outcome=nx769j_note_wait_result(status,timeout_us,waited);
+         if(outcome>=3 && nx769j_adreno_wait_outcome[outcome]<=8) {
+             char who[20]={};proc_selfname(who,sizeof who);

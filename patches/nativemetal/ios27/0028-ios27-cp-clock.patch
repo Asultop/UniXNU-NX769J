@@ -1,0 +1,43 @@
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -236,4 +236,10 @@
+         afterWaitUs = nowUs();
+         if (cb.status != MTLCommandBufferStatusCompleted) return false;
++        // Only submit a timing ticket when this command retired.
++        if ([(id)cb isKindOfClass:[NMV2CommandBuffer class]]) {
++            NMV2CommandBuffer *completed = (NMV2CommandBuffer *)cb;
++            if (completed->_gpuFenceRetired && completed->_fenceValue <= UINT32_MAX)
++                retiredFence = (uint32_t)completed->_fenceValue;
++        }
+         if (destination == target) return true;
+         // Only the private compute command can authorize a direct flip.
+@@ -244,4 +250,5 @@
+     }
+ public:
++    uint32_t retiredFence = 0;
+     uint64_t beforeCommitUs = 0, afterWaitUs = 0;
+     Presenter(id<MTLDevice> dev, Staging out) : device(dev), output(out) {}
+@@ -326,4 +333,5 @@
+         if (status) return c.fail(11, status);
+         const uint64_t began = nowUs();
++        presenter.retiredFence = 0;
+         presenter.beforeCommitUs = presenter.afterWaitUs = 0;
+         unsigned directSlot = kSlots;
+@@ -338,12 +346,13 @@
+         const uint64_t copied = nowUs();
+         const uint32_t timing = phaseTimes(began, presenter.beforeCommitUs, presenter.afterWaitUs, copied);
+-        // NativeMetal currently exposes host scheduling times through the Metal
+-        // timestamp selectors. Report unsupported rather than counting them as GPU ticks.
+-        const GpuReport report = {s.sequence, 0, 2};
++        // The kernel resolves the CP interval for this exact completion.
++        // Never use a failed warm-up or a scheduled callback as a sample.
++        const uint32_t ticket = result ? 0u : presenter.retiredFence;
++        const GpuReport report = {s.sequence, ticket, ticket ? 5u : 2u};
+         const uint32_t diagnostic = c.invoke(0x7001, &report, sizeof(report), nullptr, 0);
+         status = c.complete(s.sequence, completionStatus(result, directSlot), timing);
+         ++frames;
+         if (status || result || frames == 1 || !(frames % 240))
+-            NSLog(@"NX769J NATIVEPRESENT frames=%u seq=%llu slot=%u fmt=%u us=%llu pre_10us=%u commit_wait_10us=%u gpu_us=%u valid=%u diag=%x stage=%u status=%x",
++            NSLog(@"NX769J NATIVEPRESENT frames=%u seq=%llu slot=%u fmt=%u us=%llu pre_10us=%u commit_wait_10us=%u fence=%u stamp_kind=%u diag=%x stage=%u status=%x",
+                   frames, s.sequence, directSlot, s.format, copied - began, timing & 0xffffu, timing >> 16,
+                   report.gpuUs, report.valid, diagnostic, result, status);

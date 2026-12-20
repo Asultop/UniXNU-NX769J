@@ -6,6 +6,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSBoolean.h>
@@ -486,8 +487,6 @@ __attribute__((weak)) bool native_adreno_fences_detail(uint32_t *, uint32_t *, u
 }
 struct NativeAdrenoSurfaceFenceInfo;
 bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
-void native_adreno_register_display_wake(void (*)(void *), void *) {}
-void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
-void native_adreno_disarm_display_watch(void) {}
+#include "Nx769jFenceWake.inc"
 
 }

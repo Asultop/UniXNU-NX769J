@@ -3,6 +3,7 @@
 // The boot page is never part of this handoff.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include "Nx769jCpTiming.h"
 #define native_gop_handoff_call nx769j_gop_dispatch
 #define native_gop_handoff_memory nx769j_unused_boot_memory
 #include <NativeGOPPresenter.cpp>
@@ -33,6 +34,7 @@ uint64_t encodeUs,submitUs;
 struct GpuStamp { uint64_t sequence; uint32_t gpuUs,valid; };
 static_assert(sizeof(GpuStamp)==16);
 uint64_t gcSequence,gcTimedSequence,gcBegin,gcCache,gcSubmit,gcAcquire;
+nx769j_cp::Slots gcCp;
 uint32_t gcJobs;
 uint64_t gcWallUs,gcCacheUs,gcSubmitKiB,gcAcquireKiB,gcGpuUs,gcCalls;
 unsigned gcCounter,gcStampStatus[5];
@@ -88,6 +90,12 @@ void beginCounters(uint64_t sequence) {
     __atomic_store_n(&gcSequence,sequence,__ATOMIC_RELEASE);
 }
 IOReturn endCounters(GpuStamp sample) {
+    // Format 5 carries the last retired conversion fence. The elapsed
+    // time must come from the kernel, never from a host wall clock.
+    if(sample.valid==5) {
+        sample.gpuUs=gcCp.get(sample.sequence,uint32_t(proc_selfpid()),sample.gpuUs);
+        sample.valid=sample.gpuUs?1:4;
+    }
     if(!sample.sequence || sample.valid>4 || (sample.valid!=1 && sample.gpuUs) ||
        (sample.valid==1 && (!sample.gpuUs || sample.gpuUs>10000000)))return kIOReturnBadArgument;
     uint64_t expected=sample.sequence;
@@ -123,6 +131,11 @@ IOReturn endCounters(GpuStamp sample) {
     }
     return kIOReturnSuccess;
 }
+}
+
+extern "C" void nx769j_cp_record(uint32_t pid,uint32_t fence,uint32_t latest,uint32_t status,
+                                   uint64_t begin,uint64_t end) {
+    gcCp.put(__atomic_load_n(&gcSequence,__ATOMIC_ACQUIRE),pid,fence,latest,status,begin,end);
 }
 
 extern "C" void nx769j_display_client_opened(void) {

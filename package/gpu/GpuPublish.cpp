@@ -395,6 +395,17 @@ publish()
 #endif
 	const IOReturn attached = gSubmit->attach(vm, ring);
 	const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
+#if NX769J_GPU_WAIT_RESULTS
+	// Query capacity before emitting any CP_REG_TO_MEM packets. The
+	// existing 64 timeline slots live at +512 in the ring fence page.
+	unsigned timing = 1;
+	PE_parse_boot_argn("nx769j-cp-time", &timing, sizeof(timing));
+	uint64_t begin = 0, end = 0;
+	const uint32_t stampState = ring->timeline(0, &begin, &end);
+	const bool stampOn = timing == 1 && !attached && !timer && (stampState & 5u) == 5u;
+	ring->setTimeline(stampOn);
+	say("CP timing enabled=%u state=%x hz=19200000", unsigned(stampOn), stampState);
+#endif
 	const unsigned ias = NativeAdrenoGpuContextInputBits();
 	gInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
 	gClock = commandClock();

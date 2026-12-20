@@ -1,0 +1,226 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -20260,6 +20260,9 @@
+     }
+ }
+ 
++// Only NativeGopScanout.h sets _nxConversionOnly. Mark this batch rather
++// than its thread or queue: unrelated commits can share both.
++extern "C" void nm_v2_batch_mark_nx_scanout(NmV2CommandBatch *);
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ - (id<MTLDevice>)device { return _device; }
+@@ -22349,6 +22352,9 @@
+             _committingTailBatch = YES;
+         }
+         BOOL tailPreFault = NO;
++        if (_nxConversionOnly && _diagDispatchCount == 1 && !_diagDrawCount &&
++            !segs.count && !tailReservationsHeld && !_hasEventWaits)
++            nm_v2_batch_mark_nx_scanout(_batch);
+         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
+                                              batch:_batch
+                                           outFence:&submittedFence
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1050,7 +1050,15 @@
+     }
+ }
+ 
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_batch_mark_nx_scanout(batch: *mut NmV2CommandBatch) {
++    if let Some(batch) = unsafe { batch.as_ref() } {
++        batch.nx_scanout.store(true, Ordering::Release);
++    }
++}
++
+ pub struct NmV2CommandBatch {
++    nx_scanout: AtomicBool,
+     owner_device_id: u64,
+     plan: Mutex<CommandPlan>,
+ }
+@@ -3428,6 +3436,7 @@
+         // Zero `d.inner` lock contention: check out pooled plan/leases from the leaf `batch_pools`.
+         let plan = d.checkout_plan(bid);
+         let batch = Box::new(NmV2CommandBatch {
++            nx_scanout: AtomicBool::new(false),
+             owner_device_id: d.device_id,
+             plan: Mutex::new(plan),
+         });
+@@ -8232,6 +8241,9 @@
+         // cache ownership (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!),
+         // drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
++        let nx_scanout = b.nx_scanout.swap(false, Ordering::AcqRel)
++            && d.chip_id == native_metal_schema::ADRENO750_CHIP_ID
++            && oq_scratch.is_none();
+         let phase1_res = {
+             let Ok(mut g) = d.inner.lock() else {
+                 d.checkin_plan(taken_plan);
+@@ -8308,7 +8320,7 @@
+                     let mut lrz_reset = false;
+                     let mut vsc_va = 0u64;
+                     let mut vsc_bytes = 0u32;
+-                    let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
++                    let lrz_invals = if nx_scanout || g.pending_lrz_invalidations.is_empty() {
+                         Vec::new()
+                     } else {
+                         core::mem::take(&mut g.pending_lrz_invalidations)
+@@ -8319,7 +8331,7 @@
+                 let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {
+                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+                 });
+-                if !lrz_disabled {
++                if !nx_scanout && !lrz_disabled {
+                     // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
+                     // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
+                     let has_depth_rp = prepared.telemetry.depth_pass_count > 0;
+@@ -8407,7 +8419,7 @@
+                 } else {
+                     d.chip_id != native_metal_schema::ADRENO750_CHIP_ID
+                 };
+-                if !vsc_disabled {
++                if !nx_scanout && !vsc_disabled {
+                     let has_rp = prepared.telemetry.sysmem_pass_count > 0
+                         || prepared.telemetry.gmem_pass_count > 0;
+                     let need_vsc_alloc = match g.vsc_bo {
+@@ -9328,7 +9340,17 @@
+                             ib2_patches: patches.as_slice(),
+                         })
+                         .collect();
+-                    let r = g.backend.submit_ib_segments_with_manifest(
++                    // Only the fixed nx_present compute kernel has a closed
++                    // binding set. Its explicit leases include shader and
++                    // private memory, descriptor/data arenas, LUT and layout.
++                    // No render, indirect, occlusion or profile storage.
++                    let owned = nx_scanout && has_compute && !has_render
++                        && seg_res.segment_count == 1 && seg_res.ib2_word_count == 0
++                        && lrz_scratch_va == 0 && vsc_bo_va == 0 && prof_ts_va == 0
++                        && prepared_submit.leases().iter()
++                            .any(|(_, access)| access & metal_plan::ACCESS_EXEC != 0);
++                    let r = g.backend.submit_nx_scanout_segments(
++                        owned,
+                         &submit_segs,
+                         &scoped_imports,
+                         None,
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1967,7 +1967,7 @@
+                 ib2_patches: &[],
+             })
+             .collect();
+-        self.submit_ibs_internal(&segs, None, wait_fence, wait_timeout_ns)
++        self.submit_ibs_internal(false, &segs, None, wait_fence, wait_timeout_ns)
+     }
+ 
+     /// Scoped-import variant of `submit_ibs` supporting upstream `UniXNU/Adreno740` Method 19
+@@ -1996,7 +1996,7 @@
+                 ib2_patches: &[],
+             })
+             .collect();
+-        self.submit_ibs_internal(&segs, Some(&accesses), wait_fence, wait_timeout_ns)
++        self.submit_ibs_internal(false, &segs, Some(&accesses), wait_fence, wait_timeout_ns)
+     }
+ 
+     /// Upstream `UniXNU/Adreno740` Method 19 `SubmitManifest` (`OPT-A1` + `P0-B1` `cpu_tag` skip)
+@@ -2016,7 +2016,7 @@
+                 ib2_patches: &[],
+             })
+             .collect();
+-        self.submit_ibs_internal(&segs, Some(scoped_imports), wait_fence, wait_timeout_ns)
++        self.submit_ibs_internal(false, &segs, Some(scoped_imports), wait_fence, wait_timeout_ns)
+     }
+ 
+     /// Method 19 `SubmitManifest` submission supporting intra-BO IB2 blocks packed at 64B-aligned
+@@ -2028,11 +2028,25 @@
+         wait_fence: Option<NmFenceToken>,
+         wait_timeout_ns: u64,
+     ) -> Result<NmFenceToken, XnuAdrenoError> {
+-        self.submit_ibs_internal(segments, Some(scoped_imports), wait_fence, wait_timeout_ns)
++        self.submit_ibs_internal(false, segments, Some(scoped_imports), wait_fence, wait_timeout_ns)
++    }
++
++    /// NX769J-only. The FFI permits this for the private one-dispatch
++    /// conversion batch after excluding implicit render/profiling buffers.
++    pub fn submit_nx_scanout_segments(
++        &mut self,
++        owned: bool,
++        segments: &[IbSubmitSegment<'_>],
++        leases: &[ScopedImportAccess],
++        wait_fence: Option<NmFenceToken>,
++        wait_timeout_ns: u64,
++    ) -> Result<NmFenceToken, XnuAdrenoError> {
++        self.submit_ibs_internal(owned, segments, Some(leases), wait_fence, wait_timeout_ns)
+     }
+ 
+     fn submit_ibs_internal(
+         &mut self,
++        nx_scanout: bool,
+         segments: &[IbSubmitSegment<'_>],
+         scoped_imports: Option<&[ScopedImportAccess]>,
+         wait_fence: Option<NmFenceToken>,
+@@ -2516,6 +2530,53 @@
+             } else {
+                 NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES
+             };
++            // Keep the entire legacy import packet intact until every
++            // owned root and the uploaded command buffer have resolved.
++            // The ring and pooled IB paths use different storage lifetimes.
++            let mut nx_flags = 0;
++            const NX_OWNED: u32 = 1 << 24;
++            if nx_scanout && !kernel_has_seed && self.params.flags & NX_OWNED != 0
++                && imports_all_valid && segments.len() == 1
++                && segments[0].ib2_words.is_empty() && segments[0].ib2_patches.is_empty()
++            {
++                let command = if let Some((start, _, _)) = ring_commit {
++                    self.pm4_ring.as_ref().and_then(|ring| {
++                        (ring.as_generation == self.address_space_generation &&
++                         ring.iova.checked_add(start as u64) == Some(sub.buffers[0].iova))
++                            .then_some((ring.handle, ring.size_bytes as u64))
++                    })
++                } else {
++                    uploaded.first().map(|b| (b.0,b.4))
++                };
++                if let (Some(leases), Some((ib_handle,ib_bytes))) = (scoped_imports,command) {
++                    let mut extra = Vec::new();
++                    let ok = leases.len() < max_entries && leases.iter().all(|entry| {
++                        let Some(bo) = self.bos.get(&entry.token.id) else { return false };
++                        if bo.is_imported {
++                            return resolved_imports.iter().any(|r| r.0 == bo.handle);
++                        }
++                        if bo.size_bytes == 0 || bo.size_bytes & 4095 != 0 ||
++                           bo.size_bytes >> 12 > u64::from(access_flags::PAGE_COUNT_MASK) ||
++                           bo.handle == 0 || bo.handle == ib_handle {
++                            return false;
++                        }
++                        extra.push((bo.handle,(bo.size_bytes >> 12) as u32,entry.is_write,0u64));
++                        true
++                    });
++                    // Preserve full BO extents, including a shared upload arena.
++                    if ok && extra.len() >= 2 && ib_handle != 0 && ib_handle == sub.buffers[0].handle
++                        && ib_bytes != 0 && ib_bytes & 4095 == 0
++                        && ib_bytes >> 12 <= u64::from(access_flags::PAGE_COUNT_MASK)
++                        && resolved_imports.len() == 2
++                        && resolved_imports.iter().any(|r| r.1 == 5425)
++                        && resolved_imports.iter().any(|r| r.1 == 2703 && r.2)
++                        && resolved_imports.len() + extra.len() < max_entries {
++                        resolved_imports.extend(extra);
++                        resolved_imports.push((ib_handle,(ib_bytes >> 12) as u32,false,0));
++                        nx_flags = NX_OWNED;
++                    }
++                }
++            }
+             let mut complete = imports_all_valid;
+             let mut reasons: u32 = 0;
+             if !imports_all_valid {
+@@ -2531,7 +2592,7 @@
+             self.manifest_seq = self.manifest_seq.wrapping_add(1);
+             let mut mreq = NativeAdrenoAbiSubmitManifest {
+                 base: sub,
+-                manifest_flags: manifest_flags::HAS_MANIFEST
++                manifest_flags: manifest_flags::HAS_MANIFEST | nx_flags
+                     | if complete { manifest_flags::COMPLETE } else { 0 }
+                     | if kernel_has_seed { manifest_flags::HAS_CPU_TAGS } else { 0 }
+                     | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),

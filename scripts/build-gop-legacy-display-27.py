@@ -415,7 +415,7 @@ wrapper = source.with_name('Nx769jGpuPresenter.inc')
 converted_presenter = presenter_build / 'NativeGOPPresenter.cpp'
 converted_presenter.write_bytes(wrapper.read_bytes())
 presenter_obj = presenter_build / 'NativeGOPPresenter.o'
-compile_cpp(converted_presenter, presenter_obj, extra=('-I', str(gop)))
+compile_cpp(converted_presenter, presenter_obj, extra=('-I', str(gop), '-I', str(source.parent)))
 check_object(presenter_obj.read_bytes(), 'NativeGOPPresenter')
 presenter_late = OUT / 'NativeGOPPresenter.late.o'
 run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
@@ -633,7 +633,9 @@ sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
            platform_headers / 'Sm8650QupDma.h',
            opp, opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')),
-           touch / 'Nx769jTouchRate.h', wrapper, Path(__file__).resolve()]
+           touch / 'Nx769jTouchRate.h', touch.parent / 'usb/Nx769jSwipe.h',
+           wrapper, source.with_name('Nx769jCpTiming.h'), source.with_name('Nx769jFenceWake.inc'),
+           Path(__file__).resolve()]
 
 
 def source_name(path):

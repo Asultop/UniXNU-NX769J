@@ -8,7 +8,7 @@ enum nx_swipe {
     NX_SWIPE_NONE, NX_SWIPE_PING, NX_SWIPE_CANCEL,
     NX_SWIPE_LEFT, NX_SWIPE_RIGHT, NX_SWIPE_UP, NX_SWIPE_DOWN,
     NX_SWIPE_NC, NX_SWIPE_CC, NX_SWIPE_CLOSE, NX_SWIPE_HOME,
-    NX_SWIPE_PREV, NX_SWIPE_NEXT
+    NX_SWIPE_PREV, NX_SWIPE_NEXT, NX_SWIPE_LEFT360, NX_SWIPE_RIGHT360
 };
 struct nx_swipe_line {
     char text[32];
@@ -54,6 +54,8 @@ static inline uint64_t nx_swipe_byte(struct nx_swipe_line *s, uint8_t byte, uint
     NX_MATCH("cancel", CANCEL);
     NX_MATCH("left", LEFT);
     NX_MATCH("right", RIGHT);
+    NX_MATCH("left360", LEFT360);
+    NX_MATCH("right360", RIGHT360);
     NX_MATCH("up", UP);
     NX_MATCH("down", DOWN);
     NX_MATCH("nc", NC);

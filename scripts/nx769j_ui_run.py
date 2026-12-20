@@ -10,7 +10,7 @@ import sys
 import time
 
 from nx769j_console_port import console_build
-from nx769j_display_rate import OBSERVER
+from nx769j_display_rate import OBSERVER, PERF, TIMING, ACCESS
 from nx769j_ui_fps import analyze
 
 PRESETS = {"desktop": ("left", "right"), "applib": ("up", "down"),
@@ -21,14 +21,48 @@ STOP = re.compile(rb"NX769J (?:WD RESET|GC failure|DIRECT quarantine|GPU fault|E
 MAX_BYTES = 64 << 20
 
 
-def plan(scene, rounds=None, pages=2):
+def plan(scene, rounds=None, pages=2, horizontal_ms=400):
     if rounds is None:
         rounds = 4 if scene in ("cc", "nc") else 3
     if not 1 <= rounds <= 5 or not 0 <= pages <= 5:
         raise ValueError("invalid rounds or page count")
     setup = ["next"] * pages if scene == "applib" else []
     cleanup = ["home"] if scene == "applib" else []
-    return setup, list(PRESETS[scene]) * rounds, cleanup
+    if horizontal_ms not in (360, 400):
+        raise ValueError("unknown horizontal duration")
+    names = list(PRESETS[scene])
+    if scene == "desktop" and horizontal_ms == 360:
+        names = [name + "360" for name in names]
+    return setup, names * rounds, cleanup
+
+
+def conversion_cost(data):
+    """Use matching counter endpoints inside the run, never whole-boot averages."""
+    def rows(pattern):
+        known = {}
+        for record in pattern.findall(data):
+            n, *fields = map(int, record)
+            if known.setdefault(n, fields) != fields:
+                known[n] = None
+        return {n: v for n, v in known.items() if v is not None}
+    perf, timing, access = map(rows, (PERF, TIMING, ACCESS))
+    samples = sorted(perf.keys() & timing.keys() & access.keys())
+    if len(samples) < 2:
+        return None
+    first, last = samples[0], samples[-1]
+    count = last - first
+    def delta(table):
+        return [b-a for a, b in zip(table[first], table[last])]
+    p, t, a = map(delta, (perf, timing, access))
+    if min(p+t+a) < 0 or sum(p[2:7]) != count:
+        return None
+    return dict(first=first, last=last, conversions=count,
+                worker_ms=round(p[0]/count/1000, 3),
+                commit_wait_ms=round(t[1]/count/1000, 3),
+                global_cache_ms=round(p[7]/count/1000, 3),
+                global_cache_mib=round((p[8]+p[9])/count/1024, 3),
+                owned_mib=round((a[4]+a[5])/count/1024, 3),
+                valid_stamps=p[3], gpu_interval_ms=round(p[1]/p[3]/1000, 3) if p[3] else None)
 
 
 def select_console(ports, location):
@@ -96,26 +130,32 @@ class Capture:
                 self.send(key, "cancel")
             raise
 
-    def run(self, scene, rounds, pages, hz, home=False):
-        setup, measured, cleanup = plan(scene, rounds, pages)
+    def run(self, scene, rounds, pages, hz, home=False, horizontal_ms=400):
+        setup, measured, cleanup = plan(scene, rounds, pages, horizontal_ms)
         if home:
             setup.insert(0, "home")
-        self.prelude = -1
-        self.drain(.75)
-        self.prelude = len(self.data)
+        if not self.commands:
+            self.prelude = -1
+            self.drain(.75)
+            self.prelude = len(self.data)
         self.command("ping")
         for preset in setup:
             self.command(preset)
             self.drain(.8)
         start = self.command("ping")["us"]
+        begin = len(self.data)
         ids = []
         for i, preset in enumerate(measured):
             ids.append(self.command(preset)["id"])
             self.drain(2 if i == len(measured)-1 else .8 if scene in ("cc", "nc") else 1.2)
-        data = OBSERVER.sub(b"", bytes(self.data[self.prelude:]))
+        data = OBSERVER.sub(b"", bytes(self.data[begin:]))
         report = analyze(data, hz, since_us=start)
         report.update(scene=scene, labels=measured, start_us=start, expected=ids,
-                      prelude_bytes=self.prelude, analyzed_bytes=len(self.data)-self.prelude, screen_verified=False)
+                      prelude_bytes=self.prelude, offset=begin, analyzed_bytes=len(self.data)-begin,
+                      horizontal_ms=horizontal_ms if scene == "desktop" else None,
+                      conversion=conversion_cost(data), screen_verified=False)
+        for gesture in report["gestures"]:
+            gesture["duration_ms"] = round((gesture["end_us"]-gesture["start_us"])/1000, 3)
         diag = report["diagnostics"]
         report["complete"] = ([g["id"] for g in report["gestures"]] == ids
                               and all(g["moving"] for g in report["gestures"])
@@ -125,19 +165,104 @@ class Capture:
                 self.command(preset)
         return report
 
+    def compare(self, rounds, hz, home, first_ms):
+        # Warm up with the original pair. Keep both speeds on the same USB
+        # session and exclude the unmeasured pair from the reports.
+        warm = self.run("desktop", 1, 0, hz, home, 400)
+        results = []
+        for ms in (first_ms, 760-first_ms):
+            report = self.run("desktop", rounds, 0, hz, False, ms)
+            for gesture in report["gestures"]:
+                if abs(gesture["duration_ms"] - ms) > 25:
+                    report["complete"] = False
+            results.append(report)
+        valid = all(r["complete"] for r in results)
+        return dict(scene="desktop", warmup=warm, runs=results, complete=valid,
+                    screen_verified=False, hz=hz)
+
+
+def summarize_pairs(paths):
+    """Verify and replay captures. Weight FPS by panel time, never by run count."""
+    groups = {360: [], 400: []}
+    skipped, seen = [], set()
+    for directory in paths:
+        record = json.loads((directory / "result.json").read_bytes())
+        raw = (directory / "cdc.raw").read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if record.get("sha256") != digest or digest in seen:
+            raise ValueError(f"changed or repeated capture {directory}")
+        seen.add(digest)
+        if record.get("error") or len(record.get("runs", [])) != 2:
+            skipped.append(dict(path=str(directory), reason="partial session"))
+            continue
+        if sorted(r["horizontal_ms"] for r in record["runs"]) != [360, 400]:
+            raise ValueError("expected a paired desktop run")
+        last = 0
+        for run in record["runs"]:
+            ms, start = run["horizontal_ms"], run["offset"]
+            end = start + run["analyzed_bytes"]
+            if not last <= start < end <= len(raw):
+                raise ValueError("overlapping or invalid capture extent")
+            last = end
+            data = OBSERVER.sub(b"", raw[start:end])
+            checked = analyze(data, record["hz"], since_us=run["start_us"])
+            rows = checked["gestures"]
+            durations = [round((g["end_us"]-g["start_us"])/1000,3) for g in rows]
+            ids = [g["id"] for g in rows]
+            problems = [k for k,v in checked["diagnostics"].items() if k!="echoes" and v]
+            if not ids or ids != run["expected"] or not all(g["moving"] for g in rows):
+                problems.append("incomplete movement coverage")
+            if any(abs(t-ms)>25 for t in durations):
+                problems.append("duration mismatch")
+            if not run["complete"] or problems:
+                skipped.append(dict(path=str(directory), ms=ms, reason=", ".join(problems) or "incomplete"))
+                continue
+            if checked["aggregate"] != run["aggregate"]:
+                raise ValueError("motion data does not match raw records")
+            groups[ms].append(dict(path=str(directory), duration_ms=durations, hz=record["hz"],
+                                    moving=checked["aggregate"]["moving"],
+                                    first_ms=checked["aggregate"]["touch_to_latch_p50_ms"],
+                                    conversion=conversion_cost(data)))
+    result = {}
+    for speed, runs in groups.items():
+        # Recover the integer number of panel refreshes before adding times.
+        seconds = sum(round(r["moving"]["seconds"]*r["hz"])/r["hz"] for r in runs)
+        n = sum(r["moving"]["intervals"] for r in runs)
+        costs = [r["conversion"] for r in runs if r["conversion"]]
+        mean = {}
+        for metric in ("commit_wait_ms", "global_cache_ms", "global_cache_mib", "gpu_interval_ms"):
+            weight = "valid_stamps" if metric == "gpu_interval_ms" else "conversions"
+            total = sum(c[weight] for c in costs)
+            mean[metric] = (round(sum(c[metric]*c[weight] for c in costs if c[weight])/total,3)
+                            if total else None)
+        result[str(speed)] = dict(runs=runs, intervals=n, seconds=round(seconds,6),
+                                  conversion_mean=mean, fps=round(n/seconds,3) if seconds else None)
+    return dict(speeds=result, excluded=skipped)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", choices=PRESETS, required=True)
+    parser.add_argument("--summarize", type=Path, nargs="+", help="replay paired capture directories offline")
+    parser.add_argument("--scene", choices=PRESETS)
     parser.add_argument("--rounds", type=int)
+    parser.add_argument("--horizontal-ms", choices=(360,400), type=int, default=360,
+                        help="desktop motion duration, or first measured speed for --compare")
+    parser.add_argument("--compare", action="store_true", help="warm up and run both desktop speeds")
     parser.add_argument("--pages", type=int, default=2)
     parser.add_argument("--hz", type=float, default=60.33)
     parser.add_argument("--home", action="store_true", help="perform an unmeasured home gesture first")
     parser.add_argument("--tail", type=int, choices=range(61), default=0, metavar="SEC",
                         help="keep reading pending preview rows after measurement for up to 60 seconds")
     parser.add_argument("--location", default="1-2.2")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    if args.summarize:
+        print(json.dumps(summarize_pairs(args.summarize), indent=2))
+        return 0
+    if not args.scene or not args.out:
+        parser.error("live runs require --scene and --out")
+    if args.compare and args.scene != "desktop":
+        parser.error("--compare is for desktop only")
     plan(args.scene, args.rounds, args.pages)
     if not 24 <= args.hz <= 240:
         parser.error("invalid measured panel frequency")
@@ -156,7 +281,11 @@ def main():
             try:
                 link.open()
                 link.dtr = True
-                report = session.run(args.scene, args.rounds, args.pages, args.hz, args.home)
+                if args.compare:
+                    report = session.compare(args.rounds, args.hz, args.home, args.horizontal_ms)
+                else:
+                    report = session.run(args.scene, args.rounds, args.pages, args.hz,
+                                         args.home, args.horizontal_ms)
                 session.drain(args.tail)
             except BaseException as exc:
                 report.update(error=str(exc), complete=False)
@@ -166,7 +295,12 @@ def main():
                 report.update(port=port, location=args.location, commands=session.commands,
                               sha256=hashlib.sha256(session.data).hexdigest())
                 (args.out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-        print(json.dumps({k: report[k] for k in ("scene", "complete", "aggregate", "diagnostics")}))
+        for item in report.get("runs", [report]):
+            moving = item["aggregate"]["moving"] or {}
+            print(json.dumps(dict(scene=item["scene"], complete=item["complete"],
+                                  ms=item["horizontal_ms"], fps=moving.get("fps"),
+                                  p95_ms=moving.get("p95_ms"), conversion=item["conversion"],
+                                  diagnostics=item["diagnostics"])))
         return 0 if report["complete"] else 2
 
 

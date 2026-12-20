@@ -1,0 +1,15 @@
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -9,3 +9,4 @@
+ extern "C" void proc_selfname(char *, int);
++extern "C" void nx769j_cp_record(uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);
+-
++
+ /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
+@@ -373,4 +374,6 @@
+         NativeAdrenoRing *r=ringOfFence(job.fence);
+         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
++        if(executed && !job.nx_suppressed && !job.replays && job.owner>0 && r && stamped==31)
++            nx769j_cp_record(uint32_t(job.owner),job.fence,r->lastSubmitted(),stamped,start,end);
+         gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
+         if(native_adreno_tl_cap) {

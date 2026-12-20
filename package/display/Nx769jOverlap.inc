@@ -70,6 +70,14 @@
             nxRetryHead();
             return;
         }
+        // Validation can be withdrawn or a queue record reused while
+        // the producer is running. Drop that result before parking it.
+        // During snapshot deferral the old head is still in the family
+        // queue. nxResume() rechecks the successor after retirement.
+        if(!snapshotPin.hasDeferredRetire() && !nxStillQueued()) {
+            nxRetryHead();
+            return;
+        }
         nxNext.done=mach_absolute_time();
         if(latchRequest || snapshotPin.hasDeferredRetire()) {
             ++nxEarly;

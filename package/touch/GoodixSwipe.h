@@ -12,6 +12,8 @@ struct SwipePath {
         switch (code) {
         case NX_SWIPE_LEFT:  return {850, 550, 150, 550, 400};
         case NX_SWIPE_RIGHT: return {150, 550, 850, 550, 400};
+        case NX_SWIPE_LEFT360:  return {850, 550, 150, 550, 360};
+        case NX_SWIPE_RIGHT360: return {150, 550, 850, 550, 360};
         case NX_SWIPE_UP:    return {500, 780, 500, 250, 450};
         case NX_SWIPE_DOWN:  return {500, 350, 500, 750, 450};
         case NX_SWIPE_NC:    return {300,   5, 300, 750, 450};
