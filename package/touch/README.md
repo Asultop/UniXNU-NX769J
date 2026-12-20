@@ -7,8 +7,9 @@ The touch controller is a Goodix GT9916R (`goodix,brl-d`, Berlin-D).
 The supervised RAM image requires `nx769j-hid=1` and `nx769j-touch=1`.
 `build-gop-legacy-display-27.py` builds the bus, contact worker and HID adapter
 against the retained IOHIDFamily. The SPI digitizer and SPMI side keys have
-separate `NativeHidInput` instances, descriptors and work loops. No synthetic
-press, Home event or 20F66 canvas correction is used.
+separate `NativeHidInput` instances, descriptors and work loops. Physical
+input uses the unmodified sensor grid. Automated input requires a diagnostic
+USB session and an explicit request for each swipe.
 
 The driver checks the RSC version, L14B vote, Berlin identity and checksums.
 Only the measured 18 by 40 grid with event buffer `0x10308` starts polling.
@@ -29,6 +30,36 @@ On USB check `TOUCH chip`, `ic info`, `running` and advancing `polls` first.
 Then wait for `HID touch interface=1 driver=1 registered=1 active=1`. With
 a real finger, check `downs`, `contacts` and `HID report=3` status. A clean
 report only proves kernel acceptance. Check the panel response separately.
+
+### Diagnostic swipe replay
+
+The physical observer accepts `NX769J SWIPE <id> <preset>\n` on the 24A446
+console. Send one line at a time and wait for a matching reply. Use a fresh
+positive decimal ID of up to nine digits for each gesture. A successful
+`ping` replies with `event=ready` and arms the idle worker for 60 seconds.
+Each completed gesture restarts this interval. The trajectory presets
+`left`, `right`, `up`, `down`, `nc`, `cc`, `close`, `home`, `prev` and `next`
+follow the [K90 ui-fps scenes](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/09b967f5b67a6d21e72a8bd71003bd19041f0f70/tools/k90auto/ui-fps.py).
+`home` is a short swipe from the bottom edge. The interface has no tap,
+arbitrary coordinate, key or repeat command.
+
+The touch worker samples a single linear motion every 8 ms using absolute
+deadlines. A real contact, sensor reset, matching `cancel`, USB session reset
+or EDL preparation interrupts playback and disarms it. Wait for `event=end`
+before sending another gesture. Treat a timeout, `cancel`, `busy` or `refused`
+as an incomplete test and check the displayed screen before retrying.
+Only one command fits the observer mailbox. A second command before the
+first has been consumed may overwrite it.
+
+`NX769J TL p` uses Mach time in microseconds and coordinates in thousandths.
+Phases 1 to 4 indicate down, move, lift and cancellation. Each successful
+gesture enables the display timeline until two seconds after lift. The
+physical observer writes only the 64-byte command extension advertised
+by a matching kernel. The console ring, watchdog offsets, EDL handshake
+and boot arguments stay unchanged.
+
+Run `python scripts/test_nx769j_gesture.py` to check the command parser,
+the ten trajectories, cancellation, rejection and lift recovery on the host.
 
 ## Shared controller and 20F66 integration
 

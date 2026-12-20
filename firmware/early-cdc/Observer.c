@@ -3,6 +3,7 @@
  * PAC fixups or allocator. The only USB writer runs here until reset. */
 #include "Handoff.h"
 #include "Nx769jEarlyConsole.h"
+#include "Nx769jSwipe.h"
 #include "Nx769jCdcWatchdog.h"
 #include "Nx769jEdl.h"
 #define NX769J_CDC_BUILD "24A446"
@@ -150,10 +151,25 @@ static uint64_t deadline, offered;
 static struct nx_wd_line feed;
 static struct nx_edl_input edl;
 static unsigned pending, kernel_watchdog;
-static void input(uint8_t byte)
+static struct nx_swipe_line swipe;
+static void publish_swipe(volatile struct nx_early_console *m, uint64_t word)
+{
+    /* Never write beyond the original console prefix on a legacy kernel.
+     * Only a live diagnostic Goodix worker advertises this extra cache line. */
+    if (kernel_watchdog && m->swipe_ready == NX_SWIPE_MAGIC && !m->reached[30] && !m->reached[31]) {
+        barrier(NULL);
+        m->swipe_command = word;
+        barrier(NULL);
+    }
+}
+static void input(volatile struct nx_early_console *m, uint8_t byte)
 {
     uint64_t now = counter_ticks();
     if (edl.challenge && now - offered >= 15 * counter_hz) edl.challenge = 0;
+    if (!edl.challenge) {
+        uint64_t word = nx_swipe_byte(&swipe, byte, now);
+        if (word) publish_swipe(m, word);
+    }
     if (!kernel_watchdog && nx_wd_byte(&feed, byte) && !edl.challenge && now < deadline &&
         DWC3_TX_BYTES - dwc3_queued(dev) >= 128) {
         deadline = now + NX_WD_FEED_SECONDS * counter_hz;
@@ -163,6 +179,7 @@ static void input(uint8_t byte)
     }
     switch (nx_edl_byte(&edl, byte)) {
     case NX_EDL_PREPARE:
+        publish_swipe(m, nx_swipe_word(0, NX_SWIPE_CANCEL, now));
         if (!edl.challenge) { offered = now; edl.challenge = now | 1; }
         number("\r\nNX769J EDL READY ", edl.challenge);
         emit("\r\n");
@@ -175,12 +192,14 @@ static void input(uint8_t byte)
     }
 }
 
-static void reset_session(void)
+static void reset_session(volatile struct nx_early_console *m, unsigned connected)
 {
     /* The lease belongs to the boot. Never renew it across a USB reset. */
     pending = 0;
     edl = (struct nx_edl_input){0};
     feed = (struct nx_wd_line){0};
+    swipe = (struct nx_swipe_line){0};
+    if (connected) publish_swipe(m, nx_swipe_word(0, NX_SWIPE_CANCEL, counter_ticks()));
     uint8_t discard[64];
     while (dwc3_read(dev, discard, sizeof(discard))) {}
 }
@@ -232,7 +251,7 @@ void observer(struct nx_diag_handoff *h)
         }
         if (!live) { delay_us(NULL, 1000); continue; }
         if (dwc3_poll(dev, 32) < 0) {
-            reset_session();
+            reset_session(m, connected);
             connected = 0;
             live = dwc3_restart(dev) == 0;
             delay_us(NULL, 1000);
@@ -241,8 +260,8 @@ void observer(struct nx_diag_handoff *h)
         if (!dwc3_ready(dev) || generation != dwc3_rx_generation(dev) || overflow != dwc3_rx_overflow(dev)) {
             generation = dwc3_rx_generation(dev);
             overflow = dwc3_rx_overflow(dev);
+            reset_session(m, connected);
             connected = 0;
-            reset_session();
         } else {
             if (!connected && DWC3_TX_BYTES - dwc3_queued(dev) >= sizeof(h->log) + 128) {
                 emit("\r\nNX769J DARWINBOOT 24A446 ExitBootServices OK cpu=1 WD armed boot=45 feed=15\r\n");
@@ -264,7 +283,7 @@ void observer(struct nx_diag_handoff *h)
                 }
                 uint8_t bytes[64];
                 size_t count = dwc3_read(dev, bytes, sizeof(bytes));
-                for (size_t i = 0; i < count && !pending; ++i) input(bytes[i]);
+                for (size_t i = 0; i < count && !pending; ++i) input(m, bytes[i]);
                 report(m);
             } else if (pending && !dwc3_queued(dev)) {
                 const char *failure = nx_edl_reset(edl_smc);

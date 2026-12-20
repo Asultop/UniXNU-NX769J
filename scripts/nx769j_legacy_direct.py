@@ -75,6 +75,7 @@ def patch(text: str) -> str:
 extern "C" unsigned nx769j_scanout_mode(void);
 extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" uint64_t nx769j_last_touch_abs(void);
+extern "C" uint32_t nx769j_ui_trace_active(void);
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
 extern "C" void nx769j_gc_disable(void);
 extern "C" bool nx769j_gc_reserve(unsigned);

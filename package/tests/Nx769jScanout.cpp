@@ -2,6 +2,12 @@
 // Exercise the production scanout methods with simulated DMA ownership.
 #include <cassert>
 #include <cstdint>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+static uint32_t tracing;
+static char timeline[240];
+static uint32_t nx769j_ui_trace_active() { return tracing; }
 
 using addr64_t = uintptr_t;
 static void absolutetime_to_nanoseconds(uint64_t ticks,uint64_t *ns) { *ns=ticks*1000; }
@@ -56,7 +62,13 @@ struct Display {
     bool unmapOk=true, directBoot=true, shadowValid=true, transferred=false;
     const OriginalLegacySwapRequest *latchRequest=nullptr, *stagedRequest=nullptr;
     unsigned native_legacy_direct[4]{};
-    void IOLog(const char *, ...) {}
+    void IOLog(const char *format, ...) {
+        if(!std::strstr(format,"NX769J TL l "))return;
+        va_list args;
+        va_start(args,format);
+        std::vsnprintf(timeline,sizeof(timeline),format,args);
+        va_end(args);
+    }
     uint64_t latchStart=0;
     bool nx769j_display_dpu_map(unsigned i, const uint64_t *pages, unsigned count) {
         assert(!pages && !count && directSlots[i].memory->completed==0);
@@ -345,7 +357,11 @@ int main() {
     rate.nxFenceDone=21400;
     rate.nxGpuDone=22400;
     rate.nxTouch=19900;
+    assert(!timeline[0]);
+    tracing=1;
     sample(36666,0);
+    assert(!std::strcmp(timeline,"NX769J TL l n=1 frame=0 us=36666 fence=200 gpu=1000 copy=9000 swap=21000\n"));
+    tracing=0;
     assert(rate.nxWait.n==1 && rate.nxWait.producer==1000 && rate.nxWait.queue==200);
     assert(rate.nxWait.fence==200 && rate.nxWait.gpu==1000 && rate.nxWait.map==266);
     assert(rate.nxWait.touches==1 && rate.nxWait.age==1100 && rate.nxWait.touchLatch==16766);

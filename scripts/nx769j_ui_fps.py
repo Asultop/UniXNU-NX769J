@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Adapted from tools/k90auto/{ui-fps,hitch}.py at
+# https://github.com/iola1999/hackios-redmi-k90-annibale/tree/09b967f5b67a6d21e72a8bd71003bd19041f0f70
+# Copyright (c) 2026 hackios-redmi-k90-annibale contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Measure single-contact swipes from one NX769J CDC test session.
+
+Use device timestamps and the DPU frame counter. First-latch latency starts at
+touch down and ends at the first latch validated during contact. This measures
+the pipeline timing, without establishing which pixels changed. Fence, GPU
+worker round trip and copy durations may overlap. Long-frame labels show which
+measurements exceeded one beat, without attributing unmeasured producer time.
+"""
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import Counter
+import json
+import math
+from pathlib import Path
+import re
+from typing import NamedTuple
+
+
+POINT = re.compile(rb"NX769J TL p id=(\d{1,10}) phase=([1234]) x=(\d{1,10}) y=(\d{1,10}) "
+                   rb"us=(\d{1,20})(?=[\r\n])")
+LATCH = re.compile(rb"NX769J TL l n=(\d{1,10}) frame=(\d{1,10}) us=(\d{1,20}) "
+                   rb"fence=(\d{1,10}) gpu=(\d{1,10}) copy=(\d{1,10}) swap=(\d{1,20})(?=[\r\n])")
+U32 = (1 << 32) - 1
+U64 = (1 << 64) - 1
+GROUPS = ("moving", "post_release", "touch_anim")
+
+
+class Latch(NamedTuple):
+    n: int
+    frame: int
+    us: int
+    fence: int
+    gpu: int
+    copy: int
+    swap: int
+
+
+def _records(data, since_us, diag):
+    """An IOLog line can appear twice, with and without a timestamp prefix."""
+    points, latches = {}, {}
+    for match in POINT.finditer(data):
+        diag["malformed"] -= 1
+        finger, phase, x, y, us = map(int, match.groups())
+        if max(finger, x, y) > U32 or us > U64:
+            diag["malformed"] += 1
+            continue
+        if us <= since_us:
+            continue
+        key, value = (us, finger), (phase, x, y)
+        if key in points:
+            if points[key] != value:
+                points[key] = None  # Break this contact at the conflicting record.
+                diag["point_conflicts"] += 1
+            else:
+                diag["echoes"] += 1
+        else:
+            points[key] = value
+    for match in LATCH.finditer(data):
+        diag["malformed"] -= 1
+        row = Latch(*map(int, match.groups()))
+        if (max(row.n, row.frame, row.fence, row.gpu, row.copy) > U32
+                or row.us > U64 or row.swap > row.us):
+            diag["malformed"] += 1
+            continue
+        if row.us <= since_us:
+            continue
+        if row.n in latches:
+            if latches[row.n] != row:
+                latches[row.n] = None
+                diag["latch_conflicts"] += 1
+            else:
+                diag["echoes"] += 1
+        else:
+            latches[row.n] = row
+    rows = sorted((row for row in latches.values() if row), key=lambda r: r.us)
+    return sorted(points.items()), rows
+
+
+def _contacts(points, diag):
+    """Automation sends one contact. Stop animations at the next down, even if cancelled."""
+    active = None
+    ends = []
+    contacts = []
+    for (us, finger), sample in points:
+        phase, x, y = sample or (0, 0, 0)
+        if phase == 1:
+            if active is not None:
+                diag["incomplete"] += 1
+            active = finger
+            start, pos, moves = us, (x, y), []
+            ends.append(us)
+        elif active is None or active != finger:
+            diag["orphan_points"] += 1
+        elif phase == 2:
+            if pos != (x, y):
+                moves.append(us)
+                pos = (x, y)
+        else:
+            if phase == 3:
+                contacts.append((finger, start, us, moves, len(ends)))
+            else:
+                diag["cancelled"] += 1
+            active = None
+    if active is not None:
+        diag["incomplete"] += 1
+    for finger, start, end, moves, index in contacts:
+        stop = ends[index] if index < len(ends) else max(end + 1, start + 2_000_000)
+        yield finger, start, end, moves, stop
+
+
+def _quantile(ordered, p):
+    return ordered[math.ceil(p * len(ordered)) - 1]
+
+
+def _summary(intervals, hz):
+    if not intervals:
+        return None
+    beats = sorted(n for n, _ in intervals)
+    count = len(beats)
+    one, two = beats.count(1), beats.count(2)
+    seconds = sum(beats) / hz
+    causes = Counter()
+    hitches = []
+    for n, row in intervals:
+        if n < 3:
+            continue
+        phases = dict(fence=row.fence, gpu=row.gpu, copy=row.copy)
+        label = "+".join(k for k, v in phases.items() if v > 1e6 / hz) or "unattributed"
+        causes[label] += 1
+        hitches.append(dict(n=row.n, us=row.us, beats=n, label=label,
+                            **{k + "_ms": v / 1000 for k, v in phases.items()}))
+    return dict(intervals=count, seconds=round(seconds, 6), fps=round(count / seconds, 3),
+                one_beat_pct=round(100 * one / count, 2), two_beat_pct=round(100 * two / count, 2),
+                three_plus_pct=round(100 * (count - one - two) / count, 2),
+                max_ms=round(beats[-1] * 1000 / hz, 3),
+                **{f"p{p}_ms": round(_quantile(beats, p / 100) * 1000 / hz, 3) for p in (50, 95, 99)},
+                **{f"over_{ms}ms": sum(n * 1000 >= ms * hz for n in beats) for ms in (25, 50, 90)},
+                long_causes=dict(causes),
+                top_long=sorted(hitches, key=lambda h: -h["beats"])[:6])
+
+
+def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
+    """Analyze a fresh capture. Empty groups have no FPS estimate."""
+    if not math.isfinite(hz) or not 1 <= hz <= 1000:
+        raise ValueError("panel frequency must be between 1 and 1000 Hz")
+    beat = 1e6 / hz
+    diag = Counter(malformed=data.count(b"NX769J TL p ") + data.count(b"NX769J TL l "),
+                   echoes=0, point_conflicts=0, latch_conflicts=0, cancelled=0, incomplete=0,
+                   orphan_points=0, gaps=0, invalid_intervals=0)
+    points, rows = _records(data, since_us, diag)
+    times = [r.us for r in rows]
+    gestures = []
+    totals = {name: [] for name in GROUPS}
+    latencies = []
+    for finger, start, end, moves, stop in _contacts(points, diag):
+        lo, hi = bisect_left(times, start), bisect_left(times, stop)
+        first = next(((r.us - start) / 1000 for r in rows[lo:hi]
+                      if r.us <= end and r.swap and r.swap >= start), None)
+        if first is not None:
+            latencies.append(first)
+        groups = {name: [] for name in GROUPS}
+        for i in range(lo + 1, hi):
+            a, b = rows[i - 1], rows[i]
+            observed = b.us - a.us
+            n = (b.frame - a.frame) & U32
+            if (b.n - a.n) & U32 != 1:
+                diag["gaps"] += 1
+                if a.us >= end:
+                    break
+                continue
+            # One beat of observation jitter and up to 1% panel clock drift.
+            if not n or not observed or abs(n * beat - observed) > beat + observed * .01:
+                diag["invalid_intervals"] += 1
+                if a.us >= end:
+                    break
+                continue
+            # Keep every long movement interval. Only a post-release idle
+            # interval ends the animation, even if the next scene is still far away.
+            if a.us >= end:
+                if n * 1000 >= 90 * hz:
+                    break
+                groups["post_release"].append((n, b))
+            if b.us <= end and bisect_right(moves, a.us) < bisect_right(moves, b.us):
+                groups["moving"].append((n, b))
+            groups["touch_anim"].append((n, b))
+        for name in GROUPS:
+            totals[name].extend(groups[name])
+        gestures.append(dict(id=finger, start_us=start, end_us=end, moves=len(moves),
+                             first_latch_ms=first, **{k: _summary(v, hz) for k, v in groups.items()}))
+    aggregate = {k: _summary(v, hz) for k, v in totals.items()}
+    aggregate.update(matched_periods=len(latencies), total_periods=len(gestures),
+                     touch_to_latch_p50_ms=_quantile(sorted(latencies), .5) if latencies else None)
+    return dict(hz=hz, gestures=gestures, aggregate=aggregate, diagnostics=dict(diag))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("--hz", type=float, required=True, help="measured DPU refresh frequency")
+    parser.add_argument("--since-us", type=int, default=-1, help="ignore events through this device timestamp")
+    args = parser.parse_args()
+    try:
+        report = analyze(args.capture.read_bytes(), args.hz, since_us=args.since_us)
+    except (OSError, ValueError) as e:
+        parser.error(str(e))
+    print(json.dumps(report, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

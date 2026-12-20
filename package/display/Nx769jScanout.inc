@@ -61,6 +61,17 @@
             absolutetime_to_nanoseconds(ticks,&ns);
             return ns/1000;
         };
+        // Report only hardware-confirmed flips. Keep the kernel sequence
+        // across gestures so the decoder can detect a lost CDC record.
+        if(nx769j_ui_trace_active() && nxValidated && nxValidated<=nxEntry &&
+           nxEntry<=nxFenceDone && nxFenceDone<=r.begin &&
+           (!nxGpuDone || (nxGpuDone>=nxFenceDone && nxGpuDone<=r.begin))) {
+            IOLog("NX769J TL l n=%u frame=%u us=%llu fence=%u gpu=%u copy=%u swap=%llu\n",
+                  nxConfirmed+1,frame,(unsigned long long)micros(now),
+                  unsigned(micros(nxFenceDone-nxEntry)),
+                  nxGpuDone?unsigned(micros(nxGpuDone-nxFenceDone)):0u,
+                  unsigned(micros(r.copied-r.begin)),(unsigned long long)micros(nxValidated));
+        }
         const uint64_t gap=r.last && now>r.last?micros(now-r.last):0;
         const uint32_t delta=frame-r.frame;
         const bool active=gap && gap<=500000 && r.source==nxSubmitSource &&

@@ -15,6 +15,7 @@
 #include "GoodixContacts.h"
 #ifdef NX769J_HID_27
 #include "GoodixDigitizer.h"
+#include "GoodixSwipe.h"
 #include "Nx769jTouchRate.h"
 #include <mach/mach_time.h>
 #endif
@@ -31,6 +32,12 @@ void thread_deallocate(thread_t thread);
 void nx769j_opp_touch(uint64_t now);
 uint32_t nx769j_gop_copy_number(void);
 int nx769j_hid_touch(const uint8_t *report, unsigned size);
+uint32_t nx769j_ui_trace_active(void);
+#if defined(KERNEL) || defined(NX769J_SWIPE_FIXTURE)
+uint64_t nx769j_swipe_poll(void);
+#else
+static uint64_t nx769j_swipe_poll(void) { return 0; }
+#endif
 #else
 void sweet_hid_touch(int finger, int down, int x, int y);
 void nx769j_dvfs_touch(void);
@@ -171,8 +178,116 @@ bool send_report(const DigitizerReport &report)
 	return nx769j_hid_touch(report.bytes, sizeof(report.bytes));
 }
 
+// Only the Goodix poll thread sends HID reports, including synthetic ones.
+// Preserve the existing delivery queue so a rejected lift is retried before
+// the corresponding ID can be used for either kind of input.
+struct Replay {
+	SwipePath path;
+	uint64_t armedUntil, began;
+	unsigned id, samples, next, x, y;
+	uint32_t trace;
+	uint64_t traceUntil;
+
+	void reply(unsigned token, const char *event, unsigned count) {
+		printf("NX769J SWIPE id=%u event=%s us=%llu samples=%u\n", token, event,
+		    micros(mach_absolute_time()), count);
+	}
+
+	void point(unsigned phase, unsigned long long us) {
+		printf("NX769J TL p id=%u phase=%u x=%u y=%u us=%llu\n", id, phase, x, y, us);
+	}
+
+	void stop(bool cancel) {
+		if (cancel) {
+			armedUntil = 0;
+			__atomic_store_n(&trace, 0, __ATOMIC_RELEASE);
+		}
+		if (!id) return;
+		bool lifted = delivery.submit(ContactFrame{}, send_report);
+		auto done = micros(mach_absolute_time());
+		if (!lifted) {
+			armedUntil = 0;
+			__atomic_store_n(&trace, 0, __ATOMIC_RELEASE);
+			cancel = true;
+		}
+		if (!cancel) {
+			armedUntil = done + 60000000;
+			__atomic_store_n(&traceUntil, done + 2000000, __ATOMIC_RELEASE);
+		}
+		point(cancel ? 4 : 3, done);
+		reply(id, cancel ? "cancel" : "end", samples + unsigned(lifted));
+		id = 0;
+	}
+
+	void tick(uint64_t word, bool physical) {
+		const auto now = micros(mach_absolute_time());
+		if (!id && __atomic_load_n(&trace, __ATOMIC_RELAXED) && now >= traceUntil)
+			__atomic_store_n(&trace, 0, __ATOMIC_RELEASE);
+		if (word) {
+			const unsigned token = unsigned((word >> 4) & 0x3fffffff);
+			const unsigned op = unsigned(word & 15);
+			if (op == NX_SWIPE_CANCEL && (!token || token == id)) {
+				stop(true);
+				return;
+			}
+			if (id || physical || delivery.pending || delivery.delivered.count) {
+				reply(token, "busy", 0);
+			} else if (op == NX_SWIPE_PING) {
+				armedUntil = now + 60000000;
+				reply(token, "ready", 0);
+			} else if (!token || now >= armedUntil || !SwipePath::get(op).duration()) {
+				reply(token, "refused", 0);
+			} else {
+				path = SwipePath::get(op);
+				id = token;
+				samples = next = 0;
+				began = now;
+			}
+		}
+		if (!id || now - began < next) return;
+		if (now - began > path.duration() + 50000) {
+			stop(true);
+			return;
+		}
+		// Skip missed ticks instead of bursting through stale coordinates.
+		const unsigned at = now - began >= path.duration() ? path.duration() :
+		    unsigned(now - began) / 8000 * 8000;
+		const unsigned px = path.position(path.x0, path.x1, at);
+		const unsigned py = path.position(path.y0, path.y1, at);
+		ContactFrame frame{};
+		frame.points[0] = {0, uint16_t((px * (1116 * 16 - 1) + 500) / 1000),
+		    uint16_t((py * (2480 * 16 - 1) + 500) / 1000)};
+		frame.count = frame.mask = 1;
+		if (!delivery.submit(frame, send_report)) {
+			if (samples) stop(true);
+			else {
+				reply(id, "refused", 0);
+				id = 0;
+				armedUntil = 0;
+			}
+			return;
+		}
+		const auto done = mach_absolute_time();
+		__atomic_store_n(&lastTouchAbs, done, __ATOMIC_RELEASE);
+		if (!samples) {
+			traceUntil = began + path.duration() + 2050000;
+			__atomic_store_n(&trace, id, __ATOMIC_RELEASE);
+		}
+		x = px;
+		y = py;
+		point(++samples == 1 ? 1 : 2, micros(done));
+		nx769j_opp_touch(done);
+		if (at == path.duration()) stop(false);
+		else next = at + 8000 < path.duration() ? at + 8000 : path.duration();
+	}
+};
+Replay replay{};
+
 void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = false)
 {
+	// Real input always wins. A valid sensor report also disarms the host.
+	if (frame.count || reset) replay.stop(true);
+	else if (replay.id) return;
 	static EdgeContact edges[kMaxContacts];
 	static unsigned logged;
 	const uint64_t now = mach_absolute_time();
@@ -291,12 +406,13 @@ void worker(void *, wait_result_t)
 		}
 		rate.poll(mach_absolute_time());
 #endif
-		if (irq_pending()) {
-			handle_event(contacts);
-			IOSleep(kActivePollMs);
-		} else {
-			IOSleep(contacts.touching() ? kActivePollMs : kIdlePollMs);
-		}
+		bool active = irq_pending();
+		if (active) handle_event(contacts);
+#ifdef NX769J_HID_27
+		replay.tick(nx769j_swipe_poll(), contacts.touching());
+		active = active || replay.id;
+#endif
+		IOSleep(active || contacts.touching() ? kActivePollMs : kIdlePollMs);
 	}
 }
 
@@ -356,6 +472,11 @@ void line(const char *fmt, ...)
 } // namespace nx769j_touch
 
 #ifdef NX769J_HID_27
+extern "C" uint32_t nx769j_ui_trace_active(void)
+{
+	return __atomic_load_n(&nx769j_touch::replay.trace, __ATOMIC_ACQUIRE);
+}
+
 extern "C" uint64_t nx769j_last_touch_abs(void)
 {
 	return __atomic_load_n(&nx769j_touch::lastTouchAbs, __ATOMIC_ACQUIRE);

@@ -65,6 +65,29 @@ struct nx_early_console nx769j_cdc_mailbox __attribute__((aligned(64))) = { .mag
 static unsigned early_writer;
 static unsigned early_busy;
 #ifdef NX769J_BOOT_PANEL
+#include "Nx769jSwipe.h"
+uint64_t nx769j_swipe_poll(void);
+uint64_t nx769j_swipe_poll(void)
+{
+    /* Called only by the Goodix worker after HID startup. The loader and
+     * watchdog retain the original offsets. CPU1 never owns their lines. */
+    static uint64_t last, hz;
+    struct nx_early_console *m = &nx769j_cdc_mailbox;
+    if (m->owner != NX_EARLY_OWNER) return 0;
+    if (!m->swipe_ready) {
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        if (!hz || hz > UINT32_MAX) return 0;
+        __asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(&m->swipe_command) : "memory");
+        m->swipe_ready = NX_SWIPE_MAGIC;
+        __asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(&m->swipe_ready) : "memory");
+    }
+    __asm__ volatile("dc ivac, %0\n\tdsb sy" :: "r"(&m->swipe_command) : "memory");
+    uint64_t word = __atomic_load_n(&m->swipe_command, __ATOMIC_ACQUIRE);
+    if (word == last) return 0;
+    last = word;
+    return nx_swipe_fresh(word, counter_ticks(), hz) ? word : 0;
+}
+
 unsigned nx769j_cdc_busy_count(void);
 unsigned nx769j_cdc_busy_count(void)
 {
