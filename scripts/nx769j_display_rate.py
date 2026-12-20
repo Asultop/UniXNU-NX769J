@@ -4,6 +4,40 @@ import json
 from pathlib import Path
 import re
 
+PIXEL = re.compile(rb"NX769J PIXEL seq=(\d+) slot=([012]) samples=2790 bad=(\d+) x=(\d+) y=(\d+) "
+                   rb"src=([0-9a-f]+) dst=([0-9a-f]+) expect=([0-9a-f]+)(?=[\r\n])")
+SCAN = re.compile(rb"NX769J SCAN seq=(\d+) slot=([012]) latched=([01]) hash=([0-9a-f]+) equal=([01])(?=[\r\n])")
+
+
+def pixel_proofs(data):
+    """Cross-check hashes from separate observers and reject conflicting repeats."""
+    reports, scans = {}, {}
+    for seq,slot,bad,x,y,src,dst,expected in PIXEL.findall(data):
+        key = int(seq),int(slot)
+        row = int(bad),int(x),int(y),int(src,16),int(dst,16),int(expected,16)
+        if reports.setdefault(key,row) != row:
+            reports[key] = None
+    for seq,slot,phase,digest,equal in SCAN.findall(data):
+        key = int(seq),int(slot),int(phase)
+        row = int(digest,16),int(equal)
+        if scans.setdefault(key,row) != row:
+            scans[key] = None
+    result = []
+    for (seq,slot),row in sorted(reports.items()):
+        if not row:
+            result.append(dict(seq=seq,slot=slot,status="conflict"))
+            continue
+        bad,x,y,src,dst,expected = row
+        before = scans.get((seq,slot,0))
+        after = scans.get((seq,slot,1))
+        status = ("conversion" if bad or dst != expected else
+                  "unpaired" if not before or not after else
+                  "before_flip" if before != (dst,1) else
+                  "at_latch" if after != (dst,1) else "match")
+        result.append(dict(seq=seq,slot=slot,status=status,mismatches=bad,
+                           first=[x,y] if bad else None,source=src,output=dst,expected=expected))
+    return result
+
 PRODUCER = re.compile(rb"NX769J PRODUCER n=(\d+) scoped=(\d+) issue_us=(\d+) observe_us=(\d+) "
                       rb"retire_us=(\d+) cp_us=(\d+) valid=(\d+)(?=[\r\n])")
 RENDER = re.compile(rb"NX769J RENDER phase=([01]) n=(\d+) roots=(\d+) owned_kib=(\d+)(?=[\r\n])")
@@ -108,6 +142,7 @@ def summarize(data):
     result = {"offscreen": [], "active_windows": [], "counter_intervals": [], "swap_intervals": []}
     result["watchdog"] = watchdog(data)
     data = OBSERVER.sub(b"", data)
+    result["pixel_proofs"] = pixel_proofs(data)
     result["coherence"] = []
     for row in dict.fromkeys(COHERENCE.findall(data)):
         dirty, resident, read, write, after, control, enabled = map(int, row)

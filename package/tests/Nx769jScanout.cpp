@@ -8,6 +8,7 @@
 static uint32_t tracing;
 static char timeline[240];
 static uint32_t nx769j_ui_trace_active() { return tracing; }
+static void nx769j_check_pixels(unsigned,const volatile uint32_t *,bool) {}
 
 using addr64_t = uintptr_t;
 static void absolutetime_to_nanoseconds(uint64_t ticks,uint64_t *ns) { *ns=ticks*1000; }

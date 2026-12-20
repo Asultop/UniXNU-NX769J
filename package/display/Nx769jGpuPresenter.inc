@@ -4,6 +4,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include "Nx769jCpTiming.h"
+#include "Nx769jPixelProof.h"
 #define native_gop_handoff_call nx769j_gop_dispatch
 #define native_gop_handoff_memory nx769j_unused_boot_memory
 #include <NativeGOPPresenter.cpp>
@@ -47,6 +48,9 @@ static_assert(slotBase+2*slotStep+allocation<=0xe6440000);
 IOMemoryMap *views[3];
 uint64_t slotVA[3],issuedSequence;
 unsigned reservedSlot,askedSlot,completedSlot,directOff,slotBusy;
+// Each word is a sequence and a digest. Never carry a client pointer or
+// trust a user-mode report as a reason to flip or release a slot.
+uint64_t pendingDigest[3], postedDigest[3];
 
 IOReturn leaseSlot(task_t task,uint64_t seq,void *out) {
     if(!seq || __atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE)!=seq)return kIOReturnNotReady;
@@ -180,10 +184,23 @@ extern "C" bool nx769j_gc_lease_pa(void *task,uint64_t address,uint64_t bytes,ui
     *pa=base;
     return true;
 }
+extern "C" void nx769j_check_pixels(unsigned slot,const volatile uint32_t *pixels,bool latched) {
+    if(slot>=3 || !pixels)return;
+    const uint64_t word=__atomic_exchange_n(latched?postedDigest+slot:pendingDigest+slot,
+                                            0ull,__ATOMIC_ACQ_REL);
+    if(!word)return;
+    const uint32_t actual=nx769j_pixel::digest(pixels);
+    IOLog("NX769J SCAN seq=%u slot=%u latched=%u hash=%x equal=%u\n",unsigned(word>>32),slot,
+          unsigned(latched),actual,unsigned(actual==uint32_t(word)));
+    if(!latched)__atomic_store_n(&postedDigest[slot],word,__ATOMIC_RELEASE);
+}
 extern "C" bool nx769j_gc_reserve(unsigned slot) {
     if(slot>=3 || __atomic_load_n(&directOff,__ATOMIC_ACQUIRE))return false;
     unsigned idle=0;
-    return __atomic_compare_exchange_n(&reservedSlot,&idle,slot+1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    if(!__atomic_compare_exchange_n(&reservedSlot,&idle,slot+1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return false;
+    __atomic_store_n(&pendingDigest[slot],0ull,__ATOMIC_RELEASE);
+    __atomic_store_n(&postedDigest[slot],0ull,__ATOMIC_RELEASE);
+    return true;
 }
 extern "C" int nx769j_gc_release_slot(void) {
     __atomic_store_n(&issuedSequence,0ull,__ATOMIC_RELEASE);
@@ -216,6 +233,21 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
         return kIOReturnNotReady;
     if(nx769j_dpu_pipe_mask()!=3u || __atomic_load_n(&failed,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     if(op==NGP_METHOD_PRESENT) {
+        if(in && inSize==sizeof(nx769j_pixel::Proof) && !outSize) {
+            nx769j_pixel::Proof p{};
+            memcpy(&p,in,sizeof(p));
+            if(!p.valid(__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE),
+                        __atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE),
+                        __atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE),
+                        __atomic_load_n(&gcTimedSequence,__ATOMIC_ACQUIRE)))return kIOReturnBadArgument;
+            uint64_t empty=0;
+            if(!__atomic_compare_exchange_n(&pendingDigest[p.slot],&empty,
+                (p.sequence<<32)|p.dstHash,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return kIOReturnBusy;
+            IOLog("NX769J PIXEL seq=%u slot=%u samples=%u bad=%u x=%u y=%u src=%x dst=%x expect=%x\n",
+                  unsigned(p.sequence),p.slot,p.samples,p.mismatches,p.firstX,p.firstY,
+                  p.srcHash,p.dstHash,p.expectedHash);
+            return kIOReturnSuccess;
+        }
         if(in && inSize==sizeof(uint64_t) && out && outSize==sizeof(SlotMapping)) {
             uint64_t seq=0;
             memcpy(&seq,in,sizeof(seq));

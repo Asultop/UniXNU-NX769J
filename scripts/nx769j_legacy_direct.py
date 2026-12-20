@@ -28,10 +28,16 @@ OLD_FLIP = """    void flip(uint32_t iova,uint32_t stride) {
     }"""
 NEW_FLIP = """    void flip(uint32_t iova,uint32_t stride) {
         shownStride=stride;
-        // Preserve each qualified slice's geometry and switch both in one flush.
-        for(unsigned pipe=0;pipe<2;++pipe)if(nxPipeMask&(1u<<pipe)) {
-            mdp[(kVig[pipe]+0x14)/4]=iova;
-            mdp[(kVig[pipe]+0x24)/4]=stride&0xffff;
+        // Paired Magic9 splash pages all use the qualified firmware pitch.
+        // Keep both source writes adjacent and leave geometry unchanged.
+        if(nxSplash && nxPipeMask==3 && stride==kBootStride) {
+            mdp[(kVig[0]+0x14)/4]=iova;
+            mdp[(kVig[1]+0x14)/4]=iova;
+        } else {
+            for(unsigned pipe=0;pipe<2;++pipe)if(nxPipeMask&(1u<<pipe)) {
+                mdp[(kVig[pipe]+0x14)/4]=iova;
+                mdp[(kVig[pipe]+0x24)/4]=stride&0xffff;
+            }
         }
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=nxPipeMask;
@@ -78,6 +84,7 @@ extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" uint64_t nx769j_last_touch_abs(void);
 extern "C" uint32_t nx769j_ui_trace_active(void);
 extern "C" unsigned nx769j_display_consume(void *);
+extern "C" void nx769j_check_pixels(unsigned,const volatile uint32_t *,bool);
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
 extern "C" void nx769j_gc_disable(void);
 extern "C" bool nx769j_gc_reserve(unsigned);
@@ -371,6 +378,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         if(nxSplash)nxTryNext();""", "offer queued successor after flip")
     text = _replace_once(text, "        nxRateComplete(mach_absolute_time(),frame);",
                          """        nxRateComplete(mach_absolute_time(),frame);
+        if(nxSplash && pendingSlot>=0 && pendingSlot<3 && nxMaps[pendingSlot])
+            nx769j_check_pixels(unsigned(pendingSlot),static_cast<const volatile uint32_t *>(nxDestination(unsigned(pendingSlot))),true);
         if(nxConfirmed<3 || !((nxConfirmed+1)%64)) {
             IOLog("NX769J PACE n=%u single=%u fresh=%u nudges=%u staged=%u coarse=%u fine=%u unphased=%u\\n",
                   nxConfirmed+1,nxSingleWait,nxWalkReady,nxNudges,nxRevisited,

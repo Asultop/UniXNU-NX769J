@@ -63,6 +63,7 @@
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const auto *pixels=static_cast<const uint32_t *>(nxDestination(unsigned(slot)));
         if(!pixels)return false;
+        nx769j_check_pixels(unsigned(slot),pixels,false);
         nx769j_bgra_copy_observed(0,4464u*2480u,pixels,4464u*2480u,4464,1116,2480,0x42475241,0);
         if(!nxIdle(unsigned(slot)))return false;
         nxNextPage=(unsigned(slot)+1)%3;

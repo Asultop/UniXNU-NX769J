@@ -635,6 +635,7 @@ sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')),
            touch / 'Nx769jTouchRate.h', touch.parent / 'usb/Nx769jSwipe.h',
            wrapper, source.with_name('Nx769jCpTiming.h'), source.with_name('Nx769jFenceWake.inc'),
+           source.with_name('Nx769jPixelProof.h'),
            Path(__file__).resolve()]
 
 

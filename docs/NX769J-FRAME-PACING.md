@@ -51,6 +51,26 @@ candidate and release directory on D: for each hardware image.
    and process exits. A confirmed vote does not measure the applied GPU
    frequency. A conversion CP interval does not measure an entire frame.
 
+## Check image integrity
+
+1. Collect two stationary native GOP previews with the same lock screen
+   wallpaper. Extract them with `scripts/nx769j_gop_preview.py`. This
+   checks row CRCs and rejects incomplete frames.
+2. Run `python scripts/nx769j_wallpaper.py REFERENCE.png SAMPLE.png`
+   using the R68 copy 66 lock screen as reference. Pillow reads the RGB
+   previews. The comparison uses rows 448 through 2199. It rejects a
+   different upper gradient. Record the pixel count and both hashes.
+   An exact match applies to that RGB565 snapshot and region only.
+3. Check PLAN grants the render list to backboardd alone. Check PIXEL
+   and both SCAN phases by sequence and slot in the display rate report.
+   The first three direct frames and every 32nd direct frame compare
+   2,790 points after the GPU fence, before the flip and at retirement.
+   Treat missing or conflicting phases as inconclusive. Check PAIR for
+   pipe disagreements or reads that straddled a frame boundary.
+4. Inspect transitions and Control Center on the handset. An upstream
+   rendering error can survive a correct conversion and flip. Sparse
+   samples cannot exclude a brief flash or a panel scan issue.
+
 ## Repeat the measurement
 
 Only one reader may own the CDC handle. Stop the background collector

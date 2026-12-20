@@ -1,0 +1,146 @@
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -58,7 +58,7 @@
+         if (io) dlclose(io);
+     }
+     uint32_t invoke(uint32_t method, const void *input, size_t size, void *out, size_t length) {
+-        struct Packet { uint32_t magic, method; uint64_t body[2]; };
++        struct Packet { uint32_t magic, method; uint64_t body[5]; };
+         Packet packet = {0x4e544e4c, method, {}};
+         if (size > sizeof(packet.body)) return 0xe00002c2;
+         if (size) memcpy(packet.body, input, size);
+@@ -152,6 +152,49 @@
+ }
+ static uint32_t completionStatus(uint32_t error, unsigned slot) {
+     return error ? error : slot < kSlots ? (kDirect | slot) : 0u;
++}
++
++// Sparse diagnostic only. Compare the logical 32-bit words in the live
++// mappings before COMPLETE_SWAP can release either end of the conversion.
++struct nx_proof {
++    uint64_t sequence;
++    uint32_t slot, samples, mismatches, firstX, firstY, srcHash, dstHash, expectedHash;
++};
++static_assert(sizeof(nx_proof) == 40);
++static constexpr bool proofDue(uint64_t directFrame) {
++    return directFrame && (directFrame <= 3u || directFrame % 32u == 0u);
++}
++static bool samplePixels(nx_proof &proof, const NGPSwap &s, const Lease &lease,
++                         const Staging &out, const Staging (&mapped)[kSlots]) {
++    if (!validLease(lease, s, out, mapped) || !mapped[lease.slot].address) return false;
++    constexpr uint32_t offset = 2166136261u;
++    proof = {s.sequence, lease.slot, 0, 0, UINT32_MAX, UINT32_MAX, offset, offset, offset};
++    const auto mix = [](uint32_t hash, uint32_t word) { return (hash ^ word) * 16777619u; };
++    const bool encoded = s.format == NGP_RGBA16F_ENCODED;
++    const auto *src = (const volatile uint32_t *)(uintptr_t)s.address;
++    const auto *dst = (const volatile uint32_t *)(uintptr_t)lease.address;
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    for (uint32_t y = 0; y < s.height; y += 16) {
++        for (uint32_t x = 16; x < s.width; x += 64) {
++            const uint64_t input = y * (s.stride / 4) + 2u * x;
++            const uint32_t rg = src[input];
++            const uint32_t ba = src[input + 1];
++            const uint32_t expected = 0xff000000u |
++                (uint32_t(native_half::code(uint16_t(rg), encoded)) << 16) |
++                (uint32_t(native_half::code(uint16_t(rg >> 16), encoded)) << 8) |
++                uint32_t(native_half::code(uint16_t(ba), encoded));
++            const uint32_t actual = dst[y * (kStride / 4) + x];
++            proof.srcHash = mix(mix(proof.srcHash, rg), ba);
++            proof.dstHash = mix(proof.dstHash, actual);
++            proof.expectedHash = mix(proof.expectedHash, expected);
++            if (actual != expected && proof.mismatches++ == 0) {
++                proof.firstX = x;
++                proof.firstY = y;
++            }
++            ++proof.samples;
++        }
++    }
++    return proof.samples == 2790u;
+ }
+ 
+ class Presenter {
+@@ -282,7 +325,33 @@
+         auto *pixels = (const volatile uint32_t *)(uintptr_t)output.address;
+         return pixels[0] == 0xffff0000u && pixels[7 * kWidth + 15] == 0xff0000ffu ? 0 : 10;
+     }
+-    uint32_t present(Channel &c, const NGPSwap &s, unsigned &directSlot) {
++    // Check the exact buffer object used by the retired dispatch. Querying
++    // -contents would introduce an unrelated CPU dirty transition here.
++    static bool proofView(id<MTLBuffer> object, uint64_t address, uint64_t bytes, bool writable) {
++        if (![(id)object isKindOfClass:[NMV2Buffer class]]) return false;
++        NMV2Buffer *buffer = (NMV2Buffer *)object;
++        NMV2NoCopyImportRoot *root = buffer->_noCopyRoot;
++        const void *ptr = (const void *)(uintptr_t)address;
++        return root && buffer->_isHostImport && buffer->_res.token_id && root->_res.token_id &&
++               buffer->_res.cpu_ptr == ptr && buffer->_noCopyPtr == ptr && buffer->_noCopyLen == bytes &&
++               root->_pageBase == address && root->_pinBytes == rounded(bytes) &&
++               (writable ? (!buffer->_isGpuRo && (root->_gpuAccessMask & 2u)) : (root->_gpuAccessMask & 1u));
++    }
++    bool prove(nx_proof &proof, const NGPSwap &s, const Lease &lease, id<MTLBuffer> input) const {
++        if (lease.slot >= kSlots || !verified[lease.slot] || !retiredFence ||
++            !proofView(input, s.address, s.bytes, false) ||
++            !proofView(direct[lease.slot], lease.address, lease.bytes, true)) return false;
++        if (s.reserved) {
++            bool current = false;
++            for (const auto &entry : sources)
++                if (entry.mapping == s.reserved && entry.address == s.address &&
++                    entry.bytes == s.bytes && entry.buffer == input) current = true;
++            if (!current) return false;
++        }
++        return samplePixels(proof, s, lease, output, mapped);
++    }
++    uint32_t present(Channel &c, const NGPSwap &s, unsigned &directSlot,
++                     Lease &retiredLease, id<MTLBuffer> __strong &retiredInput) {
+         for (const Staging &view : mapped)
+             if (view.address && overlaps(view, {s.address, rounded(s.bytes)})) return 12;
+         id<MTLBuffer> input = source(s);
+@@ -304,9 +373,14 @@
+                 verified[reply.slot] = true;
+             }
+         }
++        retiredFence = 0; // Discard any fence from the slot's 16x8 warm-up.
+         if (!dispatch(input, s.format == NGP_RGBA16F_ENCODED, s.width, s.height,
+                       uint32_t(s.stride), destination ?: target)) return 14;
+-        if (destination) directSlot = reply.slot;
++        if (destination) {
++            directSlot = reply.slot;
++            retiredLease = reply;
++            retiredInput = input;
++        }
+         return 0;
+     }
+ };
+@@ -325,6 +399,7 @@
+     if (status) return c.fail(status, 0);
+     NSLog(@"NX769J NATIVEPRESENT ready selector=%u bytes=%llu warmup=ok", c.selector, out.bytes);
+     unsigned frames = 0;
++    uint64_t directFrames = 0;
+     for (;;) @autoreleasepool {
+         const NGPWait wait = {500};
+         NGPSwap s = {};
+@@ -335,9 +410,11 @@
+         presenter.retiredFence = 0;
+         presenter.beforeCommitUs = presenter.afterWaitUs = 0;
+         unsigned directSlot = kSlots;
++        Lease retiredLease = {};
++        id<MTLBuffer> retiredInput = nil;
+         uint32_t result = 12;
+         @try {
+-            if (validFrame(s, out)) result = presenter.present(c, s, directSlot);
++            if (validFrame(s, out)) result = presenter.present(c, s, directSlot, retiredLease, retiredInput);
+         } @catch (NSException *exception) {
+             result = 15;
+         }
+@@ -350,6 +427,12 @@
+         const uint32_t ticket = result ? 0u : presenter.retiredFence;
+         const GpuReport report = {s.sequence, ticket, ticket ? 5u : 2u};
+         const uint32_t diagnostic = c.invoke(0x7001, &report, sizeof(report), nullptr, 0);
++        if (!result && directSlot < kSlots && proofDue(++directFrames) &&
++            ticket && !diagnostic && retiredLease.slot == directSlot) {
++            nx_proof proof{};
++            if (presenter.prove(proof, s, retiredLease, retiredInput))
++                (void)c.invoke(0x7001, &proof, sizeof(proof), nullptr, 0);
++        }
+         status = c.complete(s.sequence, completionStatus(result, directSlot), timing);
+         ++frames;
+         if (status || result || frames == 1 || !(frames % 240))

@@ -211,11 +211,36 @@
         return left>4000?3200:left>1000?left-800:0;
     }
 
+    unsigned nxPairRejected=0,nxPairCrossed=0;
+    // VIG address reads can report shadow registers while DSI0 is still
+    // fetching an earlier page. Require both halves of the paired splash
+    // within one frame epoch, with the flush bits clear on both sides.
+    // These reads check retirement only. They never authorize a new lease.
+    bool nxLatchPage(uint32_t expected,uint32_t frame) {
+        if(!nxSplash || nxPipeMask!=3)return nxMatches(expected);
+        const uint32_t source=nxSubmitSource;
+        if(!source || !expected || frame==UINT32_MAX)return false;
+        const uint32_t left=mdp[(kVig[0]+0x14)/4],right=mdp[(kVig[1]+0x14)/4];
+        const uint32_t pitch0=mdp[(kVig[0]+0x24)/4],pitch1=mdp[(kVig[1]+0x24)/4];
+        const bool paired=left==expected && right==expected &&
+                          pitch0==kBootStride && pitch1==kBootStride && nxMatches(expected);
+        const uint32_t flush=mdp[kCtlFlush/4];
+        if(nxFrameSource()!=source || mdp[source/4]!=frame) {
+            ++nxPairCrossed;
+            return false;
+        }
+        if(paired && !(flush&nxPipeMask))return true;
+        if(++nxPairRejected<=3 || !(nxPairRejected%128))
+            IOLog("NX769J PAIR reject=%u frame=%u flush=%x left=%u right=%u pitch=%x/%x\n",
+                  nxPairRejected,frame,flush,unsigned(left==expected),unsigned(right==expected),pitch0,pitch1);
+        return false;
+    }
+
     bool nxBootLatched() {
         if(!nxBootPending)return true;
-        if(!mdp || !nxFrameAdvanced(nxReadLatchFrame()) ||
-           (mdp[kCtlFlush/4]&nxPipeMask) || !nxMatches(kBootIova))
-            return false;
+        if(!mdp || (mdp[kCtlFlush/4]&nxPipeMask))return false;
+        const uint32_t frame=nxReadLatchFrame();
+        if(!nxFrameAdvanced(frame) || !nxLatchPage(kBootIova,frame))return false;
         nxBootPending=false;
         directBoot=true;
         shownSlot=-1;
@@ -224,10 +249,11 @@
 
     bool nxLatchPending(uint32_t flush,bool late) {
         const uint32_t frame=nxReadLatchFrame();
+        const bool progressed=!(flush&nxPipeMask) && nxFrameAdvanced(frame);
         const bool mismatch=pendingSlot<0 || pendingSlot>=int(kDirectSlots) ||
             !directSlots[pendingSlot].iova ||
-            !nxMatches(directSlots[pendingSlot].iova);
-        if((flush&nxPipeMask) || mismatch || !nxFrameAdvanced(frame)) {
+            (progressed && !nxLatchPage(directSlots[pendingSlot].iova,frame));
+        if(!progressed || mismatch) {
             if(late && !nxSlowLatch) {
                 nxSlowLatch=true;
                 native_legacy_direct[3]=native_legacy_direct[3]+1;
@@ -238,6 +264,8 @@
         }
         nxSlowLatch=false;
         nxRateComplete(mach_absolute_time(),frame);
+        if(nxSplash && nxPipeMask==3 && (nxConfirmed<3 || (nxConfirmed+1)%120==0))
+            IOLog("NX769J PAIR n=%u reject=%u crossed=%u\n",nxConfirmed+1,nxPairRejected,nxPairCrossed);
         if(++nxConfirmed<=3 || nxConfirmed%120==0)
             IOLog("NX769J DPU latch confirmed=%u slot=%d frame=%u..%u\n",nxConfirmed,pendingSlot,nxSubmitFrame,frame);
         return false;

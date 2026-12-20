@@ -1,0 +1,22 @@
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -24,4 +24,5 @@
+ extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
+ extern "C" int proc_selfpid(void);
++extern "C" void proc_selfname(char *,int);
+ static unsigned gImportNext;
+ static void noteImportState(uint64_t handle,uint64_t state)
+@@ -208,5 +209,12 @@
+     params->abi_version=NativeAdrenoAbiVersion;
+     params->input_bits=input_bits_;params->output_bits=output_bits_;
+-    params->flags=nx769j_access::Capability|nx769j_access::Owned|nx769j_access::Render|NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
++    // Only the compositor uses the extended render manifest. Poster and
++    // app renderers retain full maintenance of private backing stores.
++    char caller[32]={};
++    proc_selfname(caller,sizeof caller);
++    const bool compositor=!__builtin_memcmp(caller,"backboardd",sizeof("backboardd"));
++    printf("NX769J PLAN pid=%d render=%u\n",proc_selfpid(),unsigned(compositor));
++    params->flags=nx769j_access::Capability|nx769j_access::Owned|
++        (compositor?nx769j_access::Render:0u)|NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
+         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u);params->max_bo_bytes=maxBoBytes();
+     return kIOReturnSuccess;

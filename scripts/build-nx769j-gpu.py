@@ -353,7 +353,8 @@ def main():
                          'nx769j-zzzzzzzz-ios27-clocks.patch',
                          'nx769j-zzzzzzzzz-ios27-render.patch',
                          'nx769j-zzzzzzzzzz-ios27-cost.patch',
-                         'nx769j-zzzzzzzzzzz-ios27-job-reset.patch') and IOS_VERSION != '27.0':
+                         'nx769j-zzzzzzzzzzz-ios27-job-reset.patch',
+                         'nx769j-zzzzzzzzzzzz-ios27-compositor.patch') and IOS_VERSION != '27.0':
             continue
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
     includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', kits / 'ArmSmmu4K', kits / 'AdrenoPM4', adreno]
