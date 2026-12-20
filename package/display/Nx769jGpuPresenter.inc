@@ -15,6 +15,7 @@ extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" volatile uint64_t native_adreno_cache_stats[5];
 extern "C" volatile uint64_t native_adreno_maint_phase[8][2];
 extern "C" volatile uint32_t native_adreno_submit_ibs[4];
+extern "C" volatile uint64_t nx769j_gpu_access_stats[10];
 namespace {
 constexpr unsigned frameBytes=4464u*2480u;
 constexpr unsigned allocation=(frameBytes+4095u)&~4095u;
@@ -70,6 +71,9 @@ IOReturn endCounters(GpuStamp sample) {
     if(n<=3 || !(n%16)) {
         auto get=[](uint64_t &value){return (unsigned long long)__atomic_load_n(&value,__ATOMIC_RELAXED);};
         auto count=[](unsigned i){return __atomic_load_n(&gcStampStatus[i],__ATOMIC_RELAXED);};
+        auto a=[](unsigned i){return (unsigned long long)__atomic_load_n(&nx769j_gpu_access_stats[i],__ATOMIC_RELAXED);};
+        IOLog("NX769J ACCESS n=%u scoped=%llu/%llu imports_kib=%llu/%llu owned_kib=%llu/%llu walked=%llu/%llu full=%llu/%llu\n",
+              n,a(0),a(1),a(2),a(3),a(4),a(5),a(6),a(7),a(8),a(9));
         IOLog("NX769J GC perf n=%u wall_us=%llu gpu_us=%llu stamps=%u/%u/%u/%u/%u cache_us=%llu submit_kib=%llu acquire_kib=%llu jobs=%llu\n",
               n,get(gcWallUs),get(gcGpuUs),count(0),count(1),count(2),count(3),count(4),
               get(gcCacheUs),get(gcSubmitKiB),get(gcAcquireKiB),get(gcCalls));

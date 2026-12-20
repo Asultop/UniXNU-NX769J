@@ -6,6 +6,15 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_access_keeps_driver_phase_counts_separate(self):
+        data = (b"NX769J ACCESS n=16 scoped=50/48 imports_kib=1024/0 "
+                b"owned_kib=768/256 walked=110/107 full=3/2\r\n")
+        [row] = summarize(data + data + data[:-3])["gpu_access"]
+        self.assertEqual(row["n"], 16)
+        self.assertEqual(row["submit"]["scoped"], 50)
+        self.assertEqual(row["acquire"], dict(scoped=48, imports_kib=0, owned_kib=256,
+                                              walked=107, full=2))
+
     def test_cost_counts_only_available_stamps(self):
         data = (b"NX769J GC perf n=3 wall_us=150000 gpu_us=1800 stamps=0/2/0/1/0 "
                 b"cache_us=75000 submit_kib=30720 acquire_kib=61440 jobs=8\n"

@@ -16,6 +16,7 @@ case "$mode" in
     small) opts=(-Doptimization=s) ;;
     *) echo "expected release or small" >&2; exit 2 ;;
 esac
+manifest_patch=$(cd "$(dirname "$0")/../patches/turnip-r52" && pwd -P)/0001-nx769j-obs3.patch
 source_dir=$(cd "$1" && pwd -P)
 abi=$(cd "$2" && pwd -P)
 patches=$(cd "$3" && pwd -P)
@@ -237,6 +238,12 @@ for old, new in (
 source.write_text(s)
 PY
 
+# Bind the optional job-aware transport to the source and cache identity.
+# Restore the unified diff prefix on empty context lines for a stable ID.
+tr -d '\r' < "$manifest_patch" | sed 's/^$/ /' > normalized/obs3.patch
+echo '6df7672bb039975518ea5b73483cd9fd9fec4bc01b1e5aeb75be5bc95f842b64  normalized/obs3.patch' | shasum -a 256 -c -
+git -C mesa apply --whitespace=nowarn ../normalized/obs3.patch
+
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 tool() { xcrun --sdk iphoneos --find "$1"; }
 flags="['-target', 'arm64e-apple-ios26.5', '-isysroot', '$sdk', '-fstack-protector-strong']"
@@ -289,6 +296,7 @@ grep -q 'platform IOS$' platform.txt
 grep -q 'minos 26.5$' platform.txt
 xcrun nm -gU "$lib" >exports.txt
 grep -q ' T _vkGetInstanceProcAddr$' exports.txt
+grep -q ' T _tu_darwin_supports_submit_manifest$' exports.txt
 grep -q ' T _vk_icdGetInstanceProcAddr$' exports.txt
 xcrun nm -m -u "$lib" >imports.txt
 if grep 'dynamically looked up' imports.txt | grep -v 'weak external'; then

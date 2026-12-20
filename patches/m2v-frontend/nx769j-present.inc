@@ -24,7 +24,7 @@ static uint64_t nowUs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
 // NGPComplete.reserved stays zero for control reports. The upper half measures
 // wall time inside commit + wait (including host scheduling), not GPU cycles.
 static constexpr uint32_t us16(uint64_t us) {
-#if NX769J_PRESENT_VERSION == 51
+#if NX769J_PRESENT_VERSION >= 51
     us = us / 10 + (us % 10 >= 5);
 #endif
     return us > UINT16_MAX ? UINT16_MAX : (uint32_t)us;
@@ -34,7 +34,7 @@ static constexpr uint32_t phaseTimes(uint64_t begin, uint64_t commit, uint64_t w
         return us16(end >= begin ? end - begin : 0);
     return us16(commit - begin) | (us16(wait - commit) << 16);
 }
-#if NX769J_PRESENT_VERSION == 51
+#if NX769J_PRESENT_VERSION >= 51
 struct GpuReport { uint64_t sequence; uint32_t gpuUs, valid; };
 static_assert(sizeof(GpuReport) == 16);
 static_assert(phaseTimes(100, 110, 160, 170) == 0x00050001u);
@@ -154,7 +154,7 @@ static void serve(Channel &c, id<MTLDevice> device) {
         if (status) return c.fail(11, status);
         const uint64_t began = nowUs();
         presenter.beforeCommitUs = presenter.afterWaitUs = 0;
-#if NX769J_PRESENT_VERSION == 51
+#if NX769J_PRESENT_VERSION >= 51
         presenter.gpuUs = 0;
         presenter.gpuValid = 3;
 #endif
@@ -179,7 +179,7 @@ static void serve(Channel &c, id<MTLDevice> device) {
 #else
         const uint32_t timing = phaseTimes(began, presenter.beforeCommitUs, presenter.afterWaitUs, copied);
 #endif
-#if NX769J_PRESENT_VERSION == 51
+#if NX769J_PRESENT_VERSION >= 51
         // A single best-effort message per delivered sequence. No retry, and
         // never signal presentation failure on account of telemetry.
         const GpuReport report = {s.sequence, result ? 0u : presenter.gpuUs, result ? 3u : presenter.gpuValid};
@@ -189,7 +189,7 @@ static void serve(Channel &c, id<MTLDevice> device) {
         NBTraceSwap(began, copied, nowUs(), (uint32_t)s.sequence, result);
         ++frames;
         if (status || result || frames == 1 || !(frames % 240))
-#if NX769J_PRESENT_VERSION == 51
+#if NX769J_PRESENT_VERSION >= 51
             NSLog(@"NX769J M2VPRESENT frames=%u seq=%llu fmt=%u us=%llu pre_10us=%u commit_wait_10us=%u gpu_us=%u valid=%u diag=%x stage=%u status=%x",
                   frames, s.sequence, s.format, copied - began, timing & 0xffffu, timing >> 16,
                   report.gpuUs, report.valid, diagnostic, result, status);
@@ -222,7 +222,12 @@ static void start(id<MTLDevice> device, const char *path, unsigned service) {
         }];
         worker.name = @"NX769J GPU presenter";
         worker.stackSize = 2u * 1024 * 1024;
+#if NX769J_PRESENT_VERSION >= 52
+        // This thread directly gates the DPU latch after each conversion.
+        worker.qualityOfService = NSQualityOfServiceUserInteractive;
+#else
         worker.qualityOfService = NSQualityOfServiceUserInitiated;
+#endif
         [worker start];
     });
 }

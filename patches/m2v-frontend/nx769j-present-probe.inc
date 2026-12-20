@@ -1,6 +1,6 @@
 // This presenter has one owner. Reset both stamps before each offered frame.
     uint64_t beforeCommitUs = 0, afterWaitUs = 0;
-#if NX769J_PRESENT_VERSION == 51
+#if NX769J_PRESENT_VERSION >= 51
     // Query only completed command buffers. A missing pair must never become
     // a host-time approximation. In particular, the runtime can return a
     // single identical timestamp for an untimed command buffer.

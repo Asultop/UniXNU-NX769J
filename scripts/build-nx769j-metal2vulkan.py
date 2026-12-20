@@ -31,6 +31,9 @@ SEAL = BUNDLE + "_CodeSignature/CodeResources"
 MANIFEST = "addons/NativeAdrenoMetal.manifest"
 PUBLISH = "addons/NativeAdrenoMetal.publish"
 BACKEND = b"AdrenoMetal+metal2vulkan+Turnip"
+NAMER = "nx769j-namer-24A446/Info.plist"
+NAMER_STOCK = "19f599345a35bfb2a941b6ef01efcc2241a6426e4f4e3a650fb1d8e64e0f3bef"
+NAMER_TUNED = "ccb6045e93cabb3af556ff18947d16ca43c4af44eb4c3d704a846aa2e2047ec0"
 
 
 def check(ok, message):
@@ -40,6 +43,15 @@ def check(ok, message):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def tune_namer(stock):
+    check(sha(stock) == NAMER_STOCK, "Expected stock 24A446 InterfaceNamer metadata")
+    info = plistlib.loads(stock)
+    info.update(WaitStackTimeout=8.0, WaitQuietTimeout=5.0)
+    data = plistlib.dumps(info, fmt=plistlib.FMT_BINARY)
+    check(sha(data) == NAMER_TUNED, "Unexpected InterfaceNamer encoding")
+    return data
 
 
 def entries(blob):
@@ -139,6 +151,8 @@ def sign(args):
             subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
                             "--timestamp=none", str(bundle if kind == 8 else target)], check=True)
         files = update(old, *((root / name).read_bytes() for name in (PLUGIN, TURNIP, SEAL)))
+        if args.interface_namer:
+            files[NAMER] = (0o644, tune_namer(args.interface_namer.read_bytes()))
         records = [(name, mode, data) for name, (mode, data) in files.items()]
         body = b"".join(GPU["inline"](*item) for item in records)
         GPU["verify_packed_files"](body, records)
@@ -159,8 +173,11 @@ def verify_pair(base, trust, addon, owner, record):
     check(sha(addon) == record["gpu_addon_sha256"] and sha(owner) == record["trust_cache_sha256"],
           "Signed build receipt mismatch")
     files = entries(addon)
-    check(files == update(entries(base), *(files[name][1] for name in (PLUGIN, TURNIP, SEAL))),
-          "Non-renderer addon content changed")
+    expected = update(entries(base), *(files[name][1] for name in (PLUGIN, TURNIP, SEAL)))
+    if NAMER in files:
+        check(sha(files[NAMER][1]) == NAMER_TUNED, "Wrong InterfaceNamer metadata")
+        expected[NAMER] = (0o644, files[NAMER][1])
+    check(files == expected, "Non-renderer addon content changed")
     check_binary(files[PLUGIN][1], 8)
     check_binary(files[TURNIP][1], 6)
     ids = record["cdhash"]
@@ -248,6 +265,9 @@ def image(args):
             if kernel:
                 changes.update(scanout_files(fs, kernel))
                 check(sha(kernel.read_bytes()) == digest, "Kernel changed during repack")
+                if renderer:
+                    check((bytes.fromhex(NAMER_TUNED) in kernel.read_bytes()) == (NAMER in entries(addon)),
+                          "The kernel and InterfaceNamer metadata must match")
                 details["kernel_sha256"] = digest
             if getattr(args, "gpu_convert", False):
                 check(kernel and renderer, "GPU conversion needs matched kernel and plugin")
@@ -284,6 +304,8 @@ def main():
                               ("image", image, ("source", "signed", "output", "avbtool", "report"))):
         cmd = commands.add_parser(name)
         cmd.set_defaults(func=func)
+        if name == "sign":
+            cmd.add_argument("--interface-namer", type=Path)
         if name == "image":
             cmd.add_argument("--gpu-convert", action="store_true")
             cmd.add_argument("--paired60", action="store_true")

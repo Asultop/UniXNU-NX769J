@@ -18,6 +18,8 @@ describe different images.
    GPU patches and a new output directory. The small build fits the FAT.
 3. Run [the board packer](../scripts/build-nx769j-metal2vulkan.py) on the Mac
    with `sign --base CONTROL --plugin PLUGIN --turnip DYLIB --out SIGNED`.
+   For R54 add `--interface-namer STOCK_PLIST` with the unmodified 24A446
+   `/System/Library/SystemConfiguration/InterfaceNamer.bundle/Info.plist`.
    CONTROL holds the R45 GPU addon and owner trust bundle. The packer checks
    the pair, signs the library before the bundle, reconstructs the archive
    for signature verification and retains the existing probe, poster clients,
@@ -175,3 +177,62 @@ Goodix recorded 1086 reports with mean poll-to-HID time 0.556 ms and peak
 touch preceded validation by 46.175 ms and latch by 158.038 ms on average.
 This measures event age, without proving which event produced a given pixel.
 The timestamp excludes any sensor delay before the poll.
+
+### R52 through R54 job access
+
+Build the presenter with `scripts/build-nx769j-m2v-present.sh`. The render
+server selects inline encoding after configuration. A queued surface write
+drains its submission in the same batch. Both paths wait for GPU completion
+before scanout. The final CPU copy to the splash pages remains in use.
+
+Turnip snapshots the OBS3 imported-memory list before asynchronous submission.
+Method 19 carries at most 60 page ranges. The kernel pins the resolved imports
+until retirement and reacquires only writable ranges. Missing or incomplete
+lists use the legacy maintenance path. The native BO index covers host-visible
+allocations independently of the import list. R53 also excludes private system
+allocations after initial publication until their first CPU mapping. A later
+token release never demotes a CPU-visible allocation.
+
+Run `python scripts/nx769j_display_rate.py CDC_RAW` on one attachment.
+The ACCESS row records cumulative driver totals for submit and acquire.
+Compare `walked` with `full`, the sum of the mapping table high-water marks
+for the same jobs. This comparison measures entries visited, not elapsed time.
+Keep the per-client full-fallback counters separate.
+
+R52 `4dd40405` measured 6.70 FPS over 233 active intervals in windows with
+fresh touch. Across 5323 scoped submissions, the index reduced visits by
+42.6 percent. Driver-owned buffers still accounted for 271.63 MiB per submit.
+The first two Preferences launches ended with watchdog code `0x8badf00d`.
+The optional Preferences helper did not resolve the InterfaceNamer wait.
+
+### R54 network enumeration
+
+R53 restored the stock IONetworkStack match and returned to 9008 twice
+before the first swap. R54 uses the same native kernel with the prior
+dependency policy. The read-only bundle overlay changes WaitStackTimeout
+to 8 seconds and WaitQuietTimeout to 5 seconds. Stage 6 verifies the mounted
+plist and visibility of the original signature resources. Check early
+Preferences interaction and exit codes separately. This change creates no
+network interface and does not signal readiness on behalf of configd.
+
+### R54 handset checkpoint
+
+Image `d535f9c9200e9421fd54bdd55c0c0adfc4221ee3b1a3489ad3d72498c2d50b6b`
+reached SpringBoard after a verified boot_a write. The operator confirmed
+immediate scrolling on the first Settings launch. The log shows activation
+at 150.96 s with no Preferences exit through 192 s. Data reported 1048576
+blocks of 4096 bytes and 692880 available. The capacity UI is unverified.
+
+| Metric | R52 | R54 |
+| --- | ---: | ---: |
+| Intervals in windows with recent touch | 233 | 237 |
+| Frames per second in those windows | 6.70 | 18.94 |
+| Mean conversion round trip in those windows, ms | 102.13 | 16.21 |
+| Mean latest HID age at latch, ms | 160.74 | 42.91 |
+| Frames with a correlated HID sample | 104 | 86 |
+
+These runs used different gestures and window lengths. All 316 paired R54
+intervals used GPU conversion. In a separate cumulative sample, all 320
+timestamp pairs were valid. GPU execution averaged 3.196 ms, commit through
+completion 16.553 ms, and concurrent driver cache work 11.941 ms. The submit
+index visited 32262 entries versus 63544 slots in a high-water scan.

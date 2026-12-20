@@ -1,10 +1,12 @@
 """Host tests for the NX769J renderer and scanout experiments."""
 from pathlib import Path
 import lzma
+import plistlib
 import runpy
 import struct
 import tempfile
 import unittest
+import unittest.mock
 
 
 M = runpy.run_path(str(Path(__file__).with_name("build-nx769j-metal2vulkan.py")))
@@ -16,6 +18,17 @@ def archive(*records):
 
 
 class RendererTests(unittest.TestCase):
+    def test_namer_changes_only_two_timeouts(self):
+        tune = M["tune_namer"]
+        with self.assertRaisesRegex(ValueError, "stock"):
+            tune(b"modified")
+        stock = {"Builtin": True, "CFBundleIdentifier": "fixture"}
+        data = plistlib.dumps(stock, fmt=plistlib.FMT_BINARY)
+        expected = dict(stock, WaitStackTimeout=8.0, WaitQuietTimeout=5.0)
+        with unittest.mock.patch.dict(tune.__globals__, NAMER_STOCK=M["sha"](data),
+                NAMER_TUNED=M["sha"](plistlib.dumps(expected, fmt=plistlib.FMT_BINARY))):
+            self.assertEqual(plistlib.loads(tune(data)), expected)
+
     def test_darwinboot_must_pin_the_expanded_kernel(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

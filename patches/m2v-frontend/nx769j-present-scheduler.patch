@@ -1,0 +1,172 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3424,9 +3424,18 @@
+ // thread: where the runtime is nearly all a thread's work the split only adds its cost (GFXBench's Driver Overhead 2: 12% fewer frames
+ // on 40% more CPU a frame). Switches read when a process starts: /private/var/ngpu/debug/encode-thread puts every process on one,
+ // no-encode-thread none.
+-static const bool gEncodeThread=access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&
+-                                !(getenv("METAL2VULKAN_INLINE_ENCODE") && strcmp(getenv("METAL2VULKAN_INLINE_ENCODE"),"1")==0) &&
+-                                (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);
++// The plugin sets METAL2VULKAN_INLINE_ENCODE in clientDevice(), after dyld
++// has run global initializers. Resolve once at first use, before any encoding.
++// Never switch queues halfway through a command buffer.
++static bool nxEncodeThreadEnabled() {
++ static const bool useThread=[] {
++  const char *mode=getenv("METAL2VULKAN_INLINE_ENCODE");
++  if(mode && !strcmp(mode,"1"))return false;
++  return access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&
++         (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);
++ }();
++ return useThread;
++}
+
+ // M4.7 Switch S1: Lock-free ulock wait primitives (ChangeWord + UL_UNFAIR_LOCK OwnedWord with RT turnstile donation)
+ // and lock-free MPSC HandoffQueue (ported from ios-on-switch-lmao TegraGM20BMetal).
+@@ -4021,13 +4030,13 @@
+ }
+ // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
+ template<class F> static void encodeLaterRaw(F &&work) {
+- if(!gEncodeThread || onEncodeQueue()){work();return;}
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()){work();return;}
+  EncodeBatch *b=ensureBatch();
+  b->add(std::forward<F>(work));
+  if(b->count>=128)encodeFlush();
+ }
+ static void encodeDrain() {
+- if(!gEncodeThread || onEncodeQueue())return;
++ if(!nxEncodeThreadEnabled() || onEncodeQueue())return;
+  EncodeThread &t=encodeThread();
+  if((!tBatch || !tBatch->count) && t.inFlight.load(std::memory_order_acquire)==0)return;
+  std::atomic<bool> drained{false};
+@@ -4068,7 +4077,7 @@
+ }
+ #define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
+ template<class F> static inline void encodeLaterPinned(__unsafe_unretained id owner,F &&work,const char *label,uint32_t line,uint64_t command) {
+- if(!gEncodeThread || onEncodeQueue()){work();return;}
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()){work();return;}
+  if(__builtin_expect(diagOn(),0)) {
+   __strong id strongOwner=owner;
+   using Closure=std::decay_t<F>;
+@@ -4487,7 +4496,7 @@
+  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
+  if(drawStatsOn())[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+  const uint32_t idx=(uint32_t)index;
+- if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
+  if(__builtin_expect(!diagOn(),1)) {
+   EncodeBatch *b=ensureBatch();
+   b->pin(self);
+@@ -4774,7 +4783,7 @@
+   double *dst=values.data()+i*6;
+   dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
+  }
+- if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_render_set_viewports(_handle,values.data(),count),"setViewports");return;}
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()){encCheck(self,nmb_render_set_viewports(_handle,values.data(),count),"setViewports");return;}
+  if(__builtin_expect(!diagOn(),1)) {
+   EncodeBatch *b=ensureBatch();
+   b->pin(self);
+@@ -4801,7 +4810,7 @@
+   uint64_t *dst=values.data()+i*4;
+   dst[0]=r[i].x;dst[1]=r[i].y;dst[2]=r[i].width;dst[3]=r[i].height;
+  }
+- if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_render_set_scissors(_handle,values.data(),count),"setScissorRects");return;}
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()){encCheck(self,nmb_render_set_scissors(_handle,values.data(),count),"setScissorRects");return;}
+  if(__builtin_expect(!diagOn(),1)) {
+   EncodeBatch *b=ensureBatch();
+   b->pin(self);
+@@ -6304,7 +6313,7 @@
+  m47_pool::initOnce();
+  NBComputeEncoder *encoder=[NBComputeEncoder new];
+  encoder.commandBuffer=self;
+- if(!gEncodeThread || onEncodeQueue()) {
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()) {
+   NmbEncoder *eh=nmb_compute_encoder_new(handle);
+   if(__builtin_expect(!eh,0))[self refuse:[NSString stringWithFormat:@"computeCommandEncoder: %@",lastError()]];
+   encoder->_handle=eh;
+@@ -6339,7 +6348,7 @@
+  NBComputeEncoder *encoder=[NBComputeEncoder new];
+  encoder.dispatch=type;
+  encoder.commandBuffer=self;
+- if(!gEncodeThread || onEncodeQueue()) {
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()) {
+   NmbEncoder *eh=nmb_compute_encoder_with_dispatch(handle,type);
+   if(__builtin_expect(!eh,0))[self refuse:[NSString stringWithFormat:@"computeCommandEncoderWithDispatchType: %@",lastError()]];
+   encoder->_handle=eh;
+@@ -6377,7 +6386,7 @@
+  m47_pool::initOnce();
+  NBBlitEncoder *encoder=[NBBlitEncoder new];
+  encoder.commandBuffer=self;
+- if(!gEncodeThread || onEncodeQueue()) {
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()) {
+   NmbEncoder *eh=nmb_blit_encoder_new(handle);
+   if(__builtin_expect(!eh,0))[self refuse:[NSString stringWithFormat:@"blitCommandEncoder: %@",lastError()]];
+   encoder->_handle=eh;
+@@ -6461,7 +6470,7 @@
+    if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
+     texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
+     NmbTexture *tHandle=texture.handle;
+-    if(!gEncodeThread || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
++    if(!nxEncodeThreadEnabled() || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
+     else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
+    }
+   }
+@@ -6615,7 +6624,7 @@
+  encoder.commandBuffer=self;
+  if(!resolveCopies.empty())encoder->_resolveCopies=new std::vector<SingleSampleCopy>(std::move(resolveCopies));
+  if(visState)encoder->_visibilityState=visState;
+- if(!gEncodeThread || onEncodeQueue()) {
++ if(!nxEncodeThreadEnabled() || onEncodeQueue()) {
+   NmbEncoder *eh=nmb_render_encoder_new(handle,&pass);
+   if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+   encoder->_handle=eh;
+@@ -6873,13 +6882,15 @@
+  __unsafe_unretained NBCommandBuffer *cb=self;
+  encodeLaterPinned(cb,[cb]{[cb submit];},__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+
+- encodeFlush();
+- // NX789J / MiniIOMobileFramebuffer scanout synchronization (trial-121):
+- // Waiting only on the render server's surface-writing command buffers eliminates tearing
+- // and black bands while keeping client and non-surface CBs async.
++ // For backboardd's IOSurface writes, join the submit in the same batch.
++ // encodeDrain() flushes queued work itself. A separate encodeFlush() first
++ // would enqueue an empty signal batch behind unrelated work. In inline mode
++ // submit() already ran above. Preserve the GPU completion barrier in both.
+  if(nativeIsRenderServer() && self.nativePresentation) {
+   encodeDrain();
+   if(!self.failedLocally && _handle)nmb_command_buffer_wait(_handle,0);
++ } else {
++  encodeFlush();
+  }
+ }
+ // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
+@@ -9930,10 +9941,11 @@
+   nmb_gpu_diagnostic_hook(frameRuntime);
+  }
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
++ bool nxManifestEnabled=false;
+  if(loader) {
+   if(void *h=dlopen(loader,RTLD_NOW|RTLD_NOLOAD)) {
+    auto supportsManifest=(uint32_t (*)(void))dlsym(h,"tu_darwin_supports_submit_manifest");
+-   if(supportsManifest && supportsManifest()!=0) nmb_device_set_darwin_submit_manifest(gDevice,true);
++   if(supportsManifest && supportsManifest()!=0)nxManifestEnabled=nmb_device_set_darwin_submit_manifest(gDevice,true);
+    auto setDontCare=(void (*)(void *,uint32_t,bool,bool))dlsym(h,"tu_darwin_set_renderpass_store_dontcare");
+    if(setDontCare) nmb_device_set_turnip_store_dontcare_hook(gDevice,setDontCare);
+    auto querySurfaceGen=(uint64_t (*)(uint64_t))dlsym(h,"tu_darwin_query_surface_gen");
+@@ -9946,6 +9958,8 @@
+    dlclose(h);
+   }
+  }
++ if(nativeIsRenderServer())NSLog(@"NX769J M2V scheduler inline=%u manifest=%u surface_wait=completed",
++     unsigned(!nxEncodeThreadEnabled()),unsigned(nxManifestEnabled));
+  watchImportPressure();
+  logFlowCounts();
+  logClientWork();
+@@ -10334,7 +10348,7 @@
+   if(n>0) at+=(size_t)n<(cap-at)?(size_t)n:(cap-at-1);
+  };
+  static const char *const kTierNames[4]={"p1_8","p9_50","p51_110","p111_plus"};
+- app("{\"schema\":1,\"uptime_us\":%llu,\"encode_thread\":%u,\"tiers\":[",(ull)nowUs(),gEncodeThread?1u:0u);
++ app("{\"schema\":1,\"uptime_us\":%llu,\"encode_thread\":%u,\"tiers\":[",(ull)nowUs(),nxEncodeThreadEnabled()?1u:0u);
+  for(unsigned i=0;i<4;++i) {
+   const CpuProfTier &t=tiers[i];
+   app("%s{\"name\":\"%s\",\"sub\":%llu,\"pass\":%llu,\"beg\":%llu,\"drw\":%llu,\"set\":%llu,\"bar\":%llu,"

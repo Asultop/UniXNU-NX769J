@@ -19,6 +19,8 @@ TOUCH = re.compile(rb"NX769J TOUCH (?:latency|rate) [^\r\n]*")
 PERF = re.compile(rb"NX769J GC perf n=(\d+) wall_us=(\d+) gpu_us=(\d+) stamps=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
                   rb"cache_us=(\d+) submit_kib=(\d+) acquire_kib=(\d+) jobs=(\d+)")
 TIMING = re.compile(rb"NX769J GC timing n=(\d+) encode_us=(\d+) submit_us=(\d+) clipped=(\d+)")
+ACCESS = re.compile(rb"NX769J ACCESS n=(\d+) scoped=(\d+)/(\d+) imports_kib=(\d+)/(\d+) "
+                    rb"owned_kib=(\d+)/(\d+) walked=(\d+)/(\d+) full=(\d+)/(\d+)(?=[\r\n])")
 
 
 def summarize(data):
@@ -26,6 +28,14 @@ def summarize(data):
     flow = {int(row[0]): list(map(int, row[1:])) for row in FLOW.findall(data)}
     result["touch"] = []
     result["gpu_cost"] = []
+    # Driver-wide snapshots can include other processes and outstanding fences.
+    # Keep both phases separate, independent of the conversion reply count.
+    result["gpu_access"] = []
+    for row in dict.fromkeys(ACCESS.findall(data)):
+        values = list(map(int, row))
+        fields = ("scoped", "imports_kib", "owned_kib", "walked", "full")
+        result["gpu_access"].append(dict(n=values[0], submit=dict(zip(fields, values[1::2])),
+                                         acquire=dict(zip(fields, values[2::2]))))
     timings = {int(n): (int(enc), int(wait), int(clipped)) for n, enc, wait, clipped in TIMING.findall(data)}
     for row in dict.fromkeys(PERF.findall(data)):
         n, wall, gpu, missing, valid, unsupported, empty, invalid, cache, submit, acquire, jobs = map(int, row)

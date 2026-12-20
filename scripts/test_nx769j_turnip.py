@@ -1,4 +1,5 @@
 """Host checks for the NX769J Turnip builder and its optional signed artifact."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,110 @@ SIGNED = os.environ.get('NX769J_TURNIP_DYLIB')
 
 
 class TurnipBuild(unittest.TestCase):
+    def test_obs3_job_transport(self):
+        compiler = shutil.which('c++') or shutil.which('clang++')
+        if not compiler:
+            self.skipTest('host C++ compiler unavailable')
+        patch = (ROOT / 'patches/turnip-r52/0001-nx769j-obs3.patch').read_text()
+        normalized = ''.join((line or ' ') + '\n' for line in patch.splitlines())
+        self.assertIn(hashlib.sha256(normalized.encode()).hexdigest(), BUILDER)
+        added = '\n'.join(s[1:] for s in patch.splitlines()
+                          if s.startswith('+') and not s.startswith('+++'))
+        self.assertIn('total == count ? submit->job : nullptr', added)
+        self.assertIn('first->nx_job.complete || second->nx_job.complete', added)
+        self.assertIn('cmdbuf_count == vk_submit->command_buffer_count', added)
+        self.assertIn('dw_call(19, &packet, sizeof(packet)', added)
+        self.assertIn('dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req)', added)
+        # Compile the patched capture, page coalescer, and wire conversion
+        # against small stand-ins for Vulkan object ownership.
+        def section(begin, last):
+            start = added.index(begin)
+            return added[start:added.index(last, start) + len(last)] + '\n'
+
+        harness = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstddef>
+struct tu_device { int vk; };
+struct Bo {
+   uint64_t darwin_handle, size;
+   void *map;
+   bool darwin_token, never_unmap;
+};
+struct Memory { struct { struct { int *device; } base; } vk; Bo *bo; };
+using VkDeviceMemory = Memory *;
+using VkStructureType = uint32_t;
+struct NativeAdrenoAbiSubmit { uint64_t words[388]; };
+struct { bool redwood; struct { uint32_t flags; } params; } dw;
+#define VK_FROM_HANDLE(type, name, value) auto *name = value
+'''
+        harness += section('#define NX_MANIFEST_STYPE', 'job->complete = true;\n}')
+        harness += section('struct nx_page_access', '   return true;\n}')
+        harness += section('static bool\nnx_prepare', '\n}')
+        harness += r'''
+int main() {
+   static_assert(offsetof(nx_submit, flags) == 3104);
+   static_assert(offsetof(nx_submit, accesses) == 3120);
+   static_assert(offsetof(nx_manifest_ext, entries) == 40);
+   tu_device dev = {};
+   Bo a = {0x100000001ull, 16384, &dev, false, true};
+   Memory mem = {{{&dev.vk}}, &a};
+   nx_access entries[] = {{&mem, 4095, 2, 1, 0, UINT64_MAX},
+                          {&mem, 12288, 4096, 2, 0, 5}};
+   nx_manifest_ext ext = {NX_MANIFEST_STYPE, nullptr, 1, 0, 2, 1, 77, entries};
+   nx_job job = {};
+   nx_submit req = {};
+   nx_capture(&job, &ext);
+   assert(!nx_prepare(req, &job, &dev)); // old kernel
+   dw.params.flags = 8;
+   entries[1].access = 0;
+   assert(nx_prepare(req, &job, &dev)); // independent queue copy
+   assert(req.flags == 3 && req.seq == 77 && req.count == 1);
+   assert(req.accesses[0].handle == a.darwin_handle);
+   assert(!req.accesses[0].first && req.accesses[0].pages_and_flags == 0xc0000004);
+   req = {};
+   nx_capture(&job, &ext);
+   assert(!nx_prepare(req, &job, &dev)); // malformed access
+   ext.count = 1;
+   nx_capture(&job, &ext);
+   assert(nx_prepare(req, &job, &dev));
+   assert(req.accesses[0].pages_and_flags == 0x40000002);
+   req = {};
+   a.never_unmap = false;
+   assert(!nx_prepare(req, &job, &dev)); // owned BO
+   a.never_unmap = true;
+   job.entries[0].size = 16384;
+   assert(!nx_prepare(req, &job, &dev));
+   ext.count = 0; ext.entries = nullptr;
+   nx_capture(&job, &ext);
+   assert(nx_prepare(req, &job, &dev) && req.flags == 3 && req.count == 0);
+   nx_capture(&job, nullptr);
+   assert(!nx_prepare(req, &job, &dev));
+   ext.complete = 0;
+   nx_capture(&job, &ext);
+   assert(!job.complete);
+   ext.complete = 1; ext.incomplete_flags = 4;
+   nx_capture(&job, &ext);
+   assert(!job.complete);
+   ext.incomplete_flags = 0; ext.count = 41; ext.entries = entries;
+   nx_capture(&job, &ext);
+   assert(!job.complete);
+   ext.count = 1; entries[0].offset = UINT64_MAX;
+   nx_capture(&job, &ext);
+   assert(!job.complete);
+   ext.reserved = 0; entries[0].offset = 0;
+   nx_capture(&job, &ext);
+   assert(!job.complete);
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / 'obs3.cpp'
+            binary = Path(temp) / 'obs3.exe'
+            source.write_text(harness, encoding='ascii')
+            subprocess.run([compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                            str(source), '-o', str(binary)], check=True, timeout=120)
+            subprocess.run([str(binary)], check=True, timeout=30)
+
     def test_v58_patch_context(self):
         patches = ROOT / '3rds/nx789j-hakios-ios26/patches/gpu2'
         if not patches.is_dir():
@@ -188,6 +293,7 @@ int main() {
         self.assertIn(b'IOAcceleratorES\0', blob)
         self.assertIn(b'_vkGetInstanceProcAddr\0', blob)
         self.assertIn(b'_vk_icdGetInstanceProcAddr\0', blob)
+        self.assertIn(b'_tu_darwin_supports_submit_manifest\0', blob)
 
 
 if __name__ == '__main__':

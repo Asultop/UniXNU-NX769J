@@ -1,0 +1,72 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9963,6 +9963,60 @@
+ 	printf("NX769J storage cache stage=%d status=%d step=%s\n", stage, status, step);
+ }
+-
++
++/* Only the built-in InterfaceNamer metadata changes. Let configd publish
++ * its native readiness or timeout state for all SystemConfiguration users. */
++#define NX_IF_SRC "/private/var/ngpu/nx769j-namer-24A446"
++#define NX_IF_DST "/System/Library/SystemConfiguration/InterfaceNamer.bundle"
++static void
++nx769j_interface_namer(proc_t p, user_addr_t scratch, mount_t data_mount)
++{
++	static const uint8_t stock[32] = {
++	    0x19, 0xf5, 0x99, 0x34, 0x5a, 0x35, 0xbf, 0xb2,
++	    0xa9, 0x41, 0xb6, 0xef, 0x01, 0xef, 0xcc, 0x22,
++	    0x41, 0xa6, 0x42, 0x6e, 0x4f, 0x4e, 0x3a, 0x65,
++	    0x0f, 0xb1, 0xd8, 0xe6, 0x4e, 0x0f, 0x3b, 0xef
++	};
++	static const uint8_t tuned[32] = {
++	    0xcc, 0xb6, 0x04, 0x5e, 0x93, 0xca, 0xbb, 0x3a,
++	    0xf5, 0x56, 0xff, 0x18, 0x94, 0x7d, 0x16, 0xca,
++	    0x43, 0xc4, 0xaf, 0x44, 0xeb, 0x4c, 0x3d, 0x70,
++	    0x4a, 0x84, 0x6a, 0xa2, 0xe2, 0x04, 0x7e, 0xc0
++	};
++	volatile int stage = 0, status = ENOENT;
++	vnode_t dir = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	struct vnode_attr va;
++	if (!nx769j_desktop_arg("sheng-gpu-addon", 1) || native_gpu_addon_failed ||
++	    native_gpu_addon_files < 1) goto report;
++	status = nx769j_storage_file(NX_IF_DST "/Info.plist", NULL, 789, stock);
++	if (status) goto report;
++	status = vnode_lookup(NX_IF_SRC, VNODE_LOOKUP_NOFOLLOW_ANY, &dir, ctx);
++	if (status) goto report;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_nchildren);
++	status = vnode_getattr(dir, &va, ctx);
++	if (!status && (!vnode_isdir(dir) || vnode_mount(dir) != data_mount ||
++	    !VATTR_IS(&va, va_uid, 0) || !VATTR_IS(&va, va_nchildren, 1) ||
++	    !VATTR_IS_SUPPORTED(&va, va_mode) || (va.va_mode & 022))) status = EINVAL;
++	vnode_put(dir);
++	if (status) goto report;
++	status = nx769j_storage_file(NX_IF_SRC "/Info.plist", data_mount, 857, tuned);
++	if (status) goto report;
++	native_gpu_addon_mount(p, scratch, 0x600, NX_IF_SRC, sizeof(NX_IF_SRC),
++	    NX_IF_DST, sizeof(NX_IF_DST), NX_IF_DST "/_CodeSignature/CodeResources",
++	    NX_IF_DST "/Info.plist", &stage, &status);
++	if (!status && stage == 5) {
++		status = nx769j_storage_file(NX_IF_DST "/Info.plist", NULL, 857, tuned);
++		if (!status) stage = 6;
++	}
++report:
++	printf("NX769J InterfaceNamer stage=%d status=%d stack_s=8 quiet_s=5\n", stage, status);
++}
++#undef NX_IF_DST
++#undef NX_IF_SRC
++
+ #undef NX_SA_PAIR
+ #undef NX_SA_PREFIX
+ #undef NX_SA_VIEW
+@@ -10062,6 +10116,7 @@
+ 	if (!error && desktop && nx769j_desktop_arg("nx-data", 1) && nx769j_desktop_arg("nx-sa", 1)) {
+ 		nx769j_storage_service(p, scratch, data_mount);
+ 	}
++	if (!error && desktop) nx769j_interface_namer(p, scratch, data_mount);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);
