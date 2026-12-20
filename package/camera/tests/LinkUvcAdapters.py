@@ -308,8 +308,8 @@ def main():
     if args.wifi:
         wifi = args.wifi.resolve() / 'libNX769JWifi.a'
         record = json.loads((wifi.parent / 'wifi-archive.json').read_text())
-        board = {'Nx769jWcnPower.o', 'WifiRuntime.o', 'WifiPcieLink.o', 'WifiPlatform.o',
-                 'WifiNet.o', 'WifiWorker.o', 'Sm8650AppsSmmu.o'}
+        board = {'Nx769jWcnPower.o', 'Nx769jWifiProvider.o', 'WifiRuntime.o', 'WifiPcieLink.o',
+                 'WifiPlatform.o', 'WifiNet.o', 'WifiWorker.o', 'Sm8650AppsSmmu.o'}
         require(record['component_objects'] == 125 and len(record['members']) == 125 + len(board) and
                 board <= record['members'].keys() and
                 digest(wifi) == record['archive_sha256'] and

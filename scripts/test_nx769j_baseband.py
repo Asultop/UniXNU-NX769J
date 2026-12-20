@@ -68,6 +68,7 @@ class BasebandTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('NX769J_FIRMWARE'), 'local NX769J firmware fixtures')
     def test_mpss_firmware(self):
         root = Path(os.environ['NX769J_FIRMWARE']).resolve()
+        official = os.getenv('NX769J_OFFICIAL_ONLY') == '1'
         if os.name == 'nt' and shutil.which('wsl.exe'):
             # Use the Linux target build host's OpenSSL development files.
             # The Windows MinGW used for codec tests has no libcrypto.
@@ -75,6 +76,7 @@ class BasebandTests(unittest.TestCase):
                 return subprocess.check_output(['wsl.exe', '-e', 'wslpath', '-u', str(path)],
                                                text=True, timeout=30).strip()
             subprocess.run(['wsl.exe', '-e', 'env', 'NX769J_FIRMWARE=' + linux(root),
+                            f'NX769J_OFFICIAL_ONLY={int(official)}',
                             'python3', '-B', linux(Path(__file__).resolve()),
                             'BasebandTests.test_mpss_firmware'], check=True, timeout=300)
             return
@@ -95,6 +97,8 @@ class BasebandTests(unittest.TestCase):
             subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I.', '-Iinclude',
                             'tests/mpss_firmware.c', 'Nx769jBaseband.c', '../battery/adsp/FatVolume.c',
                             '-lcrypto', '-o', exe], cwd=BASEBAND, check=True, timeout=30)
+            if official:
+                cases = [([stock], *cases[0][1:])]
             for inputs, expected, digest in cases:
                 with self.subTest(family=expected[0]):
                     fields = subprocess.check_output([exe, *inputs], text=True, timeout=120).split()

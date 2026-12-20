@@ -259,19 +259,15 @@ stage_image(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspace *w,
 }
 
 enum nx769j_mpss_result
-nx769j_mpss_stage(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspace *w,
-    uint8_t *memory, size_t capacity)
+nx769j_mpss_inventory(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspace *w)
 {
     const struct nx769j_baseband_contract *c = &nx769j_baseband_sm8650;
-    // Android's IPA memory-regions phandle selects ipa_gsi_region, leaving
-    // the adjacent ipa_fw_region untouched by any PT_LOAD.
-    const struct nx769j_baseband_region regions[] = {c->ipa_gsi_fw, c->modem_dtb, c->mpss};
     if (!w) return NxMpssInput;
     memset(w, 0, sizeof(*w));
     if (!s || !s->fat || s->fat->fat32 || s->fat->cluster_bytes != 16384 ||
         s->fat->sector_bytes != 4096 || !s->open || !s->read_run || !s->sha384 ||
-        !memory || capacity != NX769J_MPSS_STAGE_BYTES || !nx769j_baseband_contract_valid(c) ||
-        c->ipa_gsi_fw.base + c->ipa_gsi_fw.size - c->mpss.base != capacity) return NxMpssInput;
+        !nx769j_baseband_contract_valid(c) ||
+        c->ipa_gsi_fw.base + c->ipa_gsi_fw.size - c->mpss.base != NX769J_MPSS_STAGE_BYTES) return NxMpssInput;
 
     // Pin the complete MDT set before modifying private staging memory.
     uint32_t family = 3;
@@ -286,6 +282,25 @@ nx769j_mpss_stage(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspa
         if (!family) return NxMpssFamily;
         w->mdt_bytes[w->image] = spec->size;
     }
+    w->family = family;
+    return NxMpssOk;
+}
+
+enum nx769j_mpss_result
+nx769j_mpss_stage(const struct nx769j_mpss_source *s, struct nx769j_mpss_workspace *w,
+    uint8_t *memory, size_t capacity)
+{
+    const struct nx769j_baseband_contract *c = &nx769j_baseband_sm8650;
+    // Android selects ipa_gsi_region, leaving the adjacent ipa_fw_region untouched.
+    const struct nx769j_baseband_region regions[] = {c->ipa_gsi_fw, c->modem_dtb, c->mpss};
+    if (!memory || capacity != NX769J_MPSS_STAGE_BYTES) {
+        if (w) memset(w, 0, sizeof(*w));
+        return NxMpssInput;
+    }
+    const enum nx769j_mpss_result result = nx769j_mpss_inventory(s, w);
+    if (result != NxMpssOk) return result;
+    const uint32_t family = w->family;
+    w->family = 0;
     // Includes pure BSS segments, end padding and gaps between PT_LOADs.
     memset(memory, 0, capacity);
     for (w->image = 0; w->image < NxMpssCount; w->image++) {

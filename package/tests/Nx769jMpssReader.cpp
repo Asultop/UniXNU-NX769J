@@ -54,7 +54,7 @@ void refusal(Media &m) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 5);
+    assert(argc == 4 || argc == 5);
     Media m{};
     capture(argv[1], m.main, sizeof(m.main));
     capture(argv[2], m.backup, sizeof(m.backup));
@@ -80,9 +80,23 @@ int main(int argc, char **argv) {
     }
     std::vector<uint8_t> memory(NX769J_MPSS_STAGE_BYTES);
     nx769j_mpss_workspace work{};
-    for (unsigned family = 1; family <= 2; ++family) {
+    for (unsigned family = 1; family <= unsigned(argc - 3); ++family) {
         m.volume = fopen(argv[family + 2], "rb");
         assert(m.volume);
+        for (unsigned fail : {0u, 8u}) {
+            Reader probe{};
+            m.reads = 0;
+            m.failAt = fail;
+            assert(probe.inventory(&work, sha384) == NxMpssInput && !m.reads);
+            assert(probe.mount(&m, transfer));
+            const auto result = probe.inventory(&work, sha384);
+            assert((result == NxMpssOk) == !fail);
+            assert(work.family == (fail ? 0u : family) && !work.loads && !work.copied);
+            assert(probe.phase == Reader::Phase::Closed && probe.blocks < 512);
+            const auto reads = m.reads;
+            assert(probe.stage(&work, memory.data(), memory.size(), sha384) == NxMpssInput);
+            assert(probe.inventory(&work, sha384) == NxMpssInput && m.reads == reads);
+        }
         for (unsigned mode = 0; mode < 6; ++mode) {
             Reader reader{};
             m.reads = 0;

@@ -12,6 +12,7 @@
 #include <libkern/crypto/sha2.h>
 #include "WifiPlatform.h"
 #include "WifiNet.h"
+#include "Nx769jWifiProvider.h"
 #include "../firmware/charger/owner/NxRailReport.h"
 
 extern "C" volatile int native_gpu_addon_stage;
@@ -141,6 +142,11 @@ void worker(void *, wait_result_t) {
 
 extern "C" void nx769j_wifi_start() {
     if (__atomic_exchange_n(&launched, 1u, __ATOMIC_ACQ_REL)) return;
+    const char *why = nullptr;
+    if (!provider::install(&railReport, &why)) {
+        printf("NX769J WIFI provider fail=%s\n", why ? why : provider::status());
+        return;
+    }
     thread_t thread = nullptr;
     kern_return_t kr = kernel_thread_start(worker, nullptr, &thread);
     if (kr == KERN_SUCCESS) thread_deallocate(thread);

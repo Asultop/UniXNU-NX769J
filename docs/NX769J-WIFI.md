@@ -1,5 +1,13 @@
 # WCN7850 board adapter
 
+R83 takes two snapshots of all eight voltage and enable pairs under one
+DRV2 reservation when the loader reports a refused provider. CDC records
+the command database address, both responses and the requested millivolts.
+On two boots all sixteen words were zero in both passes. The driver rejected
+the baseline before any WCN vote or PCIe transition. The four firmware files
+and notice in the boot payload matched their size and SHA-256 pins.
+The next checkpoint is an independent AP vote from the same boot.
+
 R31 adds a late XNU worker beside the passive survey in `package/WifiProbe.cpp`.
 It waits up to 90 seconds for Data, reads four firmware files through VFS
 and checks their exact sizes and SHA-256 digests. One worker owns start,

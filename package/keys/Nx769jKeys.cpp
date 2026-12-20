@@ -14,7 +14,7 @@
 // 0x0c400000, obsrvr 0x0c440000, version 7 layout with the APID table at
 // core + 0x2000 and 0x20-byte observer channels of the executing environment.
 //
-//   nx769j-keys=1  sample every 40 ms; 20F66 forwards to SweetHID
+//   nx769j-keys=1  poll every 25 ms with a shorter confirmation interval
 //   nx769j-hid=1   forward 24A446 RAM boot edges to the original HID stack
 //   nx769j-keys=0  nothing, and that is the default
 //
@@ -34,6 +34,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "SideKeyDebounce.h"
+#ifdef NX769J_KEY_HID
+#include "GameSlider.h"
+#include <sys/sysctl.h>
+static unsigned nxSliderEvent;
+SYSCTL_UINT(_hw, OID_AUTO, nx769j_slider_event, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &nxSliderEvent, 0, "NX769J game switch position and sequence");
+#endif
 #ifdef NX769J_KEY_MONITOR
 #include "PonHistory.h"
 #include "Qbg.h"
@@ -86,9 +93,8 @@ constexpr uint32_t kRegRtSts = 0x10;
 constexpr uint32_t kPonKpdpwr = 1u << 7;
 constexpr uint32_t kPonResin = 1u << 6;
 
-constexpr uint32_t kTickMs = 40;
+constexpr uint32_t kTickMs = nx769j_keys::kIdleMs;
 constexpr uint32_t kRetryMs = 1000;    /* backoff after a failed sample, as the UEFI driver does */
-constexpr uint32_t kGpioRetryTicks = kRetryMs / kTickMs;
 constexpr uint32_t kFaultBudget = 16;  /* consecutive faults before parking the sampler */
 constexpr uint32_t kStuckSamples = 3;  /* failed samples before a held key is released */
 constexpr uint32_t kReportMs = 5000;   /* state line cadence */
@@ -323,11 +329,9 @@ sample(void)
 	uint8_t pon = 0;
 	uint8_t gpio = 0;
 	if (fGpioApid < 0) {
-		if (fGpioRetry) {
-			--fGpioRetry;
-		} else {
+		if (!fGpioRetry) {
 			fGpioApid = findApid(kPpidGpio6);
-			if (fGpioApid < 0) fGpioRetry = kGpioRetryTicks;
+			if (fGpioApid < 0) fGpioRetry = kRetryMs;
 		}
 	}
 	bool haveGpio = fGpioApid >= 0;
@@ -356,7 +360,7 @@ sample(void)
 			    fKeys[kKeyVolumeUp].disarm() == nx769j_keys::Edge::Up)
 				reportEdge(kKeyVolumeUp, false, true);
 			fGpioApid = -1;
-			fGpioRetry = kGpioRetryTicks;
+			fGpioRetry = kRetryMs;
 		}
 		if (fStreak >= kFaultBudget && !fParked) {
 			fParked = true;
@@ -391,12 +395,45 @@ sample(void)
 /* Defined below the sampler; the self test asks for its boot argument here. */
 int bootArg(const char *name);
 
+#ifdef NX769J_KEY_HID
+using nx769j_keys::GameSlider;
+static GameSlider slider{};
+static volatile uint32_t *sliderA, *sliderB;
+
+void pollSlider()
+{
+	if (!sliderA || !sliderB) return;
+	const uint32_t ca = sliderA[0], cb = sliderB[0];
+	if (!GameSlider::input(ca) || !GameSlider::input(cb)) {
+		IOLog("NX769J SLIDER disabled cfg=%x/%x\n", ca, cb);
+		sliderA = sliderB = nullptr;
+		return;
+	}
+	const unsigned a = sliderA[1] & 1u, b = sliderB[1] & 1u;
+	static unsigned last = ~0u, reports;
+	if (last != (a | b << 1) && reports < 24) {
+		last = a | b << 1;
+		++reports;
+		IOLog("NX769J SLIDER gpio65=%u gpio182=%u cfg=%x/%x\n", a, b, ca, cb);
+	}
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	if (slider.observe(a, b, ns) != GameSlider::Change::None) {
+		__atomic_store_n(&nxSliderEvent, slider.event(), __ATOMIC_RELEASE);
+		IOLog("NX769J SLIDER stable=%u seq=%u\n", slider.stable, slider.sequence);
+	}
+}
+#endif
+
 void
 loop(void *, wait_result_t)
 {
 #ifdef NX769J_KEY_HID
 	// Do not hold the PMIC lock or delay display registration while matching.
 	nx769j_hid_start();
+	sliderA = reinterpret_cast<volatile uint32_t *>(ml_io_map(GameSlider::pinBase(GameSlider::primary), 8));
+	sliderB = reinterpret_cast<volatile uint32_t *>(ml_io_map(GameSlider::pinBase(GameSlider::secondary), 8));
+	if (!sliderA || !sliderB) IOLog("NX769J SLIDER mapping unavailable\n");
 #endif
 	uint64_t last = mach_absolute_time();
 	uint32_t reported = 0;
@@ -430,10 +467,13 @@ loop(void *, wait_result_t)
 #endif
 		}
 #ifdef NX769J_KEY_HID
+		pollSlider();
 		nx769j_hid_flush_keys();
 #endif
-		uint32_t period = fStreak ? kRetryMs : kTickMs;
+		uint32_t period = fStreak ? kRetryMs :
+		    nx769j_keys::pollMs(fKeys[kKeyPower], fKeys[kKeyVolumeDown], fKeys[kKeyVolumeUp]);
 		IOSleep(period);
+		fGpioRetry = fGpioRetry > period ? fGpioRetry - period : 0;
 		uint64_t now = mach_absolute_time();
 		uint64_t nanoseconds = 0;
 		absolutetime_to_nanoseconds(now - last, &nanoseconds);

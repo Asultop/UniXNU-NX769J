@@ -45,6 +45,16 @@ struct Reader {
         return true;
     }
 
+    nx769j_mpss_result inventory(nx769j_mpss_workspace *work, Hash hash) {
+        if (phase != Phase::Mounted || !hash || !work) return NxMpssInput;
+        phase = Phase::Streaming;
+        const nx769j_mpss_source source{&fat_, fat_open, fat_read_run, hash};
+        const auto result = nx769j_mpss_inventory(&source, work);
+        phase = Phase::Closed;
+        read_ = nullptr;
+        return result;
+    }
+
     nx769j_mpss_result stage(nx769j_mpss_workspace *work, uint8_t *memory, size_t bytes, Hash hash) {
         if (phase != Phase::Mounted || !hash || !work || !memory || bytes != NX769J_MPSS_STAGE_BYTES)
             return NxMpssInput;

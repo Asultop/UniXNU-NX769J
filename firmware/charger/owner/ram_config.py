@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Append only the pinned HyperOS4 uefipil.cfg FREEFORM to an offline R27 FD."""
+"""Append the pinned NX769J uefipil.cfg FREEFORM to an offline R27 FD."""
 
 import argparse
 import gzip
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 LOADER = "041c3839e666faae81113a41f222fee369abeb29309c2354e9928c435e3106ef"
 DONOR = "a8bcec9440d9984611bb7dd9e91d74ad0a59c6bb18a8c744deb2bc14e970aecc"
 STOCK = "862c3c1af2a19364213d11070ee72b371e55d2f2d5c073859599273a1900e804"
+OFFICIAL = "a22f44633ce6e861e650fdc745fead1b2e50120c12e889d506d022f6ce84bd53"
 COMPRESSOR = "120f4721fbe14cf9d00c90e71db3e63581331f5741edad7fa7152fbfb2c893dc"
 SEC_PREFIX = "c150e2b0fd7889a88741418f31a4122b95efe20e926fb8740561cec9342eaff9"
 APRIORI = "fc510ee7-ffdc-11d4-bd41-0080c73c8881"
@@ -36,9 +37,8 @@ def require(ok, message):
 
 def config_file(bt, donor, stock):
     """Compare whole FFS records, including headers, UI and RAW sections."""
-    require(sha(donor) == DONOR and sha(stock) == STOCK, "Unexpected donor or HyperOS4 UEFI")
-    # In this exact HyperOS4 ELF the second GUID-defined FV uses gzip.
-    at = 0x18D5B0
+    at = {OFFICIAL: 0x18D540, STOCK: 0x18D5B0}.get(sha(stock))
+    require(sha(donor) == DONOR and at is not None, "Unexpected donor or NX769J UEFI")
     expanded = gzip.decompress(stock[at + 48:at + bt.size24(stock, at + 20)])
 
     def extract(volume):
@@ -114,7 +114,7 @@ def include_config(bt, base, donor, stock, compress):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, default=ROOT / "out/ios27/core")
-    parser.add_argument("--stock", required=True, type=Path, help="HyperOS4 uefi.img")
+    parser.add_argument("--stock", required=True, type=Path, help="NX769J Official 9008 or HyperOS4 uefi.img")
     parser.add_argument("--compressor", type=Path, help="Mu LzmaCompress for creation")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", type=Path, help="New offline FD, never overwritten")

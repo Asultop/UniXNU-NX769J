@@ -15,8 +15,10 @@ class MpssStorageTests(unittest.TestCase):
             self.skipTest('Requires the two private NX769J firmware images')
         folder = Path(os.environ['NX769J_FIRMWARE']).resolve()
         gpt = Path(os.getenv('NX769J_GPT4', ROOT / 'out/r25/android-charge/gpt_main4.bin')).resolve()
-        paths = [gpt, gpt.with_name('gpt_backup4.bin'), folder / 'Official/9008/modem.img',
-                 folder / 'HyperOS4/Firmware/Firmware/modem.img']
+        paths = [gpt, gpt.with_name('gpt_backup4.bin'), folder / 'Official/9008/modem.img']
+        official = os.getenv('NX769J_OFFICIAL_ONLY') == '1'
+        if not official:
+            paths.append(folder / 'HyperOS4/Firmware/Firmware/modem.img')
         if not gpt.is_file() or not paths[1].is_file():
             self.skipTest('Requires paired LUN 4 GPT captures')
         if os.name == 'nt':
@@ -25,7 +27,8 @@ class MpssStorageTests(unittest.TestCase):
                                                text=True, timeout=30).strip()
             # The target build host supplies OpenSSL for the host-only digest checks.
             subprocess.run(['wsl.exe', '-e', 'env', 'NX769J_FIRMWARE=' + linux(folder),
-                            'NX769J_GPT4=' + linux(gpt), 'python3', '-B', linux(Path(__file__).resolve())],
+                            'NX769J_GPT4=' + linux(gpt), f'NX769J_OFFICIAL_ONLY={int(official)}',
+                            'python3', '-B', linux(Path(__file__).resolve())],
                            check=True, timeout=180)
             return
         cc, cxx = shutil.which('cc'), shutil.which('c++')
@@ -42,7 +45,7 @@ class MpssStorageTests(unittest.TestCase):
             subprocess.run([cxx, '-std=c++17', *flags, ROOT / 'package/tests/Nx769jMpssReader.cpp',
                             *objects, '-lcrypto', '-o', exe], check=True, timeout=30)
             rows = subprocess.check_output([exe, *paths], text=True, timeout=120).splitlines()
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 1 if official else 2)
         for family, row in enumerate(rows, 1):
             number, loads, blocks, commands, calls, digest = row.split()
             self.assertEqual((int(number), int(loads)), (family, 49))

@@ -1,8 +1,11 @@
 # Audio
 
-The audio DSP's graph manager (APM) commands for the secondary TDM speaker path, as GPR packets, and
-their host fixture. Nothing here touches a device, an XNU kernel or the macOS CoreAudio plug-in: the
-unit turns a board configuration into the bytes one GLINK intent carries.
+The audio DSP's graph manager (APM) commands for both the older TDM reference path and the
+NX789J-compatible I2S speaker path, as GPR packets, plus a read-only AW88261 identity probe. The host
+fixtures do not touch a device: the packet builders turn a board configuration into the bytes one
+GLINK intent carries, and the probe is advanced by the caller through the existing `GeniI2c` state
+machine. Houji's iOS 27 24A446 `ShengAudioAbi.h` and HAL mount remain the primary userland contract;
+this module only supplies the board-facing DSP graph and read-only amplifier identity checks.
 
 ## What it is
 
@@ -15,7 +18,7 @@ includes this repository's `package/ShengGpr.h`.
 | Part | Contents |
 | --- | --- |
 | opcodes | APM `0x01001000`-`0x0100100C`, `0x02001001`, `0x0400100A`, `0x05001004` and the module and instance ids (reference header lines 19-42) |
-| builders | graph open, speaker endpoint configuration, playback formats, the shared memory endpoint, graph start/stop, map, unmap and write |
+| builders | graph open, TDM and I2S speaker endpoints, playback formats, the shared memory endpoint, graph start/stop, map, unmap and write |
 | property pair | `PARAM_ID_FRAME_SIZE_FACTOR` `0x08001018` = 1 and `PARAM_ID_HW_EP_DMA_DATA_ALIGN` `0x0800106A` = 2, MSB aligned (reference `.c` lines 202-209 and header lines 9-10) |
 | parser | `pad_ar_parse` classifies a basic result, the framework state, a map completion and a write completion, and refuses a short payload |
 
@@ -27,12 +30,25 @@ command body instead and pad to a command header.
 
 ## Board facts, not constants
 
-The reference hardcodes the OPD2404 acdb values for the TDM interface (reference header lines 5-10:
-LPAIF 0, SECONDARY 1, SHORT_SYNC with INTERNAL sync, slot mask `0xff`, 8 slots of 32 bits, zero delay,
-no inversion). NX769J is a different board with its own speaker amplifier arrangement, so those values
-arrive as the `PadArTdmIntf` argument and the amplifier topology arrives as the module list of
-`pad_ar_graph_open`. Nothing here assumes how many amplifiers the handset has, which I2C buses drive
-them, or which TDM slots they occupy.
+The original reference hardcodes the OPD2404 acdb values for its TDM interface. Those values remain
+available through `PadArTdmIntf`, but NX769J's saved vendor FDT describes an MI2S card instead:
+`qcom,mi2s-audio-intf = <1>`, `qcom,tdm-audio-intf = <0>`, with `qcom,sec-mi2s-gpios`. The newer
+`PadArI2sIntf` path therefore emits `MOD_I2S_SINK` and parameter `0x08001019`. The host fixture uses
+the NX789J-compatible primary-MI2S fields `lpaif=0`, `i2s_interface=0`, `data_line=2`,
+`ws_source=1`, and the factory AW88261 ACF direction of 48 kHz, 32-bit, stereo. The stock
+`pri_mi2s_rx` DAI links both AW88261 amplifiers. Exact ACDB lane selection remains a device
+checkpoint.
+
+After a successful memory map, `pad_ar_nx769j_speaker_step` encodes the
+NX789J graph order. Open and configure the sink, open the stream, set its
+decoder and converter formats, then configure shared input. Prepare both
+graphs before starting either. The shared input and decoder use 16-bit
+interleaved PCM. The converter outputs 32-bit unpacked PCM for MI2S.
+The owner must wait for each matching successful reply before advancing.
+The packet tests cannot establish DSP readiness or amplifier routing.
+
+R83 observed the descriptor and AP transmit FIFO only. With no ADSP
+slave or receive FIFO, the board cannot open the GPR channel.
 
 What a device run has to measure before that argument can be filled in:
 
@@ -58,6 +74,13 @@ This package keeps the only copy so the port is testable today; when the shared 
 `PadAudioReach.h` should include it and keep only the board-facing names, the way
 `package/power/WatchdogCore.h` includes `Sm8650Watchdog.h`.
 
+## AW88261 identity probe
+
+`Nx769jAw88261.{c,h}` only reads the chip-ID register `0x00`. It accepts the factory addresses `0x35`
+(bottom/left) and `0x34` (top/right), recognizes PIDs `0x2113` and `0x2013`, and uses the existing
+`GeniI2c` read state machine. It never sends a soft reset, writes an ACF profile, changes volume or
+touches a PMIC/SPMI register. The probe also refuses the NX789J `0x6a` address.
+
 ## Host check
 
 ```sh
@@ -66,6 +89,10 @@ gcc -std=c11 -Wall -Wextra -Werror -c package/ShengGpr.c -o out/AudioReachPack/s
 c++ -std=c++17 -Wall -Wextra -Werror package/tests/AudioReachPack.cpp package/audio/PadAudioReach.c \
     out/AudioReachPack/sheng-gpr.o -o out/AudioReachPack/AudioReachPack
 out/AudioReachPack/AudioReachPack
+c++ -std=c++17 -Wall -Wextra -Werror package/tests/Nx769jAw88261.cpp \
+    package/audio/Nx769jAw88261.c package/usb/GeniI2c.c \
+    -o out/AudioReachPack/Nx769jAw88261
+out/AudioReachPack/Nx769jAw88261
 ```
 
 `ShengGpr.c` is compiled as C because it uses C designated initializers; `PadAudioReach.c` compiles as

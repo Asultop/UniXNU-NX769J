@@ -16,7 +16,7 @@ ROOT = cfg.ROOT
 BASE = ROOT / "out/r27/loader1/normal.fd"
 DONOR = ROOT / "out/vectors-59dac3a/SILICIUM_UEFI.fd"
 STOCK = Path("D:/FastBOOT" if sys.platform == "win32" else "/mnt/d/FastBOOT") / (
-    "NX769J/HyperOS4/Firmware/Firmware/uefi.img")
+    "NX769J/Official/9008/uefi.img")
 CORE = ROOT / "out/ios27/core/scripts"
 MU = ROOT / "out/r24-uefi/wsl-path.txt"
 
@@ -42,12 +42,12 @@ def compress(data):
 
 class InputTests(unittest.TestCase):
     def test_wrong_source_before_parsing(self):
-        with self.assertRaisesRegex(ValueError, "donor or HyperOS4"):
+        with self.assertRaisesRegex(ValueError, "donor or NX769J"):
             cfg.config_file(None, b"untrusted", b"untrusted")
 
 
 @unittest.skipUnless(all(p.exists() for p in (BASE, DONOR, STOCK, CORE, MU)),
-                     "Needs the R27 loader, donor, HyperOS4 UEFI, UniXNU scripts and Mu")
+                     "Needs the R27 loader, donor, NX769J Official UEFI, UniXNU scripts and Mu")
 class ConfigTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -87,7 +87,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(read(self.fd), read(self.stock))
 
     def test_input_drift_and_duplicate(self):
-        with self.assertRaisesRegex(ValueError, "donor or HyperOS4"):
+        with self.assertRaisesRegex(ValueError, "donor or NX769J"):
             cfg.config_file(self.bt, self.donor, self.stock[:-1])
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             cfg.include_config(self.bt, self.fd, self.donor, self.stock, compress)

@@ -34,6 +34,10 @@ struct nx769j_mpss_workspace {
 };
 
 // Requires an already mounted, authorized volume and separate private buffers.
+// Verify only the three pinned MDT files. This does not authorize a launch.
+enum nx769j_mpss_result nx769j_mpss_inventory(const struct nx769j_mpss_source *source,
+    struct nx769j_mpss_workspace *work);
+
 // Stages split firmware only. No PAS, SMEM, physical or storage writes.
 enum nx769j_mpss_result nx769j_mpss_stage(const struct nx769j_mpss_source *source,
     struct nx769j_mpss_workspace *work, uint8_t *memory, size_t capacity);

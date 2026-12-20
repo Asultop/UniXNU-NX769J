@@ -88,7 +88,7 @@ def compile_board(tree, work, module):
     helper = runpy.run_path(str(ROOT / 'scripts/build-nx769j-battery.py'))
     command = helper['compile_command']
     objects = []
-    for name in ('Nx769jWcnPower', 'WifiRuntime', 'WifiPcieLink', 'WifiPlatform', 'WifiNet', 'WifiWorker'):
+    for name in ('Nx769jWcnPower', 'Nx769jWifiProvider', 'WifiRuntime', 'WifiPcieLink', 'WifiPlatform', 'WifiNet', 'WifiWorker'):
         source = ROOT / 'package' / (name + '.cpp')
         obj = work / (name + '.o')
         args = command(record, obj, source, tree) + ['-I', module / 'include', '-I', work,

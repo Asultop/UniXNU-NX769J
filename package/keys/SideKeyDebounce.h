@@ -3,6 +3,10 @@
 
 namespace nx769j_keys {
 
+constexpr unsigned kIdleMs = 25;
+constexpr unsigned kConfirmMs = 8;
+constexpr unsigned kGpioConfirmMs = 15; // PM8550 GPIO6 debounce-interval in both factory overlays.
+
 enum class Edge { None, Down, Up };
 
 // Confirm each transition on two consecutive reads. A key held during boot
@@ -28,6 +32,7 @@ public:
 	}
 
 	void invalidate() { valid_ = false; }
+	bool pending() const { return valid_ && !confirmed_; }
 	bool idle() const { return armed_ && valid_ && confirmed_ && !candidate_ && !down_; }
 
 	Edge disarm()
@@ -44,5 +49,13 @@ private:
 	bool armed_ = false;
 	bool down_ = false;
 };
+
+inline unsigned pollMs(const SideKeyDebounce &power, const SideKeyDebounce &down,
+                       const SideKeyDebounce &up)
+{
+	// A concurrent PON edge must not shorten GPIO6's debounce interval.
+	if (up.pending()) return kGpioConfirmMs;
+	return power.pending() || down.pending() ? kConfirmMs : kIdleMs;
+}
 
 } // namespace nx769j_keys

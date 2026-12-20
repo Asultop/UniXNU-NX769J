@@ -111,6 +111,17 @@ bool stage(bool registered, Target &target) {
     vm_offset_t memory = 0;
     constexpr size_t bytes = NX769J_MPSS_STAGE_BYTES;
     auto *w = mounted ? static_cast<nx769j_mpss_workspace *>(IOMallocData(sizeof(nx769j_mpss_workspace))) : nullptr;
+    // Without a launch owner, stop at NX789J's read-only firmware inventory.
+    // A later launch always mounts afresh and validates every segment.
+    if (w && !registered) {
+        const auto result = reader->inventory(w, digest);
+        printf("NX769J MPSS inventory status=%u family=%u blocks=%u commands=%u ms=%llu metadata=%u stage=0 owner=0\n",
+               unsigned(result), w->family, reader->blocks, reader->commands,
+               static_cast<unsigned long long>(clockMs() - budget.start), unsigned(NxMpssUsable(&mpssRecord)));
+        IOFreeData(w, sizeof(*w));
+        IOFree(reader, sizeof(*reader));
+        return false;
+    }
     if (!w || kmem_alloc(kernel_map, &memory, bytes,
             static_cast<kma_flags_t>(KMA_KOBJECT | KMA_DATA | KMA_NOPAGEWAIT),
             VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {

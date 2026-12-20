@@ -257,6 +257,21 @@ extern "C" bool nx769j_adsp_pil_pending(void) {
     if (!ready)
         printf("NX769J BATT PIL launch unavailable state=%u vacant=%u\n",
                chargerBox.State, unsigned(NxChargerVacant(&chargerBox)));
+    // A partial PIL handoff forbids another launch. Inspect only the AP/ADSP
+    // metadata so audio can distinguish an absent DSP from an unopened GPR port.
+    static unsigned inspected;
+    if (!ready && chargerBox.State == NX_CHARGE_PREPARING &&
+        !__atomic_exchange_n(&inspected, 1u, __ATOMIC_ACQ_REL)) {
+        using namespace nx769j_power;
+        SmemWindow smem{reinterpret_cast<const volatile uint32_t *>(
+            ml_io_map_with_prot(SmemBase, SmemSize, VM_PROT_READ)), SmemSize};
+        auto r = smem.reader();
+        Survey audio{};
+        const int rc = smem.valid() ? audio.scan(r) : HoujiSmemReadFailed;
+        printf("NX769J AUDIO pil=%u smem=%d items=0x%x valid=0x%x slave=%u state=0x%x fifo=%u ro=1\n",
+               chargerBox.State, rc, audio.present, audio.valid, unsigned(audio.hasSlave),
+               audio.slave, unsigned(audio.fifoLayout()));
+    }
     return ready;
 }
 

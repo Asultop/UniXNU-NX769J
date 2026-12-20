@@ -19,7 +19,7 @@ TRIPLE = "arm64e-apple-ios27.0"
 EXPORTS = {
     "Nx769jBaseband": "nx769j_baseband_sm8650 nx769j_baseband_contract_valid "
                       "nx769j_baseband_stage_name nx769j_baseband_stage_follows "
-                      "nx769j_mpss_stage nx769j_mpss_observe nx769j_mpss_snapshot",
+                      "nx769j_mpss_inventory nx769j_mpss_stage nx769j_mpss_observe nx769j_mpss_snapshot",
     "Nx769jMpssLink": "nx769j_mpss_link_start nx769j_mpss_link_poll nx769j_mpss_link_stop",
     "redwood_qrtr": "redwood_qrtr_router_start redwood_qrtr_router_stop redwood_qrtr_router_active "
                     "redwood_qrtr_router_receive redwood_qrtr_router_transport redwood_qrtr_router_statistics",

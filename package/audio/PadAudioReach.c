@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Ported from 3rds/UniXNU-caihong-breezeczz/package/PadAudioReach.c, with the reference's dangling
- * include repointed at this repository's ShengGpr.h. The writer, the parameter and command headers and
- * every byte order follow the reference; the TDM interface block arrives as an argument because its
- * values are board facts. Comments cite the reference line numbers. */
+/* The TDM writer is ported from 3rds/UniXNU-caihong-breezeczz/package/PadAudioReach.c, with the
+ * reference's dangling include repointed at this repository's ShengGpr.h. The same packet primitives
+ * also carry the NX789J-derived primary-MI2S speaker graph. Interface fields arrive as arguments
+ * because their values are board facts. Comments cite the reference line numbers. */
 #include "PadAudioReach.h"
 #include "../ShengGpr.h"
 
@@ -25,6 +25,7 @@
 #define PROP_CONT_DOMAIN 0x08001014u
 #define PROP_PORT_INFO 0x08001015u
 #define PARAM_HW_EP_MF 0x08001017u
+#define PARAM_I2S_INTF 0x08001019u
 #define PARAM_TDM_INTF 0x0800101Bu
 #define CONTAINER_GC 0x0B001001u
 #define MEDIA_PCM 0x09001000u
@@ -150,6 +151,18 @@ static int tdm_ok(const PadArTdmIntf *t)
     return t->slot_mask != 0u;
 }
 
+/* I2S field bounds follow the endpoint vocabulary used by the NX789J
+ * implementation. The LPAIF and MI2S selectors are small indices, a data
+ * lane is one of four I2S data lines, and ws_source selects the word-select
+ * source. Unknown values are refused rather than sent to the DSP. */
+static int i2s_ok(const PadArI2sIntf *i)
+{
+    if (!i) return 0;
+    if (i->lpaif > 7u || i->i2s_interface > 7u) return 0;
+    if (i->data_line > 3u || i->ws_source > 1u) return 0;
+    return 1;
+}
+
 uint32_t pad_ar_slot_mask(uint32_t channels)
 {
     return channels >= 32u ? 0xffffffffu : (channels ? (1u << channels) - 1u : 0u);
@@ -243,6 +256,14 @@ uint32_t pad_ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t po
     return pad_ar_graph_open(out, capacity, port, token, &sg, &c, m, 1, 0, 0);
 }
 
+uint32_t pad_ar_open_i2s_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const PadArSubgraph sg = { PAD_AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK };
+    static const PadArContainer c = { PAD_AR_SG_SPEAKER, POS_STREAM };
+    static const PadArModule m[] = { { PAD_AR_MOD_I2S_SINK, PAD_AR_IID_SPEAKER_I2S, 1, 0 } };
+    return pad_ar_graph_open(out, capacity, port, token, &sg, &c, m, 1, 0, 0);
+}
+
 uint32_t pad_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
 {
     static const PadArSubgraph sg = { PAD_AR_SG_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK };
@@ -256,6 +277,23 @@ uint32_t pad_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t p
         { PAD_AR_IID_PLAY_SHMEM, PAD_AR_IID_PLAY_DEC },
         { PAD_AR_IID_PLAY_DEC, PAD_AR_IID_PLAY_CNV },
         { PAD_AR_IID_PLAY_CNV, PAD_AR_IID_SPEAKER_TDM },
+    };
+    return pad_ar_graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
+}
+
+uint32_t pad_ar_open_i2s_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const PadArSubgraph sg = { PAD_AR_SG_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK };
+    static const PadArContainer c = { PAD_AR_SG_PLAY, POS_STREAM };
+    static const PadArModule m[] = {
+        { PAD_AR_MOD_WR_SHMEM, PAD_AR_IID_PLAY_SHMEM, 0, 1 },
+        { PAD_AR_MOD_PCM_DEC, PAD_AR_IID_PLAY_DEC, 1, 1 },
+        { PAD_AR_MOD_PCM_CNV, PAD_AR_IID_PLAY_CNV, 1, 1 },
+    };
+    static const PadArLink l[] = {
+        { PAD_AR_IID_PLAY_SHMEM, PAD_AR_IID_PLAY_DEC },
+        { PAD_AR_IID_PLAY_DEC, PAD_AR_IID_PLAY_CNV },
+        { PAD_AR_IID_PLAY_CNV, PAD_AR_IID_SPEAKER_I2S },
     };
     return pad_ar_graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
 }
@@ -311,6 +349,36 @@ uint32_t pad_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t 
     return finish(&w);
 }
 
+uint32_t pad_ar_config_i2s_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                          const PadArFormat *f, const PadArI2sIntf *i2s)
+{
+    W w;
+    if (!out || !format_ok(f) || !i2s_ok(i2s)) return 0;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+
+    uint32_t at = param_begin(&w, PAD_AR_IID_SPEAKER_I2S, PARAM_I2S_INTF);
+    put32(&w, i2s->lpaif);
+    put32(&w, i2s->i2s_interface);
+    put16(&w, i2s->data_line);
+    put16(&w, i2s->ws_source);
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_SPEAKER_I2S, PARAM_HW_EP_MF);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, f->channels);
+    put32(&w, 1);
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_SPEAKER_I2S, PAD_AR_PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, PAD_AR_FRAME_SIZE_FACTOR);
+    param_end(&w, at);
+
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 static void pcm_output(W *w, uint32_t iid, const PadArFormat *f, uint32_t interleaving)
 {
     const uint32_t at = param_begin(w, iid, PARAM_PCM_OUTPUT);
@@ -329,17 +397,52 @@ static void pcm_output(W *w, uint32_t iid, const PadArFormat *f, uint32_t interl
     param_end(w, at);
 }
 
+static uint32_t playback_formats(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                 const PadArFormat *input, const PadArFormat *sink)
+{
+    W w;
+    if (!out || !format_ok(input) || !format_ok(sink)) return 0;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, PAD_AR_IID_PLAY_DEC, input, INTERLEAVED);
+    pcm_output(&w, PAD_AR_IID_PLAY_CNV, sink, DEINTERLEAVED_UNPACKED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 uint32_t pad_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
                                        const PadArFormat *f)
 {
-    W w;
-    if (!out || !format_ok(f)) return 0;
-    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
-    const uint32_t cmd = cmd_payload_start(&w);
-    pcm_output(&w, PAD_AR_IID_PLAY_DEC, f, INTERLEAVED);
-    pcm_output(&w, PAD_AR_IID_PLAY_CNV, f, DEINTERLEAVED_UNPACKED);
-    cmd_payload_end(&w, cmd);
-    return finish(&w);
+    return playback_formats(out, capacity, port, token, f, f);
+}
+
+uint32_t pad_ar_nx769j_speaker_step(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                   enum PadArSpeakerStep step, const PadArI2sIntf *bus)
+{
+    const PadArFormat pcm = {PAD_AR_NX769J_I2S_RATE, PAD_AR_NX769J_PCM_BITS, PAD_AR_NX769J_I2S_CHANNELS};
+    const PadArFormat sink = {pcm.rate, PAD_AR_NX769J_I2S_BITS, pcm.channels};
+    if (!i2s_ok(bus)) return 0;
+    switch (step) {
+    case PadArOpenSink:
+        return pad_ar_open_i2s_speaker_device(out, capacity, port, token);
+    case PadArConfigureSink:
+        return pad_ar_config_i2s_speaker_device(out, capacity, port, token, &sink, bus);
+    case PadArOpenStream:
+        return pad_ar_open_i2s_playback_stream(out, capacity, port, token);
+    case PadArConfigureStream:
+        return playback_formats(out, capacity, port, token, &pcm, &sink);
+    case PadArConfigureInput:
+        return pad_ar_config_playback_shmem(out, capacity, port, token, &pcm);
+    case PadArPrepareSink:
+    case PadArPrepareStream:
+    case PadArStartSink:
+    case PadArStartStream:
+        return pad_ar_graph_command(out, capacity, port, token,
+            step < PadArStartSink ? PAD_AR_OP_GRAPH_PREPARE : PAD_AR_OP_GRAPH_START,
+            step == PadArPrepareSink || step == PadArStartSink ? PAD_AR_SG_SPEAKER : PAD_AR_SG_PLAY);
+    default:
+        return 0;
+    }
 }
 
 uint32_t pad_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,

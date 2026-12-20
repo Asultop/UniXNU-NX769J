@@ -45,6 +45,36 @@ public:
         return rc;
     }
 
+    // A generic DRV2 read request. It programs and triggers only read
+    // commands, restores every TCS field, and never writes regulator data.
+    // The caller must validate the addresses and the returned values.
+    Result readOnlyValues(const uint32_t *addresses, uint32_t *values, unsigned count,
+                          uint32_t *repeat = nullptr) {
+        if (!addresses || !values || !count || count > 32 || values == repeat ||
+            addresses == values || addresses == repeat) return Result::Invalid;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!addresses[i] || (addresses[i] & 3)) return Result::Invalid;
+            for (unsigned j = 0; j < i; ++j)
+                if (addresses[i] == addresses[j]) return Result::Invalid;
+        }
+        if (running || reserved) return Result::Busy;
+        Guard guard(running);
+        AdspVotes unused{};
+        if (!bus.acquire(unused)) return Result::Busy;
+        reserved = true;
+        if (read(0) != DrvId) return release(Result::Invalid);
+        // Keep both observations under one DRV2 reservation. No local voter
+        // may change the baseline between the two passes.
+        for (unsigned pass = 0; pass < (repeat ? 2u : 1u); ++pass) {
+            for (unsigned i = 0; i < count; ++i) {
+                const Result rc = issue({Op::Read, addresses[i], 0});
+                if (rc != Result::Ok) return abortAttempt(rc);
+                (pass ? repeat : values)[i] = response;
+            }
+        }
+        return release(Result::Ok);
+    }
+
     // Read the two paths twice within one reservation. Keep raw pairs for
     // diagnosis, including a short prefix on failure. A sample cannot grant
     // bandwidth or establish that a branch is safe to release.

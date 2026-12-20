@@ -6,6 +6,13 @@ original IOHIDFamily as Consumer report 2. The masks are `0x02` (power),
 `handleReport` accepted the current mask, not that a UI action occurred.
 Check the key provider and [digitizer](../touch/README.md) separately.
 
+R83 observes the RedMagic game switch without changing the pin configuration.
+The stock overlays specify GPIO65, GPIO182 and a 30 ms debounce interval.
+The driver reports a stable complementary pair and counts transitions through
+the read-only `hw.nx769j_slider_event` value. A stable initial position sets
+bit 1. Bit 0 holds GPIO65 and bits 31 through 2 count later transitions.
+The ringer mapping is deferred. Neither position changes the sound mode.
+
 On 20F66, the side button and both volume keys are forwarded to the HID button service in
 `package/hid/SweetHID.cpp` through `sweet_hid_key_at()`. `scripts/build-nx769j-keys.py`
 builds the archive with the target IOKit compile record, `board.toml` adds it to
@@ -46,7 +53,7 @@ No log, sleep or HID callback runs under that lock.
 | `nx769j-spmi=3` | Also sweep every mapped peripheral of PM8550 (slave 1) and PM8550B (slave 7), 32 bytes each |
 | `nx769j-keyinject=1` | Accept `NX769J KEY <key> <0|1>` lines on the console; defaults to the value of `nx769j-keys` |
 | `nx769j-keyinject=2` | Send a single volume-up press and release once a HID client has opened and no physical key is held |
-| `nx769j-keys=1` | Sample every 40 ms, debounce each key and report state every five seconds |
+| `nx769j-keys=1` | Poll every 25 ms, confirm transitions sooner and report every five seconds |
 
 On D94AP, `nx769j-fan-ro=1` uses the existing QBG observer before key polling.
 A stable but undecodable PM8550 LPG tuple reports `FAN unavailable` with
@@ -116,12 +123,12 @@ touches the arbiter no more. Parking is reported in the five-second line and in
 the heartbeat, so a wedged bus shows up as `parked` instead of as a stuck key or
 a silently dead timer.
 
-The 40 ms cadence and stable-release arming follow the houji PMIC button
-sampler (Kizashi3/UniXNU-houji, 77e4ec3). Each NX769J key has independent
+The sampler uses NX789J's 25 ms polling and 8 ms confirmation for PON.
+GPIO6 uses the NX769J factory 15 ms debounce interval. Each key has independent
 state. Two matching reads confirm a press or release. A held boot key must
 first read released twice. Failed reads break the sequence. After the third
-failure, each held key emits one recovery release and must rearm. The 40 ms
-period is a target. A short tap or a long scheduling delay can miss a press.
+failure, each held key emits one recovery release and must rearm.
+A short tap or a long scheduling delay can still miss a press.
 The optional self-test waits for three stable idle keys and releases on the
 next poll. Its edges do not count as physical presses.
 

@@ -59,6 +59,8 @@ class AdspTests(unittest.TestCase):
     def test_factory_aop_descriptor(self):
         # See docs/official-aop-link.md for the RV32 address translation.
         for directory, table in [('Official/9008', 0x11e78), ('HyperOS4/Firmware/Firmware', 0x11e90)]:
+            if os.getenv('NX769J_OFFICIAL_ONLY') == '1' and not directory.startswith('Official/'):
+                continue
             with self.subTest(directory=directory):
                 image = (Path(os.environ['NX769J_FIRMWARE']) / directory / 'aop.img').read_bytes()
                 self.assertEqual(struct.unpack_from('<H', image, 18)[0], 243)
@@ -75,6 +77,8 @@ class AdspTests(unittest.TestCase):
     def test_bcm_firmware_and_paths(self):
         for directory, offsets in [('Official/9008', (0x8b5cac, 0x944ad2, 0x9d45ef, 0xa624a5)),
                                    ('HyperOS4/Firmware/Firmware', (0x8d1cac, 0x960abc, 0x9f05c3, 0xa7e46d))]:
+            if os.getenv('NX769J_OFFICIAL_ONLY') == '1' and not directory.startswith('Official/'):
+                continue
             base = Path(os.environ['NX769J_FIRMWARE']) / directory
             # 31 records and their complete 8-byte auxiliary data in the two AOP images.
             self.assertEqual(hashlib.sha256((base / 'aop.img').read_bytes()[0x1eba0:0x1ef80]).hexdigest(),

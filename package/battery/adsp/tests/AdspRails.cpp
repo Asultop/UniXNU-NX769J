@@ -31,7 +31,7 @@ static_assert(!std::is_copy_constructible<Rails>::value && !std::is_copy_assigna
 struct Bus {
     uint32_t reg[0x1300 / 4]{};
     AdspVotes live = base, injected{};
-    bool granted = true, leased = false, lost = false, readOnly = false;
+    bool granted = true, leased = false, lost = false, readOnly = false, generic = false;
     unsigned acquires = 0, releases = 0, reads = 0, writes = 0, delays = 0, acks = 0, responses = 0;
     unsigned stall = 0, finishAfter = 0, loseAt = 0, loseRead = 0, loseDelay = 0;
     unsigned flipAt = 0;
@@ -84,11 +84,14 @@ struct Bus {
         auto &r = *this;
         assert(!history.empty() && r[Ctl] == trigger && r[En] == 1);
         const Transfer &t = history.back();
-        if ((t.addr >> 16) == 4) {
+        if (!generic && (t.addr >> 16) == 4) {
             constexpr uint32_t expected[] = {3200, 1, 7};
             assert(readOnly && t.msg == readMsg && t.addr == touch + 4 * (history.size() - 1));
             assert(history.size() <= 3);
             r[Resp] = expected[history.size() - 1] ^ unsigned(flipAt == history.size());
+        } else if (generic) {
+            assert(t.msg == readMsg && readOnly);
+            r[Resp] = (t.addr ^ 0x51510000u) ^ unsigned(flipAt == history.size());
         } else if ((t.addr >> 16) == 5) {
             assert(t.msg == readMsg && readOnly);
             r[Resp] = (0x60000000u | t.addr) ^ unsigned(flipAt == history.size());
@@ -142,7 +145,7 @@ struct Bus {
         if (off != Clear) r[off] = v;
         if (off == Ctl && v == trigger) {
             assert(r[Idle] == 1 && !(r[Irq] & 7) && (r[IrqEn] & 2) && r[En] == 1);
-            assert(r[Wait] == ((r[Addr] >> 16) == 4 ? 0u : 1u));
+            assert(r[Wait] == (!generic && (r[Addr] >> 16) == 4 ? 0u : 1u));
             assert(r[Msg] == readMsg || (!readOnly && r[Msg] == writeMsg));
             history.push_back({r[Msg], r[Addr], r[Data]});
             r[Idle] = 0;
@@ -591,6 +594,36 @@ void cleanupFailures() {
     conflict.restored();
 }
 
+void readOnlyValues() {
+    Bus b;
+    b.generic = b.readOnly = true;
+    Rails rails(b);
+    uint32_t addresses[16] = {};
+    uint32_t values[16] = {};
+    for (unsigned i = 0; i < 8; ++i) {
+        addresses[2 * i] = 0x4a000 + 0x100 * i;
+        addresses[2 * i + 1] = addresses[2 * i] + 4;
+    }
+    assert(rails.readOnlyValues(addresses, values, 16) == Result::Ok);
+    assert(!rails.held() && !b.leased && b.history.size() == 16);
+    for (unsigned i = 0; i < 16; ++i) assert(values[i] == (addresses[i] ^ 0x51510000u));
+    b.restored();
+    uint32_t repeat[16] = {};
+    assert(rails.readOnlyValues(addresses, values, 16, repeat) == Result::Ok);
+    assert(!rails.held() && !b.leased && b.acquires == 2 && b.releases == 2 && b.history.size() == 48);
+    for (unsigned i = 0; i < 16; ++i) assert(values[i] == repeat[i]);
+    b.restored();
+    const unsigned acquires = b.acquires, writes = b.writes, reads = b.reads;
+    assert(rails.readOnlyValues(addresses, values, 16, values) == Result::Invalid);
+    assert(rails.readOnlyValues(addresses, values, 0) == Result::Invalid);
+    assert(rails.readOnlyValues(nullptr, values, 1) == Result::Invalid);
+    uint32_t bad[2] = {0x4a000, 0x4a001};
+    assert(rails.readOnlyValues(bad, values, 2) == Result::Invalid);
+    bad[1] = bad[0];
+    assert(rails.readOnlyValues(bad, values, 2) == Result::Invalid);
+    assert(acquires == b.acquires && writes == b.writes && reads == b.reads && !rails.held());
+}
+
 void ownershipLoss() {
     // Revoke at every bus access in an ordinary read/raise/restore sequence.
     Bus reference;
@@ -627,6 +660,7 @@ int main() {
     guards();
     delayedCommands();
     cleanupFailures();
+    readOnlyValues();
     ownershipLoss();
     std::puts("AdspRails: 160 hardware-model + 160 injected baselines, guards and recovery passed");
 }

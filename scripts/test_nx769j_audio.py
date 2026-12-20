@@ -1,8 +1,10 @@
 """NX769J audio binding and consumer tests. No firmware or device needed."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 if __package__:
@@ -38,7 +40,8 @@ class AudioTests(unittest.TestCase):
             a.LPASS: {'compatible': string('qcom,lpass-cdc'), 'phandle': u32(3)},
             a.VOTE: {'compatible': string('qcom,audio-ref-clk'), '#clock-cells': u32(1), 'phandle': u32(4)},
             a.CARD: {'compatible': string('qcom,pineapple-asoc-snd'), 'qcom,model': string('pineapple-mtp-snd-card'),
-                     'qcom,wsa-max-devs': u32(0), 'clocks': u32(4, 0), 'clock-names': string('lpass_audio_hw_vote'),
+                     'qcom,wsa-max-devs': u32(0), 'qcom,mi2s-audio-intf': u32(1),
+                     'qcom,tdm-audio-intf': u32(0), 'clocks': u32(4, 0), 'clock-names': string('lpass_audio_hw_vote'),
                      'wcd939x-i2c-handle': u32(5), 'asoc-codec-names': string('wcd939x_codec\0lpass-cdc'),
                      'asoc-codec': u32(6, 3)},
             a.WCD: {'reg': u32(14), 'compatible': string('qcom,wcd939x-i2c'), 'phandle': u32(5)},
@@ -87,9 +90,40 @@ class AudioTests(unittest.TestCase):
     def test_soundwire_links(self):
         self.reject(a.check_card, [(a.CARD, 'asoc-codec', u32(3, 6)), (a.CARD, 'clocks', u32(25, 0)),
                                    (a.CARD, 'wcd939x-i2c-handle', u32(6)), (a.CARD, 'qcom,wsa-max-devs', u32(2)),
+                                   (a.CARD, 'qcom,mi2s-audio-intf', u32(0)), (a.CARD, 'qcom,tdm-audio-intf', u32(1)),
                                    (a.CARD, 'asoc-codec-names', string('wcd939x_codec\0wcd939x_codec')),
                                    (a.CODEC, 'qcom,tx-slave', u32(7)), (a.RX, 'reg', u32(14, 0x01170223)),
                                    (a.TX.rpartition('/')[0], 'status', string('disabled'))])
+
+    def test_packet_and_smartpa_fixtures(self):
+        cc = next((shutil.which(name) for name in ('cc', 'gcc', 'clang') if shutil.which(name)), None)
+        cxx = next((shutil.which(name) for name in ('c++', 'g++', 'clang++') if shutil.which(name)), None)
+        if not cc or not cxx:
+            self.skipTest('C and C++ compilers required')
+        root = Path(__file__).resolve().parents[1]
+        suffix = '.exe' if os.name == 'nt' else ''
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            gpr = work / 'sheng-gpr.o'
+            subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-c',
+                            str(root / 'package/ShengGpr.c'), '-o', str(gpr)], check=True, timeout=120)
+            packet = work / ('AudioReachPack' + suffix)
+            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            str(root / 'package/tests/AudioReachPack.cpp'),
+                            str(root / 'package/audio/PadAudioReach.c'), str(gpr), '-o', str(packet)],
+                           check=True, timeout=120)
+            packed = subprocess.run([str(packet)], check=True, capture_output=True, text=True, timeout=30)
+            self.assertIn('PASS AudioReach packing against the reference byte layout', packed.stdout)
+            self.assertIn('4441 checks', packed.stdout)
+            smartpa = work / ('Nx769jAw88261' + suffix)
+            subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            str(root / 'package/tests/Nx769jAw88261.cpp'),
+                            str(root / 'package/audio/Nx769jAw88261.c'),
+                            str(root / 'package/usb/GeniI2c.c'), '-o', str(smartpa)],
+                           check=True, timeout=120)
+            probe = subprocess.run([str(smartpa)], check=True, capture_output=True, text=True, timeout=30)
+            self.assertIn('PASS NX769J AW88261 read-only PID probe', probe.stdout)
+            self.assertIn('88 checks', probe.stdout)
 
     def test_gpr_worker(self):
         # UniXNU-sheng@639d6a0: package/tests/gpr_host.c exercises the verified

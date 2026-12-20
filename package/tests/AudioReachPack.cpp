@@ -69,6 +69,25 @@ PadArFormat reference_format()
     return f;
 }
 
+PadArI2sIntf nx769j_i2s()
+{
+    PadArI2sIntf i = {};
+    i.lpaif = PAD_AR_NX769J_I2S_LPAIF;
+    i.i2s_interface = PAD_AR_NX769J_I2S_INTERFACE; // aw882xx is linked by pri_mi2s_rx
+    i.data_line = PAD_AR_NX769J_I2S_DATA_LINE;
+    i.ws_source = PAD_AR_NX769J_I2S_WS_SOURCE;
+    return i;
+}
+
+PadArFormat nx769j_i2s_format()
+{
+    PadArFormat f = {};
+    f.rate = PAD_AR_NX769J_I2S_RATE;
+    f.bits = PAD_AR_NX769J_I2S_BITS; // factory ACF I2SCTRL values select 64fs
+    f.channels = PAD_AR_NX769J_I2S_CHANNELS;
+    return f;
+}
+
 std::uint32_t le32(const std::uint8_t *p)
 {
     return std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 | std::uint32_t(p[2]) << 16 |
@@ -357,6 +376,84 @@ int main()
     check_header(buf, kWriteBytes, PAD_AR_OP_WRITE, PAD_AR_IID_PLAY_SHMEM);
     CHECK(le32(buf + 24) == 0xa0001000u && le32(buf + 28) == 0 && le32(buf + 32) == Handle);
     CHECK(le32(buf + 36) == WriteBytes);
+
+    // NX769J I2S-SINK path, kept alongside the caihong TDM builder. The
+    // module differs but the graph and packet sizes must describe the same
+    // one-sink device and three-module playback chain.
+    {
+        const PadArI2sIntf i2s = nx769j_i2s();
+        const PadArFormat i2s_format = nx769j_i2s_format();
+        std::memset(buf, 0, sizeof buf);
+        CHECK(pad_ar_open_i2s_speaker_device(buf, sizeof buf, Port, Token) == kSpeakerOpenBytes);
+        check_header(buf, kSpeakerOpenBytes, PAD_AR_OP_GRAPH_OPEN, PAD_AR_APM_IID);
+        check_command(buf, kSpeakerOpenBytes);
+        Param q[8];
+        CHECK(params(buf, kSpeakerOpenBytes, q, 8) == 5);
+        CHECK(le32(buf + q[2].at + 32) == PAD_AR_MOD_I2S_SINK);
+        CHECK(le32(buf + q[2].at + 36) == PAD_AR_IID_SPEAKER_I2S);
+
+        std::memset(buf, 0, sizeof buf);
+        CHECK(pad_ar_open_i2s_playback_stream(buf, sizeof buf, Port, Token) == kPlaybackOpenBytes);
+        check_header(buf, kPlaybackOpenBytes, PAD_AR_OP_GRAPH_OPEN, PAD_AR_APM_IID);
+        check_command(buf, kPlaybackOpenBytes);
+        CHECK(params(buf, kPlaybackOpenBytes, q, 8) == 5);
+        CHECK(q[4].id == 0x08001004u && q[4].size == 56);
+        // The sink is a separate module in the speaker subgraph. The third
+        // playback link targets its instance in the module-connection block.
+        CHECK(le32(buf + q[4].at + 16 + 44) == PAD_AR_IID_SPEAKER_I2S);
+
+        std::memset(buf, 0, sizeof buf);
+        CHECK(pad_ar_config_i2s_speaker_device(buf, sizeof buf, Port, Token, &i2s_format, &i2s) == 128);
+        check_header(buf, 128, PAD_AR_OP_SET_CFG, PAD_AR_APM_IID);
+        check_command(buf, 128);
+        CHECK(params(buf, 128, q, 8) == 3);
+        CHECK(q[0].id == PAD_AR_PARAM_I2S_INTF_CFG && q[0].iid == PAD_AR_IID_SPEAKER_I2S);
+        CHECK(q[0].size == 16 && q[1].id == PAD_AR_PARAM_HW_EP_MF_CFG && q[1].size == 16);
+        CHECK(q[2].id == PAD_AR_PARAM_FRAME_SIZE_FACTOR && q[2].size == 8);
+        CHECK(le32(buf + q[0].at + 16) == i2s.lpaif);
+        CHECK(le32(buf + q[0].at + 20) == i2s.i2s_interface);
+        CHECK(buf[q[0].at + 24] == i2s.data_line && buf[q[0].at + 25] == 0);
+        CHECK(buf[q[0].at + 26] == i2s.ws_source && buf[q[0].at + 27] == 0);
+        CHECK(le32(buf + q[1].at + 16) == 48000);
+        CHECK(buf[q[1].at + 20] == 32 && le32(buf + q[2].at + 16) == 1);
+
+        const uint32_t ops[] = {PAD_AR_OP_GRAPH_OPEN, PAD_AR_OP_SET_CFG, PAD_AR_OP_GRAPH_OPEN,
+            PAD_AR_OP_SET_CFG, PAD_AR_OP_SET_CFG, PAD_AR_OP_GRAPH_PREPARE, PAD_AR_OP_GRAPH_PREPARE,
+            PAD_AR_OP_GRAPH_START, PAD_AR_OP_GRAPH_START};
+        for (unsigned i = 0; i < PadArSpeakerSteps; ++i) {
+            const auto step = static_cast<PadArSpeakerStep>(i);
+            const unsigned n = pad_ar_nx769j_speaker_step(buf, sizeof buf, Port, Token, step, &i2s);
+            CHECK(n && n <= GPR_MAX_PACKET);
+            check_header(buf, n, ops[i], step == PadArConfigureInput ? PAD_AR_IID_PLAY_SHMEM : PAD_AR_APM_IID);
+            check_command(buf, n);
+            if (step == PadArConfigureStream) {
+                CHECK(params(buf, n, q, 8) == 2);
+                CHECK(q[0].iid == PAD_AR_IID_PLAY_DEC && q[1].iid == PAD_AR_IID_PLAY_CNV);
+                CHECK(le32(buf + q[0].at + 28) == 0x10010 && le32(buf + q[0].at + 32) == 0xf0010);
+                CHECK(le32(buf + q[1].at + 28) == 0x10020 && le32(buf + q[1].at + 32) == 0x1f0020);
+                CHECK(le32(buf + q[0].at + 36) == 0x10001 && le32(buf + q[1].at + 36) == 0x30001);
+            } else if (step == PadArConfigureInput) {
+                CHECK(params(buf, n, q, 8) == 1);
+                CHECK(le32(buf + q[0].at + 28) == 48000 && le32(buf + q[0].at + 32) == 0x10010);
+            } else if (step >= PadArPrepareSink) {
+                CHECK(params(buf, n, q, 8) == 1);
+                CHECK(le32(buf + q[0].at + 20) == ((i & 1) ? PAD_AR_SG_SPEAKER : PAD_AR_SG_PLAY));
+            }
+            CHECK(!pad_ar_nx769j_speaker_step(buf, n - 1, Port, Token, step, &i2s));
+        }
+        CHECK(!pad_ar_nx769j_speaker_step(buf, sizeof buf, Port, Token, PadArSpeakerSteps, &i2s));
+        CHECK(!pad_ar_nx769j_speaker_step(buf, sizeof buf, Port, Token, PadArOpenSink, nullptr));
+        CHECK(pad_ar_config_i2s_speaker_device(buf, 127, Port, Token, &i2s_format, &i2s) == 0);
+        CHECK(pad_ar_open_i2s_speaker_device(buf, kSpeakerOpenBytes - 1, Port, Token) == 0);
+        CHECK(pad_ar_open_i2s_playback_stream(buf, kPlaybackOpenBytes - 1, Port, Token) == 0);
+        CHECK(pad_ar_config_i2s_speaker_device(nullptr, sizeof buf, Port, Token, &i2s_format, &i2s) == 0);
+        PadArI2sIntf bad = i2s;
+        bad.data_line = 4;
+        CHECK(pad_ar_config_i2s_speaker_device(buf, sizeof buf, Port, Token, &i2s_format, &bad) == 0);
+        bad = i2s;
+        bad.ws_source = 2;
+        CHECK(pad_ar_config_i2s_speaker_device(buf, sizeof buf, Port, Token, &i2s_format, &bad) == 0);
+    }
 
     // The generic opener must reproduce the reference's one-module speaker graph exactly.
     {

@@ -272,6 +272,7 @@ void IOFreeData(void *p, size_t n) {
     f.metadata = nullptr;
 }
 int kmem_alloc(int map, vm_offset_t *memory, size_t n, kma_flags_t flags, int tag) {
+    assert(f.fault != NoOwner);
     assert(map == kernel_map && !*memory && n == NX769J_MPSS_STAGE_BYTES && f.metadata);
     assert(flags == (KMA_KOBJECT | KMA_DATA | KMA_NOPAGEWAIT) && tag == VM_KERN_MEMORY_IOKIT);
     if (f.fault == ImageAlloc) return ENOMEM;
@@ -357,6 +358,11 @@ struct Reader {
         phase = 1;
         return true;
     }
+    nx769j_mpss_result inventory(nx769j_mpss_workspace *w, bool (*hash)(const void *, size_t, uint8_t *)) {
+        assert(f.fault == NoOwner && phase && w == f.metadata && hash && !f.memory);
+        w->family = 1;
+        return NxMpssOk;
+    }
     nx769j_mpss_result stage(nx769j_mpss_workspace *w, uint8_t *memory, size_t n,
                              bool (*hash)(const void *, size_t, uint8_t *)) {
         assert(phase && n == NX769J_MPSS_STAGE_BYTES && memory == image && w == f.metadata);
@@ -437,7 +443,7 @@ static void run(Fault fault) {
     assert(f.waits == (fault == Spawn ? 0u : fault == AddonTimeout ? 240u : 2u));
     assert(f.launches == unsigned(fault >= Launch && fault <= AddonTimeout));
     if (!f.launches || fault == Launch) assert(!f.writes && !f.kicks);
-    if (fault == NoOwner) assert(f.mapped == 1 && f.sealed && !f.grants);
+    if (fault == NoOwner) assert(f.mapped == 1 && !f.sealed && !f.grants);
     if (fault == Denied) assert(f.grants == 1 && !f.cold);
     if (fault == Revoked) assert(f.cold && f.grants == 3);
     if (fault == ReadTimeout) assert(!f.commands);

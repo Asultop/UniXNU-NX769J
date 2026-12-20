@@ -64,6 +64,7 @@ class MpssWorkerTests(unittest.TestCase):
             self.assertIn('PASS: MPSS worker lifecycle', log)
             self.assertIn('NX769J MPSS retired grant retained', log)
             self.assertIn('NX769J MPSS smem n=1 valid=1', log)
+            self.assertIn('NX769J MPSS inventory status=0 family=1', log)
             self.assertIn('ready=1 channel=1 dms=1', log)
 
 

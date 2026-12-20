@@ -144,9 +144,16 @@ hardware mappings. They verify placement and command order only.
 The four-byte `/defaults/nx769j-mpss-stage` property selects the worker.
 It starts after both signed roots are published and the battery firmware
 survey returns. It waits up to 120 seconds for Data addon installation
-before staging. Reads yield between bursts. Check `NX769J MPSS media`,
-`stage` and `launch` separately on CDC. Without a registered owner,
-expect `owner=0 started=0` even if the private image passed every check.
+before staging. Reads yield between bursts. Without a registered owner,
+the worker checks the GPT pair and hashes the IPA, DTB and modem MDT files.
+It logs `MPSS inventory`, releases the workspace and reports `owner=0 started=0`.
+This path skips the 0x0f49a000-byte staging allocation. With an owner, the
+worker always repeats the metadata checks and verifies every split segment
+before mapping it. Check `MPSS stage`, `plan` and `launch` separately.
+
+Set `NX769J_FIRMWARE` to the folder containing `Official/9008` and
+`NX769J_OFFICIAL_ONLY=1` for single-family replay in the ADSP, baseband
+and MPSS storage tests. The default two-family run also tests mixed inputs.
 
 Use a single worker that can sleep. The endpoint reserves the singleton QRTR router. It binds
 the DMS handle directly and leaves the default QMI transport unchanged.

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The audio DSP's graph manager (APM) commands for the secondary TDM speaker path, as GPR packets.
+/* The audio DSP graph manager (APM) packets for the reference TDM speaker path and the NX789J-derived
+ * primary-MI2S path used by NX769J.
  *
- * Ported from the device-verified SM8650 macOS port: 3rds/UniXNU-caihong-breezeczz/package/PadAudioReach.h
+ * The TDM builder is ported from the device-verified SM8650 macOS port:
+ * 3rds/UniXNU-caihong-breezeczz/package/PadAudioReach.h
  * and .c (OPD2404 tablet, SM8650). File names, opcodes, parameter ids, module ids and instance ids are
  * the reference's. The reference includes ../sources/UniXNU-sheng/package/ShengGpr.h, a path that does
  * not exist in that checkout; the port includes this repository's package/ShengGpr.h instead.
@@ -46,10 +48,12 @@ extern "C" {
 #define PAD_AR_OP_WRITE 0x0400100Au
 #define PAD_AR_OP_WRITE_DONE 0x05001004u
 
-/* Module ids (reference header lines 32-35). */
+/* Module ids: the TDM path from the SM8650 reference and the I2S path
+ * used by the later NX789J-compatible speaker graph. */
 #define PAD_AR_MOD_WR_SHMEM 0x07001000u
 #define PAD_AR_MOD_PCM_CNV 0x07001003u
 #define PAD_AR_MOD_PCM_DEC 0x07001005u
+#define PAD_AR_MOD_I2S_SINK 0x0700100Au
 #define PAD_AR_MOD_TDM_SINK 0x0700100Eu
 
 /* Subgraph and instance ids (reference header lines 37-42). */
@@ -59,12 +63,15 @@ extern "C" {
 #define PAD_AR_IID_PLAY_DEC 0x6002u
 #define PAD_AR_IID_PLAY_CNV 0x6003u
 #define PAD_AR_IID_SPEAKER_TDM 0x6051u
+#define PAD_AR_IID_SPEAKER_I2S 0x6051u
 
 /* The hardware endpoint's frame-size factor and DMA data alignment (reference .c lines 202-209). The
  * reference records one value for each: PARAM_ID_FRAME_SIZE_FACTOR 1, and DMA_DATA_ALIGN 2 whose comment
  * says MSB aligned for the 32-bit TDM endpoint. The reference records no other encoding, so this port
  * carries only these two and names no LSB-aligned value. */
+#define PAD_AR_PARAM_HW_EP_MF_CFG 0x08001017u
 #define PAD_AR_PARAM_FRAME_SIZE_FACTOR 0x08001018u
+#define PAD_AR_PARAM_I2S_INTF_CFG 0x08001019u
 #define PAD_AR_PARAM_DMA_DATA_ALIGN 0x0800106Au
 #define PAD_AR_FRAME_SIZE_FACTOR 1u
 #define PAD_AR_DMA_DATA_ALIGN_MSB 2u
@@ -97,6 +104,42 @@ typedef struct {
     uint16_t sync_invert;
     uint16_t ctrl_data_out_enable;
 } PadArTdmIntf;
+
+/* PARAM_ID_I2S_INTF_CFG (0x08001019) for an I2S sink. This is the
+ * NX789J-compatible counterpart to the older TDM interface block. NX769J's
+ * sound card selects MI2S instead of TDM, so a caller supplies the decoded
+ * LPAIF, interface, data-line and word-select source fields. The known
+ * NX769J board values live in the host fixture until the ACDB value is
+ * confirmed on hardware. */
+typedef struct {
+    uint32_t lpaif;
+    uint32_t i2s_interface;
+    uint16_t data_line;
+    uint16_t ws_source;
+} PadArI2sIntf;
+
+/* NX769J's sound card enables MI2S, disables TDM, and links both AW88261
+ * amplifiers on pri_mi2s_rx. The factory ACF selects 48 kHz, 32-bit stereo.
+ * Data line 2 and internal word-select match the NX789J-compatible ACF
+ * direction and remain a device-readback checkpoint before sound enable. */
+#define PAD_AR_NX769J_I2S_LPAIF 0u
+#define PAD_AR_NX769J_I2S_INTERFACE 0u
+#define PAD_AR_NX769J_I2S_DATA_LINE 2u
+#define PAD_AR_NX769J_I2S_WS_SOURCE 1u
+#define PAD_AR_NX769J_I2S_RATE 48000u
+#define PAD_AR_NX769J_I2S_BITS 32u
+#define PAD_AR_NX769J_I2S_CHANNELS 2u
+#define PAD_AR_NX769J_PCM_BITS 16u
+
+/* After MEM_MAP_DONE, issue one request per successful, token-matched
+ * reply. The transport owns timeouts, teardown and the amplifier lease. */
+enum PadArSpeakerStep {
+    PadArOpenSink, PadArConfigureSink, PadArOpenStream, PadArConfigureStream,
+    PadArConfigureInput, PadArPrepareSink, PadArPrepareStream, PadArStartSink,
+    PadArStartStream, PadArSpeakerSteps
+};
+uint32_t pad_ar_nx769j_speaker_step(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                   enum PadArSpeakerStep step, const PadArI2sIntf *bus);
 
 /* One subgraph, its container, its modules and its links. The two fixed graphs below are the
  * reference's; a board with a different module count builds its own through pad_ar_graph_open. */
@@ -149,13 +192,21 @@ uint32_t pad_ar_graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
 
 /* The reference's speaker device graph: subgraph 0x4005, one TDM sink, no link. */
 uint32_t pad_ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+/* The same speaker graph with the I2S sink module used by the NX789J path. */
+uint32_t pad_ar_open_i2s_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 /* The reference's playback stream graph: subgraph 0x4001, shmem -> decoder -> converter -> the speaker
  * TDM sink. */
 uint32_t pad_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+/* The same playback graph connected to the I2S sink instance. */
+uint32_t pad_ar_open_i2s_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 /* The speaker endpoint's hardware configuration: TDM interface, hardware endpoint media format,
  * frame-size factor and DMA data alignment. tdm carries the board's TDM interface. */
 uint32_t pad_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
                                       const PadArFormat *f, const PadArTdmIntf *tdm);
+/* I2S endpoint media format and frame-size factor. The I2S configuration
+ * intentionally has no TDM-only DMA-data-alignment parameter. */
+uint32_t pad_ar_config_i2s_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                          const PadArFormat *f, const PadArI2sIntf *i2s);
 /* PCM output formats for the decoder (interleaved) and the converter (deinterleaved unpacked). */
 uint32_t pad_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
                                        const PadArFormat *f);

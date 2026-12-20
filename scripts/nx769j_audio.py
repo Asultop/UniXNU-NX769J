@@ -83,6 +83,8 @@ def check_card(hd):
     hd.expect(CARD, 'compatible', b'qcom,pineapple-asoc-snd\0')
     hd.expect(CARD, 'qcom,model', b'pineapple-mtp-snd-card\0')
     hd.expect(CARD, 'qcom,wsa-max-devs', cells(0))
+    hd.expect(CARD, 'qcom,mi2s-audio-intf', cells(1))
+    hd.expect(CARD, 'qcom,tdm-audio-intf', cells(0))
     hd.expect(VOTE, 'compatible', b'qcom,audio-ref-clk\0')
     hd.expect(VOTE, '#clock-cells', cells(1))
     hd.expect(CARD, 'clock-names', b'lpass_audio_hw_vote\0')

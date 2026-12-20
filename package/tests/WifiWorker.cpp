@@ -28,10 +28,11 @@ void SHA256_Final(uint8_t *out, SHA256_CTX *c) {
 extern "C" { volatile int native_gpu_addon_stage; }
 namespace {
 enum Fault { None, Open, Attr, Type, Unsupported, Size, Alloc, Read, Short, Digest,
-             Timeout, Start, Attach, Quarantine, Create };
+             Timeout, Start, Attach, Quarantine, Create, Provider };
 struct Fixture {
     Fault fault;
     unsigned opens, closes, sleeps, starts, steps, signal, arms, cleared, blocks;
+    bool providerCalled;
     uint8_t *live[4];
     std::string order;
     void (*wake)();
@@ -119,6 +120,17 @@ int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *
 
 #include "Worker.inc"
 
+namespace nx_wifi::provider {
+bool install(const volatile NX_RAIL_REPORT *report, const char **why) {
+    assert(report && report->Tag == NX_RAIL_TAG);
+    f.providerCalled = true;
+    f.order += 'I';
+    if (why) *why = "fixture-provider";
+    return f.fault != Provider;
+}
+const char *status() { return "fixture-provider"; }
+} // namespace nx_wifi::provider
+
 namespace nx_wifi {
 namespace net {
 const nw_wifi_events &events() { static const nw_wifi_events e{}; return e; }
@@ -158,13 +170,18 @@ void reset(Fault fault) {
     f = {};
     f.fault = fault;
     launched = pending = 0;
+    f.providerCalled = false;
     native_gpu_addon_stage = 0;
 }
 void run(Fault fault, const char *order, unsigned opened) {
     reset(fault);
     nx769j_wifi_late();
     nx769j_wifi_start();
-    assert(f.starts == 1 && f.order == order && f.opens == opened && f.closes == opened);
+    if (fault == Provider) {
+        assert(f.providerCalled && !f.starts && f.order == order && !f.opens && !f.closes);
+        return;
+    }
+    assert(f.providerCalled && f.starts == 1 && f.order == order && f.opens == opened && f.closes == opened);
     if (fault == Timeout) assert(f.sleeps == 180);
     if (fault == None) assert(f.signal == 2 && f.arms == 2 && f.cleared == 1 && f.blocks == 1);
     for (auto *p : f.live) {
@@ -183,12 +200,13 @@ int main() {
         assert(!out.data && !out.bytes && !f.live[index]);
         assert(f.opens == index + 1 && f.closes == index + (fault != Open));
     }
-    run(Create, "", 0);
-    run(Timeout, "TD", 0);
-    run(Digest, "TD", 3);
-    run(Start, "PTD", 4);
-    run(Attach, "PSRSRAXTD", 4);
-    run(None, "PSRSRANSNSTD", 4);
-    run(Quarantine, "PSRSRANSNSTD", 4);
+    run(Provider, "I", 0);
+    run(Create, "I", 0);
+    run(Timeout, "ITD", 0);
+    run(Digest, "ITD", 3);
+    run(Start, "IPTD", 4);
+    run(Attach, "IPSRSRAXTD", 4);
+    run(None, "IPSRSRANSNSTD", 4);
+    run(Quarantine, "IPSRSRANSNSTD", 4);
     puts("PASS: WifiWorker 9 VFS failures, 7 lifecycle cases");
 }

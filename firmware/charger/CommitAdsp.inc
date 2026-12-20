@@ -89,11 +89,11 @@
       }
       AdspRun.Committed = FALSE;
       RailBox->Epoch = Box->Epoch;
-      RailBox->Result = 6;
-      RailBox->Status = EFI_ACCESS_DENIED;
+      RailBox->Result = NX_RAIL_PROVIDER_DENIED;
+      RailBox->Status = NX_RAIL_EFI_ACCESS_DENIED;
       DarwinFlush ((UINTN)RailBox, sizeof (*RailBox));
       DarwinFlush ((UINTN)Box, sizeof (*Box));
-      Print (L"NX769J ADSP load refused before entry, continuing without PIL\n");
+      Print (L"NX769J ADSP load refused before entry, kernel rail readback required\n");
     } else
 #endif
     {
