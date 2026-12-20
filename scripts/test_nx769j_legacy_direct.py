@@ -23,9 +23,11 @@ static bool clearSource;
 static uint32_t idleFence,issued;
 static unsigned queries;
 static bool nx769j_display_idle(uint32_t *f) { *f=idleFence; return idleFence!=0; }
-static bool nx769j_surface_clear(IOMemoryDescriptor *s,uint64_t *pages,uint32_t target) {
+static uint32_t writer;
+static bool nx769j_surface_ticket(IOMemoryDescriptor *s,uint64_t *pages,uint32_t target,uint32_t *out) {
     assert(s && pages && target==issued);
     ++queries;
+    *out=writer;
     return clearSource;
 }
 static void IOLog(const char *,...) {}
@@ -118,6 +120,12 @@ int main() {
     assert(accelerated.reads==2);
     issued=2; done=1; accelerated.present(&a);
     assert(accelerated.reads==3);
+    issued=12; done=5; clearSource=true; writer=8;
+    accelerated.present(&b);
+    assert(accelerated.reads==3 && accelerated.fenceTarget==8);
+    issued=20; done=8;
+    accelerated.present(&b);
+    assert(accelerated.reads==4 && accelerated.nxNarrowed==1);
 }
 """
 
@@ -289,7 +297,7 @@ int main() {
         self.assertIn("if(!nxReleaseSlot(unsigned(pick)))return -1;", patched)
         self.assertIn("if(!nxIdle(k))continue;", patched)
         self.assertIn("if(!gpuWrote(request,nullptr,&pendingE1,memory))", patched)
-        self.assertIn("nx769j_surface_clear(source,directPages,fenceTarget)", patched)
+        self.assertIn("nx769j_surface_ticket(source,directPages,fenceTarget,&writer)", patched)
         self.assertIn("if(nxPresentHalf(request,memory,sourceStride,width,height))return;", patched)
         self.assertIn("const bool useE1Query=false;", patched)
         self.assertNotIn('PE_parse_boot_argn("vsync",', patched)

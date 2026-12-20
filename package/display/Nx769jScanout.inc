@@ -25,7 +25,7 @@
     uint64_t nxOffered=0,nxGpuDone=0,nxFenceDone=0,nxEntry=0,nxValidated=0,nxTouch=0;
     const OriginalLegacySwapRequest *nxHead=nullptr;
     struct NxWait {
-        uint64_t producer=0,queue=0,fence=0,gpu=0,map=0,age=0,touchLatch=0,maxAge=0;
+        uint64_t producer=0,queue=0,fence=0,gpu=0,map=0,age=0,touchLatch=0,maxAge=0,overlap=0;
         unsigned n=0,touches=0,gpuFrames=0;
     } nxWait;
     uint64_t nxLastTouch=0;
@@ -64,14 +64,17 @@
         const bool active=gap && gap<=500000 && r.source==nxSubmitSource &&
             r.lastHalf==r.half && r.last<=r.begin && delta<0x80000000u;
         if(active) {
-            // Partition the time before the actual pixel transfer. A validation
-            // can precede the previous latch. Charge that overlap only once.
-            const uint64_t start=nxValidated>r.last?nxValidated:r.last;
+            // Conversion may begin while the previous flip is pending. Preserve
+            // the full fence and worker durations, and report overlap separately.
+            const uint64_t overlap=nxEntry && nxEntry<r.last?micros(r.last-nxEntry):0;
+            const uint64_t start=nxEntry<r.last?nxEntry:(nxValidated>r.last?nxValidated:r.last);
             if(nxValidated && start<=nxEntry && nxEntry<=nxFenceDone && nxFenceDone<=r.begin &&
+               nxValidated<=nxEntry && overlap<=250000 &&
                (!nxGpuDone || (nxGpuDone>=nxFenceDone && nxGpuDone<=r.begin))) {
                 auto &w=nxWait;
                 ++w.n;
-                w.producer+=micros(start-r.last);
+                w.overlap+=overlap;
+                if(start>r.last)w.producer+=micros(start-r.last);
                 w.queue+=micros(nxEntry-start);
                 w.fence+=micros(nxFenceDone-nxEntry);
                 if(nxGpuDone){++w.gpuFrames;w.gpu+=micros(nxGpuDone-nxFenceDone);}
@@ -98,6 +101,8 @@
         }
         if((!active || r.elapsed>=1000000) && r.count) {
             const auto &w=nxWait;
+            IOLog("NX769J PIPE end=%llu n=%u overlap=%llu\n",
+                  (unsigned long long)micros(!active?r.last:now),w.n,(unsigned long long)w.overlap);
             IOLog("NX769J FLOW end=%llu n=%u producer=%llu queue=%llu fence=%llu gpu_n=%u gpu=%llu map=%llu touches=%u age=%llu to_latch=%llu peak=%llu\n",
                   (unsigned long long)micros(!active?r.last:now),w.n,
                   (unsigned long long)w.producer,(unsigned long long)w.queue,(unsigned long long)w.fence,

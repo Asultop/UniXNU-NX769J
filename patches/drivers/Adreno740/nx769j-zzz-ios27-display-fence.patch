@@ -8,20 +8,37 @@
  struct NativeAdrenoVmRegion {
      NativeAdrenoTablePages *tables;
      ArmSmmu4KLiveArena *arena;
-@@ -123,6 +124,7 @@
+@@ -123,6 +124,8 @@
      /* Cleans and invalidates the CPU caches over every mapped BO (whole objects; imported ones through their physical pages), so
       * no CPU cache line can hold data the GPU should see or hide what it wrote. Lines are physically tagged, so this also reaches
       * lines a user mapping of the same pages left behind. int-070 runs it before every submission. */
++    bool surfaceWrites(const nx769j_access::Plan &,const nx769j_fence::Surface &,unsigned &,bool &) const;
 +    bool excludesSurface(const nx769j_access::Plan &,const nx769j_fence::Surface &,unsigned &) const;
      IOReturn publishMapped();
      IOReturn maintainPlan(const nx769j_access::Plan &,bool completion);
      /* The submit path saw a CPU-cached word that DRAM did not hold yet in a client's BO: from now on write-combined BOs are maintained
 --- a/NativeAdrenoVm.cpp
 +++ b/NativeAdrenoVm.cpp
-@@ -501,6 +501,18 @@
+@@ -501,6 +501,34 @@
      __atomic_fetch_add(&nx769j_gpu_access_stats[6+phase],visited+plan.count,__ATOMIC_RELAXED);
      __atomic_fetch_add(&nx769j_gpu_access_stats[8+phase],high_,__ATOMIC_RELAXED);
      return kIOReturnSuccess;
++}
++bool NativeAdrenoVm::surfaceWrites(const nx769j_access::Plan &plan,const nx769j_fence::Surface &surface,
++                                   unsigned &budget,bool &overlap) const
++{
++    if(!attached_ || poisoned_ || !plan.complete || plan.count>nx769j_access::Max)return false;
++    for(unsigned i=0;i<plan.count;++i) {
++        const auto &range=plan.entries[i];
++        const Mapping *m=find(range.handle);
++        if(!m || !m->memory || !m->jobs || !m->mapped_spans || m->mapped_spans!=m->spans ||
++           !m->memory->imported() || !range.valid(m->memory->bytes()) ||
++           m->mapped_spans!=m->memory->spanCount() || !m->memory->spans())return false;
++        if(!(range.access&nx769j_access::Write))continue;
++        if(!(m->permissions&ArmSmmu4KWrite) ||
++           !surface.scan(m->memory->spans(),m->mapped_spans,range.start(),range.length(),budget,overlap))return false;
++    }
++    return true;
 +}
 +bool NativeAdrenoVm::excludesSurface(const nx769j_access::Plan &plan,const nx769j_fence::Surface &surface,unsigned &budget) const
 +{
@@ -47,11 +64,12 @@
      bool attached_=false,poisoned_=false;
      uint32_t audit_tick_=0;   /* submissions since attach; every eighth one audits its IB lines */
      /* submit()'s distinct buffers and ring words: too large for the kernel stack at 128 IBs (callers serialize every method) */
-@@ -168,6 +169,8 @@
+@@ -168,6 +169,9 @@
       * switch completed. Called from the GPU interrupt (native_adreno_preempt_irq). */
      bool preemptIrq();
      /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
 +    uint32_t displayIdle() const {return display_idle_.load();}
++    bool surfaceTicket(const nx769j_fence::Surface &,uint32_t frozen,uint32_t &relevant);
 +    bool excludesSurface(const nx769j_fence::Surface &surface,uint32_t target);
      bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
      /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */
@@ -67,10 +85,28 @@
  }
  NativeAdrenoSubmit::Job *NativeAdrenoSubmit::find(uint32_t fence)
  {
-@@ -278,6 +278,16 @@
+@@ -278,6 +278,34 @@
      if(!completeSwitch())return false;
      // Work arriving during the switch is reconsidered as soon as it completes.
      driveSwitch(nullptr);return true;
++}
++bool NativeAdrenoSubmit::surfaceTicket(const nx769j_fence::Surface &surface,uint32_t frozen,uint32_t &relevant)
++{
++    if(!attached_ || poisoned_ || !frozen || display_idle_.disabled || display_idle_.submitting)return false;
++    unsigned budget=16384;
++    uint32_t newest=0;
++    for(const auto &job:jobs_) {
++        if(!job.active)continue;
++        const uint32_t age=frozen-job.fence;
++        if(!job.fence || age==0x80000000u)return false;
++        if(int32_t(age)<0)continue;
++        bool writes=false;
++        if(job.replays || job.nx_suppressed || !job.vm ||
++           !job.vm->surfaceWrites(job.plan,surface,budget,writes))return false;
++        if(writes && (!newest || age<frozen-newest))newest=job.fence;
++    }
++    relevant=newest;
++    return true;
 +}
 +bool NativeAdrenoSubmit::excludesSurface(const nx769j_fence::Surface &surface,uint32_t target)
 +{
@@ -84,7 +120,7 @@
  }
  bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings)
  {
-@@ -356,13 +366,20 @@
+@@ -356,13 +384,20 @@
              native_adreno_tl_count=n+1;
          }
      }
@@ -107,7 +143,7 @@
  }
  bool NativeAdrenoSubmit::queueOutstanding(uint64_t queue) const
  {
-@@ -385,6 +402,7 @@
+@@ -385,6 +420,7 @@
  IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
      uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock,const nx769j_access::Plan *plan)
  {
@@ -115,7 +151,7 @@
      const int32_t owner=next_owner_;
      next_owner_=0;  /* A failed submit must not attribute the next kernel job to this process. */
      if(!fence)return kIOReturnBadArgument;*fence=0;
-@@ -827,6 +845,7 @@
+@@ -827,6 +863,7 @@
      if(!out)return kIOReturnBadArgument;*out={};
      if(!attached_)return kIOReturnNotReady;
      if(!restart)return kIOReturnUnsupported;
@@ -125,7 +161,7 @@
      const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
-@@ -1179,6 +1179,45 @@
+@@ -1179,6 +1179,55 @@
      if(detail)detail[2]=known?2:3;
      IOLockUnlock(g.lock);return known;
  }
@@ -139,11 +175,12 @@
 +    *fence=done;
 +    return true;
 +}
-+extern "C" bool nx769j_surface_clear(IOMemoryDescriptor *,uint64_t *,uint32_t);
-+extern "C" bool nx769j_surface_clear(IOMemoryDescriptor *memory,uint64_t *pages,uint32_t target)
++extern "C" bool nx769j_surface_ticket(IOMemoryDescriptor *,uint64_t *,uint32_t,uint32_t *);
++extern "C" bool nx769j_surface_ticket(IOMemoryDescriptor *memory,uint64_t *pages,
++                                      uint32_t frozenGlobalTarget,uint32_t *relevantTarget)
 +{
 +    using nx769j_fence::Surface;
-+    if(!g.published || !g.submit || !memory || !pages || !target)return false;
++    if(!relevantTarget || !g.published || !g.submit || !g.lock || !memory || !pages || !frozenGlobalTarget)return false;
 +    const uint64_t bytes=memory->getLength();
 +    if(!bytes || (bytes&4095) || bytes>Surface::Limit*4096ull ||
 +       memory->prepare()!=kIOReturnSuccess)return false;
@@ -161,12 +198,21 @@
 +        if(i!=size)break;
 +        offset+=size;
 +    }
-+    bool clear=false;
++    uint32_t relevant=0;
++    bool exact=false;
 +    if(offset==bytes && IOLockTryLock(g.lock)) {
-+        clear=g.submit->excludesSurface(surface,target);
++        exact=g.published && g.submit && g.submit->surfaceTicket(surface,frozenGlobalTarget,relevant);
 +        IOLockUnlock(g.lock);
 +    }
-+    return memory->complete()==kIOReturnSuccess && clear;
++    if(memory->complete()!=kIOReturnSuccess || !exact)return false;
++    *relevantTarget=relevant;
++    return true;
++}
++extern "C" bool nx769j_surface_clear(IOMemoryDescriptor *,uint64_t *,uint32_t);
++extern "C" bool nx769j_surface_clear(IOMemoryDescriptor *memory,uint64_t *pages,uint32_t target)
++{
++    uint32_t relevant=target;
++    return nx769j_surface_ticket(memory,pages,target,&relevant) && !relevant;
 +}
  extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
  {

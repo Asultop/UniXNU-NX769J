@@ -19,17 +19,23 @@ struct Surface {
         }
         return false;
     }
-    bool excludes(uint64_t pa) const {
+    // True means the lookup was conclusive. A full probe chain is
+    // neither proof of absence nor evidence of a writer.
+    bool lookup(uint64_t pa,bool &overlap) const {
         for(unsigned n=0,i=hash(pa);n<Probes;++n,i=(i+1)&(Slots-1)) {
             if(!pages[i])return true;
-            if(pages[i]==pa)return false;
+            if(pages[i]==pa){overlap=true;return true;}
         }
         return false;
+    }
+    bool excludes(uint64_t pa) const {
+        bool overlap=false;
+        return lookup(pa,overlap) && !overlap;
     }
     // Physical order can differ from logical order. Check every writable
     // page, including a partial import starting inside the IOSurface.
     template<class Span>
-    bool disjoint(const Span *spans,size_t count,uint64_t start,uint64_t bytes,unsigned &budget) const {
+    bool scan(const Span *spans,size_t count,uint64_t start,uint64_t bytes,unsigned &budget,bool &overlap) const {
         if(!spans || !count || !bytes || (start|bytes)&4095 || start>UINT64_MAX-bytes ||
            bytes/4096>budget)return false;
         size_t i=0,hi=count;
@@ -43,13 +49,21 @@ struct Surface {
         for(uint64_t pos=start;pos<start+bytes;pos+=4096) {
             if(i==count)return false;
             const auto &s=spans[i];
-            if(!s.physical || ((s.offset|s.bytes|s.physical)&4095) ||
+            if(!s.bytes || s.offset>UINT64_MAX-s.bytes || !s.physical || ((s.offset|s.bytes|s.physical)&4095) ||
                s.physical>UINT64_MAX-s.bytes || pos<s.offset || pos-s.offset>=s.bytes)return false;
             --budget;
-            if(!excludes(s.physical+(pos-s.offset)))return false;
-            if(pos-s.offset+4096==s.bytes)++i;
+            if(!lookup(s.physical+(pos-s.offset),overlap))return false;
+            if(pos-s.offset+4096==s.bytes) {
+                ++i;
+                if(pos+4096<start+bytes && (i==count || spans[i].offset!=pos+4096))return false;
+            }
         }
         return true;
+    }
+    template<class Span>
+    bool disjoint(const Span *spans,size_t count,uint64_t start,uint64_t bytes,unsigned &budget) const {
+        bool overlap=false;
+        return scan(spans,count,start,bytes,budget,overlap) && !overlap;
     }
 };
 

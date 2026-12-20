@@ -6,6 +6,64 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_pipe_pairs_exact_windows_and_preserves_stage_durations(self):
+        rate = (b"NX769J RATE end=700000 format=RGhA n=2 us=24000 mdp=2 counter=360a4 "
+                b"cache=1000 convert=2000 post=1000 latch=16000 max=14000 late=0\n")
+        flow = (b"NX769J FLOW end=700000 n=2 producer=0 queue=0 fence=3000 gpu_n=2 "
+                b"gpu=30000 map=1000 touches=1 age=1000 to_latch=20000 peak=20000\n")
+        pipe = b"NX769J PIPE end=700000 n=2 overlap=30000\r\n"
+        # Overlap can exceed both the current latch and the current window.
+        data = pipe + rate + flow + flow + pipe
+        report = summarize(data)
+        [row] = report["active_windows"]
+        self.assertEqual((row["overlap_us"], row["overlap_ms"]), (30000, 15))
+        self.assertEqual(row["flow_ms"]["gpu_roundtrip"], 15)
+        self.assertEqual(row["mean_ms"]["latch"], 8)
+        self.assertEqual(row["mean_ms"]["other"], 2)
+        self.assertEqual(report["motion"]["fps"], 83.333)
+        self.assertEqual(report["motion"]["overlap_ms"], 15)
+        for invalid in (b"", pipe[:-2], pipe.replace(b"700000", b"700001"),
+                        pipe.replace(b"n=2", b"n=1"), pipe.replace(b"30000", b"29979"),
+                        pipe.replace(b"30000", b"34007"), pipe + pipe.replace(b"30000", b"31000")):
+            rejected = summarize(rate + flow + invalid)
+            self.assertIsNone(rejected["motion"])
+            self.assertNotIn("flow_ms", rejected["active_windows"][0])
+        # A FLOW with a different frame count must not replace the exact pair.
+        self.assertEqual(summarize(data + flow.replace(b"n=2", b"n=1"))["motion"], report["motion"])
+        self.assertFalse(summarize(data + flow.replace(b"30000", b"31000"))["motion"])
+        self.assertIsNone(summarize(data.replace(b"gpu_n=2", b"gpu_n=3"))["motion"])
+        self.assertIsNone(summarize(data.replace(b"touches=1", b"touches=3"))["motion"])
+        self.assertFalse(summarize(data.replace(b"latch=16000", b"latch=22000"))["active_windows"])
+
+    def test_overlap_limit_and_weighted_motion(self):
+        def sample(end, n, us):
+            return (f"NX769J RATE end={end} format=RGhA n={n} us=20000 mdp=2 counter=360ac "
+                    f"cache=0 convert=0 post=0 latch=20000 max=20000 late=1\n"
+                    f"NX769J FLOW end={end} n={n} producer=0 queue=0 fence=0 gpu_n={n} "
+                    f"gpu={us} map=0 touches=1 age=0 to_latch=10000 peak=10000\n").encode()
+        a = sample(1, 1, 250000)
+        b = sample(2, 3, 3000)
+        c = sample(3, 2, 0)
+        pa = b"NX769J PIPE end=1 n=1 overlap=250000\n"
+        pb = b"NX769J PIPE end=2 n=3 overlap=3000\n"
+        pc = b"NX769J PIPE end=3 n=2 overlap=0\n"
+        self.assertIsNone(summarize(a + pa.replace(b"250000", b"250001"))["motion"])
+        report = summarize(a + pa + b + pb + c)
+        self.assertEqual(report["motion"]["overlap_ms"], 63.25)
+        self.assertEqual(report["motion"]["overlap_frames"], 4)
+        self.assertIsNone(report["active_windows"][-1]["overlap_ms"])
+        self.assertIsNone(summarize(c)["motion"]["overlap_ms"])
+        self.assertEqual(summarize(c + pc)["motion"]["overlap_ms"], 0)
+
+    def test_stage_and_ticket_are_cumulative_and_deduplicated(self):
+        stage = b"NX769J STAGE n=32 eligible=28 offered=20 early=14 late=4 aborted=2\r\n"
+        ticket = b"NX769J TICKET n=32 queried=51 known=43 narrowed=12 clear=8\n"
+        report = summarize(stage + stage + ticket + ticket + stage[:-2] + ticket[:-1])
+        self.assertEqual(report["stage"], [dict(n=32, eligible=28, offered=20, early=14,
+                                                 late=4, aborted=2)])
+        self.assertEqual(report["ticket"], [dict(n=32, queried=51, known=43, narrowed=12, clear=8)])
+        self.assertEqual(summarize(stage + stage.replace(b"n=32", b"n=64"))["stage"][-1]["n"], 64)
+
     def test_display_vote_is_a_request_not_a_clock_measurement(self):
         ok = b"NX769J GPU display vote n=1 level=6 mhz=578 bw=3 rc=0 error=0\r\n"
         bad = ok.replace(b"n=1", b"n=2").replace(b"error=0", b"error=ae")

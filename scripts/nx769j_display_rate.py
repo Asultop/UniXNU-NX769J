@@ -15,6 +15,11 @@ TOTALS = re.compile(rb"\[\s*(\d+\.\d+)\]: [^\r\n]*?NX769J GOP totals swaps=(\d+)
                     rb"copies=(\d+) retired=(\d+) blanks=(\d+) errors=(\d+)")
 FLOW = re.compile(rb"NX769J FLOW end=(\d+) n=(\d+) producer=(\d+) queue=(\d+) fence=(\d+) "
                   rb"gpu_n=(\d+) gpu=(\d+) map=(\d+) touches=(\d+) age=(\d+) to_latch=(\d+) peak=(\d+)")
+PIPE = re.compile(rb"NX769J PIPE end=(\d+) n=(\d+) overlap=(\d+)(?=[\r\n])")
+STAGE = re.compile(rb"NX769J STAGE n=(\d+) eligible=(\d+) offered=(\d+) early=(\d+) "
+                   rb"late=(\d+) aborted=(\d+)(?=[\r\n])")
+TICKET = re.compile(rb"NX769J TICKET n=(\d+) queried=(\d+) known=(\d+) narrowed=(\d+) "
+                    rb"clear=(\d+)(?=[\r\n])")
 TOUCH = re.compile(rb"NX769J TOUCH (?:latency|rate) [^\r\n]*")
 PERF = re.compile(rb"NX769J GC perf n=(\d+) wall_us=(\d+) gpu_us=(\d+) stamps=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
                   rb"cache_us=(\d+) submit_kib=(\d+) acquire_kib=(\d+) jobs=(\d+)")
@@ -58,8 +63,13 @@ def motion_summary(windows):
     elapsed = sum(w["elapsed_us"] for w in motion)
     samples = sum(w["latest_hid"]["n"] for w in motion)
     late = sum(w["over_16ms"] for w in motion)
+    measured = [w for w in motion if w.get("overlap_us") is not None]
+    overlap_frames = sum(w["n"] for w in measured)
     return dict(frames=frames, gpu_frames=sum(w["gpu_frames"] for w in motion),
                 elapsed_us=elapsed, fps=round(frames * 1e6 / elapsed, 3),
+                overlap_frames=overlap_frames,
+                overlap_ms=(round(sum(w["overlap_us"] for w in measured) / overlap_frames / 1000, 3)
+                            if overlap_frames else None),
                 over_16667_us=late, over_budget_pct=round(100 * late / frames, 2),
                 peak_ms=max(w["peak_ms"] for w in motion),
                 counter_hz=round(sum(w["elapsed_us"] * w["counter_hz"] for w in motion) / elapsed, 2),
@@ -68,6 +78,17 @@ def motion_summary(windows):
                 hid_samples=samples,
                 latest_hid_age_at_latch_ms=round(sum(w["latest_hid"]["n"] * w["latest_hid"]["latch_ms"]
                                                      for w in motion) / samples, 3))
+
+
+def paired_rows(pattern, data):
+    """Duplicate CDC echoes agree. Ambiguous pairs cannot grant extra timing budget."""
+    rows = {}
+    for end, n, *values in pattern.findall(data):
+        key = int(end), int(n)
+        row = tuple(map(int, values))
+        if rows.setdefault(key, row) != row:
+            rows[key] = None
+    return rows
 
 
 def summarize(data):
@@ -86,7 +107,16 @@ def summarize(data):
         if n and idle <= busy and clear <= queries:
             result["fence"].append(dict(completed=n, lock_busy_polls=busy, idle_proofs=idle,
                                         surface_queries=queries, disjoint=clear, pending_polls=pending))
-    flow = {int(row[0]): list(map(int, row[1:])) for row in FLOW.findall(data)}
+    flow = paired_rows(FLOW, data)
+    pipe = paired_rows(PIPE, data)
+    # Stage and ticket rows are cumulative driver snapshots, not RATE windows.
+    result["stage"] = [dict(n=n, eligible=eligible, offered=offered, early=early,
+                            late=late, aborted=aborted)
+                       for n, eligible, offered, early, late, aborted in
+                       (map(int, row) for row in dict.fromkeys(STAGE.findall(data))) if n]
+    result["ticket"] = [dict(n=n, queried=queried, known=known, narrowed=narrowed, clear=clear)
+                        for n, queried, known, narrowed, clear in
+                        (map(int, row) for row in dict.fromkeys(TICKET.findall(data))) if n]
     result["touch"] = []
     result["gpu_cost"] = []
     # Driver-wide snapshots can include other processes and outstanding fences.
@@ -137,21 +167,30 @@ def summarize(data):
             continue
         result["active_windows"].append(dict(
             end_us=int(end), source=fmt.decode(), n=count, elapsed_us=duration,
+            overlap_us=None, overlap_ms=None,
             latched_fps=round(count * 1e6 / duration, 2),
             counter_hz=round(int(ticks) * 1e6 / duration, 2),
             mean_ms=dict(zip(("invalidate", "convert", "post", "latch", "other"),
                              (round(v / count / 1000, 3) for v in
                               (cache, convert, post, latch, max(duration - work, 0))))),
             peak_ms=peak / 1000, over_16ms=late))
-        if int(end) in flow:
-            f, producer, queue, fence, g, gpu, mapping, touches, age, touch_latch, maximum = flow[int(end)]
+        key = int(end), count
+        if flow.get(key) is not None:
+            producer, queue, fence, g, gpu, mapping, touches, age, touch_latch, maximum = flow[key]
             total = producer + queue + fence + gpu + mapping
-            if f != count or g > f or touches > f or work + total > duration + count * 10:
+            # Early work precedes the previous latch. This can exceed the
+            # current frame interval. Only the three early phases can overlap.
+            overlap = pipe[key][0] if pipe.get(key) is not None else None
+            if overlap is not None and overlap > min(250000 * count, fence + gpu + mapping + 3 * count):
+                overlap = None
+            if g > count or touches > count or work + total - (overlap or 0) > duration + count * 10:
                 continue
             window = result["active_windows"][-1]
+            if overlap is not None:
+                window.update(overlap_us=overlap, overlap_ms=round(overlap / count / 1000, 3))
             window["gpu_frames"] = g
             window["flow_ms"] = dict(zip(("before_validation", "queue", "fence", "gpu_roundtrip", "mapping"),
-                                         (round(v / f / 1000, 3) for v in (producer, queue, fence, gpu, mapping))))
+                                         (round(v / count / 1000, 3) for v in (producer, queue, fence, gpu, mapping))))
             if touches:
                 window["latest_hid"] = dict(n=touches, validation_ms=round(age/touches/1000, 3),
                                             latch_ms=round(touch_latch/touches/1000, 3), peak_ms=maximum/1000)

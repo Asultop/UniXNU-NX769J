@@ -78,7 +78,7 @@ extern "C" uint64_t nx769j_last_touch_abs(void);
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
 extern "C" void nx769j_gc_disable(void);
 extern "C" bool nx769j_display_idle(uint32_t *);
-extern "C" bool nx769j_surface_clear(IOMemoryDescriptor *,uint64_t *,uint32_t);
+extern "C" bool nx769j_surface_ticket(IOMemoryDescriptor *,uint64_t *,uint32_t,uint32_t *);
 extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "measured refresh")
     timing = 'unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;'
     if text.count(timing) != 2:
@@ -148,7 +148,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         }
         if(known && !fenceCaptured) {""", "unpublished GPU")
     text = _replace_once(text, "    bool traceGpuComplete=false;", """    bool traceGpuComplete=false;
-    unsigned nxFenceFrames=0,nxBusy=0,nxIdleHits=0,nxQueries=0,nxClear=0,nxPending=0;""",
+    unsigned nxFenceFrames=0,nxBusy=0,nxIdleHits=0,nxQueries=0,nxClear=0,nxPending=0;
+    unsigned nxKnownTickets=0,nxNarrowed=0;""",
                          "display fence counters")
     text = _replace_once(text, "E1Snapshot *outE1=nullptr) {",
                          "E1Snapshot *outE1=nullptr,IOMemoryDescriptor *source=nullptr) {",
@@ -171,13 +172,22 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         // is unresolved, preserve the original frozen target and poll it.
         if(!ready && capture && gopSurfaceFence && nxSplash && source && directPages) {
             ++nxQueries;
-            if(nx769j_surface_clear(source,directPages,fenceTarget)) {
-                ++nxClear;
-                ready=true;
+            uint32_t writer=fenceTarget;
+            if(nx769j_surface_ticket(source,directPages,fenceTarget,&writer) &&
+               (!writer || int32_t(writer-fenceTarget)<=0)) {
+                ++nxKnownTickets;
+                if(!writer) {++nxClear;ready=true;}
+                else if(writer!=fenceTarget) {
+                    ++nxNarrowed;
+                    fenceTarget=writer;
+                    ready=int32_t(retired-writer)>=0;
+                }
             }
         }
         if(known && !ready)++nxPending;
         if(ready && (++nxFenceFrames<=3 || !(nxFenceFrames%64))) {
+            IOLog("NX769J TICKET n=%u queried=%u known=%u narrowed=%u clear=%u\\n",
+                  nxFenceFrames,nxQueries,nxKnownTickets,nxNarrowed,nxClear);
             IOLog("NX769J FENCE n=%u busy=%u idle=%u queries=%u clear=%u pending=%u\\n",
                   nxFenceFrames,nxBusy,nxIdleHits,nxQueries,nxClear,nxPending);
         }""", "per-source writer fence")
@@ -218,6 +228,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = _replace_once(text, "            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}\n",
                          "", "single global fence")
     text = _replace_once(text, "    void startDirect() {", STAGING.read_text(encoding="utf-8") +
+                         "\n" + STAGING.with_name("Nx769jOverlap.inc").read_text(encoding="utf-8") +
                          "\n    void startDirect() {", "staging buffers")
     text = _replace_once(text, "    uint64_t validatedAtMach[8];",
                          "    uint64_t nxHid[8];\n    uint64_t validatedAtMach[8];", "touch stamp")
@@ -237,6 +248,26 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     begin = text.index("        if(!gpuBypass && native_legacy_gpu_offer(")
     end = text.index("        // Surfaces may be write-combined", begin)
     text = text[:begin] + text[end:]
+    text = _replace_once(text, "        nxRate.posted=latchStart;\n        armLatchTimer(true);",
+                         """        nxRate.posted=latchStart;
+        armLatchTimer(true);
+        if(nxSplash)nxTryNext();""", "offer queued successor after flip")
+    text = _replace_once(text, "        nxRateComplete(mach_absolute_time(),frame);",
+                         """        nxRateComplete(mach_absolute_time(),frame);
+        if(nxConfirmed<3 || !((nxConfirmed+1)%64))
+            IOLog("NX769J STAGE n=%u eligible=%u offered=%u early=%u late=%u aborted=%u\\n",
+                  nxConfirmed+1,nxEligible,nxOffers,nxEarly,nxLate,nxAborted);""", "staging metrics")
+    text = _replace_once(text, "    void tryStageNext() {", """    void tryStageNext() {
+        if(nxSplash) {nxTryNext();return;}""", "splash overlap")
+    text = _replace_once(text, "        if(stagedRequest && !stagedReady) {",
+                         """        if(nxNext.request) {nxAdvance();return;}
+        if(stagedRequest && !stagedReady) {""", "overlap timer")
+    text = _replace_once(text, "        if(!retireSwap(request,true,confirmedTime))return;",
+                         """        if(!retireSwap(request,true,confirmedTime))return;
+        if(nxResume())return;""", "overlap latch")
+    text = _replace_once(text, "                if(d->retireSwap(req,true,rel.retireTime)) {",
+                         """                if(d->retireSwap(req,true,rel.retireTime)) {
+                    if(d->nxResume())return kIOReturnSuccess;""", "overlap snapshot")
     text = _replace_once(text, "    void fenceTick(bool fromIrq=false) {",
                          """    void fenceTick(bool fromIrq=false) {
         if(gpuRequest && nxOffered) {
@@ -262,6 +293,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         if(nxOffered) {
             fenceTimer->cancelTimeout();
             nxOffered=0;
+            if(nxNext.request) {nxReply(request,status);return;}
             nxGpuDone=mach_absolute_time();
             if(request!=pendingSwapRequest() || !isValidated(request)) {
                 transferred=false;nxGpuDone=0;kickSwapQueue();return;
@@ -274,7 +306,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         }
         if(gpuRetired) {""", "completed BGRA")
     text = _replace_once(text, "        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;",
-                         """        if(nxOffered){nx769j_gc_disable();nxOffered=0;}
+                         """        nxCancelNext();
+        if(nxOffered){nx769j_gc_disable();nxOffered=0;}
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;""", "cancel conversion")
     text = _replace_once(text, "        ++directClock;", """        if(nxSplash || !surface || !memory || !memory->getLength() ||
            memory->getLength()>8192ull*4096 || !nxReady())return -1;
@@ -307,6 +340,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                 return;
             }
             if(nxPresentHalf(request,memory,sourceStride,width,height))return;""", "GPU conversion")
+    text = _replace_once(text, "            d->disarmFenceWatch();",
+                         "            d->nxCancelNext();\n            d->disarmFenceWatch();", "cancel queued conversion")
     text = _replace_once(text, "        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "        nxStopScanout();\n        primary=false;IOMobileFramebufferLegacy::stop(provider);",
                          "release scanout")

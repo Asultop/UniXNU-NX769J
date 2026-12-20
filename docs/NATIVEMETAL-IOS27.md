@@ -117,6 +117,51 @@ thermal and supply stops remain active. A failed exchange ends the
 policy and a failed boost attempts a floor request. The CDC display
 vote records show requests and firmware replies, not measured frequency.
 
+## R63 overlap and writer selection
+
+The design follows the separation of scanout and retirement in
+[NX789J MiniIOMobileFramebuffer](https://github.com/GIT-LINCC/nx789j-hakios-ios26/blob/2399474bf91ca7bde0b535b628e609440dfd3cf6/patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp#L2002).
+On NX769J the display work loop owns both callbacks. After posting a flip
+it can check the next validated RGhA request, wait for its producer and
+start conversion into the free private BGRA target. The target stays
+reserved until the previous request has retired. A snapshot can delay
+retirement. A timeout cannot authorize a flip or target reuse.
+
+For a complete set of pending jobs, select the latest writer of any page
+of the source IOSurface up to the initial submitted fence. Wait on that
+ticket using the completed global prefix. A younger submission cannot extend
+this wait. Incomplete evidence keeps the original global target. This
+retains the pinned kernel's ring synchronization contract.
+
+The STAGE counters separate eligible requests, accepted offers, replies
+before and after retirement, and aborts. TICKET records complete queries,
+narrowed targets and surfaces with no pending writer. PIPE records the
+portion of the next request already processed before the previous latch.
+Use matched end timestamps and interval counts for RATE, FLOW and PIPE.
+Stage durations can overlap. Calculate FPS from actual latch intervals.
+
+On the R63 attachment, 391 of the first 640 flips had a successor offered
+through the overlap path. Of these, 118 replies arrived before the previous
+retirement and 273 afterwards. One candidate was abandoned. Of 456 ticket
+queries, 437 were conclusive, 10 cleared the wait entirely and none selected
+an intermediate earlier fence. No conversion failure or drain was recorded.
+
+| Motion metric | R62 | R63 |
+| --- | ---: | ---: |
+| GPU converted intervals | 874 | 648 |
+| Active seconds | 42.225 | 27.849 |
+| Frames per second | 20.70 | 23.27 |
+| Fence ms | 7.68 | 8.70 |
+| Conversion round trip ms | 12.97 | 11.96 |
+| Overlap ms | unavailable | 4.83 |
+| Last HID event age at latch ms | 56.78 | 47.12 |
+| Intervals over 16.667 ms | 89.13% | 83.80% |
+
+The gestures and recording durations differed. R63 activated Preferences
+at 165.86 s. The capture through 692 swaps showed no GOP errors, CPU fallback
+or Preferences exit. The shorter run does not rule out the long-duration
+Preferences watchdog exit seen on R62.
+
 ## Source pins
 
 | Input | Revision |
