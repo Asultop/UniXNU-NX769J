@@ -1,0 +1,208 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10153,6 +10153,7 @@
+     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+     NSUInteger _maxCommandBufferCount;
++    dispatch_semaphore_t _nxSlots;
+     NSUInteger _gpuPriority;
+     NSUInteger _bgPriority;
+     pid_t _responsiblePid;
+@@ -10303,6 +10304,7 @@
+     NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
+     NMV2BackendBox *_backendBox;
+     NMV2CommandQueue *_queue;
++    dispatch_semaphore_t _nxHeldSlot;
+     NmV2CommandBatch *_batch;
+     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
+     BOOL _renderSlotTableInUse;
+@@ -19124,21 +19126,30 @@
+         iosVal = [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent signaledValue];
+     }
+     [_cond lock];
+-    if (iosVal > _signaledValue) _signaledValue = iosVal;
+-    const uint64_t v = _signaledValue;
++    const uint64_t before = _signaledValue;
+     [_cond unlock];
+-    return v;
++    if (iosVal <= before) return before;
++    // A cross-process advance must also wake local waiters and drain any
++    // listeners registered through the in-process fallback.
++    [self _nxAdvanceSharedValue:iosVal publish:NO];
++    [_cond lock];
++    const uint64_t observed = _signaledValue;
++    [_cond unlock];
++    return observed;
+ }
+ - (void)setSignaledValue:(uint64_t)value {
+     [self _signalFromGpuOrCpu:value];
+ }
+ - (void)_signalFromGpuOrCpu:(uint64_t)newValue {
++    [self _nxAdvanceSharedValue:newValue publish:YES];
++}
++- (void)_nxAdvanceSharedValue:(uint64_t)newValue publish:(BOOL)publish {
+     NSMutableArray<NMV2SharedEventListenerEntry *> *toFire = nil;
+     uint64_t firedVal = 0;
+     [_cond lock];
+     if (newValue > _signaledValue) {
+         _signaledValue = newValue;
+-        if (_eventRes.cpu_ptr) {
++        if (publish && _eventRes.cpu_ptr) {
+             memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+             if (dev && _eventRes.token_id != 0) {
+@@ -19166,7 +19177,7 @@
+ 
+     // Propagate monotonically to XNU IOSurfaceSharedEvent so cross-process waiters/listeners
+     // (e.g. com.apple.WebKit.GPU <-> WindowServer / CoreAnimation) wake immediately.
+-    if (_ioSurfaceSharedEvent &&
++    if (publish && _ioSurfaceSharedEvent &&
+         [_ioSurfaceSharedEvent respondsToSelector:@selector(setSignaledValue:)]) {
+         id<NMV2IOSurfaceSharedEventProtocol> iosEv = (id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent;
+         if (firedVal > iosEv.signaledValue) {
+@@ -19225,6 +19236,9 @@
+             return;
+         }
+     }
++    // Sample the external value outside the condition before checking
++    // the local timeline and installing the fallback registration.
++    (void)[self signaledValue];
+     uint64_t curVal = 0;
+     BOOL fireNow = NO;
+     [_cond lock];
+@@ -19246,8 +19260,15 @@
+     }
+ }
+ - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {
+-    if (milliseconds == 0ULL) {
+-        return [self _waitForValue:value timeoutSeconds:0.0];
++    // Keep the caller's full unsigned millisecond deadline. Rounding a
++    // near-UINT64_MAX timeout through double seconds can overflow to zero.
++    if ([self signaledValue] >= value) return YES;
++    if (milliseconds == 0ULL) return NO;
++    if ([_ioSurfaceSharedEvent respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) {
++        const BOOL met = [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent
++            waitUntilSignaledValue:value timeoutMS:milliseconds];
++        const uint64_t observed = [self signaledValue];
++        return met || observed >= value;
+     }
+     if (milliseconds == UINT64_MAX) {
+         return [self _waitForValue:value timeoutSeconds:-1.0];
+@@ -19297,6 +19318,8 @@
+     self = [super init];
+     if (!self) return nil;
+     _maxCommandBufferCount = 64;
++    _nxSlots = dispatch_semaphore_create((long)_maxCommandBufferCount);
++    if (!_nxSlots) return nil;
+     _gpuPriority = 1; // Normal (Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2)
+     _bgPriority = 3;  // Disabled/background (Ring 1)
+     _executionEnabled = YES;
+@@ -19850,7 +19873,17 @@
+ - (id<MTLCommandBuffer>)commandBuffer {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev) return nil;
++    // No queue lock may be held while waiting for a GPU completion.
++    // Re-entry on our only submitter must not wait on work behind itself.
++    const bool submitter = tNMV2ActiveSubmitQueue == (__bridge const void *)self || [self _isOnSubmitQueue];
++    if (dispatch_semaphore_wait(_nxSlots, submitter ? DISPATCH_TIME_NOW : DISPATCH_TIME_FOREVER))
++        return nil;
+     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
++    if (!cb) {
++        dispatch_semaphore_signal(_nxSlots);
++        return nil;
++    }
++    cb->_nxHeldSlot = _nxSlots;
+     cb->_device = _device;
+     cb->_deviceState = st;
+     cb->_backendBox = st->_backendBox;
+@@ -21257,6 +21290,9 @@
+                  tailCommitOk:(BOOL)tailCommitOk
+             tailDirectLeaseId:(uint64_t)tailDirectLeaseId {
+     NMV2DeviceState *shadowSt = capturedState ?: nm_v2_state(_device);
++    // A failed wait still runs terminal cleanup and error callbacks. It
++    // cannot grant presentation, CPU access or reuse of unretired memory.
++    if (!fenceRetired && wrc == NM_V2_OK) wrc = NM_V2_ERR_FAULT;
+     // #510 P1 #4/#12: Release (or permanently quarantine on `!fenceRetired`) direct-access lease FIRST
+     // so shadow writeback/subsequent uploads immediately observe retired GPU fences or fault state.
+     if (tailDirectLeaseId != 0ULL && shadowSt) {
+@@ -21331,6 +21367,13 @@
+         [_pendingEventSignals removeAllObjects];
+         [_pendingEventWaits removeAllObjects];
+     }
++    // Return capacity before notifying clients. A handler can immediately
++    // allocate another command buffer on a depth-one queue. A failed buffer
++    // returns a queue slot but still quarantines its resources below.
++    if (_nxHeldSlot) {
++        dispatch_semaphore_signal(_nxHeldSlot);
++        _nxHeldSlot = nil;
++    }
+     if (fpNotifyComplete) {
+         if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+             fpApi->cbCompleted(fpApi->svc, fpApi->selCompleted, (__bridge void *)self, fpGpuStart, fpGpuEnd);
+@@ -21350,7 +21393,7 @@
+     // callbacks can NEVER block `_completionQueue` from retiring subsequent direct leases!
+     if (_waitCond) {
+         [_waitCond lock];
+-        _gpuFenceRetired = YES;
++        _gpuFenceRetired = fenceRetired;
+         if (_waitCondWaiters > 0u) [_waitCond broadcast];
+         [_waitCond unlock];
+     }
+@@ -22587,8 +22630,20 @@
+     return [self parallelRenderCommandEncoderWithDescriptor:descriptor];
+ }
+ - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+-    NM_V2_NOTE_UNSUPPORTED("");
++    NM_V2_NOTE_UNSUPPORTED("sparse resource mappings unavailable");
+     return nil;
++}
++- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
++    (void)descriptor;
++    return [self resourceStateCommandEncoder];
++}
++- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
++    NM_V2_NOTE_UNSUPPORTED("acceleration structures unavailable");
++    return nil;
++}
++- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)descriptor {
++    (void)descriptor;
++    return [self accelerationStructureCommandEncoder];
+ }
+ struct NMV2PassSlotLayout {
+     BOOL valid = NO;
+@@ -23782,6 +23837,8 @@
+     return enc;
+ }
+ - (void)dealloc {
++    // Abandonment and batch allocation failure have no completion callback.
++    if (_nxHeldSlot) dispatch_semaphore_signal(_nxHeldSlot);
+     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+         if (st) {
+@@ -33575,7 +33632,12 @@
+ 
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
+     NMV2CommandQueue *q = (NMV2CommandQueue *)[self newCommandQueue];
+-    if (q && maxCount > 0) q->_maxCommandBufferCount = maxCount;
++    if (q && maxCount && maxCount != q->_maxCommandBufferCount) {
++        if (maxCount > (NSUInteger)NSIntegerMax) return nil;
++        q->_nxSlots = dispatch_semaphore_create((long)maxCount);
++        if (!q->_nxSlots) return nil;
++        q->_maxCommandBufferCount = maxCount;
++    }
+     return q;
+ }
+ 
+@@ -33588,6 +33650,11 @@
+     id<MTLCommandQueue> q = [self newCommandQueueWithMaxCommandBufferCount:maxCount];
+     if ([q isKindOfClass:[NMV2CommandQueue class]] && descriptor) {
+         NMV2CommandQueue *nq = (NMV2CommandQueue *)q;
++        SEL callback = sel_registerName("completionQueue");
++        if ([descriptor respondsToSelector:callback]) {
++            dispatch_queue_t custom = ((dispatch_queue_t (*)(id, SEL))objc_msgSend)(descriptor, callback);
++            if (custom) [nq setCompletionQueue:custom];
++        }
+         SEL glQSel = sel_registerName("isOpenGLQueue");
+         if ([descriptor respondsToSelector:glQSel]) {
+             nq->_isOpenGLQueue = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glQSel);

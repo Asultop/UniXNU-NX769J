@@ -71,3 +71,15 @@ class Runner(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cap.command("left")
         self.assertEqual(cap.link.commands[-1], "cancel")
+
+    def test_reconnect_loss_is_separate_from_measured_loss(self):
+        cap = ui.Capture(Fake(), io.BytesIO())
+        cap.prelude = -1
+        cap.link.pending = b"NX769J EARLY dropped=10\n"
+        while cap.link.pending:
+            cap.read()
+        cap.prelude = len(cap.data)
+        cap.link.pending = b"NX769J EARLY dropped=10\n"
+        with self.assertRaisesRegex(RuntimeError, "EARLY dropped"):
+            while cap.link.pending:
+                cap.read()

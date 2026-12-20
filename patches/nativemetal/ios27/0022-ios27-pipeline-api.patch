@@ -1,0 +1,370 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8577,12 +8577,13 @@
+ // NS-inspired (ios-on-switch-lmao 32d576be) bounded async shader/PSO compile dispatcher at caller QoS
+ // (capped at USER_INITIATED): caps concurrent background compilations to 3 so cold-start / streaming
+ // compile storms never starve foreground render/dispatch threads or NativeAdrenoMetalV2.submit.
++static constexpr NSUInteger kNXCompileLimit = 3;
+ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+     if (!block) return;
+     static dispatch_semaphore_t sCompileSem = nil;
+     static dispatch_once_t sOnce;
+     dispatch_once(&sOnce, ^{
+-        sCompileSem = dispatch_semaphore_create(3);
++        sCompileSem = dispatch_semaphore_create(kNXCompileLimit);
+     });
+     dispatch_block_t copied = [block copy];
+     dispatch_async(nm_v2_async_compile_queue(), ^{
+@@ -9089,6 +9090,9 @@
+     MTLDataType _bufferDataType;
+     NMV2StructType *_bufferStructType;
+     NMV2PointerType *_bufferPointerType;
++    // Bindings can outlive the originating pipeline and function.
++    __weak id<MTLDevice> _nxBindingDevice;
++    id<MTLArgumentEncoder> (^_nxMakeEncoder)(id<MTLDevice>, uint32_t);
+     NSUInteger _threadgroupMemoryAlignment;
+     NSUInteger _threadgroupMemoryDataSize;
+     MTLTextureType _textureType;
+@@ -9183,6 +9187,8 @@
+     NSString *_specializedName;
+     MTLFunctionType _functionType;
+     MTLFunctionOptions _options;
++    // Stable identity for successfully compiled pipeline-independent functions.
++    uint64_t _nxBinaryID;
+     NSData *_metallibData; // Optional raw MTLB/FAT32 bytes for on-demand air-to-nir compilation
+     id _appleFunction; // Retained Apple _MTLFunctionInternal when bridged from GLCoreIR SPI
+     NSData *_glirData; // Raw Apple GLCoreIR/GLIR/GLESIR bytecode awaiting libGLDPlugin -> AIR compilation
+@@ -17289,6 +17295,40 @@
+ };
+ #endif
+ 
++#if NM_V2_HAS_AIR_COMPILER
++static id<MTLArgumentEncoder> nx_new_air_encoder(id<MTLDevice> dev, NSData *mlData,
++        NSString *fnName, uint32_t bufferIndex, const std::vector<NmAirFuncConstValue> &fcBuf) {
++    if (!dev || !mlData.length || !fnName.length) return nil;
++    NmAirInspectedArgBuf inspected{};
++    const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
++        (const uint8_t *)mlData.bytes, mlData.length, fnName.UTF8String,
++        (uint32_t)bufferIndex,
++        fcBuf.empty() ? nullptr : fcBuf.data(), (uint32_t)fcBuf.size(), &inspected);
++    if (st != NM_AIR_OK || inspected.layout_count == 0u || !inspected.layouts ||
++        (inspected.slot_count && !inspected.slots)) {
++        nm_air_free_inspected_argument_buffer(&inspected);
++        return nil;
++    }
++    auto table = std::make_shared<NMV2ArgBufTable>();
++    table->layouts.reserve(inspected.layout_count);
++    for (uint32_t i = 0u; i < inspected.layout_count; ++i) {
++        const NmAirArgBufLayout &l = inspected.layouts[i];
++        table->layouts.push_back(NMV2ArgBufLayoutEntry{
++            l.encoded_length, l.alignment, l.slot_start, l.slot_count,
++        });
++    }
++    table->slots.reserve(inspected.slot_count);
++    for (uint32_t i = 0u; i < inspected.slot_count; ++i) {
++        const NmAirArgBufSlot &s = inspected.slots[i];
++        table->slots.push_back(NMV2ArgBufSlotEntry{
++            s.argument_index, s.kind, s.byte_offset, s.byte_size, s.nested_layout,
++        });
++    }
++    nm_air_free_inspected_argument_buffer(&inspected);
++    return [NMV2ArgumentEncoder _encoderWithDevice:dev table:std::move(table) layoutIndex:0u];
++}
++#endif
++
+ @implementation NMV2Function
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
+ - (instancetype)init {
+@@ -17498,9 +17538,8 @@
+     if (mlData.length > 0 && fnName.length > 0) {
+         std::vector<NmAirFuncConstValue> fcBuf;
+         uint8_t fcHash[32]{};
+-        if (fcSnap && !nm_v2_extract_fc_values(self, fcSnap, fcBuf, fcHash, nullptr)) {
+-            fcBuf.clear();
+-        }
++        const bool validConstants = !fcSnap || nm_v2_extract_fc_values(self, fcSnap, fcBuf, fcHash, nullptr);
++        if (!validConstants) fcBuf.clear();
+         NmAirInspectedReflection inspected{};
+         const NmAirStatus st = nm_air_metallib_inspect_reflection(
+             (const uint8_t *)mlData.bytes, mlData.length, fnName.UTF8String,
+@@ -17511,6 +17550,18 @@
+         }
+         built = NMV2ReflectionObjectBuilder(inspected).arguments();
+         nm_air_free_inspected_reflection(&inspected);
++        if (validConstants) {
++            // NmAirFuncConstValue holds its bytes inline. Capture the same specialization
++            // by value, without retaining self through its own cached reflection.
++            auto make = ^id<MTLArgumentEncoder>(id<MTLDevice> dev, uint32_t index) {
++                return nx_new_air_encoder(dev, mlData, fnName, index, fcBuf);
++            };
++            for (NMV2Argument *arg in built) {
++                if (arg->_type != MTLArgumentTypeBuffer) continue;
++                arg->_nxBindingDevice = _device;
++                arg->_nxMakeEncoder = make;
++            }
++        }
+     }
+ #else
+     (void)mlData;
+@@ -17624,34 +17675,9 @@
+         std::vector<NmAirFuncConstValue> fcBuf;
+         uint8_t fcHash[32]{};
+         if (fcSnap && !nm_v2_extract_fc_values(self, fcSnap, fcBuf, fcHash, nullptr)) {
+-            fcBuf.clear();
+-        }
+-        NmAirInspectedArgBuf inspected{};
+-        const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
+-            (const uint8_t *)mlData.bytes, mlData.length, fnName.UTF8String,
+-            (uint32_t)bufferIndex,
+-            fcBuf.empty() ? nullptr : fcBuf.data(), (uint32_t)fcBuf.size(), &inspected);
+-        if (st != NM_AIR_OK || inspected.layout_count == 0u || !inspected.layouts) {
+-            nm_air_free_inspected_argument_buffer(&inspected);
+             return nil;
+         }
+-        auto table = std::make_shared<NMV2ArgBufTable>();
+-        table->layouts.reserve(inspected.layout_count);
+-        for (uint32_t i = 0u; i < inspected.layout_count; ++i) {
+-            const NmAirArgBufLayout &l = inspected.layouts[i];
+-            table->layouts.push_back(NMV2ArgBufLayoutEntry{
+-                l.encoded_length, l.alignment, l.slot_start, l.slot_count,
+-            });
+-        }
+-        table->slots.reserve(inspected.slot_count);
+-        for (uint32_t i = 0u; i < inspected.slot_count; ++i) {
+-            const NmAirArgBufSlot &s = inspected.slots[i];
+-            table->slots.push_back(NMV2ArgBufSlotEntry{
+-                s.argument_index, s.kind, s.byte_offset, s.byte_size, s.nested_layout,
+-            });
+-        }
+-        nm_air_free_inspected_argument_buffer(&inspected);
+-        return [NMV2ArgumentEncoder _encoderWithDevice:dev table:std::move(table) layoutIndex:0u];
++        return nx_new_air_encoder(dev, mlData, fnName, (uint32_t)bufferIndex, fcBuf);
+     }
+ #else
+     (void)mlData;
+@@ -18062,6 +18088,7 @@
+     fn->_specializedName = [src->_specializedName copy];
+     fn->_functionType = src->_functionType;
+     fn->_options = src->_options;
++    fn->_nxBinaryID = src->_nxBinaryID;
+     fn->_metallibData = src->_metallibData;
+     fn->_dependentLibraries = src->_dependentLibraries;
+     fn->_isStitched = src->_isStitched;
+@@ -18366,6 +18393,8 @@
+ - (void)newFunctionWithName:(NSString *)name
+              constantValues:(MTLFunctionConstantValues *)constantValues
+           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
++    name = [name copy];
++    constantValues = [constantValues copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLFunction> fn = constantValues
+@@ -18399,6 +18428,8 @@
+              constantValues:(MTLFunctionConstantValues *)constantValues
+             pipelineLibrary:(id)pipelineLibrary
+           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
++    name = [name copy];
++    constantValues = [constantValues copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLFunction> fn = [self newFunctionWithName:name
+@@ -18439,7 +18470,33 @@
+     }
+     if (fn && [fn isKindOfClass:[NMV2Function class]]) {
+         NMV2Function *nvFn = (NMV2Function *)fn;
++        // -newFunctionWithName: can return the shared precompiled prototype.
++        // Descriptor-local options and aliases must not mutate that prototype.
++        if (nvFn == _functions[descriptor.name]) {
++            nvFn = nm_v2_clone_compiled_function(nvFn);
++            if (!nvFn) return nil;
++            fn = nvFn;
++        }
+         nvFn->_options = descriptor.options;
++        nvFn->_nxBinaryID = 0;
++        if (nvFn->_options & MTLFunctionOptionPipelineIndependent) {
++            if (!(nvFn->_options & MTLFunctionOptionCompileToBinary)) {
++                if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
++                    @"Pipeline-independent functions require CompileToBinary");
++                return nil;
++            }
++#if NM_V2_HAS_AIR_COMPILER
++            if (!nvFn->_ir3Bytecode.length &&
++                !nm_v2_compile_air_function(nm_v2_state(_device), nvFn, nvFn->_constantValuesSnapshot, nil, error))
++                return nil;
++#endif
++            if (!nvFn->_ir3Bytecode.length) {
++                if (error) *error = nm_make_library_error(MTLLibraryErrorUnsupported,
++                    @"No standalone GPU binary for this function");
++                return nil;
++            }
++            nvFn->_nxBinaryID = nm_v2_next_trace_id();
++        }
+         if (descriptor.specializedName && descriptor.specializedName.length > 0) {
+             nvFn->_specializedName = [descriptor.specializedName copy];
+         }
+@@ -18448,6 +18505,8 @@
+ }
+ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                 completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
++    descriptor = [descriptor copy];
++    if (descriptor.constantValues) descriptor.constantValues = [descriptor.constantValues copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
+@@ -18522,7 +18581,9 @@
+ - (id<MTLDevice>)device { return _device; }
+ - (MTLFunctionType)functionType { return _functionType; }
+ - (NSString *)name { return _name; }
+-- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
++- (MTLResourceID)gpuResourceID {
++    return MTLResourceID{_function && _function->_nxBinaryID ? _function->_nxBinaryID : _globalTraceObjectID};
++}
+ @end
+ 
+ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> device,
+@@ -18629,6 +18690,12 @@
+                 break;
+             }
+         }
++    }
++    if (fn->_nxBinaryID) {
++        if (fn->_device != _device) return nil;
++        match = _function && _function->_nxBinaryID == fn->_nxBinaryID;
++        for (NMV2Function *linked in _linkedFunctions)
++            if (linked->_nxBinaryID == fn->_nxBinaryID) { match = YES; break; }
+     }
+     if (!match) return nil;
+     NMV2FunctionHandle *h = [[NMV2FunctionHandle alloc] init];
+@@ -18818,6 +18885,12 @@
+                 break;
+             }
+         }
++    }
++    if (fn->_nxBinaryID) {
++        if (fn->_device != _device) return nil;
++        match = primary && primary->_nxBinaryID == fn->_nxBinaryID;
++        for (NMV2Function *linked in list)
++            if (linked->_nxBinaryID == fn->_nxBinaryID) { match = YES; break; }
+     }
+     if (!match) return nil;
+     NMV2FunctionHandle *h = [[NMV2FunctionHandle alloc] init];
+@@ -31005,6 +31078,22 @@
+     return devCls ? class_getSuperclass(devCls) : Nil;
+ }
+ 
++// Preserve the binary identity through pipeline cache hits, including linked
++// functions. Ordinary pipelines keep their original key and allocate no suffix.
++static NSString *nx_binary_cache_key(NSString *key, char stage, NMV2Function *primary,
++                                     NSArray<NMV2Function *> *linked) {
++    if (primary && primary->_nxBinaryID)
++        key = [key stringByAppendingFormat:@":%c=%llu", stage, (unsigned long long)primary->_nxBinaryID];
++    NSUInteger slot = 0;
++    for (NMV2Function *fn in linked) {
++        if (fn->_nxBinaryID)
++            key = [key stringByAppendingFormat:@":%c%lu=%llu", stage, (unsigned long)slot,
++                   (unsigned long long)fn->_nxBinaryID];
++        ++slot;
++    }
++    return key;
++}
++
+ @implementation NMV2DeviceMethods
+ 
+ - (BOOL)respondsToSelector:(SEL)selector {
+@@ -35683,6 +35772,7 @@
+     fn->_specializedName = [src->_specializedName copy];
+     fn->_functionType = src->_functionType;
+     fn->_options = src->_options;
++    fn->_nxBinaryID = src->_nxBinaryID;
+     fn->_metallibData = src->_metallibData;
+     fn->_dependentLibraries = src->_dependentLibraries;
+     fn->_isStitched = src->_isStitched;
+@@ -35883,6 +35973,7 @@
+         return nil;
+     }
+     NSString *cacheKey = [NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
++    cacheKey = nx_binary_cache_key(cacheKey, 'c', fn, resolvedLinked);
+     NMV2_LOCK(st) {
+         id cached = st->_pipelineCache[cacheKey];
+         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
+@@ -36090,6 +36181,7 @@
+ 
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
++    descriptor = [descriptor copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
+@@ -36100,6 +36192,7 @@
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                       options:(MTLPipelineOption)options
+                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
++    descriptor = [descriptor copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         MTLComputePipelineReflection *refl = nil;
+@@ -36597,6 +36690,8 @@
+         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
+     }
+     NSString *cacheKey = [[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
++    cacheKey = nx_binary_cache_key(cacheKey, 'v', vsFn, vsResolvedLinked);
++    cacheKey = nx_binary_cache_key(cacheKey, 'f', fsFn, fsResolvedLinked);
+     NMV2_LOCK(st) {
+         id cached = st->_pipelineCache[cacheKey];
+         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
+@@ -37059,6 +37154,7 @@
+ 
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
++    descriptor = [descriptor copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+@@ -37069,6 +37165,7 @@
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                      options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
++    descriptor = [descriptor copy];
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         MTLRenderPipelineReflection *refl = nil;
+@@ -37469,6 +37566,30 @@
+ - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
+     return nm_v2_new_visible_function_table((id<MTLDevice>)self, descriptor);
+ }
++- (NSUInteger)maximumConcurrentCompilationTaskCount {
++    return kNXCompileLimit;
++}
++
++- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
++    if (![function isKindOfClass:[NMV2Function class]]) return nil;
++    NMV2Function *fn = (NMV2Function *)function;
++    if (fn->_device != (id<MTLDevice>)self || !fn->_nxBinaryID) return nil;
++    NMV2FunctionHandle *h = [[NMV2FunctionHandle alloc] init];
++    h->_device = (id<MTLDevice>)self;
++    h->_function = fn;
++    h->_functionType = fn->_functionType;
++    h->_name = [[fn name] copy];
++    return h;
++}
++
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)binding {
++    if (![binding isKindOfClass:[NMV2Argument class]]) return nil;
++    NMV2Argument *arg = (NMV2Argument *)binding;
++    if (arg->_nxBindingDevice != (id<MTLDevice>)self || arg->_type != MTLArgumentTypeBuffer ||
++        !arg->_nxMakeEncoder || arg->_index > UINT32_MAX) return nil;
++    return arg->_nxMakeEncoder((id<MTLDevice>)self, (uint32_t)arg->_index);
++}
++
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
+ }
+@@ -37592,6 +37713,8 @@
+         SEL sel = method_getName(methods[i]);
+         const char *name = sel_getName(sel);
+         if (!name) continue;
++        // A software dispatch limit is not a field in Apple's hardware limits table.
++        if (sel == @selector(maximumConcurrentCompilationTaskCount)) continue;
+         if (strncmp(name, "max", 3) != 0 && strncmp(name, "min", 3) != 0 &&
+             strstr(name, "Alignment") == nullptr) {
+             continue;

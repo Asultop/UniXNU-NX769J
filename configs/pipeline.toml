@@ -145,51 +145,51 @@ command = ["python", "-m", "unittest", "scripts.test_nx769j_pipeline", "-v"]
 
 # Both gates validate the same complete, already built hardware checkpoint.
 [profiles.nativemetal]
-description = "R64 NativeMetal V2 on Adreno 750 with R54 three-slot scanout"
-release = "r64-direct-artifacts"
-candidate = "r64-direct"
+description = "R68 NativeMetal V2 on Adreno 750 with R65 gesture timeline"
+release = "r68-native-artifacts"
+candidate = "r68-native"
 candidate_artifact = "native-boot"
 
 [[profiles.nativemetal.tests]]
 name = "native-metal"
-command = ["python", "-X", "utf8", "-m", "unittest", "scripts.test_nx769j_nativemetal", "scripts.test_nx769j_nativemetal_present", "scripts.test_nx769j_nativemetal_sdk", "scripts.test_nx769j_nativemetal_blit", "scripts.test_nx769j_nativemetal_scheduler", "scripts.test_nx769j_native_image", "scripts.test_nx769j_display_rate", "scripts.test_nx769j_legacy_direct", "scripts.test_nx769j_gpu_display_vote", "scripts.test_nx769j_surface_ticket", "scripts.test_nx769j_overlap", "scripts.test_nx769j_nativemetal_lease", "scripts.test_nx769j_gpu_splash", "scripts.test_nx769j_gpu_coherence", "-v"]
-env = { NX769J_NATIVEMETAL_SOURCE = "D:/Unixnu-build/native58/pin", NX769J_NATIVE_BUILD = "D:/Unixnu-build/native64", NX769J_R54 = "D:/Unixnu-build/releases/r54-stable" }
+command = ["python", "-X", "utf8", "-m", "unittest", "scripts.test_nx769j_nativemetal", "scripts.test_nx769j_nativemetal_present", "scripts.test_nx769j_nativemetal_sdk", "scripts.test_nx769j_nativemetal_blit", "scripts.test_nx769j_nativemetal_scheduler", "scripts.test_nx769j_native_image", "scripts.test_nx769j_display_rate", "scripts.test_nx769j_legacy_direct", "scripts.test_nx769j_gpu_display_vote", "scripts.test_nx769j_surface_ticket", "scripts.test_nx769j_overlap", "scripts.test_nx769j_nativemetal_lease", "scripts.test_nx769j_gpu_splash", "scripts.test_nx769j_gpu_coherence", "scripts.test_nx769j_native_pipeline_api", "scripts.test_nx769j_native_command_sync", "scripts.test_nx769j_native_lru", "scripts.test_nx769j_native_blit_api", "scripts.test_nx769j_ui_run", "scripts.test_nx769j_ui_fps", "-v"]
+env = { NX769J_R65_OBJC = "D:/Unixnu-build/native68/base.mm", NX769J_NATIVEMETAL_SOURCE = "D:/Unixnu-build/native58/pin", NX769J_NATIVE_BUILD = "D:/Unixnu-build/native68/r68b", NX769J_R54 = "D:/Unixnu-build/releases/r54-stable" }
 
 [[profiles.nativemetal.artifacts]]
 name = "native-plugin"
-path = "D:/Unixnu-build/native64/signed/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
-bytes = 16870752
-sha256 = "97f72a1109a39ce9bb2117a42d92fb5112df4d715806b8afee6224425b7e55cd"
+path = "D:/Unixnu-build/native68/r68b/signed/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+bytes = 16892624
+sha256 = "dc1c2294911ad0a56461a6df670d2079cd9d3b2612e302b623318860d7b4407e"
 role = "Signed arm64e NativeMetal V2 bundle executable"
 
 [[profiles.nativemetal.artifacts]]
 name = "native-kernel"
-path = "D:/Unixnu-build/out/r64-direct/adapters.macho"
+path = "D:/Unixnu-build/out/r65-gestures/adapters.macho"
 bytes = 93962240
-sha256 = "9456e4f9869854cfc07d09f5db8e22223a0582ec808dad66e09e47d51de72128"
+sha256 = "14924ee6be31c030e1b8ad8776439e48d40560bd252bd23e20afaa8413de430b"
 role = "Linked D94AP kernel with page batches"
 
 [[profiles.nativemetal.artifacts]]
 name = "native-receipt"
-path = "D:/Unixnu-build/native64/manifest.json"
-bytes = 3267
-sha256 = "096c2652c2207f40a784ffd7839e8d52cfcff951d73500ab97f9072a7cdb1098"
+path = "D:/Unixnu-build/native68/r68b/manifest.json"
+bytes = 3268
+sha256 = "af8e6e3ed27c55cb0e155d7a18a19fe5bd7deb3a4a432542a79ebacf248d3caf"
 role = "NativeMetal V2 shader, plugin, probe and ABI receipt"
 depends_on = ["native-plugin"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-loader"
-path = "D:/Unixnu-build/out/r64-direct/loader3/normal.fd"
+path = "D:/Unixnu-build/out/r65-gestures/loader3/normal.fd"
 bytes = 3145728
-sha256 = "bb94a9a48981f4f3ceafb5d6138c5c1ad524a2406c72fad304d9f2304000bf58"
+sha256 = "a3f7be324338ec793670e7e0896abd593906e2588a381db3376e4e5b76912f77"
 role = "DarwinBoot and physical watchdog observer"
 depends_on = ["native-kernel"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-boot"
-path = "D:/Unixnu-build/candidates/r64-direct/boot.img"
+path = "D:/Unixnu-build/candidates/r68-native/boot.img"
 bytes = 100663296
-sha256 = "7abb7bee91dc5006eedbddb2c04db204b34e44377d12c87c2fdbdeff8f5a759e"
+sha256 = "31b6e7dce2a78461f0f4c8c802c158b1e756c1a21c1232accc1cae58ea786ce9"
 role = "Android v4 boot image"
 depends_on = ["native-loader", "native-receipt"]
 

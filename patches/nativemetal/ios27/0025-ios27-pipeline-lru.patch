@@ -1,0 +1,253 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2375,6 +2375,109 @@
+ // ============================================================================
+ // Device Backing State (retained via associated object on dynamic _MTLDevice)
+ // ============================================================================
++// Coordinate conversion is independent of sparse allocation support.
++static bool nx_region_axis(NSUInteger origin, NSUInteger size, NSUInteger tile,
++                           bool toPixels, bool inward, NSUInteger *start, NSUInteger *length) {
++    const NSUInteger max = ~(NSUInteger)0;
++    if (!tile || size > max-origin) return false;
++    const NSUInteger end = origin + size;
++    if (toPixels) {
++        if (end > max/tile) return false;
++        *start = origin*tile;
++        *length = size*tile;
++    } else {
++        *start = origin/tile + (inward && origin%tile != 0);
++        const NSUInteger last = end/tile + (!inward && end%tile != 0);
++        *length = size && last > *start ? last-*start : 0;
++    }
++    return true;
++}
++static void nx_regions(const MTLRegion *src, MTLRegion *dst, MTLSize tile,
++                       bool toPixels, bool inward, NSUInteger count) {
++    if (!src || !dst || count > SIZE_MAX / sizeof(*src)) return;
++    for (NSUInteger i=0; i<count; ++i) {
++        const MTLRegion r=src[i];
++        MTLRegion out={};
++        bool ok=nx_region_axis(r.origin.x,r.size.width,tile.width,toPixels,inward,&out.origin.x,&out.size.width) &&
++                nx_region_axis(r.origin.y,r.size.height,tile.height,toPixels,inward,&out.origin.y,&out.size.height) &&
++                nx_region_axis(r.origin.z,r.size.depth,tile.depth,toPixels,inward,&out.origin.z,&out.size.depth);
++        dst[i]=ok ? out : MTLRegion{};
++    }
++}
++// End NX769J region conversion.
++
++// NX769J pipeline residency. The existing device lock protects lookup,
++// admission, pressure purges and promotion on both compiler paths.
++// The dictionary is the sole owner of the nodes. Links never retain a PSO.
++@interface NXPipelineNode : NSObject {
++@public
++    NSString *key;
++    id value;
++    __unsafe_unretained NXPipelineNode *older;
++    __unsafe_unretained NXPipelineNode *newer;
++}
++@end
++@implementation NXPipelineNode
++@end
++
++@interface NXPipelineCache : NSObject {
++    NSMutableDictionary<NSString *, NXPipelineNode *> *_entries;
++    __unsafe_unretained NXPipelineNode *_oldest;
++    __unsafe_unretained NXPipelineNode *_newest;
++}
++@property(readonly) NSUInteger count;
++- (id)objectForKeyedSubscript:(NSString *)key;
++- (id)admit:(id)pso key:(NSString *)key capacity:(NSUInteger)limit;
++@end
++
++@implementation NXPipelineCache
++- (instancetype)init {
++    if ((self = [super init])) _entries = [NSMutableDictionary new];
++    return self;
++}
++- (NSUInteger)count { return _entries.count; }
++- (void)unlink:(NXPipelineNode *)node {
++    if (node->older) node->older->newer = node->newer;
++    else _oldest = node->newer;
++    if (node->newer) node->newer->older = node->older;
++    else _newest = node->older;
++    node->older = node->newer = nil;
++}
++- (void)append:(NXPipelineNode *)node {
++    if (_newest) _newest->newer = node;
++    else _oldest = node;
++    node->older = _newest;
++    _newest = node;
++}
++- (id)objectForKeyedSubscript:(NSString *)key {
++    NXPipelineNode *node = _entries[key];
++    if (!node) return nil;
++    if (node != _newest) {
++        [self unlink:node];
++        [self append:node];
++    }
++    return node->value;
++}
++- (id)admit:(id)pso key:(NSString *)key capacity:(NSUInteger)limit {
++    // A concurrent compiler can have published the same key since lookup.
++    // Keep that canonical entry. Its peer is still valid for its caller.
++    if (!limit || !key || !pso || [self objectForKeyedSubscript:key]) return nil;
++    NXPipelineNode *victim = nil;
++    if (_entries.count >= limit) {
++        victim = _oldest;
++        [self unlink:victim];
++        [_entries removeObjectForKey:victim->key];
++    }
++    NXPipelineNode *node = [NXPipelineNode new];
++    node->key = [key copy];
++    node->value = pso;
++    _entries[node->key] = node;
++    [self append:node];
++    return victim; // Caller releases the evicted PSO outside the device lock.
++}
++@end
++// End NX769J pipeline residency.
++
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
+@@ -2399,7 +2502,7 @@
+     dispatch_source_t _ioSurfaceSweepTimer;
+     dispatch_source_t _ioSurfaceMemPressureSource;
+     NSObject *_ioSurfaceTimerLock;
+-    NSMutableDictionary<NSString *, id> *_pipelineCache;
++    NXPipelineCache *_pipelineCache;
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+@@ -2807,7 +2910,7 @@
+     _ioSurfaceMaintQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.iosurface-maint",
+                                                  DISPATCH_QUEUE_SERIAL);
+     _ioSurfaceTimerLock = [[NSObject alloc] init];
+-    _pipelineCache = [[NSMutableDictionary alloc] init];
++    _pipelineCache = [NXPipelineCache new];
+     _volatileResources = [NSHashTable weakObjectsHashTable];
+     _lastMallocReliefNs.store(0ULL, std::memory_order_relaxed);
+     _mallocReliefFirstRequestNs.store(0ULL, std::memory_order_relaxed);
+@@ -2923,12 +3026,12 @@
+                     [strongSelf _purgeTransientBoPool];
+                     [strongSelf _purgeSmallBufferSlabsForFault:NO];
+                     [strongSelf _purgeOwnedBoPoolForFault:NO];
+-                    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
++                    __attribute__((objc_precise_lifetime)) id dropPipelines = nil;
+                     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
+                     NMV2_LOCK(strongSelf) {
+                         if (strongSelf->_pipelineCache.count > 64u) {
+                             dropPipelines = strongSelf->_pipelineCache;
+-                            strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
++                            strongSelf->_pipelineCache = [NXPipelineCache new];
+                         }
+                         if (strongSelf->_stitchedLibCache.count > 0u) {
+                             dropStitched = strongSelf->_stitchedLibCache;
+@@ -9325,6 +9428,7 @@
+     kNMV2ArgBufTexture  = 2u,
+     kNMV2ArgBufSampler  = 3u,
+     kNMV2ArgBufVft      = 4u,
++    kNMV2ArgBufDepthStencil = 5u, // descriptor-built argument tables only
+ };
+ #if NM_V2_HAS_AIR_REFLECTION_TYPES
+ static_assert(static_cast<uint32_t>(kNMV2ArgBufConstant) == static_cast<uint32_t>(NM_AIR_ARGBUF_CONSTANT) &&
+@@ -17702,8 +17806,9 @@
+         case 116: // MTLDataTypeIntersectionFunctionTable
+         case 117: // MTLDataTypePrimitiveAccelerationStructure
+         case 118: // MTLDataTypeInstanceAccelerationStructure
++            return setHandle(kNMV2ArgBufVft);
+         case 132: // MTLDataTypeDepthStencilState
+-            return setHandle(kNMV2ArgBufVft);
++            return setHandle(kNMV2ArgBufDepthStencil);
+         case MTLDataTypeFloat:    scalar = 4; cols = 1; rows = 1; break;
+         case MTLDataTypeFloat2:   scalar = 4; cols = 1; rows = 2; break;
+         case MTLDataTypeFloat3:   scalar = 4; cols = 1; rows = 3; break;
+@@ -17961,6 +18066,18 @@
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         [self setSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
+     }
++}
++
++- (void)setDepthStencilState:(id<MTLDepthStencilState>)state atIndex:(NSUInteger)index {
++    if (state && ![(id)state isKindOfClass:[NMV2DepthStencilState class]]) return;
++    const uint64_t token = state ? [(NMV2DepthStencilState *)state gpuResourceID]._impl : 0;
++    [self _writeHandle:token expectedKind:kNMV2ArgBufDepthStencil atIndex:index];
++}
++- (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonnull])states
++                    withRange:(NSRange)range {
++    if (range.location > UINT32_MAX || range.length > UINT32_MAX - range.location) return;
++    for (NSUInteger i = 0; i < range.length; ++i)
++        [self setDepthStencilState:states ? states[i] : nil atIndex:range.location + i];
+ }
+ 
+ - (void *)constantDataAtIndex:(NSUInteger)index {
+@@ -31336,6 +31453,20 @@
+ - (BOOL)supportsLayeredRendering { return YES; }
+ - (BOOL)supportsFragmentOnlyEncoders { return NO; }
+ - (BOOL)supportsDepthBoundsTesting { return NO; }
++- (void)convertSparsePixelRegions:(const MTLRegion *)src toTileRegions:(MTLRegion *)dst
++                     withTileSize:(MTLSize)tile alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode
++                       numRegions:(NSUInteger)count {
++    if (mode == MTLSparseTextureRegionAlignmentModeInward || mode == MTLSparseTextureRegionAlignmentModeOutward)
++        nx_regions(src,dst,tile,false,mode == MTLSparseTextureRegionAlignmentModeInward,count);
++}
++- (void)convertSparseTileRegions:(const MTLRegion *)src toPixelRegions:(MTLRegion *)dst
++                    withTileSize:(MTLSize)tile numRegions:(NSUInteger)count {
++    nx_regions(src,dst,tile,true,false,count);
++}
++// Match supportsCounterSampling: and the zero-size unsupported sparse layouts.
++- (NSArray<id<MTLCounterSet>> *)counterSets { return nil; }
++- (NSUInteger)sparseTileSizeInBytes { return 0; }
++- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)size { (void)size; return 0; }
+ - (BOOL)supportsSparseTextures { return NO; }
+ - (BOOL)supportsSparseHeaps { return NO; }
+ - (BOOL)supportsPlacementSparse { return NO; }
+@@ -31368,12 +31499,12 @@
+ - (void)unloadShaderCaches {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st) return;
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
++    __attribute__((objc_precise_lifetime)) id dropPipelines = nil;
+     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
+     NMV2_LOCK(st) {
+         if (st->_pipelineCache.count > 0u) {
+             dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
++            st->_pipelineCache = [NXPipelineCache new];
+         }
+         if (st->_stitchedLibCache.count > 0u) {
+             dropStitched = st->_stitchedLibCache;
+@@ -36006,13 +36137,10 @@
+     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
+     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
+     pso->_isTpgSpecialized = hasLocalOverride;
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
++    __attribute__((objc_precise_lifetime)) id dropPipelines = nil;
+     NMV2_LOCK(st) {
+-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+-            dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+-        }
+-        st->_pipelineCache[cacheKey] = pso;
++        dropPipelines = [st->_pipelineCache admit:pso key:cacheKey
++                                        capacity:nm_v2_pipeline_cache_max_entries()];
+     }
+     dropPipelines = nil;
+     return pso;
+@@ -37034,13 +37162,10 @@
+             }
+         }
+     }
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
++    __attribute__((objc_precise_lifetime)) id dropPipelines = nil;
+     NMV2_LOCK(st) {
+-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+-            dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+-        }
+-        st->_pipelineCache[cacheKey] = pso;
++        dropPipelines = [st->_pipelineCache admit:pso key:cacheKey
++                                        capacity:nm_v2_pipeline_cache_max_entries()];
+     }
+     dropPipelines = nil;
+     return pso;

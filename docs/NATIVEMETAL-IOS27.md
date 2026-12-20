@@ -212,6 +212,65 @@ The workloads differ. The high input comparison is exploratory. The
 software waits. No hardware timestamps were available. The age of the
 latest HID sample does not establish touch-to-photon latency.
 
+## R68 NativeMetal application and compositor build
+
+R68 uses the R65 kernel, the UniXNU loader and NativeMetal V2 in both
+the compositor and eligible application processes. The K90 branch stays
+separate. Its horizontal artifacts disqualified the mixed renderer.
+
+* Patch 0022 handles reflected argument encoders, independent function
+  handles and compilation concurrency. It preserves function identity
+  across cache hits and snapshots descriptors for asynchronous creation.
+* Patch 0023 bounds outstanding command buffers, preserves the callback
+  queue and separates timeout from fence retirement. Shared event waits
+  retain 64-bit values. Unsupported acceleration structure and resource
+  state encoders return nil.
+* Patch 0024 corrects mip selection, block-compressed copies, array
+  slices and child view offsets. The tests cover guard regions around
+  the copied bytes.
+* Patch 0025 keeps compute and render pipeline entries in recency order.
+  On capacity pressure, evict a single least recently used entry and
+  release it outside the device lock. Preserve whole-cache purges under
+  memory pressure. This follows the [K90 pipeline cache](https://github.com/iola1999/hackios-xnu-kernel/blob/9ff16cf344f19020bf01c7431c13b2294fd13714/tools/userland-driver/annibalemetal_pipecache.inc)
+  with the existing A750 limits of 256 compositor entries and 128 for
+  other processes. The patch also adds depth/stencil argument slots and
+  pixel/tile coordinate conversions without advertising sparse allocation.
+
+The arm64e SDK inventory for frontend
+`694bd956e924c7b45f6536e36a233db35448778a4b25c5f95f45a3c64bd3107e`
+matched 502 of 603 direct selectors across 25 protocol pairs, up from
+489. Of the 13 additions, six report unavailable functionality. The
+inventory excludes 49 protocols with no direct pair. It does not prove
+hardware feature support. Mesh shaders, acceleration structures, sparse
+allocation, indirect command buffers and the full Metal 4 API remain
+outside the verified subset.
+
+Use the nativemetal profile to verify the signed files. Run the four
+native API test modules on macOS for the Objective-C and dispatch cases.
+For a replay on the first home page stop the background reader and run
+`python scripts/nx769j_ui_run.py --scene desktop --tail 32 --out NEW_DIRECTORY`.
+Check the corresponding GOP preview for visual defects before comparing
+complete gesture sets. The reconnect prelude and optional tail are
+excluded from movement timings.
+
+### Hardware result
+
+The installed 96 MiB image matched
+`31b6e7dce2a78461f0f4c8c802c158b1e756c1a21c1232accc1cae58ea786ce9`.
+The R65 backup, recovery and LUN4 GPT hashes matched. All three GPU
+slots latched. The first 1024 reported backboardd submissions used
+scoped maintenance with zero invalid plans. A lock screen preview
+showed the gradient wallpaper. The operator confirmed normal home
+screen and Control Center rendering. The clock text was absent from
+that lock screen sample. Check it separately after transitions.
+
+The first six-swipe run reported 26.35 movement FPS and a 66.30 ms
+p95. The earlier R65 control reported 27.36 FPS and a 49.73 ms p95.
+These single runs did not establish a speedup. The second horizontal
+run and the Control Center run lacked valid intervals for all gestures.
+The capture also contains a task switcher frame. No test inferred the
+foreground scene from the preset name.
+
 ## Source pins
 
 | Input | Revision |

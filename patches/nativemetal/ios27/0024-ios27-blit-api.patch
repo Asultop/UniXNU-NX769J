@@ -1,0 +1,319 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12514,6 +12514,71 @@
+ - (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
+ @end
+ 
++// NX769J Metal image intervals. A buffer texture's last row may end
++// exactly at the end of its buffer, with no padding after the last texel.
++static bool nx_layer_interval(uint64_t available, uint64_t stride, uint64_t total,
++                              uint64_t first, uint64_t count,
++                              uint64_t &offset, uint64_t &bytes) {
++    if (!available || !stride || !count || first >= total || count > total - first ||
++        total - 1 > (available - 1) / stride) return false;
++    offset = first * stride;
++    const uint64_t left = available - offset;
++    bytes = count > left / stride ? left : count * stride;
++    return true;
++}
++
++// Whole-image copies align either texture's base level with a matching mip
++// in the other texture. Two unrelated chains meeting only at 1x1 do not match.
++struct NxMipShape {
++    uint64_t w, h, d, levels, slices, samples, format;
++
++    bool valid() const {
++        return w && h && d && levels && levels <= 64 && slices && samples;
++    }
++    static uint64_t extent(uint64_t value, uint64_t level) {
++        return level < 64 && (value >> level) ? value >> level : 1;
++    }
++    bool fits(uint64_t level, uint64_t count, uint64_t slice, uint64_t length) const {
++        return valid() && count && length && level < levels && count <= levels - level &&
++               slice < slices && length <= slices - slice;
++    }
++    bool matches(uint64_t level, const NxMipShape &other, uint64_t dest) const {
++        return format == other.format && samples == other.samples &&
++               extent(w, level) == extent(other.w, dest) &&
++               extent(h, level) == extent(other.h, dest) &&
++               extent(d, level) == extent(other.d, dest);
++    }
++    bool align(const NxMipShape &other, uint64_t &src, uint64_t &dst) const {
++        if (!valid() || !other.valid()) return false;
++        for (uint64_t i = 0; i < levels; ++i) {
++            if (matches(i, other, 0)) { src = i; dst = 0; return true; }
++        }
++        for (uint64_t i = 1; i < other.levels; ++i) {
++            if (matches(0, other, i)) { src = 0; dst = i; return true; }
++        }
++        return false;
++    }
++};
++// BC layer strides include all mip levels. Bound a raw copy by the exact
++// block-row footprint of this level, never by a whole array layer.
++static uint64_t nx_bc_copy_bytes(uint64_t pitch, uint64_t rows, uint64_t rowBytes,
++                                 uint64_t srcExtent, uint64_t dstExtent) {
++    if (!rowBytes || !rows || pitch < rowBytes || ((pitch | rowBytes) & 3u) ||
++        rows - 1 > (UINT64_MAX - rowBytes) / pitch) return 0;
++    const uint64_t bytes = (rows - 1) * pitch + rowBytes;
++    return bytes <= srcExtent && bytes <= dstExtent ? bytes : 0;
++}
++// End NX769J Metal image intervals.
++
++static NxMipShape nx_mip_shape(id<MTLTexture> t) {
++    const bool cube = t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray;
++    const uint64_t faces = cube ? 6 : 1;
++    const uint64_t count = t.arrayLength ? t.arrayLength : 1;
++    return {t.width, t.height, t.textureType == MTLTextureType3D ? t.depth : 1u,
++            t.mipmapLevelCount, count <= UINT64_MAX / faces ? count * faces : 0,
++            t.sampleCount, (uint64_t)t.pixelFormat};
++}
++
+ @implementation NMV2Texture
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
+ - (instancetype)init {
+@@ -12534,7 +12599,7 @@
+         cur = cur->_parentTexture;
+     }
+     if (cur->_parentBuffer) return cur->_parentBuffer;
+-    return cur;
++    return cur == self ? nil : cur;
+ }
+ - (NSUInteger)parentRelativeLevel { return _parentRelativeLevel; }
+ - (NSUInteger)parentRelativeSlice { return _parentRelativeSlice; }
+@@ -12569,8 +12634,10 @@
+ }
+ - (BOOL)isFramebufferOnly { return NO; }
+ - (BOOL)isDrawable { return (_iosurface != nullptr); }
+-- (BOOL)isShareable { return (_iosurface != nullptr); }
+-- (BOOL)allowGPUOptimizedContents { return YES; }
++- (BOOL)isShareable {
++    return _iosurface && !_iosurfacePlane && !_parentTexture && !_parentBuffer;
++}
++- (BOOL)allowGPUOptimizedContents { return _desc.allowGPUOptimizedContents; }
+ - (BOOL)isCompressed { return NO; }
+ - (BOOL)isSparse { return NO; }
+ - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
+@@ -12596,8 +12663,11 @@
+ }
+ - (IOSurfaceRef)iosurface { return _iosurface; }
+ - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+-- (NSUInteger)bufferOffset { return _bufferOffset; }
+-- (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? _iosurfaceShadowRoot->_origBpr : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
++- (NSUInteger)bufferOffset { return _parentBuffer ? _bufferOffset : 0; }
++- (NSUInteger)bufferBytesPerRow {
++    if (!_parentBuffer) return 0;
++    return _isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow;
++}
+ - (uint64_t)gpuAddress {
+     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+ }
+@@ -13141,8 +13211,14 @@
+         *outOffset = (uint64_t)slice * (uint64_t)_mipLayout.layer_size_bytes + (effLvlOff - baseLvlOff);
+         *outPitch = (NSUInteger)_mipLayout.level_pitch[effLvl];
+     } else {
+-        if (level != 0 || slice != 0) return NO;
++        if (level != 0) return NO;
+         *outOffset = 0;
++        if (slice) {
++            uint64_t span = 0;
++            if (_layout != NM_LAYOUT_LINEAR ||
++                !nx_layer_interval(_res.size_bytes, _layerSizeBytes, totalSlices,
++                                   slice, 1, *outOffset, span)) return NO;
++        }
+         *outPitch = _bytesPerRow;
+     }
+     *outWidth = lw;
+@@ -14010,9 +14086,23 @@
+         hwStride = _mipLayout.level_pitch[absBaseLevel];
+         hwMips = (uint32_t)levelRange.length;
+         minLod = 0.0f;
++    } else if (_layout == NM_LAYOUT_LINEAR && parentMips == 1 && parentSlices > 1) {
++        if (!nx_layer_interval(parentRes.size_bytes, _layerSizeBytes, parentSlices,
++                               sliceRange.location, sliceRange.length, viewOffset, viewBytes)) return nil;
+     } else if (levelRange.location != 0 || sliceRange.location != 0) {
+         return nil;
+     }
++
++    // A CPU buffer has its original pitch. The aligned GPU shadow has its
++    // own slice stride. Rebase each exactly once, including nested views.
++    uint64_t bufferDelta = viewOffset;
++    if (_isBufferShadow && sliceRange.location) {
++        if (!_bufShadowSrcSliceStride || sliceRange.location > UINT64_MAX / _bufShadowSrcSliceStride)
++            return nil;
++        bufferDelta = sliceRange.location * _bufShadowSrcSliceStride;
++    }
++    if (_parentBuffer && (bufferDelta > UINT64_MAX - _bufferOffset ||
++        bufferDelta + _bufferOffset >= _parentBuffer->_length)) return nil;
+ 
+     NmV2ResourceInfo viewInfo{};
+     const int32_t vrc = nm_v2_resource_create_view_with_layout(
+@@ -14068,7 +14158,16 @@
+     view->_bytesPerRow = hwStride;
+     view->_plane1BytesPerRow = _plane1BytesPerRow;
+     view->_bytesPerImage = (NSUInteger)viewBytes;
+-    view->_bufferOffset = _bufferOffset + (NSUInteger)viewOffset;
++    view->_bufferOffset = _parentBuffer ? _bufferOffset + (NSUInteger)bufferDelta : 0;
++    if (_isBufferShadow) {
++        view->_isBufferShadow = YES;
++        view->_bufShadowOrigBpr = _bufShadowOrigBpr;
++        view->_bufShadowLastRowBytes = _bufShadowLastRowBytes;
++        view->_bufShadowHeight = _bufShadowHeight;
++        view->_bufShadowSlices = textureType == MTLTextureType3D ? viewD : sliceRange.length;
++        view->_bufShadowSrcSliceStride = _bufShadowSrcSliceStride;
++        view->_bufShadowDstSliceStride = _bufShadowDstSliceStride;
++    }
+     view->_baseMipLevel = _baseMipLevel + levelRange.location;
+     view->_baseArrayLayer = _baseArrayLayer + sliceRange.location;
+     view->_parentRelativeLevel = levelRange.location;
+@@ -14368,7 +14467,7 @@
+ // reads back the description -newSharedTextureWithDescriptor: stored on the surface). Views and plane > 0
+ // imports have no handle of their own.
+ - (MTLSharedTextureHandle *)newSharedTextureHandle {
+-    if (!_iosurface || _iosurfacePlane != 0 || _parentTexture || _parentBuffer) return nil;
++    if (![self isShareable]) return nil;
+     return [[MTLSharedTextureHandle alloc] initWithIOSurface:_iosurface label:self.label];
+ }
+ @end
+@@ -24047,16 +24146,28 @@
+        destinationLevel:(NSUInteger)destinationLevel
+              sliceCount:(NSUInteger)sliceCount
+              levelCount:(NSUInteger)levelCount {
+-    if (!sourceTexture || !destinationTexture || sliceCount == 0 || levelCount == 0) return;
++    if (!_cmdBuf || !_cmdBuf->_batch || !sourceTexture || !destinationTexture ||
++        sliceCount == 0 || levelCount == 0) return;
++    const NxMipShape src = nx_mip_shape(sourceTexture);
++    const NxMipShape dst = nx_mip_shape(destinationTexture);
++    // Validate the entire requested geometry before recording the first
++    // command. Never shift by an unchecked level or wrap a slice interval.
++    if (!src.fits(sourceLevel, levelCount, sourceSlice, sliceCount) ||
++        !dst.fits(destinationLevel, levelCount, destinationSlice, sliceCount) ||
++        !src.matches(sourceLevel, dst, destinationLevel)) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(
++                NM_V2_ERR_INVALID_ARG, @"copyFromTexture: invalid mip or slice interval");
++        }
++        return;
++    }
+     for (NSUInteger s = 0; s < sliceCount; ++s) {
+         for (NSUInteger l = 0; l < levelCount; ++l) {
+             const NSUInteger srcLvl = sourceLevel + l;
+             const NSUInteger dstLvl = destinationLevel + l;
+-            const NSUInteger lw = (sourceTexture.width >> srcLvl) ? (sourceTexture.width >> srcLvl) : 1;
+-            const NSUInteger lh = (sourceTexture.height >> srcLvl) ? (sourceTexture.height >> srcLvl) : 1;
+-            const NSUInteger ld = (sourceTexture.textureType == MTLTextureType3D)
+-                ? ((sourceTexture.depth >> srcLvl) ? (sourceTexture.depth >> srcLvl) : 1)
+-                : 1;
++            const NSUInteger lw = NxMipShape::extent(src.w, srcLvl);
++            const NSUInteger lh = NxMipShape::extent(src.h, srcLvl);
++            const NSUInteger ld = NxMipShape::extent(src.d, srcLvl);
+             [self copyFromTexture:sourceTexture
+                       sourceSlice:(sourceSlice + s)
+                       sourceLevel:srcLvl
+@@ -24070,20 +24181,22 @@
+     }
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
+-    if (!sourceTexture || !destinationTexture) return;
+-    const NSUInteger sLevels = sourceTexture.mipmapLevelCount ? sourceTexture.mipmapLevelCount : 1;
+-    const NSUInteger dLevels = destinationTexture.mipmapLevelCount ? destinationTexture.mipmapLevelCount : 1;
+-    const NSUInteger levels = (sLevels < dLevels) ? sLevels : dLevels;
+-    // D2-P0.5: Cube / CubeArray textures have 6 * arrayLength slices, not arrayLength!
+-    const NSUInteger sFaces =
+-        (sourceTexture.textureType == MTLTextureTypeCube || sourceTexture.textureType == MTLTextureTypeCubeArray) ? 6 : 1;
+-    const NSUInteger dFaces =
+-        (destinationTexture.textureType == MTLTextureTypeCube || destinationTexture.textureType == MTLTextureTypeCubeArray) ? 6 : 1;
+-    const NSUInteger sSlices = (sourceTexture.arrayLength ? sourceTexture.arrayLength : 1) * sFaces;
+-    const NSUInteger dSlices = (destinationTexture.arrayLength ? destinationTexture.arrayLength : 1) * dFaces;
+-    const NSUInteger slices = (sSlices < dSlices) ? sSlices : dSlices;
+-    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0
+-                toTexture:destinationTexture destinationSlice:0 destinationLevel:0
++    if (!_cmdBuf || !_cmdBuf->_batch || !sourceTexture || !destinationTexture) return;
++    const NxMipShape src = nx_mip_shape(sourceTexture);
++    const NxMipShape dst = nx_mip_shape(destinationTexture);
++    uint64_t sourceLevel = 0, destinationLevel = 0;
++    if (!src.align(dst, sourceLevel, destinationLevel)) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(
++                NM_V2_ERR_INVALID_ARG, @"copyFromTexture: no matching base mip");
++        }
++        return;
++    }
++    const NSUInteger srcCount = src.levels - sourceLevel, dstCount = dst.levels - destinationLevel;
++    const NSUInteger levels = srcCount < dstCount ? srcCount : dstCount;
++    const NSUInteger slices = src.slices < dst.slices ? src.slices : dst.slices;
++    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:sourceLevel
++                toTexture:destinationTexture destinationSlice:0 destinationLevel:destinationLevel
+                sliceCount:slices levelCount:levels];
+ }
+ - (void)endEncoding {}
+@@ -24425,7 +24538,9 @@
+          sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+          nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u);
+ 
+-    if (isMsaaOrDsCopy && !d->_gpuReadOnly &&
++    const BOOL linearBC = nm_v2_is_bc_format(sFmtFast) != 0u && sFmtFast == dFmtFast &&
++        s->_layout == NM_LAYOUT_LINEAR && d->_layout == NM_LAYOUT_LINEAR;
++    if (isMsaaOrDsCopy && !linearBC && !d->_gpuReadOnly &&
+         sourceLevel == 0 && destinationLevel == 0 &&
+         sourceOrigin.x == 0 && sourceOrigin.y == 0 && sourceOrigin.z == 0 &&
+         destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
+@@ -24464,7 +24579,7 @@
+         }
+     }
+ 
+-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && !s->_parentTexture && !d->_parentTexture) {
++    if (isFullLevel0Slice0 && !linearBC && !d->_gpuReadOnly && !s->_parentTexture && !d->_parentTexture) {
+         if (isMsaaOrDsCopy) {
+             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
+                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
+@@ -24826,6 +24941,49 @@
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
+         }
+         return;
++    }
++    // A linear BC copy uses mip-relative offsets. Only copy contiguous
++    // rows on independent, owned textures with equal pitch. Keep host-backed
++    // buffers and views on the existing row-by-row path.
++    if (linearBC && !d->_gpuReadOnly && sourceSize.depth == 1 &&
++        !sourceOrigin.z && !destinationOrigin.z && !sourceOrigin.x && !sourceOrigin.y &&
++        !destinationOrigin.x && !destinationOrigin.y &&
++        sourceSize.width == sw && sourceSize.height == sh && sw == dw && sh == dh &&
++        srcPitch == dstPitch && bw && bh &&
++        !s->_parentTexture && !d->_parentTexture && !s->_parentBuffer && !d->_parentBuffer &&
++        !s->_heap && !d->_heap && !s->_iosurface && !d->_iosurface &&
++        !s->_smallSlab && !d->_smallSlab && !s->_aliasable && !d->_aliasable &&
++        s->_res.token_id && d->_res.token_id && s->_res.token_id != d->_res.token_id &&
++        srcBase < s->_res.size_bytes && dstBase < d->_res.size_bytes &&
++        !((srcBase | dstBase) & 3u)) {
++        uint64_t srcLimit = s->_res.size_bytes - srcBase, dstLimit = d->_res.size_bytes - dstBase;
++        if (s->_hasMipLayout && s->_mipLayout.level_size[sourceLevel] < srcLimit)
++            srcLimit = s->_mipLayout.level_size[sourceLevel];
++        if (d->_hasMipLayout && d->_mipLayout.level_size[destinationLevel] < dstLimit)
++            dstLimit = d->_mipLayout.level_size[destinationLevel];
++        const uint64_t size = nx_bc_copy_bytes(srcPitch, (sh + bh - 1) / bh,
++            ((sw + bw - 1) / bw) * bpp, srcLimit, dstLimit);
++        if (size) {
++            std::vector<NMV2CmdPhysAccess> acc;
++            nm_v2_append_texture_accesses(acc, s, NO);
++            nm_v2_append_texture_accesses(acc, d, YES);
++            if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
++            [_cmdBuf->_retainedObjects addObject:s];
++            [_cmdBuf->_retainedObjects addObject:d];
++            const int32_t rc = nm_v2_batch_blit_copy_buffer(
++                _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
++                s->_res.token_kind, s->_res.token_flags, srcBase,
++                d->_res.token_id, d->_res.token_generation,
++                d->_res.token_kind, d->_res.token_flags, dstBase, size);
++            if (rc != NM_V2_OK) {
++                NMV2_LOCK(_cmdBuf) {
++                    if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"BC mip copy failed");
++                }
++                return;
++            }
++            _cmdBuf->_hasGpuCommands = YES;
++            return;
++        }
+     }
+     // Keep private 2D color rectangles on the command queue. The T2B payload
+     // accepts a linear destination VA and pitch, with exact read/write relocs.

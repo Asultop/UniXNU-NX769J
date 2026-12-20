@@ -46,6 +46,7 @@ class Capture:
         self.data = bytearray()
         self.seq = secrets.randbelow(999990000) + 1
         self.commands = []
+        self.prelude = 0
 
     def send(self, key, preset):
         msg = f"NX769J SWIPE {key} {preset}\n".encode("ascii")
@@ -56,11 +57,15 @@ class Capture:
         chunk = self.link.read(min(65536, self.link.in_waiting or 1))
         if len(self.data) + len(chunk) > MAX_BYTES:
             raise RuntimeError("capture limit reached")
-        start = max(0, len(self.data) - 192)
+        start = max(self.prelude, len(self.data) - 192)
         self.data.extend(chunk)
         self.out.write(chunk)
-        if STOP.search(self.data, start):
-            raise RuntimeError("hardware, capture or UI error during test")
+        for failure in STOP.finditer(self.data, start):
+            # Opening the port can report a ring overrun from an earlier
+            # attachment. Never ignore a loss after the first command.
+            if self.prelude < 0 and failure[0] == b"NX769J EARLY dropped":
+                continue
+            raise RuntimeError("test stopped at " + failure[0].decode())
 
     def drain(self, seconds):
         end = time.monotonic() + seconds
@@ -95,6 +100,9 @@ class Capture:
         setup, measured, cleanup = plan(scene, rounds, pages)
         if home:
             setup.insert(0, "home")
+        self.prelude = -1
+        self.drain(.75)
+        self.prelude = len(self.data)
         self.command("ping")
         for preset in setup:
             self.command(preset)
@@ -104,10 +112,10 @@ class Capture:
         for i, preset in enumerate(measured):
             ids.append(self.command(preset)["id"])
             self.drain(2 if i == len(measured)-1 else .8 if scene in ("cc", "nc") else 1.2)
-        data = OBSERVER.sub(b"", bytes(self.data))
+        data = OBSERVER.sub(b"", bytes(self.data[self.prelude:]))
         report = analyze(data, hz, since_us=start)
         report.update(scene=scene, labels=measured, start_us=start, expected=ids,
-                      analyzed_bytes=len(self.data), screen_verified=False)
+                      prelude_bytes=self.prelude, analyzed_bytes=len(self.data)-self.prelude, screen_verified=False)
         diag = report["diagnostics"]
         report["complete"] = ([g["id"] for g in report["gestures"]] == ids
                               and all(g["moving"] for g in report["gestures"])
@@ -125,6 +133,8 @@ def main():
     parser.add_argument("--pages", type=int, default=2)
     parser.add_argument("--hz", type=float, default=60.33)
     parser.add_argument("--home", action="store_true", help="perform an unmeasured home gesture first")
+    parser.add_argument("--tail", type=int, choices=range(61), default=0, metavar="SEC",
+                        help="keep reading pending preview rows after measurement for up to 60 seconds")
     parser.add_argument("--location", default="1-2.2")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -147,8 +157,9 @@ def main():
                 link.open()
                 link.dtr = True
                 report = session.run(args.scene, args.rounds, args.pages, args.hz, args.home)
+                session.drain(args.tail)
             except BaseException as exc:
-                report.update(error=str(exc))
+                report.update(error=str(exc), complete=False)
                 raise
             finally:
                 link.close()
