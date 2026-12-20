@@ -313,15 +313,34 @@ static void checkGovernor() {
     // EPSS alone can govern the CPU but cannot grant GPU or ADSP power.
     assert(!nx769j_opp_cx_ready() && !nx769j_adsp_power_ready());
     if (full) {
+        assert(nx769j_gpu_render_cool());
+        clockNs += 200000001;
+        assert(!nx769j_gpu_render_cool());
+        clockNs -= 200000001;
         for (unsigned d = 1; d < 4; ++d) {
             const auto &p = policies[d];
             const auto &lut = tables[d];
             assert(!p.failed && p.current == lut.rows - 1 && p.ceiling == lut.rows - 1);
         }
+        auto gpuSample = [&](int t) {
+            // Bank 2, GPU channel 1. Keep the CPU thermals unchanged.
+            sensors[2*1024+0xa0/4+1] = t < 0 ? 0 : (1u << 21) | unsigned(t);
+            clockNs += 100000001;
+            nx769j_opp_tick(1);
+            return nx769j_gpu_render_cool();
+        };
+        assert(gpuSample(699));
+        assert(!gpuSample(700));
+        assert(!gpuSample(650));
+        assert(gpuSample(649));
+        assert(!gpuSample(-1));
+        assert(!gpuSample(680));
+        assert(gpuSample(420));
+        for (unsigned i=0;i<8*40;++i) assert(gpuSample(420));
         for (auto &word : sensors) word = (1u << 21) | 850;
         clockNs += 100000001;
         nx769j_opp_tick(1);
-        assert(!trips && !thermalFlags);
+        assert(!trips && !thermalFlags && !nx769j_gpu_render_cool());
         for (unsigned d = 1; d < 4; ++d) assert(policies[d].ceiling == tables[d].rows - 1);
         clockNs += 100000001;
         nx769j_opp_tick(1);

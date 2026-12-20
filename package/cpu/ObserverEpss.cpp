@@ -241,6 +241,14 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
 // Only the EPSS worker reads the mutable sensor and policy arrays. Publish
 // a timestamp for the UFS thread. Zero revokes the previous clearance.
 static uint64_t adspClearance;
+// This timestamp authorizes a short performance vote only on an already
+// powered GPU. It never authorizes CX startup or any PMIC write.
+static uint64_t gpuRenderSample;
+extern "C" bool nx769j_gpu_render_cool(void);
+extern "C" bool nx769j_gpu_render_cool(void) {
+    const auto stamp=__atomic_load_n(&gpuRenderSample,__ATOMIC_ACQUIRE);
+    return stamp && nsSince(mach_absolute_time(),stamp)<=200000000;
+}
 extern "C" unsigned nx769j_adsp_power_ready(void) {
     const auto stamp = __atomic_load_n(&adspClearance, __ATOMIC_ACQUIRE);
     return nsSince(mach_absolute_time(), stamp) <= 150000000;
@@ -282,6 +290,7 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
     if (!performance) return;
     if (!ready) {
         __atomic_store_n(&adspClearance, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gpuRenderSample, 0, __ATOMIC_RELEASE);
         for (auto &l : fastLoads) l = {};
         for (unsigned d = 1; d < kDomains; ++d)
             if (!policies[d].failed) stop(d, "topology");
@@ -308,6 +317,12 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
             if (t > peak) peak = t;
         }
         const bool stop = thermalStop.update(peak, valid, late, elapsedNs);
+        const bool wasCool=__atomic_load_n(&gpuRenderSample,__ATOMIC_RELAXED)!=0;
+        bool cool=valid && !stop && !late && !thermalStop.active &&
+                  !supply.tripped() && (!supply.enabled || supply.ready()) &&
+                  peak < (wasCool ? 700 : 650);
+        for(int t:temperature) if(t<0)cool=false;
+        __atomic_store_n(&gpuRenderSample,cool?now:0,__ATOMIC_RELEASE);
         nx769j_thermal_sample(peak, unsigned(stop) | (unsigned(supply.tripped()) << 1) |
             (unsigned(!valid) << 2) | (unsigned(late) << 3));
         if (stop || supply.tripped()) nx769j_kernel_heartbeat(1);

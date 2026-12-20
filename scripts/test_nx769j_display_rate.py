@@ -6,6 +6,14 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_display_vote_is_a_request_not_a_clock_measurement(self):
+        ok = b"NX769J GPU display vote n=1 level=6 mhz=578 bw=3 rc=0 error=0\r\n"
+        bad = ok.replace(b"n=1", b"n=2").replace(b"error=0", b"error=ae")
+        timeout = ok.replace(b"n=1", b"n=3").replace(b"rc=0", b"rc=7")
+        votes = summarize(ok + ok + bad + timeout + ok[:-2])["display_votes"]
+        self.assertEqual([v["acknowledged"] for v in votes], [True, False, False])
+        self.assertEqual((votes[0]["requested_mhz"], votes[1]["error"]), (578, 0xae))
+
     def test_display_fence_proofs_are_distinct_from_poll_counts(self):
         line = b"NX769J FENCE n=64 busy=831 idle=41 queries=9 clear=4 pending=12\r\n"
         [row] = summarize(line + line + line.replace(b"clear=4", b"clear=11") + line[:-3])["fence"]
@@ -38,10 +46,11 @@ class FrameTests(unittest.TestCase):
         self.assertIsNone(summarize(idle)["motion"])
         a = window(2, 4, 100000, 4, 2, 120000)
         b = window(3, 6, 400000, 2, 1, 30000)
-        sample = summarize(idle + a + a + b)["motion"]
+        sample = summarize(idle + a + a + b.replace(b"late=0", b"late=4").replace(b"max=0", b"max=72000"))["motion"]
         self.assertEqual((sample["frames"], sample["gpu_frames"], sample["fps"]), (10, 6, 20))
         self.assertEqual(sample["stage_ms"]["gpu_roundtrip"], 4)
         self.assertEqual(sample["latest_hid_age_at_latch_ms"], 50)
+        self.assertEqual((sample["over_16667_us"], sample["over_budget_pct"], sample["peak_ms"]), (4, 40, 72))
 
     def test_access_keeps_driver_phase_counts_separate(self):
         data = (b"NX769J ACCESS n=16 scoped=50/48 imports_kib=1024/0 "

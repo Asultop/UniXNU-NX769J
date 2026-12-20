@@ -21,6 +21,8 @@ PERF = re.compile(rb"NX769J GC perf n=(\d+) wall_us=(\d+) gpu_us=(\d+) stamps=(\
 TIMING = re.compile(rb"NX769J GC timing n=(\d+) encode_us=(\d+) submit_us=(\d+) clipped=(\d+)")
 FENCE = re.compile(rb"NX769J FENCE n=(\d+) busy=(\d+) idle=(\d+) queries=(\d+) clear=(\d+) "
                    rb"pending=(\d+)(?=[\r\n])")
+VOTE = re.compile(rb"NX769J GPU display vote n=(\d+) level=(\d+) mhz=(\d+) bw=(\d+) "
+                  rb"rc=(\d+) error=([0-9a-f]+)(?=[\r\n])")
 ACCESS = re.compile(rb"NX769J ACCESS n=(\d+) scoped=(\d+)/(\d+) imports_kib=(\d+)/(\d+) "
                     rb"owned_kib=(\d+)/(\d+) walked=(\d+)/(\d+) full=(\d+)/(\d+)(?=[\r\n])")
 OBSERVER = re.compile(rb"\r\nNX769J WD (?:CPU1 seen=0x([0-9a-f]{16}) left_ms=0x([0-9a-f]{16})"
@@ -55,8 +57,11 @@ def motion_summary(windows):
     frames = sum(w["n"] for w in motion)
     elapsed = sum(w["elapsed_us"] for w in motion)
     samples = sum(w["latest_hid"]["n"] for w in motion)
+    late = sum(w["over_16ms"] for w in motion)
     return dict(frames=frames, gpu_frames=sum(w["gpu_frames"] for w in motion),
                 elapsed_us=elapsed, fps=round(frames * 1e6 / elapsed, 3),
+                over_16667_us=late, over_budget_pct=round(100 * late / frames, 2),
+                peak_ms=max(w["peak_ms"] for w in motion),
                 counter_hz=round(sum(w["elapsed_us"] * w["counter_hz"] for w in motion) / elapsed, 2),
                 stage_ms={key: round(sum(w["n"] * w[field][key] for w in motion) / frames, 3)
                           for field in ("flow_ms", "mean_ms") for key in motion[0][field] if key != "other"},
@@ -70,6 +75,12 @@ def summarize(data):
     result["watchdog"] = watchdog(data)
     data = OBSERVER.sub(b"", data)
     result["fence"] = []
+    result["display_votes"] = []
+    for row in dict.fromkeys(VOTE.findall(data)):
+        n, level, mhz, bw, rc = map(int, row[:5])
+        error = int(row[5], 16)
+        result["display_votes"].append(dict(n=n, level=level, requested_mhz=mhz, bandwidth=bw,
+                                            status=rc, error=error, acknowledged=not (rc or error)))
     for row in dict.fromkeys(FENCE.findall(data)):
         n, busy, idle, queries, clear, pending = map(int, row)
         if n and idle <= busy and clear <= queries:

@@ -45,6 +45,10 @@ void nx769j_gpu_report(void);
 }
 #include "NativeAdrenoGmuContext.h"
 #include "GpuBridge.h"
+#include "Nx769jDisplayVote.h"
+
+extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
+extern "C" bool nx769j_gpu_render_cool(void) __attribute__((weak_import));
 
 namespace {
 constexpr unsigned kLines = 40, kWidth = 168, kMaxMode = 11;
@@ -446,6 +450,46 @@ bool gpuOn()
 	return gx;
 }
 
+// The startup worker remains the only HFI command producer. Never send a
+// power vote from inside the display work loop or the GPU submission lock.
+void displayVotes()
+{
+    using Policy = nx769j_gpu::DisplayVote;
+    unsigned enabled=1;
+    PE_parse_boot_argn("nx769j-gpu-display-vote",&enabled,sizeof(enabled));
+    if(!enabled || !&native_legacy_last_display_wait || !nx769j_gpu_render_cool ||
+       gStartup.gpu_count<=Policy::Render || gStartup.gpu[Policy::Floor].hz!=231000000 ||
+       gStartup.gpu[Policy::Render].hz!=578000000)return;
+    Policy policy;
+    unsigned changes=0;
+    printf("NX769J GPU display vote armed floor=231 render=578 hold_ms=250\n");
+    for(;;) {
+        IOSleep(16);
+        const uint64_t since=__atomic_load_n(&native_legacy_last_display_wait,__ATOMIC_ACQUIRE);
+        const uint64_t now=mach_absolute_time();
+        uint64_t age=UINT64_MAX;
+        if(since && now>=since)absolutetime_to_nanoseconds(now-since,&age);
+        const bool ok=policy.update(age,nx769j_gpu_render_cool(),[&](unsigned level) {
+            unsigned bw=0;
+            const unsigned perf=ShengGmuPerfVote(level,&bw);
+            if(perf!=level || !bw)return false;
+            const uint32_t vote[3]={1,perf,bw};
+            uint32_t out[16],error=0;
+            size_t count=0;
+            const unsigned rc=AdrenoHfiExchange(&gColdDevice.hfi,30,vote,3,1000,hfiWait,out,16,&count,&error);
+            ++changes;
+            if(changes<=16 || !(changes%32) || rc || error)
+                printf("NX769J GPU display vote n=%u level=%u mhz=%u bw=%u rc=%u error=%x\n",
+                       changes,perf,unsigned(gStartup.gpu[perf].hz/1000000),bw,rc,error);
+            return !rc && !error;
+        });
+        if(!ok) {
+            printf("NX769J GPU display vote stopped level=%u\n",policy.current);
+            return;
+        }
+    }
+}
+
 void worker(void *, wait_result_t)
 {
 	IOSleep(8000);
@@ -481,7 +525,9 @@ void worker(void *, wait_result_t)
 		stage(started ? 0xfa : 0xf9);
 		return;
 	}
-	stage(nx769j_gpu::publish() ? 0xfc : 0xfb);
+    const bool published=nx769j_gpu::publish();
+    stage(published ? 0xfc : 0xfb);
+    if(published)displayVotes();
 }
 
 void gpuHeartbeat(void *, wait_result_t)

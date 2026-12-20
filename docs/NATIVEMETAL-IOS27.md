@@ -95,6 +95,28 @@ or a poisoned submission disables it. The CDC FENCE row counts completed
 checks, lock-busy polls, idle proofs, surface queries, disjoint results
 and pending polls. Poll counts can exceed the frame count.
 
+The R61 run recorded 628 motion intervals at 16.05 FPS, with 17.16 ms
+of fence time. Through 768 completed checks only 2 of 556 surface queries
+established disjoint writes. An idle proof answered 114 lock-busy polls.
+The operator saw normal output. The R60 and R61 gestures differed.
+
+## R62 display-driven GPU requests
+
+The reference is sheng's display-bound interval in
+[`GpuDcvsPolicy.h`](https://github.com/UniXNU/UniXNU-sheng/blob/2b40a2c0536be2c24b99a9dc94255519741e6e66/package/GpuDcvsPolicy.h).
+The NX769J GMU startup worker remains the sole HFI command sender.
+It samples the most recent display fence wait every 16 ms and requests
+SM8650 level 6 (578 MHz) for 250 ms after a wait. The bandwidth index
+comes from the same board table. Outside this window it requests level 1
+(231 MHz). Both table entries must match and GPU publication must succeed.
+Use `nx769j-gpu-display-vote=0` to disable runtime requests.
+
+The thermal sampler authorizes a boost only below 65 C and revokes it
+at 70 C. Missing, invalid or stale data revoke eligibility. Existing
+thermal and supply stops remain active. A failed exchange ends the
+policy and a failed boost attempts a floor request. The CDC display
+vote records show requests and firmware replies, not measured frequency.
+
 ## Source pins
 
 | Input | Revision |
