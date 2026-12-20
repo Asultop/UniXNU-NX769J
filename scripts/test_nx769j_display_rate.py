@@ -6,6 +6,13 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_resident_bytes_are_per_phase(self):
+        row = b"NX769J WB phase=0 n=64 resident_kib=65536\r\n"
+        data = row * 2 + b"NX769J WB phase=1 n=64 resident_kib=0\n"
+        data += b"NX769J WB phase=1 n=0 resident_kib=1\nNX769J WB phase=1 n=128 resident_kib=777"
+        self.assertEqual([(r["phase"], r["mean_kib"]) for r in summarize(data)["resident"]],
+                         [(0, 1024), (1, 0)])
+
     def test_high_input_preserves_sparse_windows_in_full_summary(self):
         def sample(end, elapsed, touches):
             return (f"NX769J RATE end={end} format=RGhA n=10 us={elapsed} mdp=55 counter=360a4 "

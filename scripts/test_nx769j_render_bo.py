@@ -106,6 +106,8 @@ fn main(){
 
 CPP = r"""
 #include "Nx769jGpuAccess.h"
+#include "Nx769jGpuCoherence.h"
+#include <initializer_list>
 #include <cstdio>
 #include <cassert>
 using namespace nx769j_access;
@@ -113,6 +115,8 @@ using IOReturn=int;
 enum { kIOReturnSuccess,kIOReturnNotReady,ArmSmmu4KStateMismatch,ArmSmmu4KIoError,
        NativeAdrenoPhaseComplete,NativeAdrenoPhaseSubmit,ArmSmmu4KWrite=2 };
 uint64_t nx769j_gpu_access_stats[10]={};
+unsigned native_adreno_io_coherent=1, barriers=0;
+#define __builtin_arm_dsb(x) do { assert((x)==15);++barriers; } while(0)
 #define IOLog std::printf
 struct IB { uint64_t handle,iova,bytes; };
 struct Memory {
@@ -121,9 +125,13 @@ struct Memory {
     bool imported()const{return imp;}
     bool system()const{return true;}
     bool writeCombined()const{return wc;}
-    size_t bytes()const{return 4096;}
+    size_t size=4096;
+    bool uncached=false,leased=false;
+    bool ownerUncached()const{return uncached;}
+    uint64_t leasedPa()const{return leased?4096:0;}
+    size_t bytes()const{return size;}
     int publishForDevice(size_t off,size_t len,bool,bool,unsigned phase) {
-        assert(!off && len==4096);
+        assert(!off && len==size);
         if(phase==NativeAdrenoPhaseComplete){assert(!imp);++acq;}else ++pub;
         return 0;
     }
@@ -136,6 +144,7 @@ struct NativeAdrenoVm {
     struct Mapping {
         Memory *memory=nullptr;
         unsigned jobs=1,permissions=3;
+        unsigned writeback=0,shareability=2;
         bool coherent=false,deviceOnly=false;
     };
     Mapping map[12];
@@ -178,6 +187,29 @@ int main(){
     assert(vm.mem[9].pub && !vm.mem[9].acq && vm.mem[10].pub && vm.mem[10].acq);
     assert(!vm.mem[11].pub && !vm.mem[11].acq); // unrelated resident mapping
     assert(nx769j_gpu_access_stats[4]==24 && nx769j_gpu_access_stats[5]==16);
+    assert(barriers==0);
+    auto &large=vm.mem[2];
+    auto &view=vm.map[2];
+    for(unsigned mask=0;mask<512;++mask){
+        large.size=mask&1?1044480:1048576;
+        large.uncached=mask&2;
+        large.imp=mask&4;
+        large.leased=mask&8;
+        large.wc=mask&16;
+        view.writeback=mask&32?0:1;
+        view.shareability=mask&64?2:3;
+        view.permissions=mask&128?1:3;
+        assert(nx769j_coherence::renderResident(view,mask&256?0:1)==(mask==0));
+    }
+    large=Memory{};
+    large.size=1048576;
+    view.permissions=3;view.shareability=3;view.writeback=1;
+    for(unsigned passed:{1u,0u}){
+        native_adreno_io_coherent=passed;
+        assert(!vm.maintainRenderJob(p,false));
+        assert(!vm.maintainRenderJob(p,true));
+        assert(large.pub==1-passed && large.acq==1-passed && barriers==2);
+    }
     vm.map[4].jobs=0;
     assert(vm.maintainRenderJob(p,false)==ArmSmmu4KStateMismatch);
     assert(!p.render.resolve(ib,0,lookup));

@@ -145,9 +145,9 @@ command = ["python", "-m", "unittest", "scripts.test_nx769j_pipeline", "-v"]
 
 # Both gates validate the same complete, already built hardware checkpoint.
 [profiles.nativemetal]
-description = "R75 same-frame sample and paired latch proof"
-release = "r75-pixels-artifacts"
-candidate = "r75-pixels"
+description = "R76 scoped compositor WB mappings with pixel proofs"
+release = "r76-resident-artifacts"
+candidate = "r76-resident"
 candidate_artifact = "native-boot"
 
 [[profiles.nativemetal.tests]]
@@ -164,9 +164,9 @@ role = "Signed arm64e NativeMetal V2 bundle executable"
 
 [[profiles.nativemetal.artifacts]]
 name = "native-kernel"
-path = "D:/Unixnu-build/out/r75-pixels/adapters.macho"
+path = "D:/Unixnu-build/out/r76-resident/adapters.macho"
 bytes = 93978624
-sha256 = "b123379846560de8e0359a114dde3cb267aa867d092a127af2c9e4bd1ed6b775"
+sha256 = "780716ce095183ef5904e0ff3b515ce38b39d22d64cbb8b93c600611d2eddc97"
 role = "Linked D94AP kernel with page batches"
 
 [[profiles.nativemetal.artifacts]]
@@ -179,17 +179,17 @@ depends_on = ["native-plugin"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-loader"
-path = "D:/Unixnu-build/out/r75-pixels/loader3/normal.fd"
+path = "D:/Unixnu-build/out/r76-resident/loader3/normal.fd"
 bytes = 3145728
-sha256 = "3b8a00a1e966156330c61ec2580ee7c48d5b754b7f726b77003cc117a8a79346"
+sha256 = "d97bd153099a9755488ec30891b56ae57ee75ecd75f90bad6f946e8595bb6d33"
 role = "DarwinBoot and physical watchdog observer"
 depends_on = ["native-kernel"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-boot"
-path = "D:/Unixnu-build/candidates/r75-pixels/boot.img"
+path = "D:/Unixnu-build/candidates/r76-resident/boot.img"
 bytes = 100663296
-sha256 = "368928e8498415e393ca4c1bb4f8db1e9f58e9513d7b3bf71790caadeec0bea3"
+sha256 = "dce1ba7731447fcfa8c2a75fa25d5223bc751e24ee9775c65e15b758f38c612a"
 role = "Android v4 boot image"
 depends_on = ["native-loader", "native-receipt"]
 

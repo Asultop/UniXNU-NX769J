@@ -20,3 +20,24 @@
 +        (compositor?nx769j_access::Render:0u)|NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
          (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u);params->max_bo_bytes=maxBoBytes();
      return kIOReturnSuccess;
+@@ -334,9 +342,16 @@
+-    // Never advertise global coherence or map imports WB. Only owned read-only
+-    // command buffers can opt in after this boot's paired CP controls.
++    // Never promote an explicit client WB request or an imported surface.
+     const bool coherent=nx769j_coherence::eligible(&entry->memory,permissions,native_adreno_io_coherent);
+     if(request->writeback && (!coherent || request->shareability!=3))return kIOReturnBadArgument;
++    bool render=false;
++    if(!request->writeback && request->shareability==2 &&
++       nx769j_coherence::renderCandidate(&entry->memory,permissions,native_adreno_io_coherent)) {
++        char caller[32]={};
++        proc_selfname(caller,sizeof caller);
++        render=!__builtin_memcmp(caller,"backboardd",sizeof("backboardd"));
++    }
++    const bool wb=coherent || render;
+     IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
+-        coherent?1u:0u,coherent?3u:request->shareability,&handle,!entry->everExposed);
+-    if(status==kIOReturnBadArgument && coherent && !request->writeback && !handle)
++        wb?1u:0u,wb?3u:request->shareability,&handle,!entry->everExposed);
++    if(status==kIOReturnBadArgument && wb && !request->writeback && !handle)
+         status=vm_->map(&entry->memory,0,request->iova,permissions,
+             0,request->shareability,&handle,!entry->everExposed);

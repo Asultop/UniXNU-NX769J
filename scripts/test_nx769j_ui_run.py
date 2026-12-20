@@ -67,6 +67,9 @@ class Runner(unittest.TestCase):
             summary = ui.summarize_pairs([p])
             self.assertEqual(summary["speeds"]["360"]["fps"],60)
             self.assertEqual(summary["speeds"]["400"]["fps"],60)
+            self.assertEqual(summary["speeds"]["360"]["response"],
+                             dict(contacts=2, matched=2, down_to_swap_p50_ms=9.995,
+                                  swap_to_latch_p50_ms=0.005, down_to_latch_p50_ms=10))
             with self.assertRaises(ValueError):
                 ui.summarize_pairs([p,p])
             quiet = ui.Capture(Fake(), io.BytesIO())
@@ -86,6 +89,7 @@ class Runner(unittest.TestCase):
             pair["runs"][0]["complete"] = False
             (p/"result.json").write_text(json.dumps(pair))
             self.assertIsNone(ui.summarize_pairs([p])["speeds"]["360"]["fps"])
+            self.assertIsNone(ui.summarize_pairs([p])["speeds"]["360"]["response"]["down_to_latch_p50_ms"])
             (p/"cdc.raw").write_bytes(cap.data[:-1])
             with self.assertRaises(ValueError):
                 ui.summarize_pairs([p])

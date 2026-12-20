@@ -179,12 +179,16 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     panel_time = 0
     panel_beats = 0
     latencies = []
+    initial = []
     for finger, start, end, moves, stop in _contacts(points, diag):
         lo, hi = bisect_left(times, start), bisect_left(times, stop)
-        first = next(((r.us - start) / 1000 for r in rows[lo:hi]
-                      if r.us <= end and r.swap and r.swap >= start), None)
-        if first is not None:
+        new = next((r for r in rows[lo:hi] if r.us <= end and r.swap and r.swap >= start), None)
+        first = None
+        if new is not None:
+            first = (new.us - start) / 1000
             latencies.append(first)
+            initial.append(dict(id=finger, start_us=start, latch=new.n,
+                                down_to_swap_us=new.swap - start, swap_to_latch_us=new.us - new.swap))
         groups = {name: [] for name in GROUPS}
         for i in range(lo + 1, hi):
             a, b = rows[i - 1], rows[i]
@@ -222,7 +226,7 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     aggregate = {k: _summary(v, hz) for k, v in totals.items()}
     aggregate.update(matched_periods=len(latencies), total_periods=len(gestures),
                      touch_to_latch_p50_ms=_quantile(sorted(latencies), .5) if latencies else None)
-    movement = dict(early=_summary(onset,hz), later=_summary(later,hz),
+    movement = dict(early=_summary(onset,hz), later=_summary(later,hz), first_response=initial,
                     observed_us=panel_time, beats=panel_beats,
                     wall_fps=round(len(totals["moving"])*1e6/panel_time,3) if panel_time else None)
     return dict(hz=hz, gestures=gestures, aggregate=aggregate, diagnostics=dict(diag),

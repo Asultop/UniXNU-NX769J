@@ -108,7 +108,7 @@
      void distrustWriteCombined() {distrust_write_combined_=true;}
 --- a/NativeAdrenoVm.cpp
 +++ b/NativeAdrenoVm.cpp
-@@ -499,6 +499,55 @@
+@@ -499,6 +499,63 @@
      __atomic_fetch_add(&nx769j_gpu_access_stats[4+phase],owned>>10,__ATOMIC_RELAXED);
      __atomic_fetch_add(&nx769j_gpu_access_stats[6+phase],visited+plan.count,__ATOMIC_RELAXED);
      __atomic_fetch_add(&nx769j_gpu_access_stats[8+phase],high_,__ATOMIC_RELAXED);
@@ -123,12 +123,16 @@
 +    if(!attached_ || poisoned_ || !plan.complete || plan.owned ||
 +       plan.render.count>nx769j_access::RenderMax || plan.count>nx769j_access::Max)
 +        return kIOReturnNotReady;
-+    uint64_t imports=0,owned=0;
++    uint64_t imports=0,owned=0,resident=0;
 +    for(unsigned i=0;i<plan.render.count;++i) {
 +        const Mapping *m=find(plan.render.handles[i]);
 +        if(!m || !m->jobs || !m->memory || m->memory->imported())
 +            return fail(ArmSmmu4KStateMismatch);
 +        if(m->deviceOnly || coherentMapping(*m))continue;
++        if(nx769j_coherence::renderResident(*m,native_adreno_io_coherent)) {
++            resident+=m->memory->bytes();
++            continue;
++        }
 +        if(completion && (!(m->permissions&ArmSmmu4KWrite) ||
 +           !m->memory->system() || m->memory->writeCombined()))continue;
 +        if(m->memory->publishForDevice(0,m->memory->bytes(),true,
@@ -156,11 +160,15 @@
 +    __atomic_fetch_add(&nx769j_gpu_access_stats[4+phase],owned>>10,__ATOMIC_RELAXED);
 +    __atomic_fetch_add(&nx769j_gpu_access_stats[6+phase],plan.render.count+plan.count,__ATOMIC_RELAXED);
 +    __atomic_fetch_add(&nx769j_gpu_access_stats[8+phase],high_,__ATOMIC_RELAXED);
-+    static uint64_t seen[2],total[2];
++    if(resident)__builtin_arm_dsb(0xf);
++    static uint64_t seen[2],total[2],wbTotal[2];
++    const uint64_t wb=__atomic_add_fetch(&wbTotal[phase],resident>>10,__ATOMIC_RELAXED);
 +    const uint64_t kib=__atomic_add_fetch(&total[phase],owned>>10,__ATOMIC_RELAXED);
 +    const uint64_t n=__atomic_add_fetch(&seen[phase],1,__ATOMIC_RELAXED);
 +    if(n<=2 || !(n%64))IOLog("NX769J RENDER phase=%u n=%llu roots=%u owned_kib=%llu\n",
 +        phase,(unsigned long long)n,plan.render.count,(unsigned long long)kib);
++    if(n<=2 || !(n%64))IOLog("NX769J WB phase=%u n=%llu resident_kib=%llu\n",
++        phase,(unsigned long long)n,(unsigned long long)wb);
      return kIOReturnSuccess;
  }
  // Both phases use the identical handle snapshot retained by NativeAdrenoSubmit.

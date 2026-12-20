@@ -24,6 +24,13 @@ def swipe(t):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_first_response_tracks_same_latch_and_excludes_precontact_swaps(self):
+        data = swipe(100000) + latch(1, 1, 108000, 99000) + latch(2, 2, 124000, 115000)
+        data += latch(3, 3, 141000, 132000) + swipe(200000) + latch(4, 10, 253000, 231000)
+        rows = analyze(data, 60)["movement"]["first_response"]
+        self.assertEqual(rows, [dict(id=8, start_us=100000, latch=2,
+                                     down_to_swap_us=15000, swap_to_latch_us=9000)])
+
     def test_start_phase_is_never_trimmed(self):
         data = point(1, 100000)
         for i in range(1,23):

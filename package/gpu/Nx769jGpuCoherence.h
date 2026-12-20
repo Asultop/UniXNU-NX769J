@@ -33,4 +33,20 @@ bool skip(const Mapping &m, unsigned passed) {
     return m.writeback == 1 && m.shareability == 3 &&
            eligible(m.memory, m.permissions, passed);
 }
+
+// R76 experiment. Only large compositor-owned allocations may request the
+// same WB inner-shareable mapping as the bidirectional CP control pages.
+// Keep the initial publish, unmap, imports and non-render paths unchanged.
+template<class Memory>
+bool renderCandidate(const Memory *memory, unsigned permissions, unsigned passed) {
+    return passed == 1 && permissions == 3 && memory && memory->system() &&
+           !memory->imported() && !memory->writeCombined() && !memory->ownerUncached() &&
+           !memory->leasedPa() && memory->bytes() >= (1u << 20);
+}
+
+template<class Mapping>
+bool renderResident(const Mapping &m, unsigned passed) {
+    return m.writeback == 1 && m.shareability == 3 &&
+           renderCandidate(m.memory, m.permissions, passed);
+}
 }

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+from statistics import median
 import sys
 import time
 
@@ -266,7 +267,16 @@ def summarize_pairs(paths):
                             if total else None)
         elapsed = sum(r["movement"]["observed_us"] for r in runs)
         beats = sum(r["movement"]["beats"] for r in runs)
+        first = [item for run in runs for item in run["movement"]["first_response"]]
+        def latency(*keys):
+            values = [sum(row[key] for key in keys) for row in first]
+            return median(values) / 1000 if values else None
+        response = dict(contacts=sum(len(r["duration_ms"]) for r in runs), matched=len(first),
+                        down_to_swap_p50_ms=latency("down_to_swap_us"),
+                        swap_to_latch_p50_ms=latency("swap_to_latch_us"),
+                        down_to_latch_p50_ms=latency("down_to_swap_us", "swap_to_latch_us"))
         result[str(speed)] = dict(runs=runs, intervals=n, seconds=round(seconds,6),
+                                  response=response,
                                   missed=beats-n, wall_fps=round(n*1e6/elapsed,3) if elapsed else None,
                                   conversion_mean=mean, fps=round(n/seconds,3) if seconds else None)
     return dict(speeds=result, excluded=skipped, gap_ms=gap)

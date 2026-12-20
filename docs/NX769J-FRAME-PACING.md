@@ -93,6 +93,27 @@ estimate and the observed microsecond intervals. Keep the first 100 ms
 inside the result. A peak, a short steady segment or the panel rate
 alone cannot establish 60 FPS. Confirm the foreground scene independently.
 
+Read `movement.first_response` per contact. The two intervals use the
+same first confirmed latch whose swap started during contact. A late
+latch of a pre-contact swap cannot serve as a first response. Compare
+down-to-swap and swap-to-latch separately. Report missing contacts and
+keep individual timestamps. The sum of group medians need not equal the
+median of the total.
+
+## Compare with the R75 visual control
+
+* R75 boot_a SHA-256 is
+  `368928e8498415e393ca4c1bb4f8db1e9f58e9513d7b3bf71790caadeec0bea3`.
+  The user confirmed clean stationary and moving images. The 360 and
+  400 ms baseline groups delivered 38.116 and 39.824 FPS respectively.
+* Check this boot's CP read and write controls before interpreting WB
+  counters. Compare RENDER and WB counters at the same phase and job
+  number. WB counts bytes of qualifying mappings per job. These counts
+  can repeat a backing store and do not measure physical memory usage.
+  Zero WB is a valid fallback. CP copies alone cannot validate rendering.
+* Preserve both the visual and timing evidence. If pictures regress,
+  return to the control before trying another cache policy.
+
 Store the release manifest, image, comparison JSON, timing JSON, screen
 evidence and raw logs outside Git. Commit board changes with porting
 evidence and run the porting checks against the parent and origin/main.
