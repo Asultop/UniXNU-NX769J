@@ -25,8 +25,8 @@ EXTRA_TESTS = (
     'test_nx769j_dpu_smmu.py',
     'test_nx769j_legacy_direct.py',
     'test_nx769j_bgra_env.py',
-    'test_nx769j_metal2vulkan.py',
-    'test_nx769j_turnip.py',
+    'test_nx769j_nativemetal.py',
+    'test_nx769j_native_image.py',
     'test_nx769j_edl_session.py',
     'test_nx769j_panel_modes.py',
     'test_nx769j_panel_refresh.py',
@@ -79,8 +79,8 @@ DOMAIN_TESTS = {
         'test_nx769j_gpu_layout.py',
         'test_nx769j_gpu_observer.py',
         'test_nx769j_gpu_runtime.py',
-        'test_nx769j_metal2vulkan.py',
-        'test_nx769j_turnip.py',
+        'test_nx769j_nativemetal.py',
+        'test_nx769j_native_image.py',
     ),
     'display': (
         'test_capture_nx769j_screen.py',
@@ -185,7 +185,7 @@ def validate() -> None:
     assert 'test_nx769j_power_menu.py' not in names
     assert 'test_power_on_image.py' not in names
     assert 'test_nx769j_render_worker.py' in names
-    assert {'test_nx769j_metal2vulkan.py', 'test_nx769j_turnip.py', 'test_nx769j_edl_session.py'} <= set(names)
+    assert {'test_nx769j_nativemetal.py', 'test_nx769j_native_image.py', 'test_nx769j_edl_session.py'} <= set(names)
     menu = ROOT / 'firmware/menu'
     for required in ('README.md', 'bootstrap.toml', 'power-on.toml', 'recovery.toml',
                      'ram-probe.toml', 'ram-progress.toml', 'ram-cdc.toml', 'lockscreen.toml'):

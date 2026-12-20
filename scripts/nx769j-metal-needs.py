@@ -61,7 +61,7 @@ def report(path, root):
 def selftest():
     sample = chr(10).join([
         'use crate::library::Library;',
-        'use metal2vulkan::metal::{PixelFormat, TextureType};',
+        'use sample_backend::metal::{PixelFormat, TextureType};',
         'use std::sync::Arc;',
         '',
         'fn make() -> Library { Library::new() }',
@@ -73,7 +73,7 @@ def selftest():
     counts = usage(sample, ['Library'])
     assert counts['Library'] == 2, counts
     assert resolve('std', '.') == 'stdlib'
-    assert resolve('metal2vulkan', '.') == 'absent'
+    assert resolve('sample_backend', '.') == 'absent'
     print('selftest ok')
 
 

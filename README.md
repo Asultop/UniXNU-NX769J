@@ -31,13 +31,11 @@ menu behavior and remaining device checks.
 
 ## NativeMetal V2 on 24A446
 
-This branch builds [NativeMetal V2](docs/NATIVEMETAL-IOS27.md) for Adreno
-750. The offline Metal conversion shader writes BGRA to a staging buffer
-and the paired DPU path rotates three splash pages. The previous
-[Metal2Vulkan implementation](docs/NX769J-M2V.md) remains the comparison
-image at the local R54 tag. Use the `nativemetal` profile to test the
-renderer and check the R60 artifacts. SDK coverage and runtime support
-remain incomplete.
+The NX769J builds [NativeMetal V2](docs/NATIVEMETAL-IOS27.md) for Adreno
+750. The GPU converts RGhA into leased BGRA pages for the two display pipes.
+Use the `nativemetal` profile to verify the signed R82 artifacts. See the
+[120 Hz test procedure](docs/NX769J-FRAME-PACING.md) for the measured
+refresh switch and recovery path.
 
 ## iOS 27.0.1 kernel diagnostics
 

@@ -156,7 +156,7 @@ def recorded(name, tree):
 def selftest():
     sample = (
         'static id clientDevice(unsigned port) {\n'
-        '    setenv("M2V_BLOCK_MB", big ? "16" : "8", 0);\n'
+        '    setenv("EXAMPLE_BLOCK_MB", big ? "16" : "8", 0);\n'
         '    if (isRenderServer) {\n'
         '        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);\n'
         '    }\n'
@@ -166,10 +166,10 @@ def selftest():
         '}\n')
     rows = contract(sample)
     scopes = {name: scope for name, _, scope in rows}
-    assert scopes['M2V_BLOCK_MB'] == 'every client', scopes
+    assert scopes['EXAMPLE_BLOCK_MB'] == 'every client', scopes
     assert scopes['CA_DISABLE_FRAMEBUFFER_COMPRESSION'] == 'render server', scopes
     assert scopes['NB_MIN_COMMIT_MS'] == 'Poster', scopes
-    twice = sample + sample.replace('M2V_BLOCK_MB', 'M2V_BLOCK_MB')
+    twice = sample + sample.replace('EXAMPLE_BLOCK_MB', 'EXAMPLE_BLOCK_MB')
     names = [name for name, _, _ in contract(twice)]
     assert len(names) == len(set((n, s) for n, _, s in contract(twice))), names
     assert body('nothing here') == ''

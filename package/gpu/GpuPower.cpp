@@ -15,7 +15,7 @@
 //   8  + HFI GX_BW_PERF_VOTE at the lowest OPP and OOB GPU_SET, which makes the GMU power GX; then RBBM_STATUS
 //   9  + GpuCommand.cpp: the GPU's SMMU context, SQE, hw_init, ring, CP_INIT and one CP_MEM_WRITE with its fence
 //  10  + GpuCommand.cpp: the zap shader through TrustZone and CP_SET_SECURE_MODE 0 (nx769j-gpu-zap=0 skips it)
-//  11  + GpuPublish.cpp: the NativeAdrenoPublish user-client service and the IOAcceleratorES accelerator for Metal/Turnip
+//  11  + GpuPublish.cpp: the NativeAdrenoPublish user-client service and the IOAcceleratorES accelerator for NativeMetal
 //
 // It runs in a thread a few seconds after bsd_init. The lines are printed as they happen and again by the heartbeat
 // (nx769j_gpu_report), so a photo shows the last stage reached.

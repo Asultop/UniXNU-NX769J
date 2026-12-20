@@ -27,7 +27,7 @@ namespace nx769j_gpu {
 // After commandStart: the ring CP_INIT ran on and the clock its fences are waited with (GpuPublish.cpp hands them on).
 NativeAdrenoRing *commandRing();
 NativeAdrenoRingClock commandClock();
-// Mode 11: the user-client service (NativeAdrenoPublish) and the accelerator Metal and Turnip look up (IOAcceleratorES).
+// Mode 11: the user-client service (NativeAdrenoPublish) and the accelerator NativeMetal uses (IOAcceleratorES).
 bool publish();
 void publishReport();   // heartbeat line: connections opened and closed
 void execReport();      // heartbeat line: live RBBM_STATUS, CP rptr/wptr, CP_HW_FAULT and SMMU FSR

@@ -92,9 +92,11 @@ def judge(header, files, *, require_compositor=False):
                  fields.get('clients', '').split(',') == listed,
                  '%r vs %r' % (fields.get('clients'), ','.join(listed))))
     composer = 'present' if {'backboardd', 'SpringBoard'} <= set(listed) else 'missing'
-    m2v = fields.get('backend') == 'AdrenoMetal+metal2vulkan+Turnip'
     native = fields.get('backend') == 'NativeMetalV2'
-    if m2v or native:
+    if 'backend' in fields and not native:
+        rows.append(('NativeMetal V2 backend', False, fields['backend']))
+        return rows
+    if native:
         rows.append(('Metal client policy',
                      'vktest' in listed and '*' not in listed and len(set(listed)) == len(listed)
                      and len(clients) <= 1024 and fields.get('compositor', composer) == composer,
@@ -109,7 +111,7 @@ def judge(header, files, *, require_compositor=False):
         info = plistlib.loads(by_name.get('addons/NativeAdrenoMetal.bundle/Info.plist', b''))
     except plistlib.InvalidFileException:
         info = {}
-    if m2v or native:
+    if native:
         plugin = by_name.get('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', b'')
         program = by_name.get('bin/vktest', b'')
         rows.append(('AdrenoMetal identity and factory',
@@ -118,22 +120,13 @@ def judge(header, files, *, require_compositor=False):
                      and isinstance(info, dict) and info.get('CFBundleExecutable') == 'NativeAdrenoMetal'
                      and info.get('MetalPluginClassName') == info.get('NSPrincipalClass') == 'NativeAdrenoMetalDevice',
                      f"ABI {fields.get('abi')}, bundle {fields.get('bundle')}"))
-        if native:
-            rows.append(('NativeMetal V2 transport and PM4 in the plugin',
-                         all(marker in plugin for marker in (b'_IOServiceOpen', b'_IOConnectCallStructMethod',
-                             b'_nm_pm4_a740_emit_batch_inprocess_borrowed', b'NativeAdrenoMetal.clients'))
-                         and not any(name.endswith('libvulkan_freedreno.dylib') for name in names)
-                         and not any(token in plugin for token in (b'libvulkan_freedreno', b'nx769j-m2v:',
-                                                                    b'_vkGetInstanceProcAddr', b'libvulkan.')),
-                         'IOKit, PM4 and client list'))
-        else:
-            turnip = by_name.get('addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib', b'')
-            rows.append(('AdrenoMetal loads Turnip through NativeAdreno ABI 2',
-                         all(marker in plugin for marker in (b'nx769j-m2v:', b'libvulkan_freedreno.dylib',
-                                                            b'NativeAdrenoMetal.clients'))
-                         and all(marker in turnip for marker in (b'_IOServiceOpen', b'_vkGetInstanceProcAddr',
-                                                                 b'IOAcceleratorES')),
-                         'frontend, client list, Vulkan loader and IOKit service'))
+        rows.append(('NativeMetal V2 transport and PM4 in the plugin',
+                     all(marker in plugin for marker in (b'_IOServiceOpen', b'_IOConnectCallStructMethod',
+                         b'_nm_pm4_a740_emit_batch_inprocess_borrowed', b'NativeAdrenoMetal.clients'))
+                     and not any(name.endswith('libvulkan_freedreno.dylib') for name in names)
+                     and not any(token in plugin for token in (b'libvulkan_freedreno', b'nx769j-m2v:',
+                                                                b'_vkGetInstanceProcAddr', b'libvulkan.')),
+                     'IOKit, PM4 and client list'))
         rows.append(('AdrenoMetal validation probe',
                      fields.get('probe') == 'nm-gpubench' and all(marker in program for marker in (
                          b'nm-gpubench', b'MTLCreateSystemDefaultDevice', b'result=%s pixels=256 wrong=%u',
@@ -159,9 +152,12 @@ def judge(header, files, *, require_compositor=False):
 def packer_writes_manifest(path):
     """A source-level stand-in for running the packer, tied to the call that emits the entry."""
     text = Path(path).read_text(encoding='utf-8', errors='replace')
-    # Assembled from parts so this function does not match its own source.
-    emits = ('inline(' + "'addons/NativeAdrenoMetal.manifest'") in text
-    counted = ('count = len(files) + ' + '2') in text
+    start = text.find('\ndef native_metal_v2_files(')
+    if start < 0:
+        return False
+    text = text[start+1:].split('\ndef ', 1)[0]
+    emits = "('addons/NativeAdrenoMetal.manifest'," in text
+    counted = 'return body, len(entries), [plugin, probe]' in text
     return emits and counted
 
 
@@ -232,6 +228,7 @@ def selftest():
     except ValueError:
         pass
     assert not packer_writes_manifest(Path(__file__))
+    assert packer_writes_manifest(PACKER)
     print('selftest ok')
 
 

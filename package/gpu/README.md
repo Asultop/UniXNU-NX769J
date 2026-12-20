@@ -1,7 +1,9 @@
 # GPU
 
-The [24A446 AdrenoMetal record](../../docs/NX769J-M2V.md) describes the current
-build and handset results. The sections below preserve earlier bring-up modes.
+The current 24A446 renderer is [NativeMetal V2](../../docs/NATIVEMETAL-IOS27.md).
+Follow the [R82 procedure](../../docs/NX769J-FRAME-PACING.md) for the paired
+120 Hz test. The sections below preserve earlier hardware experiments.
+Legacy build commands apply only to their historical revisions.
 
 With `nx769j-gpu-diag=1`, job counters read process names through a 64-byte
 buffer. Exact names remain separate, poster-family processes aggregate as

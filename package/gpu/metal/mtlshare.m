@@ -127,8 +127,7 @@ static void sampleWork(id<MTLDevice> device, const char *stage)
 static BOOL readFrames(IOSurfaceRef surface)
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (!device || strcmp(object_getClassName(device), "NativeBridgeMetalDevice") ||
-        ![device.name isEqualToString:@"Turnip Adreno (TM) 750 (raytracing disabled)"]) {
+    if (!device || strcmp(object_getClassName(device), "NMV2MetalDevice")) {
         LOG("FAIL device\n");
         return NO;
     }

@@ -62,22 +62,24 @@ files = [
   "patches/xnu-12377/nx769j-exec-inject.patch",
   "patches/xnu-12377/nx769j-exec-inject-default.patch",
   "scripts/patch-nx769j-charger-watchdog.py",
-  "patches/m2v-frontend/Cargo.toml",
-  "patches/m2v-frontend/Cargo.lock",
-  "patches/m2v-frontend/nx769j-plugin.patch",
-  "patches/m2v-frontend/nx769j-gpu35.patch",
-  "patches/m2v-frontend/nx769j-layouts.patch",
-  "patches/m2v-frontend/gpu35.py",
+  "scripts/data/nx769j-nativemetal.json",
+  "patches/nativemetal/ios27/series",
+  "patches/nativemetal/ios27/main-24d15979/0001-nx769j-probe.patch",
+  "patches/nativemetal/ios27/main-24d15979/0002-nx769j-store.patch",
+  "patches/nativemetal/ios27/main-24d15979/0003-nx769j-cache.patch",
+  "patches/nativemetal/ios27/main-24d15979/0004-nx769j-submit.patch",
+  "patches/nativemetal/ios27/main-24d15979/0005-nx769j-scanout.patch",
+  "patches/nativemetal/ios27/main-24d15979/0006-nx769j-frontend.patch",
   "patches/xnu-12377/nx769j-bgra-env.patch",
   "package/display/Nx769jScanout.inc",
   "package/display/Nx769jHalfCopy.h",
   "package/display/LegacyDisplayProbe.cpp",
   "scripts/build-nx769j-sheng-ufs.py",
-  "scripts/build-nx769j-m2v-frontend.sh",
-  "scripts/build-nx769j-turnip-ios27.sh",
-  "scripts/build-nx769j-metal2vulkan.py",
-  "scripts/test_nx769j_metal2vulkan.py",
-  "scripts/test_nx769j_turnip.py",
+  "scripts/build-nx769j-nativemetal-ios27.py",
+  "scripts/build-nx769j-native-image.py",
+  "scripts/make-nx769j-gpu-addon.py",
+  "scripts/test_nx769j_nativemetal.py",
+  "scripts/test_nx769j_native_image.py",
   "scripts/nx769j_edl_session.py",
   "scripts/test_nx769j_edl_session.py",
   "scripts/build-power-on-image.py",
@@ -91,8 +93,8 @@ name = "ufs"
 command = ["python", "-m", "unittest", "scripts.test_nx769j_ufs", "-v"]
 
 [[profiles.host.tests]]
-name = "metal2vulkan"
-command = ["python", "-m", "unittest", "scripts.test_nx769j_metal2vulkan", "scripts.test_nx769j_turnip", "-v"]
+name = "native-metal"
+command = ["python", "-m", "unittest", "scripts.test_nx769j_nativemetal", "scripts.test_nx769j_native_image", "-v"]
 
 [[profiles.host.tests]]
 name = "edl-session"
@@ -192,58 +194,6 @@ bytes = 100663296
 sha256 = "55655f148c5fef078683486c930306cce73d5b881f7e74e6e925e4298c76ee44"
 role = "Android v4 boot image"
 depends_on = ["native-loader", "native-receipt"]
-
-[profiles.m2v]
-description = "Check the NX789J GPU35 port renderer built for NX769J Adreno 750 and iOS 27.0.1"
-release = "r47-m2v-artifacts"
-
-[[profiles.m2v.tests]]
-name = "metal2vulkan"
-command = ["python", "-m", "unittest", "scripts.test_nx769j_metal2vulkan", "scripts.test_nx769j_turnip", "-v"]
-env = { NX769J_TURNIP_DYLIB = "D:/Unixnu-build/m2v-exp/turnip/g23/compat/libvulkan_freedreno.dylib" }
-
-# Check the two inputs named by signed47/signed.json before packaging.
-[[profiles.m2v.artifacts]]
-name = "adrenometal"
-kind = "build"
-path = "D:/Unixnu-build/m2v-exp/frontend35/next/NativeAdrenoMetal"
-bytes = 12661576
-sha256 = "f2ab1e4422b1be0881c2b8b88a62426c908461f796d056d50e1a150a4d520396"
-role = "AdrenoMetal frontend linked with metal2vulkan"
-
-[[profiles.m2v.artifacts]]
-name = "turnip"
-kind = "build"
-path = "D:/Unixnu-build/m2v-exp/turnip/g23/compat/libvulkan_freedreno.dylib"
-bytes = 13897168
-sha256 = "6bcb5d8a781c733081d4e8997c7f21723fae3895b8e19e921df1537a0dd34ca1"
-role = "Turnip for the NX769J NativeAdreno ABI"
-
-[[profiles.m2v.artifacts]]
-name = "gpu-addon"
-kind = "package"
-path = "D:/Unixnu-build/m2v-exp/signed47/gpuaddon"
-bytes = 11159176
-sha256 = "d195e87bcf0acbc18bcaa7ecfdc08ddcd9ab9e5fad21ef622337703b2a07366a"
-role = "Signed GPU35 port renderer with the R40 system services and Wi-Fi firmware"
-
-[[profiles.m2v.artifacts]]
-name = "owner-trust"
-kind = "package"
-path = "D:/Unixnu-build/m2v-exp/signed47/owner-trust.bundle"
-bytes = 95036
-sha256 = "23441f524507190219d32580386dd894d7f21f3706975998e2cebd76726d7709"
-role = "Owner trust bundle for the GPU35 port plugin and Turnip library"
-depends_on = ["gpu-addon"]
-
-[[profiles.m2v.artifacts]]
-name = "signing-receipt"
-kind = "package"
-path = "D:/Unixnu-build/m2v-exp/signed47/signed.json"
-bytes = 691
-sha256 = "24e69cd9ae5c8181326db162b7e1301cc00d628acd082a5c69e2c9f4f9d0f143"
-role = "Renderer input hashes, signed bundle hashes and CDHashes"
-depends_on = ["gpu-addon", "owner-trust"]
 
 [profiles.r38]
 description = "Historical R38 build and hardware evidence"

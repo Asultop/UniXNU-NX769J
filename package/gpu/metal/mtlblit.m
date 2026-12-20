@@ -30,7 +30,7 @@ static int probe(void)
     }
     const char *name = object_getClassName(device);
     LOG("device %s class %s\n", device.name.UTF8String, name);
-    if (strcmp(name, "NativeBridgeMetalDevice")) {
+    if (strcmp(name, "NMV2MetalDevice")) {
         LOG("FAIL unexpected device\n");
         return 1;
     }

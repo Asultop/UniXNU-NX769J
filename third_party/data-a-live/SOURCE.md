@@ -1,5 +1,7 @@
 # data-a-live tools
 
+The retained Metal test fixtures support offline regression checks. The old renderer, build patches and Vulkan client are omitted. The following inventory describes their historical source revision.
+
 These files originate from [ShueiTsuki/data-a-live](https://github.com/ShueiTsuki/data-a-live) at commit
 d2c7089b0a2e6da2b1e7e843337b503ec032b2c5. That repository puts its tools under the MIT licence (`LICENSE` here, from its `LICENSES/MIT.txt`).
 

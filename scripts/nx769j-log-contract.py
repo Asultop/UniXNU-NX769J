@@ -19,7 +19,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ANALYSIS = ["nx769j-capture-report.py", "nx769j-milestone.py", "nx769j-spmi-scan.py"]
 PROBES = {
-    'VKTEST: ': 'third_party/data-a-live/vktest/vktest.c',
     'MTLBLIT: ': 'package/gpu/metal/mtlblit.m',
     'MTLQC: ': 'package/gpu/metal/mtlblit.m',
     'MTLAIR: ': 'package/gpu/metal/mtlair.m',
@@ -68,6 +67,9 @@ def patterns():
         if not path.exists():
             continue
         for match in PATTERN.finditer(path.read_text(errors="replace")):
+            # VK_CLEAR is retained only to replay historical standalone Vulkan logs.
+            if name == 'nx769j-capture-report.py' and match.group(1).startswith('part 3: pixels '):
+                continue
             found.append((name, match.group(1)))
     return found
 

@@ -3,14 +3,14 @@
 //
 //   1. UniXNU NativeAdrenoPublish: a NativeAdrenoGpuPublished service whose connections (AGXDeviceUserClient) each get a
 //      NativeAdrenoUserClient core with its own GPU address space on the one ring; it carries NativeAdrenoABI.h version 2,
-//      the ABI Turnip's Darwin backend and the Metal plugin are built against (scripts/build-nx769j-metal.sh).
+//      the ABI used by the NativeMetal V2 IOKit transport.
 //   2. The accelerator iOS 16's Metal discovery looks for: IOServiceMatching("IOAcceleratorES"), then MetalPluginName ->
 //      /System/Library/Extensions/<name>.bundle and MetalPluginClassName. Apple's IOGPUFamily (which owns IOAcceleratorES)
 //      is not in this kernelcache, so the class is defined here, empty, as ios-fuxi and data-a-live do on iOS 16. The
 //      subclass is named AGXAccelerator, the class name Apple's sandbox profiles accept, as UniXNU's and data-a-live's are.
-//      Its opens (type 0x4147, Turnip's default) are NativeAdrenoPublish's connections.
+//      Its opens (type 0x4147) are NativeAdrenoPublish's connections.
 //
-// Device facts for Turnip (NativeAdrenoAbiDeviceInfo): chip 0x43051401, GMEM 3 MiB at 16 MiB, UCHE trap base, UBWC 4.0 with
+// Device facts for NativeMetal (NativeAdrenoAbiDeviceInfo): chip 0x43051401, GMEM 3 MiB at 16 MiB, UCHE trap base, UBWC 4.0 with
 // highest bank bit 16, swizzle levels 2 and 3, eight-channel macrotiles (a6xx_calc_ubwc_config, a740 family, Linux v6.16).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>

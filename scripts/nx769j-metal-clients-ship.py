@@ -1,10 +1,4 @@
-"""Check the allow-list the addon packaging step will ship.
-
-The packaging script defaults to the two test programs and leaves the compositor out on purpose. For
-the port that is the wrong default: the boot looks healthy and every window is composed on the software
-renderer. This judge reads the default out of the packaging script, applies the plugin decision to it,
-and names the command that fixes it.
-"""
+"""Check the standalone NativeMetal packer client list. R82 preserves its own signed list."""
 import argparse
 import importlib.util
 import re
@@ -14,8 +8,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 ADDON = ROOT / 'scripts/make-nx769j-gpu-addon.py'
-DEFAULT = re.compile(r"clients = '([^']*)'")
-ENTRY = re.compile(r"'addons/([^']+)', 0o([0-7]+), \(clients\.replace")
+ENTRY = re.compile(r"'addons/(NativeAdrenoMetal\.clients)'")
 COMPOSITOR = ('backboardd', 'SpringBoard')
 
 
@@ -26,9 +19,8 @@ def load(name, path):
     return module
 
 
-def defaults(text):
-    match = DEFAULT.search(text)
-    return [part.strip() for part in match.group(1).split(',') if part.strip()] if match else []
+def defaults():
+    return load("addon", ADDON).native_metal_clients()
 
 
 def entry_name(text):
@@ -44,15 +36,14 @@ def gaps(names, device_for):
 def selftest():
     device_for = load('clients', HERE / 'nx769j-metal-clients.py').device_for
     text = ADDON.read_text(encoding='utf-8', errors='replace')
-    names = defaults(text)
-    assert names == ['vktest', 'mtltest'], names
+    names = defaults()
+    assert names == ['vktest'], names
     assert entry_name(text) == 'NativeAdrenoMetal.clients', entry_name(text)
     assert gaps(names, device_for) == ['backboardd', 'SpringBoard'], gaps(names, device_for)
     assert gaps(names + ['backboardd'], device_for) == ['SpringBoard']
     assert gaps(names + ['backboardd', 'SpringBoard'], device_for) == []
     # A list that already names everything must not be reported as a gap.
     assert gaps(['SpringBoard'], device_for) == ['backboardd']
-    assert DEFAULT.search('clients = "x"') is None, 'the default is read with single quotes only'
     print('selftest ok')
 
 
@@ -65,7 +56,7 @@ def main(argv):
         return 0
     device_for = load('clients', HERE / 'nx769j-metal-clients.py').device_for
     text = ADDON.read_text(encoding='utf-8', errors='replace')
-    names = defaults(text)
+    names = defaults()
     entry = entry_name(text)
     missing = gaps(names, device_for)
     print('addon entry:   addons/%s' % entry)
@@ -73,9 +64,7 @@ def main(argv):
     print('composer gap:  %s' % (', '.join(missing) if missing else 'none'))
     if missing:
         print('')
-        print('the packaging step ships a list that gives the compositor no device, and that failure',
-              'is silent: the system boots, every window is composed on the software renderer.')
-        print('fix: --clients %s' % ','.join(names + missing))
+        print('For a compositor build, pass --clients %s' % ','.join(names + missing))
     print('')
     print('%d of %d compositor processes reach the GPU with the shipped list.' % (
         len(COMPOSITOR) - len(missing), len(COMPOSITOR)))

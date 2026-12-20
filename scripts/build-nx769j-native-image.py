@@ -2,7 +2,9 @@
 """Install a signed NativeMetal V2 build in the verified R54 boot envelope."""
 from pathlib import Path
 import argparse
+import hashlib
 import json
+import lzma
 import os
 import plistlib
 import runpy
@@ -11,29 +13,87 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import zlib
 
 HERE = Path(__file__).resolve().parent
-# Reuse only the common archive reader, FAT layout and module parser.
-board = runpy.run_path(str(HERE / "build-nx769j-metal2vulkan.py"))
+inline = runpy.run_path(str(HERE / "make-nx769j-gpu-addon.py"))["inline"]
+modules = runpy.run_path(str(HERE / "build-nx769j-storage-addon.py"))["modules"]
 audit = runpy.run_path(str(HERE / "nx769j-metal-addon-manifest.py"))
-sha, check, entries = (board[k] for k in ("sha", "check", "entries"))
 R54 = "d535f9c9200e9421fd54bdd55c0c0adfc4221ee3b1a3489ad3d72498c2d50b6b"
 BASE_ADDON = "b9bcab2677536bb9cb5c370eb1f781739c1603a7de5b0dc457dfea7981de5b75"
 BASE_TRUST = "e823e7deb21df1bb248d12120b2b8871fe818cf4b24ff9f2bfc2e35e40fc4503"
 R54_KERNEL = "c431c1f49f5484bb22e41c0cfc5583c2ffaae2783bc63d5bc8a814ca9bc9eb72"
-BUNDLE = board["BUNDLE"]
-PLUGIN = board["PLUGIN"]
+PREFIX = "/EFI/UniXNU/Payloads/kernel.macho."
+BUNDLE = "addons/NativeAdrenoMetal.bundle/"
+PLUGIN = BUNDLE + "NativeAdrenoMetal"
+SEAL = BUNDLE + "_CodeSignature/CodeResources"
+MANIFEST = "addons/NativeAdrenoMetal.manifest"
+PUBLISH = "addons/NativeAdrenoMetal.publish"
+# The hash-pinned R54 envelope has one obsolete driver. Remove it before
+# packing and require a native-only result in the addon audit.
+R54_DRIVER = BUNDLE + "libvulkan_freedreno.dylib"
 INFO = BUNDLE + "Info.plist"
 PROBE = "bin/vktest"
 REPLACEMENTS = {PLUGIN: "NativeAdrenoMetal.bundle/NativeAdrenoMetal",
                 INFO: "NativeAdrenoMetal.bundle/Info.plist",
-                board["SEAL"]: "NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
+                SEAL: "NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
                 PROBE: "vktest"}
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def entries(blob):
+    check(24 <= len(blob) <= 64 << 20, "Invalid addon size")
+    tag, count, reserved, size = struct.unpack_from("<8sIIQ", blob)
+    check((tag, reserved, size) == (b"NGPUADD2", 0, len(blob)) and 0 < count <= 64,
+          "Invalid addon header")
+    files = {}
+    pos = 24
+    for _ in range(count):
+        check(pos + 24 <= len(blob), "Truncated record")
+        n, mode, raw, packed = struct.unpack_from("<IIQQ", blob, pos)
+        pos += 24
+        check(1 < n <= 160 and mode in (0o644, 0o755) and 0 < raw <= 64 << 20,
+              "Invalid record size or mode")
+        name = blob[pos:pos+n]
+        pos += (n + 7) & ~7
+        check(name.endswith(b"\0") and b"\0" not in name[:-1] and
+              0 < packed <= len(blob) - pos, "Invalid addon record")
+        path = name[:-1].decode("ascii")
+        check(path not in files and not path.startswith("/") and ".." not in path and
+              "\\" not in path, "Unexpected addon path")
+        stream = zlib.decompressobj()
+        data = stream.decompress(blob[pos:pos+packed], raw + 1)
+        check(stream.eof and not stream.unused_data and len(data) == raw, "Invalid addon stream")
+        pos += (packed + 7) & ~7
+        files[path] = (mode, data)
+    check(pos == len(blob), "Unexpected addon tail")
+    return files
+
+
+def paired_fd(directory, digest):
+    fd = (directory / "normal.fd").read_bytes()
+    loader = (directory / "DarwinBoot.efi").read_bytes()
+    encoded = (directory / "encoded.bin").read_bytes()
+    check(len(fd) == 3 << 20 and len(encoded) >= 13 and fd.find(encoded) == 69680,
+          "Firmware lacks the expected compressed volume")
+    volume = lzma.decompress(encoded, format=lzma.FORMAT_ALONE, memlimit=64 << 20)
+    check(volume.count(loader) == 1 and loader.startswith(b"MZ") and
+          "NX769J sparse kernel verified".encode("utf-16le") in loader and
+          loader.count(bytes.fromhex(digest)) == 1, "DarwinBoot does not pin this kernel")
+    return fd
 
 
 def replace_gpu_module(original, ids):
     check(sha(original) == BASE_TRUST, "Not the R54 trust bundle")
-    parts = board["modules"](original)
+    parts = modules(original)
     hashes = sorted(bytes.fromhex(h) for h in ids)
     check(len(parts) == 4 and len(parts[2]) == 96 and len(hashes) == 2 and
           hashes[0] != hashes[1] and all(len(h) == 20 for h in hashes), "Invalid renderer identity")
@@ -45,7 +105,7 @@ def replace_gpu_module(original, ids):
         offsets.append(cursor)
         cursor += len(part)
     result = struct.pack("<5I", 4, *offsets) + b"".join(parts)
-    check(board["modules"](result) == parts, "Trust module readback failed")
+    check(modules(result) == parts, "Trust module readback failed")
     return result
 
 
@@ -83,7 +143,7 @@ def sheng_plugin(core, build, files):
                        check=True, stdout=subprocess.DEVNULL)
         result = entries(path.read_bytes())
     expected = {name: value for name, value in files.items() if name != PROBE}
-    expected[board["PUBLISH"]] = (0o644, b"1\n")
+    expected[PUBLISH] = (0o644, b"1\n")
     check(result == expected, "Unexpected native plugin layout or signature")
     return result
 
@@ -91,17 +151,18 @@ def sheng_plugin(core, build, files):
 def replace_addon(original, files, plugin=None):
     check(sha(original) == BASE_ADDON and set(files) == set(REPLACEMENTS), "Wrong R54 or native inputs")
     members = entries(original)
-    del members[board["TURNIP"]]
+    del members[R54_DRIVER]
     if plugin is None:
         members.update(files)
-        members[board["PUBLISH"]] = (0o644, b"NativeMetalV2 iOS27\n")
+        members[PUBLISH] = (0o644, b"NativeMetalV2 iOS27\n")
     else:
         members.update(plugin)
         members[PROBE] = files[PROBE]
-    manifest = members[board["MANIFEST"]][1]
-    check(manifest.count(board["BACKEND"]) == 1, "Unexpected base renderer")
-    members[board["MANIFEST"]] = (0o644, manifest.replace(board["BACKEND"], b"NativeMetalV2"))
-    raw = b"".join(board["GPU"]["inline"](name, mode, data) for name, (mode, data) in members.items())
+    manifest = members[MANIFEST][1]
+    fields = manifest.splitlines(keepends=True)
+    backend, = [row for row in fields if row.startswith(b"backend ")]
+    members[MANIFEST] = (0o644, manifest.replace(backend, b"backend NativeMetalV2\n", 1))
+    raw = b"".join(inline(name, mode, data) for name, (mode, data) in members.items())
     addon = struct.pack("<8sIIQ", b"NGPUADD2", len(members), 0, 24+len(raw)) + raw
     check(entries(addon) == members, "Addon readback failed")
     failed = [key for key, ok, _ in audit["judge"](*audit["parse"](addon), require_compositor=True) if not ok]
@@ -157,7 +218,7 @@ def image(args):
               "Missing R54 display, network or watchdog components")
         kernel_digest = sha(binary)
     if args.watchdog_loader:
-        firmware = board["paired_fd"](args.watchdog_loader, kernel_digest)
+        firmware = paired_fd(args.watchdog_loader, kernel_digest)
         loader = (args.watchdog_loader / "DarwinBoot.efi").read_bytes()
         if b"stamp_kind=" in files[PLUGIN][1]:
             check(b"left360" in loader and b"right360" in loader, "Missing R71 gesture pair")
@@ -168,7 +229,7 @@ def image(args):
         offset = boot["FAT_OFFSET"]
         fat = work / "payload.fat"
         fat.write_bytes(bundle[offset:])
-        prefix = board["PREFIX"]
+        prefix = PREFIX
         with PyFatFS(str(fat), read_only=True) as fs:
             original = {p: sha(fs.readbytes(p)) for p in fs.walk.files()}
             addon = replace_addon(fs.readbytes(prefix+"gpuaddon"), files, plugin)
