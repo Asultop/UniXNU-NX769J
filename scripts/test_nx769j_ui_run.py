@@ -39,6 +39,24 @@ class Fake:
 
 
 class Runner(unittest.TestCase):
+    def test_hot_comparison_and_restore(self):
+        cap = ui.Capture(Fake(), io.BytesIO())
+        cap.drain = lambda seconds: None
+        calls = []
+        def update(name):
+            calls.append(name)
+            return dict(profile='touch' if name == 'status' else name, applied=len(calls), ready=True)
+        result = ui.compare_profiles(cap, update, 1, 60, False, 360, 1200)
+        self.assertEqual(calls, ['status', 'base', 'base', 'both', 'both', 'base', 'touch'])
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['profiles']['base'], result['profiles']['both'])
+        def stop(*args):
+            raise TimeoutError
+        cap.run = stop
+        with self.assertRaises(TimeoutError):
+            ui.compare_profiles(cap, update, 1, 60, False, 360, 1200)
+        self.assertEqual(calls[-1], 'touch')
+
     def test_two_speeds_keep_distinct_windows(self):
         for first in (360, 400):
             cap = ui.Capture(Fake(), io.BytesIO())

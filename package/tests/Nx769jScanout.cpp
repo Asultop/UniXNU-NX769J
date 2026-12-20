@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 static uint32_t tracing;
+static unsigned profile;
+static unsigned nx769j_hot_profile() { return profile; }
 static char timeline[240];
 static uint32_t nx769j_ui_trace_active() { return tracing; }
 static void nx769j_check_pixels(unsigned,const volatile uint32_t *,bool) {}
@@ -313,6 +315,11 @@ int main() {
         assert(pace.nxPaceDelay(1000+6200,120)==333);
         assert(pace.nxPaceDelay(1000+6600,120)==100);
         assert(pace.nxPaceDelay(1000+8340,120)==100);
+        profile=2;
+        assert(pace.nxPaceDelay(1000+6200,120)==285);
+        assert(pace.nxPaceDelay(1000+6600,120)==60);
+        assert(pace.nxPaceDelay(1000+15100,60)==100);
+        profile=0;
         assert(!pace.nxPaceDelay(1001,90) && !pace.nxPaceDelay(1001,0));
         assert(pace.nxPaceDelay(999,60)==200);
         pace.nxSubmitFrame=101;

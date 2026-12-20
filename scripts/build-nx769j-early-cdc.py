@@ -25,7 +25,7 @@ def build(out, llvm=None):
             subprocess.run([tool('clang'), '--target=aarch64-none-elf', '-Os', '-ffreestanding',
                             '-fno-builtin', '-mgeneral-regs-only', '-mstrict-align', '-fpie',
                             '-ffunction-sections', '-fdata-sections', '-fvisibility=hidden',
-                            '-fno-stack-protector', '-Wall', '-Werror', '-I', USB,
+                            '-fno-stack-protector', '-Wall', '-Werror', '-DNX769J_DUAL_CDC=1', '-I', USB,
                             '-c', source, '-o', obj], check=True)
             objs.append(obj)
         elf = Path(tmp) / 'monitor.elf'

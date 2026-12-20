@@ -48,6 +48,13 @@ struct dwc3_platform {
 };
 
 struct dwc3;
+#ifdef NX769J_DUAL_CDC
+/* One short request/reply at a time, independent of console DTR and RX.
+ * The observer owns both calls. Session changes invalidate partial messages. */
+uint32_t dwc3_hot_session(const struct dwc3 *d);
+size_t dwc3_hot_read(struct dwc3 *d, void *dst, size_t bytes);
+int dwc3_hot_reply(struct dwc3 *d, const void *src, size_t bytes);
+#endif
 size_t dwc3_context_bytes(void);
 /* Platform must have already established device role, PHY/clocks, power and
  * SMMU mapping. This resets only the DWC device side; it never initializes PHY.

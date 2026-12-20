@@ -453,6 +453,7 @@ bool gpuOn()
 
 // The startup worker remains the only HFI command producer. Never send a
 // power vote from inside the display work loop or the GPU submission lock.
+static unsigned gPerformanceOwner;
 void displayVotes()
 {
     using Policy = nx769j_gpu::DisplayVote;
@@ -478,6 +479,8 @@ void displayVotes()
         uint64_t age=UINT64_MAX,touchAge=UINT64_MAX;
         if(since && now>=since)absolutetime_to_nanoseconds(now-since,&age);
         if(lastTouch && now>=lastTouch)absolutetime_to_nanoseconds(now-lastTouch,&touchAge);
+        unsigned free=0;
+        if(!__atomic_compare_exchange_n(&gPerformanceOwner,&free,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))continue;
         const bool ok=policy.update(age,nx769j_gpu_render_cool(),[&](unsigned level) {
             unsigned bw=0;
             const unsigned perf=ShengGmuPerfVote(level,&bw);
@@ -492,6 +495,7 @@ void displayVotes()
                        changes,perf,unsigned(gStartup.gpu[perf].hz/1000000),bw,rc,error);
             return !rc && !error;
         },touchAge);
+        __atomic_store_n(&gPerformanceOwner,0u,__ATOMIC_RELEASE);
         if(!ok) {
             printf("NX769J GPU display vote stopped level=%u\n",policy.current);
             return;
@@ -550,6 +554,19 @@ void gpuHeartbeat(void *, wait_result_t)
 
 // Accessors for GpuCommand.cpp, valid after a successful cold start (stage 7).
 namespace nx769j_gpu {
+bool beginRecovery()
+{
+    if (gMode != 11 || !gVerified || gVoteInputs.enable_ifpc || gVoteInputs.enable_acd ||
+        gStartup.enable_ifpc || gStartup.acd_count) return false;
+    for (unsigned i=0; i<100; ++i) {
+        unsigned free=0;
+        if (__atomic_compare_exchange_n(&gPerformanceOwner,&free,2u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+            return true;
+        IODelay(10);
+    }
+    return false;
+}
+void endRecovery() { __atomic_store_n(&gPerformanceOwner,0u,__ATOMIC_RELEASE); }
 void report(const char *text) { line("%s", text); }
 void markVerified() { gVerified = gCount ? gCount : 1; }
 void progress(unsigned s) { stage(s); }

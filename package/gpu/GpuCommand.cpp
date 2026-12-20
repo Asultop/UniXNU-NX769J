@@ -33,6 +33,11 @@ extern const uint64_t native_adreno_zap_image_size;
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoA740HwInit.h"
 #include "GpuBridge.h"
+#include "Nx769jGpuRecovery.h"
+
+#if defined(NX769J_HOT_RECOVERY)
+extern "C" void native_adreno_set_restart(IOReturn (*)(void *,NativeAdrenoRing *,uint32_t), void *);
+#endif
 
 namespace nx769j_gpu {
 namespace {
@@ -440,6 +445,62 @@ bool zapAndSecure()
 	    (unsigned long long)(hi - lo), (long long)auth.a0, (unsigned long long)auth.a1, secure);
 	return loaded && secure == 0;
 }
+#if defined(NX769J_HOT_RECOVERY)
+// Same non-fenced restart sequence as Sheng, with our A750 clock setup,
+// power-up list and existing authenticated firmware. No new PAS request.
+struct RestartIo {
+	uint32_t completed;
+	int read(uint32_t reg, uint32_t *value) { return gmuRead(reg, value); }
+	void delay() { IODelay(1); }
+	bool halt() {
+		return !gpuWrite32(nullptr, A740_CP_SQE_CNTL, 3) && !gRing.busHalt(true, 1000000);
+	}
+	bool reset() {
+		if (gpuWrite32(nullptr, A740_RBBM_SW_RESET_CMD, 1)) return false;
+		(void)gpuRead(A740_RBBM_SW_RESET_CMD);
+		IODelay(101);
+		if (gpuWrite32(nullptr, A740_RBBM_SW_RESET_CMD, 0)) return false;
+		(void)gpuRead(A740_RBBM_SW_RESET_CMD);
+		IODelay(1);
+		return true;
+	}
+	bool configure() { return hwInit(); }
+	bool restartRing() {
+		if (gRing.restart(completed)) return false;
+		wr64(A740_CP_BV_RB_RPTR_ADDR, gBuffers[2].iova + 8);
+		return !gpuWrite32(nullptr, A740_CP_SQE_CNTL, 1);
+	}
+	bool idle() {
+		const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+		return !gRing.idle(&clock, 200000);
+	}
+	bool startCp() {
+		const NativeAdrenoRingIo rio{nullptr, gpuWrite32, gpuRead32, ringBarrier, nullptr, nubFenceStatus};
+		const NativeAdrenoCpInitConfig config{gBuffers[0].iova, gBuffers[3].iova, 1};
+		NativeAdrenoCpInit init;
+		uint32_t fence = 0;
+		return !init.run(&rio, &gRing, &config, &fence, false) && idle();
+	}
+	bool restoreMode() {
+		uint32_t words[2] = {};
+		return AdrenoPM4Type7(0x66, 1, &words[0]) == AdrenoPM4Success &&
+		       !gRing.submitUnfenced(words, 2) && idle();
+	}
+};
+
+IOReturn restartGpu(void *, NativeAdrenoRing *ring, uint32_t completed)
+{
+	if (ring != &gRing || !completed || !beginRecovery()) {
+		printf("NX769J GPU recovery refused fence=%u\n", completed);
+		return kIOReturnNotReady;
+	}
+	RestartIo io{completed};
+	const unsigned failed = restartSteps(io);
+	endRecovery();
+	printf("NX769J GPU recovery fence=%u failed_step=%u\n", completed, failed);
+	return failed ? kIOReturnIOError : kIOReturnSuccess;
+}
+#endif
 } // namespace
 
 // Live GPU execution state, printed by the heartbeat once clients can submit (mode 11). The ring, CP read/write pointers and
@@ -620,6 +681,13 @@ commandStart(bool zap)
 		return ok;
 	}
 	progress(0xa0);
-	return zapAndSecure();
+	const bool okZap = zapAndSecure();
+#if defined(NX769J_HOT_RECOVERY)
+	if (okZap) {
+		native_adreno_set_restart(restartGpu, nullptr);
+		say("GPU recovery armed for A750");
+	}
+#endif
+	return okZap;
 }
 } // namespace nx769j_gpu

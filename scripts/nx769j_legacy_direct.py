@@ -83,6 +83,7 @@ extern "C" bool nx769j_measured_fixed_refresh(void);
 extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" uint64_t nx769j_last_touch_abs(void);
 extern "C" uint32_t nx769j_ui_trace_active(void);
+extern "C" unsigned nx769j_hot_profile(void);
 extern "C" unsigned nx769j_display_consume(void *);
 extern "C" void nx769j_check_pixels(unsigned,const volatile uint32_t *,bool);
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void);
@@ -237,7 +238,9 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             ++nxWakeArms;
             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],known?fenceTarget:0,useSurf);
             const bool interactive=directOn && nxSplash && !fenceSlow && ns<30000000ull;
-            fenceTimer->setTimeoutUS(interactive?(known?150:175):(known?400:200));""", "bound the software wake fallback")
+            if(interactive && vsyncHz==120 && (nx769j_hot_profile()&2u))
+                fenceTimer->setTimeoutUS(known?80:100);
+            else fenceTimer->setTimeoutUS(interactive?(known?150:175):(known?400:200));""", "bound the software wake fallback")
     # Owner counts require nx769j-gpu-diag=1. The pinned Adreno740 provider
     # reports state 0 before publication, 1 for busy, 2 for a valid snapshot
     # and 3 for a failed query. The CPU-only board stub also reports 0.

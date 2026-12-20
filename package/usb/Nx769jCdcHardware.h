@@ -264,10 +264,17 @@ static int start_controller(void)
      * an ELF dynamic relocation in the physical monitor. */
     struct dwc3_identity id;
     id.vid = 0x1209;
+#ifdef NX769J_DUAL_CDC
+    id.pid = 0x316e;
+    id.manufacturer = "UniXNU";
+    id.product = "NX769J Console and Hot";
+    id.serial = "NX769J24A446";
+#else
     id.pid = 0x316d;
     id.manufacturer = "UniXNU";
     id.product = "NX769J XNU console";
     id.serial = "NX769J-" NX769J_CDC_BUILD;
+#endif
     struct dwc3_platform platform;
     platform.cookie = NULL;
     platform.read32 = read_core;

@@ -13,7 +13,7 @@ from serial.tools import list_ports
 from nx769j_cdc_boot import BOOT_LEASE, EARLY_MARKER, ObserverText
 from nx769j_cdc_panic import PanicDetector
 from nx769j_cdc_watchdog import HostWatchdog
-from nx769j_console_port import BUILDS, CDC, EdlHandshake, console_build, is_console
+from nx769j_console_port import BUILDS, CDC, EdlHandshake, console_build, is_console, dual_interface, paired_ports
 
 EDL = (0x05C6, 0x9008)
 RETURN_BUDGET = 25  # Capture reserve for the lease, independent of EDL observation.
@@ -27,7 +27,7 @@ def report(message):
 
 
 def usb_ports():
-    return [p for p in list_ports.comports() if p.vid is not None and p.pid is not None]
+    return [p for p in paired_ports(list_ports.comports()) if p.vid is not None and p.pid is not None]
 
 
 def usb_path(port):
@@ -54,7 +54,7 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
     new_cdc = None
     while time.monotonic() < deadline:
         try:
-            plugs = [p for p in usb_ports() if usb_path(p) == cable]
+            plugs = [p for p in usb_ports() if usb_path(p) == cable and dual_interface(p) != 2]
         except OSError as error:
             report(f'USB enumeration unavailable: {error}')
             time.sleep(0.1)
@@ -64,7 +64,7 @@ def watchdog_return(cable, started, deadline, *, unfed=False, requested=None,
         # A stale COM name (no observed gap) is not a new attachment.
         if not plugs:
             vacant = True
-        elif vacant and new_cdc is None and len(plugs) == 1 and (plugs[0].vid, plugs[0].pid) == CDC:
+        elif vacant and new_cdc is None and len(plugs) == 1 and is_console(plugs[0]):
             if console_build(plugs[0]) == '24A446':
                 new_cdc = time.monotonic()
                 deadline = max(deadline, new_cdc + 55)
@@ -173,7 +173,8 @@ def capture(identity, port_name, output, seconds, require_xnu_marker=False, watc
     feed_until = deadline - RETURN_BUDGET if until_fault else deadline
     while time.monotonic() < feed_until:
         ports = usb_ports()
-        matches = [p for p in ports if (p.vid, p.pid) == identity
+        matches = [p for p in ports if ((p.vid, p.pid) == identity or
+                   (identity == CDC and build == '24A446' and dual_interface(p) == 0))
                    and (not location or usb_path(p) == location)
                    and (not watchdog or is_console(p))
                    and (not build or console_build(p) == build)

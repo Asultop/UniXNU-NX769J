@@ -1,11 +1,23 @@
 /* SPDX-License-Identifier: MIT
  * Derived from Asahi Linux m1n1 v1.4.17 usb_dwc3.c. See LICENSE.m1n1 and
- * ../docs/architecture.md. DART, allocation, Apple platform and the second CDC port removed.
+ * ../docs/architecture.md. The optional second ACM function follows NX789J
+ * endpoint numbering within the original NX769J DMA allocation.
  */
 #include "Dwc3.h"
 #include "Dwc3Regs.h"
 
+#ifdef NX769J_DUAL_CDC
+#define EP_COUNT 10u
+#define EP_HOT_NOTIFY 7u
+#define EP_HOT_OUT 8u
+#define EP_HOT_IN 9u
+#define INTERFACES 4u
+#define HOT_MASK ((1u << EP_HOT_NOTIFY) | (1u << EP_HOT_OUT) | (1u << EP_HOT_IN))
+#else
 #define EP_COUNT 6u
+#define INTERFACES 2u
+#define HOT_MASK 0u
+#endif
 #define EP_NOTIFY 3u
 #define EP_OUT 4u
 #define EP_IN 5u
@@ -44,14 +56,32 @@ struct dwc3 {
     uint32_t events, commands, last_event;
     uint64_t dropped, tx_completed;
     uint8_t device_descriptor[18], manufacturer[64], product[64], serial[64];
+#ifdef NX769J_DUAL_CDC
+    uint8_t hot_dtr, hot_control, hot_coding[7];
+    uint32_t hot_generation, hot_offset, hot_left, hot_tx;
+#endif
 };
 
 _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
                "DWC3 context exceeds the public storage budget");
 _Static_assert(DWC3_RX_BYTES >= EP_BUFFER_BYTES, "RX must hold one OUT transfer");
-_Static_assert(BUFFER_OFFSET + EP_COUNT * EP_BUFFER_BYTES <= DWC3_DMA_BYTES,
+_Static_assert(EP_COUNT * 64 <= BUFFER_OFFSET - TRB_OFFSET, "TRB region");
+_Static_assert(BUFFER_OFFSET + 6 * EP_BUFFER_BYTES <= DWC3_DMA_BYTES,
                "Endpoint buffers exceed the USB DMA lease");
 
+#ifdef NX769J_DUAL_CDC
+static const uint8_t device_descriptor[] = {
+    18,1,0,2,0xef,2,1,64,0,0,0,0,0,1,1,2,3,1
+};
+static const uint8_t qualifier[] = {10,6,0,2,0xef,2,1,64,1,0};
+#define ACM(c,b,irq,ep,lo,hi) \
+    8,11,c,2,2,2,1,0, 9,4,c,0,1,2,2,1,0, \
+    5,0x24,0,0x10,1, 5,0x24,1,0,b, 4,0x24,2,2, 5,0x24,6,c,b, \
+    7,5,irq,3,16,0,10, 9,4,b,0,2,0x0a,0,0,0, \
+    7,5,ep,2,lo,hi,0, 7,5,(ep|0x80),2,lo,hi,0
+#define CONFIG_BYTES(lo,hi,type) \
+    9,type,141,0,4,1,0,0x80,50, ACM(0,1,0x81,2,lo,hi), ACM(2,3,0x83,4,lo,hi)
+#else
 static const uint8_t device_descriptor[] = {
     18, 1, 0, 2, 2, 0, 0, 64, 0, 0, 0, 0,
     0, 1, 1, 2, 3, 1
@@ -68,6 +98,7 @@ static const uint8_t qualifier[] = {10, 6, 0, 2, 2, 0, 0, 64, 1, 0};
     9, 4, 1, 0, 2, 0x0a, 0, 0, 0, \
     7, 5, 0x02, 2, mpslo, mpshi, 0, \
     7, 5, 0x82, 2, mpslo, mpshi, 0
+#endif
 static const uint8_t config_hs[] = {CONFIG_BYTES(0, 2, 2)};
 static const uint8_t config_fs[] = {CONFIG_BYTES(64, 0, 2)};
 static const uint8_t other_hs[] = {CONFIG_BYTES(0, 2, 7)};
@@ -117,9 +148,18 @@ static void sync(struct dwc3 *d, void *p, size_t n, enum dwc3_sync_direction dir
     d->io.dma_sync(d->io.cookie, p, n, dir);
     d->io.barrier(d->io.cookie);
 }
+static unsigned buffer_offset(unsigned ep)
+{
+#ifdef NX769J_DUAL_CDC
+    /* Slot 2 was unused and slot 3's interrupt endpoint never transfers.
+     * Reject all transfers on notification endpoints in transfer(). */
+    if (ep == EP_HOT_OUT || ep == EP_HOT_IN) ep -= 6;
+#endif
+    return BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
+}
 static uint8_t *buffer(struct dwc3 *d, unsigned ep)
 {
-    return d->dma_cpu + BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
+    return d->dma_cpu + buffer_offset(ep);
 }
 static struct dwc3_trb *trb(struct dwc3 *d, unsigned ep)
 {
@@ -207,6 +247,10 @@ static int end_noncontrol(struct dwc3 *d)
     unsigned ep;
     for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) if (end_transfer(d, ep)) return -4;
     d->zlp_pending = 0;
+#ifdef NX769J_DUAL_CDC
+    d->hot_dtr = d->hot_offset = d->hot_left = d->hot_tx = 0;
+    ++d->hot_generation;
+#endif
     return 0;
 }
 static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
@@ -226,7 +270,12 @@ static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
 static int transfer(struct dwc3 *d, unsigned ep, uint32_t type, unsigned bytes)
 {
     struct dwc3_trb *t = trb(d, ep);
-    uint64_t data_dma = d->dma_device + BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
+    if (ep >= EP_COUNT || (ep > 1 && ep != EP_IN && ep != EP_OUT
+#ifdef NX769J_DUAL_CDC
+        && ep != EP_HOT_IN && ep != EP_HOT_OUT
+#endif
+        )) return -5;
+    uint64_t data_dma = d->dma_device + buffer_offset(ep);
     uint64_t trb_dma = d->dma_device + TRB_OFFSET + ep * 64u;
     if (d->active[ep] || bytes > EP_BUFFER_BYTES) return -5;
     t->bpl = (uint32_t)data_dma;
@@ -286,7 +335,7 @@ static int set_configuration(struct dwc3 *d, unsigned value)
     d->configured = (uint8_t)value;
     d->dtr = 0;
     wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
-                                       (1u << EP_IN)) : 0u));
+                                       (1u << EP_IN) | HOT_MASK) : 0u));
     return 0;
 }
 static int setup_request(struct dwc3 *d)
@@ -299,14 +348,31 @@ static int setup_request(struct dwc3 *d)
           ((uint32_t)index << 16) | length);
     d->control_three_stage = length != 0;
     d->control_length = 0;
+    int valid_endpoint = index == 0x81 || index == 2 || index == 0x82;
+#ifdef NX769J_DUAL_CDC
+    valid_endpoint |= index == 0x83 || index == 4 || index == 0x84;
+    d->hot_control = 0;
+    if (index == 2 && d->configured && s[0] == 0x21 && s[1] == 0x22 && !length && value <= 3) {
+        if (d->hot_dtr && !(value & 1)) {
+            if (end_transfer(d, EP_HOT_OUT) || end_transfer(d, EP_HOT_IN)) return -4;
+            d->hot_offset = d->hot_left = d->hot_tx = 0;
+            ++d->hot_generation;
+        }
+        d->hot_dtr = value & 1;
+        ok = 1;
+    } else if (index == 2 && s[0] == 0xa1 && s[1] == 0x21 && !value && length == 7) {
+        reply = d->hot_coding; n = 7; ok = 1;
+    } else if (index == 2 && s[0] == 0x21 && s[1] == 0x20 && !value && length == 7) {
+        d->hot_control = 1; d->control_length = 7; d->control_state = CTRL_OUT_WAIT; return 0;
+    } else
+#endif
     if (s[0] == 0x80 && s[1] == 6) {
         reply = dwc3_descriptor(d, value >> 8, value & 255, d->full_speed, &n);
         ok = reply != 0;
     } else if ((s[0] == 0x80 || s[0] == 0x81 || s[0] == 0x82) && s[1] == 0 &&
                value == 0 && length == 2 && ((s[0] == 0x80 && index == 0) ||
-               (s[0] == 0x81 && index < 2) ||
-               (s[0] == 0x82 && (index == 0 || index == 0x80 || index == 0x81 ||
-                                  index == 2 || index == 0x82)))) {
+               (s[0] == 0x81 && index < INTERFACES) ||
+               (s[0] == 0x82 && (index == 0 || index == 0x80 || valid_endpoint)))) {
         d->control_reply[0] = 0; d->control_reply[1] = 0;
         reply = d->control_reply; n = 2; ok = 1;
     } else if (s[0] == 0 && s[1] == 5 && value <= 127 && index == 0 && length == 0) {
@@ -319,9 +385,9 @@ static int setup_request(struct dwc3 *d)
         ok = 1;
     } else if (s[0] == 0x80 && s[1] == 8 && value == 0 && index == 0 && length == 1) {
         d->control_reply[0] = d->configured; reply = d->control_reply; n = 1; ok = 1;
-    } else if (s[0] == 0x81 && s[1] == 10 && value == 0 && index < 2 && length == 1) {
+    } else if (s[0] == 0x81 && s[1] == 10 && value == 0 && index < INTERFACES && length == 1) {
         d->control_reply[0] = 0; reply = d->control_reply; n = 1; ok = 1;
-    } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < 2 && length == 0) {
+    } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < INTERFACES && length == 0) {
         ok = 1;
     } else if (s[0] == 0x21 && s[1] == 0x22 && index == 0 && length == 0 && value <= 3) {
         if (d->dtr && !(value & 1)) {
@@ -335,7 +401,7 @@ static int setup_request(struct dwc3 *d)
     } else if (s[0] == 0x21 && s[1] == 0x20 && index == 0 && value == 0 && length == 7) {
         d->control_length = 7; d->control_state = CTRL_OUT_WAIT; return 0;
     } else if (s[0] == 2 && s[1] == 1 && value == 0 && length == 0 &&
-               (index == 0x81 || index == 2 || index == 0x82)) {
+               valid_endpoint) {
         unsigned ep = ((index & 15u) << 1) | ((index >> 7) & 1u);
         ok = ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) == 0;
     }
@@ -388,6 +454,10 @@ static int control_complete(struct dwc3 *d, unsigned ep, uint32_t residual)
     case CTRL_OUT_ACTIVE:
         if (ep != 0 || residual != 64u - d->control_length) return stall(d);
         sync(d, buffer(d, 0), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
+#ifdef NX769J_DUAL_CDC
+        if (d->hot_control) copy(d->hot_coding, buffer(d, 0), 7);
+        else
+#endif
         copy(d->line_coding, buffer(d, 0), 7);
         d->control_state = CTRL_STATUS_IN_WAIT; return 0;
     case CTRL_STATUS_IN_ACTIVE:
@@ -402,6 +472,12 @@ static int pump(struct dwc3 *d)
     /* Backpressure the host until another full OUT will fit. */
     if (!d->active[EP_OUT] && DWC3_RX_BYTES - d->rx_used >= EP_BUFFER_BYTES &&
         transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
+#ifdef NX769J_DUAL_CDC
+    if (d->hot_dtr && !d->hot_left && !d->active[EP_HOT_OUT] &&
+        transfer(d, EP_HOT_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
+    if (d->hot_dtr && d->hot_tx && !d->active[EP_HOT_IN] &&
+        transfer(d, EP_HOT_IN, DWC3_TRBCTL_NORMAL, d->hot_tx)) return -4;
+#endif
     if (!d->dtr || d->active[EP_IN]) return 0;
     if (d->session_left) {
         copy(buffer(d, EP_IN), d->session, d->session_left);
@@ -446,6 +522,10 @@ static int device_event(struct dwc3 *d, unsigned event)
             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, 64, 1) ||
             configure_ep(d, EP_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
             configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
+#ifdef NX769J_DUAL_CDC
+        if (configure_ep(d, EP_HOT_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
+            configure_ep(d, EP_HOT_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
+#endif
         if (d->control_state == CTRL_SETUP && !d->active[0]) return setup_phase(d);
         return 0;
     }
@@ -463,7 +543,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
     ep = (event >> 1) & 31u;
     type = (event >> 6) & 15u;
     status = (event >> 12) & 15u;
-    if (ep >= EP_COUNT || ep == 2) {
+    if (ep >= EP_COUNT || ep == 2 || ep == 6) {
         trace(d, DWC3_TRACE_BAD_EVENT, event, 1); return 0;
     }
     if (type == DWC3_DEPEVT_XFERCOMPLETE) {
@@ -476,6 +556,18 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             return setup_phase(d);
         if (ep < 2) return control_complete(d, ep, residual);
         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) return -8;
+#ifdef NX769J_DUAL_CDC
+        if (ep == EP_HOT_OUT) {
+            if (residual > EP_BUFFER_BYTES) return -8;
+            sync(d, buffer(d, ep), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
+            d->hot_offset = 0;
+            d->hot_left = EP_BUFFER_BYTES - residual;
+        }
+        if (ep == EP_HOT_IN) {
+            if (residual > d->hot_tx) return -8;
+            d->hot_tx = 0;
+        }
+#endif
         if (ep == EP_OUT) {
             if (residual > EP_BUFFER_BYTES) return -8;
             sync(d, buffer(d, EP_OUT), EP_BUFFER_BYTES, DWC3_FROM_DEVICE);
@@ -553,7 +645,7 @@ static int controller_init(struct dwc3 *d)
     params = rd(d, DWC3_GHWPARAMS3);
     total_eps = (params >> 12) & 63u;
     in_eps = (params >> 18) & 31u;
-    if (total_eps < EP_COUNT || in_eps < 3 || in_eps > total_eps || total_eps - in_eps < 3) {
+    if (total_eps < EP_COUNT || in_eps < EP_COUNT / 2 || in_eps > total_eps || total_eps - in_eps < EP_COUNT / 2) {
         trace(d, DWC3_TRACE_ID, DWC3_GHWPARAMS3, params);
         return -2;
     }
@@ -603,18 +695,43 @@ static int controller_init(struct dwc3 *d)
          DWC3_DEVTEN_CONNECTDONEEN | DWC3_DEVTEN_EVNTOVERFLOWEN | DWC3_DEVTEN_ERRTICERREN);
     if (ep_command(d, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0)) goto fail;
     for (ep = 0; ep < EP_COUNT; ep++) {
-        if (ep == 2) continue;
+        if (ep == 2 || ep == 6) continue;
+        int notify = ep == EP_NOTIFY || ep == 7;
         unsigned type = ep < 2 ? DWC3_DEPCMD_TYPE_CONTROL :
-                        ep == EP_NOTIFY ? DWC3_DEPCMD_TYPE_INTR : DWC3_DEPCMD_TYPE_BULK;
-        unsigned mps = ep < 2 ? 64 : ep == EP_NOTIFY ? 16 : 512;
+                        notify ? DWC3_DEPCMD_TYPE_INTR : DWC3_DEPCMD_TYPE_BULK;
+        unsigned mps = ep < 2 ? 64 : notify ? 16 : 512;
         if (configure_ep(d, ep, type, mps, 0)) goto fail;
     }
+#ifdef NX769J_DUAL_CDC
+    copy(d->hot_coding, d->line_coding, 7);
+    d->hot_dtr = d->hot_tx = d->hot_left = d->hot_offset = 0;
+    ++d->hot_generation;
+#endif
     wr(d, DWC3_DALEPENA, 3);
     d->initialized = 1;
     return 0;
 fail:
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0); return -4;
 }
+#ifdef NX769J_DUAL_CDC
+uint32_t dwc3_hot_session(const struct dwc3 *d) { return d->hot_generation; }
+size_t dwc3_hot_read(struct dwc3 *d, void *dst, size_t bytes)
+{
+    if (!d->configured || !d->hot_dtr || !dst || d->hot_tx || !d->hot_left) return 0;
+    if (bytes > d->hot_left) bytes = d->hot_left;
+    copy(dst, buffer(d, EP_HOT_OUT) + d->hot_offset, bytes);
+    d->hot_offset += bytes;
+    d->hot_left -= bytes;
+    return bytes;
+}
+int dwc3_hot_reply(struct dwc3 *d, const void *src, size_t bytes)
+{
+    if (!d->configured || !d->hot_dtr || d->hot_tx || !src || !bytes || bytes >= 64) return 0;
+    copy(buffer(d, EP_HOT_IN), src, bytes);
+    d->hot_tx = (uint32_t)bytes;
+    return 1;
+}
+#endif
 int dwc3_start(struct dwc3 *d)
 {
     if (!d || !d->initialized || d->failed) return -1;

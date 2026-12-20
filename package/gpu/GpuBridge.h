@@ -19,6 +19,8 @@ size_t smmuBytes();
 uint64_t nowUs();
 // Mode 9: GPU context, SQE, hw_init, ring, CP_INIT, one CP_MEM_WRITE. With zap, mode 10: the zap shader and secure mode off.
 bool commandStart(bool zap);
+bool beginRecovery();
+void endRecovery();
 } // namespace nx769j_gpu
 
 class NativeAdrenoRing;

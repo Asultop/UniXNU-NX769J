@@ -69,8 +69,60 @@ injection commands. Record panel observations separately.
 Use Python with pyserial. Run `python scripts/probe-usb-console.py` to list
 USB serial functions. Start capture before reset and give each run a new file.
 The phone used USB `1-2.2` on this host. Match the actual port location on
-other hosts. `1209:316d` with serial `NX769J-24A446` is CDC. `05c6:9008` is EDL.
+other hosts. The legacy console uses `1209:316d` and serial `NX769J-24A446`.
+The dual ACM observer uses `1209:316e` and serial `NX769J24A446`. `05c6:9008` is EDL.
 COM numbers can change.
+
+### Two USB functions on 24A446
+
+Interface 0 carries CDC logs, diagnostic gestures and the EDL handshake.
+Interface 2 accepts short HOT1 requests. The observer uses separate transfer
+descriptors, data buffers and DTR state within the original 32 KiB DMA area.
+It resets the partial request on a data port disconnect. The Windows selector
+can recover a missing console location only from a unique sibling with the
+same board serial and composite parent.
+
+The existing capture selector also recognizes interface 0 on the dual device.
+For a kernel-owned watchdog use passive capture. Leave that capture running
+when using the second port.
+
+```sh
+python scripts/probe-usb-console.py --usb-id 1209:316d --location 1-2.2 \
+  --build 24A446 --early --seconds 180 --out boot.cdc
+python scripts/nx769j_hot.py ping
+python scripts/nx769j_hot.py status
+python scripts/nx769j_hot.py touch
+python scripts/nx769j_hot.py base
+```
+
+The wire format uses the NX789J 20-byte little-endian HOT1/HOTR header
+and payload CRC32. Supported requests are ping (1), status (0x7690) and
+set profile (0x7691, one 32-bit value). The reply contains board version,
+readiness, last applied sequence and profile. The client waits for XNU to
+acknowledge the requested sequence and profile. A reboot restores `base`.
+The port has no file transfer, process launch, tunnel or partition commands.
+
+| Profile | Behavior |
+| --- | --- |
+| base | Original touch, latch and fence timers |
+| touch | Keep 1 ms polling for 96 iterations after activity |
+| desktop | Shorter interactive fallback and latch polls at 120 Hz |
+| both | Combine both experiments |
+
+The automated comparison owns both serial ports. End a standalone capture
+before starting it. Start on the main Home Screen and avoid physical touches
+during the run. Use the measured panel rate and a new output directory.
+
+```sh
+python scripts/nx769j_ui_run.py --scene desktop --hot-compare desktop \
+  --hz 120.7 --rounds 2 --out out/desktop-abba
+```
+
+One warm-up pair precedes four equal runs in A/B/B/A order. The runner
+attempts to restore the prior profile even if capture fails. A missing
+latch window invalidates the comparison. Touch-to-HID times cover the
+sensor read and HID submission. First-latch measurements include subsequent
+composition and display work.
 
 ### Capture through a kernel fault
 

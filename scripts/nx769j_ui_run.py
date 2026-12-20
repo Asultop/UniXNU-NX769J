@@ -11,7 +11,7 @@ from statistics import median
 import sys
 import time
 
-from nx769j_console_port import console_build
+from nx769j_console_port import console_build, paired_ports
 from nx769j_display_rate import OBSERVER, PERF, TIMING, ACCESS, PRODUCER
 from nx769j_display_rate import panel_passes, pass_delta, pixel_proofs
 from nx769j_ui_fps import analyze
@@ -89,7 +89,7 @@ def conversion_cost(data):
 
 
 def select_console(ports, location):
-    matches = [p for p in ports if console_build(p) == "24A446" and
+    matches = [p for p in paired_ports(ports) if console_build(p) == "24A446" and
                (p.location or "").split(":")[0] == location]
     if len(matches) != 1:
         raise RuntimeError("expected exactly one 24A446 console on the specified USB path")
@@ -207,6 +207,42 @@ class Capture:
                     screen_verified=False, hz=hz, gap_ms=gap_ms)
 
 
+def compare_profiles(session, update, rounds, hz, home, ms, gap_ms, candidate='both'):
+    """Compare A/B/B/A with a single console, identical gestures and no reboot."""
+    original = update('status')
+    if not original['ready']:
+        raise RuntimeError('Goodix worker not ready')
+    runs = []
+    try:
+        update('base')
+        warm = session.run('desktop', 1, 0, hz, home, ms, gap_ms)
+        for profile in ('base', candidate, candidate, 'base'):
+            ack = update(profile)
+            if not ack['ready'] or ack['profile'] != profile:
+                raise RuntimeError('Unconfirmed profile')
+            session.drain(.3)
+            result = session.run('desktop', rounds, 0, hz, False, ms, gap_ms)
+            if any(abs(g['duration_ms'] - ms) > 25 for g in result['gestures']):
+                result['complete'] = False
+            result.update(profile=profile, applied=ack['applied'])
+            runs.append(result)
+    finally:
+        restored = update(original['profile'])
+    summary = {}
+    for name in ('base', candidate):
+        subset = [r for r in runs if r['profile'] == name]
+        rows = [r['aggregate']['moving'] for r in subset]
+        if not all(r['complete'] for r in subset) or not all(rows):
+            continue
+        n = sum(row['intervals'] for row in rows)
+        seconds = sum(row['seconds'] for row in rows)
+        summary[name] = dict(fps=round(n / seconds, 3), intervals=n, seconds=seconds,
+                             over_25ms=sum(row['over_25ms'] for row in rows))
+    return dict(scene='desktop', warmup=warm, runs=runs, profiles=summary,
+                complete=len(summary) == 2 and restored['profile'] == original['profile'],
+                screen_verified=False, hz=hz, restored=restored)
+
+
 def summarize_pairs(paths):
     """Verify and replay captures. Weight FPS by panel time, never by run count."""
     groups = {360: [], 400: []}
@@ -301,6 +337,8 @@ def main():
     parser.add_argument("--horizontal-ms", choices=(360,400), type=int, default=360,
                         help="desktop motion duration, or first measured speed for --compare")
     parser.add_argument("--compare", action="store_true", help="warm up and run both desktop speeds")
+    parser.add_argument("--hot-compare", nargs='?', const='both', choices=('touch', 'desktop', 'both'),
+                        help="compare against base in A/B/B/A order on dual ACM")
     parser.add_argument("--gap-ms", type=int, choices=(1200,2200), default=1200,
                         help="desktop inter-swipe interval. 2200 is an independent quiet control")
     parser.add_argument("--pages", type=int, default=2)
@@ -318,6 +356,8 @@ def main():
         parser.error("live runs require --scene and --out")
     if args.compare and args.scene != "desktop":
         parser.error("--compare is for desktop only")
+    if args.hot_compare and (args.compare or args.scene != "desktop"):
+        parser.error("--hot-compare requires desktop without --compare")
     if args.gap_ms != 1200 and args.scene != "desktop":
         parser.error("the quiet control requires the desktop scene")
     plan(args.scene, args.rounds, args.pages)
@@ -338,7 +378,15 @@ def main():
             try:
                 link.open()
                 link.dtr = True
-                if args.compare:
+                if args.hot_compare:
+                    from nx769j_hot import control, select
+                    with serial.Serial(select(comports(), args.location), 115200,
+                                       timeout=.08, write_timeout=1) as aux:
+                        aux.reset_input_buffer()
+                        report = compare_profiles(session, lambda name: control(aux, name),
+                                                  args.rounds, args.hz, args.home,
+                                                  args.horizontal_ms, args.gap_ms, args.hot_compare)
+                elif args.compare:
                     report = session.compare(args.rounds, args.hz, args.home, args.horizontal_ms, args.gap_ms)
                 else:
                     report = session.run(args.scene, args.rounds, args.pages, args.hz,
@@ -354,7 +402,7 @@ def main():
                 (args.out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
         for item in report.get("runs", [report]):
             moving = item["aggregate"]["moving"] or {}
-            print(json.dumps(dict(scene=item["scene"], complete=item["complete"],
+            print(json.dumps(dict(scene=item["scene"], complete=item["complete"], profile=item.get("profile"),
                                   ms=item["horizontal_ms"], fps=moving.get("fps"),
                                   p95_ms=moving.get("p95_ms"), conversion=item["conversion"],
                                   diagnostics=item["diagnostics"])))

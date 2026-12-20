@@ -66,6 +66,12 @@ static unsigned early_writer;
 static unsigned early_busy;
 #ifdef NX769J_BOOT_PANEL
 #include "Nx769jSwipe.h"
+static unsigned hot_profile;
+unsigned nx769j_hot_profile(void);
+unsigned nx769j_hot_profile(void)
+{
+    return __atomic_load_n(&hot_profile, __ATOMIC_ACQUIRE);
+}
 uint64_t nx769j_swipe_poll(void);
 uint64_t nx769j_swipe_poll(void)
 {
@@ -79,9 +85,17 @@ uint64_t nx769j_swipe_poll(void)
         if (!hz || hz > UINT32_MAX) return 0;
         __asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(&m->swipe_command) : "memory");
         m->swipe_ready = NX_SWIPE_MAGIC;
+        m->hot_version = NX_HOT_MAGIC;
         __asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(&m->swipe_ready) : "memory");
     }
     __asm__ volatile("dc ivac, %0\n\tdsb sy" :: "r"(&m->swipe_command) : "memory");
+    uint64_t hot = __atomic_load_n(&m->hot_command, __ATOMIC_ACQUIRE);
+    if (hot != m->hot_ack && (hot >> 32) && (uint32_t)hot <= 3) {
+        __atomic_store_n(&hot_profile, (unsigned)hot, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->hot_ack, hot, __ATOMIC_RELEASE);
+        __asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r"(&m->hot_ack) : "memory");
+        printf("NX769J HOT seq=%u profile=%u\n", (unsigned)(hot >> 32), (unsigned)hot);
+    }
     uint64_t word = __atomic_load_n(&m->swipe_command, __ATOMIC_ACQUIRE);
     if (word == last) return 0;
     last = word;

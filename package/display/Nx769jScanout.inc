@@ -191,12 +191,15 @@
         uint64_t ns=0;
         absolutetime_to_nanoseconds(now-r.last,&ns);
         const uint64_t elapsed=ns/1000;
-        const unsigned period=1000000u/hz;
+        const bool fast=hz==120 && (nx769j_hot_profile()&2u);
+        // The paired panel advances at 120.7 Hz. Only move the next poll.
+        // A hardware frame transition and the page check still retire the flip.
+        const unsigned period=fast?8285u:1000000u/hz;
         // Account for both scheduling jitter and drift across skipped beats.
         const unsigned fineStart=(delta+1)*period-(1800+delta*200);
         if(elapsed>=fineStart || fineStart-elapsed<=120) {
             ++nxFineChecks;
-            return 100;
+            return fast?60u:100u;
         }
         ++nxCoarseChecks;
         const uint64_t remaining=fineStart-elapsed;

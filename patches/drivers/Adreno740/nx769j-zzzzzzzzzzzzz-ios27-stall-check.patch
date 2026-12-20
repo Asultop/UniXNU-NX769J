@@ -1,0 +1,19 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -624,10 +624,15 @@
+         poll.timeout_ns=0;
+         uint64_t waited=0;
++        /* Pending waits normally avoid the GPU lock. Re-enter the real
++         * wait path on a long stall so noteStall can see the same fence
++         * more than once before a 60-second client deadline. */
++        uint64_t checkAt=50000;
+         status=kIOReturnTimeout;
+         for(;;) {
+             waited=g.clock.now_us(g.clock.cookie)-began;
+             bool polled=false;
+-            if(waited>=timeout_us || !fencePending(poll.fence)) {
++            if(waited>=timeout_us || waited>=checkAt || !fencePending(poll.fence)) {
++                checkAt=waited+25000;
+                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
+                 lockTimed(lockWait);
+                 status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;

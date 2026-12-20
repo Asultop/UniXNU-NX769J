@@ -4,6 +4,7 @@
 #include "Handoff.h"
 #include "Nx769jEarlyConsole.h"
 #include "Nx769jSwipe.h"
+#include "Nx769jHot.h"
 #include "Nx769jCdcWatchdog.h"
 #include "Nx769jEdl.h"
 #define NX769J_CDC_BUILD "24A446"
@@ -192,6 +193,34 @@ static void input(volatile struct nx_early_console *m, uint8_t byte)
     }
 }
 
+#ifdef NX769J_DUAL_CDC
+static void hot_poll(volatile struct nx_early_console *m, uint64_t now)
+{
+    static uint32_t generation;
+    static struct nx_hot_reader r;
+    static uint64_t last;
+    uint32_t session = dwc3_hot_session(dev);
+    if (session != generation || now - last > counter_hz) {
+        generation = session;
+        r.used = 0;
+    }
+    unsigned n = (unsigned)dwc3_hot_read(dev, (uint8_t *)&r.packet + r.used, nx_hot_need(&r));
+    if (!n) return;
+    last = now;
+    if (!nx_hot_complete(&r, n)) return;
+    int ready = kernel_watchdog && m->hot_version == NX_HOT_MAGIC && !pending &&
+        !edl.challenge && now < deadline && !m->reached[30] && !m->reached[31];
+    struct nx_hot_reply reply;
+    uint64_t command = nx_hot_handle(&r.packet, &reply, ready, ready ? m->hot_ack : 0);
+    if (command) {
+        barrier(NULL);
+        m->hot_command = command;
+        barrier(NULL);
+    }
+    dwc3_hot_reply(dev, &reply, sizeof(reply));
+}
+#endif
+
 static void reset_session(volatile struct nx_early_console *m, unsigned connected)
 {
     /* The lease belongs to the boot. Never renew it across a USB reset. */
@@ -257,6 +286,9 @@ void observer(struct nx_diag_handoff *h)
             delay_us(NULL, 1000);
             continue;
         }
+#ifdef NX769J_DUAL_CDC
+        hot_poll(m, now);
+#endif
         if (!dwc3_ready(dev) || generation != dwc3_rx_generation(dev) || overflow != dwc3_rx_overflow(dev)) {
             generation = dwc3_rx_generation(dev);
             overflow = dwc3_rx_overflow(dev);

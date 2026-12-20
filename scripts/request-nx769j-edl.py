@@ -13,7 +13,7 @@ import time
 import serial
 from serial.tools import list_ports
 
-from nx769j_console_port import CDC, EdlHandshake, identity, is_console
+from nx769j_console_port import CDC, EdlHandshake, identity, is_console, paired_ports
 
 EDL = (0x05C6, 0x9008)
 ERROR = re.compile(rb'NX769J EDL ERROR ([A-Z0-9 ]+)\r')
@@ -26,11 +26,11 @@ def location(port):
 
 
 def request_edl(port_name=None, timeout=45):
-    ports = list_ports.comports()
+    ports = paired_ports(list_ports.comports())
     consoles = [p for p in ports if is_console(p)
                 and (not port_name or p.device.casefold() == port_name.casefold())]
     if len(consoles) != 1:
-        raise RuntimeError('Expected one NX769J CDC console (1209:316d).')
+        raise RuntimeError('Expected one NX769J CDC console (316d or 316e MI_00).')
     target = consoles[0]
     existing = {p.device for p in ports if identity(p) == EDL}
     cable = location(target)
@@ -80,7 +80,7 @@ def request_edl(port_name=None, timeout=45):
                 # reset. Drain available CDC bytes before asking PnP for ports.
                 if chunk:
                     continue
-            ports = list_ports.comports()
+            ports = paired_ports(list_ports.comports())
             new = [p for p in ports if identity(p) == EDL and p.device not in existing]
             same = [p for p in new if location(p) == cable]
             consoles = [p for p in ports if is_console(p)]

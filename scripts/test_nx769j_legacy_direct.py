@@ -15,6 +15,7 @@ SPEC.loader.exec_module(MODULE)
 REFERENCE = ROOT / "out/ufs-r20/r22/NativeLegacyDisplay.cpp"
 
 FENCE_MODEL = r"""
+static unsigned nx769j_hot_profile() { return 0; }
 #include <cassert>
 #include <cstdint>
 struct OriginalLegacySwapRequest {};
@@ -58,6 +59,7 @@ static void (*arm)(uint32_t, uint32_t, uint32_t, bool);
 enum { GpuTraceDisplayFence, kIOReturnNotReady };
 struct Display {
     bool nxSplash=true;
+    unsigned vsyncHz=120;
     uint64_t storage=0,*directPages=&storage;
     IOMemoryDescriptor descriptor,*memory=&descriptor;
     Timer timer, *fenceTimer = &timer;

@@ -29,6 +29,11 @@ extern "C" {
 kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 void thread_deallocate(thread_t thread);
 #ifdef NX769J_HID_27
+#if defined(KERNEL)
+unsigned nx769j_hot_profile(void);
+#else
+static unsigned nx769j_hot_profile(void) { return 0; }
+#endif
 void nx769j_opp_touch(uint64_t now);
 uint32_t nx769j_gop_copy_number(void);
 int nx769j_hid_touch(const uint8_t *report, unsigned size);
@@ -393,6 +398,9 @@ void handle_event(ContactTracker &contacts)
 void worker(void *, wait_result_t)
 {
 	ContactTracker contacts;
+#ifdef NX769J_HID_27
+	unsigned warm = 0;
+#endif
 	for (;;) {
 		gPolls = gPolls + 1;
 #ifdef NX769J_HID_27
@@ -411,6 +419,16 @@ void worker(void *, wait_result_t)
 #ifdef NX769J_HID_27
 		replay.tick(nx769j_swipe_poll(), contacts.touching());
 		active = active || replay.id;
+		// Keep rapid polling through a lift and the next finger landing.
+		// Return to the original idle interval after a short quiet window.
+		if (nx769j_hot_profile() & 1u) {
+			if (active || contacts.touching()) warm = 96;
+			else if (warm) --warm;
+			if (warm) {
+				IOSleep(kActivePollMs);
+				continue;
+			}
+		} else warm = 0;
 #endif
 		IOSleep(active || contacts.touching() ? kActivePollMs : kIdlePollMs);
 	}

@@ -908,6 +908,10 @@ def serial_ports() -> list[Any]:
 
 def classify_ports(ports: list[Any]) -> dict[str, Any]:
     cdc = [port for port in ports if (port.vid, port.pid) == (0x1209, 0x316d)]
+    if any((p.vid, p.pid) == (0x1209, 0x316e) for p in ports):
+        import runpy
+        roles = runpy.run_path(str(ROOT / "scripts/nx769j_console_port.py"))
+        cdc.extend(p for p in roles["paired_ports"](ports) if roles["dual_interface"](p) == 0)
     edl = [port for port in ports if (port.vid, port.pid) == (0x05c6, 0x9008)]
     if edl:
         state = "9008"
