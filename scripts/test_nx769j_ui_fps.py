@@ -24,6 +24,20 @@ def swipe(t):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_start_phase_is_never_trimmed(self):
+        data = point(1, 100000)
+        for i in range(1,23):
+            data += point(2, 100000 + i*8000, i)
+        data += point(3, 289000, 22)
+        for i,k in enumerate([0,2,4,6,7,8,9]):
+            data += latch(i+1,k,101000+round(k*1e6/60))
+        d = analyze(data,60)
+        self.assertEqual(d["movement"]["early"]["fps"],30)
+        self.assertEqual(d["movement"]["later"]["fps"],60)
+        self.assertEqual(d["movement"]["beats"],9)
+        self.assertEqual(d["movement"]["wall_fps"],40)
+        self.assertEqual(d["aggregate"]["moving"]["fps"],40)
+
     def test_k90_reference_gesture_at_120hz(self):
         # Beat sequence from K90's tests/test-ui-fps.py, in the NX769J event format.
         # Attribution uses the measured NX769J phases instead of estimated producer times.

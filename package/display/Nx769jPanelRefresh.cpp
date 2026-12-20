@@ -21,6 +21,7 @@ IOMemoryMap *mapWindow(uint64_t base, uint64_t length)
 IOMemoryMap *gDsi;
 IOMemoryMap *gMdss;
 uint32_t gHz = 60;
+uint32_t gPairedMeasured;
 
 uint32_t read32(uint64_t address)
 {
@@ -67,14 +68,26 @@ extern "C" unsigned native_legacy_refresh_hz(void)
     return __atomic_load_n(&gHz, __ATOMIC_ACQUIRE);
 }
 
+extern "C" bool nx769j_measured_fixed_refresh(void)
+{
+    return __atomic_load_n(&gPairedMeasured, __ATOMIC_ACQUIRE) == 60;
+}
+
 extern "C" bool nx769j_paired_refresh_start(void)
 {
+    __atomic_store_n(&gPairedMeasured, 0u, __ATOMIC_RELEASE);
     unsigned target=0;
     if(!PE_parse_boot_argn("vsync",&target,sizeof(target)) || target!=60)return true;
     gMdss=mapWindow(nx769j_panel::kMdssBase,0x84000);
     if(!gMdss)return false;
     nx769j_panel::AutoCadence cadence{};
     const bool ok=cadence.run(read32,write32,[](unsigned ms){IOSleep(ms);},clockUs);
+    // R73 and R73b stalled with two accepted swaps still outstanding.
+    // The measured display property remains opt-in for diagnosis.
+    unsigned publish=0;
+    PE_parse_boot_argn("nx769j-fixed-refresh",&publish,sizeof(publish));
+    if (publish==1 && ok && cadence.finalValue==0x80000001)
+        __atomic_store_n(&gPairedMeasured,60u,__ATOMIC_RELEASE);
     printf("NX769J DPU cadence target=60 measured=%u ar=%x..%x attempted=%u before=%u/%llu after=%u/%llu\n",
            unsigned(ok),cadence.saved,cadence.finalValue,unsigned(cadence.attempted),cadence.before,
            (unsigned long long)cadence.beforeUs,cadence.after,(unsigned long long)cadence.afterUs);

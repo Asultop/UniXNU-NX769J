@@ -9,8 +9,101 @@
     unsigned nxEligible=0,nxOffers=0,nxEarly=0,nxLate=0,nxAborted=0;
     unsigned nxReview=0,nxNudges=0,nxRevisited=0;
 
+    // A completed successor may wait for an earlier flip. Keep one extra
+    // wake source until that exact head has proved its latch. Neither timer
+    // can manufacture completion or transfer a lease to a different request.
+    struct NxPosted {
+        const OriginalLegacySwapRequest *request=nullptr;
+        uint64_t generation=0;
+    } nxPosted;
+    struct NxHeld {
+        NxPosted head{};
+        uint64_t confirmed=0;
+        unsigned attempts=0;
+        bool exhausted=false;
+    } nxHeld;
+    unsigned nxGuardPolls=0,nxGuardArms=0,nxGuardHits=0,nxGuardDrops=0;
+    unsigned nxActivateFaults=0,nxActivateRecovered=0;
+
+    bool nxSameHead(const NxPosted &p) const {
+        return p.request && p.generation && p.request==pendingSwapRequest() &&
+               isValidated(p.request) && validatedMachAt(p.request)==p.generation;
+    }
+
+    void nxDropGuard() {
+        if(nxGuardPolls && fenceTimer)fenceTimer->cancelTimeout();
+        nxGuardPolls=0;
+    }
+
+    bool nxParked() const {
+        return fenceTimer && !fenceFor && !gpuRequest && !nxOffered && !nxDraining &&
+               nxSplash && !nxHeld.head.request && !snapshotPin.hasDeferredRetire() &&
+               latchRequest && latchRequest==nxPosted.request && nxSameHead(nxPosted) &&
+               nxNext.done && nxStillQueued();
+    }
+
+    template<class Check> bool nxPollGuard(Check check) {
+        if(!nxGuardPolls)return false;
+        if(!nxParked()) {
+            ++nxGuardDrops;
+            nxGuardPolls=0;
+            return false;
+        }
+        const NxPosted head=nxPosted;
+        const unsigned poll=nxGuardPolls;
+        // This callback can finish the old swap and start an entirely
+        // different transfer. Do not cancel or arm its timer afterwards.
+        check();
+        if(head.request!=nxPosted.request || head.generation!=nxPosted.generation ||
+           !nxGuardPolls) {
+            ++nxGuardHits;
+            return true;
+        }
+        if(poll<12 && nxParked()) {
+            nxGuardPolls=poll+1;
+            fenceTimer->setTimeoutUS(4000);
+        } else {
+            ++nxGuardDrops;
+            nxGuardPolls=0;
+            IOLog("NX769J GUARD stage=latch polls=%u head=%u latch=%u next=%u deferred=%u\n",
+                  poll,unsigned(nxSameHead(head)),unsigned(latchRequest!=nullptr),
+                  unsigned(nxNext.done!=0),unsigned(snapshotPin.hasDeferredRetire()));
+        }
+        return true;
+    }
+
+    // Only the path after a *confirmed* flip may schedule a retry of the
+    // family's activation. Preserve the timestamp from that original proof.
+    // Do not repeat latch accounting, release a page or mutate queue links.
+    bool nxHeldLive() const {
+        return nxSplash && logicalPM && primary && directOn && nxReady() &&
+               !latchRequest && !stagedRequest && !snapshotPin.hasDeferredRetire() &&
+               nxHeld.confirmed && !nxHeld.exhausted && nxSameHead(nxHeld.head) &&
+               nxHeld.head.request==nxPosted.request && nxHeld.head.generation==nxPosted.generation;
+    }
+    bool nxHoldRetire(const OriginalLegacySwapRequest *request,uint64_t confirmed) {
+        ++nxActivateFaults;
+        if(!nxHeld.head.request && request && request==nxPosted.request && confirmed)
+            nxHeld={nxPosted,confirmed,0,false};
+        const bool retry=request==nxHeld.head.request && confirmed==nxHeld.confirmed &&
+                         nxHeldLive() && nxHeld.attempts<4;
+        IOLog("NX769J GUARD stage=activate attempt=%u retry=%u head=%u valid=%u same=%u next=%u gpu=%u\n",
+              nxHeld.attempts,unsigned(retry),unsigned(request==pendingSwapRequest()),
+              unsigned(isValidated(request)),unsigned(nxSameHead(nxPosted)),
+              unsigned(nxNext.request!=nullptr),unsigned(gpuRequest!=nullptr));
+        if(retry)++nxHeld.attempts;
+        else nxHeld.exhausted=true;
+        return retry;
+    }
+    void nxResetGuard() {
+        nxDropGuard();
+        nxPosted={};
+        nxHeld={};
+    }
+
     void nxCancelNext() {
         if(!nxNext.request)return;
+        nxDropGuard();
         nxDelivered=-1;
         ++nxAborted;
         if(fenceFor==nxNext.request) {
@@ -27,13 +120,14 @@
         const auto *head=pendingSwapRequest();
         const auto *next=nxNext.request;
         if(!next || !head || !logicalPM || !primary || !directOn || !nxReady())return false;
-        if(head!=next && (head!=latchRequest || queuedAfter(head)!=next))return false;
+        const auto *prior=nxHeld.head.request?nxHeld.head.request:latchRequest;
+        if(head!=next && (head!=prior || queuedAfter(head)!=next))return false;
         return isValidated(next) && validatedMachAt(next)==nxNext.validated;
     }
 
     void nxRetryHead() {
         nxCancelNext();
-        if(latchRequest || snapshotPin.hasDeferredRetire())return;
+        if(latchRequest || nxHeld.head.request || snapshotPin.hasDeferredRetire())return;
         transferred=false;
         kickSwapQueue();
     }
@@ -42,7 +136,8 @@
     // pending pointer may have been recycled by the family during completion.
     bool nxResume() {
         if(!nxNext.request)return false;
-        if(latchRequest || snapshotPin.hasDeferredRetire() || gpuRequest)return true;
+        if(latchRequest || nxHeld.head.request || snapshotPin.hasDeferredRetire() || gpuRequest)return true;
+        nxDropGuard();
         if(!nxStillQueued() || pendingSwapRequest()!=nxNext.request) {
             nxCancelNext();
             return false;
@@ -80,8 +175,13 @@
             return;
         }
         nxNext.done=mach_absolute_time();
-        if(latchRequest || snapshotPin.hasDeferredRetire()) {
+        if(latchRequest || nxHeld.head.request || snapshotPin.hasDeferredRetire()) {
             ++nxEarly;
+            if(nxParked()) {
+                ++nxGuardArms;
+                nxGuardPolls=1;
+                fenceTimer->setTimeoutUS(4000);
+            }
             return;
         }
         ++nxLate;
@@ -89,7 +189,7 @@
     }
 
     void nxAdvance() {
-        if(!nxNext.request || gpuRequest || nxNext.done || snapshotPin.hasDeferredRetire())return;
+        if(!nxNext.request || gpuRequest || nxNext.done || nxHeld.head.request || snapshotPin.hasDeferredRetire())return;
         if(!nxStillQueued() || !nx769j_gc_target() || nxDraining || !fenceTimer) {
             nxRetryHead();
             return;

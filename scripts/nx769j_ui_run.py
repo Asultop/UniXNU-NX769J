@@ -150,7 +150,9 @@ class Capture:
                 self.send(key, "cancel")
             raise
 
-    def run(self, scene, rounds, pages, hz, home=False, horizontal_ms=400):
+    def run(self, scene, rounds, pages, hz, home=False, horizontal_ms=400, gap_ms=1200):
+        if gap_ms not in (1200, 2200):
+            raise ValueError("unsupported swipe interval")
         setup, measured, cleanup = plan(scene, rounds, pages, horizontal_ms)
         if home:
             setup.insert(0, "home")
@@ -167,10 +169,11 @@ class Capture:
         ids = []
         for i, preset in enumerate(measured):
             ids.append(self.command(preset)["id"])
-            self.drain(2 if i == len(measured)-1 else .8 if scene in ("cc", "nc") else 1.2)
+            self.drain(2 if i == len(measured)-1 else .8 if scene in ("cc", "nc") else gap_ms/1000)
         data = OBSERVER.sub(b"", bytes(self.data[begin:]))
         report = analyze(data, hz, since_us=start)
         report.update(scene=scene, labels=measured, start_us=start, expected=ids,
+                      gap_ms=800 if scene in ("cc","nc") else gap_ms,
                       prelude_bytes=self.prelude, offset=begin, analyzed_bytes=len(self.data)-begin,
                       horizontal_ms=horizontal_ms if scene == "desktop" else None,
                       conversion=conversion_cost(data), producer=producer_cost(data), screen_verified=False)
@@ -185,26 +188,27 @@ class Capture:
                 self.command(preset)
         return report
 
-    def compare(self, rounds, hz, home, first_ms):
+    def compare(self, rounds, hz, home, first_ms, gap_ms=1200):
         # Warm up with the original pair. Keep both speeds on the same USB
         # session and exclude the unmeasured pair from the reports.
-        warm = self.run("desktop", 1, 0, hz, home, 400)
+        warm = self.run("desktop", 1, 0, hz, home, 400, gap_ms)
         results = []
         for ms in (first_ms, 760-first_ms):
-            report = self.run("desktop", rounds, 0, hz, False, ms)
+            report = self.run("desktop", rounds, 0, hz, False, ms, gap_ms)
             for gesture in report["gestures"]:
                 if abs(gesture["duration_ms"] - ms) > 25:
                     report["complete"] = False
             results.append(report)
         valid = all(r["complete"] for r in results)
         return dict(scene="desktop", warmup=warm, runs=results, complete=valid,
-                    screen_verified=False, hz=hz)
+                    screen_verified=False, hz=hz, gap_ms=gap_ms)
 
 
 def summarize_pairs(paths):
     """Verify and replay captures. Weight FPS by panel time, never by run count."""
     groups = {360: [], 400: []}
     skipped, seen = [], set()
+    gap = None
     for directory in paths:
         record = json.loads((directory / "result.json").read_bytes())
         raw = (directory / "cdc.raw").read_bytes()
@@ -215,6 +219,10 @@ def summarize_pairs(paths):
         if record.get("error") or len(record.get("runs", [])) != 2:
             skipped.append(dict(path=str(directory), reason="partial session"))
             continue
+        if gap is None:
+            gap = record.get("gap_ms",1200)
+        if gap != record.get("gap_ms",1200) or any(r.get("gap_ms",1200)!=gap for r in record["runs"]):
+            raise ValueError("compare different idle intervals separately")
         if sorted(r["horizontal_ms"] for r in record["runs"]) != [360, 400]:
             raise ValueError("expected a paired desktop run")
         last = 0
@@ -241,6 +249,7 @@ def summarize_pairs(paths):
                 raise ValueError("motion data does not match raw records")
             groups[ms].append(dict(path=str(directory), duration_ms=durations, hz=record["hz"],
                                     moving=checked["aggregate"]["moving"],
+                                    movement=checked["movement"],
                                     first_ms=checked["aggregate"]["touch_to_latch_p50_ms"],
                                     producer=producer_cost(data), conversion=conversion_cost(data)))
     result = {}
@@ -255,9 +264,12 @@ def summarize_pairs(paths):
             total = sum(c[weight] for c in costs)
             mean[metric] = (round(sum(c[metric]*c[weight] for c in costs if c[weight])/total,3)
                             if total else None)
+        elapsed = sum(r["movement"]["observed_us"] for r in runs)
+        beats = sum(r["movement"]["beats"] for r in runs)
         result[str(speed)] = dict(runs=runs, intervals=n, seconds=round(seconds,6),
+                                  missed=beats-n, wall_fps=round(n*1e6/elapsed,3) if elapsed else None,
                                   conversion_mean=mean, fps=round(n/seconds,3) if seconds else None)
-    return dict(speeds=result, excluded=skipped)
+    return dict(speeds=result, excluded=skipped, gap_ms=gap)
 
 
 def main():
@@ -268,6 +280,8 @@ def main():
     parser.add_argument("--horizontal-ms", choices=(360,400), type=int, default=360,
                         help="desktop motion duration, or first measured speed for --compare")
     parser.add_argument("--compare", action="store_true", help="warm up and run both desktop speeds")
+    parser.add_argument("--gap-ms", type=int, choices=(1200,2200), default=1200,
+                        help="desktop inter-swipe interval. 2200 is an independent quiet control")
     parser.add_argument("--pages", type=int, default=2)
     parser.add_argument("--hz", type=float, default=60.33)
     parser.add_argument("--home", action="store_true", help="perform an unmeasured home gesture first")
@@ -283,6 +297,8 @@ def main():
         parser.error("live runs require --scene and --out")
     if args.compare and args.scene != "desktop":
         parser.error("--compare is for desktop only")
+    if args.gap_ms != 1200 and args.scene != "desktop":
+        parser.error("the quiet control requires the desktop scene")
     plan(args.scene, args.rounds, args.pages)
     if not 24 <= args.hz <= 240:
         parser.error("invalid measured panel frequency")
@@ -302,10 +318,10 @@ def main():
                 link.open()
                 link.dtr = True
                 if args.compare:
-                    report = session.compare(args.rounds, args.hz, args.home, args.horizontal_ms)
+                    report = session.compare(args.rounds, args.hz, args.home, args.horizontal_ms, args.gap_ms)
                 else:
                     report = session.run(args.scene, args.rounds, args.pages, args.hz,
-                                         args.home, args.horizontal_ms)
+                                         args.home, args.horizontal_ms, args.gap_ms)
                 session.drain(args.tail)
             except BaseException as exc:
                 report.update(error=str(exc), complete=False)

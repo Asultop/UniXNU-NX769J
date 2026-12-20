@@ -73,6 +73,7 @@ def patch(text: str) -> str:
                          "buffer support")
     text = _replace_once(text, OLD_REFRESH, '''extern "C" unsigned native_legacy_refresh_hz(void);
 extern "C" unsigned nx769j_scanout_mode(void);
+extern "C" bool nx769j_measured_fixed_refresh(void);
 extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" uint64_t nx769j_last_touch_abs(void);
 extern "C" uint32_t nx769j_ui_trace_active(void);
@@ -88,6 +89,47 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     if text.count(timing) != 2:
         raise ValueError("NX769J timing property anchors changed")
     text = text.replace(timing, 'unsigned hz=native_legacy_refresh_hz();')
+    # The inherited iOS implementation permits a 24–60 Hz range even
+    # on the fixed paired panel. Publish only the measured hardware mode.
+    text = _replace_once(text,
+        'if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);',
+        '''if(primary && hz==60 && nx769j_measured_fixed_refresh()) {
+            const uint64_t interval=(1ull<<32)/hz;
+            uint64_t ticks=0;
+            nanoseconds_to_absolutetime(1000000000ull/hz,&ticks);
+            OSDictionary *props=OSDictionary::withCapacity(6);
+            auto number=[&](const char *key,uint64_t value) {
+                OSNumber *n=OSNumber::withNumber(value,64);
+                if(!n)return false;
+                const bool ok=props->setObject(key,n);
+                n->release();
+                return ok;
+            };
+            const bool published=props && ticks &&
+                number("displayMinRefreshInterval",interval) &&
+                number("displayMaxRefreshInterval",interval) &&
+                number("displayRefreshStep",interval) &&
+                number("displayMinRefreshIntervalMachTime",ticks) &&
+                number("displayMaxRefreshIntervalMachTime",ticks) &&
+                number("displayRefreshStepMachTime",ticks) &&
+                setProperty("IOMFBDisplayRefresh",props);
+            OSSafeReleaseNULL(props);
+            IOLog("NX769J FIXED hz=%u interval=%llu ticks=%llu published=%u\\n",hz,
+                  (unsigned long long)interval,(unsigned long long)ticks,unsigned(published));
+        } else if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);''',
+        "publish measured display interval")
+    text = _replace_once(text,
+        'if(hz<=60 || hz>240)return true;',
+        '''if(primary && hz==60 && nx769j_measured_fixed_refresh()) {
+            uint64_t ticks=0;
+            nanoseconds_to_absolutetime(1000000000ull/hz,&ticks);
+            if(!ticks)return true;
+            words[0]=words[2]=(1ull<<32)/hz;
+            words[1]=words[3]=ticks;
+            native_legacy_vsync_observed(5,hz);
+            return true;
+        }
+        if(hz<=60 || hz>240)return true;''', "fixed panel attribute limits")
     # kVig and kCtlFlush are relative to MDSS, not the upstream MDP subwindow.
     text = _replace_once(text, "withRange(0xae01000,0x8f000)", "withRange(0xae00000,0x84000)", "MDSS")
     text = _replace_once(text, "(flush&0x3)!=0", "(flush&nxPipeMask)!=0", "qualified pipe latch")
@@ -324,6 +366,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = _replace_once(text, "        nxRate.posted=latchStart;\n        armLatchTimer(true);",
                          """        nxRate.posted=latchStart;
         nxReview=0;
+        nxPosted={request,validatedMachAt(request)};
         armLatchTimer(true);
         if(nxSplash)nxTryNext();""", "offer queued successor after flip")
     text = _replace_once(text, "        nxRateComplete(mach_absolute_time(),frame);",
@@ -337,18 +380,67 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                   (unsigned long long)native_legacy_e1_stats[13],nxWakeStale);
             IOLog("NX769J STAGE n=%u eligible=%u offered=%u early=%u late=%u aborted=%u\\n",
                   nxConfirmed+1,nxEligible,nxOffers,nxEarly,nxLate,nxAborted);
+            IOLog("NX769J GUARD n=%u armed=%u confirmed=%u drops=%u activate=%u recovered=%u\\n",
+                  nxConfirmed+1,nxGuardArms,nxGuardHits,nxGuardDrops,nxActivateFaults,nxActivateRecovered);
         }""", "staging metrics")
     text = _replace_once(text, "    void tryStageNext() {", """    void tryStageNext() {
         if(nxSplash) {nxTryNext();return;}""", "splash overlap")
     text = _replace_once(text, "        if(stagedRequest && !stagedReady) {",
                          """        if(nxNext.request) {nxAdvance();return;}
         if(stagedRequest && !stagedReady) {""", "overlap timer")
+    text = _replace_once(text, "    void latchTick() {",
+                         """    void latchTick() {
+        if(nxHeld.head.request) {
+            const auto held=nxHeld;
+            if(snapshotPin.active() && nxHeldLive()) {
+                if(nxHoldRetire(held.head.request,held.confirmed))latchTimer->setTimeoutUS(1000);
+                return;
+            }
+            if(!nxHeldLive()) {
+                IOLog("NX769J GUARD stage=stale attempt=%u head=%u valid=%u\\n",
+                      held.attempts,unsigned(pendingSwapRequest()==held.head.request),
+                      unsigned(isValidated(held.head.request)));
+                return;
+            }
+            if(!retireSwap(held.head.request,true,held.confirmed)) {
+                if(nxHoldRetire(held.head.request,held.confirmed))latchTimer->setTimeoutUS(1000);
+                return;
+            }
+            nxHeld={};
+            ++nxActivateRecovered;
+            IOLog("NX769J GUARD stage=recovered attempt=%u\\n",held.attempts);
+            if(nxResume())return;
+            transferred=false;
+            timedKickDeferred=false;
+            kickSwapQueue();
+            return;
+        }""", "retry only a confirmed parked retirement")
+    text = _replace_once(text, "        const int prevShown=shownSlot;",
+                         """        nxDropGuard();
+        const int prevShown=shownSlot;""", "cancel parked check after latch proof")
     text = _replace_once(text, "        if(!retireSwap(request,true,confirmedTime))return;",
-                         """        if(!retireSwap(request,true,confirmedTime))return;
+                         """        if(nxSplash && (nxPosted.request!=request || !nxSameHead(nxPosted))) {
+            (void)nxHoldRetire(request,confirmedTime);
+            return;
+        }
+        if(!retireSwap(request,true,confirmedTime)) {
+            if(nxHoldRetire(request,confirmedTime))latchTimer->setTimeoutUS(1000);
+            return;
+        }
         if(nxResume())return;""", "overlap latch")
     text = _replace_once(text, "                if(d->retireSwap(req,true,rel.retireTime)) {",
-                         """                if(d->retireSwap(req,true,rel.retireTime)) {
+                         """                if(d->nxSplash && (d->nxPosted.request!=req || !d->nxSameHead(d->nxPosted))) {
+                    (void)d->nxHoldRetire(req,rel.retireTime);
+                    return kIOReturnSuccess;
+                }
+                if(d->retireSwap(req,true,rel.retireTime)) {
                     if(d->nxResume())return kIOReturnSuccess;""", "overlap snapshot")
+    text = _replace_once(text, """                }
+            } else if(rel.rekick && !d->transferred) {""",
+                         """                } else if(d->latchTimer && d->nxHoldRetire(req,rel.retireTime)) {
+                    d->latchTimer->setTimeoutUS(1000);
+                }
+            } else if(rel.rekick && !d->transferred) {""", "confirmed snapshot retry")
     text = _replace_once(text, "    void fenceTick(bool fromIrq=false) {",
                          """    void fenceTick(bool fromIrq=false) {
         if(gpuRequest && nxOffered) {
@@ -359,6 +451,9 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
             finishGpuSwap(kIOReturnTimeout);
             return;
         }""", "bounded presenter wait")
+    text = _replace_once(text, "        if(fromIrq) {",
+                         """        if(!fromIrq && nxPollGuard([this] { latchTick(); }))return;
+        if(fromIrq) {""", "parked successor check")
     text = _replace_once(text, "    void finishGpuSwap(int status) {",
                          """    void finishGpuSwap(int status) {
         if(nxDraining && !gpuRequest) {
@@ -388,7 +483,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         }
         if(gpuRetired) {""", "completed BGRA")
     text = _replace_once(text, "        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;",
-                         """        nxFinishLease(kIOReturnAborted);
+                         """        nxResetGuard();
+        nxFinishLease(kIOReturnAborted);
         nxCancelNext();
         if(nxOffered){nx769j_gc_disable();nxOffered=0;}
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;""", "cancel conversion")
@@ -432,6 +528,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                          """            d->disarmFenceWatch();
             if(d->fenceTimer)d->fenceTimer->cancelTimeout();
             if(d->latchTimer)d->latchTimer->cancelTimeout();
+            d->nxResetGuard();
             d->nxFinishLease(kIOReturnAborted);
             d->nxCancelNext();
             if(d->nxOffered){nx769j_gc_disable();d->nxOffered=0;}

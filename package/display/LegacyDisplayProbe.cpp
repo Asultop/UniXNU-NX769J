@@ -40,6 +40,7 @@ bool nx769j_panel_refresh_start(void);
 bool nx769j_paired_refresh_start(void);
 void nx769j_display_dpu_start(void);
 void nx769j_preview_start(void);
+void nx769j_gc_status(void);
 void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 IOService *native_gop_presenter_create(void);
 void native_gop_presenter_set_source(IOService *, IOService *);
@@ -72,6 +73,7 @@ constexpr uint64_t kBytes = uint64_t(kStride) * kHeight;
 static_assert(kBytes <= 0x2b00000, "GOP outside the reserved splash window");
 IOService *pending;
 IOService *owner;
+unsigned swapStage;
 // Borrow only during a copy callback. The component owns the live map.
 const volatile uint32_t *pixels;
 bool attempted;
@@ -315,6 +317,9 @@ void native_legacy_swap_validation_observed(bool ok, unsigned reason, const void
 }
 uint32_t nx769j_gop_copy_number(void) { return count(copies); }
 void nx769j_preview_status(void) {
+    nx769j_gc_status();
+    printf("NX769J QUEUE stage=%u accepted=%u retired=%u prepares=%u\n",
+           __atomic_load_n(&swapStage,__ATOMIC_RELAXED),count(accepted),count(retired),count(prepares));
     printf("NX769J GOP totals swaps=%u refused=%u copies=%u retired=%u blanks=%u errors=%u\n",
         count(accepted), count(rejected), count(copies), count(retired), count(blanks), count(errors));
     printf("NX769J GOP cadence armed=%u sent=%u idle=%u late=%u start=%u attrs=%u opens=%u prepares=%u\n",
@@ -449,7 +454,9 @@ void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, u
     }
 }
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
-void native_legacy_swap_stage(unsigned) {}
+void native_legacy_swap_stage(unsigned stage) {
+    __atomic_store_n(&swapStage,stage,__ATOMIC_RELAXED);
+}
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
     if (event < 6) __atomic_add_fetch(&vsyncEvents[event], 1, __ATOMIC_RELAXED);
     if (event == 4 || (event == 1 && sample(ticks, 3600))) printf("NX769J GOP vsync event=%u hz=%u\n", event, hz);

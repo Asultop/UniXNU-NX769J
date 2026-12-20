@@ -434,7 +434,7 @@ state = ROOT / 'kits/nx769j/KeyStoreBoard.cpp'
 compile_cpp(state, OUT / 'KeyStoreBoard.o', extra=('-DNX769J_D94AP_RAM_EVENTS=1',))
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
 scanout_mode = ROOT / 'kits/nx769j/display/Nx769jScanoutMode.cpp'
-panel_refresh = ROOT / 'kits/nx769j/display/Nx769jPanelRefresh.cpp'
+panel_refresh = source.with_name('Nx769jPanelRefresh.cpp')
 dpu_smmu = ROOT / 'kits/nx769j/display/Nx769jDpuSmmu.cpp'
 compile_cpp(scanout_mode, OUT / 'Nx769jScanoutMode.o')
 compile_cpp(panel_refresh, OUT / 'Nx769jPanelRefresh.o')

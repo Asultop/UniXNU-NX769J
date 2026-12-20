@@ -141,6 +141,60 @@ class DisplayPace(unittest.TestCase):
         self.assertIn("else if(unsigned delay=nxRetryUs(vsyncHz))", latch)
         self.assertIn("NX769J PACE n=", self.text)
 
+    def test_measured_publication(self):
+        code = between(self.text, "        if(primary && hz==60 && nx769j_measured_fixed_refresh()) {",
+                       "        IOService::registerService(options);")
+        compile_run(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+static bool measured;
+static bool nx769j_measured_fixed_refresh() {return measured;}
+static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
+static bool legacy;
+static void native_legacy_set_refresh_properties(void *) {legacy=true;}
+static void IOLog(const char *,...) {}
+struct OSNumber {
+    uint64_t number;
+    static OSNumber *withNumber(uint64_t n,unsigned bits){assert(bits==64);return new OSNumber{n};}
+    void release(){delete this;}
+};
+struct OSDictionary {
+    unsigned count=0;
+    static OSDictionary *withCapacity(unsigned n){assert(n==6);return new OSDictionary;}
+    bool setObject(const char *k,OSNumber *n) {
+        assert(n->number==(strstr(k,"MachTime")?16666666ull:(1ull<<32)/60));
+        ++count;
+        return true;
+    }
+    void release(){delete this;}
+};
+#define OSSafeReleaseNULL(p) do{if(p)p->release();p=nullptr;}while(0)
+struct D {
+    unsigned calls=0;
+    bool setProperty(const char *k,OSDictionary *p) {
+        assert(!strcmp(k,"IOMFBDisplayRefresh") && p->count==6);
+        ++calls;
+        return true;
+    }
+    void publish(unsigned hz,bool primary) {
+""" + code + """
+    }
+};
+int main(){
+    D d;
+    d.publish(60,true);
+    measured=true;
+    d.publish(60,false);
+    d.publish(30,true);
+    assert(!d.calls && !legacy);
+    d.publish(60,true);
+    assert(d.calls==1 && !legacy);
+    d.publish(120,true);
+    assert(d.calls==1 && legacy);
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,78 @@
+# NX769J frame pacing checklist
+
+These checks apply to D94AP, iOS 27.0.1 (24A446), NativeMetal V2,
+the paired Magic9 pipes and the UniXNU boot path. Use a separate
+candidate and release directory on D: for each hardware image.
+
+## Record the control
+
+1. Check the device worktree HEAD, status, source pins and the ordered
+   kernel and Metal series. Keep the reference image, its readback and
+   raw CDC capture. Record the current USB path and active slot.
+2. Start from the same first home page with a visible wallpaper. Check
+   lock screen, icons, Control Center and Settings. Record the wallpaper
+   and device temperature for the comparison.
+3. Run the two swipe speeds in both orders. Keep all raw captures and
+   command acknowledgements. Count unique confirmed nonblank DPU flips.
+   Record panel frequency separately from delivered FPS.
+
+## Build and package
+
+1. Resolve the 24A446 profile with the pinned SM8650 sources. Keep the
+   NX769J device tree and A750 GMEM, SMMU, GMU and firmware settings.
+2. Apply the driver patches with the board recipes. Build the arm64e
+   driver objects and the display, touch and CDC paths. Check the submit
+   stack limit. Relink the kernel and verify its imports and USB branches.
+3. Apply the NativeMetal series to pristine pinned sources. Rebuild Rust
+   after FFI or backend changes. Compile the frontend, PM4, AIR and
+   the embedded scanout shader with the matching Apple SDK and Mesa
+   compiler archives. Audit the arm64e boundary and verify signatures.
+4. Pair the exact expanded kernel digest with the DarwinBoot observer.
+   Repack the verified R54 envelope with the signed NativeMetal addon,
+   matching trust entries and kernel. Preserve the Data seed and boot
+   menu. Check Android v4, 1584-byte header, AVB and 96 MiB extent.
+5. Run module tests, integration fixtures, entry and malformed-image
+   checks. Run the nativemetal pipeline test, build and package gates.
+   These gates check the pinned artifacts. They do not compile sources.
+
+## Flash and observe
+
+1. Verify the current installed hash, replacement hash and installer
+   before interrupting CDC. Snapshot the running capture. Check CDC-EDL
+   returns 05c6:9008 on the original USB path.
+2. Check LUN4 geometry, active slot, the complete boot_a backup and
+   recovery hash. Write only boot_a. Read it back in full and compare
+   GPT and recovery before resetting. Keep a verified rollback image.
+3. Confirm UniXNU, XNU, launchd, SpringBoard and backboardd on the new
+   CDC attachment. Check UFS integrity, HID delivery and the kernel
+   watchdog. Stop on a panic, thermal trip or GPU stall.
+4. Require three successful direct slots and advancing DPU latches.
+   Check CPU fallback, invalid access plans, retired GPU jobs, temperature
+   and process exits. A confirmed vote does not measure the applied GPU
+   frequency. A conversion CP interval does not measure an entire frame.
+
+## Repeat the measurement
+
+Only one reader may own the CDC handle. Stop the background collector
+before these commands and resume it afterward. Keep the initial
+background capture separate from the measured sessions.
+
+```powershell
+python scripts/nx769j_ui_run.py --scene desktop --compare --horizontal-ms 360 --tail 15 --out RUN1
+python scripts/nx769j_ui_run.py --scene desktop --compare --horizontal-ms 400 --tail 15 --out RUN2
+python scripts/nx769j_ui_run.py --summarize RUN1 RUN2
+python scripts/nx769j_display_rate.py RUN1/cdc.raw
+python scripts/nx769j_gop_preview.py RUN1/cdc.raw --out RUN1/panel
+```
+
+Each group covers three pairs of opposite swipes with a 1.2 s pause
+between gestures. Check the raw digest, sequence continuity, physical
+frame count, movement duration and first response. Replay complete
+groups only and disclose exclusions. Compare both the panel-based
+estimate and the observed microsecond intervals. Keep the first 100 ms
+inside the result. A peak, a short steady segment or the panel rate
+alone cannot establish 60 FPS. Confirm the foreground scene independently.
+
+Store the release manifest, image, comparison JSON, timing JSON, screen
+evidence and raw logs outside Git. Commit board changes with porting
+evidence and run the porting checks against the parent and origin/main.

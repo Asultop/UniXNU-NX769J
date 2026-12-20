@@ -145,9 +145,9 @@ command = ["python", "-m", "unittest", "scripts.test_nx769j_pipeline", "-v"]
 
 # Both gates validate the same complete, already built hardware checkpoint.
 [profiles.nativemetal]
-description = "R72b A750 scoped rendering, in-place job reset and display pacing"
-release = "r72b-reset-artifacts"
-candidate = "r72b-reset"
+description = "R74 NativeMetal guarded latch and retirement"
+release = "r74-guard-artifacts"
+candidate = "r74-guard"
 candidate_artifact = "native-boot"
 
 [[profiles.nativemetal.tests]]
@@ -164,9 +164,9 @@ role = "Signed arm64e NativeMetal V2 bundle executable"
 
 [[profiles.nativemetal.artifacts]]
 name = "native-kernel"
-path = "D:/Unixnu-build/out/r72b-reset/adapters.macho"
+path = "D:/Unixnu-build/out/r74-guard/adapters.macho"
 bytes = 93978624
-sha256 = "2b35e071099c6c74f42e31b623e4264eda76d53932ab00b448ed8dab35d270e1"
+sha256 = "9cbfb56e68ef3fa5b0dc03cbe72a9ebf0dc236b91d2bccc841132d05b626185d"
 role = "Linked D94AP kernel with page batches"
 
 [[profiles.nativemetal.artifacts]]
@@ -179,17 +179,17 @@ depends_on = ["native-plugin"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-loader"
-path = "D:/Unixnu-build/out/r72b-reset/loader3/normal.fd"
+path = "D:/Unixnu-build/out/r74-guard/loader3/normal.fd"
 bytes = 3145728
-sha256 = "cc3e272e73e2fea831e2e7c0c7e27de7da00bccb0c9e0eb18d50f5643eda4277"
+sha256 = "71641e2b3872992ed315319336e3bdcdb58803c5c424c73422f53910337a9926"
 role = "DarwinBoot and physical watchdog observer"
 depends_on = ["native-kernel"]
 
 [[profiles.nativemetal.artifacts]]
 name = "native-boot"
-path = "D:/Unixnu-build/candidates/r72b-reset/boot.img"
+path = "D:/Unixnu-build/candidates/r74-guard/boot.img"
 bytes = 100663296
-sha256 = "19789e5adff7cf8e746399d8a6eb938109eedc2d5359db81bb6c7e03aad24c85"
+sha256 = "2a54f94ea65b461c3304d41c36a55a09c01c1cef1031ec8ac5ae6e1a02c6e3bb"
 role = "Android v4 boot image"
 depends_on = ["native-loader", "native-receipt"]
 

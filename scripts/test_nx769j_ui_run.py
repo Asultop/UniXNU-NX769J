@@ -69,6 +69,20 @@ class Runner(unittest.TestCase):
             self.assertEqual(summary["speeds"]["400"]["fps"],60)
             with self.assertRaises(ValueError):
                 ui.summarize_pairs([p,p])
+            quiet = ui.Capture(Fake(), io.BytesIO())
+            quiet.seq = cap.seq + 100
+            delays = []
+            quiet.drain = delays.append
+            other = quiet.compare(1,60,False,400,2200)
+            self.assertEqual(delays.count(2.2),3)
+            other["sha256"] = hashlib.sha256(quiet.data).hexdigest()
+            q = p/"quiet"
+            q.mkdir()
+            (q/"cdc.raw").write_bytes(quiet.data)
+            (q/"result.json").write_text(json.dumps(other))
+            self.assertEqual(ui.summarize_pairs([q])["gap_ms"],2200)
+            with self.assertRaisesRegex(ValueError,"idle intervals"):
+                ui.summarize_pairs([p,q])
             pair["runs"][0]["complete"] = False
             (p/"result.json").write_text(json.dumps(pair))
             self.assertIsNone(ui.summarize_pairs([p])["speeds"]["360"]["fps"])

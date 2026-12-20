@@ -174,6 +174,10 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     times = [r.us for r in rows]
     gestures = []
     totals = {name: [] for name in GROUPS}
+    onset = []
+    later = []
+    panel_time = 0
+    panel_beats = 0
     latencies = []
     for finger, start, end, moves, stop in _contacts(points, diag):
         lo, hi = bisect_left(times, start), bisect_left(times, stop)
@@ -205,6 +209,11 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
                 groups["post_release"].append((n, b))
             if b.us <= end and bisect_right(moves, a.us) < bisect_right(moves, b.us):
                 groups["moving"].append((n, b))
+                # Partition only for attribution. The primary metric still
+                # includes the entire moving contact, including slow starts.
+                (onset if a.us-start < 100000 else later).append((n,b))
+                panel_time += observed
+                panel_beats += n
             groups["touch_anim"].append((n, b))
         for name in GROUPS:
             totals[name].extend(groups[name])
@@ -213,7 +222,11 @@ def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     aggregate = {k: _summary(v, hz) for k, v in totals.items()}
     aggregate.update(matched_periods=len(latencies), total_periods=len(gestures),
                      touch_to_latch_p50_ms=_quantile(sorted(latencies), .5) if latencies else None)
-    return dict(hz=hz, gestures=gestures, aggregate=aggregate, diagnostics=dict(diag))
+    movement = dict(early=_summary(onset,hz), later=_summary(later,hz),
+                    observed_us=panel_time, beats=panel_beats,
+                    wall_fps=round(len(totals["moving"])*1e6/panel_time,3) if panel_time else None)
+    return dict(hz=hz, gestures=gestures, aggregate=aggregate, diagnostics=dict(diag),
+                movement=movement)
 
 
 def main():

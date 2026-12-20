@@ -195,6 +195,15 @@ extern "C" int nx769j_gc_release_slot(void) {
 extern "C" void nx769j_gc_disable(void) {
     __atomic_store_n(&failed,1u,__ATOMIC_RELEASE);
 }
+// The sampler never takes a driver lock or observes object addresses.
+// Counters can advance independently while this snapshot is taken.
+extern "C" void nx769j_gc_status(void) {
+    auto read=[](unsigned &v){return __atomic_load_n(&v,__ATOMIC_ACQUIRE);};
+    auto sequence=[](uint64_t &v){return (unsigned long long)__atomic_load_n(&v,__ATOMIC_ACQUIRE);};
+    IOLog("NX769J LEASE issue=%llu timing=%llu reply=%u reserved=%u asked=%u done=%u fail=%u off=%u\n",
+          sequence(issuedSequence),sequence(gcTimedSequence),read(completed),read(reservedSlot),
+          read(askedSlot),read(completedSlot),read(failed),read(directOff));
+}
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void) {
     if(__atomic_load_n(&failed,__ATOMIC_ACQUIRE) || !__atomic_load_n(&ready,__ATOMIC_ACQUIRE))
         return nullptr;

@@ -8,7 +8,7 @@ PRODUCER = re.compile(rb"NX769J PRODUCER n=(\d+) scoped=(\d+) issue_us=(\d+) obs
                       rb"retire_us=(\d+) cp_us=(\d+) valid=(\d+)(?=[\r\n])")
 RENDER = re.compile(rb"NX769J RENDER phase=([01]) n=(\d+) roots=(\d+) owned_kib=(\d+)(?=[\r\n])")
 PACE = re.compile(rb"NX769J PACE n=(\d+) single=(\d+) fresh=(\d+) nudges=(\d+) staged=(\d+) "
-                  rb"coarse=(\d+) fine=(\d+) unphased=(\d+)(?=[\r\n])")
+                  rb"coarse=(\d+) fine=(\d+) unphased=(\d+)(?: retries=(\d+))?(?=[\r\n])")
 
 WAKE = re.compile(rb"NX769J WAKE n=(\d+) source=([01]) arms=(\d+) lock=(\d+) fence=(\d+) timer=(\d+) stale=(\d+)(?=[\r\n])")
 OWNED = re.compile(rb"NX769J OWNED phase=([01]) n=(\d+) ranges=(\d+) owned_kib=(\d+)(?=[\r\n])")
@@ -152,8 +152,8 @@ def summarize(data):
     result["render"] = [dict(phase=phase, n=n, roots=roots, mean_kib=round(kib/n,2))
                         for phase,n,roots,kib in (map(int,row) for row in dict.fromkeys(RENDER.findall(data)))
                         if n and roots]
-    result["pace"] = [dict(zip(("n","single","fresh","nudges","staged","coarse","fine","unphased"),
-                              map(int,row))) for row in dict.fromkeys(PACE.findall(data))]
+    result["pace"] = [dict(zip(("n","single","fresh","nudges","staged","coarse","fine","unphased","retries"),
+                              (int(v or 0) for v in row))) for row in dict.fromkeys(PACE.findall(data))]
     result["cp_clock"] = [dict(enabled=bool(int(on)), state=int(state,16), hz=int(hz))
                           for on,state,hz in dict.fromkeys(CP_CLOCK.findall(data))]
     result["wake"] = [dict(n=n, source=source, arms=arms, lock=busy, fence=fence, timer=timer, stale=stale)
