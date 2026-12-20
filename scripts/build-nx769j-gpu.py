@@ -339,7 +339,8 @@ def main():
         if patch.name == 'ios16-no-gpu-role.patch' and IOS_VERSION == '27.0':
             continue
         if patch.name in ('nx769j-ios27-system-acquire.patch', 'nx769j-ios27-wait-results.patch',
-                         'nx769j-z-ios27-job-access.patch') and IOS_VERSION != '27.0':
+                         'nx769j-z-ios27-job-access.patch',
+                         'nx769j-zz-ios27-page-batches.patch') and IOS_VERSION != '27.0':
             continue
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
     includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', kits / 'ArmSmmu4K', kits / 'AdrenoPM4', adreno]

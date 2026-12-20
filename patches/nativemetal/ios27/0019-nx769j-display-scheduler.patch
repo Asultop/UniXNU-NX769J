@@ -1,0 +1,93 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -359,6 +359,26 @@
+
+ // Submit and completion work runs on nm_v2_rt_sync::RealtimeExecutor threads in WindowServer.
+ // NM_V2_REALTIME_EXECUTORS=1 / =0 forces them on / off for a process (read when a device is created).
++// The phone compositor needs display scheduling, but keep client-sized pools
++// and avoid starting extra realtime threads for every backboardd Metal queue.
++static inline bool nx_display_scheduler() {
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++    static const bool enabled = [] {
++        const char *name = getprogname();
++        const char *disable = getenv("NX769J_NATIVE_DISPLAY_SCHEDULER");
++        return name && !strcmp(name, "backboardd") && !(disable && !strcmp(disable, "0"));
++    }();
++    return enabled;
++#else
++    return false;
++#endif
++}
++
++static inline bool nx_inline_conversion(bool dedicated, bool waiting, bool segments, bool shadow,
++                                        bool hasPresent, bool committed, bool fromSubmitQueue) {
++    return dedicated && !waiting && !segments && !shadow && !hasPresent && committed && !fromSubmitQueue;
++}
++
+ static BOOL nm_v2_use_realtime_executors(void) {
+     if (const char *env = getenv("NM_V2_REALTIME_EXECUTORS")) {
+         if (env[0] == '1') return YES;
+@@ -2773,7 +2793,8 @@
+         const char *gcdComp = getenv("NM_V2_GCD_COMPLETION");
+         if (!(gcdComp && gcdComp[0] == '1')) {
+             _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
+-                "org.blu-sharky.NativeAdrenoMetalV2.completion", false, QOS_CLASS_USER_INITIATED);
++                "org.blu-sharky.NativeAdrenoMetalV2.completion", false,
++                nx_display_scheduler() ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED);
+         }
+     }
+     _pendingDeferredPresents.store(0u, std::memory_order_relaxed);
+@@ -10343,6 +10364,7 @@
+     BOOL _waitFlagAtCommit;
+     BOOL _hasSegmentsAtCommit;
+     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
++    BOOL _nxConversionOnly; // The private staging queue has one synchronous caller and no user handlers.
+     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+     uint64_t _submitSeq;
+     BOOL _completing;
+@@ -22199,7 +22221,13 @@
+                       tailDirectLeaseId:0ULL];
+         }
+     } else if (submittedFence != 0 && st && st->_dev) {
+-        if (st->_completionQueue) {
++        // The dedicated scanout thread immediately waits for this submission.
++        // Run the existing real fence wait on that thread instead of queuing it
++        // behind unrelated completion work. Retire the same lease in both paths.
++        const bool nxInline = _nxConversionOnly &&
++            nx_inline_conversion(true, _waitFlagAtCommit, _hasSegmentsAtCommit, _hasShadowAtCommit,
++                                 hasAnyPresent, tailCommitOk, [_queue _isOnSubmitQueue]);
++        if (st->_completionQueue && !nxInline) {
+             [st _dispatchCompletion:^{
+                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+@@ -22292,7 +22320,7 @@
+         }();
+         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
+         const BOOL shouldOffloadAsync =
+-            _hasGpuCommands && !nm_v2_is_window_server_proc() &&
++            _hasGpuCommands && !nm_v2_is_window_server_proc() && !nx_display_scheduler() &&
+             ((isGlQueue && sGlAsyncCommit) ||
+              (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+@@ -33419,7 +33447,7 @@
+     }
+     q->_maxCommandBufferCount = 64;
+     uint32_t fgPrio = 1u, bgPrio = 3u;
+-    nm_v2_default_gpu_priorities(st && st->_useRealtimeExecutors, &fgPrio, &bgPrio);
++    nm_v2_default_gpu_priorities((st && st->_useRealtimeExecutors) || nx_display_scheduler(), &fgPrio, &bgPrio);
+     q->_gpuPriority = fgPrio;
+     q->_bgPriority = bgPrio;
+     return q;
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -168,6 +168,10 @@
+         [encoder dispatchThreadgroups:MTLSizeMake((width + 15) / 16, (height + 7) / 8, 1)
+                 threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+         [encoder endEncoding];
++        // Only our own compute-only CB may retire inline. This queue never
++        // presents drawables and has no scheduled or completion callbacks.
++        if (nx_display_scheduler() && [(id)cb isKindOfClass:[NMV2CommandBuffer class]])
++            ((NMV2CommandBuffer *)cb)->_nxConversionOnly = YES;
+         beforeCommitUs = nowUs();
+         [cb commit];
+         [cb waitUntilCompleted];

@@ -1,0 +1,97 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -96,12 +96,24 @@
+     return status;
+ }
+-IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
++// Spans are ordered by logical offset, not physical address. Each batch
++// ends on the issuing CPU after at most 64 pages, including holes in DRAM.
++IOReturn NativeAdrenoMaintainSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,
++                                   size_t first,size_t bytes,NativeAdrenoCacheOperation op)
+ {
+-    if(!physical || !bytes || ((physical|bytes)&4095) || physical>UINT64_MAX-bytes || op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
+-        return kIOReturnBadArgument;
++    if(!spans || !count || !bytes || ((first|bytes)&4095) || first>SIZE_MAX-bytes ||
++       op>NativeAdrenoInvalidate || op<NativeAdrenoClean)return kIOReturnBadArgument;
+     const uint64_t began=mach_absolute_time();
+-    /* One barrier pair per run of up to 64 pages instead of per page (an imported 3048x2032 surface is 5952 pages): preemption stays off
+-     * for a bounded run, and the closing DSB on the issuing core completes every operation of that run. */
+-    for(size_t offset=0;offset<bytes;) {
++    size_t i=0,hi=count;
++    while(i<hi) {
++        const size_t mid=i+(hi-i)/2;
++        if(spans[mid].offset<=first)i=mid+1;
++        else hi=mid;
++    }
++    if(!i)return kIOReturnBadArgument;
++    --i;
++    const size_t end=first+bytes;
++    size_t cursor=first;
++    while(cursor<end) {
++        IOReturn status=kIOReturnSuccess;
+         disable_preemption();
+         uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
+@@ -109,13 +121,16 @@
+         if(line>4096) {enable_preemption();return kIOReturnUnsupported;}
+         __asm__ volatile("dsb sy":::"memory");
+-        for(unsigned run=0;run<64 && offset<bytes;++run,offset+=4096) {
+-            /* A page outside the kernel's DRAM is device memory (the firmware framebuffer the display hand-off imports): the CPU maps it
+-             * uncached (kIOMapInhibitCache), no cache line of it exists to maintain, and phystokv would panic on it (int-080: illegal PA
+-             * 0xb8000000). */
+-            const uint64_t page=physical+offset;
++        for(unsigned run=0;run<64 && cursor<end;++run,cursor+=4096) {
++            if(i==count) {status=kIOReturnBadArgument;break;}
++            const auto &span=spans[i];
++            if(!span.physical || !span.bytes || ((span.offset|span.physical|span.bytes)&4095) ||
++               span.physical>UINT64_MAX-span.bytes || span.offset>UINT64_MAX-span.bytes ||
++               cursor<span.offset || cursor-span.offset>=span.bytes) {status=kIOReturnBadArgument;break;}
++            const uint64_t page=span.physical+(cursor-span.offset);
++            if(cursor-span.offset+4096==span.bytes)++i;
+             if(page<gPhysBase || page-gPhysBase>=gPhysSize)continue;
+             const vm_offset_t alias=phystokv(page);
+-            if(!alias) {__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
+-            for(uintptr_t address=alias,end=alias+4096;address<end;address+=line) {
++            if(!alias) {status=kIOReturnUnsupported;break;}
++            for(uintptr_t address=alias,stop=alias+4096;address<stop;address+=line) {
+                 if(op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
+                 else if(op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
+@@ -125,7 +140,13 @@
+         __asm__ volatile("dsb sy":::"memory");
+         enable_preemption();
++        if(status)return status;
+     }
+     noteMaintenance(began,bytes);
+     return kIOReturnSuccess;
++}
++IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
++{
++    const NativeAdrenoPhysicalSpan span{0,physical,bytes};
++    return NativeAdrenoMaintainSpans(&span,1,0,bytes,op);
+ }
+ /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -415,12 +415,4 @@
+ IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
+ {
+-    for(size_t i=0;i<span_count_;++i) {
+-        const NativeAdrenoPhysicalSpan &span=spans_[i];
+-        const size_t begin=offset>span.offset?offset:span.offset;
+-        const size_t end=offset+bytes<span.offset+span.bytes?offset+bytes:span.offset+span.bytes;
+-        if(begin>=end)continue;
+-        const IOReturn status=NativeAdrenoMaintainPhysicalPages(span.physical+(begin-span.offset),end-begin,op);
+-        if(status)return status;
+-    }
+-    return kIOReturnSuccess;
+-}
++    return NativeAdrenoMaintainSpans(spans_,span_count_,offset,bytes,op);
++}
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -21,4 +21,6 @@
+ /* The same over whole physical pages of DRAM, through the kernel's physical aperture: data cache lines are physically tagged, so this
+  * reaches lines another task's mapping left (an imported IOSurface). Apple's sys_dcache_flush is only a DSB, so user space cannot. */
++IOReturn NativeAdrenoMaintainSpans(const NativeAdrenoPhysicalSpan *,size_t count,
++    size_t first,size_t bytes,NativeAdrenoCacheOperation);
+ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation);
+ /* Every CPU mapping of the spans' pages becomes write-combined (true) or takes the default cacheable attribute again (false). */

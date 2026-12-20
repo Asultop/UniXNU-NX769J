@@ -21,10 +21,52 @@ PERF = re.compile(rb"NX769J GC perf n=(\d+) wall_us=(\d+) gpu_us=(\d+) stamps=(\
 TIMING = re.compile(rb"NX769J GC timing n=(\d+) encode_us=(\d+) submit_us=(\d+) clipped=(\d+)")
 ACCESS = re.compile(rb"NX769J ACCESS n=(\d+) scoped=(\d+)/(\d+) imports_kib=(\d+)/(\d+) "
                     rb"owned_kib=(\d+)/(\d+) walked=(\d+)/(\d+) full=(\d+)/(\d+)(?=[\r\n])")
+OBSERVER = re.compile(rb"\r\nNX769J WD (?:CPU1 seen=0x([0-9a-f]{16}) left_ms=0x([0-9a-f]{16})"
+                      rb"|RESET (boot|stale|trip|host|fault) seen=0x([0-9a-f]{16})) "
+                      rb"fault=0x([0-9a-f]{16}) peak_dC=0x([0-9a-f]{16}) thermal=0x([0-9a-f]{16})\r\n")
+
+
+def watchdog(data):
+    samples = []
+    reset = None
+    for beat, left, reason, previous, fault, raw, flags in OBSERVER.findall(data):
+        peak = int(raw, 16)
+        if peak >= 1 << 31:
+            peak -= 1 << 32
+        row = dict(beat=int(beat or previous, 16), fault=int(fault, 16), flags=int(flags, 16),
+                   peak_c=peak / 10 if -400 <= peak <= 1500 else None)
+        if reason:
+            reset = dict(row, reason=reason.decode())
+        elif row["beat"]:
+            samples.append(dict(row, left_ms=int(left, 16)))
+    return dict(samples=len(samples), last=samples[-1] if samples else None, reset=reset,
+                max_observed_c=max((s["peak_c"] for s in samples if s["peak_c"] is not None), default=None),
+                min_lease_ms=min((s["left_ms"] for s in samples), default=None),
+                flagged=sum(bool(s["flags"] or s["fault"]) for s in samples))
+
+
+def motion_summary(windows):
+    """Compare paired RATE/FLOW windows containing recent HID input."""
+    motion = [w for w in windows if "latest_hid" in w]
+    if not motion:
+        return None
+    frames = sum(w["n"] for w in motion)
+    elapsed = sum(w["elapsed_us"] for w in motion)
+    samples = sum(w["latest_hid"]["n"] for w in motion)
+    return dict(frames=frames, gpu_frames=sum(w["gpu_frames"] for w in motion),
+                elapsed_us=elapsed, fps=round(frames * 1e6 / elapsed, 3),
+                counter_hz=round(sum(w["elapsed_us"] * w["counter_hz"] for w in motion) / elapsed, 2),
+                stage_ms={key: round(sum(w["n"] * w[field][key] for w in motion) / frames, 3)
+                          for field in ("flow_ms", "mean_ms") for key in motion[0][field] if key != "other"},
+                hid_samples=samples,
+                latest_hid_age_at_latch_ms=round(sum(w["latest_hid"]["n"] * w["latest_hid"]["latch_ms"]
+                                                     for w in motion) / samples, 3))
 
 
 def summarize(data):
     result = {"offscreen": [], "active_windows": [], "counter_intervals": [], "swap_intervals": []}
+    result["watchdog"] = watchdog(data)
+    data = OBSERVER.sub(b"", data)
     flow = {int(row[0]): list(map(int, row[1:])) for row in FLOW.findall(data)}
     result["touch"] = []
     result["gpu_cost"] = []
@@ -112,11 +154,15 @@ def summarize(data):
                     copies=copied, blanks=blanks, errors=errors,
                     retired_per_s=round(retired / (t-start), 2)))
         previous = t, values
+    result["motion"] = motion_summary(result["active_windows"])
     return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
+    parser.add_argument("--motion", action="store_true", help="show only windows with a paired HID sample")
+    parser.add_argument("--watchdog", action="store_true", help="show CPU1 heartbeat and reset evidence")
     args = parser.parse_args()
-    print(json.dumps(summarize(args.capture.read_bytes()), indent=2))
+    report = summarize(args.capture.read_bytes())
+    print(json.dumps(report["watchdog"] if args.watchdog else report["motion"] if args.motion else report, indent=2))

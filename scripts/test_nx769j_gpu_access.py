@@ -1,6 +1,7 @@
 """Compile the NX769J VM maintenance method with a synthetic mapping table."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -105,6 +106,79 @@ int main() {
 
 
 class JobAccessTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("NX769J_ADRENO_VM"), "requires the staged Adreno740 tree")
+    def test_fragmented_dma_ranges(self):
+        source = Path(os.environ["NX769J_ADRENO_VM"]).with_name("NativeAdrenoCpu.cpp").read_text()
+        i = source.index("IOReturn NativeAdrenoMaintainSpans")
+        body = source[i:source.index("/* A user BO", i)]
+        # Replace only privileged instructions. Keep page selection, DRAM
+        # bounds, preemption, barrier placement and error paths intact.
+        body = re.sub(r'__asm__ volatile\("mrs .*?;', 'ctr=4ull<<16;', body)
+        body = body.replace('__asm__ volatile("dsb sy":::"memory");', 'barrier();')
+        for n, instruction in enumerate(("cvac", "civac", "ivac")):
+            body = body.replace('__asm__ volatile("dc ' + instruction + ', %0"::"r"(address):"memory");',
+                                f'trace({n},address);')
+        self.assertNotIn("__asm__", body)
+        program = r"""
+#include <cstdint>
+#include <cassert>
+#include <cstddef>
+using vm_offset_t=uintptr_t;
+using IOReturn=int;
+enum {kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnUnsupported=2};
+enum NativeAdrenoCacheOperation {NativeAdrenoClean,NativeAdrenoCleanInvalidate,NativeAdrenoInvalidate};
+struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
+constexpr uint64_t P=4096, gPhysBase=P*16, gPhysSize=P*512;
+static unsigned guards,barriers,lines,wanted;
+static bool pinned;
+static uint64_t failPage,expectedStep=2;
+static uint64_t mach_absolute_time(){return 1;}
+static void noteMaintenance(uint64_t,size_t){assert(!pinned);}
+static void disable_preemption(){assert(!pinned);pinned=true;++guards;}
+static void barrier(){assert(pinned);++barriers;}
+static void enable_preemption(){assert(pinned && !(barriers&1));pinned=false;}
+static uintptr_t phystokv(uint64_t pa){assert(pa>=gPhysBase);return pa==failPage?0:pa;}
+static void trace(unsigned op,uintptr_t address){
+    assert(pinned && (barriers&1) && op==wanted);
+    assert(address==gPhysBase+(1+lines/64)*P*expectedStep+(lines%64)*64);
+    ++lines;
+}
+""" + body + r"""
+int main(){
+    NativeAdrenoPhysicalSpan spans[132]{};
+    for(unsigned j=0;j<132;++j)spans[j]={j*P,gPhysBase+2*j*P,P};
+    for(wanted=0;wanted<3;++wanted){
+        guards=barriers=lines=0;
+        assert(!NativeAdrenoMaintainSpans(spans,132,P,129*P,NativeAdrenoCacheOperation(wanted)));
+        assert(!pinned && guards==3 && barriers==6 && lines==129*64);
+    }
+    wanted=lines=0;
+    failPage=spans[2].physical;
+    assert(NativeAdrenoMaintainSpans(spans,132,P,2*P,NativeAdrenoClean)==2);
+    assert(lines==64 && !pinned);
+    assert(NativeAdrenoMaintainPhysicalPages(P,P,NativeAdrenoClean)==0 && lines==64);
+    assert(NativeAdrenoMaintainPhysicalPages(1,P,NativeAdrenoClean)==1);
+    assert(NativeAdrenoMaintainSpans(spans,132,132*P,P,NativeAdrenoClean)==1);
+    assert(NativeAdrenoMaintainSpans(spans,132,SIZE_MAX-P+1,P,NativeAdrenoClean)==1);
+    failPage=guards=barriers=lines=0;
+    expectedStep=1;
+    NativeAdrenoPhysicalSpan contiguous[]={{0,gPhysBase,3*P},{3*P,gPhysBase+3*P,128*P}};
+    assert(!NativeAdrenoMaintainSpans(contiguous,2,P,128*P,NativeAdrenoClean));
+    assert(lines==128*64 && guards==2 && barriers==4);
+    contiguous[1].offset=4*P;
+    lines=0;
+    assert(NativeAdrenoMaintainSpans(contiguous,2,P,4*P,NativeAdrenoClean)==1);
+    assert(lines==2*64 && guards==3 && barriers==6);
+    assert(!pinned);
+}
+"""
+        compiler = shutil.which("clang++") or shutil.which("g++")
+        with tempfile.TemporaryDirectory() as work:
+            Path(work, "batch.cpp").write_text(program)
+            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            "batch.cpp", "-o", "batch.exe"], cwd=work, check=True)
+            subprocess.run([str(Path(work, "batch.exe"))], cwd=work, check=True, timeout=10)
+
     def test_real_maintenance_body(self):
         compiler = shutil.which("clang++") or shutil.which("g++")
         if not compiler:

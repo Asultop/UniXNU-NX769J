@@ -11,7 +11,6 @@ import uuid
 HERE = Path(__file__).resolve().parent
 # Reuse only the common archive reader, FAT layout and module parser.
 board = runpy.run_path(str(HERE / "build-nx769j-metal2vulkan.py"))
-boot = runpy.run_path(str(HERE / "repack-nx769j-boot-adt.py"))
 audit = runpy.run_path(str(HERE / "nx769j-metal-addon-manifest.py"))
 sha, check, entries = (board[k] for k in ("sha", "check", "entries"))
 R54 = "d535f9c9200e9421fd54bdd55c0c0adfc4221ee3b1a3489ad3d72498c2d50b6b"
@@ -88,6 +87,7 @@ def replace_addon(original, files):
 
 def image(args):
     from pyfatfs.PyFatFS import PyFatFS
+    boot = runpy.run_path(str(HERE / "repack-nx769j-boot-adt.py"))
     check(sha(args.source.read_bytes()) == R54, "Use the verified R54 boot image")
     files, ids = signed_inputs(args.build)
     firmware = None

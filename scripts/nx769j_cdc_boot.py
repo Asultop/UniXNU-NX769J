@@ -525,8 +525,13 @@ class KernelProgress:
 
 class ObserverText:
     """Separate CPU1 frames inserted between arbitrary bytes of CPU0 output."""
-    prefixes = (b'\r\nNX769J EARLY ', b'\r\nNX769J WD ACK ')
-    frame = re.compile(rb'\r\nNX769J (?:EARLY ([^\r\n]{1,256})|WD ACK [0-9a-f]{8})\r\n')
+    prefixes = (b'\r\nNX769J EARLY ', b'\r\nNX769J WD ACK ',
+                b'\r\nNX769J WD CPU1 ', b'\r\nNX769J WD RESET ')
+    frame = re.compile(
+        rb'\r\nNX769J (?:EARLY ([^\r\n]{1,256})|WD ACK [0-9a-f]{8}|'
+        rb'WD (CPU1 seen=0x[0-9a-f]{16} left_ms=0x[0-9a-f]{16}|'
+        rb'RESET (?:boot|trip|host|stale|fault) seen=0x[0-9a-f]{16})'
+        rb' fault=0x[0-9a-f]{16} peak_dC=0x[0-9a-f]{16} thermal=0x[0-9a-f]{16})\r\n')
 
     def __init__(self, report=None):
         self.pending = b''
@@ -535,6 +540,10 @@ class ObserverText:
         self.progress = KernelProgress(report)
 
     def _observer(self, match):
+        if match[2] is not None:
+            if self.report:
+                self.report(match[0].strip().decode('ascii'))
+            return b''
         if match[1] is None:
             return b''
         stage = match[1].decode('ascii', errors='replace')

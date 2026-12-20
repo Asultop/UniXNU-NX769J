@@ -1,0 +1,477 @@
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -537,7 +537,13 @@
+         };
+         #[cfg(any(not(target_os = "macos"), test))]
+         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
+-            (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
++            if cfg!(target_os = "ios") && !cfg!(test) {
++                // Start small. Existing completion-gated pressure handling promotes
++                // the ring when an IB needs more than half the compact capacity.
++                (false, PM4_RING_INITIAL_BYTES_CLIENT, 2 * 1024 * 1024)
++            } else {
++                (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES)
++            };
+ 
+         Ok(Self {
+             transport,
+@@ -2902,57 +2908,68 @@
+                     as_bytes(&alloc_req),
+                     as_bytes_mut(&mut alloc_rep),
+                 )?;
+-                let cmap_req = NativeAdrenoAbiBoCpuMap {
+-                    handle: alloc_rep.handle,
+-                };
+-                let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
+-                if let Err(e) = self.transport.call_tunnel(
+-                    method::BO_CPU_MAP,
+-                    as_bytes(&cmap_req),
+-                    as_bytes_mut(&mut cmap_rep),
+-                ) {
+-                    self.cleanup_or_quarantine_alloc_bo(req.kind, alloc_rep.handle, None, None, None);
+-                    return Err(e);
+-                }
+-                let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
+-                    Ok(v) => v,
+-                    Err(e) => {
++                // Only standalone GPU-only RTs opt in. UBWC still needs CPU
++                // initialization of the flag plane. All other BOs keep their ABI.
++                let gpu_only = req.kind == native_metal_schema::ResourceKind::Texture2D as u16
++                    && req.visibility.cpu_access_mask == 0 && ubwc_layout.is_none()
++                    && (req.layout == native_metal_schema::ImageLayout::Linear as u16
++                        || req.layout == native_metal_schema::ImageLayout::Tiled6_3 as u16);
++                let (cpu_view, cpu_lease) = if gpu_only {
++                    (None, None)
++                } else {
++                    let cmap_req = NativeAdrenoAbiBoCpuMap {
++                        handle: alloc_rep.handle,
++                    };
++                    let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
++                    if let Err(e) = self.transport.call_tunnel(
++                        method::BO_CPU_MAP,
++                        as_bytes(&cmap_req),
++                        as_bytes_mut(&mut cmap_rep),
++                    ) {
++                        self.cleanup_or_quarantine_alloc_bo(req.kind, alloc_rep.handle, None, None, None);
++                        return Err(e);
++                    }
++                    let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
++                        Ok(v) => v,
++                        Err(e) => {
++                            self.cleanup_or_quarantine_alloc_bo(
++                                req.kind,
++                                alloc_rep.handle,
++                                Some(cmap_rep.token),
++                                None,
++                                None,
++                            );
++                            return Err(e);
++                        }
++                    };
++                    if ptr.is_null() || (mapped_len as u64) < aligned_sz {
+                         self.cleanup_or_quarantine_alloc_bo(
+                             req.kind,
+                             alloc_rep.handle,
+                             Some(cmap_rep.token),
+-                            None,
++                            if ptr.is_null() { None } else { Some(ptr) },
+                             None,
+                         );
+-                        return Err(e);
++                        return Err(XnuAdrenoError::InvalidArgument(
++                            "map_cpu_view returned mapping smaller than BO size",
++                        ));
+                     }
+-                };
+-                if ptr.is_null() || (mapped_len as u64) < aligned_sz {
+-                    self.cleanup_or_quarantine_alloc_bo(
+-                        req.kind,
+-                        alloc_rep.handle,
+-                        Some(cmap_rep.token),
+-                        if ptr.is_null() { None } else { Some(ptr) },
+-                        None,
+-                    );
+-                    return Err(XnuAdrenoError::InvalidArgument(
+-                        "map_cpu_view returned mapping smaller than BO size",
+-                    ));
+-                }
+-                if let Some(u) = ubwc_layout {
+-                    // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
+-                    // uncleared texture never decodes stale metadata garbage.
+-                    let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+-                    if !ptr.is_null() && flag_len > 0 {
+-                        unsafe {
+-                            core::ptr::write_bytes(
+-                                ptr,
+-                                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+-                                flag_len,
+-                            );
++                    if let Some(u) = ubwc_layout {
++                        // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
++                        // uncleared texture never decodes stale metadata garbage.
++                        let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
++                        if !ptr.is_null() && flag_len > 0 {
++                            unsafe {
++                                core::ptr::write_bytes(
++                                    ptr,
++                                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
++                                    flag_len,
++                                );
++                            }
+                         }
+                     }
+-                }
++                    (Some(ptr), Some(cmap_rep.token))
++                };
+                 let coherent = self.owned_is_coherent();
+                 let mode = if coherent {
+                     CoherencyMode::OwnedCoherent
+@@ -2977,7 +2994,7 @@
+                     flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                         | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+                 }
+-                (alloc_rep.handle, Some(ptr), Some(cmap_rep.token), false, mode, flags)
++                (alloc_rep.handle, cpu_view, cpu_lease, false, mode, flags)
+             };
+ 
+         let iova = match self.alloc_iova(aligned_sz, align) {
+@@ -3359,6 +3376,39 @@
+     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+ 
+     #[test]
++    fn nx769j_gpu_only_rt_keeps_gpu_mapping_without_cpu_lease() {
++        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        let mut req = ResourceAllocRequest {
++            kind: ResourceKind::Texture2D as u16,
++            size_bytes: 65536, align_bytes: 4096,
++            layout: ImageLayout::Linear as u16, pixel_format: PixelFormat::None as u16,
++            width: 128, height: 128, stride_bytes: 512,
++            visibility: NmVisibilityContract {
++                coherency_mode: CoherencyMode::NonCoherent as u32,
++                cpu_access_mask: 0, gpu_access_mask: 3, capability_flags: 0,
++            },
++            external_handle: None,
++        };
++        let rt = backend.allocate_or_import(&req).unwrap();
++        assert_ne!(rt.gpu_addr.va, 0);
++        assert!(backend.bo_cpu_ptr(rt.token).is_none());
++        assert!(backend.bos[&rt.token.id].cpu_token.is_none());
++        assert!(backend.read_bo(rt.token, 0, 1).is_err());
++        assert!(backend.write_bo(rt.token, 0, b"x").is_err());
++        backend.make_gpu_visible(rt.token).unwrap();
++        backend.free_bo(rt.token).unwrap();
++        req.visibility.cpu_access_mask = 3;
++        let shared = backend.allocate_or_import(&req).unwrap();
++        assert!(backend.bo_cpu_ptr(shared.token).is_some());
++        backend.free_bo(shared.token).unwrap();
++        req.visibility.cpu_access_mask = 0;
++        req.kind = ResourceKind::Buffer as u16;
++        let ordinary = backend.allocate_or_import(&req).unwrap();
++        assert!(backend.bo_cpu_ptr(ordinary.token).is_some());
++        backend.free_bo(ordinary.token).unwrap();
++    }
++
++    #[test]
+     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {
+         let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+         assert_eq!(backend.device_info().chip_id, ADRENO740_CHIP_ID);
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1677,6 +1677,7 @@
+     gpu_access_mask: u32,
+     out_gpu_access_mask: *mut u32,
+     out_res: *mut NmV2ResourceInfo,
++    gpu_only_rt: bool,
+ ) -> i32 {
+     if dev.is_null() || out_res.is_null() || size_bytes == 0 {
+         return NM_V2_ERR_INVALID_ARG;
+@@ -1735,7 +1736,7 @@
+             } else {
+                 CoherencyMode::OwnedCoherent as u32
+             },
+-            cpu_access_mask: 3,
++            cpu_access_mask: if gpu_only_rt { 0 } else { 3 },
+             gpu_access_mask: req_gpu_access,
+             capability_flags: 0,
+         },
+@@ -1996,6 +1997,7 @@
+             3,
+             core::ptr::null_mut(),
+             out_res,
++            false,
+         )
+     })
+ }
+@@ -2031,6 +2033,7 @@
+             3,
+             core::ptr::null_mut(),
+             out_res,
++            false,
+         )
+     })
+ }
+@@ -2070,7 +2073,26 @@
+             gpu_access_mask,
+             out_gpu_access_mask,
+             out_res,
++            false,
+         )
++    })
++}
++
++
++/// Explicit GPU-only contract for standalone, non-UBWC attachment textures.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_alloc_gpu_rt(
++    dev: *mut NmV2Device, size_bytes: u64, pixel_format: u16, layout: u16,
++    width: u32, height: u32, stride_bytes: u32, out_res: *mut NmV2ResourceInfo,
++) -> i32 {
++    guard_ffi(|| {
++        if width == 0 || height == 0 || stride_bytes == 0 ||
++           (layout != ImageLayout::Linear as u16 && layout != ImageLayout::Tiled6_3 as u16) {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        resource_alloc_impl(dev, ResourceKind::Texture2D as u16, size_bytes, 4096,
++                            pixel_format, layout, width, height, stride_bytes,
++                            0, 3, core::ptr::null_mut(), out_res, true)
+     })
+ }
+ 
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -105,6 +105,9 @@
+                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
+                              uint32_t height, uint32_t stride_bytes, uint64_t host_import_addr,
+                              NmV2ResourceInfo *out_res);
++int32_t nm_v2_alloc_gpu_rt(NmV2Device *dev, uint64_t size_bytes, uint16_t pixel_format,
++                           uint16_t layout, uint32_t width, uint32_t height, uint32_t stride_bytes,
++                           NmV2ResourceInfo *out_res);
+ int32_t nm_v2_resource_alloc_with_layout(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                                          uint32_t align_bytes, uint16_t pixel_format,
+                                          uint16_t layout, uint32_t width, uint32_t height,
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1970,7 +1970,7 @@
+ static constexpr uint64_t kNMV2SmallBufSlabBytes = 256ULL * 1024ULL;
+ static constexpr uint64_t kNMV2SmallBufAlign = 256ULL;
+ static constexpr uint64_t kNMV2SmallBufMaxAllocBytes = 64ULL * 1024ULL;
+-static constexpr NSUInteger kNMV2SmallBufMaxIdleSlabs = 32u; // Max 8 MiB idle small-buffer slabs (R12)
++static constexpr NSUInteger kNMV2SmallBufMaxIdleSlabs = 8u; // 2 MiB idle
+ 
+ @interface NMV2SmallBufferSlab : NSObject {
+ @public
+@@ -2075,7 +2075,7 @@
+ [[maybe_unused]] static constexpr uint64_t kNMV2OwnedPoolMaxTotalBytes = 128ULL * 1024ULL * 1024ULL;
+ static constexpr size_t kNMV2OwnedPoolMaxCount = 512u;
+ static constexpr size_t kNMV2OwnedPoolMaxPending = 128u;
+-static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
++static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 350ULL * 1000ULL * 1000ULL;
+ static inline BOOL nm_v2_is_window_server_proc(void) {
+     static BOOL sIsWs = NO;
+     static dispatch_once_t sOnce;
+@@ -2086,21 +2086,21 @@
+     return sIsWs;
+ }
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+-    return 64ULL * 1024ULL * 1024ULL;
++    return 8ULL * 1024ULL * 1024ULL;
+ }
+ // Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total / 64 count
+ // with 1.5s TTL so active Chrome/Minecraft staging and RT traffic stays warm without per-frame
+ // BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
+ static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+-    return 64ULL * 1024ULL * 1024ULL;
++    return 24ULL * 1024ULL * 1024ULL;
+ }
+ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
+     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
+     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
+ }
+ static constexpr size_t kNMV2OwnedTexPoolMaxCount = 64u;
+-static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
++static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 350ULL * 1000ULL * 1000ULL;
+ static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
+ 
+ struct NMV2PooledOwnedBo {
+@@ -2591,6 +2591,7 @@
+                            outVa:(uint64_t *)outVa;
+ - (void)_reapPendingOwnedBos;
+ - (BOOL)_popOwnedBoForKind:(uint16_t)kind
++                   gpuOnly:(BOOL)gpuOnly
+                 allocBytes:(uint64_t)allocBytes
+                     layout:(uint16_t)layout
+                pixelFormat:(uint16_t)pixelFormat
+@@ -2697,8 +2698,8 @@
+ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
+ static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
+ static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesWs = 16ULL * 1024ULL * 1024ULL;
+-static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesClient = 32ULL * 1024ULL * 1024ULL;
+-static constexpr uint64_t kNMV2TransientPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
++static constexpr uint64_t kNMV2TransientPoolMaxTotalBytesClient = 8ULL * 1024ULL * 1024ULL;
++static constexpr uint64_t kNMV2TransientPoolIdleTtlNs = 350ULL * 1000ULL * 1000ULL;
+ static constexpr uint64_t kNMV2DataArenaChunkBytesWs = 512ULL * 1024ULL;
+ static constexpr uint64_t kNMV2DataArenaChunkBytesClient = 1024ULL * 1024ULL;
+ // MTLBufferLayoutStrideDynamic / MTLAttributeStrideStatic (NSUIntegerMax); spelled out so older SDKs build.
+@@ -4831,7 +4832,7 @@
+             }
+             item.idleSinceNs = nowNs;
+             if (item.kind == NM_RES_TEXTURE_2D) {
+-                if (!item.res.cpu_ptr || item.allocBytes > nm_v2_owned_tex_pool_max_single_bytes()) {
++                if ((!item.res.cpu_ptr && item.layout == NM_LAYOUT_UBWC_4) || item.allocBytes > nm_v2_owned_tex_pool_max_single_bytes()) {
+                     toDestroy.push_back(item.res);
+                     continue;
+                 }
+@@ -4960,6 +4961,7 @@
+ }
+ 
+ - (BOOL)_popOwnedBoForKind:(uint16_t)kind
++                   gpuOnly:(BOOL)gpuOnly
+                 allocBytes:(uint64_t)allocBytes
+                     layout:(uint16_t)layout
+                pixelFormat:(uint16_t)pixelFormat
+@@ -4992,7 +4994,7 @@
+                 continue;
+             }
+             if (kind == NM_RES_TEXTURE_2D &&
+-                (!e.res.cpu_ptr || e.pixelFormat != pixelFormat || e.width != width ||
++                ((e.res.cpu_ptr == nullptr) != bool(gpuOnly) || e.pixelFormat != pixelFormat || e.width != width ||
+                  e.height != height || e.strideBytes != strideBytes || e.sampleCount != sampleCount)) {
+                 continue;
+             }
+@@ -5016,9 +5018,9 @@
+     const BOOL isTex = (entry.kind == NM_RES_TEXTURE_2D);
+     const uint64_t minBytes = isTex ? kNMV2OwnedPoolTexMinBytes : kNMV2OwnedPoolMinBytes;
+     const uint64_t maxSingle = isTex ? nm_v2_owned_tex_pool_max_single_bytes() : kNMV2OwnedPoolMaxSingleBytes;
+-    // Textures require a valid CPU mapping so reuse can strictly reset UBWC flags or zero-init pixels.
++    // UBWC needs a mapped flag plane. Other unmapped RTs use a distinct reuse key.
+     if (!_dev || entry.res.token_id == 0 || entry.epoch == 0ULL ||
+-        (isTex && entry.res.cpu_ptr == nullptr) ||
++        (isTex && entry.layout == NM_LAYOUT_UBWC_4 && entry.res.cpu_ptr == nullptr) ||
+         entry.allocBytes < minBytes || entry.allocBytes > maxSingle) {
+         return NO;
+     }
+@@ -15266,7 +15268,7 @@
+         : ((reqBytes + 4095ULL) & ~4095ULL);
+     NmV2ResourceInfo info{};
+     uint64_t poolEpoch = 0ULL;
+-    BOOL fromPool = poolEligible && [st _popOwnedBoForKind:NM_RES_BUFFER
++    BOOL fromPool = poolEligible && [st _popOwnedBoForKind:NM_RES_BUFFER gpuOnly:NO
+                                                 allocBytes:targetBytes
+                                                     layout:NM_LAYOUT_LINEAR
+                                                pixelFormat:NM_FMT_NONE
+@@ -31545,7 +31547,7 @@
+                    ~(kNMV2OwnedPoolBufBucketAlign - 1ULL));
+         NmV2ResourceInfo info{};
+         uint64_t poolEpoch = 0ULL;
+-        BOOL fromPool = [st _popOwnedBoForKind:NM_RES_BUFFER
++        BOOL fromPool = [st _popOwnedBoForKind:NM_RES_BUFFER gpuOnly:NO
+                                     allocBytes:bucketBytes
+                                         layout:NM_LAYOUT_LINEAR
+                                    pixelFormat:NM_FMT_NONE
+@@ -32030,7 +32032,7 @@
+             (ubwc.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && ubwc.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
+         BOOL gotBo = NO;
+         if (poolEligible &&
+-            [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
++            [st _popOwnedBoForKind:NM_RES_TEXTURE_2D gpuOnly:NO
+                         allocBytes:ubwc.total_bo_bytes
+                             layout:NM_LAYOUT_UBWC_4
+                        pixelFormat:fmt
+@@ -32110,6 +32112,14 @@
+         }
+     }
+ 
++    // Single-sample Private textures can still reach CPU subrect copies.
++    // Keep every fallback-capable resource mapped, including all shared and
++    // UBWC textures. Only attachment-only memoryless and private MSAA images
++    // use GPU-only allocations with completion-gated reuse.
++    const BOOL gpuOnlyRT = is2dOrMsaa && mips == 1 && layers == 1 &&
++        desc.usage == MTLTextureUsageRenderTarget &&
++        (desc.storageMode == MTLStorageModeMemoryless ||
++         (desc.storageMode == MTLStorageModePrivate && sampleCount > 1));
+     if (isDepthStencil) {
+         // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+         if (mips > 1 || is3D) {
+@@ -32127,7 +32137,7 @@
+         uint64_t poolEpoch = 0ULL;
+         const BOOL poolEligible = (layers == 1 &&
+             tiled.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
+-        BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
++        BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D gpuOnly:gpuOnlyRT
+                                                  allocBytes:tiled.total_bo_bytes
+                                                      layout:NM_LAYOUT_TILED_6_3
+                                                 pixelFormat:fmt
+@@ -32137,7 +32147,7 @@
+                                                 sampleCount:(uint32_t)sampleCount
+                                                     outInfo:&info
+                                                    outEpoch:&poolEpoch];
+-        if (gotBo && !info.cpu_ptr) {
++        if (gotBo && !gpuOnlyRT && !info.cpu_ptr) {
+             nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                    info.token_kind, info.token_flags);
+             info = NmV2ResourceInfo{};
+@@ -32146,7 +32156,9 @@
+         }
+         if (!gotBo) {
+             poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+-            int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
++            int32_t arc = gpuOnlyRT ? nm_v2_alloc_gpu_rt(st->_dev, tiled.total_bo_bytes, fmt, NM_LAYOUT_TILED_6_3,
++                    (uint32_t)desc.width, (uint32_t)desc.height, tiled.pixel_pitch, &info) :
++                    nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                                                            fmt, NM_LAYOUT_TILED_6_3,
+                                                            (uint32_t)desc.width, (uint32_t)desc.height,
+                                                            tiled.pixel_pitch, 0, &info);
+@@ -32154,7 +32166,9 @@
+                 [st _reclaimGpuMemoryForAllocFailure];
+                 poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+                 info = NmV2ResourceInfo{};
+-                arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
++                arc = gpuOnlyRT ? nm_v2_alloc_gpu_rt(st->_dev, tiled.total_bo_bytes, fmt, NM_LAYOUT_TILED_6_3,
++                    (uint32_t)desc.width, (uint32_t)desc.height, tiled.pixel_pitch, &info) :
++                    nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                                                        fmt, NM_LAYOUT_TILED_6_3,
+                                                        (uint32_t)desc.width, (uint32_t)desc.height,
+                                                        tiled.pixel_pitch, 0, &info);
+@@ -32372,7 +32386,10 @@
+         totalBytes >= kNMV2OwnedPoolTexMinBytes && totalBytes <= nm_v2_owned_tex_pool_max_single_bytes());
+     NmV2ResourceInfo info{};
+     uint64_t poolEpoch = 0ULL;
+-    BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
++    const BOOL gpuOnlyRT = poolEligible && desc.usage == MTLTextureUsageRenderTarget &&
++        (desc.storageMode == MTLStorageModeMemoryless ||
++         (desc.storageMode == MTLStorageModePrivate && sampleCount > 1));
++    BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D gpuOnly:gpuOnlyRT
+                                              allocBytes:totalBytes
+                                                  layout:NM_LAYOUT_LINEAR
+                                             pixelFormat:fmt
+@@ -32382,7 +32396,7 @@
+                                             sampleCount:(uint32_t)sampleCount
+                                                 outInfo:&info
+                                                outEpoch:&poolEpoch];
+-    if (gotBo && !info.cpu_ptr) {
++    if (gotBo && !gpuOnlyRT && !info.cpu_ptr) {
+         nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                info.token_kind, info.token_flags);
+         info = NmV2ResourceInfo{};
+@@ -32391,14 +32405,18 @@
+     }
+     if (!gotBo) {
+         poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+-        int32_t arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
++        int32_t arc = gpuOnlyRT ? nm_v2_alloc_gpu_rt(st->_dev, totalBytes, fmt, NM_LAYOUT_LINEAR,
++                    (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr, &info) :
++                    nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
+                                            (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
+                                            0, &info);
+         if (arc != NM_V2_OK) {
+             [st _reclaimGpuMemoryForAllocFailure];
+             poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+             info = NmV2ResourceInfo{};
+-            arc = nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
++            arc = gpuOnlyRT ? nm_v2_alloc_gpu_rt(st->_dev, totalBytes, fmt, NM_LAYOUT_LINEAR,
++                    (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr, &info) :
++                    nm_v2_resource_alloc(st->_dev, NM_RES_TEXTURE_2D, totalBytes, 4096, fmt,
+                                        (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr,
+                                        0, &info);
+             if (arc != NM_V2_OK) {

@@ -29,14 +29,15 @@ as provenance and are not current status.
 See the [R24 integration report](docs/NX769J-R24.md) for the tested image hashes,
 menu behavior and remaining device checks.
 
-## AdrenoMetal and metal2vulkan on 24A446
+## NativeMetal V2 on 24A446
 
-This branch builds the [NX789J frontend port](docs/NX769J-M2V.md) for
-Adreno 750 with Mesa Turnip and the NX769J NativeAdreno ABI. The iOS bundle
-keeps the name NativeAdrenoMetal for Metal device discovery. The paired DPU
-path rotates three BGRA pages in the firmware display reservation. RGhA frames
-still need conversion. Check the release-specific CDC evidence before drawing
-conclusions about rendering quality or performance.
+This branch builds [NativeMetal V2](docs/NATIVEMETAL-IOS27.md) for Adreno
+750. The offline Metal conversion shader writes BGRA to a staging buffer
+and the paired DPU path rotates three splash pages. The previous
+[Metal2Vulkan implementation](docs/NX769J-M2V.md) remains the comparison
+image at the local R54 tag. Use the `nativemetal` profile to test the
+renderer and check the R60 artifacts. SDK coverage and runtime support
+remain incomplete.
 
 ## iOS 27.0.1 kernel diagnostics
 

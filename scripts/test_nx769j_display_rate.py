@@ -6,6 +6,37 @@ summarize = runpy.run_path(str(Path(__file__).with_name("nx769j_display_rate.py"
 
 
 class FrameTests(unittest.TestCase):
+    def test_cpu1_records_preserve_split_gpu_rows_and_reset_flags(self):
+        def sample(beat, peak):
+            return (f"\r\nNX769J WD CPU1 seen=0x{beat:016x} left_ms=0x{14901:016x} "
+                    f"fault=0x{0:016x} peak_dC=0x{peak:016x} thermal=0x{0:016x}\r\n").encode()
+        stop = (f"\r\nNX769J WD RESET trip seen=0x{42:016x} fault=0x{0:016x} "
+                f"peak_dC=0x{902:016x} thermal=0x{1:016x}\r\n").encode()
+        data = (sample(0, 0) + b"NX769J AC" + sample(41, 727) + b"CESS n=1 scoped=1/1 "
+                b"imports_kib=1/0 owned_kib=1/1 walked=4/4 full=9/9\n" + sample(42, 0xfffffe6f))
+        report = summarize(data + stop)
+        self.assertEqual(len(report["gpu_access"]), 1)
+        wd = report["watchdog"]
+        self.assertEqual((wd["samples"], wd["max_observed_c"], wd["min_lease_ms"]), (2, 72.7, 14901))
+        self.assertIsNone(wd["last"]["peak_c"])
+        self.assertEqual((wd["reset"]["reason"], wd["reset"]["peak_c"]), ("trip", 90.2))
+        self.assertIsNone(summarize(data + stop[:-1])["watchdog"]["reset"])
+
+    def test_motion_weights_by_frames_time_and_hid_samples(self):
+        def window(end, n, us, gpu, touches, age):
+            return (f"NX769J RATE end={end} format=BGRA n={n} us={us} mdp=60 counter=360a4 "
+                    f"cache=0 convert=0 post=0 latch=0 max=0 late=0\n"
+                    f"NX769J FLOW end={end} n={n} producer=0 queue=0 fence=0 gpu_n={gpu} "
+                    f"gpu=20000 map=0 touches={touches} age=0 to_latch={age} peak=0\n").encode()
+        idle = window(1, 20, 1000000, 20, 0, 0)
+        self.assertIsNone(summarize(idle)["motion"])
+        a = window(2, 4, 100000, 4, 2, 120000)
+        b = window(3, 6, 400000, 2, 1, 30000)
+        sample = summarize(idle + a + a + b)["motion"]
+        self.assertEqual((sample["frames"], sample["gpu_frames"], sample["fps"]), (10, 6, 20))
+        self.assertEqual(sample["stage_ms"]["gpu_roundtrip"], 4)
+        self.assertEqual(sample["latest_hid_age_at_latch_ms"], 50)
+
     def test_access_keeps_driver_phase_counts_separate(self):
         data = (b"NX769J ACCESS n=16 scoped=50/48 imports_kib=1024/0 "
                 b"owned_kib=768/256 walked=110/107 full=3/2\r\n")

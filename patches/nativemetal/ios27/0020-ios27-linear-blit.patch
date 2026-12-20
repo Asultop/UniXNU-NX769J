@@ -1,0 +1,80 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -23774,6 +23774,23 @@
+     return out;
+ }
+ 
++// NX769J: only use the A2D row path for fully bounded, aligned linear images.
++static bool nx_linear_blit_offset(uint64_t va, uint64_t bytes, uint64_t base,
++                                  uint64_t pitch, uint64_t width, uint64_t height,
++                                  uint64_t x, uint64_t y, uint64_t w, uint64_t h,
++                                  uint32_t bpp, uint64_t *offset) {
++    if (!va || !bytes || bytes > UINT64_MAX - va || base >= bytes ||
++        !pitch || pitch > 0x1fffff || width > 16384 || height > 16384 ||
++        (bpp != 4 && bpp != 8) || width * bpp > pitch ||
++        !w || !h || x >= width || w > width - x || y >= height || h > height - y)
++        return false;
++    const uint64_t start = y * pitch + x * bpp;
++    if (start + (h - 1) * pitch + w * bpp > bytes - base ||
++        (((va + base) | pitch | (x * bpp)) & 63u) != 0) return false;
++    *offset = base + start;
++    return true;
++}
++
+ @implementation NMV2BlitCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBlitCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -24762,6 +24779,53 @@
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
+         }
++        return;
++    }
++    // Keep private 2D color rectangles on the command queue. The T2B payload
++    // accepts a linear destination VA and pitch, with exact read/write relocs.
++    // Never treat an IOSurface, shadow or aliased heap view as a raw buffer.
++    auto owned = [](NMV2Texture *t) {
++        return t->_layout == NM_LAYOUT_LINEAR && t->_desc.textureType == MTLTextureType2D &&
++            t->_desc.storageMode == MTLStorageModePrivate && t->_res.token_id &&
++            !t->_parentTexture && !t->_parentBuffer && !t->_heap && !t->_smallSlab &&
++            !t->_aliasable && !t->_iosurface && !t->_iosurfaceRoot &&
++            !t->_iosurfaceShadowRoot && !t->_isBufferShadow && !t->_rootRes.token_id;
++    };
++    uint64_t srcStart = 0, dstStart = 0;
++    if (!isMsaaOrDsCopy && !d->_gpuReadOnly && sourceSize.depth == 1 &&
++        !sourceOrigin.z && !destinationOrigin.z && !sourceSlice && !destinationSlice &&
++        sFmt == dFmt && bw == 1 && bh == 1 && s->_desc.pixelFormat == d->_desc.pixelFormat &&
++        (s->_desc.pixelFormat == MTLPixelFormatBGRA8Unorm ||
++         s->_desc.pixelFormat == MTLPixelFormatRGBA8Unorm ||
++         s->_desc.pixelFormat == MTLPixelFormatRGBA16Float) &&
++        owned(s) && owned(d) && s->_res.token_id != d->_res.token_id &&
++        nx_linear_blit_offset(s->_res.gpu_va, s->_res.size_bytes, srcBase, srcPitch, sw, sh,
++                              sourceOrigin.x, sourceOrigin.y, sourceSize.width, sourceSize.height, bpp, &srcStart) &&
++        nx_linear_blit_offset(d->_res.gpu_va, d->_res.size_bytes, dstBase, dstPitch, dw, dh,
++                              destinationOrigin.x, destinationOrigin.y, sourceSize.width, sourceSize.height, bpp, &dstStart) &&
++        (s->_res.gpu_va + s->_res.size_bytes <= d->_res.gpu_va + dstStart ||
++         d->_res.gpu_va + d->_res.size_bytes <= s->_res.gpu_va + srcStart)) {
++        std::vector<NMV2CmdPhysAccess> acc;
++        nm_v2_append_texture_accesses(acc, s, NO);
++        nm_v2_append_texture_accesses(acc, d, YES);
++        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
++        [_cmdBuf->_retainedObjects addObject:s];
++        [_cmdBuf->_retainedObjects addObject:d];
++        const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
++            _cmdBuf->_batch,
++            s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
++            srcBase, (uint32_t)sw, (uint32_t)sh, (uint32_t)srcPitch,
++            (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
++            (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
++            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
++            dstStart, (uint32_t)dstPitch);
++        if (rc != NM_V2_OK) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(rc, @"linear GPU rectangle copy failed");
++            }
++            return;
++        }
++        _cmdBuf->_hasGpuCommands = YES;
+         return;
+     }
+     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {

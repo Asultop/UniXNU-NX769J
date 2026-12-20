@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import zlib
 
-from nx769j_cdc_boot import BOOT_LEASE
+from nx769j_cdc_boot import BOOT_LEASE, ObserverText
 from nx769j_gop_preview import HEIGHT, WIDTH, V2_HEIGHT, V2_WIDTH, V3_HEIGHT, V3_WIDTH, captures, previews, rgb888
 
 
@@ -28,6 +28,19 @@ def timed(seq=1, copy=9, us=5_000_000_002, y=0, repeat=V2_HEIGHT, encoded=None):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_cpu1_watchdog_interleaved_with_pixels(self):
+        record = (b'\r\nNX769J WD CPU1 seen=0x0000000000000100 left_ms=0x0000000000003a41 '
+                  b'fault=0x0000000000000000 peak_dC=0x00000000000001cb thermal=0x0000000000000000\r\n')
+        row = timed()
+        for cut in range(len(record)+1):
+            messages = []
+            parser = ObserverText(messages.append)
+            before = parser.console(row[:-6] + record[:cut])
+            after = parser.console(record[cut:] + row[-6:])
+            self.assertEqual(before + after + parser.pending, row)
+            self.assertIn(record.strip().decode(), messages)
+        self.assertEqual(len(list(captures(BOOT_LEASE + row[:-6] + record + row[-6:]))), 1)
+
     def test_late_native_samples_keep_legacy_bounds(self):
         def packet(seq):
             encoded = struct.pack('<HH', V3_WIDTH, 0x1234)

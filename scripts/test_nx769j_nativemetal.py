@@ -74,8 +74,11 @@ class TestPinsAndPatchSeries(unittest.TestCase):
             "rust/backend-xnu-adreno/src/transport.rs",
             "rust/native-metal-v2-ffi/src/lib.rs",
         }
+        generated = set()
         for item in patches:
-            names.update(re.findall(r"^--- a/(.+)$", item.read_text(encoding="utf-8"), re.M))
+            diff = item.read_text(encoding="utf-8")
+            names.update(set(re.findall(r"^--- a/(.+)$", diff, re.M)) - generated)
+            generated.update(re.findall(r"^--- /dev/null\n\+\+\+ b/(.+)$", diff, re.M))
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -113,11 +116,11 @@ class TestPinsAndPatchSeries(unittest.TestCase):
             applied, skipped = fetch.apply_series(root, directory)
             self.assertEqual(len(applied), len(patches))
             self.assertEqual(skipped, [])
-            before = {name: (root / name).read_bytes() for name in names}
+            before = {name: (root / name).read_bytes() for name in names | generated}
             applied, skipped = fetch.apply_series(root, directory)
             self.assertEqual(applied, [])
             self.assertEqual(len(skipped), len(patches))
-            self.assertEqual(before, {name: (root / name).read_bytes() for name in names})
+            self.assertEqual(before, {name: (root / name).read_bytes() for name in names | generated})
 
     def test_patches_target_expected_upstream_paths(self):
         fetch = load("fetch-nx769j-nativemetal.py")

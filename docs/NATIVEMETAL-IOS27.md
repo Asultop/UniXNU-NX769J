@@ -32,6 +32,50 @@ GENERATED_INCLUDE` on the compiler host. The iPhoneOS 26.5 audit found
 individual checks. This metric does not establish runtime compatibility.
 Read [the earlier runs](NATIVEMETAL-IOS27-USERLAND.md) as historical evidence.
 
+## R60 performance changes
+
+Patch 0018 separates standalone memoryless and eligible private MSAA
+attachments from CPU-visible texture pool entries. Shared resources, UBWC
+metadata and all single-sample private textures keep their CPU views.
+The PM4 ring starts at 256 KiB and grows on demand. Patch 0019 moves
+backboardd onto the display scheduling path and completes eligible
+conversion submissions on the waiting thread. The dedicated worker still
+waits for the hardware fence. Patch 0020 submits supported non-overlapping
+linear private color rectangles to the GPU. Shared surfaces and aliased
+resources retain the original copy rules.
+
+The kernel coalesces cache barriers across fragmented ranges for at most
+64 pages per batch. Run `python scripts/nx769j_display_rate.py CDC_RAW
+--motion` for fresh HID windows and `--watchdog` for physical CPU1
+observations. The reported HID age is a correlation at the display latch.
+Use `python tools/nx769j_pipeline.py test --profile nativemetal` with the
+signed build and pristine source paths from `configs/pipeline.toml`.
+The build and package commands verify a pinned set of five artifacts.
+
+### NX769J hardware comparison
+
+The two 24A446 attachments had different gestures and sample durations.
+Use the paired RATE and FLOW windows containing recent HID input.
+
+| Metric | R59 | R60 |
+| --- | ---: | ---: |
+| Active intervals | 75 | 301 |
+| GPU conversions | 75 | 301 |
+| Frames per second | 10.76 | 16.94 |
+| Display controller Hz | 60.24 | 60.31 |
+| Fence wait in ms | 19.41 | 16.35 |
+| GPU conversion round trip in ms | 37.67 | 16.96 |
+| Last HID event age at latch in ms | 127.67 | 74.14 |
+| Correlated HID samples | 31 | 90 |
+
+Across 144 and 416 cumulative worker samples respectively, driver-wide
+cache work fell from 22.08 to 9.52 ms per conversion interval. Other
+submissions may overlap this time. R60 observed 421 swaps, zero GOP errors,
+no logged conversion failures and no Preferences exit. The operator
+reported normal display output and smoother interaction. The highest
+periodic CPU1 temperature sample was 75.3 C. These samples do not verify
+the thermal stop in hardware or determine why earlier boots reset.
+
 ## Source pins
 
 | Input | Revision |
