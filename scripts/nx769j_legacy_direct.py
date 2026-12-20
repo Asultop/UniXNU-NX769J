@@ -107,11 +107,33 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
         directOn=true;''', "qualified VIG activation")
     text = _replace_once(text, "if(pending && !late){armLatchTimer(false);return;}",
                          """if(nxLatchPending(flush,late)) {
+            if(!late && nxReview)nxReviewQueue();
             if(late)latchTimer->setTimeoutUS(4000);
+            else if(nxReview)latchTimer->setTimeoutUS(100);
+            else if(nxSplash && nxPipeMask==3 && vsyncHz==60 && nxSubmitSource==nxMdpFrame)
+                armLatchTimer(false);
             else if(unsigned delay=nxRetryUs(vsyncHz))latchTimer->setTimeoutUS(delay);
             else armLatchTimer(false);
             return;
         }""", "confirmed latch")
+    text = _replace_once(text, "        const native_latch::Config cfg=",
+                         """        if(unsigned delay=nxPaceDelay(now,vsyncHz)) {
+            latchCoarseWake=delay>150;
+            latchTimer->setTimeoutUS(delay);
+            return;
+        }
+        const native_latch::Config cfg=""", "bounded paired latch timer")
+    text = _replace_once(text, "            addValidated(request);stat(0);",
+                         """            addValidated(request);
+            if(reason==0 && primary && logicalPM && gopDirectPipeline && directOn &&
+               nxSplash && latchTimer && latchRequest && request!=latchRequest &&
+               !nxReview && !nxNext.request && !stagedRequest && !gpuRequest &&
+               !nxDraining && !nxOffered && !nxSlowLatch && nxRate.begin) {
+                nxReview=2;
+                ++nxNudges;
+                latchTimer->setTimeoutUS(80);
+            }
+            stat(0);""", "revisit newly validated successor")
     text = _replace_once(text, "if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;",
                          "", "account slow latches once")
     text = _replace_once(text, "flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;",
@@ -165,7 +187,8 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                          """            fenceWatchArmed=true;
             ++nxWakeArms;
             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],known?fenceTarget:0,useSurf);
-            fenceTimer->setTimeoutUS(known?400:200);""", "bound the software wake fallback")
+            const bool interactive=directOn && nxSplash && !fenceSlow && ns<30000000ull;
+            fenceTimer->setTimeoutUS(interactive?(known?150:175):(known?400:200));""", "bound the software wake fallback")
     # Owner counts require nx769j-gpu-diag=1. The pinned Adreno740 provider
     # reports state 0 before publication, 1 for busy, 2 for a valid snapshot
     # and 3 for a failed query. The CPU-only board stub also reports 0.
@@ -180,6 +203,7 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = _replace_once(text, "    bool traceGpuComplete=false;", """    bool traceGpuComplete=false;
     unsigned nxFenceFrames=0,nxBusy=0,nxIdleHits=0,nxQueries=0,nxClear=0,nxPending=0;
     unsigned nxKnownTickets=0,nxNarrowed=0;
+    unsigned nxSingleWait=0,nxWalkReady=0;
     unsigned nxWakeArms=0,nxWakeLock=0,nxWakeFence=0,nxWakeStale=0;""",
                          "display fence counters")
     text = _replace_once(text, "E1Snapshot *outE1=nullptr) {",
@@ -201,7 +225,13 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = _replace_once(text, ready, """bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
         // One bounded lookup per swap, outside the GPU lock. If any import
         // is unresolved, preserve the original frozen target and poll it.
-        if(!ready && capture && gopSurfaceFence && nxSplash && source && directPages) {
+        // When exactly one fence is outstanding, wait for it. The last
+        // R71 run did not clear or narrow a single writer query. Walking
+        // 5,425 pages just to rediscover a single job stalls the work loop.
+        if(!ready && capture && directOn && nxSplash && gopSurfaceFence &&
+           source && directPages && submitted-retired==1u) {
+            ++nxSingleWait;
+        } else if(!ready && capture && gopSurfaceFence && nxSplash && source && directPages) {
             ++nxQueries;
             uint32_t writer=fenceTarget;
             if(nx769j_surface_ticket(source,directPages,fenceTarget,&writer) &&
@@ -212,6 +242,17 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
                     ++nxNarrowed;
                     fenceTarget=writer;
                     ready=int32_t(retired-writer)>=0;
+                }
+            }
+            // The producer may have completed during prepare/lookup. Read
+            // the global retired prefix again without moving our target.
+            if(!ready && directOn && &native_adreno_fences_detail) {
+                uint32_t newer=0,prefix=0,proof[3]={};
+                if(native_adreno_fences_detail(&newer,&prefix,proof) &&
+                   int32_t(newer-fenceTarget)>=0 && int32_t(prefix-fenceTarget)>=0) {
+                    retired=prefix;
+                    ++nxWalkReady;
+                    ready=true;
                 }
             }
         }
@@ -282,11 +323,15 @@ extern "C" void nx769j_half_staged(uint64_t,uint64_t,const uint32_t *);''', "mea
     text = text[:begin] + text[end:]
     text = _replace_once(text, "        nxRate.posted=latchStart;\n        armLatchTimer(true);",
                          """        nxRate.posted=latchStart;
+        nxReview=0;
         armLatchTimer(true);
         if(nxSplash)nxTryNext();""", "offer queued successor after flip")
     text = _replace_once(text, "        nxRateComplete(mach_absolute_time(),frame);",
                          """        nxRateComplete(mach_absolute_time(),frame);
         if(nxConfirmed<3 || !((nxConfirmed+1)%64)) {
+            IOLog("NX769J PACE n=%u single=%u fresh=%u nudges=%u staged=%u coarse=%u fine=%u unphased=%u\\n",
+                  nxConfirmed+1,nxSingleWait,nxWalkReady,nxNudges,nxRevisited,
+                  nxCoarseChecks,nxFineChecks,nxUnsyncedChecks);
             IOLog("NX769J WAKE n=%u source=%u arms=%u lock=%u fence=%u timer=%llu stale=%u\\n",
                   nxConfirmed+1,unsigned(fenceWakeSource!=nullptr),nxWakeArms,nxWakeLock,nxWakeFence,
                   (unsigned long long)native_legacy_e1_stats[13],nxWakeStale);

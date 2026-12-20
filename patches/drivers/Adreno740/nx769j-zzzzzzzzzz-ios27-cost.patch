@@ -1,0 +1,52 @@
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -68,4 +68,5 @@
+         NativeAdrenoVm *vm=nullptr;   /* the GPU address space (process page table) the job's buffers belong to */
+         uint32_t context=0;           /* the ring context it ran in (NativeAdrenoRing::useContext) */
++        uint64_t nx_issue_us=0;
+         uint64_t submit_us=0;         /* the clock when the write pointer moved (0: no clock), and the GPU level then (native_gpu_dcvs) */
+         uint32_t level=0;
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -4,4 +4,6 @@
+ #include "NativeAdrenoSubmit.h"
+ #include "AdrenoPM4.h"
++#include "Nx769jProducerStats.h"
++extern "C" int32_t nx769j_presenter_pid(void);
+ #include "GpuJobOwners.h"
+ #include <IOKit/IOLib.h>
+@@ -356,4 +358,5 @@
+ {
+     IOReturn status=kIOReturnSuccess;
++    const uint64_t nx_seen=clock_now_?clock_now_(clock_cookie_):0;
+     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
+     // Acquire completion writes before dropping the final mapping holds.
+@@ -376,4 +379,16 @@
+         if(executed && !job.nx_suppressed && !job.replays && job.owner>0 && r && stamped==31)
+             nx769j_cp_record(uint32_t(job.owner),job.fence,r->lastSubmitted(),stamped,start,end);
++        if(executed && !job.replays && !job.nx_suppressed && r && clock_now_ &&
++           job.owner>0 && job.owner==nx769j_presenter_pid() && !job.plan.owned) {
++            static nx769j_gpu::ProducerStats totals;
++            const bool narrowed=job.plan.complete && job.plan.render.count;
++            if(totals.add(narrowed,job.nx_issue_us,job.submit_us,nx_seen,clock_now_(clock_cookie_),
++                          stamped,job.fence,r->lastSubmitted(),start,end)) {
++                IOLog("NX769J PRODUCER n=%u scoped=%u issue_us=%llu observe_us=%llu retire_us=%llu cp_us=%llu valid=%u\n",
++                      totals.jobs,totals.bounded,(unsigned long long)totals.issue,
++                      (unsigned long long)totals.observed,(unsigned long long)totals.retire,
++                      (unsigned long long)totals.gpu,totals.valid);
++            }
++        }
+         gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
+         if(native_adreno_tl_cap) {
+@@ -483,4 +498,5 @@
+     }
+     uint32_t value=0;
++    const uint64_t nx_issue=clock && clock->now_us?clock->now_us(clock->cookie):0;
+     /* int-070: the first IB word as the kernel's cacheable alias and DRAM see it before any maintenance, then DRAM after the CPU
+      * caches over every mapped BO are cleaned and invalidated. The board shows the last submission's record on a stall. */
+@@ -599,4 +615,5 @@
+     job->loaded=uint8_t(preemption()?preempt_.loaded():0);job->flight=preemption() && preempt_.inFlight()?1:0;
+     if(preemption()) {fence_issued_=value;noteFence(value,uint8_t(index));}
++    job->nx_issue_us=nx_issue;
+     job->submit_us=clock && clock->now_us?clock->now_us(clock->cookie):0;
+     if(clock && clock->now_us) {clock_now_=clock->now_us;clock_cookie_=clock->cookie;}

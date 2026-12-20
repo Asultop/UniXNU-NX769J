@@ -26,3 +26,5 @@
 0026-ios27-owned-bo.patch
 0027-ios27-shader-cache.patch
 0028-ios27-cp-clock.patch
+0029-ios27-render-bo.patch
+0030-ios27-render-pacing.patch

@@ -9,6 +9,8 @@ namespace nx769j_access {
 constexpr unsigned Max = 60;
 constexpr unsigned Method = 19, PacketBytes = 4080, Capability = 8;
 constexpr uint32_t Owned = 1u << 24;
+constexpr uint32_t Render = 1u << 25;
+constexpr unsigned RenderMax = 384;
 constexpr uint32_t Read = 1u << 30, Write = 1u << 31, Pages = Read - 1;
 struct Range {
     uint64_t handle;
@@ -44,11 +46,50 @@ struct Scanout {
     }
 };
 
+// The prefix of the 128 IB records is still the original command list.
+// The first spare word contains "NXRM" and the number of sorted, unique
+// owned roots. IB backing stores come from the actual prefix, including
+// the IB2 blocks appended by the PM4 uploader.
+struct RenderSet {
+    uint64_t handles[RenderMax];
+    unsigned count;
+
+    template<class IB, size_t Slots, class Lookup>
+    bool resolve(const IB (&buffers)[Slots],unsigned commands,Lookup lookup) {
+        static_assert(Slots==128 && sizeof(IB)==24);
+        count=0;
+        if(!commands || commands>=Slots)return false;
+        const uint64_t tag=buffers[commands].handle;
+        const unsigned roots=uint32_t(tag);
+        if((tag>>32)!=0x4e58524d || !roots || roots>=(Slots-commands)*3 ||
+           commands+roots>RenderMax)return false;
+        unsigned used=0;
+        uint64_t previous=0;
+        for(unsigned i=1;i<=roots;++i) {
+            const auto &b=buffers[commands+i/3];
+            const uint64_t raw=i%3==1?b.iova:i%3==2?b.bytes:b.handle;
+            if(raw<=previous || !lookup(raw,handles[used]))return false;
+            previous=raw;
+            ++used;
+        }
+        for(unsigned i=0;i<commands;++i) {
+            uint64_t ib=0;
+            if(!lookup(buffers[i].handle,ib))return false;
+            unsigned j=0;
+            while(j<used && handles[j]!=ib)++j;
+            if(j==used)handles[used++]=ib;
+        }
+        count=used;
+        return true;
+    }
+};
+
 struct Plan {
     Range entries[Max];
     unsigned count;
     bool complete;
     bool owned;
+    RenderSet render;
 
     // Resolve handles while holding the client/VM lock. Never carry a
     // userspace handle or a movable mapping pointer across a fence.
@@ -57,6 +98,7 @@ struct Plan {
         count = 0;
         complete = false;
         owned = false;
+        render.count = 0;
         if ((flags & ~Owned) != 3 || size > Max || (size && !input)) return false;
         if ((flags & Owned) && size < 5) return false;
         for (unsigned i = 0; i < size; ++i) {

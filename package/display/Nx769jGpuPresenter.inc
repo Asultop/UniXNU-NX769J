@@ -26,6 +26,7 @@ static_assert(sizeof(Mapping)==16);
 // One successful framebuffer client owns the conversion path for the boot.
 // If it goes away, retain the mappings until teardown and use CPU fallback.
 task_t compositor;
+int32_t presenterPid;
 IOBufferMemoryDescriptor *target;
 IOMemoryMap *targetView;
 unsigned preparing,failed,ready,completed;
@@ -138,6 +139,10 @@ extern "C" void nx769j_cp_record(uint32_t pid,uint32_t fence,uint32_t latest,uin
     gcCp.put(__atomic_load_n(&gcSequence,__ATOMIC_ACQUIRE),pid,fence,latest,status,begin,end);
 }
 
+extern "C" int32_t nx769j_presenter_pid(void) {
+    return __atomic_load_n(&presenterPid,__ATOMIC_ACQUIRE);
+}
+
 extern "C" void nx769j_display_client_opened(void) {
     if(__atomic_load_n(&compositor,__ATOMIC_ACQUIRE))return;
     char name[32]={};
@@ -147,7 +152,10 @@ extern "C" void nx769j_display_client_opened(void) {
     task_reference(task);
     if(!__atomic_compare_exchange_n(&compositor,&none,task,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
         task_deallocate(task);
-    else IOLog("NX769J GC compositor pid=%d\n",proc_selfpid());
+    else {
+        __atomic_store_n(&presenterPid,proc_selfpid(),__ATOMIC_RELEASE);
+        IOLog("NX769J GC compositor pid=%d\n",proc_selfpid());
+    }
 }
 
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void) { return nullptr; }

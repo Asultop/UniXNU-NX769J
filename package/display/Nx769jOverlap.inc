@@ -7,6 +7,7 @@
         E1Snapshot proof{};
     } nxNext;
     unsigned nxEligible=0,nxOffers=0,nxEarly=0,nxLate=0,nxAborted=0;
+    unsigned nxReview=0,nxNudges=0,nxRevisited=0;
 
     void nxCancelNext() {
         if(!nxNext.request)return;
@@ -133,9 +134,22 @@
         if(!next || next==latchRequest || seqOf(next) || !isValidated(next) || presentNotDue(next))return;
         const auto validation=validatedMachAt(next);
         if(!validation)return;
+        nxReview=0;
         ++nxEligible;
         nxNext.request=next;
         nxNext.validated=validation;
         nxNext.entry=mach_absolute_time();
         nxAdvance();
+    }
+
+    // validateSwap can precede insertion into the family queue. Keep no
+    // pointer to that request. Resolve the live successor under the gate,
+    // twice at most, and let the regular kick win when it arrives first.
+    void nxReviewQueue() {
+        if(!nxReview)return;
+        --nxReview;
+        if(nxNext.request || gpuRequest || !latchRequest) {nxReview=0;return;}
+        const unsigned eligible=nxEligible;
+        nxTryNext();
+        if(nxEligible!=eligible)++nxRevisited;
     }

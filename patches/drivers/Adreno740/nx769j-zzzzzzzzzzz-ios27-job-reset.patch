@@ -1,0 +1,31 @@
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -79,4 +79,12 @@
+         uint8_t loaded=0,flight=0;    /* the ring the CP ran when it was submitted, and whether a switch was in flight then */
+         uint8_t replays=0;            /* how many GPU restarts replayed it */
++        // The extended handle and render tables no longer fit twice on
++        // one XNU kernel stack. Reset heap storage directly, including
++        // nonzero defaults, even on the poisoned submission path.
++        void reset() {
++            static_assert(__is_trivially_copyable(Job), "job owns no C++ objects");
++            static constexpr Job initial{};
++            __builtin_memcpy(this,&initial,sizeof(initial));
++        }
+         uint8_t nx_owner=0xff;        /* board diagnostic bucket, not used for scheduling */
+         bool nx_suppressed=false;    /* recovery replaced the job's commands with a NOP */
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -403,5 +403,5 @@
+         }
+     }
+-    job={};
++    job.reset();
+     // Publish only after cache acquire and handle retirement on both rings.
+     if(executed && !display_idle_.submitting && !outstanding()) {
+@@ -601,5 +601,5 @@
+          * referenced buffers cannot be retired here. */
+         if(target->poisoned()) {
+-            *job=Job{};++stats_.poisoned_jobs;
++            job->reset();++stats_.poisoned_jobs;
+             for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
+             job->count=handle_count;job->queue=queue;job->active=true;job->vm_next=vm_->nextHandle();job->vm=vm;

@@ -49,6 +49,7 @@ void nx769j_gpu_report(void);
 
 extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern "C" bool nx769j_gpu_render_cool(void) __attribute__((weak_import));
+extern "C" uint64_t nx769j_last_touch_abs(void) __attribute__((weak_import));
 
 namespace {
 constexpr unsigned kLines = 40, kWidth = 168, kMaxMode = 11;
@@ -462,13 +463,21 @@ void displayVotes()
        gStartup.gpu[Policy::Render].hz!=578000000)return;
     Policy policy;
     unsigned changes=0;
-    printf("NX769J GPU display vote armed floor=231 render=578 hold_ms=250\n");
+    unsigned touch=1,bw=0;
+    PE_parse_boot_argn("nx769j-gpu-touch",&touch,sizeof(touch));
+    const bool interactive=touch==1 && nx769j_last_touch_abs &&
+        gStartup.gpu_count>Policy::Interactive && gStartup.gpu[Policy::Interactive].hz==834000000 &&
+        ShengGmuPerfVote(Policy::Interactive,&bw)==Policy::Interactive && bw==6;
+    printf("NX769J GPU display vote armed floor=231 render=578 hold_ms=250 touch_mhz=%u\n",
+           interactive?834u:0u);
     for(;;) {
         IOSleep(16);
         const uint64_t since=__atomic_load_n(&native_legacy_last_display_wait,__ATOMIC_ACQUIRE);
+        const uint64_t lastTouch=interactive?nx769j_last_touch_abs():0;
         const uint64_t now=mach_absolute_time();
-        uint64_t age=UINT64_MAX;
+        uint64_t age=UINT64_MAX,touchAge=UINT64_MAX;
         if(since && now>=since)absolutetime_to_nanoseconds(now-since,&age);
+        if(lastTouch && now>=lastTouch)absolutetime_to_nanoseconds(now-lastTouch,&touchAge);
         const bool ok=policy.update(age,nx769j_gpu_render_cool(),[&](unsigned level) {
             unsigned bw=0;
             const unsigned perf=ShengGmuPerfVote(level,&bw);
@@ -478,11 +487,11 @@ void displayVotes()
             size_t count=0;
             const unsigned rc=AdrenoHfiExchange(&gColdDevice.hfi,30,vote,3,1000,hfiWait,out,16,&count,&error);
             ++changes;
-            if(changes<=16 || !(changes%32) || rc || error)
+            if(changes<=16 || !(changes%32) || perf==Policy::Interactive || rc || error)
                 printf("NX769J GPU display vote n=%u level=%u mhz=%u bw=%u rc=%u error=%x\n",
                        changes,perf,unsigned(gStartup.gpu[perf].hz/1000000),bw,rc,error);
             return !rc && !error;
-        });
+        },touchAge);
         if(!ok) {
             printf("NX769J GPU display vote stopped level=%u\n",policy.current);
             return;

@@ -34,6 +34,16 @@ int main() {
     assert(lost.update(0,true,ack));
     assert(!lost.update(0,false,[](unsigned){return false;}));
     assert(lost.blocked && !lost.current);
+    DisplayVote drag;
+    count=0;
+    assert(drag.update(UINT64_MAX,true,ack,0) && sent[0]==11);
+    assert(drag.update(0,true,ack,179999999) && count==1);
+    assert(drag.update(0,true,ack,180000000) && sent[1]==6);
+    assert(drag.update(0,true,ack,0) && sent[2]==11);
+    assert(drag.update(0,false,ack,0) && sent[3]==1);
+    assert(drag.update(UINT64_MAX,true,ack,180000000) && count==4);
+    assert(!drag.update(0,true,rejectHigh,5) && sent[4]==11 && sent[5]==1);
+    assert(drag.update(0,true,ack,0) && count==6 && drag.blocked);
 }
 """
         with tempfile.TemporaryDirectory() as directory:

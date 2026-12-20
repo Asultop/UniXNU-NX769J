@@ -169,6 +169,35 @@
         return nxSubmitFrame!=UINT32_MAX && current!=UINT32_MAX && delta && delta<0x80000000u;
     }
 
+    // R71's auto-refresh handoff advances the MDP counter at about 60.33 Hz.
+    // A single modulo-PLL sleep can cross the next edge when the previous
+    // observation was late. Bound each timer arm by the actual post-FLUSH
+    // frame number. This estimates a *poll time*, never a latch or a VSync.
+    unsigned nxCoarseChecks=0,nxFineChecks=0,nxUnsyncedChecks=0;
+    unsigned nxPaceDelay(uint64_t now,unsigned hz) {
+        if(!nxSplash || nxPipeMask!=3 || hz!=60 || nxSubmitSource!=nxMdpFrame)return 0;
+        const auto &r=nxRate;
+        const uint32_t delta=nxSubmitFrame-r.frame;
+        if(r.source!=nxSubmitSource || !r.last || r.last>now || delta>3 ||
+           r.frame==UINT32_MAX || nxSubmitFrame==UINT32_MAX) {
+            ++nxUnsyncedChecks;
+            return 200;
+        }
+        uint64_t ns=0;
+        absolutetime_to_nanoseconds(now-r.last,&ns);
+        const uint64_t elapsed=ns/1000;
+        const unsigned period=1000000u/hz;
+        // Account for both scheduling jitter and drift across skipped beats.
+        const unsigned fineStart=(delta+1)*period-(1800+delta*200);
+        if(elapsed>=fineStart || fineStart-elapsed<=120) {
+            ++nxFineChecks;
+            return 100;
+        }
+        ++nxCoarseChecks;
+        const uint64_t remaining=fineStart-elapsed;
+        return remaining>1600?1600:unsigned(remaining);
+    }
+
     // Schedule one coarse check on a stationary frame. An invalid line
     // counter falls back to the existing PLL and fine polling schedule.
     unsigned nxRetryUs(unsigned hz) const {

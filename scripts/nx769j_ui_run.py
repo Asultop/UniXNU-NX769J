@@ -10,7 +10,7 @@ import sys
 import time
 
 from nx769j_console_port import console_build
-from nx769j_display_rate import OBSERVER, PERF, TIMING, ACCESS
+from nx769j_display_rate import OBSERVER, PERF, TIMING, ACCESS, PRODUCER
 from nx769j_ui_fps import analyze
 
 PRESETS = {"desktop": ("left", "right"), "applib": ("up", "down"),
@@ -34,6 +34,26 @@ def plan(scene, rounds=None, pages=2, horizontal_ms=400):
     if scene == "desktop" and horizontal_ms == 360:
         names = [name + "360" for name in names]
     return setup, names * rounds, cleanup
+
+
+def producer_cost(data):
+    """Report CPU issue and retirement separately from the CP interval."""
+    rows = {}
+    for match in PRODUCER.findall(data):
+        n, *values = map(int, match)
+        if not n or values[0] > n or values[-1] > n or rows.setdefault(n,values) != values:
+            return None
+    if len(rows) < 2:
+        return None
+    lo,hi = min(rows),max(rows)
+    count = hi-lo
+    delta = [b-a for a,b in zip(rows[lo],rows[hi])]
+    scoped,issue,observe,retire,cp,valid = delta
+    if min(delta)<0 or scoped>count or valid>count or bool(cp)!=bool(valid):
+        return None
+    return dict(jobs=count, scoped=scoped, valid=valid, issue_ms=round(issue/count/1000,3),
+                observe_ms=round(observe/count/1000,3), retire_ms=round(retire/count/1000,3),
+                cp_ms=round(cp/valid/1000,3) if valid else None)
 
 
 def conversion_cost(data):
@@ -153,7 +173,7 @@ class Capture:
         report.update(scene=scene, labels=measured, start_us=start, expected=ids,
                       prelude_bytes=self.prelude, offset=begin, analyzed_bytes=len(self.data)-begin,
                       horizontal_ms=horizontal_ms if scene == "desktop" else None,
-                      conversion=conversion_cost(data), screen_verified=False)
+                      conversion=conversion_cost(data), producer=producer_cost(data), screen_verified=False)
         for gesture in report["gestures"]:
             gesture["duration_ms"] = round((gesture["end_us"]-gesture["start_us"])/1000, 3)
         diag = report["diagnostics"]
@@ -222,7 +242,7 @@ def summarize_pairs(paths):
             groups[ms].append(dict(path=str(directory), duration_ms=durations, hz=record["hz"],
                                     moving=checked["aggregate"]["moving"],
                                     first_ms=checked["aggregate"]["touch_to_latch_p50_ms"],
-                                    conversion=conversion_cost(data)))
+                                    producer=producer_cost(data), conversion=conversion_cost(data)))
     result = {}
     for speed, runs in groups.items():
         # Recover the integer number of panel refreshes before adding times.

@@ -1,0 +1,294 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -377,6 +377,22 @@
+ static inline bool nx_inline_conversion(bool dedicated, bool waiting, bool segments, bool shadow,
+                                         bool hasPresent, bool committed, bool fromSubmitQueue) {
+     return dedicated && !waiting && !segments && !shadow && !hasPresent && committed && !fromSubmitQueue;
++}
++
++// NX769J Method 19 consumes a 16-byte range. The CPU tag field used by
++// upstream's 24-byte ABI is never sent on this board. Omitting IOSurface
++// seeds leaves the original access list and conservative maintenance intact.
++// Managed NoCopy generations also affect Rust planning. Keep that path if a
++// managed root ever appears, even though iOS currently imports shared roots.
++static inline bool nx_plain_render_submit(bool compositor, uint32_t chip, bool managed) {
++    return compositor && chip == NM_ADRENO750_CHIP_ID && !managed;
++}
++
++// Only claim the one ready, directly submitted command. Never take work
++// from the worker or hide a prefix from the overlap checks on another CB.
++static inline bool nx_claim_render_head(bool compositor, bool worker, bool tracked,
++                                        bool waits, bool split, bool shadow, size_t ready) {
++    return compositor && !worker && !tracked && !waits && !split && !shadow && ready == 1;
+ }
+ 
+ static BOOL nm_v2_use_realtime_executors(void) {
+@@ -2613,6 +2629,9 @@
+     std::unordered_map<uint32_t, NMV2RwSeenIdentity> _rwSeenIoSurfaces;
+     uint64_t _diagSubmitCount;
+     std::atomic<uint64_t> _cpuDirtyEpoch;
++    std::atomic<bool> _nxSawManagedRoot;
++    std::atomic<uint64_t> _nxPlainSubmitCount;
++    std::atomic<uint64_t> _nxInlineHeadCount;
+     // #510: Shadow backing coordinator for non-64B-aligned IOSurface planes/slices.
+     NSLock *_directCommitLock; // #510 P5-5: closes window between quarantine check & nm_v2_batch_commit (order: _directCommitLock -> _shadowCond)
+     NSCondition *_shadowCond;
+@@ -3008,6 +3027,9 @@
+     _diagShadowUploadCount.store(0ULL, std::memory_order_relaxed);
+     _diagShadowWritebackCount.store(0ULL, std::memory_order_relaxed);
+     _diagInlineSubmitCount.store(0ULL, std::memory_order_relaxed);
++    _nxSawManagedRoot.store(false, std::memory_order_relaxed);
++    _nxPlainSubmitCount.store(0ULL, std::memory_order_relaxed);
++    _nxInlineHeadCount.store(0ULL, std::memory_order_relaxed);
+     _diagQueuedSubmitCount.store(0ULL, std::memory_order_relaxed);
+     _baseLimitsFilled.store(false, std::memory_order_relaxed);
+     _tier2HeapsReady.store(false, std::memory_order_relaxed);
+@@ -4099,6 +4121,7 @@
+         pending->_everGpuWritten.store(false, std::memory_order_relaxed);
+         if (reqVerified) {
+             pending->_vmSubranges = reqSubranges;
++            if (pending->_allViewsManaged) _nxSawManagedRoot.store(true, std::memory_order_release);
+             [_liveNoCopyRoots addObject:pending];
+         } else {
+             pending->_countedUnverified = YES;
+@@ -7058,11 +7081,13 @@
+         }
+         // #510 P1 #12: Always reject ANY direct access overlapping a quarantined faulted direct
+         // physical range — even when no Active shadow root currently exists on that range!
+-        for (const NMV2DirectAccessRecord &d : directAccesses) {
+-            if ([self _hasFaultedDirectRangeOverlappingLocked:d.range]) {
+-                [_shadowCond unlock];
+-                if (outFaulted) *outFaulted = YES;
+-                return NO;
++        if (!_faultedDirectRanges.empty()) {
++            for (const NMV2DirectAccessRecord &d : directAccesses) {
++                if ([self _hasFaultedDirectRangeOverlappingLocked:d.range]) {
++                    [_shadowCond unlock];
++                    if (outFaulted) *outFaulted = YES;
++                    return NO;
++                }
+             }
+         }
+         // #510 P1 #4/#5: Dynamically resolve direct accesses against the CURRENT `_liveShadowRoots`
+@@ -7213,16 +7238,9 @@
+     }
+ }
+ 
+-- (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+-                            outFence:(uint64_t *)outFence {
+-    if (!_dev || !batch) return NM_V2_ERR_BACKEND;
+-    _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
+-    static dispatch_once_t cpuTagOnce;
+-    static BOOL cpuTagDisabled = NO;
+-    dispatch_once(&cpuTagOnce, ^{
+-        const char *env = getenv("NM_V2_DISABLE_CPU_TAG");
+-        cpuTagDisabled = (env && env[0] == '1');
+-    });
++// Diagnostic sampling may take the IOSurface lock. Never hold the device's
++// direct submission gate while sampling or rescheduling a maintenance timer.
++- (void)_nxDidSubmitBatch {
+     static std::atomic<uint32_t> sPassEmitLogSubmits{0u};
+     auto logPassEmitPeriodic = [self]() {
+         const uint32_t n = sPassEmitLogSubmits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+@@ -7282,16 +7300,29 @@
+                    (unsigned long long)slabA);
+         }
+     };
+-    if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+-        const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+-        if (crc == NM_V2_OK) {
+-            logPassEmitPeriodic();
+-            const uint64_t nowNs = nm_v2_uptime_ns();
+-            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
+-                ? (nowNs + 3000ULL * 1000ULL * 1000ULL) : UINT64_MAX;
+-            [self _scheduleIoSurfaceSweepForDeadlineNs:deadlineNs];
+-        }
+-        return crc;
++    logPassEmitPeriodic();
++    const uint64_t nowNs = nm_v2_uptime_ns();
++    const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
++        ? (nowNs + 3000ULL * 1000ULL * 1000ULL) : UINT64_MAX;
++    [self _scheduleIoSurfaceSweepForDeadlineNs:deadlineNs];
++}
++
++- (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
++                            outFence:(uint64_t *)outFence {
++    if (!_dev || !batch) return NM_V2_ERR_BACKEND;
++    _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
++    static dispatch_once_t cpuTagOnce;
++    static BOOL cpuTagDisabled = NO;
++    dispatch_once(&cpuTagOnce, ^{
++        const char *env = getenv("NM_V2_DISABLE_CPU_TAG");
++        cpuTagDisabled = (env && env[0] == '1');
++    });
++    if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled)
++        return nm_v2_batch_commit(_dev, batch, outFence);
++    if (nx_plain_render_submit(nx_display_scheduler(), _devInfo.chip_id,
++                               _nxSawManagedRoot.load(std::memory_order_acquire))) {
++        _nxPlainSubmitCount.fetch_add(1u, std::memory_order_relaxed);
++        return nm_v2_batch_commit(_dev, batch, outFence);
+     }
+     NmV2ImportSeed stackSeeds[128];
+     uint32_t stackCount = 0u;
+@@ -7347,15 +7378,7 @@
+     [_ioSurfaceRootCond unlock];
+     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
+     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
+-    const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+-    if (crc == NM_V2_OK) {
+-        logPassEmitPeriodic();
+-        const uint64_t nowNs = nm_v2_uptime_ns();
+-        const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
+-            ? (nowNs + 3000ULL * 1000ULL * 1000ULL) : UINT64_MAX;
+-        [self _scheduleIoSurfaceSweepForDeadlineNs:deadlineNs];
+-    }
+-    return crc;
++    return nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+ }
+ 
+ - (void)_maybeTrimOnKernelPressure {
+@@ -7397,6 +7420,7 @@
+         if (_directCommitLock) [_directCommitLock lock];
+         const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+         if (_directCommitLock) [_directCommitLock unlock];
++        if (crc == NM_V2_OK) [self _nxDidSubmitBatch];
+         [self _maybeTrimOnKernelPressure];
+         return crc;
+     }
+@@ -7418,17 +7442,19 @@
+         }
+         if (mine) {
+             BOOL faulted = NO;
+-            for (const NMV2PhysRange &wr : mine->writeRanges) {
+-                if ([self _hasFaultedDirectRangeOverlappingLocked:wr]) {
+-                    faulted = YES;
+-                    break;
+-                }
+-            }
+-            if (!faulted) {
+-                for (const NMV2PhysRange &rr : mine->readRanges) {
+-                    if ([self _hasFaultedDirectRangeOverlappingLocked:rr]) {
++            if (!_faultedDirectRanges.empty()) {
++                for (const NMV2PhysRange &wr : mine->writeRanges) {
++                    if ([self _hasFaultedDirectRangeOverlappingLocked:wr]) {
+                         faulted = YES;
+                         break;
++                    }
++                }
++                if (!faulted) {
++                    for (const NMV2PhysRange &rr : mine->readRanges) {
++                        if ([self _hasFaultedDirectRangeOverlappingLocked:rr]) {
++                            faulted = YES;
++                            break;
++                        }
+                     }
+                 }
+             }
+@@ -7491,6 +7517,7 @@
+         [_shadowCond unlock];
+         const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+         [_directCommitLock unlock];
++        if (crc == NM_V2_OK) [self _nxDidSubmitBatch];
+         [self _maybeTrimOnKernelPressure];
+         return crc;
+     }
+@@ -19987,6 +20014,7 @@
+     // (and outside `_queueCond` to maintain strict lock hierarchy!).
+     [cb _registerCommittedShadowWritesIfNeeded];
+     BOOL runInline = NO;
++    NMV2CommandBuffer *claimedHead = nil;
+     NMV2DeviceState *commitSt = nm_v2_state(_device);
+     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
+     // (never let an unrelated shadow root on the same device penalize 64B-aligned WindowServer drawables!).
+@@ -20076,6 +20104,16 @@
+             if (prefixAllowed) {
+                 _submitExecuting = YES;
+                 runInline = YES;
++                // Under the same FIFO ownership token as the regular pop below.
++                // _inFlightCommitted remains authoritative until execution ends.
++                if (nx_claim_render_head(nx_display_scheduler(), _submitWorkerDispatched,
++                                         cb->_fpTracked, cb->_waitFlagAtCommit,
++                                         cb->_hasSegmentsAtCommit, cb->_hasShadowAtCommit,
++                                         _readyToSubmit.count)) {
++                    claimedHead = cb;
++                    _currentExecutingCB = cb;
++                    [_readyToSubmit removeObjectAtIndex:0];
++                }
+             }
+         }
+     }
+@@ -20100,15 +20138,17 @@
+         NMV2DeviceState *st = nm_v2_state(_device);
+         NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
+         for (;;) {
+-            NMV2CommandBuffer *item = nil;
+-            [_queueCond lock];
+-            if (_readyToSubmit.count > 0) {
+-                item = _readyToSubmit[0];
+-                [_readyToSubmit removeObjectAtIndex:0];
+-                _currentExecutingCB = item;
+-            }
+-            [_queueCond unlock];
+-            if (!item) break;
++            NMV2CommandBuffer *item = claimedHead;
++            if (!item) {
++                [_queueCond lock];
++                if (_readyToSubmit.count > 0) {
++                    item = _readyToSubmit[0];
++                    [_readyToSubmit removeObjectAtIndex:0];
++                    _currentExecutingCB = item;
++                }
++                [_queueCond unlock];
++                if (!item) break;
++            }
+             // nm03 P0-5a: Close late-shadow-root inline commit window: if a non-64B IOSurface
+             // shadow root overlapping `item`'s direct accesses appeared after commit, return `item`
+             // to `_readyToSubmit` head (still under `_submitExecuting` FIFO ownership) and hand off
+@@ -20121,6 +20161,7 @@
+                 [_queueCond unlock];
+                 break;
+             }
++            if (st && claimedHead) st->_nxInlineHeadCount.fetch_add(1u, std::memory_order_relaxed);
+             if (st) st->_diagInlineSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
+             [item _executeCommitOnSubmitQueue];
+             [_queueCond lock];
+@@ -20132,6 +20173,14 @@
+             }
+             if (item->_submitSeq > _finishedSubmitSeq) {
+                 _finishedSubmitSeq = item->_submitSeq;
++            }
++            if (claimedHead) {
++                // Retire the prefix and pass the token to any new work atomically.
++                _submitExecuting = NO;
++                if (_readyToSubmit.count && !_submitWorkerDispatched) [self _scheduleSubmitDrainLocked];
++                if (_queueCondWaiters > 0u) [_queueCond broadcast];
++                [_queueCond unlock];
++                return;
+             }
+             if (_queueCondWaiters > 0u) [_queueCond broadcast];
+             [_queueCond unlock];
+@@ -21850,7 +21899,14 @@
+                 toQuarantine = [_retainedObjects copy];
+             }
+         } else if (wrc == NM_V2_OK && recycleSt && _retainedObjects.count > 0) {
+-            retiredToRecycle = [_retainedObjects copy];
++            if (nx_display_scheduler()) {
++                // _finished under the CB lock. Move the private array rather
++                // than retaining and releasing every resource a second time.
++                retiredToRecycle = _retainedObjects;
++                _retainedObjects = nil;
++            } else {
++                retiredToRecycle = [_retainedObjects copy];
++            }
+         } else if (_retainedObjects.count > 0) {
+             // Release strictly outside `@synchronized(self)` so wrapper dealloc -> `_releaseIoSurfaceRoot:`
+             // never nests inside CB lock.
+@@ -31949,6 +32005,8 @@
+         @"shadow_upload_count": @(st->_diagShadowUploadCount.load(std::memory_order_relaxed)),
+         @"shadow_writeback_count": @(st->_diagShadowWritebackCount.load(std::memory_order_relaxed)),
+         @"inline_submit_count": @(st->_diagInlineSubmitCount.load(std::memory_order_relaxed)),
++        @"nx_plain_submit_count": @(st->_nxPlainSubmitCount.load(std::memory_order_relaxed)),
++        @"nx_inline_head_count": @(st->_nxInlineHeadCount.load(std::memory_order_relaxed)),
+         @"queued_submit_count": @(st->_diagQueuedSubmitCount.load(std::memory_order_relaxed)),
+         @"nocopy_root_hits": @(st->_diagNoCopyRootHits.load(std::memory_order_relaxed)),
+         @"nocopy_root_misses": @(st->_diagNoCopyRootMisses.load(std::memory_order_relaxed)),

@@ -6,14 +6,18 @@ namespace nx769j_gpu {
 // Indices are checked against the board-generated SM8650 HFI table before
 // use. The corresponding memory bandwidth is selected by ShengGmuPerfVote.
 struct DisplayVote {
-    static constexpr unsigned Floor=1, Render=6;
+    static constexpr unsigned Floor=1, Render=6, Interactive=11;
     static constexpr uint64_t HoldNs=250000000;
+    static constexpr uint64_t TouchNs=180000000;
     unsigned current=Floor;
     bool blocked=false;
 
     template<class Vote>
-    bool update(uint64_t waitAgeNs,bool cool,Vote request) {
-        const unsigned target=!blocked && cool && waitAgeNs<HoldNs?Render:Floor;
+    bool update(uint64_t waitAgeNs,bool cool,Vote request,uint64_t touchAgeNs=UINT64_MAX) {
+        // An accepted HID report can precede the first compositing wait.
+        // Consume the same short thermal lease for all non-idle levels.
+        const unsigned target=blocked || !cool ? Floor : touchAgeNs<TouchNs ?
+                              Interactive : waitAgeNs<HoldNs ? Render : Floor;
         if(current==target)return true;
         if(request(target)) {
             current=target;

@@ -291,6 +291,40 @@ int main() {
     blank.regs[0x360a4/4]++;
     assert(blank.nxBootLatched());
 
+    // A delayed observation of frame A must never wrap the scheduling
+    // deadline forward to another beat. All proof still comes from MMIO.
+    {
+        Display pace;
+        pace.nxPipeMask=3;
+        pace.nxSplash=true;
+        pace.nxSubmitSource=pace.nxMdpFrame;
+        pace.nxSubmitFrame=100;
+        assert(pace.nxPaceDelay(10,60)==200); // no anchor yet
+        pace.nxRate.last=1000;
+        pace.nxRate.source=pace.nxMdpFrame;
+        pace.nxRate.frame=100;
+        assert(pace.nxPaceDelay(1001,60)==1600);
+        assert(pace.nxPaceDelay(1000+14500,60)==366);
+        assert(pace.nxPaceDelay(1000+15100,60)==100);
+        assert(pace.nxPaceDelay(1000+16680,60)==100);
+        assert(pace.nxPaceDelay(1000+49999,60)==100);
+        assert(!pace.nxPaceDelay(1001,120) && !pace.nxPaceDelay(1001,0));
+        assert(pace.nxPaceDelay(999,60)==200);
+        pace.nxSubmitFrame=101;
+        assert(pace.nxPaceDelay(1000+18000,60)==1600);
+        assert(pace.nxPaceDelay(1000+32500,60)==100);
+        pace.nxSubmitFrame=107;
+        assert(pace.nxPaceDelay(1000+18000,60)==200);
+        pace.nxSubmitFrame=1;
+        pace.nxRate.frame=UINT32_MAX-1;
+        assert(pace.nxPaceDelay(1000+50000,60)==1600);
+        pace.nxRate.source=pace.nxIntfFrame;
+        assert(pace.nxPaceDelay(1001,60)==200);
+        pace.nxSubmitSource=pace.nxIntfFrame;
+        assert(!pace.nxPaceDelay(1001,60));
+        assert(!pace.nxConfirmed && !pace.flips);
+    }
+
     Display split;
     Page third;
     split.nxPipeMask=3;

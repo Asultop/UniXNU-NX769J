@@ -325,6 +325,47 @@ and include concurrent clients. These measurements do not isolate the
 effect of individual patches. The disk cache restart test ran on the
 host. A second phone boot would be needed to measure persistent hits.
 
+## R72 renderer working set
+
+The R71 scanout list covers only the private conversion. R72 adds a
+separate capability (bit 25) for other eligible jobs. The FFI validates
+the descriptor roots and adds implicit render scratch. Unused IB records
+carry sorted unique owned handles. The kernel resolves them against the
+submitting client, includes each command backing object and holds the
+result until retirement. An incomplete list retains the older full
+owned-buffer walk. The import portion still describes only imports.
+
+PRODUCER covers backboardd jobs outside the recognized conversion path.
+Measure time from the start of cache preparation to submission, from
+submission to observed completion, and from observation to release.
+The 19.2 MHz command processor interval overlaps the host observations.
+RENDER reports owned bytes per phase. PACE counts successor revisits
+and timer decisions. Promotion still requires a validated request and
+the DPU latch proof.
+
+An accepted touch can request the existing 834 MHz OPP for 180 ms
+under the same fresh temperature and supply authorization as the 578 MHz
+vote. Both Android bins include this OPP. The HFI reply acknowledges a
+request and does not establish actual frequency. The
+`nx769j-gpu-touch=0` boot option disables the additional level.
+
+The initial R72 image panicked on a kernel stack overflow after the
+first scoped submissions. Both submit and release materialized a Job
+temporary on the stack, and submission can retire another job. R72b
+copies a constant initial value directly into the heap slot. The arm64e
+objects reserve 496 bytes in submit and 240 bytes in release. The driver
+build now rejects frames larger than 2048 bytes in NativeAdrenoSubmit.
+
+R72b reached 3644 swaps with no reported GOP error, invalid manifest,
+reset or compositor exit in the capture. The producer reported 3644
+scoped jobs out of 3648. The home screen preview showed the wallpaper,
+Settings icon and dock. One paired run passed both speeds at 53.98 FPS.
+Across all four sessions the two valid 400 ms groups reached 51.84 FPS
+and the one valid 360 ms group reached 53.98 FPS. Other groups had
+malformed or missing records. After motion began, most frames latched
+in one beat. At the start of a gesture several consecutive swaps still
+arrived about 33 ms apart.
+
 ## Source pins
 
 | Input | Revision |

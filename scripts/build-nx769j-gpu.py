@@ -284,6 +284,10 @@ def compile_command(record, source, destination, includes, cxx):
     flags = ['-Wall', '-Werror', *quiet, '-I', str(ROOT / '.cache/xnu-work/osfmk')]
     if IOS_VERSION == '27.0':
         flags += ['-DNX769J_GPU_WAIT_RESULTS=1']
+        # submit() can retire another job before the first frame returns.
+        # A value-initialized Job temporary used 10+ KiB in both functions.
+        if source.name == 'NativeAdrenoSubmit.cpp':
+            flags += ['-Wframe-larger-than=2048']
     for include in includes:
         flags += ['-I', str(include)]
     return command + flags
@@ -346,7 +350,10 @@ def main():
                          'nx769j-zzzzz-ios27-splash.patch',
                          'nx769j-zzzzzz-ios27-owned.patch',
                          'nx769j-zzzzzzz-ios27-wake.patch',
-                         'nx769j-zzzzzzzz-ios27-clocks.patch') and IOS_VERSION != '27.0':
+                         'nx769j-zzzzzzzz-ios27-clocks.patch',
+                         'nx769j-zzzzzzzzz-ios27-render.patch',
+                         'nx769j-zzzzzzzzzz-ios27-cost.patch',
+                         'nx769j-zzzzzzzzzzz-ios27-job-reset.patch') and IOS_VERSION != '27.0':
             continue
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
     includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', kits / 'ArmSmmu4K', kits / 'AdrenoPM4', adreno]
