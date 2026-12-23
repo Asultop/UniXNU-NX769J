@@ -133,6 +133,26 @@ class ResidentPrereqTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             BUILD['verify_payload_pins'](good_kernel, {'ramdisk': b'wrong-seed', 'gpuaddon': gpuaddon})
 
+    def test_ownerdata_uuid_is_distinct_from_ramfs_seed(self):
+        seed = (ROOT / 'package/storage/Nx769jResidentSeed.inc').read_text()
+        self.assertIn('nx_owner_uuid[16]={0x8b,0x08,0xa1,0x37,0x29,0x02,0x40,0xd5,', seed)
+        self.assertIn('0x8d,0xc1,0x44,0xb8,0xf5,0x70,0xab,0xb8}', seed)
+        self.assertIn('memcmp(s->vol.volume_uuid,nx_owner_uuid,16)', seed)
+        self.assertIn('memcmp(s->vol.volume_uuid,nx_data_uuid,16)', seed)
+        self.assertNotIn('volume_uuid,nx_data_uuid,16);\n    printf("NX769J OwnerData', seed)
+        defconfig = (ROOT / 'configs/nx769j_ios27_resident_defconfig').read_text()
+        self.assertIn('CONFIG_XNU_OWNER_DATA_VOLUME_UUID="8B08A137-2902-40D5-8DC1-44B8F570ABB8"',
+                      defconfig)
+
+    def test_resident_present_keeps_gpu_target_copy(self):
+        presenter = (ROOT / 'package/display/Nx769jResidentPresenter.cpp').read_text()
+        adapter = (ROOT / 'package/drivers/Nx769jDisplayAdapter.cpp').read_text()
+        self.assertIn('nx769j_gc_target()', presenter)
+        self.assertIn('output->getBytesNoCopy()', presenter)
+        self.assertIn('NX769J PRESENT offers=', presenter)
+        self.assertNotIn('reserveIdleSlot()', presenter)
+        self.assertIn('The paired Magic9 mode uses the existing splash mapping.', adapter)
+
     def test_resident_seed_creates_containermanager_roots(self):
         seed = (ROOT / 'package/storage/Nx769jResidentSeed.inc').read_text()
         for name in ('InternalDaemon', 'TempDir', 'XPCService', 'VPNPlugin',

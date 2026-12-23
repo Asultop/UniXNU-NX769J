@@ -432,3 +432,34 @@ registered. A later contact produced HID report 3, 2 presses and 2 lifts.
 PRESENT reported `panel_hz=120`; the highest window was `fps_milli=98534`.
 Screenshot and GOP preview did not complete. Host and QEMU results do not
 establish panel pixels.
+
+## Resident OwnerData UUID and GPU present, r225, 2026-12-23
+
+Host: `PYTHONPATH=scripts python -B -m unittest scripts.test_nx769j_resident_prereqs -v`
+passed eleven tests, including the OwnerData UUID split and the GC-target
+present path. The resident APFS and display archives were rebuilt, then
+relinked, HID-embedded, packed, prepared and packaged. Pair check and QEMU
+`cpu-contract` / `native-xnu` passed.
+
+Device, 24A446 resident skip-prelink kernel
+`6b912dec8a32fa9012b7bcaafd136dec81bdb5a7f8256cfcfc3fc90555b2c574`:
+only LUN4 `boot_a` and `vendor_boot_a` were written. Readback matched
+`boot.img` `9edf8f6a6af207a08a8c5b26ec913ffbc1c0f2118f959ab1810f8d51c654bf07`
+and `vendor_boot.img`
+`b7c0dbbfc4dc09bf985c322caf989b5069ec9d039cf20e41bf2fe45e5dcd98fe`.
+`recovery_a` and GPT hashes were unchanged. CDC capture
+`D:\Unixnu-build\out\r225-ufs\handset-r225\cdc.raw` printed
+`NX769J OwnerData checkpoint=27751 valid=1` at 26.326 s and
+`/dev/nxdata blocks=1048576 writable=0`. Skip-setup preferences were written
+at 26.801 s. Setup did not launch through 384 s. SpringBoard pid 29 started
+at 106.297 s. iconservicesagent created 168x168 surfaces from 243.203 s.
+HID report 3 arrived at 299.875 s, with 2 presses and 2 lifts by 373.015 s.
+PRESENT reported `panel_hz=120`; two windows reached `fps_milli=120027` and
+`fps_milli=119602`. GC replies continued through 1800. DIRECT leasing stayed
+off. Screenshot and GOP preview did not complete. Host and QEMU results do
+not establish panel pixels.
+
+The previous r224 image validated OwnerData, then reserved DIRECT splash
+slots. The handset mapped slot 0, GPU submit returned `kIOReturnNotPermitted`,
+and GC stage 14 stopped later composition. r225 keeps the OwnerData UUID
+split and restores the GC-target conversion plus CPU copy to GOP.

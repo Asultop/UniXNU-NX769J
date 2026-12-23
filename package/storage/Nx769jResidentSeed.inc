@@ -26,10 +26,12 @@ struct nx_seed {
     const uint8_t *wallpaper;
     uint64_t wallpaper_bytes;
 };
-// R190 fresh 24A446 OwnerData seed, rebuilt on macOS with the Resident XNU
-// 4 GiB layout. Keep this UUID paired with the DBRDISK1 SHA in ResidentRoot.
+// R191 RAMFS DBRDISK1 seed. Keep this UUID paired with the packed seed SHA.
 static const uint8_t nx_data_uuid[16]={0x61,0xe3,0x74,0x92,0xab,0xb3,0x49,0xd7,
                                       0xb9,0x41,0x3a,0xcf,0x1d,0x38,0x47,0x84};
+// On-disk unixnu OwnerData volume. Distinct from the RAMFS seed UUID.
+static const uint8_t nx_owner_uuid[16]={0x8b,0x08,0xa1,0x37,0x29,0x02,0x40,0xd5,
+                                       0x8d,0xc1,0x44,0xb8,0xf5,0x70,0xab,0xb8};
 extern int nx769j_owner_transfer(uint64_t,size_t,void *,int);
 int nx769j_owner_validate_apfs(void);
 static int nx_owner_read(void *ctx,uint64_t off,void *dst,size_t len) {
@@ -46,7 +48,7 @@ int nx769j_owner_validate_apfs(void) {
     int valid=opened && s->nx.block_size==4096 &&
         s->nx.block_count==1048576 && s->nx.fs_count==1 &&
         !memcmp(s->nx.uuid,container,16) && !apfs_vol_open(&s->nx,0,&s->vol) &&
-        s->vol.role==APFS_VOL_ROLE_DATA && !memcmp(s->vol.volume_uuid,nx_data_uuid,16);
+        s->vol.role==APFS_VOL_ROLE_DATA && !memcmp(s->vol.volume_uuid,nx_owner_uuid,16);
     printf("NX769J OwnerData checkpoint=%llu valid=%d\n",(unsigned long long)s->nx.xid,valid);
     if (opened) apfs_nx_close(&s->nx);
     kfree_type(struct nx_seed,s);
