@@ -46,6 +46,9 @@ records first; treat the older files as provenance, not as current status.
 
 ## Handoff and historical notes
 
+- [NX769J-RESIDENT-SPRINGBOARD-HANDOFF.md](NX769J-RESIDENT-SPRINGBOARD-HANDOFF.md)
+  is the current resident SpringBoard transfer note through r207. The handset
+  still stops at the lsd abort loop.
 - [NX769J-GPU-TOUCH-IOS27-HANDOFF.md](NX769J-GPU-TOUCH-IOS27-HANDOFF.md) is a
   transfer note from an earlier state. It is not the current status.
 - [NX769J-TOUCH-EDGE-IOS27.md](NX769J-TOUCH-EDGE-IOS27.md) records the touch
