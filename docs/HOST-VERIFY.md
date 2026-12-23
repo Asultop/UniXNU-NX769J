@@ -409,3 +409,26 @@ source-text discovery had omitted the camera test once. The six camera tests
 and Recovery initrd tests are therefore part of the 52-command result. This
 still does not replace QEMU, image readback, panel, storage, radio, charging or
 camera device checkpoints.
+
+## Resident skip-setup RAMFS, r223, 2026-12-23
+
+Host: `python -B -m unittest scripts.test_nx769j_resident_prereqs -v` passed
+nine tests, including the skip-setup seed checks. The resident APFS archive
+was rebuilt with `scripts/build-nx769j-resident-apfs.py`, then relinked,
+HID-embedded, packed, prepared and packaged. Pair check and QEMU
+`cpu-contract` / `native-xnu` passed.
+
+Device, 24A446 resident skip-prelink kernel
+`b33f1d5d3e53d7883ce8ed2cad73ea3972b5ebcf29555340587251f7f9ec9c0a`:
+only LUN4 `boot_a` and `vendor_boot_a` were written. Readback matched
+`boot.img` `99158f45c20f720904ec183f199f9ed9e6500986e259d661997cfe9df81eacd4`
+and `vendor_boot.img`
+`0576b8de29c9c749e2560c4727229daeac772ed9d30a0e83bd8d32b35df7e09d`.
+`recovery_a` and GPT hashes were unchanged. CDC capture
+`D:\Unixnu-build\out\r223-skip\handset-r223\cdc.raw` printed
+`NX769J skip-setup preferences written` at 38.277 s. Setup did not launch
+through 336 s. SpringBoard pid 30 started at 116.311 s. Digitizer HID
+registered. A later contact produced HID report 3, 2 presses and 2 lifts.
+PRESENT reported `panel_hz=120`; the highest window was `fps_milli=98534`.
+Screenshot and GOP preview did not complete. Host and QEMU results do not
+establish panel pixels.
