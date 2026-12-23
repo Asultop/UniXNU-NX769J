@@ -68,6 +68,7 @@ uint32_t gTouchAddr;
 // Counters for the heartbeat line.
 volatile uint32_t gPolls, gFrames, gContacts, gBadHead, gBadData, gResets, gDowns;
 volatile int gLastX = -1, gLastY = -1;
+volatile unsigned gTouchStop, gTouchWorkerReady;
 
 size_t hex(char *out, size_t room, const uint8_t *buf, size_t len)
 {
@@ -402,6 +403,7 @@ void worker(void *, wait_result_t)
 	unsigned warm = 0;
 #endif
 	for (;;) {
+		if (__atomic_load_n(&gTouchStop, __ATOMIC_ACQUIRE)) break;
 		gPolls = gPolls + 1;
 #ifdef NX769J_HID_27
 		delivery.retry(send_report);
@@ -432,10 +434,15 @@ void worker(void *, wait_result_t)
 #endif
 		IOSleep(active || contacts.touching() ? kActivePollMs : kIdlePollMs);
 	}
+	__atomic_store_n(&gTouchWorkerReady, 0u, __ATOMIC_RELEASE);
+	thread_terminate(current_thread());
 }
 
 void start()
 {
+	static unsigned started;
+	if (started) return;
+	started = 1;
 	if (!bus_init() || !avdd_on()) {
 		line("bus or L14B unavailable");
 		return;
@@ -464,12 +471,14 @@ void start()
 	const uint8_t zero = 0;
 	spi_write(gTouchAddr, &zero, 1);
 	thread_t thread;
+	__atomic_store_n(&gTouchStop, 0u, __ATOMIC_RELEASE);
 	if (kernel_thread_start(worker, nullptr, &thread) != KERN_SUCCESS) {
 		line("worker thread not started");
 		chip_power(false);
 		return;
 	}
 	thread_deallocate(thread);
+	__atomic_store_n(&gTouchWorkerReady, 1u, __ATOMIC_RELEASE);
 	line("running: irq level %d", irq_level());
 }
 } // namespace
@@ -501,7 +510,7 @@ extern "C" uint64_t nx769j_last_touch_abs(void)
 }
 #endif
 
-void
+extern "C" void
 nx769j_touch_start(void)
 {
 #ifdef NX769J_HID_27
@@ -515,7 +524,7 @@ nx769j_touch_start(void)
 	nx769j_touch::start();
 }
 
-void
+extern "C" void
 nx769j_touch_report(void)
 {
 	using namespace nx769j_touch;
@@ -528,4 +537,20 @@ nx769j_touch_report(void)
 		printf("NX769J TOUCH polls %u frames %u contacts %u downs %u bad %u/%u resets %u last %d,%d irq %d\n", gPolls,
 		    gFrames, gContacts, gDowns, gBadHead, gBadData, gResets, gLastX, gLastY, irq_level());
 	}
+}
+
+extern "C" int nx769j_touch_ready(void)
+{
+	return nx769j_touch::gTouchAddr != 0 &&
+	    __atomic_load_n(&nx769j_touch::gTouchWorkerReady, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t nx769j_touch_polls(void)
+{
+	return __atomic_load_n(&nx769j_touch::gPolls, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void nx769j_touch_stop(void)
+{
+	__atomic_store_n(&nx769j_touch::gTouchStop, 1u, __ATOMIC_RELEASE);
 }

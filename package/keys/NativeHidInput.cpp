@@ -22,6 +22,7 @@ extern kmod_info_t g_kernel_kmod_info;
 void nx769j_touch_start(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+void nx769j_hid_family_boot(void) __attribute__((weak));
 }
 
 namespace {
@@ -315,11 +316,15 @@ static NativeHidInput *startInput(IOService *resource, bool touch) {
 extern "C" void nx769j_hid_start(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("nx769j-hid", &enabled, sizeof(enabled)) || enabled != 1) return;
+    if (nx769j_hid_family_boot) nx769j_hid_family_boot();
     auto status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     const OSSymbol *name = OSSymbol::withCString("IOHIDDevice");
     const auto meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
     const unsigned size = meta ? meta->getClassSize() : 0;
     OSSafeReleaseNULL(name);
+    // Resident kernels embed the original family, so a fileset kext load is
+    // unnecessary once IOHIDDevice already has the D94AP size.
+    if (status && size == sizeof(IOHIDDevice)) status = KERN_SUCCESS;
     auto match = !status && size == sizeof(IOHIDDevice) ? IOService::serviceMatching("IOHIDResource") : nullptr;
     auto resource = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
     OSSafeReleaseNULL(match);
