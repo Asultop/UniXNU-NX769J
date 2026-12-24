@@ -168,6 +168,7 @@ class ResidentPrereqTest(unittest.TestCase):
         self.assertIn('NX769J PRESENT offers=', presenter)
         self.assertIn('NX769J DIRECT latch slot=0 confirmed=', presenter)
         self.assertIn('probeDirectLatch(0)', presenter)
+        self.assertIn('if (!recovered)', presenter)
         self.assertNotIn('reserveIdleSlot()', presenter)
         self.assertIn('The paired Magic9 mode uses the existing splash mapping.', adapter)
         preview = (ROOT / 'package/display/GopPreview.cpp').read_text()

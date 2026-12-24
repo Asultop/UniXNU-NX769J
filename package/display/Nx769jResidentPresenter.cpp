@@ -107,8 +107,12 @@ static void probeDirectLatch(unsigned slot)
     uint32_t shown = 0, restored = 0;
     const bool latched = nx769j_direct_latch::flipAndConfirm(
         read, write, wait, nx769j_direct_latch::kSlot0, &shown);
-    const bool recovered = nx769j_direct_latch::flipAndConfirm(
+    bool recovered = nx769j_direct_latch::flipAndConfirm(
         read, write, wait, nx769j_direct_latch::kSplash, &restored);
+    if (!recovered) {
+        recovered = nx769j_direct_latch::flipAndConfirm(
+            read, write, wait, nx769j_direct_latch::kSplash, &restored);
+    }
     printf("NX769J DIRECT latch slot=0 confirmed=%u restore=%u frame=%u..%u hash=%x left=%x right=%x\n",
            unsigned(latched), unsigned(recovered), shown, restored, hash,
            registers[(nx769j_direct_latch::kVig0 + 0x14) / 4],

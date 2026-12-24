@@ -283,6 +283,20 @@ and vendor_boot_a is
 Pair check and both QEMU EL1 cases passed. Device latch evidence is
 pending.
 
+R242 keeps the same command line and retries a failed splash restore
+once before the CPU copy resumes. The rebuilt kernel is
+e008ce8f7c2e79cc8ddbe325b134b28cca6a7d1955a9f430c56b5704b8809d99,
+the driver pack is
+83f00c621f6679f2fdc7728f91a70f3983a67a889418308de1741d1b6e08f253,
+the loader is
+d3c6e6f986a0bf0a815bc172b6e360c455afef00e0ccec30cfc38279449d9a43,
+boot_a is
+d05f77fce281accdef8ae3351b7457bf59caca4c6694a473e5c51ccaa3b46a74
+and vendor_boot_a is
+84b736fb1c7ff4362a600a59e1a02f9d27a8e5d96507ade26e0004f1f511ac22.
+Pair check and both QEMU EL1 cases passed. The phone is still on the
+HyperOS charging pair. Device latch evidence is pending.
+
 After the R240 capture the phone stayed on the EFI banner
 `STARTING XNU ON CPU2` with no later console. That banner is the last
 EFI paint: the loader then starts CPU2 and powers CPU0 off, so later
