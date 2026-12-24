@@ -30,6 +30,8 @@ unconfirmed rollback leaves direct scanout disabled. The panel still needs
 hardware validation. See [DPU handoff checks](dpu/README.md).
 
 VIG0, VIG1 and CTL0 offsets are relative to MDSS at `0x0ae00000`.
+The resident lease probe can flip both VIGs to splash slot 0 at `0xe43d0000`,
+wait for a paired address match and a frame advance, then restore `0xe3940000`.
 The tested command-mode handoff has two 558-pixel slices and one DSI link.
 The paired path preserves firmware refresh timing and translation, checks TE
 and frame progression, and submits both slice addresses through one flush.

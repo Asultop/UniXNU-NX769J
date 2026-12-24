@@ -144,14 +144,41 @@ class ResidentPrereqTest(unittest.TestCase):
         self.assertIn('CONFIG_XNU_OWNER_DATA_VOLUME_UUID="8B08A137-2902-40D5-8DC1-44B8F570ABB8"',
                       defconfig)
 
+    def test_resident_loader_donates_the_14g_high_span(self):
+        loader = (ROOT / 'firmware/xnup/ResidentLoader.c').read_text()
+        adapter = (ROOT / 'package/drivers/Nx769jMemoryAdapter.cpp').read_text()
+        command = BUILD['COMMAND']
+        self.assertIn('{0x880000000ULL, 0x02F700000ULL}', loader)
+        self.assertIn('{0xA00000000ULL, 0x200000000ULL}', loader)
+        self.assertIn('const UINTN span = 0x380000000ULL;', loader)
+        self.assertIn('banks=4 span=14GiB outside=64MiB', loader)
+        self.assertNotIn('backing=0x8c0000000ULL', loader)
+        self.assertNotIn('2ULL << 30', loader)
+        self.assertIn('p.span==0x380000000ULL', adapter)
+        self.assertIn('p.actual>p.span', adapter)
+        self.assertIn('a->main_excluded_bytes=p.span-p.actual', adapter)
+        self.assertIn('vm_compression_limit=524288', command)
+        self.assertLess(len(command.encode()), 1024)
+
     def test_resident_present_keeps_gpu_target_copy(self):
         presenter = (ROOT / 'package/display/Nx769jResidentPresenter.cpp').read_text()
         adapter = (ROOT / 'package/drivers/Nx769jDisplayAdapter.cpp').read_text()
         self.assertIn('nx769j_gc_target()', presenter)
         self.assertIn('output->getBytesNoCopy()', presenter)
         self.assertIn('NX769J PRESENT offers=', presenter)
+        self.assertIn('NX769J DIRECT latch slot=0 confirmed=', presenter)
+        self.assertIn('probeDirectLatch(0)', presenter)
         self.assertNotIn('reserveIdleSlot()', presenter)
         self.assertIn('The paired Magic9 mode uses the existing splash mapping.', adapter)
+        preview = (ROOT / 'package/display/GopPreview.cpp').read_text()
+        display = (ROOT / 'scripts/build-nx769j-native-display.py').read_text()
+        cdc = (ROOT / 'package/usb/Nx769jCdc.c').read_text()
+        self.assertIn('GopPreview.cpp', display)
+        self.assertIn('nx769j_preview_start()', presenter)
+        self.assertIn('samplePreview(pixels)', presenter)
+        self.assertIn('constexpr unsigned width = 1116, height = 2480, limit = 12;', preview)
+        self.assertIn('NX769J_OBSERVER_USB_STATUS', cdc)
+        self.assertIn('nx769j_cdc_preview_row', cdc)
 
     def test_resident_seed_creates_containermanager_roots(self):
         seed = (ROOT / 'package/storage/Nx769jResidentSeed.inc').read_text()
