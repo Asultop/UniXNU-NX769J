@@ -44,6 +44,44 @@ USERLAND_PREFERENCES = (
 )
 USERLAND_WALLPAPER_SHA256 = "3e662ecec5ed67910a479a16a27d79ae7691631d070efab9a904ae2e153ed0eb"
 USERLAND_SETTINGS_PATH = "/private/var/nx769j-settings/libnx769j_settings_compat.dylib"
+# The NX769J launchd graph reaches group consumers before MCM creates concrete
+# directories. These are the groups named by the R38 hardware CDC capture.
+USERLAND_SYSTEM_GROUP_NAMES = (
+    "mobilegestaltcache",
+    "DeviceActivity",
+    "ReportMemoryException",
+    "accessorysetupkit",
+    "appstored",
+    "cfpreferences.managed",
+    "configurationprofiles",
+    "coreanalytics",
+    "geod",
+    "icloud.findmydevice.managed",
+    "icloud.ifccd",
+    "icloud.searchpartyd.sharedsettings",
+    "iconservices",
+    "installcoordinationd",
+    "logd_helper.FTABHarvest",
+    "lsd.iconscache",
+    "managedsettings",
+    "media.books.managed",
+    "mobileactivationd",
+    "mobiletimerd",
+    "nearbyd.datastore",
+    "nsurlstoragedresources",
+    "osanalytics",
+    "pisco.suinfo",
+    "safetyalerts",
+    "sharedpclogging",
+)
+USERLAND_SYSTEM_GROUPS = (
+    "containers/Shared/SystemGroup",
+    *(entry for name in USERLAND_SYSTEM_GROUP_NAMES for entry in (
+        f"containers/Shared/SystemGroup/systemgroup.com.apple.{name}",
+        f"containers/Shared/SystemGroup/systemgroup.com.apple.{name}/Library",
+        f"containers/Shared/SystemGroup/systemgroup.com.apple.{name}/Library/Caches",
+    )),
+)
 
 
 def is_sha256(value):
@@ -70,6 +108,12 @@ def check_userland_report(report, data=None):
             "incomplete D94AP wallpaper inventory")
     require(isinstance(wallpaper.get("bytes"), int) and wallpaper.get("bytes") > 0,
             "wallpaper payload is empty")
+    system_groups = report.get("system_groups")
+    require(isinstance(system_groups, dict), "missing system-group report")
+    require(system_groups.get("root") == "/private/var/containers/Shared/SystemGroup",
+            "wrong system-group root")
+    require(tuple(system_groups.get("directories", ())) == USERLAND_SYSTEM_GROUPS,
+            "incomplete Houji system-group parent")
     settings = report.get("settings")
     if settings is not None:
         require(isinstance(settings, dict), "invalid Settings payload report")
@@ -91,6 +135,10 @@ def check_userland_report(report, data=None):
             "bytes": wallpaper["bytes"],
         },
         "settings": settings,
+        "system_groups": {
+            "root": system_groups["root"],
+            "directories": list(USERLAND_SYSTEM_GROUPS),
+        },
     }
 
 
@@ -296,6 +344,12 @@ def build(args):
     spec = tomllib.loads((DEVICE / 'board.toml').read_text(encoding='utf-8'))['userdata']
     capacity = geometry()
     data = direct_window(spec, capacity)
+    require((spec.get('hfs_first_lba'), spec.get('hfs_blocks'), spec.get('hfs_grown_blocks')) ==
+            (119807744, 786432, 4194304), 'unexpected Resident HFSX reservation')
+    limit = (spec['hfs_first_lba'] - spec['first_lba']) * spec['lba_bytes']
+    require(limit == 16 << 30 and limit + (3 << 30) < data['offset'] and
+            limit + spec['hfs_grown_blocks'] * spec['lba_bytes'] == capacity,
+            'invalid HFSX or historical APFS boundary')
     require(bool(args.data) == bool(args.userland_report), 'provide --data and --userland-report together')
     if args.data:
         data['staging'] = check_direct_staging(
@@ -313,7 +367,7 @@ def build(args):
             obj = name + '.vroot'
             inputs[obj] = result / obj
             (work / name / 'hashes.bin').rename(inputs[obj])
-        total, rows = layout(volumes, capacity, data['reserved_bytes'] + ROOT_GUARD)
+        total, rows = layout(volumes, capacity, capacity - limit + ROOT_GUARD)
         image = result / 'unixnu.img'
         header = manifest(total, rows)
         with image.open('xb') as out:

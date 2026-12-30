@@ -16,7 +16,7 @@ This repository covers boot support, the device tree, drivers, graphics, and sto
 | GPU | Adreno 750 |
 | Display | 1116 × 2480, up to 120 Hz |
 | Touch controller | Goodix 9916R |
-| Storage | UFS with A/B partitions and a dedicated APFS Data volume |
+| Storage | UFS with A/B partitions, read-only APFS roots and a physical 16 GiB HFSX Data volume |
 | Target OS | iOS 27.0.1 (24A446) |
 | Kernel | XNU 12377.121.6, arm64e |
 
@@ -24,6 +24,6 @@ This repository covers boot support, the device tree, drivers, graphics, and sto
 
 The NX769J boots iOS to the Home Screen on physical hardware. The Lock Screen, wallpaper, Control Center, and Settings all render on the device. Touch gestures and physical buttons work.
 
-**NativeMetal V2** drives the Adreno 750 for hardware rendering, GPU color conversion, and triple-buffered direct scanout. R82 enabled **120 Hz** display mode and averaged about **68 FPS** during Home Screen swipes.
+**NativeMetal V2** drives the Adreno 750 for rendering, color conversion and three-page direct scanout. The panel runs at **120 Hz**. CoreAnimation reports triple buffering enabled. Home Screen swipes have yet to sustain 120 fps. See the [run comparisons](docs/NX769J-24A446-PROGRESS.md).
 
 The port is experimental. Charging, wireless connectivity, cellular service, audio, camera support, and compatibility with some apps remain works in progress.

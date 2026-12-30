@@ -1,0 +1,258 @@
+--- a/bsd/hfs/hfs_vnops.c
++++ b/bsd/hfs/hfs_vnops.c
+@@ -195,6 +195,153 @@
+ 		return false;
+ 	}
+ }
++
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Only an explicit request for unencrypted class D can be represented.
++// No key or data-protection capability is implied by this metadata.
++extern bool nx769j_hfs_d_mount(mount_t);
++#define NX_D_NAME "com.apple.system.unixnu.explicit-d.v1"
++#define NX_D_VALUE 4u
++
++static bool
++nx_d_selected(struct hfsmount *mp)
++{
++    return nx769j_hfs_d_mount(mp->hfs_mp);
++}
++
++static bool
++nx_d_target(vnode_t vp, struct cnode *cp)
++{
++    return (vnode_isreg(vp) || vnode_isdir(vp)) && !vnode_issystem(vp) &&
++        !VNODE_IS_RSRC(vp) && cp->c_fileid >= kHFSFirstUserCatalogNodeID;
++}
++
++// The only valid value is the exact two-byte versioned record. Callers
++// hold the attribute tree lock. Do not consume or rewrite unrelated EAs.
++static int
++nx_d_lookup(struct hfsmount *mp, uint32_t id, bool *present)
++{
++    struct BTreeIterator it = {};
++    HFSPlusAttrData data = {};
++    FSBufferDescriptor bd = {};
++    uint16_t len = 0;
++    *present = false;
++    int error = hfs_buildattrkey(id, NX_D_NAME, (HFSPlusAttrKey *)&it.key);
++    if (error) return MacToVFSError(error);
++    bd.bufferAddress = &data;
++    bd.itemSize = sizeof(data);
++    bd.itemCount = 1;
++    error = BTSearchRecord(VTOF(mp->hfs_attribute_vp), &it, &bd, &len, NULL);
++    if (error == btNotFound) return 0;
++    if (error) return MacToVFSError(error);
++    if (len != sizeof(data) || data.recordType != kHFSPlusAttrInlineData ||
++        data.reserved[0] || data.reserved[1] || data.attrSize != 2 ||
++        data.attrData[0] != 1 || data.attrData[1] != NX_D_VALUE) return EIO;
++    *present = true;
++    return 0;
++}
++
++// Only the record just inserted in the current transaction may be undone.
++static int
++nx_d_undo(struct hfsmount *mp, uint32_t id)
++{
++    struct BTreeIterator it = {};
++    int error = hfs_buildattrkey(id, NX_D_NAME, (HFSPlusAttrKey *)&it.key);
++    if (!error) error = BTDeleteRecord(VTOF(mp->hfs_attribute_vp), &it);
++    if (!error) error = BTFlushPath(VTOF(mp->hfs_attribute_vp));
++    if (error) {
++        hfs_mark_inconsistent(mp, HFS_ROLLBACK_FAILED);
++        return EIO;
++    }
++    return 0;
++}
++
++// Exclusive catalog and attribute locks, outer transaction. Never replace.
++static int
++nx_d_insert(struct hfsmount *mp, uint32_t id)
++{
++    struct BTreeIterator it = {};
++    HFSPlusAttrData data = {};
++    FSBufferDescriptor bd = {};
++    int error = hfs_buildattrkey(id, NX_D_NAME, (HFSPlusAttrKey *)&it.key);
++    if (error) return MacToVFSError(error);
++    data.recordType = kHFSPlusAttrInlineData;
++    data.attrSize = 2;
++    data.attrData[0] = 1;
++    data.attrData[1] = NX_D_VALUE;
++    bd.bufferAddress = &data;
++    bd.itemSize = sizeof(data);
++    bd.itemCount = 1;
++    error = BTInsertRecord(VTOF(mp->hfs_attribute_vp), &it, &bd, sizeof(data));
++    if (error) return MacToVFSError(error);
++    error = BTFlushPath(VTOF(mp->hfs_attribute_vp));
++    if (error && nx_d_undo(mp, id)) return EIO;
++    return MacToVFSError(error);
++}
++
++// Read under the same cnode lock as hfs_vnop_getattr. Missing metadata
++// leaves va_supported unchanged so each caller can apply its native policy.
++static int
++nx_d_get(vnode_t vp, struct hfsmount *mp, struct cnode *cp, struct vnode_attr *vap)
++{
++    if (!VATTR_NOT_RETURNED(vap, va_dataprotect_class) || !nx_d_selected(mp) ||
++        !nx_d_target(vp, cp) || hfs_is_journal_file(mp, cp)) return 0;
++    if (!(cp->c_attr.ca_recflags & kHFSHasAttributesMask)) return 0;
++    if (!mp->hfs_attribute_vp) return EIO;
++    bool present;
++    int held = hfs_systemfile_lock(mp, SFL_ATTRIBUTE, HFS_SHARED_LOCK);
++    int error = nx_d_lookup(mp, cp->c_fileid, &present);
++    hfs_systemfile_unlock(mp, held);
++    if (!error && present) VATTR_RETURN(vap, va_dataprotect_class, NX_D_VALUE);
++    return error;
++}
++
++// Called with the cnode exclusively locked after successful native updates.
++static int
++nx_d_set(vnode_t vp, struct hfsmount *mp, struct cnode *cp, struct vnode_attr *vap)
++{
++    if (cp->c_flag & C_NOEXISTS) return ENOENT;
++    if (mp->hfs_flags & HFS_READ_ONLY) return EROFS;
++    if (!mp->jnl || !mp->hfs_attribute_vp) return ENOTSUP;
++    int error = hfs_start_transaction(mp);
++    if (error) return error;
++    int held = hfs_systemfile_lock(mp, SFL_CATALOG | SFL_ATTRIBUTE, HFS_EXCLUSIVE_LOCK);
++    bool present;
++    error = nx_d_lookup(mp, cp->c_fileid, &present);
++    if (!error && !present) {
++        error = nx_d_insert(mp, cp->c_fileid);
++        if (!error) {
++            uint16_t old = cp->c_attr.ca_recflags;
++            cp->c_attr.ca_recflags |= kHFSHasAttributesMask;
++            cp->c_touch_chgtime = true;
++            cp->c_flag |= C_MODIFIED;
++            error = hfs_update(vp, HFS_UPDATE_FORCE);
++            if (error) {
++                cp->c_attr.ca_recflags = old;
++                cp->c_flag |= C_MODIFIED;
++                if (nx_d_undo(mp, cp->c_fileid)) error = EIO;
++            }
++        }
++    } else if (!error && !(cp->c_attr.ca_recflags & kHFSHasAttributesMask)) {
++        error = EIO;
++    }
++    hfs_systemfile_unlock(mp, held);
++    hfs_end_transaction(mp);
++    if (!error) VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++    return error;
++}
++
++static int
++nx_d_authorize(vnode_t vp, struct hfsmount *mp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++    if (!nx_d_target(vp, VTOC(vp)) || vap->va_dataprotect_class != NX_D_VALUE)
++        return ENOTSUP;
++    if (mp->hfs_flags & HFS_READ_ONLY) return EROFS;
++    if (hfs_is_journal_file(mp, VTOC(vp))) return EPERM;
++    if (!mp->jnl || !mp->hfs_attribute_vp) return ENOTSUP;
++    return vnode_authorize(vp, NULLVP, KAUTH_VNODE_WRITE_ATTRIBUTES, ctx);
++}
++
+ 
+ /*
+  * Create a regular file.
+@@ -1168,6 +1315,9 @@
+ 	vap->va_supported |= VNODE_ATTR_va_data_size;
+ #endif
+ 
++#if !CONFIG_PROTECT
++	if ((error = nx_d_get(vp, hfsmp, cp, vap)) != 0) goto out;
++#endif
+ #if CONFIG_PROTECT
+ 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+     		vap->va_dataprotect_class = cp->c_cpentry ? CP_CLASS(cp->c_cpentry->cp_pclass) : 0;
+@@ -1387,6 +1537,11 @@
+ 	gid_t ngid;
+ 	__unused time_t orig_ctime;
+ 
++	bool explicit_d = VATTR_IS_ACTIVE(vap, va_dataprotect_class) && nx_d_selected(VTOHFS(vp));
++	if (explicit_d) {
++		error = nx_d_authorize(vp, VTOHFS(vp), vap, ap->a_context);
++		if (error) return error;
++	}
+ 	orig_ctime = VTOC(vp)->c_ctime;
+ 	
+ #if HFS_COMPRESSION
+@@ -1634,6 +1789,7 @@
+ 
+ 	if ((error = hfs_update(vp, 0)) != 0)
+ 		goto out;
++	if (explicit_d) error = nx_d_set(vp, hfsmp, cp, vap);
+ 
+ out:
+ 	if (cp) {
+@@ -6819,6 +6975,7 @@
+ 	int mode;
+ 	int newvnode_flags = 0;
+ 	u_int32_t gnv_flags = 0;
++	bool explicit_d = false;
+ 	__unused int protectable_target = 0;
+ 	int nocache = 0;
+ 	vnode_t old_doc_vp = NULL;
+@@ -6876,6 +7033,18 @@
+ 	if (S_ISDIR (mode) || S_ISREG (mode)) {
+ 		protectable_target = 1;
+ 	}
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && nx_d_selected(hfsmp)) {
++		if (!protectable_target || vap->va_dataprotect_class != NX_D_VALUE ||
++		    !hfsmp->jnl || !hfsmp->hfs_attribute_vp) {
++			error = ENOTSUP;
++			goto exit;
++		}
++		if (hfsmp->hfs_flags & HFS_READ_ONLY) {
++			error = EROFS;
++			goto exit;
++		}
++		explicit_d = true;
++	}
+ 	
+ 
+ 	/* Check if were out of usable disk space. */
+@@ -6918,6 +7087,11 @@
+ 			attr.ca_recflags = kHFSHasFolderCountMask;
+ 	} else {
+ 		attr.ca_recflags = kHFSThreadExistsMask;
++	}
++
++	if (explicit_d) {
++		attr.ca_recflags |= kHFSHasAttributesMask;
++		nocache = 1;
+ 	}
+ 
+ 	/* If expanded times are in use, set catalog flag */
+@@ -7032,6 +7206,19 @@
+ 	}
+ 
+ 	error = cat_create(hfsmp, new_id, &in_desc, &attr, &out_desc);
++	if (!error && explicit_d) {
++		/* Both trees are held, so no lookup can see a half-created file.
++		 * No parent counts or hints change until the marker succeeds. */
++		error = nx_d_insert(hfsmp, new_id);
++		if (error) {
++			if (cat_delete(hfsmp, &out_desc, &attr)) {
++				hfs_mark_inconsistent(hfsmp, HFS_ROLLBACK_FAILED);
++				error = EIO;
++			}
++		} else {
++			VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		}
++	}
+ 	if (error == 0) {
+ 		/* Update the parent directory */
+ 		dcp->c_childhint = out_desc.cd_hint;	/* Cache directory's location */
+--- a/bsd/hfs/hfs_attrlist.c
++++ b/bsd/hfs/hfs_attrlist.c
+@@ -147,6 +147,10 @@
+ hfs_vnop_getattrlistbulk(struct vnop_getattrlistbulk_args *ap)
+ {
+ 	int error = 0;
++	extern bool nx769j_hfs_d_mount(mount_t);
++	/* Request XNU's per-vnode path before advancing the directory cookie. */
++	if ((ap->a_alist->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) &&
++	    nx769j_hfs_d_mount(vnode_mount(ap->a_vp))) return ENOTSUP;
+ 
+ 	error = hfs_readdirattr_internal(ap->a_vp, ap->a_alist, ap->a_vap,
+ 	    ap->a_uio, (uint64_t)ap->a_options, 0, NULL, ap->a_eofflag,

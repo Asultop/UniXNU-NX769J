@@ -1,0 +1,103 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -244,8 +244,8 @@
+     IOReturn status;
+ };
+ #if defined(NX769J_GPU_CLEAN_GROUPS) && NX769J_GPU_CLEAN_GROUPS
+-// Keep the original three HIGH callbacks for writes and invalidation.
+-// Only a large CVAC pass may borrow the two additional call groups.
++// Reuse the two extra queues for CVAC and selected imported writer phases.
++// All handles remain protected by gReadCleanWorkerBusy through the last join.
+ constexpr unsigned kReadCleanSlots=5;
+ #else
+ constexpr unsigned kReadCleanSlots=3;
+@@ -281,7 +281,10 @@
+     return worker;
+ }
+ }
+-IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
++// Tags 3 and 4 are private diagnostic classes. The actual operation is
++// always CIVAC on the two tagged paths. Size never grants access.
++static IOReturn nxPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,
++    NativeAdrenoCacheOperation op,unsigned writeTag)
+ {
+     if(!spans || !count || !bytes || ((offset|bytes)&4095) || offset>SIZE_MAX-bytes || op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
+         return kIOReturnBadArgument;
+@@ -300,7 +303,11 @@
+         for(unsigned w=0;w<wantWorkers;++w) {
+             unsigned slot=w;
+ #if defined(NX769J_GPU_CLEAN_GROUPS) && NX769J_GPU_CLEAN_GROUPS
+-            if(w && op==NativeAdrenoClean)slot=w+2u;
++            bool split=op==NativeAdrenoClean;
++#if defined(NX769J_GPU_CIVAC_GROUPS) && NX769J_GPU_CIVAC_GROUPS
++            if(writeTag && op==NativeAdrenoCleanInvalidate)split=true;
++#endif
++            if(w && split)slot=w+2u;
+ #endif
+             thread_call_t tc=ensureReadCleanWorker(slot);
+             if(!tc)break;
+@@ -342,11 +349,20 @@
+     }
+ #if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
+     if(bytes>=2u*1024u*1024u)
+-        nx769j_gpu_clean_sample(began,mach_absolute_time(),bytes,unsigned(op),started,canceled,status!=0);
++        nx769j_gpu_clean_sample(began,mach_absolute_time(),bytes,writeTag?writeTag:unsigned(op),started,canceled,status!=0);
+ #endif
+     if(status)return status;
+     noteMaintenance(began,bytes);
+     return kIOReturnSuccess;
++}
++IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
++{
++    return nxPhysicalSpans(spans,count,offset,bytes,op,0);
++}
++extern "C" IOReturn nx769j_gpu_import_write(const NativeAdrenoPhysicalSpan *spans,size_t count,
++    size_t offset,size_t bytes,bool submit)
++{
++    return nxPhysicalSpans(spans,count,offset,bytes,NativeAdrenoCleanInvalidate,submit?3u:4u);
+ }
+ /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
+  * client view. The views did not get the cache mode their mapping asked for (int-070: Turnip's write-combine view left IB words in a CPU
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -895,13 +895,22 @@
+     if(quarantined_)return kIOReturnNotReady;
+     --device_references_;return kIOReturnSuccess;
+ }
++extern "C" IOReturn nx769j_gpu_import_write(const NativeAdrenoPhysicalSpan *,size_t,size_t,size_t,bool);
+ IOReturn NativeAdrenoMemory::publishForDevice(size_t offset,size_t bytes,bool writes,bool include_write_combined,unsigned phase)
+ {
+     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+     /* Pages every CPU mapping holds non-cacheable carry no line to clean. */
+     if(!holdsCpuLines(include_write_combined))return kIOReturnSuccess;
+-    if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);}
++    if(imported_) {
++        NativeAdrenoNotePhase(phase,bytes);
++        // Validation, manifest range selection, ownership and alias checks
++        // precede the call. A map or an unrelated cache pass stays generic.
++        if(writes && phase==NativeAdrenoPhaseSubmit && !owner_uncached_ && !write_combined_ &&
++           !mapping_ && !system_ && !leased_pa_ && !grant_ && !read_only_ && !synchronized_)
++            return nx769j_gpu_import_write(spans_,span_count_,offset,bytes,true);
++        return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
++    }
+     if(write_combined_) {  /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
+         NativeAdrenoNotePhase(phase,bytes);
+         return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
+@@ -917,7 +926,15 @@
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+     if(grant_ || (imported() && owner_uncached_))return kIOReturnSuccess;
+     /* Imported pages may hold the owner's unrelated dirty lines next to the GPU's writes: clean as well as invalidate. */
+-    if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);}
++    if(imported_) {
++        NativeAdrenoNotePhase(phase,bytes);
++        // The caller retains the mapping or maintenance pin until this
++        // synchronous operation has joined every dispatched part.
++        if(phase==NativeAdrenoPhaseComplete && !write_combined_ && !mapping_ && !system_ &&
++           !leased_pa_ && !read_only_ && !synchronized_)
++            return nx769j_gpu_import_write(spans_,span_count_,offset,bytes,false);
++        return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);
++    }
+     if(write_combined_)return kIOReturnSuccess;
+     NativeAdrenoNotePhase(phase,bytes);
+     if(!mapping_)return maintainImported(offset,bytes,NativeAdrenoInvalidate);   /* system memory */

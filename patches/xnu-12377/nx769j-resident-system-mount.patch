@@ -1,0 +1,16 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8626,6 +8626,13 @@
+ 	cache_authorized = cache_authorized && native_union;
+ #endif
+ 	if (!cache_authorized) { error = EAUTH; goto done; }
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
++	/* launchd still faults shared-cache pages during the non-system pass.
++	 * Keep the verified SystemOS upper until proc_shutdown(FALSE) has
++	 * suspended init. The final reverse walk still drops both roots. */
++	vfs_setmntsystem(cache_mount);
++	printf("NX769J SystemOS system mount=1\n");
++#endif
+ 	native_owner_cache_stage = 5;
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||

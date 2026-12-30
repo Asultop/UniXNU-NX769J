@@ -1,0 +1,235 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12010,6 +12010,8 @@
+     uint16_t _cachedTexType;
+     uint16_t _cachedStorageMode;
+     uint8_t _descPodValid;
++    // NativeMetal #145. Set once before publication. The live layout stays under _purgeLock.
++    BOOL _hasIosurfaceBacking;
+     float _minLodClamp;
+     uint8_t _swizzle[4];
+     NmV2LinearMipLayout _mipLayout;
+@@ -18936,6 +18938,7 @@
+         nm_v2_buffer_register_child_view(_parentBuffer, view->_res.token_id);
+     }
+     view->_parentTexture = self;
++    view->_hasIosurfaceBacking = _hasIosurfaceBacking;
+     view->_pinnedParentTexture = YES;
+     pinTransferred = YES;
+     view->_iosurface = _iosurface;
+@@ -19054,6 +19057,7 @@
+     view->_res = viewInfo;
+     view->_desc = vdesc;
+     view->_parentTexture = self;
++    view->_hasIosurfaceBacking = _hasIosurfaceBacking;
+     view->_physRange = parentPhys;
+     view->_bytesPerRow = ubwc.pixel_pitch;
+     view->_bytesPerImage = (NSUInteger)ubwc.pixel_layer_size;
+@@ -27462,7 +27466,10 @@
+     if (allocs.count == 0) return;
+     for (id<MTLAllocation> a in allocs) {
+         if ([a isKindOfClass:[NMV2Texture class]]) {
+-            [self _recordLinearAnchorUse:(NMV2Texture *)a];
++            __unsafe_unretained NMV2Texture *t = (NMV2Texture *)a;
++            if (t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
++                [self _recordLinearAnchorUse:t];
++            }
+         }
+     }
+     if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
+@@ -27730,7 +27737,9 @@
+             base->_wsUbwcCandidate && !base->_gpuReadOnly) {
+             (void)nm_v2_try_promote_ws_ubwc_texture(base, 0, "present", true, nullptr, self, nullptr);
+         }
+-        [self _recordLinearAnchorUse:nmTex];
++        if (nmTex && __builtin_expect(nmTex->_hasIosurfaceBacking, 0)) {
++            [self _recordLinearAnchorUse:nmTex];
++        }
+         // #510 P0 #1: Record presented drawable as a shadow/direct read BEFORE emitting present
+         // barriers so shadowed drawables retire & publish synchronously before display handoff
+         // without ever blocking the serial `_completionQueue`.
+@@ -32636,7 +32645,9 @@
+                 nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
+             }
+         }
+-        [self _recordLinearAnchorUse:tex];
++        if (tex && __builtin_expect(tex->_hasIosurfaceBacking, 0)) {
++            [self _recordLinearAnchorUse:tex];
++        }
+         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
+         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
+             const NSUInteger lw = (tex->_desc.width >> att.level) ? (tex->_desc.width >> att.level) : 1;
+@@ -32685,6 +32696,7 @@
+             subTex->_device = tex->_device;
+             subTex->_backendBox = tex->_backendBox;
+             subTex->_parentTexture = tex;
++            subTex->_hasIosurfaceBacking = tex->_hasIosurfaceBacking;
+             subTex->_res = viewInfo;
+             subTex->_desc = vdesc;
+             subTex->_bytesPerRow = lvlPitch;
+@@ -32862,7 +32874,9 @@
+                 }
+             }
+             if (rtex) {
+-                [self _recordLinearAnchorUse:rtex];
++                if (rtex && __builtin_expect(rtex->_hasIosurfaceBacking, 0)) {
++                    [self _recordLinearAnchorUse:rtex];
++                }
+                 candidateResolveTextures[i] = rtex;
+                 if (passTextureCount < 20u) passTextures[passTextureCount++] = rtex;
+                 if (singleSampleLowered) {
+@@ -34365,7 +34379,9 @@
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+-    [_cmdBuf _recordLinearAnchorUse:s];
++    if (s && __builtin_expect(s->_hasIosurfaceBacking, 0)) {
++        [_cmdBuf _recordLinearAnchorUse:s];
++    }
+     if (NMV2Texture *sRotRoot = nm_v2_texture_gpu_rot_root(s)) {
+         if (!sRotRoot->_gpuRotLogicalInitialized &&
+             !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, sRotRoot)) {
+@@ -34410,7 +34426,9 @@
+             nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
+         }
+     }
+-    [_cmdBuf _recordLinearAnchorUse:d];
++    if (d && __builtin_expect(d->_hasIosurfaceBacking, 0)) {
++        [_cmdBuf _recordLinearAnchorUse:d];
++    }
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -35242,7 +35260,9 @@
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+-    [_cmdBuf _recordLinearAnchorUse:d];
++    if (d && __builtin_expect(d->_hasIosurfaceBacking, 0)) {
++        [_cmdBuf _recordLinearAnchorUse:d];
++    }
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+     if (NMV2Texture *dRotRoot = nm_v2_texture_gpu_rot_root(d)) {
+         if (!dRotRoot->_gpuRotLogicalInitialized) {
+@@ -36105,7 +36125,9 @@
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+-    [_cmdBuf _recordLinearAnchorUse:s];
++    if (s && __builtin_expect(s->_hasIosurfaceBacking, 0)) {
++        [_cmdBuf _recordLinearAnchorUse:s];
++    }
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+@@ -37290,7 +37312,9 @@
+                 nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
+             }
+         }
+-        [_cmdBuf _recordLinearAnchorUse:t];
++        if (t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
++            [_cmdBuf _recordLinearAnchorUse:t];
++        }
+     }
+     if (_boundTextures[index] == t) return;
+     _boundTextures[index] = t;
+@@ -37433,7 +37457,9 @@
+     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
+         NMV2Texture *t = (NMV2Texture *)resource;
+         if (t->_res.token_id == 0) return;
+-        [_cmdBuf _recordLinearAnchorUse:t];
++        if (t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
++            [_cmdBuf _recordLinearAnchorUse:t];
++        }
+         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
+     } else {
+         return;
+@@ -39794,7 +39820,9 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
+-    if (_cmdBuf) [_cmdBuf _recordLinearAnchorUse:t];
++    if (_cmdBuf && t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
++        [_cmdBuf _recordLinearAnchorUse:t];
++    }
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+@@ -39979,7 +40007,9 @@
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
+-    if (_cmdBuf) [_cmdBuf _recordLinearAnchorUse:t];
++    if (_cmdBuf && t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
++        [_cmdBuf _recordLinearAnchorUse:t];
++    }
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
+@@ -41812,7 +41842,9 @@
+                 return;
+             }
+             if (!memoSafe) {
+-                [_cmdBuf _recordLinearAnchorUse:t];
++                if (t && __builtin_expect(t->_hasIosurfaceBacking, 0)) {
++                    [_cmdBuf _recordLinearAnchorUse:t];
++                }
+                 _slots->scratchPhysAcc.clear();
+                 nm_v2_append_texture_accesses(_slots->scratchPhysAcc, t, isWriteBool);
+                 if (![_cmdBuf _recordCommandAccesses:_slots->scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+@@ -46039,6 +46071,7 @@
+                 tex->_hwSampleCount = 1u;
+                 CFRetain(iosurface);
+                 tex->_iosurface = iosurface;
++                tex->_hasIosurfaceBacking = YES;
+                 ctorAnchorGuard.commitToTex(tex, YES);
+                 tex->_iosurfacePlane = plane;
+                 tex->_rotation = rawDescRot;
+@@ -46080,6 +46113,7 @@
+             tex->_hwSampleCount = 1u;
+             CFRetain(iosurface);
+             tex->_iosurface = iosurface;
++            tex->_hasIosurfaceBacking = YES;
+             ctorAnchorGuard.commitToTex(tex, !wantUbwc4);
+             tex->_iosurfacePlane = plane;
+             tex->_rotation = rawDescRot;
+@@ -46241,6 +46275,7 @@
+                         tex->_hwSampleCount = 1u;
+                         CFRetain(iosurface);
+                         tex->_iosurface = iosurface;
++                        tex->_hasIosurfaceBacking = YES;
+                         ctorAnchorGuard.commitToTex(tex, YES);
+                         tex->_iosurfacePlane = plane;
+                         tex->_rotation = rawDescRot;
+@@ -46479,6 +46514,7 @@
+         tex->_hwSampleCount = 1u;
+         CFRetain(iosurface);
+         tex->_iosurface = iosurface;
++        tex->_hasIosurfaceBacking = YES;
+         ctorAnchorGuard.commitToTex(tex, YES);
+         tex->_iosurfacePlane = plane;
+         tex->_rotation = rawDescRot;
+@@ -46522,6 +46558,7 @@
+     tex->_hwSampleCount = 1u;
+     CFRetain(iosurface);
+     tex->_iosurface = iosurface;
++    tex->_hasIosurfaceBacking = YES;
+     ctorAnchorGuard.commitToTex(tex, YES);
+     tex->_iosurfacePlane = plane;
+     tex->_rotation = rawDescRot;
+@@ -46665,6 +46702,7 @@
+             tex->_hwSampleCount = 1u;
+             CFRetain(iosurface);
+             tex->_iosurface = iosurface;
++            tex->_hasIosurfaceBacking = YES;
+             ctorAnchorGuard.commitToTex(tex, YES);
+             tex->_iosurfacePlane = plane;
+             tex->_bytesPerRow = bpr;
+@@ -46713,6 +46751,7 @@
+     tex->_hwSampleCount = 1u;
+     CFRetain(iosurface);
+     tex->_iosurface = iosurface;
++    tex->_hasIosurfaceBacking = YES;
+     ctorAnchorGuard.commitToTex(tex, YES);
+     tex->_iosurfacePlane = plane;
+     tex->_bytesPerRow = (NSUInteger)sr->_shadowBpr;

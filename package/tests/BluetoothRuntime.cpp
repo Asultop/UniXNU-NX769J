@@ -9,12 +9,50 @@ int main() {
             assert(allowStart(active, conflict & 1, conflict & 2, conflict & 4)
                    == (active == 1 && !conflict));
     uint8_t address[6]{};
+    assert(!validAddress(nullptr));
     assert(!validAddress(address));
     address[0] = 1;
     assert(!validAddress(address));
     address[0] = 2;
     assert(validAddress(address));
     assert(kBootBaud == 115200 && kRunBaud == 3200000);
+
+    UartInterrupt line;
+    unsigned masks=0, unmasks=0;
+    bool fail=false;
+    auto apply=[&](bool mask) {
+        if (mask) ++masks; else ++unmasks;
+        return fail ? -1 : 0;
+    };
+    assert(line.healthy() && line.resume(apply) && !unmasks);
+    assert(line.resume(apply,true) && unmasks==1);
+    line.interrupt(0);
+    line.interrupt(0);
+    assert(line.resume(apply) && line.resume(apply) && unmasks==2);
+    line.interrupt(-1);
+    line.interrupt(0);
+    assert(!line.healthy() && !line.resume(apply) && !line.resume(apply,true) && unmasks==2);
+    fail=true;
+    assert(!line.park(apply) && masks==1 && !line.healthy());
+    fail=false;
+    assert(!line.resume(apply,true) && line.park(apply) && masks==2);
+    fail=true;
+    assert(!line.resume(apply,true) && !line.healthy() && unmasks==3);
+    fail=false;
+    assert(line.park(apply) && line.healthy());
+    line.interrupt(0);
+    assert(line.resume([&](bool masked) {
+        assert(!masked);
+        line.interrupt(0);
+        return 0;
+    }));
+    assert(line.resume(apply) && unmasks==4);
+    line.interrupt(0);
+    assert(!line.resume([&](bool) { line.interrupt(-1); return 0; }));
+    assert(!line.healthy() && line.park(apply));
+    line.interrupt(0);
+    fail=true;
+    assert(!line.resume(apply) && !line.healthy());
 
     RxWord word{};
     assert(!word.load(0, 0));

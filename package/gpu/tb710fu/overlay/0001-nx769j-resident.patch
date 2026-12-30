@@ -1,0 +1,2272 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -158,6 +158,22 @@
+ {
+     for(unsigned i=0;i<count;++i) {
+         const uintptr_t end=ranges[i].address+ranges[i].bytes;
++#if defined(NX769J_GPU_LINES8)
++        // The upstream batch owns the CPU pin, barriers and aperture checks.
++        // Use this loop only for whole groups of eight 64-byte cache lines.
++        if(line==64 && !(ranges[i].bytes&511u)) {
++            auto visit=[](uintptr_t address) __attribute__((always_inline)) {
++                if constexpr(Op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
++                else if constexpr(Op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
++                else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
++            };
++            for(uintptr_t p=ranges[i].address;p<end;p+=512) {
++                visit(p);visit(p+64);visit(p+128);visit(p+192);
++                visit(p+256);visit(p+320);visit(p+384);visit(p+448);
++            }
++            continue;
++        }
++#endif
+         for(uintptr_t address=ranges[i].address;address<end;address+=line) {
+             if constexpr(Op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
+             else if constexpr(Op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
+@@ -227,7 +243,18 @@
+     NativeAdrenoCacheOperation op;
+     IOReturn status;
+ };
+-thread_call_t gReadCleanWorkers[3]={nullptr,nullptr,nullptr};
++#if defined(NX769J_GPU_CLEAN_GROUPS) && NX769J_GPU_CLEAN_GROUPS
++// Reuse the two extra queues for CVAC and selected imported writer phases.
++// All handles remain protected by gReadCleanWorkerBusy through the last join.
++constexpr unsigned kReadCleanSlots=5;
++#else
++constexpr unsigned kReadCleanSlots=3;
++#endif
++thread_call_t gReadCleanWorkers[kReadCleanSlots]={};
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++static_assert(NativeAdrenoClean==0 && NativeAdrenoCleanInvalidate==1 && NativeAdrenoInvalidate==2);
++extern "C" void nx769j_gpu_clean_sample(uint64_t,uint64_t,uint64_t,unsigned,unsigned,unsigned,bool);
++#endif
+ bool gReadCleanWorkerBusy=false;
+ void runReadCleanTail(thread_call_param_t,thread_call_param_t context)
+ {
+@@ -236,10 +263,15 @@
+ }
+ thread_call_t ensureReadCleanWorker(unsigned idx)
+ {
+-    if(idx>=3u)return nullptr;
++    if(idx>=kReadCleanSlots)return nullptr;
+     thread_call_t worker=__atomic_load_n(&gReadCleanWorkers[idx],__ATOMIC_ACQUIRE);
+     if(worker)return worker;
+-    worker=thread_call_allocate_with_priority(runReadCleanTail,nullptr,THREAD_CALL_PRIORITY_HIGH);
++    // XNU normally executes HIGH calls serially. KERNEL and USER have
++    // separate pending queues and allow parallel work. The caller still
++    // joins every submitted job or executes a canceled job itself.
++    const auto priority=idx==3?THREAD_CALL_PRIORITY_KERNEL:
++                        idx==4?THREAD_CALL_PRIORITY_USER:THREAD_CALL_PRIORITY_HIGH;
++    worker=thread_call_allocate_with_priority(runReadCleanTail,nullptr,priority);
+     if(!worker)return nullptr;
+     thread_call_t empty=nullptr;
+     if(!__atomic_compare_exchange_n(&gReadCleanWorkers[idx],&empty,worker,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE)) {
+@@ -249,12 +281,18 @@
+     return worker;
+ }
+ }
+-IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
++// Tags 3 and 4 are private diagnostic classes. The actual operation is
++// always CIVAC on the two tagged paths. Size never grants access.
++static IOReturn nxPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,
++    NativeAdrenoCacheOperation op,unsigned writeTag)
+ {
+     if(!spans || !count || !bytes || ((offset|bytes)&4095) || offset>SIZE_MAX-bytes || op>NativeAdrenoInvalidate || op<NativeAdrenoClean)
+         return kIOReturnBadArgument;
+     const uint64_t began=mach_absolute_time();
+     IOReturn status=kIOReturnSuccess;
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++    unsigned started=0,canceled=0;
++#endif
+     bool idle=false;
+     if(bytes>=512u*1024u && ml_get_interrupts_enabled() &&
+         !ml_at_interrupt_context() && !get_preemption_level() &&
+@@ -263,10 +301,21 @@
+         thread_call_t workers[3]={nullptr,nullptr,nullptr};
+         unsigned nWorkers=0;
+         for(unsigned w=0;w<wantWorkers;++w) {
+-            thread_call_t tc=ensureReadCleanWorker(w);
++            unsigned slot=w;
++#if defined(NX769J_GPU_CLEAN_GROUPS) && NX769J_GPU_CLEAN_GROUPS
++            bool split=op==NativeAdrenoClean;
++#if defined(NX769J_GPU_CIVAC_GROUPS) && NX769J_GPU_CIVAC_GROUPS
++            if(writeTag && op==NativeAdrenoCleanInvalidate)split=true;
++#endif
++            if(w && split)slot=w+2u;
++#endif
++            thread_call_t tc=ensureReadCleanWorker(slot);
+             if(!tc)break;
+             workers[nWorkers++]=tc;
+         }
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++        started=nWorkers;
++#endif
+         if(nWorkers) {
+             const unsigned parts=nWorkers+1u;
+             const size_t chunk=(bytes/parts)&~size_t(4095u);
+@@ -282,6 +331,9 @@
+             status=walkPhysicalSpans(spans,count,offset,chunk,op);
+             for(unsigned w=0;w<nWorkers;++w) {
+                 if(thread_call_cancel_wait(workers[w])) {
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++                    canceled|=1u<<w;
++#endif
+                     if(!status)runReadCleanTail(nullptr,&jobs[w]);
+                     else jobs[w].status=status;
+                 }
+@@ -295,9 +347,22 @@
+     } else {
+         status=walkPhysicalSpans(spans,count,offset,bytes,op);
+     }
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++    if(bytes>=2u*1024u*1024u)
++        nx769j_gpu_clean_sample(began,mach_absolute_time(),bytes,writeTag?writeTag:unsigned(op),started,canceled,status!=0);
++#endif
+     if(status)return status;
+     noteMaintenance(began,bytes);
+     return kIOReturnSuccess;
++}
++IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
++{
++    return nxPhysicalSpans(spans,count,offset,bytes,op,0);
++}
++extern "C" IOReturn nx769j_gpu_import_write(const NativeAdrenoPhysicalSpan *spans,size_t count,
++    size_t offset,size_t bytes,bool submit)
++{
++    return nxPhysicalSpans(spans,count,offset,bytes,NativeAdrenoCleanInvalidate,submit?3u:4u);
+ }
+ /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
+  * client view. The views did not get the cache mode their mapping asked for (int-070: Turnip's write-combine view left IB words in a CPU
+--- a/NativeAdrenoGpuContext.h
++++ b/NativeAdrenoGpuContext.h
+@@ -29,7 +29,8 @@
+ };
+ enum : size_t {
+     GpuZeroPageBytes=0x10000,
+-    GpuSqeBytes=0x13000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
++    // The A750 SQE payload is 85,360 bytes after removing its first word.
++    GpuSqeBytes=0x15000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
+     /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size, 4192 KiB where the catalog has none (a6xx_gpu.h); the CP stores
+      * its save area in it, so the size is the firmware's, not ours. */
+     GpuPreemptRecordBytes=4192*1024,
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -274,12 +274,19 @@
+     if(wired)*wired=mach_absolute_time();
+     return descriptor;
+ }
++NativeAdrenoSpanOffer::~NativeAdrenoSpanOffer()
++{
++    if(logical_)IODeleteData(logical_,NativeAdrenoPhysicalSpan,capacity_);
++    if(backing_)IODeleteData(backing_,NativeAdrenoPhysicalSpan,capacity_);
++}
+ IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out,unsigned bits,bool coherent)
+ {
+     if(!out || out->held() || !bytes || (bytes&4095) || (bits && !outputWidth(bits)))return kIOReturnBadArgument;
+     const size_t backing=backingAllocationBytes(bytes);
+     if(!backing)return kIOReturnUnsupported;
+     const size_t cpu=NativeAdrenoCpuPageBytes();
++    auto *offer=out->nx_offer;
++    out->nx_offer=nullptr;
+     /* Pool pages first: taken and zero-filled here, outside the driver's lock. Nothing to clean, no cache holds them. */
+     if(bits) {
+         NativeAdrenoPoolGrant *grant=nullptr;
+@@ -298,15 +305,43 @@
+     /* Default-attribute pages may still hold the zero fill in a CPU's cache: written back here, by physical runs, as allocateSystem would.
+      * R1-1: Under gpu-owned-coherent=1 (coherent==true), the GPU reads owned BOs coherently via SMMU WB-IS PTEs; skip the zero-fill clean. */
+     if(!write_combined && !coherent) {
+-        cleaned=true;
+-        for(size_t offset=0;offset<backing && cleaned;) {
+-            IOByteCount length=0;
+-            const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+-            if(!physical || (physical&(cpu-1)) || length<cpu) {cleaned=false;break;}
+-            if(length>backing-offset)length=backing-offset;
+-            length&=~IOByteCount(cpu-1);
+-            if(NativeAdrenoMaintainPhysicalPages(physical,length,NativeAdrenoClean)!=kIOReturnSuccess)cleaned=false;
+-            offset+=length;
++        // Limit early handoff to fresh 4 KiB user BOs with equal logical and
++        // backing extents. Run the normal page checks before batching zero-fill
++        // maintenance. A failed walk or clean forces the original locked
++        // walk and full clean. No partial table is offered to the client.
++        NativeAdrenoCpuState state{};
++        if(offer && &offer->pages==out && !offer->capacity_ && bits && cpu==4096 &&
++           bytes==backing && bytes>=(size_t(256)<<10) && !NativeAdrenoQueryCpuPages(&state)) {
++            NativeAdrenoMemory scratch;
++            scratch.backing_bytes_=backing;
++            const IOReturn walk=scratch.takeSegments(descriptor,bytes,UINT64_C(1)<<bits,false);
++            if(!walk && scratch.span_count_ && scratch.span_count_==scratch.backing_span_count_ &&
++               !NativeAdrenoMaintainPhysicalSpans(scratch.backing_spans_,scratch.backing_span_count_,
++                                                   0,backing,NativeAdrenoClean)) {
++                offer->capacity_=scratch.span_capacity_;
++                offer->logical_=scratch.spans_;offer->backing_=scratch.backing_spans_;
++                scratch.spans_=scratch.backing_spans_=nullptr;
++                offer->descriptor_=descriptor;
++                offer->bits_=bits;
++                offer->count_=scratch.span_count_;
++                out->nx_offer=offer;
++                cleaned=true;
++            } else {
++                // Do not hold failed metadata across the locked retry.
++                if(scratch.spans_)IODeleteData(scratch.spans_,NativeAdrenoPhysicalSpan,scratch.span_capacity_);
++                if(scratch.backing_spans_)IODeleteData(scratch.backing_spans_,NativeAdrenoPhysicalSpan,scratch.span_capacity_);
++            }
++        } else {
++            cleaned=true;
++            for(size_t offset=0;offset<backing && cleaned;) {
++                IOByteCount length=0;
++                const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
++                if(!physical || (physical&(cpu-1)) || length<cpu) {cleaned=false;break;}
++                if(length>backing-offset)length=backing-offset;
++                length&=~IOByteCount(cpu-1);
++                if(NativeAdrenoMaintainPhysicalPages(physical,length,NativeAdrenoClean)!=kIOReturnSuccess)cleaned=false;
++                offset+=length;
++            }
+         }
+         if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
+     }
+@@ -336,7 +371,22 @@
+     bool cleaned=false;
+     if(prepared && prepared->held() && !prepared->imported && prepared->bytes==bytes &&
+        (prepared->backing_bytes==backing || !prepared->backing_bytes) && prepared->write_combined==write_combined) {
+-        descriptor_=prepared->descriptor;grant_=prepared->grant;cleaned=prepared->cleaned;*prepared=NativeAdrenoSystemPages{};
++        descriptor_=prepared->descriptor;grant_=prepared->grant;cleaned=prepared->cleaned;
++        if(auto *offer=prepared->nx_offer) {
++            cleaned=false;
++            if(&offer->pages==prepared && descriptor_ && !grant_ && !write_combined && !coherent &&
++               prepared->cleaned && offer->descriptor_==descriptor_ && bits==offer->bits_ &&
++               NativeAdrenoCpuPageBytes()==4096 && bytes==backing && prepared->backing_bytes==backing &&
++               descriptor_->getLength()==backing && offer->capacity_==backing/4096 &&
++               offer->count_ && offer->count_<=offer->capacity_ && !offer->taken_ &&
++               offer->logical_ && offer->backing_) {
++                spans_=offer->logical_;backing_spans_=offer->backing_;
++                span_count_=backing_span_count_=offer->count_;span_capacity_=offer->capacity_;
++                offer->logical_=offer->backing_=nullptr;
++                offer->taken_=cleaned=true;
++            }
++        }
++        *prepared=NativeAdrenoSystemPages{};
+     } else if(prepared || NativeAdrenoPoolAllocate(bytes,UINT64_C(1)<<bits,write_combined,&grant_)!=kIOReturnSuccess) {
+         /* A caller that offers prepared pages holds the driver's lock: the pool's zero fill maps its run in the kernel map and is not
+          * done under it (prepareSystem already asked the pool, outside the lock). */
+@@ -356,7 +406,7 @@
+     status=descriptor_ || grant_?kIOReturnSuccess:kIOReturnNoMemory;
+     if(status==kIOReturnSuccess) {
+         system_=true;prepared_=true;bytes_=bytes;backing_bytes_=backing;write_combined_=write_combined;owner_pid_=proc_selfpid();noteSystem((int64_t)backing,owner_pid_);
+-        if(descriptor_)status=descriptor_->getLength()==backing?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
++        if(descriptor_ && !spans_)status=descriptor_->getLength()==backing?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
+         /* Default-attribute pages may still hold the zero fill in this CPU's cache: written back before the GPU reads them (unless owned-coherent). */
+         if(status==kIOReturnSuccess && descriptor_ && !write_combined && !coherent && !cleaned) {
+             status=NativeAdrenoMaintainPhysicalSpans(backing_spans_,backing_span_count_,0,backing_bytes_,NativeAdrenoClean);
+@@ -399,6 +449,32 @@
+     if(kind==1)native_adreno_import_persistent[0]=native_adreno_import_persistent[0]+1;
+     else if(kind==2)native_adreno_import_persistent[1]=native_adreno_import_persistent[1]+1;
+     return range;
++}
++
++extern "C" bool nx769j_gc_lease_pa(void *,uint64_t,uint64_t,uint64_t *);
++extern "C" bool nx769j_gc_pa_active(uint64_t);
++namespace {
++constexpr uint64_t nxSplashStart=0xe3940000ull, nxSplashEnd=0xe6440000ull;
++constexpr uint64_t nxPageBytes=(4464ull*2480+4095)&~4095ull, nxSlotStride=0xa90000ull;
++static_assert(nxSplashStart+4*nxSlotStride<=nxSplashEnd && nxPageBytes<=nxSlotStride);
++constexpr uint64_t nxPairBytes=0xafa000;
++extern "C" int nx769j_tb710_slot(uint64_t);
++extern "C" const uint64_t *nx769j_tb710_pages(uint64_t);
++uint32_t nxClaimed[6];
++
++int nxLeaseSlot(uint64_t pa)
++{
++    for(unsigned i=0;i<3;++i)
++        if(pa==nxSplashStart+(i+1)*nxSlotStride)return int(i);
++    const int idx=nx769j_tb710_slot(pa);
++    return idx>=0 && idx<3 ? idx+3 : -1;
++}
++
++// The physical segment may span the boundary. Check the whole extent.
++bool nxSplashOverlap(uint64_t pa,uint64_t bytes)
++{
++    return pa<nxSplashEnd && (pa>=nxSplashStart || bytes>nxSplashStart-pa);
++}
+ }
+ IOReturn NativeAdrenoMemory::prepareImport(void *task,uint64_t address,size_t bytes,unsigned bits,size_t budget,
+     NativeAdrenoPreparedImport *out)
+@@ -417,6 +493,15 @@
+     IOReturn status=NativeAdrenoQueryCpuPages(&cpu);
+     if(status!=kIOReturnSuccess)return out->status=status;
+     const uint64_t limit=UINT64_C(1)<<bits;
++    // Do not wire an IODeviceMemory mapping. Adoption under the driver lock
++    // resolves the same task, virtual address and live grant a second time.
++    uint64_t slot=0;
++    if((bytes==nxPageBytes || bytes==nxPairBytes) && nx769j_gc_lease_pa(task,address,bytes,&slot)) {
++        if(NativeAdrenoCpuPageBytes()!=4096 || nxLeaseSlot(slot)<0 || slot>=limit ||
++           bytes>limit-slot || !nx769j_gc_pa_active(slot))return out->status=kIOReturnNotPermitted;
++        out->nx_slot_pa=slot;
++        return out->status=kIOReturnSuccess;
++    }
+     uint8_t pkind=0;
+     IOMemoryDescriptor *desc=importRangeRaw(address,bytes,kIODirectionInOut,task,&pkind);
+     out->stage=14;
+@@ -459,7 +544,7 @@
+             desc->complete();desc->release();
+             return out->status=kIOReturnUnsupported;
+         }
+-        if(NativeAdrenoPoolContains(physical,step)) {
++        if(nxSplashOverlap(physical,step) || NativeAdrenoPoolContains(physical,step)) {
+             out->stage=18;out->fail_pa=physical;out->fail_offset=offset;
+             IODeleteData(spans,NativeAdrenoPhysicalSpan,cap);
+             desc->complete();desc->release();
+@@ -488,6 +573,54 @@
+ {
+     native_adreno_import_stage=10;
+     if(descriptor_ || grant_ || imported_ || spans_ || quarantined_)return kIOReturnBusy;
++    if(prepared && prepared->nx_slot_pa) {
++        const uint64_t pa=prepared->nx_slot_pa;
++        const int slot=nxLeaseSlot(pa);
++        uint64_t checked=0;
++        if(slot<0 || !prepared->attempted || prepared->held() || prepared->status ||
++           !task || task!=prepared->task || address!=prepared->address || bytes!=prepared->bytes ||
++           bytes!=(slot>=3 ? nxPairBytes : nxPageBytes) || bytes>budget || !outputWidth(bits) || bits!=prepared->bits ||
++           pa+bytes>(UINT64_C(1)<<bits) || NativeAdrenoCpuPageBytes()!=4096 ||
++           !nx769j_gc_lease_pa(task,address,bytes,&checked) || checked!=pa || !nx769j_gc_pa_active(pa))
++            return kIOReturnNotPermitted;
++        if(__atomic_exchange_n(&nxClaimed[slot],1u,__ATOMIC_ACQ_REL))return kIOReturnBusy;
++        // The DPU and GPU consume the very same frozen 4 KiB page list.
++        const uint64_t *pages=slot>=3 ? nx769j_tb710_pages(pa) : nullptr;
++        const unsigned count=slot>=3 ? unsigned(nxPairBytes/4096) : 1u;
++        const uint64_t limit=UINT64_C(1)<<bits;
++        unsigned runs=1;
++        if(slot>=3) {
++            if(!pages || pages[0]!=pa) {
++                __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++                return kIOReturnNotPermitted;
++            }
++            for(unsigned j=0;j<count;++j) {
++                if(!pages[j] || (pages[j]&4095) || pages[j]>=limit || nxSplashOverlap(pages[j],4096)) {
++                    __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++                    return kIOReturnNotPermitted;
++                }
++                if(j && pages[j]!=pages[j-1]+4096)++runs;
++            }
++        }
++        spans_=IONewData(NativeAdrenoPhysicalSpan,runs);
++        if(!spans_) {
++            __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++            return kIOReturnNoMemory;
++        }
++        spans_[0]={0,pa,slot>=3 ? size_t(4096) : bytes};
++        span_capacity_=runs;
++        span_count_=1;
++        for(unsigned j=1;j<count;++j) {
++            if(pages[j]==pages[j-1]+4096)spans_[span_count_-1].bytes+=4096;
++            else spans_[span_count_++]={size_t(j)*4096,pages[j],4096};
++        }
++        leased_pa_=pa;
++        bytes_=bytes;
++        prepared_=owner_uncached_=true;
++        *prepared=NativeAdrenoPreparedImport{};
++        native_adreno_import_stage=19;
++        return kIOReturnSuccess;
++    }
+     if(prepared && prepared->attempted && prepared->task==task && prepared->address==address &&
+        prepared->bytes==bytes && prepared->bits==bits) {
+         if(prepared->persistent==1)native_adreno_import_persistent[0]=native_adreno_import_persistent[0]+1;
+@@ -563,7 +696,7 @@
+              status=kIOReturnUnsupported;goto failed;}
+         /* A range that maps pool pages (a client view of a pool BO) is not imported: the pin of such a range holds no page, so the
+          * pool could give the pages to another client while this import still maps them for the GPU. */
+-        if(NativeAdrenoPoolContains(physical,step))
++        if(nxSplashOverlap(physical,step) || NativeAdrenoPoolContains(physical,step))
+             {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
+              status=kIOReturnNotPermitted;goto failed;}
+         if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
+@@ -625,7 +758,29 @@
+ /* Frees of an owned BO whose first pages a user task still maps: [0] count, [1] the last mapping's page number. */
+ extern "C" {volatile uint32_t native_adreno_free_user_mapped[2];}
+ extern "C" unsigned int native_pmap_user_mappings(ppnum_t,void **,uint64_t *,char *) __attribute__((weak_import));
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++void NativeAdrenoDeferredFree::discard()
++{
++    if(draining_ || !held())return;
++    // Drop the only published references before entering either allocator.
++    draining_=true;
++    NativeAdrenoSystemPages local=pages_;
++    auto *logical=logical_,*backing=backing_;
++    const size_t capacity=capacity_;
++    pages_=NativeAdrenoSystemPages{};
++    phases={};
++    logical_=backing_=nullptr;
++    capacity_=0;
++    if(logical)IODeleteData(logical,NativeAdrenoPhysicalSpan,capacity);
++    if(backing)IODeleteData(backing,NativeAdrenoPhysicalSpan,capacity);
++    NativeAdrenoMemory::discardSystem(&local);
++    draining_=false;
++}
++IOReturn NativeAdrenoMemory::release() {return releaseWithSpans(nullptr);}
++IOReturn NativeAdrenoMemory::releaseWithSpans(NativeAdrenoDeferredFree *deferred)
++#else
+ IOReturn NativeAdrenoMemory::release()
++#endif
+ {
+     native_adreno_trace_stage=30;
+     if(device_references_ || quarantined_)return kIOReturnBusy;
+@@ -682,18 +837,56 @@
+     if(owned_) {
+         const NativeAdrenoPhysicalSpan *owned_spans=backing_spans_?backing_spans_:spans_;
+         const size_t owned_count=backing_spans_?backing_span_count_:span_count_;
++        const uint64_t ownerStart=deferred && deferred->phases.table?mach_absolute_time():0;
+         noteOwned(owned_spans,owned_count,false);owned_=false;
++        if(ownerStart)deferred->phases.owner=mach_absolute_time()-ownerStart;
+     }
+     if(system_) {noteSystem(-(int64_t)(backing_bytes_?backing_bytes_:bytes_),owner_pid_);system_=false;}
+     if(import_noted_) {noteImport(-(int64_t)bytes_,owner_pid_);import_noted_=false;}
++    if(leased_pa_) {
++        const int slot=nxLeaseSlot(leased_pa_);
++        if(slot<0)return kIOReturnNotReady;
++        leased_pa_=0;
++        prepared_=false;
++        __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++    }
+     if(borrowed_) {borrowed_=false;prepared_=false;}
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    // The last fallible operation and all page accounting are complete.
++    // Transfer both arrays as a unit. Only the allocator runs without g.lock.
++    if(deferred && spans_ && span_count_ && span_count_<=span_capacity_ &&
++       ((deferred->pages_.descriptor && backing_spans_ && backing_span_count_ &&
++         backing_span_count_<=span_capacity_) || (deferred->pages_.imported && !backing_spans_))) {
++        deferred->logical_=spans_;
++        deferred->backing_=backing_spans_;
++        deferred->capacity_=span_capacity_;
++        spans_=backing_spans_=nullptr;
++    }
++#endif
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+     if(backing_spans_)IODeleteData(backing_spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+     mapping_=nullptr;spans_=backing_spans_=nullptr;bytes_=backing_bytes_=backing_span_count_=span_count_=span_capacity_=0;
++#if defined(NX769J_GPU_PRIVATE_BO)
++    nx_no_cpu_view_=false;
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    nx_deferred_acquire_=false;
++#endif
++#endif
+     read_only_=false;owner_uncached_=false;imported_wc_promoted_=false;synchronized_=false;
+     return kIOReturnSuccess;
+ }
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++IOReturn NativeAdrenoMemory::releaseDeferred(NativeAdrenoDeferredFree &out)
++{
++    if(out.draining_ || out.held())return release();
++    return releaseSystemInto(&out.pages_,&out);
++}
+ IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)
++{return releaseSystemInto(out,nullptr);}
++IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out,NativeAdrenoDeferredFree *deferred)
++#else
++IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)
++#endif
+ {
+     if(!out || out->held() || !prepared_ || device_references_ || quarantined_)return release();
+     if(imported_) {
+@@ -702,6 +895,9 @@
+          * Detach the wired descriptor so complete() and release() run after g.lock is dropped. */
+         out->imported=imported_;out->bytes=bytes_;
+         imported_=nullptr;prepared_=false;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        if(deferred)return releaseWithSpans(deferred);
++#endif
+         return release();
+     }
+     if(!system_ || !(descriptor_ || grant_))return release();
+@@ -709,6 +905,9 @@
+      * reference to the pool grant. */
+     out->descriptor=descriptor_;out->grant=grant_;out->bytes=bytes_;out->backing_bytes=backing_bytes_;out->write_combined=write_combined_;out->cleaned=false;
+     descriptor_=nullptr;grant_=nullptr;prepared_=false;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    if(deferred && out->descriptor && !out->grant)return releaseWithSpans(deferred);
++#endif
+     return release();
+ }
+ IOReturn NativeAdrenoMemory::holdForDevice()
+@@ -723,13 +922,22 @@
+     if(quarantined_)return kIOReturnNotReady;
+     --device_references_;return kIOReturnSuccess;
+ }
++extern "C" IOReturn nx769j_gpu_import_write(const NativeAdrenoPhysicalSpan *,size_t,size_t,size_t,bool);
+ IOReturn NativeAdrenoMemory::publishForDevice(size_t offset,size_t bytes,bool writes,bool include_write_combined,unsigned phase)
+ {
+     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+     /* Pages every CPU mapping holds non-cacheable carry no line to clean. */
+     if(!holdsCpuLines(include_write_combined))return kIOReturnSuccess;
+-    if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);}
++    if(imported_) {
++        NativeAdrenoNotePhase(phase,bytes);
++        // Validation, manifest range selection, ownership and alias checks
++        // precede the call. A map or an unrelated cache pass stays generic.
++        if(writes && phase==NativeAdrenoPhaseSubmit && !owner_uncached_ && !write_combined_ &&
++           !mapping_ && !system_ && !leased_pa_ && !grant_ && !read_only_ && !synchronized_)
++            return nx769j_gpu_import_write(spans_,span_count_,offset,bytes,true);
++        return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
++    }
+     if(write_combined_) {  /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
+         NativeAdrenoNotePhase(phase,bytes);
+         return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
+@@ -743,9 +951,17 @@
+ {
+     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+-    if(grant_ || (imported_ && owner_uncached_))return kIOReturnSuccess;
++    if(grant_ || (imported() && owner_uncached_))return kIOReturnSuccess;
+     /* Imported pages may hold the owner's unrelated dirty lines next to the GPU's writes: clean as well as invalidate. */
+-    if(imported_) {NativeAdrenoNotePhase(phase,bytes);return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);}
++    if(imported_) {
++        NativeAdrenoNotePhase(phase,bytes);
++        // The caller retains the mapping or maintenance pin until this
++        // synchronous operation has joined every dispatched part.
++        if(phase==NativeAdrenoPhaseComplete && !write_combined_ && !mapping_ && !system_ &&
++           !leased_pa_ && !read_only_ && !synchronized_)
++            return nx769j_gpu_import_write(spans_,span_count_,offset,bytes,false);
++        return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);
++    }
+     if(write_combined_)return kIOReturnSuccess;
+     NativeAdrenoNotePhase(phase,bytes);
+     if(!mapping_)return maintainImported(offset,bytes,NativeAdrenoInvalidate);   /* system memory */
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -13,10 +13,39 @@
+ /* made, wired: when the descriptor was made and when its pages were wired (mach units), for the allocation trace. */
+ struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;size_t bytes=0,backing_bytes=0;bool write_combined=false,cleaned=false;
+     uint64_t made=0,wired=0;NativeAdrenoPoolGrant *grant=nullptr;IOMemoryDescriptor *imported=nullptr;
++    class NativeAdrenoSpanOffer *nx_offer=nullptr;
+     bool held() const {return descriptor || grant || imported;}};
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++// Only a fully measured free can publish this stack-owned sample.
++struct NativeAdrenoFreePhases {
++    uint64_t spans=0,cache=0,table=0,owner=0;
++};
++// One BoFree invocation owns this object on its stack. Allocation offers
++// never see its descriptor or either span allocation.
++class NativeAdrenoDeferredFree final {
++    friend class NativeAdrenoMemory;
++    NativeAdrenoSystemPages pages_{};
++    NativeAdrenoPhysicalSpan *logical_=nullptr,*backing_=nullptr;
++    size_t capacity_=0;
++    bool draining_=false;
++public:
++    NativeAdrenoFreePhases phases{};
++    NativeAdrenoDeferredFree()=default;
++    NativeAdrenoDeferredFree(const NativeAdrenoDeferredFree &)=delete;
++    NativeAdrenoDeferredFree &operator=(const NativeAdrenoDeferredFree &)=delete;
++    ~NativeAdrenoDeferredFree() {discard();}
++    void discard();
++    bool held() const {return pages_.held() || logical_ || backing_;}
++    const NativeAdrenoSystemPages &pages() const {return pages_;}
++    size_t metadataBytes() const {
++        return (size_t(logical_!=nullptr)+size_t(backing_!=nullptr))*capacity_*sizeof(NativeAdrenoPhysicalSpan);
++    }
++};
++#endif
+ /* Imported task memory prepared outside the driver's lock (NativeAdrenoMemory::prepareImport): wired descriptor plus its coalesced
+  * physical spans and pmap cacheability query. Adopted by importTask() under g.lock or freed by discardImport() outside it. */
+ struct NativeAdrenoPreparedImport {
++    uint64_t nx_slot_pa=0;
+     IOMemoryDescriptor *descriptor=nullptr;
+     NativeAdrenoPhysicalSpan *spans=nullptr;
+     size_t bytes=0,span_count=0,span_capacity=0;
+@@ -29,6 +58,24 @@
+     uint32_t stage=0;
+     uint64_t fail_pa=0,fail_offset=0;
+     bool held() const {return descriptor!=nullptr;}
++};
++// A single BoAlloc call owns the offer. Only its wired descriptor can take
++// these tables. Unused metadata dies outside the device lock.
++class NativeAdrenoSpanOffer final {
++    friend class NativeAdrenoMemory;
++    NativeAdrenoPhysicalSpan *logical_=nullptr,*backing_=nullptr;
++    IOBufferMemoryDescriptor *descriptor_=nullptr;
++    size_t capacity_=0,count_=0;
++    unsigned bits_=0;
++    bool taken_=false;
++public:
++    NativeAdrenoSystemPages pages{};
++    NativeAdrenoSpanOffer() {pages.nx_offer=this;}
++    NativeAdrenoSpanOffer(const NativeAdrenoSpanOffer &)=delete;
++    NativeAdrenoSpanOffer &operator=(const NativeAdrenoSpanOffer &)=delete;
++    ~NativeAdrenoSpanOffer();
++    bool built() const {return count_!=0;}
++    bool taken() const {return taken_;}
+ };
+ struct NativeAdrenoCpuState {
+     uint64_t tcr,ttbr0,ttbr1,sctlr;
+@@ -86,6 +133,18 @@
+      * the SMMU tables and non-cacheable CPU mappings name. No CPU cache holds a line of them, so nothing is ever maintained. */
+     NativeAdrenoPoolGrant *grant_=nullptr;
+     IOMemoryDescriptor *imported_=nullptr;
++    uint64_t leased_pa_=0;
++#if defined(NX769J_GPU_PRIVATE_BO)
++    friend class NativeAdrenoUserClient;
++    // Only a successful new user allocation can set this. An issued CPU
++    // token permanently ends the proof, even after the last CPU unmap.
++    bool nx_no_cpu_view_=false;
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    friend class NativeAdrenoVm;
++    // A completed GPU write may still require an acquire before the first CPU token.
++    bool nx_deferred_acquire_=false;
++#endif
++#endif
+     bool read_only_=false;
+     /* An import whose every page the pmap holds non-cacheable (iPadOS 27's display surfaces are write-combined): nothing to maintain. */
+     bool owner_uncached_=false;
+@@ -99,6 +158,10 @@
+     bool prepared_=false,quarantined_=false,write_combined_=false,system_=false,borrowed_=false,owned_=false;
+     bool import_noted_=false;   /* an import counted in native_adreno_import_memory until release() */
+     bool synchronized_=false;   /* declareSynchronized(): its writers keep the device's view current themselves */
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    IOReturn releaseWithSpans(NativeAdrenoDeferredFree *);
++    IOReturn releaseSystemInto(NativeAdrenoSystemPages *,NativeAdrenoDeferredFree *);
++#endif
+     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
+     IOReturn takeRuns(const NativeAdrenoPoolGrant *,size_t bytes,uint64_t limit);
+     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+@@ -152,9 +215,17 @@
+     /* Takes over a contiguous block another object owns (its kernel mapping, physical address and size), zeroed here; release() only
+      * forgets it. The process address spaces' page tables come from such blocks, reserved cacheable at bring-up. */
+     IOReturn borrow(void *mapping,uint64_t physical,size_t bytes);
+-    bool imported() const {return imported_!=nullptr;}
++    bool imported() const {return imported_!=nullptr || leased_pa_!=0;}
++    uint64_t leasedPa() const {return leased_pa_;}
+     /* Memory from allocateSystem: the VM owns its pages' attribute, and its client views map the descriptor. */
+     bool system() const {return system_;}
++#if defined(NX769J_GPU_PRIVATE_BO)
++    bool nxPrivateSystem() const {
++        return nx_no_cpu_view_ && system_ && descriptor_ && owned_ && prepared_ &&
++            !mapping_ && !imported() && !grant_ && !write_combined_ && !owner_uncached_ &&
++            !borrowed_ && !shared_ && !quarantined_ && !synchronized_ && device_references_==1;
++    }
++#endif
+     /* The grant of a system BO made of pool pages; null for any other memory. A client view of it describes the grant's runs and
+      * holds a reference of its own (the pages have no VM object that could keep them for the view). */
+     NativeAdrenoPoolGrant *poolGrant() const {return grant_;}
+@@ -182,10 +253,10 @@
+      * decide without calling publishForDevice use the same answer. Never for pool pages: the kernel has no cacheable mapping of them
+      * to maintain them through, and the pool drops whatever a client's own view cached before the pages change hands. */
+     bool holdsCpuLines(bool include_write_combined) const
+-    {return !grant_ && !(imported_ && owner_uncached_) && !(write_combined_ && !include_write_combined);}
++    {return !grant_ && !(imported() && owner_uncached_) && !(write_combined_ && !include_write_combined);}
+     /* Whether acquireDeviceWrites() will perform CPU cache invalidation on this backing. */
+     bool needsAcquireDeviceWrites() const
+-    {return backed() && prepared_ && !quarantined_ && !grant_ && !(imported_ && owner_uncached_) && (!write_combined_ || imported_);}
++    {return backed() && prepared_ && !quarantined_ && !grant_ && !(imported() && owner_uncached_) && (!write_combined_ || imported_);}
+     /* Whether reassertWriteCombined has pages to look at. */
+     bool reassertable() const {return write_combined_ && span_count_ && !system_;}
+     /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for system memory:
+@@ -194,7 +265,7 @@
+      * object's own attribute. The submissions' line audit still covers every object. */
+     IOReturn reassertWriteCombined(uint32_t *reset) const
+     {return reassertable()?NativeAdrenoReassertWriteCombined(backing_spans_?backing_spans_:spans_,backing_spans_?backing_span_count_:span_count_,reset):kIOReturnSuccess;}
+-    bool backed() const {return descriptor_ || grant_ || imported_ || borrowed_;}
++    bool backed() const {return descriptor_ || grant_ || imported() || borrowed_;}
+     /* Refuses device references/quarantine; only clears ownership after real
+      * descriptor complete() succeeds. No automatic reset or resource recycling. */
+     IOReturn release();
+@@ -202,6 +273,9 @@
+      * is handed to out, for discardSystem to unwire and free, or to give back to the pool, once the lock is let go. Any other BO, or
+      * an out that holds pages, is released here. A quarantined BO is refused before either: its pool pages stay out of the pool. */
+     IOReturn releaseSystemInto(struct NativeAdrenoSystemPages *out);
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    IOReturn releaseDeferred(NativeAdrenoDeferredFree &);
++#endif
+     IOReturn holdForDevice();
+     IOReturn retireAfterQuiescence();
+     /* A buffer every address space maps for the device's whole life (the context's shared buffers) is not taken out of use when
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -24,6 +24,7 @@
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include "NativeAdrenoUserClient.h"
+ #include "NativeAdrenoScanoutSync.h"
+ #include "NativeAdrenoSubmitDiagnostic.h"
+@@ -33,6 +34,9 @@
+ 
+ extern "C" void proc_selfname(char *, int);
+ extern "C" int proc_selfpid(void);
++extern "C" bool nx769j_gpu_admission_closed(void);
++extern "C" bool nx769j_display_idle(uint32_t *);
++extern "C" void nx769j_display_progress(uint32_t);
+ /* Submission callers hold g.lock. Keep the first failures outside the rolling
+  * trace so a later snapshot still identifies the rejected IB. */
+ extern "C" {
+@@ -121,7 +125,9 @@
+ };
+ /* Open type 0x4148 is a connection that serves only the hand-off: it does not mount a GPU core, so it does not need (or take) a
+  * GPU connection slot (the Vulkan driver holds one for as long as the Metal device lives). Same class, so the same sandbox admission. */
+-extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize);
++#include "Nx769jGopClient.h"
++extern "C" IOReturn nx769j_gop_client_call(const void *,uint32_t,task_t,const void *,size_t,void *,size_t);
++extern "C" void nx769j_gop_client_closed(const void *);
+ /* Export (int-147): method NativeAdrenoExportMethod hands one in-order piece of a blob to the board's UFS log (kits/sheng/BootLog.c), which writes
+  * the newest complete blob to its export area. The render server sends its pipeline caches this way, so a later image can be built with them.
+  * Input: {generation, total, offset, bytes} then the bytes. No GPU state is touched; any connection of the render server may send it. */
+@@ -203,7 +209,11 @@
+ static_assert(sizeof(NativeAdrenoCallRec)==32,"call record");
+ extern "C" {NativeAdrenoCallRec *native_adreno_call_ring;volatile uint32_t native_adreno_call_count;int proc_selfpid(void);}
+ /* A call's lock clock: [0] waited for the lock, [1] held it (mach units), [2] when it was last taken. */
+-enum {LockWaited,LockHeld,LockSince,LockClockWords};
++#if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
++enum {LockWaited,LockHeld,LockSince,LockRetire,LockReleased,LockFreeBytes,LockFreeSource,LockFreeMeta,LockFreeSpans,LockFreeCache,LockFreeTable,LockFreeOwner,LockClockWords};
++#else
++enum {LockWaited,LockHeld,LockSince,LockRetire,LockClockWords};
++#endif
+ static void lockTimed(uint64_t *clock);
+ static void unlockTimed(uint64_t *clock);
+ /* A large BoAlloc's phases for the boot export (kernel.boalloc.bin, the board fills it with the caller's user stack): microseconds waiting
+@@ -215,6 +225,10 @@
+ struct NativeAdrenoBoTrace {uint64_t entered;uint32_t kib,flags,limit_us,create_us,wire_us,clean_us,lock_us,dispatch_us,discard_us,spans;
+     int32_t status;uint32_t reserved;};
+ static_assert(sizeof(NativeAdrenoBoTrace)==56,"bo trace");
++namespace nx769j_methods {
++static bool spanActive();
++static void spanTrace(const NativeAdrenoBoTrace &,uint64_t,uint32_t);
++}
+ extern "C" {void (*native_adreno_bo_hook)(const NativeAdrenoBoTrace *);}
+ /* BoFrees whose pages were unwired and freed after the lock (the BoFree row of the boot log). */
+ extern "C" {volatile uint32_t native_adreno_freed_outside;}
+@@ -279,7 +293,7 @@
+ namespace {
+ /* A thread waiting for a fence, on its own stack and in g.waiters while it waits. armed: it has not seen its fence complete and may be
+  * asleep on its own address; the completion pass disarms and wakes it. */
+-struct FenceWaiter {uint32_t fence;bool armed;FenceWaiter *next,*prev;};
++struct FenceWaiter {uint32_t fence;bool armed;FenceWaiter *next,*prev;uint32_t nxGeneration=0;};
+ void shiftName(char names[3][17]) {
+     memcpy(names[2], names[1], 17);
+     memcpy(names[1], names[0], 17);
+@@ -372,19 +386,26 @@
+ {
+     uint32_t woken=0;
+     IOLockLock(g.wake_lock);
+-    for(FenceWaiter *w=g.waiters;w;w=w->next)
+-        if(w->armed && !g.submit->fencePending(w->fence)) {w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);}
++    // A later CP fence can become visible while an older batch is acquiring
++    // writes without g.lock. Wake only through the released software prefix.
++    uint32_t issued=0,prefix=0,rings[2]={};
++    const bool valid=g.waiters && !g.submit->poisoned() &&
++        g.submit->softwareFenceStatus(&issued,&prefix,rings);
++    for(FenceWaiter *w=g.waiters;w;w=w->next) {
++        if(!w->armed || (valid && w->fence<=issued && w->fence>prefix))continue;
++        if(!g.submit->fencePending(w->fence)) {
++            w->armed=false;
++            __atomic_add_fetch(&w->nxGeneration,1u,__ATOMIC_RELEASE);
++            ++woken;
++            thread_wakeup(event_t(w));
++        }
++    }
+     IOLockUnlock(g.wake_lock);
+     return woken;
+ }
+-void fencePass(bool periodic)
+-{
+-    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.wake_lock)return;
+-    /* Wake any armed GopFramebuffer direct-scanout fence watch immediately without waiting behind g.lock. */
+-    g.submit->checkDisplayWatchLockFree();
++static void fencePassLocked(bool periodic)
++{
+     uint32_t woken=0;
+-    IOLockLock(g.lock);
+-    waitRetireIdleLocked();
+     g.submit->setDeferSubmitAcquire(g.interrupts && g.wake_by_interrupt);
+     const NativeAdrenoPreemptStats before=g.submit->preemptStats();
+     for(;;) {
+@@ -397,10 +418,14 @@
+         native_adreno_retire_unlocked[0]=native_adreno_retire_unlocked[0]+1;
+         native_adreno_retire_unlocked[1]=native_adreno_retire_unlocked[1]+batch.acquire_count;
+         IOLockUnlock(g.lock);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        batch.nxRunAcquires();
++#else
+         for(size_t i=0;i<batch.acquire_count;++i) {
+             auto &it=batch.acquires[i];
+             it.status=it.memory->acquireDeviceWrites(it.offset,it.bytes,NativeAdrenoPhaseComplete);
+         }
++#endif
+         IOLockLock(g.lock);
+         (void)g.submit->finishRetireCompleted(batch);
+         publishSharedStatus();
+@@ -415,6 +440,15 @@
+     native_adreno_fence_wake[2]=native_adreno_fence_wake[2]+1;
+     native_adreno_fence_wake[periodic?6:3]=native_adreno_fence_wake[periodic?6:3]+woken;
+     native_adreno_fence_wake[7]=native_adreno_fence_wake[7]+(after.triggers-before.triggers)+(after.completed-before.completed);
++}
++void fencePass(bool periodic)
++{
++    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.wake_lock)return;
++    /* Wake any armed GopFramebuffer direct-scanout fence watch immediately without waiting behind g.lock. */
++    g.submit->checkDisplayWatchLockFree();
++    IOLockLock(g.lock);
++    waitRetireIdleLocked();
++    if(!nx769j_gpu_admission_closed())fencePassLocked(periodic);
+     IOLockUnlock(g.lock);
+ }
+ void fenceCall(thread_call_param_t,thread_call_param_t) {fencePass(false);}
+@@ -435,6 +469,9 @@
+     g.interrupts=true;
+     (void)thread_call_enter(g.fence_call);
+ }
++#include "Nx769jCpIrq.inc"
++#include "Nx769jGpuDrain.inc"
++
+ /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
+  * fence, [4] the last restart's IOReturn, [5] submissions replayed so far, [6] hangs with a guilty job, [7] hangs of the kernel's own VM. */
+ extern "C" {volatile uint32_t native_adreno_recovery[8];}
+@@ -468,6 +505,7 @@
+         IOLockLock(g.lock);
+         waitRetireIdleLocked();
+         bool hung=false;
++        if(nx769j_gpu_admission_closed()) {IOLockUnlock(g.lock);continue;}
+         const IOReturn checked=g.submit?g.submit->hangCheck(&hung):kIOReturnSuccess;
+         static IOReturn last_check=0;
+         if(checked && checked!=last_check) {
+@@ -476,6 +514,7 @@
+             recoveryLine(text);
+         }
+         last_check=checked;
++        if(checked || hung)(void)nx_irq::stopLocked(nx_irq::Recovery);
+         if(g.submit && !checked && hung) {
+             native_adreno_recovery[0]=native_adreno_recovery[0]+1;
+             const uint32_t recovery=native_adreno_recovery[0];
+@@ -618,6 +657,7 @@
+     OSDeclareDefaultStructors(AGXDeviceUserClient)
+     bool live_=false;
+     bool handoffOnly_=false;
++    nx769j_handoff::Calls handoffCalls_{};
+     bool kernel_=false;
+     bool glSurfaceOnly_=false;
+     bool glBrokerUsed_=false;
+@@ -715,6 +755,7 @@
+     NativeAdrenoUserClient *core=new NativeAdrenoUserClient;
+     if(!core)return false;
+     IOLockLock(g.lock);
++    if(nx769j_gpu_admission_closed()) {IOLockUnlock(g.lock);delete core;return false;}
+     bool ok=false;
+     const bool server=!kernel && isRenderServer(name_,sizeof name_);
+     NativeAdrenoProcessVm *space=nullptr;
+@@ -845,6 +886,7 @@
+     }
+     IOLockUnlock(g.lock);
+     if(mailbox)mailbox->release();
++    if(!status && handoffCalls_.close())nx769j_gop_client_closed(this);
+     if(!status)terminate();
+     return status;
+ }
+@@ -980,6 +1022,15 @@
+ /* Fence waits as the callers see them (int-147; method 6's own statistics count every poll): [0] waits, [1] us waited in total, [2] pauses
+  * taken outside the connection lock, [3] the longest wait in us, [4] polls answered without the lock. */
+ extern "C" {volatile uint64_t native_adreno_wait_outer[5];}
++extern "C" {volatile uint32_t nx769j_adreno_wait_outcome[5];}
++static void nx769j_note_wait_result(IOReturn status,uint64_t timeout_us,uint64_t waited)
++{
++    const unsigned result=status==kIOReturnSuccess?1:
++        status==kIOReturnTimeout?(timeout_us==0?2:waited>=timeout_us?3:4):4;
++    __atomic_add_fetch(&nx769j_adreno_wait_outcome[0],1u,__ATOMIC_RELAXED);
++    __atomic_add_fetch(&nx769j_adreno_wait_outcome[result],1u,__ATOMIC_RELAXED);
++}
++
+ static void lockTimed(uint64_t *clock)
+ {
+     if(!clock) {IOLockLock(g.lock);return;}
+@@ -995,6 +1046,10 @@
+     const uint64_t now=mach_absolute_time();
+     IOLockUnlock(g.lock);
+     if(clock)clock[LockHeld]+=now-clock[LockSince];
++#if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
++    if(clock)clock[LockReleased]=now;
++#endif
++    nx769j_display_progress(0);
+ }
+ static uint32_t microseconds(uint64_t from,uint64_t to)
+ {
+@@ -1169,7 +1224,9 @@
+         uint64_t waited=0;
+         status=kIOReturnTimeout;
+         FenceWaiter self{uint32_t(poll.fence),false,nullptr,nullptr};
+-        const bool wake=timeout_us && g.interrupts && g.wake_by_interrupt && g.wake_lock;
++        const bool hint=timeout_us && poll.fence && poll.fence<=UINT32_MAX && nx_irq::active();
++        unsigned budget=16;
++        const bool wake=hint || (timeout_us && g.interrupts && g.wake_by_interrupt && g.wake_lock);
+         bool slept=false;
+         if(wake) {
+             IOLockLock(g.wake_lock);
+@@ -1179,7 +1236,9 @@
+         for(;;) {
+             waited=g.clock.now_us(g.clock.cookie)-began;
+             bool polled=false;
+-            if(wake) {IOLockLock(g.wake_lock);self.armed=true;IOLockUnlock(g.wake_lock);}
++            if(wake && (!hint || (budget && nx_irq::active()))) {
++                IOLockLock(g.wake_lock);self.armed=true;IOLockUnlock(g.wake_lock);
++            }
+             if(waited>=timeout_us || !fencePending(poll.fence)) {
+                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
+                 lockTimed(lockWait);
+@@ -1206,7 +1265,8 @@
+                 if(status!=kIOReturnTimeout || waited>=timeout_us)break;
+             } else native_adreno_wait_outer[4]=native_adreno_wait_outer[4]+1;
+             native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
+-            if(wake) {
++            if(hint && nx_irq::pause(self,began,timeout_us,budget,slept))continue;
++            if(wake && !hint) {
+                 const uint64_t left=timeout_us-waited;
+                 uint64_t deadline=0;
+                 clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&deadline);
+@@ -1252,13 +1312,17 @@
+             if(slept)native_adreno_fence_wake[4]=native_adreno_fence_wake[4]+1;
+             IOLockUnlock(g.wake_lock);
+         }
++        if(status==kIOReturnSuccess && poll.fence && poll.fence<=UINT32_MAX)
++            nx769j_display_progress(uint32_t(poll.fence));
++        nx769j_note_wait_result(status,timeout_us,waited);
+         native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
+         if(waited>native_adreno_wait_outer[3])native_adreno_wait_outer[3]=waited;
+     } else {
+         /* A BoAlloc's system pages are made and wired before the lock is taken (NativeAdrenoMemory::prepareSystem): i14aef633e spent 4.0 s
+          * in 5454 allocations under it, while every other process's submit, map and wait poll queued behind. The lock is held briefly
+          * first for the client's limits; pages the call does not take are given back after it. */
+-        NativeAdrenoSystemPages pages{};
++        NativeAdrenoSpanOffer spanOffer;
++        NativeAdrenoSystemPages &pages=spanOffer.pages;
+         const bool alloc=method==NativeAdrenoMethodBoAlloc && input && input_size==sizeof(NativeAdrenoAbiBoAlloc);
+         NativeAdrenoAbiBoAlloc request{};
+         uint64_t began=0,limited=0,made=0,wired=0,prepared=0,locked=0,dispatched=0;
+@@ -1280,14 +1344,22 @@
+             prepared=mach_absolute_time();
+         }
+         /* i e38a0b1eb: a BoFree held the lock up to 38 ms, unwiring and freeing a large BO's pages; they now go after the lock. */
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        NativeAdrenoDeferredFree deferred;
++        bool retried=false;
++        const NativeAdrenoSystemPages &freed=deferred.pages();
++        auto collect=[&]() {connection->core_->collectDeferredFree(deferred);};
++#else
+         NativeAdrenoSystemPages freed{};
++        auto collect=[&]() {connection->core_->collectFreedPages(&freed);};
++#endif
+         const bool freeing=method==NativeAdrenoMethodBoFree;
+         lockTimed(lockWait);
+         locked=mach_absolute_time();
+         spans=native_adreno_bo_memory[1];
+         /* Offered for every BoAlloc, held or not: allocateSystem then knows it runs under the lock and leaves the pool alone. */
+         if(connection->live_)connection->core_->offerSystemPages(alloc?&pages:nullptr);
+-        if(connection->live_ && freeing)connection->core_->collectFreedPages(&freed);
++        if(connection->live_ && freeing)collect();
+         const bool is_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodSubmitManifestFlex);
+         status=dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);
+         if(method==NativeAdrenoMethodWaitFence && status==kIOReturnBusy && g.retire_in_flight && connection->live_) {
+@@ -1308,10 +1380,17 @@
+         } else {
+             const bool retry_retire_busy=(freeing || is_submit || method==NativeAdrenoMethodCloseQueue);
+             for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
+-                if(freeing)connection->core_->collectFreedPages(nullptr);
++                if(freeing) {
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++                    retried=true;
++#endif
++                    connection->core_->collectFreedPages(nullptr);
++                }
++                const uint64_t before=lockWait?mach_absolute_time():0;
+                 waitRetireIdleLocked();
++                if(before)lockWait[LockRetire]+=mach_absolute_time()-before;
+                 if(connection->live_) {
+-                    if(freeing)connection->core_->collectFreedPages(&freed);
++                    if(freeing)collect();
+                     status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
+                 } else status=kIOReturnNotReady;
+             }
+@@ -1328,9 +1407,30 @@
+         unlockTimed(lockWait);
+         const bool taken=offered && !pages.held();
+         NativeAdrenoMemory::discardSystem(&pages);
+-        if(freed.held()) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}
++#if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
++        if(freeing && lockWait && freed.held()) {
++            lockWait[LockFreeBytes]=freed.bytes;
++            lockWait[LockFreeSource]=freed.descriptor?1:freed.imported?2:3;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++            lockWait[LockFreeMeta]=deferred.metadataBytes();
++            if(!retried && !status && freed.descriptor && lockWait[LockFreeMeta]) {
++                const auto &t=deferred.phases;
++                lockWait[LockFreeSpans]=t.spans;
++                lockWait[LockFreeCache]=t.cache;
++                lockWait[LockFreeTable]=t.table;
++                lockWait[LockFreeOwner]=t.owner;
++            }
++#endif
++        }
++#endif
++        if(freed.held())__atomic_fetch_add(&native_adreno_freed_outside,1u,__ATOMIC_RELAXED);
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        deferred.discard();
++#else
++        if(freed.held())NativeAdrenoMemory::discardSystem(&freed);
++#endif
+         if(alloc && request.bytes>=(UINT64_C(256)<<10))
+-            if(void (*hook)(const NativeAdrenoBoTrace *)=native_adreno_bo_hook) {
++            if(auto hook=native_adreno_bo_hook;hook || nx769j_methods::spanActive()) {
+                 NativeAdrenoBoTrace trace{};
+                 trace.entered=began;trace.kib=uint32_t(request.bytes>>10);
+                 trace.flags=(NativeAdrenoUserClient::systemWriteCombined()?1u:0u)|(taken?2u:0u)|(cleaned?4u:0u)|(offered?8u:0u)|(pooled?16u:0u);
+@@ -1340,7 +1440,9 @@
+                 trace.clean_us=offered?microseconds(wired,prepared):0;
+                 trace.lock_us=microseconds(prepared,locked);trace.dispatch_us=microseconds(locked,dispatched);
+                 trace.discard_us=microseconds(dispatched,mach_absolute_time());trace.spans=spans;trace.status=int32_t(status);
+-                hook(&trace);
++                const uint32_t flags=(spanOffer.built()?32u:0u)|(spanOffer.taken()?64u:0u);
++                nx769j_methods::spanTrace(trace,dispatched,flags);
++                if(hook)hook(&trace);
+             }
+     }
+     native_adreno_metal_diag.inflight=0;
+@@ -1349,11 +1451,18 @@
+     native_adreno_metal_diag.last_status=uint32_t(status);
+     return status;
+ }
++#define NX769J_PRESENTER_TASK 1
++#include "Nx769jGpuMethods.inc"
++#undef NX769J_PRESENTER_TASK
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++#include "Nx769jCaReadback.h"
++#endif
+ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
+ {
+     uint64_t lockClock[LockClockWords]={};
+     const uint64_t entered=mach_absolute_time();
+     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
++    nx769j_methods::completed(method,input,input_size,entered,lockClock,status!=kIOReturnSuccess);
+     if(NativeAdrenoCallRec *ring=native_adreno_call_ring) {
+         const uint32_t held=microseconds(0,lockClock[LockHeld])/16;
+         const uint32_t n=__atomic_fetch_add(&native_adreno_call_count,1,__ATOMIC_RELAXED);
+@@ -1395,8 +1504,13 @@
+         return kIOReturnSuccess;
+     }
+ 
+-    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast)
+-        return native_gop_handoff_call(method-NativeAdrenoHandoffBase,current_task(),input,input_size,output,output_size);
++    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast) {
++        if(!handoffCalls_.enter())return kIOReturnNotReady;
++        const IOReturn reply=nx769j_gop_client_call(this,method-NativeAdrenoHandoffBase,
++            current_task(),input,input_size,output,output_size);
++        if(handoffCalls_.leave())nx769j_gop_client_closed(this);
++        return reply;
++    }
+     if(method==NativeAdrenoExportMethod) {
+         struct Piece {uint32_t generation,total,offset,bytes;};
+         char caller[20]={};proc_selfname(caller,sizeof caller);
+@@ -1438,6 +1552,19 @@
+         volatile uint32_t *row=rows+(n%NativeAdrenoNoteRows)*NativeAdrenoNoteRowWords;
+         row[0]=note.count;row[1]=uint32_t(proc_selfpid());
+         for(uint32_t i=0;i<NativeAdrenoNoteWords;++i)row[2+i]=i<note.count?note.words[i]:0;
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++        // The note cannot affect the ring, return status, lease or submission policy.
++        if(!pass && note.count==8 && note.words[0]==0x4143584eu) {
++            static nx_ca_observer::Gate gate{};
++            const int32_t pid=proc_selfpid();
++            if(gate.claim(note,nx769j_methods::presenterCall(pid,nx769j_presenter_pid()))) {
++                const auto *w=note.words;
++                const uint64_t trigger=(uint64_t(w[7])<<32)|w[6];
++                IOLog("NX769J CA v=1 pid=%d trigger=%llu startup=%u lookup=%u index=%u effective=%s\n",
++                      pid,(unsigned long long)trigger,w[2],w[3],w[4],nx_ca_observer::effective(w[5]));
++            }
++        }
++#endif
+         return kIOReturnSuccess;
+     }
+     if(method==NativeAdrenoMethodSetPriority) {
+@@ -1814,7 +1941,7 @@
+     OSDictionary *properties,IOUserClient **handler,unsigned limit)
+ {
+     if(handler)*handler=nullptr;
+-    if(!handler || !g.published)return kIOReturnNotReady;
++    if(!handler || !g.published || nx769j_gpu_admission_closed())return kIOReturnNotReady;
+     /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so
+      * that a sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. */
+     if((type>>16)==NativeAdrenoPluginOpenType && (type&0xffff)) {
+@@ -1865,6 +1992,13 @@
+         return kIOReturnUnsupported;
+     }
+     shiftName(native_adreno_metal_diag.opener);
++    const bool gl=owningTask!=kernel_task &&
++        (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2);
++    if(type!=NativeAdrenoPluginOpenType && type!=NativeAdrenoHandoffOpenType && !gl) {
++        __atomic_fetch_add(&native_adreno_metal_diag.foreign_opens,1u,__ATOMIC_RELAXED);
++        __atomic_store_n(&native_adreno_metal_diag.foreign_type,type,__ATOMIC_RELAXED);
++        return kIOReturnUnsupported;
++    }
+     AGXDeviceUserClient *connection=new AGXDeviceUserClient;
+     if(!connection)return kIOReturnNoMemory;
+     if(!connection->initWithTask(owningTask,securityID,type,properties)) {
+@@ -1885,6 +2019,10 @@
+         }
+     }
+     native_adreno_metal_diag.attach_status=attach_state;
++    if(attach_state!=1) {
++        connection->release();
++        return kIOReturnUnsupported;
++    }
+     const uint32_t macf=uint32_t(mac_iokit_check_open(kauth_cred_get(),connection,type));
+     uint32_t resolver=0xfeedfeed;
+     if(gIOUCFilterCallbacks && gIOUCFilterCallbacks->io_filter_resolver) {
+@@ -1907,7 +2045,7 @@
+         *handler=connection;
+         return kIOReturnSuccess;
+     }
+-    if(owningTask!=kernel_task && (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2)) {
++    if(gl) {
+         if(macf || resolver!=uint32_t(kIOReturnSuccess)) {
+             connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
+             native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
+@@ -1915,14 +2053,6 @@
+         connection->setGlSurfaceOnly(owningTask);
+         *handler=connection;
+         return kIOReturnSuccess;
+-    }
+-    /* Only the Adreno plugin's open (type NativeAdrenoPluginOpenType) is served. The original IOGPU library opens the accelerator with type 1
+-     * (and an API value in the upper bits) for an IOGPUDeviceUserClient, which this driver is not; refuse it cleanly. */
+-    if(type!=NativeAdrenoPluginOpenType) {
+-        connection->release();
+-        native_adreno_metal_diag.foreign_opens=native_adreno_metal_diag.foreign_opens+1;
+-        native_adreno_metal_diag.foreign_type=type;
+-        return kIOReturnUnsupported;
+     }
+     /* Every process that runs the Adreno plugin opens with its type: on Apple hardware every Metal process opens the AGX user client, and the
+      * original profiles here name no class of this driver for the render server (MACF 1 for the plugin's types at every boot since int-038).
+@@ -1947,6 +2077,8 @@
+     if(capped)refusal=kIOReturnBusy;
+     else if(!connection->mount(kernel))refusal=kIOReturnBusy;   /* no address space or queue range */
+     if(refusal) {
++        connection->stop(provider);
++        connection->detach(provider);
+         connection->release();
+         native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
+         IOLockLock(g.lock);
+@@ -2087,9 +2219,45 @@
+         if(detail)detail[2]=1;
+         return false;
+     }
+-    const bool known=g.submit->fenceProgress(submitted,retired,detail);
++    // Do not signal a display consumer while the GPU lock is dropped for cache acquire.
++    const bool known=!g.retire_in_flight && g.submit->fenceProgress(submitted,retired,detail);
+     if(detail)detail[2]=known?2:3;
+     IOLockUnlock(g.lock);return known;
++}
++// A busy lock gives no evidence. Require software retirement, ring progress
++// and unambiguous hardware and VM state before the owner can release a page.
++// Complete only a retired, single-ring companion on a healthy live owner.
++extern "C" bool nx769j_tb710_commit_locked(uint64_t,unsigned,uint32_t,uint32_t,uint32_t,bool);
++extern "C" bool nx769j_tb710_seal(uint64_t seq,unsigned slot,uint32_t linear,uint32_t ticket,bool publish)
++{
++    if(!g.published || !g.submit || !g.lock || !g.ring || !g.vm)return false;
++    IOLockLock(g.lock);
++    uint32_t issued=0,prefix=0,rings[2]={};
++    if(g.retire_in_flight) {
++        uint64_t deadline=0;
++        clock_interval_to_deadline(2000,NSEC_PER_USEC,&deadline);
++        (void)waitRetireIdleLockedDeadline(deadline);
++    }
++    const bool ok=!nx769j_gpu_admission_closed() && !g.retire_in_flight &&
++        !g.vm->poisoned() && !g.ring->poisoned() && !g.submit->poisoned() &&
++        g.submit->nxSingleRing(g.ring) && !g.submit->recoveryEpoch() &&
++        g.submit->softwareFenceStatus(&issued,&prefix,rings) && prefix && prefix==rings[0] &&
++        int32_t(issued-prefix)>=0 && (ticket || issued==prefix) &&
++        nx769j_tb710_commit_locked(seq,slot,linear,ticket,prefix,publish);
++    IOLockUnlock(g.lock);
++    return ok;
++}
++extern "C" bool nx769j_display_idle(uint32_t *fence)
++{
++    if(!fence || !g.published || !g.submit || !g.ring || !g.vm || !IOLockTryLock(g.lock))return false;
++    uint32_t issued=0, prefix=0, done[2]={};
++    const bool idle=!g.retire_in_flight && !g.submit->outstanding() && !g.submit->preemption() &&
++        !g.vm->poisoned() && !g.ring->poisoned() &&
++        g.submit->fenceProgress(&issued,&prefix,done) && issued &&
++        issued==prefix && issued==done[0] && issued==g.ring->lastSubmitted() && !done[1];
++    if(idle)*fence=issued;
++    IOLockUnlock(g.lock);
++    return idle;
+ }
+ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
+ {
+@@ -2143,6 +2311,7 @@
+         PE_parse_boot_argn("gpu-fence-wake",&by_interrupt,sizeof by_interrupt);
+         g.wake_by_interrupt=by_interrupt!=0;
+         g.wake_lock=IOLockAlloc();
++        // JerkGPF/UniXNU-tb710fu-ipados bf1f2570, build-tb710fu-a750.py.
+         g.fence_call=g.wake_lock?thread_call_allocate_with_options(fenceCall,nullptr,THREAD_CALL_PRIORITY_HIGH,THREAD_CALL_OPTIONS_ONCE):nullptr;
+     }
+     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
+@@ -2186,6 +2355,7 @@
+         if(gStatusPageEnabled)publishSharedStatus();
+     }
+     g.service=service;__atomic_store_n(&g.published,true,__ATOMIC_RELEASE);
++    nx_irq::install();
+     gpuTraceEvent(GpuTraceConfig,0,1,submit->tableMode(),submit->preemption(),input_bits,output_bits,submit->preemptionMode());
+ #ifdef NATIVE_GPU_BUILD_ID
+     const uint64_t build[]={NATIVE_GPU_BUILD_ID};
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -192,10 +192,33 @@
+     for(uint32_t i=0;i<count;++i)words[at+1+i]=payload[i];
+     return at+1+count;
+ }
++// The A750 exposes CP0 at dwords 0x300 and 0x301. Read the global
++// selector and enable without changing either. An uncertain read disables
++// this observation and leaves the normal framed submission intact.
++static bool nxClockSelected(const NativeAdrenoRingIo &io,nx769j_clock::Probe &p)
++{
++    p.select=p.control=UINT32_MAX;
++    if(io.read32(io.cookie,nx769j_clock::Control,&p.control) || p.control!=1)return false;
++    return !io.read32(io.cookie,nx769j_clock::Selector,&p.select) && !p.select;
++}
++static uint64_t nxClockWord(const volatile uint32_t *page,unsigned offset)
++{
++    return uint64_t(page[offset/4])|(uint64_t(page[offset/4+1])<<32);
++}
++static_assert(nx769j_clock::Offset>=RingStampOffset+64*16);
++static_assert(RingStampWords==4);
+ /* CP_REG_TO_MEM of the always-on counter into the timeline slot of this fence (second: the end half). */
+-static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end)
++static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end,bool cycles)
+ {
+     const uint64_t to=fence_iova+RingStampOffset+(uint64_t)(seqno&63)*16+(end?8:0);
++    if(cycles) {
++        // Same BR thread and order as Linux a7xx_submit. The counter read
++        // immediately precedes each existing XO packet on this exact fence.
++        const uint64_t addr=to+(nx769j_clock::Offset-RingStampOffset);
++        const uint32_t cp[3]={nx769j_clock::Counter|(2u<<18)|(1u<<30),(uint32_t)addr,(uint32_t)(addr>>32)};
++        at=packet(words,at,RingRegToMem,cp,3);
++        if(!at)return 0;
++    }
+     const uint32_t payload[3]={RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
+     return packet(words,at,RingRegToMem,payload,3);
+ }
+@@ -203,13 +226,13 @@
+  * requestContextReset() also carries the context entry a6xx_set_pagetable() emits when a new context first submits.
+  * Every prologue ends its BR-only part with the GPU cache flush and invalidate described at RingCacheFlush7. */
+ /* `number` is the fence this submission ends with: the start stamp goes to that fence's slot, which is not seqno_+1 once the two rings share one numbering. */
+-IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number)
++IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number,bool cycles)
+ {
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+-    uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+RingStampWords+RingPseudoWords]={0};
++    uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+2*RingStampWords+RingPseudoWords]={0};
+     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,marker=0x101;
+     if(table && !reset)return poison();
+-    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);
++    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(cycles?RingStampWords:0)+(preempt_?RingPseudoWords:0);
+     size_t n=packet(words,0,RingThreadControl,&br,1);
+     if(reset) {
+         const uint64_t at4=fence_iova_+4;
+@@ -240,7 +263,7 @@
+     if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
+     if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
+     if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
+-    if(n && stamps_)n=stamp(words,n,fence_iova_,number,false);
++    if(n && stamps_)n=stamp(words,n,fence_iova_,number,false,cycles);
+     if(n && preempt_) {
+         const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
+             RingPseudoNonPrivSave,0,0,RingPseudoCounter,0,0};
+@@ -276,11 +299,11 @@
+ {
+     return emitFramedFence(at,seqno,end,preempt_);
+ }
+-IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield)
++IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield,bool cycles)
+ {
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+-    uint32_t words[RingFramedFenceWords+RingStampWords+RingYieldWords]={0};
+-    const uint32_t total=RingFramedFenceWords+(stamps_?RingStampWords:0)+(yield?RingYieldWords:0);
++    uint32_t words[RingFramedFenceWords+2*RingStampWords+RingYieldWords]={0};
++    const uint32_t total=RingFramedFenceWords+(stamps_?RingStampWords:0)+(cycles?RingStampWords:0)+(yield?RingYieldWords:0);
+     if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success)return poison();
+     words[1]=seqno;
+     /* The timestamp goes to +4 (msm_rbmemptrs.fence), where wait() reads it; +0 is the CP's RPTR shadow. */
+@@ -291,7 +314,7 @@
+     const uint32_t bvWait[4]={0,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
+     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
+     size_t n=packet(words,2,RingThreadControl,&br,1);
+-    if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true);
++    if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true,cycles);
+     if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
+     if(n)n=packet(words,n,RingFenceOpcode,&color,1);
+     if(n)n=packet(words,n,RingThreadControl,&bvThread,1);
+@@ -620,7 +643,27 @@
+     if(!number || (int32_t)(number-seqno_)<=0)return kIOReturnBadArgument;
+     return submitWords(words,word_count,number,true,current_,issued);
+ }
+-IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *fence)
++IOReturn NativeAdrenoRing::submitClock(const uint32_t *words,size_t count,uint32_t *fence,nx769j_clock::Probe &probe)
++{
++    probe.fence=0;
++    if(!fence)return kIOReturnBadArgument;
++    return submitWords(words,count,seqno_+1,true,current_,fence,&probe);
++}
++uint64_t NativeAdrenoRing::clockDelta(nx769j_clock::Probe &p,uint32_t fence,uint64_t first,uint64_t last)
++{
++    // The caller just acquired the whole fence page through timeline().
++    // Reject reused slots, non-advancing words, and short or anomalous jobs.
++    if(!p.fence || p.fence!=fence || seqno_!=fence || !attached_ || poisoned_ ||
++       !stamps_ || preempt_ || secondary_ || !current_ || fence_bytes_ < nx769j_clock::Offset+nx769j_clock::Bytes ||
++       !first || last<=first || first==p.oldXoStart || last==p.oldXoEnd ||
++       last-first<9600 || last-first>960000 || !nxClockSelected(io_,p))return 0;
++    const unsigned slot=nx769j_clock::Offset+(fence&63)*16;
++    const uint64_t a=nxClockWord(fence_,slot),b=nxClockWord(fence_,slot+8);
++    if(!a || b<=a || a==p.oldStart || b==p.oldEnd || b-a>64*(last-first))return 0;
++    return b-a;
++}
++IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *fence,
++                                       nx769j_clock::Probe *probe)
+ {
+     if(!fence)return kIOReturnBadArgument;*fence=0;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+@@ -635,9 +678,25 @@
+     if(status)return status;
+     const uint32_t used=(next_-rptr)&mask;
+     if(word_count+extra+8>size_words-used)return kIOReturnNoResources;
++    // Keep the original two XO packets, ring guard and all context reset,
++    // TTBR, preemption and recovery paths. No extra words on a tight ring.
++    bool cycles=false;
++    if(probe && probe->epoch && number && framed && give_wptr && stamps_ &&
++       !reset && !table_pending_ && !preempt_ && !secondary_ && current_ &&
++       fence_bytes_>=nx769j_clock::Offset+nx769j_clock::Bytes &&
++       word_count+extra+8+2*RingStampWords<=size_words-used &&
++       nxClockSelected(io_,*probe) && !cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {
++        const unsigned slot=(number&63)*16;
++        probe->oldStart=nxClockWord(fence_,nx769j_clock::Offset+slot);
++        probe->oldEnd=nxClockWord(fence_,nx769j_clock::Offset+slot+8);
++        probe->oldXoStart=nxClockWord(fence_,RingStampOffset+slot);
++        probe->oldXoEnd=nxClockWord(fence_,RingStampOffset+slot+8);
++        probe->fence=number;
++        cycles=true;
++    }
+     uint32_t at=next_;
+     if(framed) {
+-        status=emitPrologue(at,reset,table,&at,number);
++        status=emitPrologue(at,reset,table,&at,number,cycles);
+         if(status)return status;
+     }
+     for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
+@@ -645,7 +704,7 @@
+     uint32_t end=0;
+     /* Every framed submission of a ring with a preemption record ends with the yield: the second ring's too, or the CP never
+      * leaves it (the switch back stays pending with STOP set). */
+-    status=framed?emitFramedFence(at,number,&end,preempt_):emitFence(at,number,&end);
++    status=framed?emitFramedFence(at,number,&end,preempt_,cycles):emitFence(at,number,&end);
+     if(status)return status;
+     /* Whole-ring publication is deliberate: a submission may wrap, and one
+      * clean of the owned pool is cheaper than a split range proof. */
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -4,6 +4,7 @@
+ #include <IOKit/IOTypes.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include "Nx769jGpuClock.h"
+ 
+ /* A7XX command processor ring and timestamp fence, not a scheduler.
+  * Register indices are dword offsets; the platform adds the MMIO base and
+@@ -79,12 +80,13 @@
+     IOReturn poison();
+     IOReturn writeWptr(uint32_t value);
+     IOReturn readRptr(uint32_t *);
+-    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number);
++    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number,bool cycles);
+     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
+     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
+-    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield);
++    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield,bool cycles=false);
+     /* The one submission path: `number` is the fence this submission issues (the ring's next, or the caller's). */
+-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *issued);
++    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *issued,
++                         nx769j_clock::Probe *probe=nullptr);
+     IOReturn program();
+ public:
+     NativeAdrenoRing()=default;
+@@ -155,6 +157,8 @@
+     void requestContextReset() {reset_pending_=true;}
+     /* Turns the timeline stamps on or off for the framed submissions after this call; off by default. */
+     void setTimeline(bool on) {stamps_=on;}
++    IOReturn submitClock(const uint32_t *words,size_t count,uint32_t *fence,nx769j_clock::Probe &probe);
++    uint64_t clockDelta(nx769j_clock::Probe &probe,uint32_t fence,uint64_t first,uint64_t last);
+     /* The always-on counter ticks the CP read before and after the user buffers of a fence's submission (a status word: 1 attached, 2 stamps on, 4 page big enough, 8 page acquired, 16 slot read). Invalidates the fence page first. */
+     uint32_t timeline(uint32_t fence,uint64_t *start,uint64_t *end);
+     /* The client whose submission comes next. A change of client is a context switch: as a6xx_set_pagetable() does whenever the
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -2,8 +2,23 @@
+ #include "NativeGpuTrace.h"
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoSubmit.h"
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++#include "Nx769jImportAlias.h"
++#endif
+ #include "NativeAdrenoSubmitDiagnostic.h"
+ #include "AdrenoPM4.h"
++#include "GpuJobOwners.h"
++#include "Nx769jProducerStats.h"
++extern "C" bool nx769j_gpu_admission_closed(void);
++extern "C" bool nx769j_gc_pa_active(uint64_t);
++extern "C" bool nx769j_tb710_read(uint64_t);
++extern "C" void tb710fu_dpu_ubwc_note_gpu_write(uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);
++extern "C" bool nx769j_is_current_presenter(void);
++extern "C" bool nx769j_producer_closed(void);
++extern "C" int32_t nx769j_presenter_pid(void);
++extern "C" void proc_selfname(char *, int);
++extern "C" void nx769j_cp_record(uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);
++extern "C" void nx769j_producer_record(uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);
+ #include <IOKit/IOLib.h>
+ 
+ /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
+@@ -878,11 +893,19 @@
+ }
+ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
+ {
++    const uint64_t seen=clock_now_?clock_now_(clock_cookie_):0;
+     IOReturn status=kIOReturnSuccess;
+     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
+     /* A process's address space that was taken out of use keeps every buffer it mapped (NativeAdrenoVm::failAt), so its job has
+      * nothing to give back; the job ends here and the other processes go on. The kernel's own address space failing stops all. */
+     if(vm!=vm_ && vm->poisoned()) {++dropped_jobs_;native_adreno_recover_trace[0]=20;native_adreno_recover_trace[1]=dropped_jobs_;job.reset();return kIOReturnSuccess;}
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    const bool scoped=job.fence && !job.nx_dropped && !job.replays &&
++        (job.scoped_imports || job.manifest.complete);
++    if(vm->nxAcquireCachedSystem(scoped))return poison();
++#else
++    if(vm->nxAcquireCachedSystem())return poison();
++#endif
+     if(acquire_imports) {
+         if(job.scoped_imports) {
+             size_t write_count=0;
+@@ -902,6 +925,35 @@
+         uint64_t start=0,end=0;
+         NativeAdrenoRing *r=ringOfFence(job.fence);
+         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
++        const bool executed=!job.nx_dropped && !job.replays && job.owner>0;
++#if defined(NX769J_GPU_CP_RATE)
++        if(job.nx_clock.epoch) {
++            const uint64_t cycles=executed && job.nx_presenter && !job.nx_output &&
++                job.owner==nx769j_presenter_pid() && !nx769j_producer_closed() &&
++                job.manifest.complete && r && stamped==31 ?
++                r->clockDelta(job.nx_clock,job.fence,start,end) : 0;
++            nx769j_clock::meter.record(job.nx_clock,cycles ? end-start : 0,cycles);
++        }
++#endif
++        if(native_adreno_diag && job.owner>0) {
++            using nx769j_gpu::GpuJobOwners;
++            nx769j_gpu::gJobOwners.note(job.nx_owner,
++                job.nx_dropped?GpuJobOwners::Dropped:GpuJobOwners::Retired,job.owner,job.fence);
++        }
++        if(executed && r && stamped==31)
++            nx769j_cp_record(uint32_t(job.owner),job.fence,r->lastSubmitted(),stamped,start,end);
++        if(executed && r && clock_now_ && job.nx_presenter && !job.nx_output &&
++           job.owner==nx769j_presenter_pid() && !nx769j_producer_closed()) {
++            nx769j_producer_record(job.fence,r->lastSubmitted(),stamped,start,end);
++            static nx769j_gpu::ProducerStats totals;
++            if(totals.add(job.manifest.complete,job.nx_issue_us,job.submit_us,seen,clock_now_(clock_cookie_),
++                          stamped,job.fence,r->lastSubmitted(),start,end)) {
++                IOLog("NX769J PRODUCER n=%u scoped=%u issue_us=%llu observe_us=%llu retire_us=%llu cp_us=%llu valid=%u\n",
++                    totals.jobs,totals.bounded,(unsigned long long)totals.issue,
++                    (unsigned long long)totals.observed,(unsigned long long)totals.retire,
++                    (unsigned long long)totals.gpu,totals.valid);
++            }
++        }
+         gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
+         noteJobTime(job,stamped,start,end);
+         if(native_adreno_tl_cap) {
+@@ -955,6 +1007,13 @@
+     const NativeAdrenoSubmitManifest *manifest)
+ {
+     const bool is_ws=next_is_ws_;next_is_ws_=false;
++    const int32_t owner=next_owner_;next_owner_=0;
++    if(nx769j_gpu_admission_closed()) {
++        if(fence)*fence=0;
++        return kIOReturnNotReady;
++    }
++    const bool presenter=owner>0 && owner==nx769j_presenter_pid() &&
++        nx769j_is_current_presenter() && !nx769j_producer_closed();
+     if(!fence)return kIOReturnBadArgument;*fence=0;
+     if(!vm)vm=vm_;
+     NativeAdrenoVm *const vm_=vm;   /* this submission's VM: every vm_ below is the job's own */
+@@ -1044,6 +1103,20 @@
+             if(import_modes[j]==2u || import_modes[j]==3u)gpu_write_handles[gpu_write_handle_count++]=handles[j];
+         }
+     } else {
++        // Retain each distinct resolved input or output through the real CP
++        // fence. The packet still emits only the command buffers above.
++        if(manifest) {
++            if(manifest->count>NativeAdrenoAbiMaxManifestFlexAccesses)return kIOReturnBadArgument;
++            for(uint32_t i=0;i<manifest->count;++i) {
++                const uint64_t mapped=manifest->entries[i].vm_handle;
++                size_t j=0;
++                while(j<handle_count && handles[j]!=mapped)++j;
++                if(j==handle_count) {
++                    if(!mapped || handle_count>=NxHeldBuffers)return kIOReturnBadArgument;
++                    handles[handle_count++]=mapped;
++                }
++            }
++        }
+         for(size_t j=0;j<handle_count;++j)write_imports[j]=0;
+     }
+     /* Never run publishForDevice() (dc cvac) or enqueue GPU DMA while any unlocked dc civac is in flight
+@@ -1140,7 +1213,7 @@
+         memset(&pending_manifest_,0,sizeof(pending_manifest_));
+         status=vm_->publishMappedScoped(import_handles,import_handle_count,gpu_write_handles,gpu_write_handle_count);
+     } else {
+-        vm_->obs3AuditSubmit(manifest,&pending_manifest_,next_owner_,is_ws);
++        vm_->obs3AuditSubmit(manifest,&pending_manifest_,owner,is_ws);
+         status=vm_->publishMappedScoped(&pending_manifest_,is_ws);
+     }
+     if(!status && sample) {
+@@ -1189,8 +1262,31 @@
+      * every ring's newest, and above the last this object handed out. */
+     uint32_t base=fence_issued_;
+     for(unsigned i=0;i<ring_count_;++i)if((int32_t)(ring(i)->lastSubmitted()-base)>0)base=ring(i)->lastSubmitted();
++    // No old display reply or stale client can authorize a new slot write.
++    if(manifest && manifest->nx_slot_pa && (!presenter || nx769j_producer_closed() ||
++       !nx769j_gc_pa_active(manifest->nx_slot_pa) ||
++       bool(manifest->nx_companion_pa)!=nx769j_tb710_read(manifest->nx_slot_pa) ||
++       (manifest->nx_companion_pa && (!manifest->nx_companion_write ||
++        !nx769j_gc_pa_active(manifest->nx_companion_pa))))) {
++        memset(&pending_manifest_,0,sizeof(pending_manifest_));
++        while(handle_count) {
++            if(vm_->retireJobAfterCompletion(handles[--handle_count]))return poison();
++            ++stats_.references_retired;
++        }
++        return kIOReturnNotPermitted;
++    }
+     const uint32_t number=(value=base)+1;
+-    status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
++#if defined(NX769J_GPU_CP_RATE)
++    // Only an active compositor producer on the original idle ring may
++    // attach a paired read. Never modify a conversion or a replay.
++    job->nx_clock={};
++    if(presenter && !preemption() && ring_count_==1 && number &&
++       !scoped_imports && manifest && !manifest->nx_slot_pa && pending_manifest_.complete &&
++       nx769j_clock::meter.wanted() && !outstanding() && nx769j_clock::meter.reserve(job->nx_clock))
++        status=target->submitClock(words,word_count,&value,job->nx_clock);
++    else
++#endif
++        status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
+     if(status) {
+         if(!value)fence_issued_=base;
+         /* A poisoned ring may already have consumed the WPTR write, so the
+@@ -1219,7 +1315,18 @@
+     job->submit_us=clock && clock->now_us?clock->now_us(clock->cookie):0;
+     if(clock && clock->now_us) {clock_now_=clock->now_us;clock_cookie_=clock->cookie;}
+     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
+-    job->owner=next_owner_;next_owner_=0;
++    job->owner=owner;
++    job->nx_issue_us=began_us;
++    job->nx_presenter=presenter;
++    job->nx_output=manifest && manifest->nx_slot_pa;
++    if(native_adreno_diag && owner>0) {
++        using nx769j_gpu::GpuJobOwners;
++        char name[GpuJobOwners::ProcessNameBytes]{};
++        proc_selfname(name,sizeof(name));
++        job->nx_owner=GpuJobOwners::classify(name);
++        if(job->nx_owner==GpuJobOwners::Backboardd && !presenter)job->nx_owner=GpuJobOwners::Unknown;
++        nx769j_gpu::gJobOwners.note(job->nx_owner,GpuJobOwners::Submitted,owner,value);
++    }
+     job->is_ws=is_ws;
+     job->write_count=0;
+     if(scoped_imports) {
+@@ -1242,6 +1349,15 @@
+         job->writes_complete=vm_->collectWriteTargets(pending_manifest_,job->writes,Job::JobWriteMax,&job->write_count);
+     }
+     recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);
++    // limingerf/UniXNU-tb710fu bf0838d0, build-tb710fu-a750.py.
++    // Match the whole submitted layout and the retained NX anchor.
++    if(presenter && manifest && manifest->nx_companion_pa && job->writes_complete) {
++        for(uint8_t k=0;k<job->write_count;++k) {
++            const auto &w=job->writes[k];
++            if(w.first_pa==manifest->nx_companion_pa)
++                tb710fu_dpu_ubwc_note_gpu_write(w.first_pa,value,uint32_t(index),w.mid_pa,w.last_pa,w.byte_len);
++        }
++    }
+     memcpy(&job->manifest,&pending_manifest_,sizeof(job->manifest));memset(&pending_manifest_,0,sizeof(pending_manifest_));
+     gpuTraceEvent(GpuTraceSubmit,job->owner,value,queue,index,job->priority,job->role,job->loaded,job->flight,job->context,job->submit_us,handle_count);
+     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
+@@ -1734,6 +1850,9 @@
+             continue;
+         }
+         if(batch->job_count>=RetireBatchMaxJobs) {batch->more=true;break;}
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        const size_t first=batch->acquire_count;
++#endif
+         NativeAdrenoVm::AcquireCollect col=NativeAdrenoVm::AcquireCollect::Error;
+         if(job.scoped_imports && vm->maintainScopedEnabled()) {
+             size_t write_count=0;
+@@ -1750,6 +1869,20 @@
+             ++stats_.completed;
+             ++batch->inline_retired;
+         } else if(col==NativeAdrenoVm::AcquireCollect::Collected) {
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++            // Compare while the gate still protects every pinned descriptor.
++            // This cache starts empty for each retired job and cannot bridge fences.
++            if(!job.scoped_imports && job.manifest.complete && vm->maintainScopedEnabled()) {
++                nx769j_alias::Pass pending;
++                for(size_t i=first;i<batch->acquire_count;++i) {
++                    const auto &it=batch->acquires[i];
++                    if(it.vm!=vm)continue;
++                    const unsigned earlier=pending.prior(it.memory,it.offset,it.bytes,true);
++                    if(earlier)batch->nx_prior[i]=(uint8_t)earlier;
++                    else pending.remember(it.memory,it.offset,it.bytes,true,unsigned(i+1));
++                }
++            }
++#endif
+             job.retiring=true;
+             ring_blocked[rg]=true; /* No later job on this ring may retire ahead of this retiring job */
+             batch->jobs[batch->job_count++]=&job;
+@@ -1865,6 +1998,7 @@
+     if(!out)return kIOReturnBadArgument;*out={};
+     if(!attached_)return kIOReturnNotReady;
+     if(!restart)return kIOReturnUnsupported;
++    if(nx769j_gpu_admission_closed())return kIOReturnNotReady;
+     /* The newest fence of either ring and what the CP last wrote on the ring the restart left it on (the first ring). */
+     const uint32_t last0=ring(0)->lastSubmitted(),last1=preemption()?ring(1)->lastSubmitted():0;
+     const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
+@@ -1928,7 +2062,7 @@
+     out->status=status;
+     if(status) {native_adreno_recover_trace[0]=2;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
+     __atomic_store_n(&poisoned_,false,__ATOMIC_RELEASE);hang_fence_=hung;progress_retries_=0;
+-    if(guilty) {status=release(*guilty);if(status) {native_adreno_recover_trace[0]=9;native_adreno_recover_trace[1]=uint32_t(status);return status;}}
++    if(guilty) {guilty->nx_dropped=true;status=release(*guilty);if(status) {native_adreno_recover_trace[0]=9;native_adreno_recover_trace[1]=uint32_t(status);return status;}}
+     /* The GPU is idle after the restart's CP init: the CPU installs the kernel table, and each replayed job switches to its own. */
+     if(table_mode_) {
+         if(!write_table_) {native_adreno_recover_trace[0]=3;native_adreno_recover_trace[1]=0;return poison();}
+@@ -1963,6 +2097,7 @@
+             ring(0)->submitFramed(run?job->words:&nop,run?job->word_count:1,&value);
+         if(status || value!=next) {native_adreno_recover_trace[0]=6;native_adreno_recover_trace[1]=status?uint32_t(status):value;return poison();}
+         if(job) {
++            if(!run)job->nx_dropped=true;
+             if(job->replays<255)++job->replays;
+             job->replay_us=clock && clock->now_us?clock->now_us(clock->cookie):0;
+         }
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -9,6 +9,11 @@
+ 
+ /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
+ enum : size_t {NativeAdrenoSubmitMaxBuffers=160};
++/* Keep manifest holds independent of the IB packet budget. Method 19 can
++ * carry 128 IBs plus 60 legacy entries. Method 21 allows 168 total. */
++enum : size_t {NxHeldBuffers=NativeAdrenoAbiMaxBuffers+NativeAdrenoAbiMaxManifestLegacyAccesses};
++static_assert(size_t(NxHeldBuffers)>=NativeAdrenoAbiMaxManifestFlexEntries &&
++              size_t(NxHeldBuffers)>=NativeAdrenoSubmitMaxBuffers);
+ struct NativeAdrenoSubmitBuffer {
+     uint64_t handle;
+     uint64_t iova;
+@@ -107,8 +112,8 @@
+     struct Job {
+         uint32_t fence=0;
+         size_t count=0;
+-        uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
+-        uint8_t handle_write_import[NativeAdrenoSubmitMaxBuffers]{};   /* nonzero for CPU-acquired GPU-writable scoped host imports (mode 3) */
++        uint64_t handles[NxHeldBuffers]{};
++        uint8_t handle_write_import[NxHeldBuffers]{};   /* nonzero for CPU-acquired GPU-writable scoped host imports (mode 3) */
+         bool scoped_imports=false;
+         uint64_t queue=0;
+         bool active=false;
+@@ -134,6 +139,12 @@
+         NativeAdrenoWriteTarget writes[JobWriteMax]{};
+         uint8_t write_count=0;
+         bool writes_complete=false;   /* OPT-E1: true iff all GPU writes captured in writes[] */
++        uint8_t nx_owner=0;
++        bool nx_presenter=false, nx_dropped=false, nx_output=false;
++#if defined(NX769J_GPU_CP_RATE)
++        nx769j_clock::Probe nx_clock{};
++#endif
++        uint64_t nx_issue_us=0;
+         void reset() { memset(this,0,sizeof(*this)); priority=-1; }
+     };
+     static_assert(__is_trivially_copyable(Job), "Job::reset uses memset");
+@@ -233,9 +244,9 @@
+     bool attached_=false,poisoned_=false;
+     uint32_t audit_tick_=0;   /* submissions since attach; every eighth one audits its IB lines */
+     /* submit()'s distinct buffers and ring words: too large for the kernel stack at 160 IBs (callers serialize every method) */
+-    uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
++    uint64_t scratch_handles_[NxHeldBuffers]{};
+     uint8_t scratch_import_modes_[NativeAdrenoSubmitMaxBuffers]{};
+-    uint8_t scratch_write_imports_[NativeAdrenoSubmitMaxBuffers]{};
++    uint8_t scratch_write_imports_[NxHeldBuffers]{};
+     uint64_t scratch_import_handles_[NativeAdrenoSubmitMaxBuffers]{};
+     uint64_t scratch_gpu_write_handles_[NativeAdrenoSubmitMaxBuffers]{};
+     uint64_t retire_handles_[NativeAdrenoSubmitMaxBuffers]{};
+@@ -262,6 +273,9 @@
+      * caller keeps those buffers alive. `on` false keeps the second ring out of use (the first ring alone, as before). The rings
+      * must have been given their own preemption state (NativeAdrenoRing::setPreempt). */
+     IOReturn setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on);
++    bool nxSingleRing(const NativeAdrenoRing *r) const {
++        return attached_ && !preempt_on_ && ring_count_==1 && rings_[0]==r && ring_==r;
++    }
+     bool preemption() const {return preempt_on_ && ring_count_>1;}
+     NativeAdrenoPreemptStats preemptStats() const {return preempt_.stats();}
+     /* The interrupt's side of a switch: the ring the CP moved to is the one whose write pointer is given again. Returns whether a
+@@ -341,6 +355,19 @@
+         size_t job_count=0;
+         NativeAdrenoVm::AcquireItem acquires[RetireBatchMaxAcquires]{};
+         size_t acquire_count=0;
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        // One-based index of an identical earlier operation in this job.
++        // Every record keeps its own original pin, count and completion.
++        uint8_t nx_prior[RetireBatchMaxAcquires]{};
++        void nxRunAcquires() {
++            for(size_t i=0;i<acquire_count;++i) {
++                auto &it=acquires[i];
++                const unsigned prior=nx_prior[i];
++                if(prior && prior<=i)it.status=acquires[prior-1].status;
++                else it.status=it.memory->acquireDeviceWrites(it.offset,it.bytes,NativeAdrenoPhaseComplete);
++            }
++        }
++#endif
+         uint32_t inline_retired=0;
+         bool more=false;
+     };
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -2,6 +2,14 @@
+ #include "NativeGpuTrace.h"
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoUserClient.h"
++#include "Nx769jGpuCoherence.h"
++extern "C" bool nx769j_is_current_presenter(void);
++extern "C" bool nx769j_producer_closed(void);
++extern "C" bool nx769j_gc_pa_active(uint64_t);
++extern "C" int nx769j_tb710_slot(uint64_t);
++extern "C" bool nx769j_tb710_read(uint64_t);
++extern "C" bool nx769j_tb710_metadata(uint64_t,const uint32_t *);
++extern "C" bool nx769j_gpu_admission_closed(void);
+ #include "NativeAdrenoScanoutSync.h"
+ #include "NativeAdrenoSubmitDiagnostic.h"
+ 
+@@ -29,7 +37,7 @@
+ /* gpu-owned-coherent=1: the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping) instead of
+  * write-combine: no write-combined audit and no cache maintenance per submission. Effective only once the board proved IO coherence. */
+ extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+-extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0,native_adreno_import_rw_coherent=~0u;extern volatile uint32_t native_adreno_io_coherent;}
++extern "C" {volatile uint32_t native_adreno_wc_enabled=0,native_adreno_owned_coherent=0,native_adreno_import_rw_coherent=0;extern volatile uint32_t native_adreno_io_coherent;}
+ bool NativeAdrenoUserClient::ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
+ bool NativeAdrenoUserClient::importRwCoherentEnabled()
+ {
+@@ -305,6 +313,9 @@
+         }
+         return status==kIOReturnUnsupported?kIOReturnUnsupported:status;
+     }
++#if defined(NX769J_GPU_PRIVATE_BO)
++    entry->memory.nx_no_cpu_view_=entry->memory.system() && !write_combined && !ownedCoherent();
++#endif
+     publish(*entry);
+     entry->mapped=0;entry->iova=0;entry->mapped_state=false;
+     reply->handle=entry->handle;
+@@ -356,6 +367,9 @@
+     Entry *entry=find(request->handle);
+     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+     if(entry->mapped_state)return kIOReturnBusy;
++    if(entry->memory.leasedPa() && (!nx769j_is_current_presenter() || nx769j_producer_closed() ||
++       !nx769j_gc_pa_active(entry->memory.leasedPa()) || request->writeback ||
++       request->shareability!=2u || request->permissions!=3u))return kIOReturnNotPermitted;
+     const uint64_t end=request->iova+entry->memory.bytes();
+     if(window_bytes_ && (request->iova<window_start_ || end<request->iova || end>window_start_+window_bytes_)) {
+         /* Per window: how often a mapping fell outside it, and the last one's size and end (MiB), for the boot log's [gpu windows] row. */
+@@ -376,21 +390,18 @@
+         if(!entry->memory.ownerUncached())
+             return kIOReturnUnsupported;
+     }
+-    /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
+-     * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
+-     * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
+-    /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
+-     * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
+-    /* Opt-in WB-IS coherence for non-compositor VM_WIMG_DEFAULT RW imports: reject if IO coherence is off,
+-     * disabled via boot-arg, caller is render server (DPU scanout is non-coherent), backing pages are
+-     * non-cacheable/WC (ownerUncached), or shareability is not inner-shareable (3). */
+-    if(entry->memory.imported() && (permissions&2u) && request->writeback) {
+-        if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)
+-            return kIOReturnBadArgument;
+-    }
+-    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+-    const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
+-        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
++    // The A750 probe qualifies only these board-owned mappings. Imported
++    // surfaces remain non-coherent, including the display's WC destinations.
++    const bool coherent=nx769j_coherence::eligible(&entry->memory,permissions,native_adreno_io_coherent);
++    if(request->writeback && (!coherent || request->shareability!=3u))return kIOReturnBadArgument;
++    const bool render=!request->writeback && request->shareability==2u &&
++        nx769j_coherence::renderCandidate(&entry->memory,permissions,native_adreno_io_coherent) &&
++        nx769j_is_current_presenter() && !nx769j_producer_closed();
++    const bool wb=coherent || render;
++    IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
++        wb?1u:0u,wb?3u:request->shareability,&handle);
++    if(status==kIOReturnBadArgument && wb && !request->writeback && !handle)
++        status=vm_->map(&entry->memory,0,request->iova,permissions,0,request->shareability,&handle);
+     if(status)return status;
+     if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);
+     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
+@@ -418,7 +429,8 @@
+         /* Completed jobs must not pin the buffer: retire what the CP has passed before the unmap decides. */
+         submit_->retireCompleted(); /* a poisoned execbuf refuses and the unmap below stays refused too */
+         native_adreno_trace_stage=3;
+-        const IOReturn unmap=vm_->unmap(entry->mapped);
++        auto *timing=nx_freed_ && !nx_freed_->held() && !entry->imported?&nx_freed_->phases:nullptr;
++        const IOReturn unmap=timing?vm_->unmapTimed(entry->mapped,&entry->memory,timing):vm_->unmap(entry->mapped);
+         native_adreno_trace_stage=4;
+         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
+         if(entry->memory.imported())submit_->trackImportedSurfaceUnmap(&entry->memory);
+@@ -432,7 +444,11 @@
+         native_adreno_clear_ubwc_by_companion(entry->memory.importedDescriptor());
+     }
+     const size_t bytes=entry->memory.bytes();
+-    const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
++    const IOReturn release=
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        nx_freed_?entry->memory.releaseDeferred(*nx_freed_):
++#endif
++        freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
+     if(release) {noteFreeRefused(entry->imported,entry->handle,release);return release;}
+     if(!entry->imported) {
+         owned_bytes_-=bytes<owned_bytes_?bytes:owned_bytes_;
+@@ -538,6 +554,23 @@
+         Entry *e=find(bo_handle);
+         const uint64_t off_bytes=(uint64_t)offset_pages<<12;
+         const uint64_t len_bytes=(uint64_t)pages<<12;
++        if(e && e->memory.leasedPa()) {
++            const uint64_t pa=e->memory.leasedPa();
++            const bool compressed=nx769j_tb710_slot(pa)>=0;
++            const bool reading=!compressed && nx769j_tb710_read(pa);
++            uint64_t &key=compressed?snap.nx_companion_pa:snap.nx_slot_pa;
++            if(!e->mapped_state || e->unreleasable || !pages ||
++               (reading ? acc!=1u : compressed ? !acc : !(acc&2u)) ||
++               off_bytes>=e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes ||
++               !nx769j_is_current_presenter() || nx769j_producer_closed() ||
++               !nx769j_gc_pa_active(pa) || (key && key!=pa))
++                return kIOReturnNotPermitted;
++            if(compressed) {
++                if(e->metadata_bytes!=20 || memcmp(e->metadata,"UBW4",4))return kIOReturnNotPermitted;
++                if(acc&2u)snap.nx_companion_write=1;
++            }
++            key=pa;
++        }
+         if(!e || !e->mapped_state || !pages || !acc ||
+            off_bytes>e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes) {
+             snap.complete=false;
+@@ -597,6 +630,23 @@
+         Entry *e=find(a.handle);
+         const uint64_t off_bytes=(uint64_t)a.offset_pages<<12;
+         const uint64_t len_bytes=(uint64_t)pages<<12;
++        if(e && e->memory.leasedPa()) {
++            const uint64_t pa=e->memory.leasedPa();
++            const bool compressed=nx769j_tb710_slot(pa)>=0;
++            const bool reading=!compressed && nx769j_tb710_read(pa);
++            uint64_t &key=compressed?snap.nx_companion_pa:snap.nx_slot_pa;
++            if(!e->mapped_state || e->unreleasable || !pages ||
++               (reading ? acc!=1u : compressed ? !acc : !(acc&2u)) ||
++               off_bytes>=e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes ||
++               !nx769j_is_current_presenter() || nx769j_producer_closed() ||
++               !nx769j_gc_pa_active(pa) || (key && key!=pa))
++                return kIOReturnNotPermitted;
++            if(compressed) {
++                if(e->metadata_bytes!=20 || memcmp(e->metadata,"UBW4",4))return kIOReturnNotPermitted;
++                if(acc&2u)snap.nx_companion_write=1;
++            }
++            key=pa;
++        }
+         if(!e || !e->mapped_state || !pages || !acc ||
+            off_bytes>e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes) {
+             snap.complete=false;
+@@ -622,6 +672,7 @@
+ {
+     if(!request || !reply)return kIOReturnBadArgument;reply->fence=0;
+     if(!open_)return kIOReturnNotReady;
++    if(nx769j_gpu_admission_closed())return kIOReturnNotReady;
+     const bool scoped_imports=(request->reserved&NativeAdrenoSubmitScopedImports)!=0;
+     const uint32_t import_count=scoped_imports?(request->reserved&NativeAdrenoSubmitScopedImportMask):0;
+     if((scoped_imports && manifest) ||
+@@ -634,6 +685,13 @@
+     if(request->queue>=queue_capacity_ || !queues_[request->queue].active)
+         return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitQueue,
+             UINT32_MAX,0,0,request->buffer_count,0,queue_capacity_,request->queue);
++    // An explicit display destination cannot degrade to a partial or full-VM submit.
++    if(manifest && (manifest->nx_slot_pa || manifest->nx_companion_pa)) {
++        if(!manifest->complete || !manifest->nx_slot_pa ||
++           bool(manifest->nx_companion_pa)!=nx769j_tb710_read(manifest->nx_slot_pa) ||
++           (manifest->nx_companion_pa && !manifest->nx_companion_write))
++            return kIOReturnNotPermitted;
++    }
+     if(manifest && blocked_scanout_surface_)return kIOReturnBusy;
+     if(request->wait_fence) {
+         if(!clock)return kIOReturnBadArgument;
+@@ -653,6 +711,7 @@
+         if(!entry || !entry->mapped_state)return nativeAdrenoSubmitRejected(kIOReturnBadArgument,
+             NativeAdrenoSubmitHandle,i,wire.handle,wire.iova,wire.bytes,
+             entry?entry->iova:0,entry?entry->memory.bytes():0,entry?1:0);
++        if(entry->memory.leasedPa())return kIOReturnNotPermitted;
+         buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
+     }
+     NativeAdrenoSubmitImport *imports=submit_imports_;
+@@ -668,6 +727,7 @@
+             return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitHandle,
+                 request->buffer_count+i,wire.handle,wire.iova,wire.bytes,
+                 entry?entry->iova:0,entry?entry->memory.bytes():0,entry?(entry->mapped_state?2:1):0);
++        if(entry->memory.leasedPa())return kIOReturnNotPermitted;
+         imports[i]={entry->mapped,(uint32_t)wire.bytes};
+     }
+     uint32_t fence=0;
+@@ -987,6 +1047,20 @@
+     /* An imported BO is the caller's own memory, already mapped where it came from. */
+     if(entry->memory.imported())return kIOReturnUnsupported;
+     if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
++#if defined(NX769J_GPU_PRIVATE_BO)
++    // g.lock also covers publication, retirement and clientMemoryForType.
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    // Complete every deferred GPU write before exposing a CPU view. A failed
++    // acquire issues no lease. Jobs still in flight must acquire at retirement.
++    if(entry->memory.nx_deferred_acquire_) {
++        if(!vm_ || !submit_ || vm_->poisoned() || submit_->poisoned())return kIOReturnNotReady;
++        const IOReturn rc=entry->memory.publishForDevice(0,entry->memory.bytes(),true,false,NativeAdrenoPhaseComplete);
++        if(rc)return rc;
++        entry->memory.nx_deferred_acquire_=false;
++    }
++#endif
++    entry->memory.nx_no_cpu_view_=false;
++#endif
+     ++entry->mapping_leases;
+     reply->token=entry->token;reply->bytes=entry->memory.bytes();
+     return kIOReturnSuccess;
+@@ -1036,6 +1110,20 @@
+     if(request->reserved || request->bytes>NativeAdrenoAbiMetadataBytes)return kIOReturnBadArgument;
+     Entry *entry=find(request->handle);
+     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
++    // NX leases already pair the anchor and the WC companion. A UBW4
++    // layout request may describe that exact BO but cannot make it visible.
++    if(entry->memory.leasedPa() && nx769j_tb710_slot(entry->memory.leasedPa())>=0) {
++        uint32_t meta[4]={};
++        if(request->bytes!=20 || memcmp(request->text,"UBW4",4) || !entry->imported ||
++           entry->memory.readOnly() || !nx769j_is_current_presenter() || nx769j_producer_closed())
++            return kIOReturnNotPermitted;
++        memcpy(meta,request->text+4,sizeof(meta));
++        if(!nx769j_tb710_metadata(entry->memory.leasedPa(),meta) || meta[3]!=entry->memory.bytes())
++            return kIOReturnNotPermitted;
++        memcpy(entry->metadata,request->text,20);
++        entry->metadata_bytes=20;
++        return kIOReturnSuccess;
++    }
+     if(entry->imported &&
+        ((request->bytes==28u && memcmp(request->text,"UBWC",4)==0) ||
+         (request->bytes==20u && memcmp(request->text,"UBW4",4)==0) ||
+--- a/NativeAdrenoUserClient.h
++++ b/NativeAdrenoUserClient.h
+@@ -81,6 +81,9 @@
+     uint64_t next_handle_=1;
+     bool open_=false;
+     NativeAdrenoSystemPages *offered_pages_=nullptr,*freed_pages_=nullptr;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    NativeAdrenoDeferredFree *nx_freed_=nullptr;
++#endif
+     Entry *find(uint64_t);
+     Entry *free();
+     void clear(Entry &);
+@@ -127,7 +130,12 @@
+     void offerSystemPages(NativeAdrenoSystemPages *pages) {offered_pages_=pages;}
+     /* Where the next freeBo under the lock leaves a system BO's pages (NativeAdrenoMemory::releaseSystemInto), for the caller to unwire
+      * and free once the lock is let go (null: freed under it). */
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    void collectDeferredFree(NativeAdrenoDeferredFree &out) {freed_pages_=nullptr;nx_freed_=&out;}
++    void collectFreedPages(NativeAdrenoSystemPages *pages) {nx_freed_=nullptr;freed_pages_=pages;}
++#else
+     void collectFreedPages(NativeAdrenoSystemPages *pages) {freed_pages_=pages;}
++#endif
+     /* What prepareSystem needs before the lock: whether this client's BOs are write-combined, and its largest BO. */
+     static bool ownedCoherent();
+     static bool importRwCoherentEnabled();
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -1,5 +1,8 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoVm.h"
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++#include "Nx769jImportAlias.h"
++#endif
+ #include "NativeAdrenoVmAlias.h"
+ extern "C" volatile uint32_t native_adreno_trace_stage;
+ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_adreno_cached_read32)(uint64_t,uint32_t *);
+@@ -544,7 +547,10 @@
+     result_.complete=true;return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+-{
++{return unmapTimed(handle,nullptr,nullptr);}
++IOReturn NativeAdrenoVm::unmapTimed(uint64_t handle,const NativeAdrenoMemory *expected,NativeAdrenoFreePhases *timing)
++{
++    if(timing)*timing={};
+     native_adreno_trace_stage=10;
+     result_={};if(!attached_ || poisoned_)return kIOReturnNotReady;
+     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
+@@ -565,8 +571,13 @@
+          * when a GPU write is still unacquired (gpu_write_jobs > 0) or under gpu-maint-all=1. Read-only-in-practice
+          * impw BOs (98.5% of WS) and BOs whose GPU writes already retired via acquireImported* skip redundant dc civac. */
+         const bool skip_unmap_acquire=record->memory->imported() && record->gpu_write_jobs==0 && !maintainAll();
++        // The client and VM must independently name the same cacheable system BO.
++        const uint64_t cacheStart=timing && expected==record->memory && !skip_unmap_acquire &&
++            expected->system() && expected->descriptor() && !expected->imported() &&
++            expected->needsAcquireDeviceWrites()?mach_absolute_time():0;
+         if(!skip_unmap_acquire && record->memory->acquireDeviceWrites(0,record->memory->bytes())!=kIOReturnSuccess)
+             return fail(ArmSmmu4KIoError);
++        if(cacheStart)timing->cache=mach_absolute_time()-cacheStart;
+     }
+     clock.lap(1,2);
+     /* The mapping's spans, as it mapped them, in one transaction; they are also the existing ranges the kit checks each leaf against
+@@ -580,8 +591,13 @@
+     ArmSmmu4KLiveRegion lower=upper?region(0):region(0,changes_,spans),high=upper?region(1,changes_,spans):region(1);
+     ArmSmmu4KLiveResult update;
+     native_adreno_trace_stage=12;
++    const uint64_t tableStart=timing && timing->cache?mach_absolute_time():0;
+     status=ArmSmmu4KLiveUpdateContextBatch(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
+         high.arena?&high:nullptr,upper,&visibility_[upper],changes_,spans,0,budget_,&update);
++    if(tableStart && !status) {
++        timing->table=mach_absolute_time()-tableStart;
++        timing->spans=spans;
++    }
+     native_adreno_trace_stage=13;
+     if(status)return fail(status);
+     clock.lap(1,3);
+@@ -726,6 +742,31 @@
+     for(size_t i=0;i<count;++i)if(handles[i]==handle)return true;
+     return false;
+ }
++#if defined(NX769J_GPU_PRIVATE_BO)
++bool NativeAdrenoVm::nxPrivateMapping(const Mapping &m) const
++{
++    // A successful ordinary NC map already published every owned page.
++    // No CPU view has existed since allocation. Keep the full walk for
++    // shared pages, any explicit IB hold, uncertain aliases or debug mode.
++    if(m.kind!=NativeAdrenoKindSystemCached || m.writeback || m.upper || m.jobs ||
++       m.maint_pins || m.alias_flags || m.alias_peers || alias_degraded_ ||
++       imported_aliases_owned_ || m.permissions!=3 || m.shareability!=2 ||
++       !m.spans || m.mapped_spans!=m.spans || !m.memory->nxPrivateSystem() ||
++       !maintainScoped() || native_adreno_io_coherent!=1)return false;
++    return true;
++}
++bool NativeAdrenoVm::nxSkipPrivateSubmit(const Mapping &m) const
++{
++    if(!nxPrivateMapping(m))return false;
++    native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
++    static uint64_t skips,kib;
++    ++skips;
++    kib+=m.memory->bytes()>>10;
++    if(skips==1 || !(skips&16383))
++        IOLog("NX769J GPU private submit skips=%llu kib=%llu\n",skips,kib);
++    return true;
++}
++#endif
+ IOReturn NativeAdrenoVm::publishMappedScoped(const uint64_t *import_handles,size_t import_count,
+     const uint64_t *gpu_write_handles,size_t gpu_write_count)
+ {
+@@ -749,6 +790,9 @@
+         }
+         ++visited;
+         m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;
++#if defined(NX769J_GPU_PRIVATE_BO)
++        if(nxSkipPrivateSubmit(m))continue;
++#endif
+         const bool gpu_writes=!m.memory->imported() || containsHandle(m.handle,gpu_write_handles,gpu_write_count);
+         if(m.memory->publishForDevice(0,m.memory->bytes(),gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+             return fail(ArmSmmu4KIoError);
+@@ -758,6 +802,46 @@
+     native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(uint32_t)submit_skips_;
+     for(unsigned k=0;k<NativeAdrenoKindCount;++k)
+         native_adreno_maint_kind[k][2]=native_adreno_maint_kind[k][2]+(kind_count_[k]-kind_work_[k]);
++    return kIOReturnSuccess;
++}
++// NX769J keeps non-coherent cached system BOs. Include those writes
++// before dropping job references. Imported buffers use upstream retirement.
++IOReturn NativeAdrenoVm::nxAcquireCachedSystem()
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++{
++    return nxAcquireCachedSystem(false);
++}
++IOReturn NativeAdrenoVm::nxAcquireCachedSystem(bool scoped)
++#endif
++{
++    if(!attached_ || poisoned_)return kIOReturnNotReady;
++    sync();
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    const bool defer=scoped && !native_adreno_cached_read32 && !native_adreno_line_audit &&
++        NativeAdrenoCpuPageBytes()==4096;
++#endif
++    for(size_t i=0;i<care_count_;++i) {
++        const Mapping &m=mappings_[care_[i]];
++        if(!(m.work&WorkSubmit) || !(m.permissions&ArmSmmu4KWrite) || !m.memory ||
++           !m.memory->system() || m.memory->writeCombined() || m.memory->imported())continue;
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++        // Only a never-exposed, fully published system BO may defer. All
++        // references, normal unmap invalidation and job fences stay in place.
++        if(defer && nxPrivateMapping(m)) {
++            m.memory->nx_deferred_acquire_=true;
++            static uint64_t skips,kib;
++            ++skips;kib+=m.memory->bytes()>>10;
++            if(skips==1 || !(skips&4095))
++                IOLog("NX769J GPU deferred acquire skips=%llu kib=%llu\n",skips,kib);
++            continue;
++        }
++#endif
++        if(m.memory->publishForDevice(0,m.memory->bytes(),true,false,NativeAdrenoPhaseComplete))
++            return fail(ArmSmmu4KIoError);
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++        m.memory->nx_deferred_acquire_=false;
++#endif
++    }
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoVm::acquireImported(const uint64_t *retiring_vm_next,size_t retiring_count)
+@@ -824,13 +908,19 @@
+     native_adreno_maint_walk[0]=native_adreno_maint_walk[0]+1;
+     native_adreno_maint_walk[2]=native_adreno_maint_walk[2]+objects_;
+     native_adreno_maint_walk[1]=native_adreno_maint_walk[1]+care_count_;
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++    nx769j_alias::Pass published;
++#endif
+     const uint32_t seed_mode=impwSeedSkipMode();
+     uint64_t skipped=0,seed_skip_calls=0,seed_skip_bytes=0;
+     for(size_t i=0;i<care_count_;++i) {
+         Mapping &m=mappings_[care_[i]];
+         if(!(m.work&WorkSubmit) || !m.memory)continue;
+         if(!m.memory->imported()) {
+-            /* Owned non-coherent BOs are never in m2v imported-BO manifests: always maintain whole BO. */
++            // The import list alone says nothing about owned BOs.
++#if defined(NX769J_GPU_PRIVATE_BO)
++            if(nxSkipPrivateSubmit(m))continue;
++#endif
+             if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+                 return fail(ArmSmmu4KIoError);
+             noteKind(m.kind,m.memory->bytes());
+@@ -880,9 +970,25 @@
+             native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
+             continue;
+         }
+-        if(m.memory->publishForDevice((size_t)min_lo,sub_bytes,gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+-            return fail(ArmSmmu4KIoError);
+-        noteKind(m.kind,sub_bytes);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        // CPU-tag hits above did no work and cannot cover a peer.
++        const bool eligible=m.alias_peers && !m.alias_flags && !alias_degraded_ && !imported_aliases_owned_;
++        if(eligible && published.prior(m.memory,min_lo,sub_bytes,gpu_writes)) {
++            static uint64_t hits,kib;
++            ++hits;kib+=sub_bytes>>10;
++            if(hits==1 || !(hits&1023))
++                IOLog("NX769J GPU alias publish hits=%llu kib=%llu\n",hits,kib);
++            native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
++        } else
++#endif
++        {
++            if(m.memory->publishForDevice((size_t)min_lo,sub_bytes,gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
++                return fail(ArmSmmu4KIoError);
++            noteKind(m.kind,sub_bytes);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++            if(eligible)published.remember(m.memory,min_lo,sub_bytes,gpu_writes);
++#endif
++        }
+         if(cpu_tag==0) {
+             m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;
+         } else if(cpu_tag!=m.last_cleaned_cpu_tag) {
+@@ -919,6 +1025,9 @@
+     sync();
+     native_adreno_maint_walk[3]=native_adreno_maint_walk[3]+1;
+     native_adreno_maint_walk[4]=native_adreno_maint_walk[4]+care_count_;
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++    nx769j_alias::Pass acquired;
++#endif
+     uint64_t skipped=0;
+     for(size_t i=0;i<care_count_;++i) {
+         Mapping &m=mappings_[care_[i]];
+@@ -942,8 +1051,17 @@
+             ++skipped;
+             continue;
+         }
+-        if(m.memory->acquireDeviceWrites((size_t)min_lo,(size_t)(max_hi-min_lo),NativeAdrenoPhaseComplete))
+-            return fail(ArmSmmu4KIoError);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        const bool eligible=m.alias_peers && !m.alias_flags && !alias_degraded_ && !imported_aliases_owned_;
++        if(!eligible || !acquired.prior(m.memory,min_lo,max_hi-min_lo,true))
++#endif
++        {
++            if(m.memory->acquireDeviceWrites((size_t)min_lo,(size_t)(max_hi-min_lo),NativeAdrenoPhaseComplete))
++                return fail(ArmSmmu4KIoError);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++            if(eligible)acquired.remember(m.memory,min_lo,max_hi-min_lo,true);
++#endif
++        }
+         if(m.gpu_write_jobs)--m.gpu_write_jobs;
+     }
+     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
+@@ -1453,6 +1571,21 @@
+                     ++alias_merged;
+                     continue;
+                 }
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++                // Identical, non-self-aliasing spans project to the same
++                // offsets. Avoid sorting and probing thousands of pages.
++                if(!src->alias_flags && !dst.alias_flags && decl_lo==0 &&
++                   decl_hi==src->memory->bytes() && nx769j_alias::same(src->memory,dst.memory)) {
++                    const uint32_t pages=(uint32_t)(decl_hi>>12);
++                    if(!obs3MergeEntry(resolved,dst.handle,0,pages,e.access)) {
++                        resolved->complete=false;
++                        resolved->reasons|=(1u<<4);
++                        break;
++                    }
++                    alias_merged+=ssc;
++                    continue;
++                }
++#endif
+                 if(ssc<=4096 && dsc<=4096 && ssc*dsc<=4096) {
+                     uint64_t s_cur=0;
+                     for(size_t si=0;si<ssc && resolved->complete;++si) {
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -96,6 +96,10 @@
+     uint32_t count;
+     uint64_t seq;
+     NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestFlexAccesses];
++    // Kernel-only proof from a mapped display lease. No new wire flags.
++    uint64_t nx_slot_pa;
++    uint64_t nx_companion_pa;
++    uint32_t nx_companion_write;
+ };
+ static_assert(__is_trivially_copyable(NativeAdrenoSubmitManifest), "manifest snapshot trivially copyable");
+ /* OPT-E1: physical page identity of a GPU-written mapping captured at submit time. */
+@@ -140,6 +144,10 @@
+     uint32_t mode_=UINT32_MAX;
+     uint32_t mode() const;
+     void sync();
++#if defined(NX769J_GPU_PRIVATE_BO)
++    bool nxPrivateMapping(const Mapping &) const;
++    bool nxSkipPrivateSubmit(const Mapping &) const;
++#endif
+     void enlist(Mapping *);
+     void delist(Mapping *);
+     Mapping *mappings_=nullptr;
+@@ -220,6 +228,7 @@
+     IOReturn map(NativeAdrenoMemory *,unsigned upper,uint64_t iova,
+         unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle);
+     IOReturn unmap(uint64_t handle);
++    IOReturn unmapTimed(uint64_t handle,const NativeAdrenoMemory *expected,NativeAdrenoFreePhases *);
+     IOReturn holdJob(uint64_t handle);
+     /* TLBIALL for the context bank plus TLBSYNC: drops every cached translation of the bank whatever its ASID. Unmap already
+      * synchronizes by ASID; this is the stronger form the submit path uses before each submission (int-070: on sheng the CP read
+@@ -238,6 +247,10 @@
+     /* After a submission completed: cleans and invalidates the CPU caches over every GPU-writable imported BO, so the owner's mapping
+      * (an IOSurface) reads what the GPU wrote, not a line prefetched while the GPU ran. Jobs name only their IBs, so every such BO
+      * is covered. int-071: an imported render target read back 672 of 4096 texels stale. */
++    IOReturn nxAcquireCachedSystem();
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    IOReturn nxAcquireCachedSystem(bool scoped);
++#endif
+     IOReturn acquireImported(const uint64_t *retiring_vm_next=nullptr,size_t retiring_count=0);
+     bool maintainScopedEnabled() const;
+     /* OPT-A1: manifest-scoped cache maintenance (falls back to full publishMapped/acquireImported

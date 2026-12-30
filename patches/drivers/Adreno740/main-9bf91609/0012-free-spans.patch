@@ -1,0 +1,237 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -15,4 +15,26 @@
+     uint64_t made=0,wired=0;NativeAdrenoPoolGrant *grant=nullptr;IOMemoryDescriptor *imported=nullptr;
+     bool held() const {return descriptor || grant || imported;}};
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++// One BoFree invocation owns this object on its stack. Allocation offers
++// never see its descriptor or either span allocation.
++class NativeAdrenoDeferredFree final {
++    friend class NativeAdrenoMemory;
++    NativeAdrenoSystemPages pages_{};
++    NativeAdrenoPhysicalSpan *logical_=nullptr,*backing_=nullptr;
++    size_t capacity_=0;
++    bool draining_=false;
++public:
++    NativeAdrenoDeferredFree()=default;
++    NativeAdrenoDeferredFree(const NativeAdrenoDeferredFree &)=delete;
++    NativeAdrenoDeferredFree &operator=(const NativeAdrenoDeferredFree &)=delete;
++    ~NativeAdrenoDeferredFree() {discard();}
++    void discard();
++    bool held() const {return pages_.held() || logical_ || backing_;}
++    const NativeAdrenoSystemPages &pages() const {return pages_;}
++    size_t metadataBytes() const {
++        return (size_t(logical_!=nullptr)+size_t(backing_!=nullptr))*capacity_*sizeof(NativeAdrenoPhysicalSpan);
++    }
++};
++#endif
+ /* Imported task memory prepared outside the driver's lock (NativeAdrenoMemory::prepareImport): wired descriptor plus its coalesced
+  * physical spans and pmap cacheability query. Adopted by importTask() under g.lock or freed by discardImport() outside it. */
+@@ -113,4 +135,8 @@
+     bool import_noted_=false;   /* an import counted in native_adreno_import_memory until release() */
+     bool synchronized_=false;   /* declareSynchronized(): its writers keep the device's view current themselves */
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    IOReturn releaseWithSpans(NativeAdrenoDeferredFree *);
++    IOReturn releaseSystemInto(NativeAdrenoSystemPages *,NativeAdrenoDeferredFree *);
++#endif
+     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
+     IOReturn takeRuns(const NativeAdrenoPoolGrant *,size_t bytes,uint64_t limit);
+@@ -224,4 +250,7 @@
+      * an out that holds pages, is released here. A quarantined BO is refused before either: its pool pages stay out of the pool. */
+     IOReturn releaseSystemInto(struct NativeAdrenoSystemPages *out);
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    IOReturn releaseDeferred(NativeAdrenoDeferredFree &);
++#endif
+     IOReturn holdForDevice();
+     IOReturn retireAfterQuiescence();
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -682,5 +682,26 @@
+ extern "C" {volatile uint32_t native_adreno_free_user_mapped[2];}
+ extern "C" unsigned int native_pmap_user_mappings(ppnum_t,void **,uint64_t *,char *) __attribute__((weak_import));
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++void NativeAdrenoDeferredFree::discard()
++{
++    if(draining_ || !held())return;
++    // Drop the only published references before entering either allocator.
++    draining_=true;
++    NativeAdrenoSystemPages local=pages_;
++    auto *logical=logical_,*backing=backing_;
++    const size_t capacity=capacity_;
++    pages_=NativeAdrenoSystemPages{};
++    logical_=backing_=nullptr;
++    capacity_=0;
++    if(logical)IODeleteData(logical,NativeAdrenoPhysicalSpan,capacity);
++    if(backing)IODeleteData(backing,NativeAdrenoPhysicalSpan,capacity);
++    NativeAdrenoMemory::discardSystem(&local);
++    draining_=false;
++}
++IOReturn NativeAdrenoMemory::release() {return releaseWithSpans(nullptr);}
++IOReturn NativeAdrenoMemory::releaseWithSpans(NativeAdrenoDeferredFree *deferred)
++#else
+ IOReturn NativeAdrenoMemory::release()
++#endif
+ {
+     native_adreno_trace_stage=30;
+@@ -751,4 +772,16 @@
+     }
+     if(borrowed_) {borrowed_=false;prepared_=false;}
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    // The last fallible operation and all page accounting are complete.
++    // Transfer both arrays as a unit. Only the allocator runs without g.lock.
++    if(deferred && spans_ && span_count_ && span_count_<=span_capacity_ &&
++       ((deferred->pages_.descriptor && backing_spans_ && backing_span_count_ &&
++         backing_span_count_<=span_capacity_) || (deferred->pages_.imported && !backing_spans_))) {
++        deferred->logical_=spans_;
++        deferred->backing_=backing_spans_;
++        deferred->capacity_=span_capacity_;
++        spans_=backing_spans_=nullptr;
++    }
++#endif
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+     if(backing_spans_)IODeleteData(backing_spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+@@ -763,5 +796,16 @@
+     return kIOReturnSuccess;
+ }
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++IOReturn NativeAdrenoMemory::releaseDeferred(NativeAdrenoDeferredFree &out)
++{
++    if(out.draining_ || out.held())return release();
++    return releaseSystemInto(&out.pages_,&out);
++}
+ IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)
++{return releaseSystemInto(out,nullptr);}
++IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out,NativeAdrenoDeferredFree *deferred)
++#else
++IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)
++#endif
+ {
+     if(!out || out->held() || !prepared_ || device_references_ || quarantined_)return release();
+@@ -772,4 +816,7 @@
+         out->imported=imported_;out->bytes=bytes_;
+         imported_=nullptr;prepared_=false;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        if(deferred)return releaseWithSpans(deferred);
++#endif
+         return release();
+     }
+@@ -779,4 +826,7 @@
+     out->descriptor=descriptor_;out->grant=grant_;out->bytes=bytes_;out->backing_bytes=backing_bytes_;out->write_combined=write_combined_;out->cleaned=false;
+     descriptor_=nullptr;grant_=nullptr;prepared_=false;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    if(deferred && out->descriptor && !out->grant)return releaseWithSpans(deferred);
++#endif
+     return release();
+ }
+--- a/NativeAdrenoUserClient.h
++++ b/NativeAdrenoUserClient.h
+@@ -88,4 +88,7 @@
+     bool open_=false;
+     NativeAdrenoSystemPages *offered_pages_=nullptr,*freed_pages_=nullptr;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    NativeAdrenoDeferredFree *nx_freed_=nullptr;
++#endif
+     Entry *find(uint64_t);
+     Entry *free();
+@@ -136,5 +139,10 @@
+     /* Where the next freeBo under the lock leaves a system BO's pages (NativeAdrenoMemory::releaseSystemInto), for the caller to unwire
+      * and free once the lock is let go (null: freed under it). */
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++    void collectDeferredFree(NativeAdrenoDeferredFree &out) {freed_pages_=nullptr;nx_freed_=&out;}
++    void collectFreedPages(NativeAdrenoSystemPages *pages) {nx_freed_=nullptr;freed_pages_=pages;}
++#else
+     void collectFreedPages(NativeAdrenoSystemPages *pages) {freed_pages_=pages;}
++#endif
+     /* What prepareSystem needs before the lock: whether this client's BOs are write-combined, and its largest BO. */
+     static bool ownedCoherent();
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -543,5 +543,9 @@
+     }
+     const size_t bytes=entry->memory.bytes();
+-    const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
++    const IOReturn release=
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        nx_freed_?entry->memory.releaseDeferred(*nx_freed_):
++#endif
++        freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
+     if(release) {noteFreeRefused(entry->imported,entry->handle,release);return release;}
+     if(!entry->imported) {
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -209,5 +209,9 @@
+ extern "C" {NativeAdrenoCallRec *native_adreno_call_ring;volatile uint32_t native_adreno_call_count;int proc_selfpid(void);}
+ /* A call's lock clock: [0] waited for the lock, [1] held it (mach units), [2] when it was last taken. */
++#if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
++enum {LockWaited,LockHeld,LockSince,LockRetire,LockReleased,LockFreeBytes,LockFreeSource,LockFreeMeta,LockClockWords};
++#else
+ enum {LockWaited,LockHeld,LockSince,LockRetire,LockClockWords};
++#endif
+ static void lockTimed(uint64_t *clock);
+ static void unlockTimed(uint64_t *clock);
+@@ -1020,4 +1024,7 @@
+     IOLockUnlock(g.lock);
+     if(clock)clock[LockHeld]+=now-clock[LockSince];
++#if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
++    if(clock)clock[LockReleased]=now;
++#endif
+     nx769j_display_progress(0);
+ }
+@@ -1385,5 +1392,12 @@
+         }
+         /* i e38a0b1eb: a BoFree held the lock up to 38 ms, unwiring and freeing a large BO's pages; they now go after the lock. */
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        NativeAdrenoDeferredFree deferred;
++        const NativeAdrenoSystemPages &freed=deferred.pages();
++        auto collect=[&]() {connection->core_->collectDeferredFree(deferred);};
++#else
+         NativeAdrenoSystemPages freed{};
++        auto collect=[&]() {connection->core_->collectFreedPages(&freed);};
++#endif
+         const bool freeing=method==NativeAdrenoMethodBoFree;
+         lockTimed(lockWait);
+@@ -1392,5 +1406,5 @@
+         /* Offered for every BoAlloc, held or not: allocateSystem then knows it runs under the lock and leaves the pool alone. */
+         if(connection->live_)connection->core_->offerSystemPages(alloc?&pages:nullptr);
+-        if(connection->live_ && freeing)connection->core_->collectFreedPages(&freed);
++        if(connection->live_ && freeing)collect();
+         ScanoutTimeoutLog timeoutLog{};
+         const bool is_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodSubmitManifestFlex);
+@@ -1405,10 +1419,14 @@
+                 if(freeing)connection->core_->collectFreedPages(nullptr);
+                 // The wait drops and reacquires g.lock. Keep this span inside
+-                // the existing GM interval and split it out for Method 21.
++                // the existing GM interval and split it out for the worker.
++#if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
++                const bool timed=lockWait && (freeing || method==NativeAdrenoMethodSubmitManifestFlex);
++#else
+                 const bool timed=lockWait && method==NativeAdrenoMethodSubmitManifestFlex;
++#endif
+                 const uint64_t before=timed?mach_absolute_time():0;
+                 waitRetireIdleLocked();
+                 if(timed)lockWait[LockRetire]+=mach_absolute_time()-before;
+-                if(freeing && connection->live_)connection->core_->collectFreedPages(&freed);
++                if(freeing && connection->live_)collect();
+                 return true;
+             });
+@@ -1446,5 +1464,19 @@
+         const bool taken=offered && !pages.held();
+         NativeAdrenoMemory::discardSystem(&pages);
+-        if(freed.held()) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}
++#if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
++        if(freeing && lockWait && freed.held()) {
++            lockWait[LockFreeBytes]=freed.bytes;
++            lockWait[LockFreeSource]=freed.descriptor?1:freed.imported?2:3;
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++            lockWait[LockFreeMeta]=deferred.metadataBytes();
++#endif
++        }
++#endif
++        if(freed.held())__atomic_fetch_add(&native_adreno_freed_outside,1u,__ATOMIC_RELAXED);
++#if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++        deferred.discard();
++#else
++        if(freed.held())NativeAdrenoMemory::discardSystem(&freed);
++#endif
+         if(alloc && request.bytes>=(UINT64_C(256)<<10))
+             if(void (*hook)(const NativeAdrenoBoTrace *)=native_adreno_bo_hook) {

@@ -1,5 +1,6 @@
 """Check the packed kernel and read back the five pinned wireless files."""
 import hashlib
+import os
 import runpy
 from pathlib import Path
 import struct
@@ -45,11 +46,24 @@ class WifiPayloadTests(unittest.TestCase):
             self.assertIn('/private/var/ngpu/' + wifi.PREFIX + name, header)
             self.assertIn(','.join(f'0x{x:02x}' for x in bytes.fromhex(wifi.PINS[name])), header)
 
+    @staticmethod
+    def private_inputs():
+        addon_candidates = [Path(os.environ['NX769J_GPU_ADDON'])] if 'NX769J_GPU_ADDON' in os.environ else []
+        addon_candidates += [HERE.parent / 'out/r25/signed/gpuaddon',
+                             Path('D:/Unixnu-build/out/r38-final/gpu/gpuaddon'),
+                             Path('/mnt/d/Unixnu-build/out/r38-final/gpu/gpuaddon')]
+        base = next((path for path in addon_candidates if path.is_file() and
+                     hashlib.sha256(path.read_bytes()).hexdigest() == wifi.BASE), addon_candidates[0])
+        roots = [HERE.parent / 'out/r29-wifi/release',
+                 Path('D:/Unixnu-build/out/r29-wifi/release'),
+                 Path('/mnt/d/Unixnu-build/out/r29-wifi/release')]
+        root = next((path / wifi.PREFIX for path in roots if (path / wifi.PREFIX).is_dir()), roots[0] / wifi.PREFIX)
+        if not base.is_file() or hashlib.sha256(base.read_bytes()).hexdigest() != wifi.BASE or not root.is_dir():
+            raise unittest.SkipTest('Matching signed addon and WCN7850 staging directory required')
+        return base, root
+
     def test_release(self):
-        base = HERE.parent / 'out/r25/signed/gpuaddon'
-        root = HERE.parent / 'out/r29-wifi/release' / wifi.PREFIX
-        if not base.is_file() or not root.is_dir():
-            self.skipTest('Private addon and WCN7850 staging directory required')
+        base, root = self.private_inputs()
         original = base.read_bytes()
         data = wifi.with_firmware(original, root)
         self.assertEqual(data[24:len(original)], original[24:])
@@ -66,10 +80,7 @@ class WifiPayloadTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(base.read_bytes()).hexdigest(), wifi.BASE)
 
     def test_extension_kit_poster_policy(self):
-        base = HERE.parent / 'out/r25/signed/gpuaddon'
-        root = HERE.parent / 'out/r29-wifi/release' / wifi.PREFIX
-        if not base.is_file() or not root.is_dir():
-            self.skipTest('Private addon and WCN7850 staging directory required')
+        base, root = self.private_inputs()
         original = base.read_bytes()
         changed = wifi.poster_clients(original)
         tools = runpy.run_path(str(HERE / 'nx769j-metal-addon-manifest.py'))

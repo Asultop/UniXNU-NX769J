@@ -1,0 +1,112 @@
+Keep the Resident root projection and file-class policy scoped to verified
+mounts. The board projects the root at the user boundary. Child IDs and
+REALDEV requests still identify the underlying volume. Only the live
+OwnerData mount supplies the effective unencrypted file class.
+
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -241,12 +241,16 @@
+ static inline mount_t
+ native_root_union_covered(mount_t mp)
+ {
++#if !defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO
+ 	if (mp != NULL && (mp->mnt_flag & MNT_UNION) &&
+ 	    mp->mnt_vnodecovered != NULLVP && (mp->mnt_vnodecovered->v_flag & VROOT) &&
+ 	    mp->mnt_vnodecovered->v_mount != NULL &&
+ 	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
+ 		return mp->mnt_vnodecovered->v_mount;
+ 	}
++#else
++	(void)mp;
++#endif
+ 	return NULL;
+ }
+ #endif /* !XNU_TARGET_OS_OSX */
+@@ -4954,12 +4958,14 @@
+ 	 */
+ 	if (va.va_active != 0LL) {
+ 		error = vnode_setattr(vp, &va, ctx);
++#if !defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO
+ 		if ((error == EINVAL || error == ENOTSUP) &&
+ 		    VATTR_IS_ACTIVE(&va, va_dataprotect_class) &&
+ 		    vp->v_mount != NULL && !(vfs_flags(vp->v_mount) & MNT_CPROTECT)) {
+ 			VATTR_CLEAR_ACTIVE(&va, va_dataprotect_class);
+ 			error = (va.va_active != 0LL) ? vnode_setattr(vp, &va, ctx) : 0;
+ 		}
++#endif
+ 		if (error != 0) {
+ 			VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: filesystem returned %d", error);
+ 			goto out_unbusy;
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -263,11 +263,13 @@
+ 		}
+ 	}
+
++#if !defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO
+ 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
+ 	    dvp != NULLVP && dvp->v_mount != NULL &&
+ 	    !(vfs_flags(dvp->v_mount) & MNT_CPROTECT)) {
+ 		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
+ 	}
++#endif
+ 	error = vn_create(dvp, &ndp->ni_vp, ndp, vap, VN_CREATE_DOOPEN, fmode, &status, ctx);
+ 	if (error != 0) {
+ 		if (batched) {
+@@ -1597,7 +1599,7 @@
+ 		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && (!defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO)
+ 	if (vp->v_mount != NULL && (vp->v_mount->mnt_flag & MNT_UNION) &&
+ 	    vp->v_mount->mnt_vnodecovered != NULLVP && (vp->v_mount->mnt_vnodecovered->v_flag & VROOT) &&
+ 	    vp->v_mount->mnt_vnodecovered->v_mount != NULL &&
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4292,7 +4292,7 @@
+ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, vnode_t *vpp)
+ {
+ 	int error = 0;
+-#if CONFIG_UNION_MOUNTS && !XNU_TARGET_OS_OSX
++#if CONFIG_UNION_MOUNTS && !XNU_TARGET_OS_OSX && (!defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO)
+ 	bool tried_root_union = false;
+ #endif
+ 	vnode_t vp = NULLVP;
+@@ -4343,7 +4343,7 @@
+ 		if (vfs_busy(mp, LK_NOWAIT) == 0) {
+ 			goto unionget;
+ 		}
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && (!defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO)
+ 	} else if (error == ENOENT && !tried_root_union && (mp->mnt_flag & MNT_ROOTFS) &&
+ 	    rootvnode != NULLVP && rootvnode->v_mount != NULL && rootvnode->v_mount != mp &&
+ 	    (rootvnode->v_mount->mnt_flag & MNT_UNION) &&
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -4523,10 +4523,12 @@
+ 		if (!error && VATTR_IS_SUPPORTED(&va, va_dataprotect_class) &&
+ 		    va.va_dataprotect_class != 0) {
+ 			*retval = va.va_dataprotect_class;
++#if !defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO
+ 		} else if ((error == 0 || error == ENOTSUP || error == EINVAL) &&
+ 		    vp->v_mount != NULL && !(vfs_flags(vp->v_mount) & MNT_CPROTECT)) {
+ 			error = 0;
+ 			*retval = 4; /* PROTECTION_CLASS_D */
++#endif
+ 		} else if (!error) {
+ 			if (VATTR_IS_SUPPORTED(&va, va_dataprotect_class)) {
+ 				*retval = va.va_dataprotect_class;
+@@ -4580,10 +4582,12 @@
+ 		VATTR_SET(&va, va_dataprotect_class, tmp);
+
+ 		error = VNOP_SETATTR(vp, &va, ctx);
++#if !defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO
+ 		if ((error == EINVAL || error == ENOTSUP) &&
+ 		    vp->v_mount != NULL && !(vfs_flags(vp->v_mount) & MNT_CPROTECT)) {
+ 			error = 0;
+ 		}
++#endif
+
+ 		vnode_put(vp);
+ 		break;

@@ -19,11 +19,12 @@ enum class AdspRailResult : unsigned {
 // for hardware reads. owned() must attest the same continuous reservation.
 // read/write are ordered 32-bit MMIO at byte offsets from AppsRsc::Base.
 // delay takes microseconds. Keep this adapter and bus alive while held().
-template<class Bus>
+template<class Bus, unsigned ActiveSlot = 1>
 class AdspRails {
     using Result = AdspRailResult;
 public:
-    static constexpr unsigned Slot = 1, PollUs = 10, MaxPolls = 10000;
+    static_assert(ActiveSlot <= 1, "Only the board control and proxy slots are defined");
+    static constexpr unsigned Slot = ActiveSlot, PollUs = 10, MaxPolls = 10000;
     constexpr explicit AdspRails(Bus &b) : bus(b) {}
     AdspRails(const AdspRails &) = delete;
     AdspRails &operator=(const AdspRails &) = delete;
@@ -126,9 +127,28 @@ public:
             if (rc != Result::Ok) return abortAttempt(rc);
             out.raw[i] = response;
             ++out.completed;
-            if (response == expected[i]) out.matches |= 1u << i;
+            // R310 measured this exact response form on TCS0 for L14B.
+            // Preserve the wire value. No generic mask covers ARC or BCM.
+            const uint32_t wire = (Slot == 0 ? 0x80000000u : 0u) | expected[i];
+            if (response == wire) out.matches |= 1u << i;
         }
         return release(out.matches == 7 ? Result::Ok : Result::VerifyFailed);
+    }
+
+    // One LPASS-only active command. The scoped transport checks its own
+    // live grant, command order, physical slot and exact rollback word.
+    // This never enters the ARC journal or borrows the read-only slot.
+    Result lpassCommand(bool enable) {
+        static_assert(Slot == 1, "LP0 uses TCS1");
+        if (running || reserved) return Result::Busy;
+        Guard guard(running);
+        AdspVotes unused{};
+        if (!bus.acquire(unused)) return Result::Busy;
+        reserved = true;
+        if (!owner()) return Result::Lost;
+        if (!bus.lpassAllowed(enable)) return release(Result::Invalid);
+        const Result rc = issue({Op::Lpass, 0x50050, enable ? 0x60004001u : 0x40000000u});
+        return rc == Result::Ok ? release(rc) : abortAttempt(rc);
     }
 
     // Host replay only. RAM51 could not confirm the live ARC request.
@@ -160,6 +180,7 @@ public:
     }
 
     Result activate(const Resource &cx, const Resource &mx, const Resource &xo, AdspVotes *baseline = nullptr) {
+        if (Slot == 0) return Result::Invalid;
         if (running || reserved) return Result::Busy;
         Guard guard(running);
         ProxyPlan plan{};
@@ -199,20 +220,21 @@ private:
                               Data = Base + 0x3c, CommandStatus = Base + 0x40, Response = Base + 0x44;
     static constexpr uint32_t Mode = 1u << 16, Trigger = 1u << 24, ReadRequest = 0x108,
                               WriteRequest = 0x10108, IssuedComplete = (1u << 8) | (1u << 16);
-    static_assert(Response == 0xfe4 && Response + 4 <= AppsRsc::Size, "DRV2 v3 TCS1 CMD0 response");
+    static_assert(Response == (Slot ? 0xfe4 : 0xd44) && Response + 4 <= AppsRsc::Size,
+                  "DRV2 v3 CMD0 response");
     struct Guard {
         bool &flag;
         explicit Guard(bool &f) : flag(f) { flag = true; }
         ~Guard() { flag = false; }
     };
-    enum class Op { Read, TouchRead, Raise, Restore };
+    enum class Op { Read, TouchRead, Raise, Restore, Lpass };
     struct Command {
         Op op;
         uint32_t address, data;
         bool reading() const { return op == Op::Read || op == Op::TouchRead; }
         // Isolate the per-slot wait mask from the MSGID response request.
         // Keep the IRQ, idle and CMD_STATUS checks on every transfer.
-        uint32_t waitMask() const { return op == Op::TouchRead ? 0u : 1u; }
+        uint32_t waitMask() const { return Slot == 0 || op == Op::TouchRead ? 0u : 1u; }
         uint32_t message() const { return reading() ? ReadRequest : WriteRequest; }
     };
     struct Vote { uint32_t address, prior, target; };
@@ -300,6 +322,12 @@ private:
                (current.reading() || read(Data) == current.data);
     }
     Result issue(Command command) {
+        // The control adapter must approve each address before setup and
+        // revalidate the programmed register before triggering a read.
+        if constexpr (Slot == 0) {
+            if (!command.reading() || command.data || !bus.permitted(command.address))
+                return Result::Invalid;
+        }
         if (!owner()) return Result::Lost;
         if (read(0) != DrvId || !available()) return owner() ? Result::Busy : Result::Lost;
         saved = {read(Control), read(Wait), read(Message), read(Address),

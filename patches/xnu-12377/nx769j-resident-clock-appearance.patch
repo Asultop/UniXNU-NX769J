@@ -1,0 +1,78 @@
+Select the 24A446 native non-glass time label for the requested SpringBoard launch.
+Use nx769j-plain-clock=1 for the experiment. The default leaves argv untouched.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7058,6 +7058,61 @@
+ 	return true;
+ }
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
++/* 24A446 CoverSheet reads this argument-domain key when selecting its
++ * clock material. The system still formats the time and owns the label.
++ * No changes to the user's defaults or to the other glass controls. */
++static void
++nx769j_clock_appearance(struct image_params *imgp, int pointer_size)
++{
++	static const char key[] = "-SBDisallowGlassTime";
++	static const char args[] = "-SBDisallowGlassTime\0YES";
++	static const char path[] = EXECUTABLE_KEY "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
++	unsigned enabled = 0;
++	if (pointer_size != 8 || (imgp->ip_flags & IMGPF_INTERPRET) ||
++	    !imgp->ip_strings || strcmp(imgp->ip_strings, path) ||
++	    !imgp->ip_ndp || !imgp->ip_ndp->ni_cnd.cn_nameptr ||
++	    imgp->ip_ndp->ni_cnd.cn_namelen != sizeof("SpringBoard") - 1 ||
++	    memcmp(imgp->ip_ndp->ni_cnd.cn_nameptr, "SpringBoard", sizeof("SpringBoard") - 1) ||
++	    !PE_parse_boot_argn("nx769j-plain-clock", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++
++	/* Work on the already copied strings after charging both terminators.
++	 * Respect explicit launch options, including NO, and never turn a
++	 * runnable process into an E2BIG failure for this experiment. */
++	const int bytes = (int)sizeof(args);
++	if (imgp->ip_argc < 1 || imgp->ip_argc > NCARGS / pointer_size - 2 ||
++	    imgp->ip_strspace < bytes + pointer_size - 1 ||
++	    imgp->ip_argspace < bytes + 3 * pointer_size - 1 ||
++	    !imgp->ip_startargv || !imgp->ip_endargv || !imgp->ip_strendp ||
++	    imgp->ip_startargv >= imgp->ip_endargv || imgp->ip_endargv > imgp->ip_strendp) {
++		return;
++	}
++	const char *arg = imgp->ip_startargv;
++	for (int i = 0; i < imgp->ip_argc; ++i) {
++		const size_t available = (size_t)(imgp->ip_endargv - arg);
++		const size_t length = strnlen(arg, available);
++		if (length == available || !strcmp(arg, "--") ||
++		    !strncmp(arg, key, sizeof(key) - 1) ||
++		    (arg[0] == '-' && !strncmp(arg + 1, key, sizeof(key) - 1))) {
++			return;
++		}
++		arg += length + 1;
++	}
++	if (arg != imgp->ip_endargv) return;
++
++	memmove(imgp->ip_endargv + bytes, imgp->ip_endargv, (size_t)(imgp->ip_strendp - imgp->ip_endargv));
++	memcpy(imgp->ip_endargv, args, sizeof(args));
++	imgp->ip_endargv += bytes;
++	imgp->ip_strendp += bytes;
++	imgp->ip_strspace -= bytes;
++	imgp->ip_argspace -= bytes + 2 * pointer_size;
++	imgp->ip_argc += 2;
++	printf("NX769J CLOCK SpringBoard plain=1 argc=%d\n", imgp->ip_argc);
++}
++#endif
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -7300,6 +7355,10 @@
+ 	}
+ 	imgp->ip_argspace -= new_ptr_size;
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
++	nx769j_clock_appearance(imgp, new_ptr_size);
++#endif
++
+ 	/* Align the tail of the combined argv+envv area */
+ 	while (imgp->ip_strspace % new_ptr_size != 0) {
+ 		if (imgp->ip_argspace < 1) {

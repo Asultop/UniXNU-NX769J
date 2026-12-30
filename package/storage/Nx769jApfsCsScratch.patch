@@ -1,0 +1,85 @@
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -679,6 +679,10 @@
+ 	bool complete;
+ } nx_cs_read;
+
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++#include "Nx769jCsScratch.inc"
++#endif
++
+ int nx769j_apfs_cs_read(vnode_t, uint64_t, uint8_t *, int *);
+ int
+ nx769j_apfs_cs_read(vnode_t vp, uint64_t offset, uint8_t *dst, int *resid)
+@@ -803,15 +807,24 @@
+ 			    want == 1024u * 1024u && proc_selfpid() == 1;
+
+ 			uint8_t *target = buf;
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++			uint64_t generation = 0;
++#endif
+ #if defined(NX769J_CS_DIRECT_READ) && NX769J_CS_DIRECT_READ
+ 			if (boot_pair && ap->a_ioflag == IO_NOCACHE) {
+ 				uint8_t *dst = nx_cs_take_buffer(vp, uio, &ino);
+ 				if (dst) target = dst;
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++				if (target != buf && !APFS_VP(vp)->an_cf.compressed) generation = nx_cs_arm(target, buf);
++#endif
+ 			}
+ #endif
+ 			error = apfs_read_file_io(&am->am_vol, &ino, &APFS_VP(vp)->an_cf,
+ 			    (uint64_t)uio_offset(uio), target, want, &got, boot_pair);
+ 			apfs_unlock(am);
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++			if (target != buf && !nx_cs_close(generation, target, buf) && !error) error = EIO;
++#endif
+ 			if (error || got == 0) {
+ 				break;
+ 			}
+--- a/apfs_lib.c
++++ b/apfs_lib.c
+@@ -4146,7 +4146,16 @@
+ #define NX_BOOT_MAX_ITEMS 2u
+ #endif
+
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++extern uint64_t nx769j_cs_workspace(uint8_t *, uint64_t, uint8_t **);
++extern bool nx769j_cs_enter(uint64_t, unsigned, uint8_t *, uint8_t *, uint64_t);
++extern bool nx769j_cs_leave(uint64_t, unsigned, uint8_t *, uint8_t *, uint64_t);
++#endif
+ struct nx_boot_read {
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++	uint64_t generation;
++	uint8_t *workspace;
++#endif
+ 	struct apfs_nx *nx;
+ 	uint8_t *dst;
+ 	uint64_t addr;
+@@ -4167,8 +4176,17 @@
+ 	size_t slice = NX_BOOT_ROUND / job->items;
+ 	size_t pos = item * slice;
+
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++	uint64_t offset = job->addr * 4096 + pos;
++	bool entered = job->generation && job->workspace && job->items == 4 &&
++	    nx769j_cs_enter(job->generation, item, job->dst + pos, job->workspace + pos, offset);
++#endif
+ 	job->item[item].error = dev_read_data(job->nx, job->addr + pos / 4096,
+ 	    job->dst + pos, slice, &job->item[item].calls, &job->item[item].bytes);
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++	if (entered && !nx769j_cs_leave(job->generation, item, job->dst + pos,
++	    job->workspace + pos, offset) && !job->item[item].error) job->item[item].error = EIO;
++#endif
+ 	/* Finish every item. The owner selects the lowest failed file offset. */
+ 	return 0;
+ }
+@@ -4188,6 +4206,9 @@
+ 	struct nx_boot_read job = { .nx = nx, .dst = dst, .addr = addr, .items = 2 };
+ #if NX_BOOT_MAX_ITEMS == 4
+ 	job.items = nx_boot_read_width(nx);
++#if defined(NX769J_CS_SCRATCH) && NX769J_CS_SCRATCH
++	if (job.items == 4) job.generation = nx769j_cs_workspace(dst, addr * 4096, &job.workspace);
++#endif
+ #endif
+ 	for (uint32_t i = 0; i < job.items; ++i) {
+ 		job.item[i].error = EIO;

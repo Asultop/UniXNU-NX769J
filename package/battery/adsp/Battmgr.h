@@ -56,6 +56,14 @@ public:
         bool has(Field field) const { return field < Fields && (valid & (1u << field)); }
     };
 
+    // Two distinct charge-counter GET replies in the same channel.
+    // Keep the measured sign and uAh resolution. USB input current and
+    // rounded capacity are not substitutes for the pack counter.
+    struct ChargeInterval {
+        uint64_t fromMs, toMs;
+        int32_t fromUa, toUa, deltaUah;
+    };
+
     struct Sample {
         uint64_t sampledMs;
         uint32_t valid;
@@ -156,11 +164,14 @@ public:
         state_ = State::Offline;
         sample_ = {};
         pending_ = {};
+        previous_ = current_ = {};
     }
 
     bool begin(uint64_t generation) {
         if (generation != generation_ || state_ != State::Idle) return false;
         pending_ = {};
+        changed_ = false;
+        counterMs_ = 0;
         cursor_ = 0;
         state_ = State::Ready;
         return true;
@@ -188,8 +199,14 @@ public:
             return Result::Ignored;
         const uint32_t type = get(data + 4), opcode = get(data + 8), id = get(data + 12);
         // Houji change hints never consume a GET.
-        if (size == 16 && type == 2 && opcode == 7 && (id == 0x30 || id == 0x32 || id == 0x80))
-            return observe(generation, nowMs) ? Result::Notification : Result::Ignored;
+        if (size == 16 && type == 2 && opcode == 7 && (id == 0x30 || id == 0x32 || id == 0x80)) {
+            if (!observe(generation, nowMs)) return Result::Ignored;
+            // An unclassified supply change can straddle pack and USB
+            // reads. Preserve the normal GET, but break interval continuity.
+            previous_ = current_ = {};
+            if (state_ != State::Idle) changed_ = true;
+            return Result::Notification;
+        }
         if (size != 24 || type != 1 || state_ != State::Waiting) return Result::Ignored;
         const auto &p = properties[cursor_];
         if (opcode != p.opcode || id != p.id || !observe(generation, nowMs)) return Result::Ignored;
@@ -201,6 +218,7 @@ public:
         const uint32_t bit = 1u << cursor_;
         if (!get(data + 20) && v >= p.minimum && v <= p.maximum) {
             if (cursor_ == Capacity) pending_.sampledMs = nowMs;
+            if (cursor_ == Charge) counterMs_ = nowMs;
             pending_.value[cursor_] = v;
             pending_.valid |= bit;
         } else if (bit & Required) {
@@ -219,9 +237,7 @@ public:
     Result finishOptional(uint64_t generation, uint64_t nowMs) {
         if (state_ != State::Ready || cursor_ <= Charge || !observe(generation, nowMs))
             return Result::Ignored;
-        sample_ = pending_;
-        state_ = State::Idle;
-        return Result::Done;
+        return complete();
     }
 
     // Borrow until the next call. Only the first required reply dates a sample.
@@ -230,6 +246,19 @@ public:
             nowMs - sample_.sampledMs > FreshMs || (expired() && (Required & (1u << cursor_))))
             return nullptr;
         return &sample_;
+    }
+
+    // A stale, repeated or contradictory pair supplies no direction.
+    // This is separate from the firmware's instantaneous charging status.
+    bool chargeInterval(uint64_t generation, uint64_t nowMs, ChargeInterval &out) {
+        out = {};
+        if (state_ != State::Idle || !fresh(generation, nowMs) || !previous_.ua || !current_.ua ||
+            previous_.at >= current_.at || nowMs - previous_.start > FreshMs) return false;
+        const int32_t delta = current_.uah - previous_.uah;
+        if (!((delta > 0 && previous_.ua > 0 && current_.ua > 0) ||
+              (delta < 0 && previous_.ua < 0 && current_.ua < 0))) return false;
+        out = {previous_.at, current_.at, previous_.ua, current_.ua, delta};
+        return true;
     }
 
 private:
@@ -308,16 +337,30 @@ private:
         do {
             ++cursor_;
         } while (cursor_ < Fields && (disabled_ & (1u << cursor_)));
-        if (cursor_ == Fields) {
-            sample_ = pending_;
-            state_ = State::Idle;
-            return Result::Done;
-        }
+        if (cursor_ == Fields) return complete();
         state_ = State::Ready;
         return Result::Next;
     }
 
+    Result complete() {
+        sample_ = pending_;
+        state_ = State::Idle;
+        previous_ = current_;
+        current_ = {};
+        Sample::Charger charger{};
+        if (!changed_ && sample_.charger(clockMs_, charger) && sample_.value[Present]) {
+            const int32_t ua = sample_.value[Current];
+            if (charger.charging || (charger.status == 2 && ua < 0))
+                current_ = {sample_.sampledMs, counterMs_, ua, sample_.value[Charge]};
+        }
+        return Result::Done;
+    }
+
     State state_ = State::Offline;
+    struct Counter { uint64_t start, at; int32_t ua, uah; };
+    Counter previous_{}, current_{};
+    uint64_t counterMs_ = 0;
+    bool changed_ = false;
     unsigned cursor_ = 0;
     uint32_t disabled_ = 0;
     uint64_t generation_ = 0, clockMs_ = 0, sentMs_ = 0;

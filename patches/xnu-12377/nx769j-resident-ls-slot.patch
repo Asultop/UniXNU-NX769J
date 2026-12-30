@@ -1,0 +1,31 @@
+Keep the earlier archive intact during the R281 comparison and migration.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9827,7 +9827,26 @@
+ {
+ 	vfs_context_t ctx = vfs_context_current();
+ 	char saved[80];
++#if defined(NX769J_LS_R281_SLOT)
++#if NX769J_LS_R281_SLOT != 1 || !defined(NX769J_APFS_APP_ALIAS) || NX769J_APFS_APP_ALIAS != 1
++#error "R281 slot selection requires the same-volume alias view"
++#endif
++#if defined(NX769J_HFS_LS_ARCHIVE)
++#if NX769J_HFS_LS_ARCHIVE != 1 || defined(NX769J_HFS_SHADOW) || defined(NX769J_HFS_LS_REBUILD)
++#error "R281 archive and shadow modes are mutually exclusive"
++#endif
++	if (strcmp(name, "com.apple.LaunchServices-33554481-v2.csstore")) return EINVAL;
++#elif !defined(NX769J_HFS_SHADOW) || NX769J_HFS_SHADOW != 1 || \
++    !defined(NX769J_HFS_LS_REBUILD) || NX769J_HFS_LS_REBUILD != 1
++#error "R281 slot selection requires a dedicated alias build"
++#endif
++	/* R280 already preserved an earlier file in the default slot. */
++	int length = !strcmp(name, "com.apple.LaunchServices-33554481-v2.csstore") ?
++	    snprintf(saved, sizeof(saved), ".nx769j-r281-%s", name) :
++	    snprintf(saved, sizeof(saved), ".nx769j-%s", name);
++#else
+ 	int length = snprintf(saved, sizeof(saved), ".nx769j-%s", name);
++#endif
+ 	if (length < 0 || (size_t)length >= sizeof(saved)) return ENAMETOOLONG;
+ 	struct renameatx_np_args request = { .from = scratch + 0xc00, .to = scratch + 0xd00,
+ 	    .flags = RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH };

@@ -3,15 +3,20 @@
 // The keyboard and digitizer have independent report descriptors and work loops.
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOCatalogue.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOLib.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSUnserialize.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <libkern/c++/OSArray.h>
 #include <string.h>
 #include "KeyReport.h"
+#include "../hid/Nx769jHidPersonalities.h"
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
@@ -23,6 +28,9 @@ void nx769j_touch_start(void);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 void nx769j_hid_family_boot(void) __attribute__((weak));
+void nx769j_hid_family_prepare(void) __attribute__((weak));
+void nx769j_hid_family_construct(void) __attribute__((weak));
+void nx769j_hid_family_start(void) __attribute__((weak));
 }
 
 namespace {
@@ -300,6 +308,44 @@ static NativeHidInput *device, *digitizer;
 static nx769j_keys::ConsumerReportQueue keyReports;
 static unsigned keyReportsAccepted, keyReportsRefused;
 
+static unsigned publishHidPersonalities() {
+    // Resident MH_EXECUTE has no IOHIDFamily Info.plist, so IOHIDResource and
+    // the event-driver personalities are published from the rewritten donor
+    // catalogue. NX769J Digitizer matches Goodix usage page 0x0d usage 4.
+    if (!gIOCatalogue) {
+        printf("NX769J HID catalogue absent\n");
+        return 0;
+    }
+    OSObject *parsed = OSUnserializeXML(nx769j_hid_personalities);
+    OSDictionary *dict = OSDynamicCast(OSDictionary, parsed);
+    if (!dict) {
+        printf("NX769J HID personalities parse failed\n");
+        OSSafeReleaseNULL(parsed);
+        return 0;
+    }
+    OSArray *array = OSArray::withCapacity(dict->getCount());
+    OSCollectionIterator *iter = OSCollectionIterator::withCollection(dict);
+    if (!array || !iter) {
+        printf("NX769J HID personalities array failed\n");
+        OSSafeReleaseNULL(iter);
+        OSSafeReleaseNULL(array);
+        parsed->release();
+        return 0;
+    }
+    unsigned count = 0;
+    while (OSObject *next = iter->getNextObject()) {
+        OSSymbol *key = OSDynamicCast(OSSymbol, next);
+        OSDictionary *person = key ? OSDynamicCast(OSDictionary, dict->getObject(key)) : nullptr;
+        if (person && array->setObject(person)) count++;
+    }
+    bool added = count && gIOCatalogue->addDrivers(array, true);
+    printf("NX769J HID personalities=%u added=%u\n", count, added ? 1 : 0);
+    iter->release();
+    array->release();
+    parsed->release();
+    return added ? count : 0;
+}
+
 static NativeHidInput *startInput(IOService *resource, bool touch) {
     auto input = new NativeHidInput;
     if (input && touch) input->setDigitizer();
@@ -316,15 +362,40 @@ static NativeHidInput *startInput(IOService *resource, bool touch) {
 extern "C" void nx769j_hid_start(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("nx769j-hid", &enabled, sizeof(enabled)) || enabled != 1) return;
-    if (nx769j_hid_family_boot) nx769j_hid_family_boot();
-    auto status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+    if (nx769j_hid_family_prepare) {
+        // Family OSMetaClass constructors only stall for registration when
+        // preModLoad is active. The resident image has no IOHIDFamily kext, so
+        // the kernel identifier records those classes with the other board
+        // drivers. Kext starts run after postModLoad so IOHIDResource can match.
+        nx769j_hid_family_prepare();
+        void *familyHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+        if (!familyHandle) {
+            printf("NX769J HID family no metaclass handle\n");
+        } else {
+            if (nx769j_hid_family_construct) nx769j_hid_family_construct();
+            auto familyMeta = OSMetaClass::postModLoad(familyHandle);
+            printf("NX769J HID family meta=0x%x\n", (unsigned)familyMeta);
+        }
+        if (nx769j_hid_family_start) nx769j_hid_family_start();
+    } else if (nx769j_hid_family_boot) {
+        nx769j_hid_family_boot();
+    }
     const OSSymbol *name = OSSymbol::withCString("IOHIDDevice");
-    const auto meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
-    const unsigned size = meta ? meta->getClassSize() : 0;
+    auto meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+    unsigned size = meta ? meta->getClassSize() : 0;
     OSSafeReleaseNULL(name);
     // Resident kernels embed the original family, so a fileset kext load is
     // unnecessary once IOHIDDevice already has the D94AP size.
-    if (status && size == sizeof(IOHIDDevice)) status = KERN_SUCCESS;
+    kern_return_t status = KERN_SUCCESS;
+    if (size != sizeof(IOHIDDevice)) {
+        status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+        name = OSSymbol::withCString("IOHIDDevice");
+        meta = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+        size = meta ? meta->getClassSize() : 0;
+        OSSafeReleaseNULL(name);
+        if (status && size == sizeof(IOHIDDevice)) status = KERN_SUCCESS;
+    }
+    if (!status && size == sizeof(IOHIDDevice)) publishHidPersonalities();
     auto match = !status && size == sizeof(IOHIDDevice) ? IOService::serviceMatching("IOHIDResource") : nullptr;
     auto resource = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
     OSSafeReleaseNULL(match);

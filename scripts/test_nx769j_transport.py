@@ -25,6 +25,18 @@ PEER = {
 
 
 class TransportTests(unittest.TestCase):
+    def test_touch_readback(self):
+        self.run_cpp(str(ROOT / 'package/tests/Nx769jTouchReadback.cpp'))
+
+    def test_resident_q6_session(self):
+        self.run_cpp(str(ROOT / 'package/tests/Nx769jQ6Session.cpp'))
+
+    def test_resident_fan_route(self):
+        self.run_cpp(str(ROOT / 'package/tests/Nx769jFanRoute.cpp'))
+
+    def test_fan_drive(self):
+        self.run_cpp(str(ROOT / 'package/tests/Nx769jFanDrive.cpp'))
+
     def test_smem_arbitration(self):
         self.run_cpp('SmemArbiter.cpp', '-pthread', '-I', str(TESTS / 'host'))
 

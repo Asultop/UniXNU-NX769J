@@ -1,0 +1,41 @@
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -499,6 +499,10 @@
+ 	bool    validate;
+ };
+ 
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1 && !CONFIG_PV_TICKET
++#include "Nx769jPsetHandoff.inc"
++#endif
++
+ /*
+  * On contention, poll for ownership
+  * Returns when the current ticket is observed equal to "mt"
+@@ -513,6 +517,14 @@
+ {
+ 	hw_spin_timeout_t to = hw_spin_compute_timeout(pol);
+ 	hw_spin_state_t   state = { };
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1 && !CONFIG_PV_TICKET
++	/* Use the original timeout. On expiry consult this caller's reserved
++	 * ticket before running the panic handler and publishing timeout state. */
++	if (pol == &lck_ticket_spin_policy && !arg.validate && !hw_spin_in_ppl(to) &&
++	    lck == &pset_for_id(0)->sched_lock.tu) {
++		pol = &nx_pset_handoff_policy;
++	}
++#endif
+ 	uint32_t          pv_spin_count = 0;
+ 	hw_lck_ticket_t   value;
+ 
+@@ -534,6 +546,12 @@
+ 		}
+ 
+ 		if (__improbable(!hw_spin_should_keep_spinning(lck, pol, to, &state))) {
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1 && !CONFIG_PV_TICKET
++			if (pol == &nx_pset_handoff_policy) {
++				value = nx_pset_handoff(lck, arg.mt, to, state);
++				break;
++			}
++#endif
+ #if CONFIG_PV_TICKET
+ 			PVTICKET_STATS_ADD(spin_count, pv_spin_count);
+ #endif /* CONFIG_PV_TICKET */

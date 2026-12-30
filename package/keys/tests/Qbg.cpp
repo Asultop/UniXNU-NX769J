@@ -6,6 +6,7 @@ int main() {
     using namespace nx769j_qbg;
     constexpr unsigned offsets[] = {4, 0x80, 0x82, 0x44, 0xc4, 0xc6, 0x44, 0x80, 0x82, 4};
     uint16_t words[] = {0x050d, 20000, 19900, 0x20, 0xf800, 0x17a, 0x20, 20000, 19900, 0x050d};
+    static_assert(park(Transport) && park(Identity) && !park(Changed) && !park(Ok));
     unsigned accepted = 0;
     for (unsigned i = 0; i < 256; ++i) accepted += allowed(i);
     assert(accepted == 5 && !allowed(0x180));
@@ -38,6 +39,10 @@ int main() {
     }
     fail = 0; alter = 1;
     assert(run() == Identity && count == 1);
-    for (alter = 7; alter <= 10; ++alter)
+    for (alter = 7; alter <= 9; ++alter)
         assert(run() == Changed && count == 10 && !out.ocv[0] && !out.ocv[1] && !out.ibat && !out.ibat2 && !out.mode);
+    alter = 10;
+    assert(run() == Identity && count == 10 && !out.ocv[0]);
+    alter = 0;
+    assert(run() == Ok && count == 10);
 }

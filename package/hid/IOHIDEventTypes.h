@@ -128,6 +128,8 @@ enum {
     kIOHIDEventTypeCollection,
     kIOHIDEventTypeBrightness,
     kIOHIDEventTypeGenericGesture,
+    kIOHIDEventTypeHeartRate = 43,          // 24A446 donor heartRateEvent MOVZ type 43, size 40
+    kIOHIDEventTypeHingeAngle,              // 24A446 donor type 44 constructor size 48; Count CMP #44
     kIOHIDEventTypeCount, // This should always be last
     
     
@@ -566,6 +568,7 @@ enum {
     kIOHIDDigitizerEventEstimatedAltitude                   = 1<<28,
     kIOHIDDigitizerEventEstimatedAzimuth                    = 1<<29,
     kIOHIDDigitizerEventEstimatedPressure                   = 1<<30,
+    kIOHIDDigitizerEventEstimatedRoll                       = 1U<<31, // 24A446 EstimatedMask getter UBFX eventMask bit 31
     kIOHIDDigitizerEventSwipeMask                           = 0xF<<24,
 };
 typedef uint32_t IOHIDDigitizerEventMask;
@@ -601,7 +604,20 @@ enum {
     kIOHIDDigitizerEventUpdateChildEventMaskMask            = 1<<IOHIDEventFieldOffsetOf(kIOHIDEventFieldDigitizerChildEventMask),
     kIOHIDDigitizerEventUpdateIsDisplayIntegratedMask       = 1<<IOHIDEventFieldOffsetOf(kIOHIDEventFieldDigitizerIsDisplayIntegrated),
     kIOHIDDigitizerEventUpdateQualityRadiiAccuracyMask      = 1<<IOHIDEventFieldOffsetOf(kIOHIDEventFieldDigitizerQualityRadiiAccuracy),
+    kIOHIDDigitizerEventUpdateRollMask                      = 1<<IOHIDEventFieldOffsetOf(kIOHIDEventFieldDigitizerRoll), // 24A446 EstimatedMask getter ORR LSL #23
 };
+
+/*!
+ @typedef IOHIDHeartRateSensorLocation
+ @abstract Location of the heart-rate sensor that produced the event.
+ */
+enum {
+    kIOHIDHeartRateSensorLocationUnknown                    = 0, // 24A446 heartRateEvent STRH 0 at offset 32
+    kIOHIDHeartRateSensorLocationLeftHeadphone,
+    kIOHIDHeartRateSensorLocationRightHeadphone,
+    kIOHIDHeartRateSensorLocationWatch,
+};
+typedef uint32_t IOHIDHeartRateSensorLocation;
 typedef uint32_t IOHIDDigitizerEventUpdateMask;
 
 /*!
@@ -641,6 +657,7 @@ enum {
     kIOHIDEventOptionReserved18                             = 1<<18, // Multiple flags, see IOHIDEventData.h
     kIOHIDEventOptionReserved19                             = 1<<19, // Multiple flags, see IOHIDEventData.h
     kIOHIDEventOptionReserved20                             = 1<<20, // Not currently used
+    kIOHIDEventOptionSynthetic                              = 1<<20, // 24A446 donor TBNZ bit 20 in dispatchKeyboardEvent
     kIOHIDEventOptionReserved21                             = 1<<21, // See kIOHIDKeyboardStickyKeysOn in IOHIDEventData.h
     kIOHIDEventOptionReserved22                             = 1<<22, // See kIOHIDKeyboardStickyKeysOff in IOHIDEventData.h
     kIOHIDEventOptionReserved23                             = 1<<23, // See kIOHIDEventOptionIsZeroEvent in IOHIDEventData.h

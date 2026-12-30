@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Nx769jWcnPower.h"
+#include "Nx769jWifiProvider.h"
 #include "QcomRpmh.h"
 #include "battery/adsp/Drv2.h"
 #include "battery/adsp/ProxyPower.h"
@@ -193,6 +194,41 @@ struct Controller {
 };
 Controller controller;
 
+// Protected by the same WCN lock as the regulator controller. The report
+// parser is shared with WLAN, without installing a PCIe or CRM provider.
+struct BluetoothBinding {
+    BluetoothOwner owner;
+    const volatile NX_RAIL_REPORT *report;
+    uint32_t addresses[16];
+    bool revoked;
+
+    bool matches() const {
+        nx_wifi::provider::Baseline observed{};
+        return report && report->Epoch == owner.epoch &&
+            nx_wifi::provider::fromReport(report, addresses, observed, nullptr) &&
+            report->Epoch == owner.epoch &&
+            !__builtin_memcmp(observed.prior, owner.prior, sizeof(owner.prior));
+    }
+    bool live() {
+        if (revoked) return false;
+        if (matches() && owner.owned(owner.context, owner.epoch, owner.prior, 8) && matches())
+            return true;
+        revoked = true;
+        return false;
+    }
+    bool ready() {
+        if (!live()) return false;
+        const bool ok = owner.ready(owner.context, owner.epoch);
+        return live() && ok;
+    }
+    bool quiet() {
+        if (!live()) return false;
+        const bool idle = owner.quiesced(owner.context, owner.epoch);
+        return live() && idle;
+    }
+};
+BluetoothBinding bluetooth;
+
 // Undo only successful takes, in reverse acquisition order. A failed drop
 // keeps its prerequisites and its position for the next cleanup attempt.
 int trim(unsigned keepOwners) {
@@ -208,7 +244,9 @@ int trim(unsigned keepOwners) {
     }
     // A later trim can finish a rollback that stopped on a busy DRV2.
     if (!(keepOwners & wlanBit) && pendingWlan) {
-        if (int error = checked(provider.endWlan(provider.context))) return error;
+        if (provider.endWlan) {
+            if (int error = checked(provider.endWlan(provider.context))) return error;
+        }
         pendingWlan = false;
     }
     return 0;
@@ -243,30 +281,24 @@ int nx_radio::bindWcnPower(const WcnProvider &candidate, const uint8_t *db, size
     return guard ? bindLocked(candidate, db, bytes) : ENOMEM;
 }
 
-int nx_radio::bindWcnDrv2(const WcnGrant &grant, const WcnRsc &bus, const uint32_t *db, size_t bytes) {
+static int bindDrv2Locked(const WcnGrant &grant, const WcnRsc &bus, const uint32_t *db,
+                          size_t bytes, bool bluetoothOnly) {
     if (!grant.owned || !grant.ready || !bus.read || !bus.write || !bus.delayUs ||
         !db || bytes != CmdDbSize || (uintptr_t(db) & 3)) return EINVAL;
     const auto &s = grant.session;
     if ((s.claim || s.owned || s.quiesced || s.release) &&
         (!s.claim || !s.owned || !s.quiesced || !s.release || !grant.wlanQualified)) return EINVAL;
-    Guard guard;
-    if (!guard) return ENOMEM;
     if (provider.take) return EBUSY;
     // Provider limits and CNSS order from pineapple-kiwi-cnss.dtsi and the
     // two NX769J stock trees. Never import OPD2404/NX789J regulator names.
-    constexpr unsigned low[] = {1800, 1200, 1776, 1224, 904, 1856, 500, 300};
-    constexpr unsigned high[] = {1800, 1200, 1860, 1348, 1064, 2000, 1036, 1004};
     for (unsigned i = 0; i < 8; ++i) {
         const WcnVote &v = grant.prior[i];
         nx769j_power::CmdDb copy{db, 0};
         nx769j_power::Resource rail{};
         if (!copy.find(supplies[i].key, 4, rail) || rail.address != v.address ||
             !wcnVoltageAddress(v.address)) return ENXIO;
-        if (v.enabled > 1 || v.millivolts < low[i] || v.millivolts > high[i]) return EINVAL;
-        // L15B, L3C and S1C are owned by USB/audio and UFS. Require their
-        // existing AP owner to hold the exact CNSS value through withdrawal.
-        if ((!v.enabled && (i == 0 || i == 1 || i == 3)) ||
-            (v.enabled && v.millivolts * 1000 != supplies[i].microvolts)) return EBUSY;
+        if (v.enabled > 1 || !wcnVoltageValid(i, v.millivolts)) return EINVAL;
+        if (!wcnStateValid(i, v.millivolts, v.enabled)) return EBUSY;
     }
     WcnProvider ops{
         &controller,
@@ -279,8 +311,46 @@ int nx_radio::bindWcnDrv2(const WcnGrant &grant, const WcnRsc &bus, const uint32
         [](void *) { return controller.health(); },
         [](void *) { return controller.end(); }
     };
+    if (bluetoothOnly) {
+        ops.drop = [](void *, const RadioSupply &rail, uint32_t addr) {
+            if (!bluetooth.quiet()) return bluetooth.revoked ? EIO : EBUSY;
+            return controller.change(rail, addr, false);
+        };
+    }
     controller = {grant, bus, 0, false};
     return bindLocked(ops, reinterpret_cast<const uint8_t *>(db), bytes);
+}
+
+int nx_radio::bindWcnDrv2(const WcnGrant &grant, const WcnRsc &bus, const uint32_t *db, size_t bytes) {
+    Guard guard;
+    return guard ? bindDrv2Locked(grant, bus, db, bytes, false) : ENOMEM;
+}
+
+int nx_radio::bindBluetoothOwner(const BluetoothOwner &candidate, const volatile NX_RAIL_REPORT *report,
+                                 const WcnRsc &bus, const uint32_t *db, size_t bytes) {
+    if (!candidate.epoch || !candidate.owned || !candidate.ready || !candidate.quiesced || !report)
+        return EINVAL;
+    Guard guard;
+    if (!guard) return ENOMEM;
+    if (provider.take || !nx769j_power::appsDrv2.owned(nx769j_power::Drv2::Free)) return EBUSY;
+    bluetooth = {candidate, report, {}, false};
+    WcnGrant grant{};
+    for (unsigned i = 0; i < 8; ++i) {
+        grant.prior[i] = bluetooth.owner.prior[i];
+        bluetooth.addresses[2*i] = grant.prior[i].address;
+        bluetooth.addresses[2*i+1] = grant.prior[i].address + 4;
+    }
+    grant.owned = [](void *) { return bluetooth.live(); };
+    grant.ready = [](void *, unsigned radio) {
+        return radio == SHENG_WCN_BLUETOOTH && bluetooth.ready() && bluetooth.quiet();
+    };
+    // Keep WLAN disabled and its session empty. Reject missing, denied,
+    // all-zero or conflicting reports before the controller is published.
+    int error = ENXIO;
+    if (bluetooth.ready() && bluetooth.quiet())
+        error = bindDrv2Locked(grant, bus, db, bytes, true);
+    if (error) bluetooth = {};
+    return error;
 }
 
 #ifdef KERNEL
@@ -317,7 +387,9 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
     // Finish any failed rollback before granting a new lease.
     if (int error = trim(owners)) return error;
     if (int error = checked(provider.preflight(provider.context, radio, held))) return error;
-    if (bit == wlanBit && provider.endWlan) pendingWlan = true;
+    // A failed take can leave rails behind before owners is published.
+    // Track the rollback even when there is no PCIe release callback.
+    if (bit == wlanBit) pendingWlan = true;
     const unsigned *sequence = bit == wlanBit ? provider.wlanOrder : btOrder;
     const unsigned length = bit == wlanBit ? 8 : 6;
     for (unsigned step = 0; step < length; ++step) {

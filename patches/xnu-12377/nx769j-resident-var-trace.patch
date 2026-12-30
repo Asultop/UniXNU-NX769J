@@ -1,0 +1,69 @@
+Bound container, LaunchServices and PosterBoard diagnostics independently.
+
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -25,3 +25,6 @@
+ #include <sys/user.h>
+ #include <sys/errno.h>
++#if defined(NX769J_RESIDENT_IO)
++#include <sys/fcntl.h>
++#endif
+ #include <sys/kdebug.h>
+@@ -181,2 +184,57 @@
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
++#if defined(NX769J_RESIDENT_IO)
++	/* Track container setup without printing paths or reading user memory.
++	 * Independent quotas keep routine lookup misses from hiding a write error. */
++	if (proc && (proc->p_name[0] == 'c' || proc->p_name[0] == 'l')) {
++		unsigned mcm = !strcmp(proc->p_name, "containermanagerd") ? 1 :
++		    !strcmp(proc->p_name, "containermanagerd_system") ? 2 : 0;
++		if (mcm || !strcmp(proc->p_name, "lsd")) {
++			bool update = code == SYS_rename || code == SYS_renameat ||
++			    code == SYS_renameatx_np || code == SYS_mkdir || code == SYS_mkdirat ||
++			    code == SYS_setattrlist || code == SYS_fsetattrlist ||
++			    code == SYS_setxattr || code == SYS_fsetxattr ||
++			    code == SYS_chown || code == SYS_fchown || code == SYS_fchownat ||
++			    code == SYS_chmod || code == SYS_fchmod || code == SYS_fchmodat;
++			if (error > 0 || update) {
++				static unsigned counters[3][3];
++				unsigned kind = !error ? 0 : error == ENOENT || error == EEXIST ? 1 : 2;
++				unsigned *counter = &counters[mcm][kind];
++				if (__atomic_load_n(counter, __ATOMIC_RELAXED) < 72 &&
++				    __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED) < 72) {
++					unsigned op = code == SYS_renameatx_np ? (unsigned)uthread->uu_arg[4] :
++					    code == SYS_fcntl ? (unsigned)uthread->uu_arg[1] : 0;
++					printf("NX769J VAR proc=%s pid=%d sc=%u op=%x errno=%d\n",
++					    mcm == 2 ? "system" : mcm ? "mcm" : "lsd", pid, (unsigned)code, op, error);
++				}
++			}
++		}
++	}
++	/* PosterBoard creates a temporary directory and sets its attributes.
++	 * Keep its three operation groups and outcomes separate from MCM/lsd.
++	 * Record only numeric operation selectors, never paths or attribute data. */
++	if (proc && proc->p_name[0] == 'P' && error >= 0 && !strcmp(proc->p_name, "PosterBoard")) {
++		bool fcntl_op = code == SYS_fcntl || code == SYS_fcntl_nocancel;
++		unsigned op = fcntl_op ? (unsigned)uthread->uu_arg[1] : 0;
++		bool directory = code == SYS_mkdir || code == SYS_mkdirat || code == SYS_mkdir_extended;
++		bool attributes = code == SYS_setattrlist || code == SYS_fsetattrlist || code == SYS_setattrlistat ||
++		    code == SYS_chmod || code == SYS_fchmod || code == SYS_fchmodat ||
++		    code == SYS_chmod_extended || code == SYS_fchmod_extended ||
++		    code == SYS_chown || code == SYS_fchown || code == SYS_fchownat || code == SYS_lchown ||
++		    code == SYS_setxattr || code == SYS_fsetxattr ||
++		    (fcntl_op && (op == F_SETPROTECTIONCLASS || op == F_GETPROTECTIONCLASS));
++		if (directory || attributes || error) {
++			struct nx_poster_counts { unsigned ok, expected, failed; };
++			static struct nx_poster_counts poster_dirs, poster_attrs, poster_other;
++			struct nx_poster_counts *group = directory ? &poster_dirs :
++			    attributes ? &poster_attrs : &poster_other;
++			unsigned *count = !error ? &group->ok :
++			    error == ENOENT || error == EEXIST ? &group->expected : &group->failed;
++			if (__atomic_load_n(count, __ATOMIC_RELAXED) < 24 &&
++			    __atomic_fetch_add(count, 1, __ATOMIC_RELAXED) < 24) {
++				printf("NX769J VAR proc=PosterBoard pid=%d sc=%u op=%x errno=%d\n",
++				    pid, (unsigned)code, op, error);
++			}
++		}
++	}
++#endif
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);

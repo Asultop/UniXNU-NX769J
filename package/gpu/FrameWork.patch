@@ -1,0 +1,29 @@
+--- a/GpuPower.cpp
++++ b/GpuPower.cpp
+@@ -67,7 +67,7 @@
+ } // namespace nx769j_clock
+ #endif
+ #ifdef NX769J_RESIDENT_IO
+-#include "FrameBandwidth.h"
++#include "FrameWork.h"
+ extern "C" {
+ #include "../usb/Nx769jObserverUsb.h"
+ bool nx769j_render_power_snapshot(uint64_t *, uint64_t *, uint64_t *);
+@@ -653,7 +653,7 @@
+     constexpr unsigned required = NX_OBSERVER_USB_LIVE | NX_OBSERVER_USB_CONFIGURED |
+         NX_OBSERVER_USB_DTR | NX_OBSERVER_USB_EDL | NX_OBSERVER_USB_XNU_WD;
+     Vote policy;
+-    nx769j_frame::Bandwidth bandwidth;
++    nx769j_frame::WorkBandwidth bandwidth;
+     const bool validRoute = nx769j_frame::Bandwidth::supported(gStartup);
+     unsigned changes = 0, touch = 1;
+     PE_parse_boot_argn("nx769j-gpu-touch",&touch,sizeof(touch));
+@@ -770,6 +770,8 @@
+                 (void)thread_block(THREAD_CONTINUE_NULL);
+         }
+     }
++    printf("NX769J GPU work route=%u intervals=%u qualified=%u gaps=%u\n",
++        unsigned(validRoute),bandwidth.intervals,bandwidth.qualified,bandwidth.gaps);
+     const bool restored = policy.current == Vote::Floor;
+     __atomic_store_n(&gVoteState,restored ? Restored : Unresolved,__ATOMIC_RELEASE);
+     printf("NX769J GPU resident vote stopped level=%u restored=%u changes=%u\n",

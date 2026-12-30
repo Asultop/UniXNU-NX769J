@@ -138,6 +138,125 @@ struct Rsc {
     }
 };
 
+// The active AP writer and the loader observation are independent. Only
+// this host fixture publishes synthetic prior votes and a mock DRV2.
+void bluetoothOwner(const char *scenario) {
+    auto is = [=](const char *name) { return !std::strcmp(name, scenario); };
+    Rsc r;
+    WcnRsc io{&r, Rsc::read, Rsc::write, Rsc::delay};
+    struct Authority {
+        Rsc *r;
+        WcnVote original[8]{};
+        bool quiet = true, loseReady = false, loseQuiet = false;
+    } authority{&r};
+    NX_RAIL_REPORT report{};
+    report.Tag=NX_RAIL_TAG; report.Epoch=147; report.Result=NxRailCaptured; report.Count=NX_RAIL_WORDS;
+    BluetoothOwner owner{};
+    owner.context=&authority;
+    owner.epoch=147;
+    owner.owned=[](void *ctx, uint64_t epoch, const WcnVote *votes, unsigned n) {
+        const auto &m=*static_cast<Authority *>(ctx);
+        return m.r->granted && epoch==147 && n==8 &&
+            !std::memcmp(votes,m.original,sizeof(m.original));
+    };
+    owner.ready=[](void *ctx, uint64_t epoch) {
+        const auto &m=*static_cast<Authority *>(ctx);
+        if (m.loseReady) m.r->granted=false;
+        return epoch==147 && m.r->ready;
+    };
+    owner.quiesced=[](void *ctx, uint64_t epoch) {
+        const auto &m=*static_cast<Authority *>(ctx);
+        if (m.loseQuiet) m.r->granted=false;
+        return epoch==147 && m.quiet;
+    };
+    for (unsigned i=0; i<NX_RAIL_WORDS/2; ++i) {
+        const uint32_t address=0x43000+0x100*i;
+        auto &v=report.Samples[2*i], &enable=report.Samples[2*i+1];
+        v.Address=address; enable.Address=address+4;
+        v.State=enable.State=NxRailObserved;
+        v.ActivePresent=enable.ActivePresent=1;
+        if (i>=8) continue;
+        word(160+24*i,address);
+        v.Active=r.mv[i]; enable.Active=r.on[i];
+        owner.prior[i]=authority.original[i]={address,r.mv[i],r.on[i]};
+    }
+    auto bind = [&](const BluetoothOwner &o, const NX_RAIL_REPORT *b) {
+        return bindBluetoothOwner(o,b,io,reinterpret_cast<const uint32_t *>(db),sizeof(db));
+    };
+    if (is("owner-checks")) {
+        BluetoothOwner bad=owner;
+        bad.owned=nullptr; assert(bind(bad,&report)==EINVAL);
+        bad=owner; bad.ready=nullptr; assert(bind(bad,&report)==EINVAL);
+        bad=owner; bad.quiesced=nullptr; assert(bind(bad,&report)==EINVAL);
+        bad=owner; bad.epoch=0; assert(bind(bad,&report)==EINVAL);
+        assert(bind(owner,nullptr)==EINVAL);
+        assert(bind(owner,&report)==ENXIO); // not ready
+        r.ready=true; r.granted=false; assert(bind(owner,&report)==ENXIO);
+        r.granted=true; authority.quiet=false; assert(bind(owner,&report)==ENXIO);
+        authority.quiet=true;
+        auto changed=report;
+        ++changed.Epoch; assert(bind(owner,&changed)==ENXIO);
+        changed=report; changed.Samples[2].Dirty=2; assert(bind(owner,&changed)==ENXIO);
+        changed=report; changed.Samples[6].InFlight=1; assert(bind(owner,&changed)==ENXIO);
+        changed=report; changed.Samples[0].CachedPresent=1; assert(bind(owner,&changed)==ENXIO);
+        changed=report; changed.Samples[4].Active=1800; assert(bind(owner,&changed)==ENXIO);
+        bad=owner; bad.prior[2].millivolts=1800;
+        assert(bind(bad,&changed)==ENXIO); // matching report lacks the independent writer
+        changed=report; changed.Result=NX_RAIL_PROVIDER_DENIED;
+        changed.Status=NX_RAIL_EFI_ACCESS_DENIED; assert(bind(owner,&changed)==ENXIO);
+        changed=report;
+        for (auto &s:changed.Samples) s.Active=0; // R311 zero response
+        assert(bind(owner,&changed)==ENXIO);
+        word(160,0x43a00); assert(bind(owner,&report)==ENXIO);
+        word(160,0x43000);
+        assert(appsDrv2.acquire(Drv2::Touch) && bind(owner,&report)==EBUSY);
+        assert(appsDrv2.release(Drv2::Touch));
+        assert(!r.accesses && !r.writes && sheng_wcn_power_get(bt)==ENXIO);
+    }
+    r.ready=true;
+    assert(!bind(owner,&report) && bind(owner,&report)==EBUSY);
+    owner={}; // binding owns its prior vote copy
+    assert(!r.accesses && sheng_wcn_power_get(wlan)==ENXIO);
+    r.ready=false; assert(sheng_wcn_power_get(bt)==EBUSY && !r.accesses);
+    r.ready=true; authority.quiet=false;
+    assert(sheng_wcn_power_get(bt)==EBUSY && !r.accesses);
+    authority.quiet=true;
+    if (is("owner-stale") || is("owner-ready-loss")) {
+        if (is("owner-stale")) ++report.Epoch;
+        else authority.loseReady=true;
+        assert(sheng_wcn_power_get(bt)!=0 && !r.accesses);
+        report.Epoch=147; r.granted=true; authority.loseReady=false;
+        assert(sheng_wcn_power_get(bt)==EIO && !r.accesses && !sheng_wcn_power_owners());
+        return;
+    }
+    if (is("owner-issued-loss")) {
+        r.lose=true;
+        assert(sheng_wcn_power_get(bt)==EIO && r.actions==std::vector<int>({4}));
+        assert(appsDrv2.owned(Drv2::Wcn) && !sheng_wcn_power_owners());
+        r.granted=true;
+        const auto accesses=r.accesses;
+        assert(sheng_wcn_power_get(bt)==EIO && sheng_wcn_power_put(bt)==EIO && r.accesses==accesses);
+        return;
+    }
+    assert(!sheng_wcn_power_get(bt) && sheng_wcn_power_owners()==2);
+    assert(sheng_wcn_power_get(wlan)==ENXIO && r.actions==std::vector<int>({4,5,2}));
+    const auto writes=r.writes;
+    authority.quiet=false;
+    assert(sheng_wcn_power_put(bt)==EBUSY && r.writes==writes && sheng_wcn_power_owners()==2);
+    authority.quiet=true;
+    if (is("owner-report-loss") || is("owner-quiet-loss")) {
+        if (is("owner-report-loss")) report.Samples[14].Dirty=2;
+        else authority.loseQuiet=true;
+        assert(sheng_wcn_power_put(bt)==EIO && r.writes==writes && sheng_wcn_power_owners()==2);
+        return;
+    }
+    assert(!sheng_wcn_power_put(bt) && !sheng_wcn_power_owners());
+    assert(r.actions==std::vector<int>({4,5,2,-2,-5,-4}));
+    r.restored();
+    for (unsigned i=0;i<8;++i)
+        assert(r.mv[i]==authority.original[i].millivolts && r.on[i]==authority.original[i].enabled);
+}
+
 void drv2(const char *scenario) {
     auto is = [=](const char *name) { return !std::strcmp(name, scenario); };
     Rsc r;
@@ -316,7 +435,8 @@ int main(int argc, char **argv) {
         word(160 + 24 * i, 0x41000 + i * 0x100);
     }
     if (argc == 2 && std::strcmp(argv[1], "bt-only")) {
-        drv2(argv[1]);
+        if (!std::strncmp(argv[1],"owner-",6)) bluetoothOwner(argv[1]);
+        else drv2(argv[1]);
         return 0;
     }
     for (unsigned bad : {0u, 0x31000u, 0x41001u, 0x41004u, 0x41008u, 0x4100cu,
@@ -366,13 +486,23 @@ int main(int argc, char **argv) {
             assert(!put(radio) && !owners() && !m.active);
         }
     }
-    assert(!get(bt));
+    // A raw provider has no endWlan callback. Failed rollback can
+    // retain shared supplies even before the first WLAN-only request.
+    assert(wlanPowerReleased());
+    m.failTake = 7;
+    m.failDrop = 1;
+    assert(get(wlan) == ETIMEDOUT && !owners() && m.active == 3);
+    assert(!wlanPowerReleased() && put(wlan) == ETIMEDOUT && !wlanPowerReleased());
+    m.failDrop = 8;
+    assert(!put(wlan) && !m.active && wlanPowerReleased());
+    assert(!get(bt) && wlanPowerReleased());
     m.failTake = 6;
     m.failDrop = 7;
     assert(get(wlan) == ETIMEDOUT && owners() == 2 && m.active == 0xbf);
-    assert(get(wlan) == ETIMEDOUT && !get(bt) && m.active == 0xbf);
+    assert(!wlanPowerReleased());
+    assert(get(wlan) == ETIMEDOUT && !get(bt) && m.active == 0xbf && !wlanPowerReleased());
     m.failDrop = 8;
-    assert(get(wlan) == EIO && owners() == 2 && m.active == 0x3f);
+    assert(get(wlan) == EIO && owners() == 2 && m.active == 0x3f && wlanPowerReleased());
     m.failTake = 8;
     assert(!get(wlan) && owners() == 3 && m.active == 0xff);
     assert(!put(bt) && owners() == 1 && m.active == 0xff);

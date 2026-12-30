@@ -282,7 +282,11 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 --- a/bsd/miscfs/bindfs/bind_vnops.c
 +++ b/bsd/miscfs/bindfs/bind_vnops.c
-@@ -81,7 +81,6 @@
+@@ -78,10 +78,10 @@
+ #include <sys/ubc.h>
+ #include <sys/types.h>
+ #include <sys/dirent.h>
++#include <sys/proc.h>
 
  #include "bindfs.h"
 
@@ -290,7 +294,79 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
 
  vop_t * bindfs_vnodeop_p = NULL;
 
-@@ -160,6 +159,21 @@
+@@ -146,6 +146,71 @@
+ 	return error;
+ }
+
++/* An open does not establish that the caller read any wallpaper bytes.
++ * Record one transfer per asset kind, I/O path and caller group. Keep
++ * errors separate so an earlier success cannot hide a later failure. */
++static void
++bindfs_wallpaper_io(vnode_t vp, bool pagein, off_t offset, user_ssize_t bytes, int error)
++{
++	static unsigned seen;
++	if ((!error && bytes <= 0) ||
++	    !(MOUNTTOBINDMOUNT(vnode_mount(vp))->bindm_flags & BINDM_NX_WALLPAPER)) {
++		return;
++	}
++	const char *name = vnode_getname(vp);
++	if (!name) {
++		return;
++	}
++	const char *suffix = strrchr(name, '.');
++	bool caml = !strcmp(name, "main.caml");
++	bool png = suffix && !strcmp(suffix, ".png");
++	bool background = png && !strncmp(name, "Background-", sizeof("Background-") - 1);
++	vnode_putname(name);
++	if (!caml && !png) {
++		return;
++	}
++
++	char caller[32];
++	proc_selfname(caller, sizeof(caller));
++	unsigned kind = caml ? 0 : background ? 1 : 2;
++	unsigned group = error ? 2 : !strcmp(caller, "CollectionsPoster") ? 1 : 0;
++	unsigned bit = 1u << (group * 6 + pagein * 3 + kind);
++	if (!(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit)) {
++		printf("NX769J wallpaper io=%s asset=%s current=%s pid=%d offset=%lld bytes=%lld error=%d\n",
++		    pagein ? "pagein" : "read", caml ? "caml" : background ? "background" : "floating",
++		    caller, proc_selfpid(), (long long)offset, (long long)bytes, error);
++	}
++	/* Both callers hold an iocount on the lower vnode. Its UBC size
++	 * reflects the seed. The upper size starts at zero until pagein.
++	 * The 24A446 overlay has 23 distinct CAML/PNG content lengths.
++	 * Use the size only as a diagnostic label, never as an identity for
++	 * I/O. A read of the final byte does not prove contiguous coverage. */
++	off_t size = ubc_getsize(BINDVPTOLOWERVP(vp));
++	if (size <= 0 || size > 32 * 1024 * 1024) {
++		return;
++	}
++	static struct { unsigned size, seen; } assets[32];
++	for (unsigned i = 0; i < sizeof(assets) / sizeof(assets[0]); i++) {
++		unsigned known = __atomic_load_n(&assets[i].size, __ATOMIC_RELAXED);
++		if (known && known != (unsigned)size) {
++			continue;
++		}
++		if (!known && !__atomic_compare_exchange_n(&assets[i].size, &known, (unsigned)size,
++		    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && known != (unsigned)size) {
++			continue;
++		}
++		bool tail = offset >= 0 && offset < size && bytes == size - offset;
++		unsigned stage = error ? 4 : tail ? (offset ? 2 : 3) : offset ? 1 : 0;
++		unsigned mark = 1u << (stage + 5u * pagein);
++		if (!(__atomic_fetch_or(&assets[i].seen, mark, __ATOMIC_RELAXED) & mark)) {
++			printf("NX769J wallpaper span=%s asset=%s size=%lld current=%s pid=%d offset=%lld bytes=%lld error=%d\n",
++			    pagein ? "pagein" : "read", caml ? "caml" : background ? "background" : "floating",
++			    (long long)size, caller, proc_selfpid(), (long long)offset, (long long)bytes, error);
++		}
++		break;
++	}
++}
++
+ static int
+ bindfs_open(struct vnop_open_args * args)
+ {
+@@ -160,6 +225,21 @@
  	if (error == 0) {
  		error = VNOP_OPEN(lvp, args->a_mode, args->a_context);
  		vnode_put(lvp);
@@ -312,6 +388,25 @@ diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
  	}
 
  	return error;
+@@ -560,6 +640,7 @@
+ 		error = VNOP_READ(lvp, auio, ((ap->a_flags & UPL_IOSYNC) ? IO_SYNC : 0), ap->a_context);
+
+ 		bytes_remaining = uio_resid(auio);
++		bindfs_wallpaper_io(vp, true, ap->a_f_offset, (user_ssize_t)ap->a_size - bytes_remaining, error);
+ 		if (bytes_remaining > 0 && bytes_remaining <= (user_ssize_t)ap->a_size) {
+ 			/* zero bytes that weren't read in to the upl */
+ 			bzero((void*)((uintptr_t)(ioaddr + ap->a_size - bytes_remaining)), (size_t) bytes_remaining);
+@@ -636,7 +717,10 @@
+ 		 * Now ask VM/UBC/VFS to do our bidding
+ 		 */
+
++		off_t offset = uio_offset(ap->a_uio);
++		user_ssize_t requested = uio_resid(ap->a_uio);
+ 		error = VNOP_READ(lvp, ap->a_uio, ap->a_ioflag, ap->a_context);
++		bindfs_wallpaper_io(vp, false, offset, requested - uio_resid(ap->a_uio), error);
+ 		if (error) {
+ 			printf("bindfs: VNOP_READ failed: %d\n", error);
+ 		}
 diff --git a/bsd/miscfs/bindfs/bindfs.h b/bsd/miscfs/bindfs/bindfs.h
 --- a/bsd/miscfs/bindfs/bindfs.h
 +++ b/bsd/miscfs/bindfs/bindfs.h

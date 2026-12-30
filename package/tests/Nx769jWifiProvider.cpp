@@ -81,6 +81,10 @@ int main() {
     denied.Status = NX_RAIL_EFI_ACCESS_DENIED;
     assert(nx_wifi::provider::denied(&denied));
     denied.Count = 1;
+    assert(nx_wifi::provider::denied(&denied));
+    denied.Count = NX_RAIL_PROVIDER_COUNT;
+    assert(nx_wifi::provider::denied(&denied));
+    denied.Count = NX_RAIL_PROVIDER_COUNT + 1;
     assert(!nx_wifi::provider::denied(&denied));
     denied.Count = 0;
     denied.Samples[0].InFlight = 1;

@@ -7,12 +7,22 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
 #include <Protocol/DevicePath.h>
+#include <Protocol/LoadedImage.h>
+#ifdef NX_PROVIDER_FV
+#include <PiDxe.h>
+#include <Library/DevicePathLib.h>
+#include <Protocol/FirmwareVolume2.h>
+#endif
 #include "LzmaDecompressLibInternal.h"
 
 #define PACKED_BYTES 234689U
 #define RAW_BYTES 1515520U
 #define INDEX_BYTES 4096U
 #define COUNT 18U
+#ifdef NX_PROVIDER_START_LIMIT
+STATIC_ASSERT (NX_PROVIDER_START_LIMIT > 0 && NX_PROVIDER_START_LIMIT <= 16,
+               "provider start limit must stop before PILDxe");
+#endif
 
 STATIC CONST UINT8 mPacked[32] = {
   0xe5,0x4e,0xcf,0x33,0x5f,0xc7,0xb0,0x77,0x0d,0xce,0x4d,0xac,0x34,0x68,0x78,0x9e,
@@ -61,6 +71,7 @@ typedef struct {
 STATIC PUBLICATION mOutputs[COUNT];
 STATIC EFI_HANDLE mImages[COUNT];
 STATIC UINTN mStarted;
+STATIC UINTN mDeniedAt;
 STATIC UINT8 *mRaw;
 STATIC enum { Empty, Reading, Ready, Loading, Denied, Committed } mPhase;
 
@@ -222,19 +233,83 @@ CheckSet (PUBLICATION *Env, UINTN Started)
   return EFI_SUCCESS;
 }
 
+UINTN
+NxAdspProvidersDeniedAt (VOID)
+{
+  return mDeniedAt;
+}
+
+UINTN
+NxAdspProvidersStarted (VOID)
+{
+  return mStarted;
+}
+
 BOOLEAN
 NxAdspDiscardDenied (VOID)
 {
-  if (mPhase != Denied || mStarted || !mRaw || EfiGetCurrentTpl () != TPL_APPLICATION)
-    return FALSE;
-  for (UINTN I = 0; I < COUNT; ++I)
+  if (mPhase != Denied || mStarted || mDeniedAt > COUNT || !mRaw ||
+      EfiGetCurrentTpl () != TPL_APPLICATION) return FALSE;
+  // LoadImage must have returned a unique handle for every accepted prefix
+  // image and no handle for the denied image or its suffix.
+  for (UINTN I = 0; I < mDeniedAt; ++I)
+    if (!mImages[I]) return FALSE;
+  for (UINTN I = mDeniedAt; I < COUNT; ++I)
     if (mImages[I]) return FALSE;
+  // No StartImage ran, so the accepted prefix is inert and can be retired.
+  for (UINTN I = 0; I < mDeniedAt; ++I) {
+    if (gBS->UnloadImage (mImages[I]) != EFI_SUCCESS) return FALSE;
+    mImages[I] = NULL;
+  }
   // Keep the one-shot latch. Never retry a load the firmware rejected.
   mPhase = Loading;
+  // Keep the prefix count until the caller publishes the rail report.
   FreePool (mRaw);
   mRaw = NULL;
   return TRUE;
 }
+
+#ifdef NX_PROVIDER_FV
+STATIC EFI_STATUS
+LoadProvider (RECORD *Row, EFI_HANDLE *Image)
+{
+  EFI_LOADED_IMAGE_PROTOCOL *Self = NULL;
+  EFI_FIRMWARE_VOLUME2_PROTOCOL *Fv = NULL;
+  if (gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid,
+                          (VOID **)&Self) != EFI_SUCCESS || !Self || !Self->DeviceHandle ||
+      gBS->HandleProtocol (Self->DeviceHandle, &gEfiFirmwareVolume2ProtocolGuid,
+                          (VOID **)&Fv) != EFI_SUCCESS || !Fv) return EFI_NOT_FOUND;
+  EFI_DEVICE_PATH_PROTOCOL *Base = DevicePathFromHandle (Self->DeviceHandle);
+  if (!Base) return EFI_NOT_FOUND;
+  // The immutable FV and the separately authenticated RAM index must agree.
+  VOID *Bytes = NULL;
+  UINTN Size = 0;
+  UINT32 Auth = 0;
+  EFI_STATUS Status = Fv->ReadSection (Fv, &Row->File, EFI_SECTION_PE32, 0, &Bytes, &Size, &Auth);
+  BOOLEAN Ok = Status == EFI_SUCCESS && Bytes && !(Auth & EFI_AUTH_STATUS_TEST_FAILED) &&
+               Size == Row->Size && Matches (Bytes, Size, Row->Sha);
+  if (Bytes) FreePool (Bytes);
+  if (!Ok) return Status == EFI_SUCCESS ? EFI_SECURITY_VIOLATION : Status;
+  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH Node;
+  EfiInitializeFwVolDevicepathNode (&Node, &Row->File);
+  EFI_DEVICE_PATH_PROTOCOL *Path = AppendDevicePathNode (Base, &Node.Header);
+  if (!Path) return EFI_OUT_OF_RESOURCES;
+  Status = gBS->LoadImage (FALSE, gImageHandle, Path, NULL, 0, Image);
+  FreePool (Path);
+  return Status;
+}
+#else
+STATIC EFI_STATUS
+ProviderFilePath (EFI_DEVICE_PATH_PROTOCOL **Path)
+{
+  EFI_LOADED_IMAGE_PROTOCOL *Self = NULL;
+  if (!Path || gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid,
+                                    (VOID **)&Self) != EFI_SUCCESS ||
+      !Self || !Self->FilePath) return EFI_SECURITY_VIOLATION;
+  *Path = Self->FilePath;
+  return EFI_SUCCESS;
+}
+#endif
 
 EFI_STATUS
 NxAdspProvidersStart (VOID)
@@ -249,23 +324,26 @@ NxAdspProvidersStart (VOID)
   EFI_STATUS Status = CheckSet (&Env, 0);
   if (Status != EFI_SUCCESS) return Status;
   RECORD *Rows = (RECORD *)(mRaw + 64);
-  // Use a vendor node so firmware can evaluate the actual memory load.
-  // Do not represent an archive record as a trusted firmware volume.
-  struct {
-    VENDOR_DEVICE_PATH Vendor;
-    EFI_DEVICE_PATH_PROTOCOL End;
-  } Path = {
-    {{ HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { sizeof (VENDOR_DEVICE_PATH), 0 } }, {0}},
-    {END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, {sizeof (EFI_DEVICE_PATH_PROTOCOL), 0}}
-  };
-  // Let firmware check and relocate every image before starting any of them.
+#ifndef NX_PROVIDER_FV
+  // Use this driver's own FV-backed path. A vendor path is deferred as a third
+  // party image, while a NULL path is rejected by image-required Security2
+  // handlers. R91 still hit the generic source-buffer policy, so keeping the
+  // archive at runtime is not sufficient for the production charger path.
+  EFI_DEVICE_PATH_PROTOCOL *ProviderPath = NULL;
+  Status = ProviderFilePath (&ProviderPath);
+  if (Status != EFI_SUCCESS) return Status;
+#endif
+  // Let firmware relocate every image before starting any of them.
   for (UINTN I = 0; I < COUNT; ++I) {
     RECORD *Row = &Rows[I];
     if (!Matches (mRaw, INDEX_BYTES, mIndex) || !Matches (mRaw + Row->Offset, Row->Size, Row->Sha))
       return EFI_SECURITY_VIOLATION;
-    CopyMem (&Path.Vendor.Guid, &Row->File, sizeof (EFI_GUID));
-    Status = gBS->LoadImage (FALSE, gImageHandle, &Path.Vendor.Header, mRaw + Row->Offset,
+#ifdef NX_PROVIDER_FV
+    Status = LoadProvider (Row, &mImages[I]);
+#else
+    Status = gBS->LoadImage (FALSE, gImageHandle, ProviderPath, mRaw + Row->Offset,
                              Row->Size, &mImages[I]);
+#endif
     if (Status == EFI_SUCCESS) {
       if (!mImages[I] || mImages[I] == gImageHandle) Status = EFI_LOAD_ERROR;
       for (UINTN J = 0; J < I; ++J)
@@ -273,24 +351,52 @@ NxAdspProvidersStart (VOID)
     }
     if (Status != EFI_SUCCESS) {
       Print (L"NX769J ADSP load %a %r\n", Row->Name, Status);
-      if (I == 0 && Status == EFI_ACCESS_DENIED && !mImages[0] && !mStarted)
+      if (!mImages[I] && !mStarted && (Status == EFI_ACCESS_DENIED
+#ifdef NX_PROVIDER_FV
+          || Status == EFI_NOT_FOUND || Status == EFI_UNSUPPORTED || Status == EFI_SECURITY_VIOLATION
+#endif
+          )) {
+        mDeniedAt = I;
         mPhase = Denied;
+      }
       return Status;
     }
   }
+#ifdef NX_PROVIDER_LOAD_ONLY
+  mDeniedAt = COUNT;
+  mPhase = Denied;
+  return EFI_NOT_STARTED;
+#endif
   // Recheck the whole prefix, including non-DEPEX dependencies such as
   // ShmBridge before SCM and NPA, Clock and ICB before the ADSP proxy.
   for (;;) {
+    Print (L"NX769J ADSP check begin completed=%u\n", (UINT32)mStarted);
     Status = CheckSet (&Env, mStarted);
     if (Status != EFI_SUCCESS || mStarted == COUNT) return Status;
     if (EfiGetCurrentTpl () != TPL_APPLICATION) return EFI_ACCESS_DENIED;
     mPhase = Committed;
+    Print (L"NX769J ADSP start %u %a begin\n", (UINT32)mStarted, Rows[mStarted].Name);
     Status = gBS->StartImage (mImages[mStarted], NULL, NULL);
     if (Status != EFI_SUCCESS) {
-      Print (L"NX769J ADSP start %a %r\n", Rows[mStarted].Name, Status);
+      Print (L"NX769J ADSP start %u %a failed %r\n", (UINT32)mStarted, Rows[mStarted].Name, Status);
       return Status;
     }
     ++mStarted;
+    Print (L"NX769J ADSP start %u %a returned completed=%u\n",
+           (UINT32)(mStarted - 1), Rows[mStarted - 1].Name, (UINT32)mStarted);
+#ifdef NX_PROVIDER_START_LIMIT
+    if (mStarted == NX_PROVIDER_START_LIMIT) {
+      // StartImage returning success is not proof of a unique publication.
+      Print (L"NX769J ADSP check final completed=%u\n", (UINT32)mStarted);
+      Status = CheckSet (&Env, mStarted);
+      if (Status != EFI_SUCCESS) return Status;
+      // Started images cannot be safely unloaded. CommitAdsp requests EDL
+      // while the watchdog remains armed and before ADSP/PIL submission.
+      mDeniedAt = mStarted;
+      mPhase = Denied;
+      return EFI_NOT_STARTED;
+    }
+#endif
   }
 }
 

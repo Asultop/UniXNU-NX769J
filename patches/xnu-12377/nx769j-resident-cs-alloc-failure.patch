@@ -1,0 +1,20 @@
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -3163,9 +3163,17 @@
+ 			allocation_size,
+ 			Z_WAITOK | Z_ZERO,
+ 			VM_KERN_MEMORY_SECURITY);
+ 
++#if defined(NX769J_RESIDENT_IO)
++		/* Large data allocations can fail even with Z_WAITOK. The callers
++		 * already reject the load when the signature buffer cannot be made. */
++		if (*blob_addr_p == 0) {
++			return KERN_RESOURCE_SHORTAGE;
++		}
++#else
+ 		assert(*blob_addr_p != 0);
++#endif
+ 		kr = KERN_SUCCESS;
+ 	}
+ 
+ 	if (kr == KERN_SUCCESS) {

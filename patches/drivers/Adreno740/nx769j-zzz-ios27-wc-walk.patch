@@ -1,0 +1,40 @@
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -77,6 +77,9 @@
+     unsigned budget_=0;
+     uint64_t next_handle_=1;
+     bool attached_=false,poisoned_=false,distrust_write_combined_=false,unusable_=false;
++    // Sticky until a fresh attach. Only non-system WC pages have a
++    // per-submission pmap attribute to reassert.
++    bool may_reassert_wc_=false;
+     uint64_t faults_=0,hangs_=0;
+     bool fault_streams_=true;   /* a failure faults the bank's streams; off for a process table, whose streams are the kernel table's too */
+     NativeAdrenoVmResult result_{};
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -104,6 +104,7 @@
+     if(!changes_ || !alias_scratch_ || !mappings_ || !order_ || !index_.allocate()) {freeTables();return kIOReturnNoMemory;}
+     memset(mappings_,0,sizeof(Mapping)*64);
+     free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));order_count_[0]=order_count_[1]=0;
++    may_reassert_wc_=false;
+     io_=*io;context_=context;streams_=streams;budget_=budget;
+     if(lower)regions_[0]=*lower;if(upper)regions_[1]=*upper;
+     for(unsigned i=0;i<2;++i)if(regions_[i].arena) {
+@@ -306,6 +307,9 @@
+     clock.lap(0,1);
+     if(!index_.reserve(objects_+1))return kIOReturnNoMemory;   /* the handle's index cell is had before anything changes */
+     checked=memory->holdForDevice();if(checked)return checked;
++    // The device reference freezes the cache mode through unmap. A
++    // failed map may cost a scan but cannot hide an existing WC page.
++    if(memory->writeCombined() && !memory->system())may_reassert_wc_=true;
+     Mapping *record=nullptr;
+     for(;;) {
+         for(size_t i=free_hint_;i<mapping_capacity_;++i)if(!mappings_[i].memory) {
+@@ -690,6 +694,7 @@
+ {
+     if(!reset)return kIOReturnBadArgument;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
++    if(!may_reassert_wc_)return kIOReturnSuccess;
+     for(size_t i=0;i<high_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory)continue;

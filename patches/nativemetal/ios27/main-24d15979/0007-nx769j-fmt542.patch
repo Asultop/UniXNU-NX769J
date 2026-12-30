@@ -1,0 +1,66 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9716ad9..fe0178b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -40852,11 +40852,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
+     }
+     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
++    // MTLPixelFormatRGB8_444_2P (542) is a private two-plane RGB format used by
++    // backboardd and WidgetRenderer. Import both planes at full resolution.
++    const BOOL rgb444TwoPlane = (rawMtlFmt == 542u && planeCount == 2u);
++    if (rgb444TwoPlane && plane == 0u && ycbcrFmt == NM_FMT_NONE) {
++        ycbcrFmt = NM_FMT_YCBCR_420F;
++    }
+     // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
+     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
+     const BOOL bindBiPlanarYCbCr =
+         (ycbcrFmt != NM_FMT_NONE) &&
+-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
++        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u) ||
++         (rgb444TwoPlane && plane == 0u));
+ 
+     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
+     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
+@@ -40975,8 +40982,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const bool xr10Panel = nm_v2_xr10::usesFP16(desc.pixelFormat) &&
+         nm_v2_xr10::scanout(NM_V2_XR10_PANEL_LAYOUT, surfFourCC, planeCount, plane,
+                             desc.width, desc.height, planeHeight, planeRelToSurf, bpr, allocSize, planeBytes);
++    const uint64_t mappedMtlFmt =
++        (rawMtlFmt == 542u && planeCount == 2u && plane == 1u) ? 30u : rawMtlFmt;
+     const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :
+-        nm_v2_map_mtl_pixel_format(xr10Panel ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
++        nm_v2_map_mtl_pixel_format(xr10Panel ? (uint64_t)MTLPixelFormatRGBA16Float : mappedMtlFmt);
+     const uint32_t surfId = IOSurfaceGetID(iosurface);
+     const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
+     // v437: Always defer `mach_vm_region_recurse` when `surfId != 0`; both `nm_v2_phys_ranges_overlap`
+@@ -41014,7 +41023,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_plane1_zero", desc, fmt, -1);
+             return nil;
+         }
+-        uvW = (uint32_t)((desc.width + 1u) / 2u);
++        uvW = rgb444TwoPlane ? (uint32_t)desc.width : (uint32_t)((desc.width + 1u) / 2u);
+         uvH = (uint32_t)plane1Height;
+         plane1Fmt = (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
+         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes, needVmObjQuery);
+@@ -41058,7 +41067,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     uint32_t effUvH = uvH;
+     if (bindBiPlanarYCbCr) {
+         const uint32_t p1Bpp = (ycbcrFmt == NM_FMT_YCBCR_P010) ? 4u : 2u;
+-        const NSUInteger reqUvH = (desc.height + 1u) / 2u;
++        const NSUInteger reqUvH = rgb444TwoPlane ? desc.height : ((desc.height + 1u) / 2u);
+         if (!nm_v2_validate_iosurface_plane_rows(plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, reqUvH,
+                                                  p1Bpp, p1NeedsShadow, &p1LastRowBytes)) {
+             if (p0NeedsShadow || p1NeedsShadow) {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 58dd972..c77b71c 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -13511,6 +13511,7 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
+         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
+         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
++        542 => PixelFormat::Rgba8Unorm as u16,          // MTLPixelFormatRGB8_444_2P single-plane fallback
+         _ => PixelFormat::None as u16,
+     }
+ }

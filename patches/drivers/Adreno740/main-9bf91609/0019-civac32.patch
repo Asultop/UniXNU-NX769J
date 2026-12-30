@@ -1,0 +1,27 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -160,16 +160,19 @@
+         const uintptr_t end=ranges[i].address+ranges[i].bytes;
+ #if defined(NX769J_GPU_LINES8)
+         // The upstream batch owns the CPU pin, barriers and aperture checks.
+-        // Use this loop only for whole groups of eight 64-byte cache lines.
+-        if(line==64 && !(ranges[i].bytes&511u)) {
++        // The range walker emits whole pages. Keep eight lines for CVAC and IVAC.
++        constexpr unsigned group=Op==NativeAdrenoCleanInvalidate ? 32u : 8u;
++        if(line==64 && !(ranges[i].bytes&(group*64u-1u))) {
+             auto visit=[](uintptr_t address) __attribute__((always_inline)) {
+                 if constexpr(Op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
+                 else if constexpr(Op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
+                 else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
+             };
+-            for(uintptr_t p=ranges[i].address;p<end;p+=512) {
+-                visit(p);visit(p+64);visit(p+128);visit(p+192);
+-                visit(p+256);visit(p+320);visit(p+384);visit(p+448);
++            for(uintptr_t p=ranges[i].address;p<end;p+=group*64u) {
++#ifdef __clang__
++#pragma clang loop unroll(full)
++#endif
++                for(unsigned lane=0;lane<group;++lane)visit(p+lane*64u);
+             }
+             continue;
+         }

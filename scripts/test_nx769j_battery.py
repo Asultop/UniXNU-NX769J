@@ -15,6 +15,31 @@ BATTERY = ROOT / 'package/battery'
 
 
 class BatteryTests(unittest.TestCase):
+    def test_observation_provenance(self):
+        compiler = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
+        if not compiler:
+            self.skipTest('C++ compiler required')
+        keys = (ROOT / 'package/keys/Nx769jKeys.cpp').read_text(encoding='utf-8')
+        source = (BATTERY / 'Nx769jBattery.cpp').read_text(encoding='utf-8')
+        start = keys.index('static int fLocalAdc[2]')
+        runtime = keys[start:keys.index('#endif', start)]
+        runtime += source[source.index('void\nNx769jBattery::omitCapacity'):source.index('void\nNx769jBattery::placeholders')]
+        runtime += source[source.index('static void\nautoPublish('):source.index('static uint64_t\nautoNowMs(')]
+        runtime += 'void Nx769jBattery::apply(const nx769j_battery_state *b) { uint32_t maximum_capacity_percent;\n'
+        start = source.index('if (b->charge_uah >= 0) {', source.index('Nx769jBattery::report('))
+        runtime += source[start:source.index('if (clamped_cycles > 0)', start)]
+        runtime += 'dicts(b,0,0,0,0); }\n'
+        self.assertIn('nx769j_local_power_sample(localMv, powerValid ? &power : nullptr, localSampleNs)', keys)
+        self.assertEqual(source.count('b.charge_uah = -1;'), 2)
+        self.assertNotIn('5000000LL * percent', source)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'BatteryRuntime.inc').write_text(runtime, encoding='utf-8')
+            exe = folder / 'battery-provenance.exe'
+            subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', folder,
+                            BATTERY / 'tests/BatteryProvenance.cpp', '-o', exe], check=True)
+            subprocess.run([exe], check=True, timeout=5)
+
     def test_pil_service(self):
         compiler = shutil.which('c++') or shutil.which('g++') or shutil.which('clang++')
         if not compiler:
@@ -111,6 +136,41 @@ class BatteryTests(unittest.TestCase):
         self.assertLess(survey.index('nx769j_pil_service_start(&proof)'), survey.index('Nx769jBatteryBoot();'))
         self.assertIn('NX769J BATT adsp start gen=', image)
         self.assertIn('NX769J BATT adsp reset reason=', image)
+
+    def test_pmic_fallback_mapping(self):
+        compiler = shutil.which('c++') or shutil.which('g++') or shutil.which('clang++')
+        if not compiler:
+            self.skipTest('C++ compiler required')
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / 'pmic-battery'
+            subprocess.run([
+                compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                '-I', str(ROOT / 'package/keys'), '-I', str(BATTERY),
+                str(ROOT / 'package/keys/tests/PmicBattery.cpp'), '-o', str(binary),
+            ], check=True)
+            subprocess.run([str(binary)], check=True, timeout=5)
+
+    def test_early_cdc_pmic_path(self):
+        keys = (ROOT / 'package/keys/Nx769jKeys.cpp').read_text(encoding='utf-8')
+        cdc = (ROOT / 'package/usb/Nx769jCdc.c').read_text(encoding='utf-8')
+        battery = (BATTERY / 'Nx769jBattery.cpp').read_text(encoding='utf-8')
+        survey = (BATTERY / 'adsp/Survey.cpp').read_text(encoding='utf-8')
+        self.assertIn('#include "PmicBattery.h"', keys)
+        self.assertIn('nx769j_pmic_battery::fromPmic', keys)
+        self.assertIn('Nx769jBatteryReport(&batteryState, sizeof(batteryState))', keys)
+        self.assertIn('fCurrentSelectorApid = findApid(0x086)', keys)
+        self.assertIn('nx769j_adsp_battery_active', keys)
+        self.assertIn('static inline bool fromPmic', (ROOT / 'package/keys/PmicBattery.h').read_text(encoding='utf-8'))
+        pmic = (ROOT / 'package/keys/PmicBattery.h').read_text(encoding='utf-8')
+        self.assertIn('state.current_ua = 0;', pmic)
+        self.assertNotIn('state.current_ua = currentMa', pmic)
+        self.assertIn('return __atomic_load_n(&batteryActive, __ATOMIC_ACQUIRE) == 2u;', survey)
+        self.assertIn('batteryMode == 2 && Nx769jBatteryReport && !adspActive', keys)
+        call = cdc.index('if (Nx769jBatteryBoot != NULL)')
+        prefix = cdc[:call]
+        self.assertGreater(prefix.rfind('#endif'), prefix.rfind('#ifndef NX769J_CDC_EARLY'))
+        self.assertIn('return b->present && b->external && b->status == 1;', battery)
+        self.assertNotIn('b->status == 1 && b->current_ua > 0', battery)
 
     def test_boot_hook_is_gated(self):
         source = (BATTERY / 'Nx769jBattery.cpp').read_text(encoding='utf-8')

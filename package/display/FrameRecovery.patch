@@ -1,0 +1,121 @@
+--- a/HoujiDpu10Backend.cpp
++++ b/HoujiDpu10Backend.cpp
+@@ -159,6 +159,9 @@
+     // Only the serialized display loop may complete decoder recovery.
+     bool recovering = false;
+     uint32_t faultSource = 0, faultFrame = UINT32_MAX, ackMask = 0;
++    uint32_t metaAck = 0, metaFrame = UINT32_MAX;
++    bool metaStuck = false;
++    bool refreshPipes = false;
+     uint32_t ackFrame = UINT32_MAX;
+     bool replacing = false;
+     bool recurrenceLogged = false;
+@@ -557,7 +560,9 @@
+         gDpu.started && gDpu.pipeUbwcActive) {
+         gDpu.faultSource = 0;
+         gDpu.faultFrame = UINT32_MAX;
+-        gDpu.ackMask = 0;
++        gDpu.ackMask = gDpu.metaAck = 0;
++        gDpu.metaStuck = false;
++        gDpu.refreshPipes = true;
+         gDpu.ackFrame = UINT32_MAX;
+         gDpu.replacing = false;
+         gDpu.recurrenceLogged = false;
+@@ -598,6 +603,15 @@
+ // SDE SSPP clear_ubwc_error writes BIT(31) to the affected RECT0 status.
+ // Only the presenter can do this, with the current scanout still pinned.
+ // Never use the status-excluded layout check for acceptance.
++// Under KeyGuard, compare the driver's immutable serial, not GOP's LRU.
++static bool samePin(const native_dpu::LayerDesc &layer, const native_dpu::SurfaceKey &pin) {
++    if (layer.iova == kBootPhys) return !pin.first && !pin.mappingSerial;
++    const auto key = withSerial(layer.surface);
++    return key.mappingSerial && pin.mappingSerial == key.mappingSerial &&
++           pin.iova == layer.iova && pin.first == key.first && pin.middle == key.middle &&
++           pin.last == key.last && pin.anchorPa == key.anchorPa && pin.pages == key.pages;
++}
++
+ static bool decoderRecovered(const native_dpu::LayerDesc &L, uint32_t source, uint32_t frame) {
+     const bool replacement = gDpu.replacing && gDpu.pending && &L == &gDpu.staged;
+     const bool boot = replacement && L.iova == kBootPhys && !L.ubwc.active;
+@@ -620,13 +634,36 @@
+             rd32(base+kSsppUbwcMetaStatus)!=meta[i]) return false;
+     }
+     if (counterSource()!=source || rd32(kCtlFlush) || rd32(source)!=frame) return false;
++    {
++        KeyGuard guard;
++        if (!samePin(gDpu.shown,gLive) || (gDpu.pending && !samePin(gDpu.staged,gStaged)))
++            return false;
++    }
+     if (!dirty && gDpu.faultSource==source && gDpu.faultFrame!=UINT32_MAX)
+         return int32_t(frame-gDpu.faultFrame)>0;
+     gDpu.faultSource=source;
+     gDpu.faultFrame=frame;
+     for (unsigned i=0; i<kMaxPipes; ++i) {
+         const uint32_t base=gDpu.pipes[i].off;
+-        if (!status[i] || (gDpu.ackMask & (1u<<i))) continue;
++        // RECT0 has independent status and metadata W1C registers.
++        // Never clear a second indication in the same class on this post.
++        const uint32_t bit = 1u << i;
++        if (meta[i] && !(gDpu.metaAck & bit)) {
++            if (counterSource()!=source || rd32(kCtlFlush) || rd32(source)!=frame ||
++                rd32(base+kSsppUbwcErrorStatus)!=status[i] ||
++                rd32(base+kSsppUbwcMetaStatus)!=meta[i]) return false;
++            gDpu.metaAck |= bit;
++            gDpu.metaFrame = frame;
++            wr32(base+kSsppUbwcMetaStatus,1u<<31);
++            dsb();
++            const uint32_t after = rd32(base+kSsppUbwcMetaStatus);
++            IOLog("HOUJI-DPU10 meta pipe=%x status=%x fc=%u after=%x\n",
++                  base,meta[i],frame,after);
++            if (after) gDpu.metaStuck = true;
++            // Re-sample both pipes before a different clear.
++            return false;
++        }
++        if (!status[i] || (gDpu.ackMask & bit)) continue;
+         if (counterSource()!=source || rd32(kCtlFlush) || rd32(source)!=frame ||
+             rd32(base+kSsppUbwcErrorStatus)!=status[i] ||
+             rd32(base+kSsppUbwcMetaStatus)!=meta[i]) return false;
+@@ -817,9 +854,10 @@
+         !gDpu.latches || gDpu.presents!=gDpu.latches || !gDpu.confirmAbs ||
+         gDpu.pipeCount!=kMaxPipes || gDpu.flushMask!=3 || !source ||
+         source!=counterSource() || gDpu.ackFrame==UINT32_MAX ||
+-        gDpu.ackMask!=2u || rd32(kCtlFlush) || next.iova==old.iova) return false;
++        gDpu.metaStuck || gDpu.ackMask!=2u || rd32(kCtlFlush) || next.iova==old.iova) return false;
+     const uint32_t fc=rd32(source);
+-    if (fc==UINT32_MAX || int32_t(fc-gDpu.ackFrame)<2) return false;
++    if (fc==UINT32_MAX || int32_t(fc-gDpu.ackFrame)<2 ||
++        (gDpu.metaAck && int32_t(fc-gDpu.metaFrame)<=0)) return false;
+     const uint32_t vig=gDpu.pipes[1].off;
+     const uint32_t fault=rd32(vig+kSsppUbwcErrorStatus);
+     if (!gDpu.recurrenceLogged) {
+@@ -853,7 +891,7 @@
+     // The new generation must get its own post-flush, later clean edge.
+     // A lingering status gets one acknowledgement on that generation only.
+     gDpu.replacing=true;
+-    gDpu.ackMask=0;
++    gDpu.ackMask=gDpu.metaAck=0;
+     gDpu.ackFrame=UINT32_MAX;
+     gDpu.faultFrame=fc;
+     return true;
+@@ -904,7 +942,10 @@
+         return decline(matching ? Pipes : Companion);
+     }
+ 
+-    gDpu.checkExt = L.ubwc.active != gDpu.pipeUbwcActive || gDpu.replacing;
++    // Reissue and verify geometry and CDP on both pipes after any fault.
++    if (gDpu.refreshPipes) fastFlip = false;
++    gDpu.checkExt = gDpu.refreshPipes || L.ubwc.active != gDpu.pipeUbwcActive || gDpu.replacing;
++    gDpu.refreshPipes = false;
+     if (L.ubwc.active) {
+         if (fastFlip && gDpu.pipeUbwcActive && !gDpu.replacing) {
+             for (unsigned p = 0; p < gDpu.pipeCount; ++p) {
+@@ -992,6 +1033,9 @@
+     bool released;
+     {
+         KeyGuard guard;
++        // An eviction can preserve the sampled physical pages. Retain
++        // both pins until the same two generations reach the clean edge.
++        if (!samePin(gDpu.shown,gLive) || !samePin(gDpu.staged,gStaged)) return false;
+         released = gLive.first && gLive.mappingSerial != gStaged.mappingSerial &&
+                    gLive.mappingSerial != gPreview.mappingSerial;
+         gLive = gStaged;

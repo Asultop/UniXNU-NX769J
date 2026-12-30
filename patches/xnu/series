@@ -75,6 +75,9 @@ nx769j-hid-personality.patch
 nx769j-watchdogd-not-fatal.patch
 nx769j-user-brk-report.patch
 nx769j-native-4k-page-shift.patch
+nx769j-resident-4k-shared-region.patch
+nx769j-resident-dyld-slide.patch
+nx769j-resident-dyld-slide-debug.patch
 nx769j-console-mute.patch
 nx769j-probes.patch
 nx769j-exec-swap.patch

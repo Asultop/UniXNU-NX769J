@@ -22,6 +22,8 @@ static uint64_t mach_absolute_time() { return ticks; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t * 125 / 3; }
 static bool PE_parse_boot_argn(const char *, void *, unsigned) { return false; }
 static void IOSleep(unsigned) {}
+static thread_t current_thread() { return nullptr; }
+static kern_return_t thread_terminate(thread_t) { return KERN_SUCCESS; }
 #include "GoodixTouch.cpp"
 using namespace nx769j_touch;
 static bool accept = true;
@@ -66,8 +68,10 @@ int main() {
         handle_event(contacts);
     };
     assert(nx769j_last_touch_abs() == 0);
+    assert(!nx769j_touch_busy());
     event(1000, 10, true);
     assert(reports == 0 && rate.window.samples == 0);
+    assert(!nx769j_touch_busy());
     event(2000, 10);
     assert(nx769j_last_touch_abs() == 2008 * 24);
     event(3000, 10);
@@ -94,6 +98,25 @@ int main() {
     event(45000, 25);
     assert(rate.window.hidGap.count == 1);
     assert(nx769j_last_touch_abs() == 45008 * 24);
+    ticks = 900000 * 24;
+    assert(nx769j_touch_busy()); // long press, no movement or new IRQ
+    event(910000, 25);
+    assert(nx769j_last_touch_abs() == 45008 * 24);
+    accept = false;
+    event(920000, -1);
+    ticks = 1170005 * 24 - 1;
+    assert(nx769j_touch_busy());
+    ++ticks;
+    assert(!nx769j_touch_busy());
+    accept = true;
+    delivery.retry(send_report);
+    event(1300000, -1);
+    assert(!nx769j_touch_busy()); // empty IRQ must not extend cooldown
+    event(1310000, 42);
+    publish(contacts, ContactFrame{}, true);
+    assert(nx769j_touch_busy());
+    ticks += 250000 * 24;
+    assert(!nx769j_touch_busy());
 
     TouchRate multi{};
     ContactFrame pair{};

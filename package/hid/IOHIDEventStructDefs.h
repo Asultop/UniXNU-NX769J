@@ -255,6 +255,10 @@ typedef struct {
     uint32_t options;
     uint8_t depth;
     uint8_t reserved[3];
+    uint16_t usagePage;
+    uint16_t usage;
+    uint8_t ungroupForLegacy;
+    uint8_t reservedCollection[3];
 } IOHIDCollectionEventData;
 
 typedef struct {
@@ -302,6 +306,12 @@ typedef struct {
     IOFixed l5;
     IOFixed r4;
     IOFixed r5;
+    struct {
+        IOFixed m1;
+        IOFixed m2;
+        IOFixed m3;
+        IOFixed m4;
+    } bottom;
 } __IOHIDGameControllerEventData;
 
 typedef struct {
@@ -336,40 +346,42 @@ typedef struct {
     uint8_t depth;
     uint8_t reserved[3];
     struct {
-        IOFixed x;
-        IOFixed y;
-        IOFixed z;
+        IOHIDDouble x;
+        IOHIDDouble y;
+        IOHIDDouble z;
     } position;
-    uint32_t transducerIndex;
     uint32_t transducerType;
+    uint32_t buttonMask;
     uint32_t identity;
     uint32_t eventMask;
     uint32_t childEventMask;
-    uint32_t buttonMask;
-    IOFixed pressure;
-    IOFixed auxPressure;
-    IOFixed twist;
+    uint32_t transducerIndex;
+    IOHIDDouble pressure;
+    IOHIDDouble auxPressure;
+    struct {
+        IOHIDDouble twist;
+    } angle;
     uint32_t orientationType;
     union  {
         struct {
-            IOFixed x;
-            IOFixed y;
+            IOHIDDouble x;
+            IOHIDDouble y;
         } tilt;
         struct {
-            IOFixed altitude;
-            IOFixed azimuth;
-            IOFixed quality;
-            IOFixed density;
-            IOFixed majorRadius;
-            IOFixed minorRadius;
+            IOHIDDouble altitude;
+            IOHIDDouble azimuth;
+            IOHIDDouble quality;
+            IOHIDDouble density;
+            IOHIDDouble majorRadius;
+            IOHIDDouble minorRadius;
         } polar;
         struct {
-            IOFixed quality;
-            IOFixed density;
-            IOFixed irregularity;
-            IOFixed majorRadius;
-            IOFixed minorRadius;
-            IOFixed accuracy;
+            IOHIDDouble quality;
+            IOHIDDouble density;
+            IOHIDDouble irregularity;
+            IOHIDDouble majorRadius;
+            IOHIDDouble minorRadius;
+            IOHIDDouble accuracy;
         } quality;
     } orientation;
     uint32_t generationCount;
@@ -807,5 +819,38 @@ typedef struct {
 typedef struct {
     IOHIDPointerEventData base;
 } __IOHIDPointerEventData;
+
+typedef struct {
+    uint32_t size;
+    IOHIDEventType type;
+    uint32_t options;
+    uint8_t depth;
+    uint8_t reserved[3];
+    uint32_t rate;
+    uint32_t reservedRate;
+    IOHIDDouble confidence;
+    uint16_t location;
+    uint16_t reservedLocation;
+    uint32_t generationCount;
+} IOHIDHeartRateEventData;
+
+typedef struct {
+    IOHIDHeartRateEventData base;
+} __IOHIDHeartRateEventData;
+
+typedef struct {
+    uint32_t size;
+    IOHIDEventType type;
+    uint32_t options;
+    uint8_t depth;
+    uint8_t reserved[3];
+    IOHIDDouble angle;
+    IOHIDDouble reservedAngle[2];
+    uint8_t reservedHinge[8];
+} IOHIDHingeAngleEventData;
+
+typedef struct {
+    IOHIDHingeAngleEventData base;
+} __IOHIDHingeAngleEventData;
 
 #endif

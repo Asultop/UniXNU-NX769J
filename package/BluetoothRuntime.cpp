@@ -49,7 +49,8 @@ Region gGcc, gUart, gPins;
 qbt *gController;
 IOLock *gStateLock;
 IOService *gRadio;
-unsigned gDepth, gRxDepth, gPending, gIrqMasked;
+unsigned gDepth, gRxDepth, gPending;
+nx769j_bt::UartInterrupt gInterrupt;
 bool gIrqAttached, gConfigured, gPinOwner, gPowerOwner, gReceiver, gReady;
 bool gFlowEnabled, gRxPaused, gVoteOwner, gWcnOwner;
 volatile unsigned gPowerRequest;
@@ -106,9 +107,10 @@ void waitUntil(void *, uint64_t deadline) {
         thread_block(THREAD_CONTINUE_NULL);
 }
 
+int maskInterrupt(bool masked) { return armcpu_spi_mask(kIrq, masked); }
+
 void interrupt(void *) {
-    armcpu_spi_mask(kIrq, true);
-    __atomic_store_n(&gIrqMasked, 1, __ATOMIC_RELEASE);
+    gInterrupt.interrupt(maskInterrupt(true));
     ADD(irqs, 1);
     wake(nullptr);
 }
@@ -208,6 +210,10 @@ void setRxPaused(bool paused) {
 }
 
 void pump(void *) {
+    if (!gInterrupt.healthy()) {
+        qbt_fail(gController, -EIO);
+        return;
+    }
     const uint32_t master = gUart.va[G_M_IRQ / 4];
     const uint32_t secondary = gUart.va[G_S_IRQ / 4];
     if (secondary) write(gUart.va, G_S_CLEAR, secondary);
@@ -241,8 +247,7 @@ void pump(void *) {
         }
         ADD(rx, gRx.length);
     }
-    if (__atomic_exchange_n(&gIrqMasked, 0, __ATOMIC_ACQ_REL))
-        armcpu_spi_mask(kIrq, false);
+    if (!gInterrupt.resume(maskInterrupt)) qbt_fail(gController, -EIO);
 }
 
 int flow(void *, bool enabled) {
@@ -388,8 +393,8 @@ int prepare() {
     gReceiver = true;
     gRx = {};
     writeRfrLocked();
+    if (!gInterrupt.resume(maskInterrupt, true)) return -EIO;
     write(gUart.va, G_IRQ_EN, 12);
-    armcpu_spi_mask(kIrq, false);
     SET(lines, lineState());
     SET(stage, 5);
     return 0;
@@ -397,10 +402,12 @@ int prepare() {
 
 int stop() {
     if (gConfigured) {
-        if (gIrqAttached) armcpu_spi_mask(kIrq, true);
         write(gUart.va, G_IRQ_EN, 0);
         write(gUart.va, G_M_IRQ_EN, 0);
         write(gUart.va, G_S_IRQ_EN, 0);
+        // Keep the UART, vote and rail ownership for a later stop if the
+        // route cannot be masked. ArmCpu retains the handler until reset.
+        if (gIrqAttached && !gInterrupt.park(maskInterrupt)) return -EIO;
         if (gUart.va[G_STATUS / 4] & G_S_ACTIVE) write(gUart.va, G_S_CTRL, G_CANCEL);
         if (gUart.va[G_STATUS / 4] & G_M_ACTIVE) write(gUart.va, G_M_CTRL, G_CANCEL);
         for (unsigned i = 0; i < 1000 && (gUart.va[G_STATUS / 4] & 0x1001u); ++i) IODelay(1);
@@ -436,12 +443,12 @@ int stop() {
     return 0;
 }
 
-void publish() {
-    if (gRadio) return;
+int publish() {
+    if (gRadio) return 0;
     IOService *radio = OSTypeAlloc(IOService);
     if (!radio || !radio->init()) {
         OSSafeReleaseNULL(radio);
-        return;
+        return -ENOMEM;
     }
     radio->setName("bluetooth");
     radio->setProperty("compatible", "qcom,wcn7850-bt");
@@ -452,7 +459,7 @@ void publish() {
     radio->setProperty("local-mac-address", gAddress, sizeof(gAddress));
     if (!radio->attach(IOService::getPlatform())) {
         radio->release();
-        return;
+        return -EIO;
     }
     OSSharedPtr<IORegistryEntry> node(
         IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane), OSNoRetain);
@@ -462,6 +469,7 @@ void publish() {
     if (chosen) chosen->setProperty("mac-address-bluetooth0", gAddress, sizeof(gAddress));
     gRadio = radio;
     radio->registerService();
+    return 0;
 }
 
 void worker(void *, wait_result_t) {
@@ -490,8 +498,13 @@ void worker(void *, wait_result_t) {
                 error = stop();
                 if (!error) error = prepare();
                 if (!error) error = qbt_boot(gController, nx769j_bt::kRunBaud, gAddress);
-                if (!error) publish();
-                else if (const int cleanup = stop()) error = cleanup;
+                if (!error) {
+                    error = publish();
+                    if (error) (void)qbt_shutdown(gController);
+                }
+                if (error) {
+                    if (const int cleanup = stop()) error = cleanup;
+                }
             } else if (!on) {
                 if (gReady) error = qbt_shutdown(gController);
                 if (const int cleanup = stop()) error = cleanup;

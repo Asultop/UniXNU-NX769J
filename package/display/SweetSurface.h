@@ -15,6 +15,10 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSObject.h>
 #include <mach/mach_types.h>
+#ifdef NX769J_RESIDENT_IO
+#include <IOKit/IOLocks.h>
+namespace nx_values { struct Blob; }
+#endif
 
 #define SWEET_SURFACE_MAX_PLANES        20
 
@@ -45,6 +49,15 @@ public:
 
 	/* Kernel address of the pixels (mapped on first use), or 0. */
 	uintptr_t kernelAddress();
+#ifdef NX769J_RESIDENT_IO
+	nx_values::Blob *values = nullptr;
+	IOLock *valueLock = nullptr;
+	volatile uint64_t *sharedUse()
+	{
+		auto *base = state ? static_cast<uint8_t *>(state->getBytesNoCopy()) : nullptr;
+		return base ? reinterpret_cast<volatile uint64_t *>(base + 0x18) : nullptr;
+	}
+#endif
 };
 
 /* Retained surface for an id, or NULL. */

@@ -1,0 +1,20 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -209,5 +209,5 @@
+ extern "C" {NativeAdrenoCallRec *native_adreno_call_ring;volatile uint32_t native_adreno_call_count;int proc_selfpid(void);}
+ /* A call's lock clock: [0] waited for the lock, [1] held it (mach units), [2] when it was last taken. */
+-enum {LockWaited,LockHeld,LockSince,LockClockWords};
++enum {LockWaited,LockHeld,LockSince,LockRetire,LockClockWords};
+ static void lockTimed(uint64_t *clock);
+ static void unlockTimed(uint64_t *clock);
+@@ -1404,5 +1404,10 @@
+                 if(!retry_retire_busy || rc!=kIOReturnBusy || !g.retire_in_flight || !connection->live_)return false;
+                 if(freeing)connection->core_->collectFreedPages(nullptr);
++                // The wait drops and reacquires g.lock. Keep this span inside
++                // the existing GM interval and split it out for Method 21.
++                const bool timed=lockWait && method==NativeAdrenoMethodSubmitManifestFlex;
++                const uint64_t before=timed?mach_absolute_time():0;
+                 waitRetireIdleLocked();
++                if(timed)lockWait[LockRetire]+=mach_absolute_time()-before;
+                 if(freeing && connection->live_)connection->core_->collectFreedPages(&freed);
+                 return true;

@@ -1,0 +1,74 @@
+--- a/GpuPower.cpp
++++ b/GpuPower.cpp
+@@ -67,7 +67,7 @@
+ } // namespace nx769j_clock
+ #endif
+ #ifdef NX769J_RESIDENT_IO
+-#include "Nx769jGpuVote.h"
++#include "FrameBandwidth.h"
+ extern "C" {
+ #include "../usb/Nx769jObserverUsb.h"
+ bool nx769j_render_power_snapshot(uint64_t *, uint64_t *, uint64_t *);
+@@ -609,10 +609,15 @@
+ struct VoteExchange {
+     unsigned level = 0, bw = 0, rc = AdrenoHfiInvalid;
+     uint32_t error = 0;
+-    Vote::Result send(unsigned target) {
++    Vote::Result send(unsigned target, bool high) {
+         level = target;
+         if (ShengGmuPerfVote(level,&bw) != level || !bw || bw >= gStartup.bandwidth_count ||
+             !voteReady()) return Vote::Uncertain;
++        if (high) {
++            if (level != Vote::Render || bw != 3 || !nx769j_frame::Bandwidth::supported(gStartup))
++                return Vote::RefusedBeforeSend;
++            bw = 4;
++        }
+         const uint32_t payload[] = {1,level,bw};
+         uint32_t out[16];
+         size_t count = 0;
+@@ -648,6 +653,8 @@
+     constexpr unsigned required = NX_OBSERVER_USB_LIVE | NX_OBSERVER_USB_CONFIGURED |
+         NX_OBSERVER_USB_DTR | NX_OBSERVER_USB_EDL | NX_OBSERVER_USB_XNU_WD;
+     Vote policy;
++    nx769j_frame::Bandwidth bandwidth;
++    const bool validRoute = nx769j_frame::Bandwidth::supported(gStartup);
+     unsigned changes = 0, touch = 1;
+     PE_parse_boot_argn("nx769j-gpu-touch",&touch,sizeof(touch));
+     const bool interactive = touch == 1;
+@@ -713,7 +720,10 @@
+             !stopping && supervised && !mv && cooling && s.peak_dC >= 450 && s.peak_dC < 550);
+ #endif
+ #endif
+-        if (target != policy.current) {
++        uint64_t finished = 0;
++        if (stamp && stamp == observed) absolutetime_to_nanoseconds(stamp, &finished);
++        bool high = validRoute && bandwidth.demand(target, mv, s.peak_dC, ns, finished, jobs, ticks);
++        if (target != policy.current || high != bandwidth.raised) {
+             unsigned free = 0;
+             if (__atomic_compare_exchange_n(&gPerformanceOwner,&free,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+                 // A recovery or quiesce can arrive between sampling and ownership.
+@@ -725,12 +735,13 @@
+                     // A real touch still has its own supply and thermal checks.
+                     target = policy.target(UINT64_MAX,touchAge,s.peak_dC,mv);
+                 }
++                if (stopping || !stamp || nx769j_render_power_inactive()) high = false;
+                 VoteExchange attempt{}, fallback{};
+ #if defined(NX769J_GPU_CLOCK_AUDIT) && NX769J_GPU_CLOCK_AUDIT
+                 nx769j_clock::meter.invalidate();
+ #endif
+-                const bool ok = policy.transition(target,[&](unsigned level) {
+-                    return (attempt.level ? fallback : attempt).send(level);
++                const bool ok = bandwidth.transition(policy,target,high,[&](unsigned level,bool raise) {
++                    return (attempt.level ? fallback : attempt).send(level,raise);
+                 });
+                 __atomic_store_n(&gPerformanceOwner,0u,__ATOMIC_RELEASE);
+                 // Never hold off CP recovery for the console.
+@@ -743,7 +754,7 @@
+         }
+         static_assert(Vote::Touch < 16 && Vote::Render < 16);
+         const bool confirmed = !stopping && healthy && supervised && mv &&
+-            target == policy.current && (target == Vote::Touch || target == Vote::Render);
++            target == policy.current && high == bandwidth.raised && (target == Vote::Touch || target == Vote::Render);
+         __atomic_store_n(&gTbVoteReceipt, confirmed ? (sampleStart & ~15ull) | target : 0ull,
+                          __ATOMIC_RELEASE);
+         if (stopping && policy.current == Vote::Floor) break;

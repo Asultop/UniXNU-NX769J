@@ -1,0 +1,67 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -187,4 +187,5 @@
+ } g;
+ }
++#include "Nx769jGpuDrain.inc"
+ /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
+  * fence, [4] the last restart's IOReturn, [5] submissions replayed so far, [6] hangs with a guilty job, [7] hangs of the kernel's own VM. */
+@@ -208,5 +209,5 @@
+         IOLockLock(g.lock);
+         bool hung=false;
+-        if(g.submit && !g.submit->hangCheck(&hung) && hung) {
++        if(!nx769j_gpu_admission_closed() && g.submit && !g.submit->hangCheck(&hung) && hung) {
+             native_adreno_recovery[0]=native_adreno_recovery[0]+1;
+             if(g.restart) {
+@@ -334,4 +335,5 @@
+     if(!core)return false;
+     IOLockLock(g.lock);
++    if(nx769j_gpu_admission_closed()) {IOLockUnlock(g.lock);delete core;return false;}
+     bool ok=false;
+     const bool server=!kernel && !strncmp(name_,"backboardd",sizeof name_);
+@@ -947,5 +949,5 @@
+ {
+     if(handler)*handler=nullptr;
+-    if(!handler || !g.published)return kIOReturnNotReady;
++    if(!handler || !g.published || nx769j_gpu_admission_closed())return kIOReturnNotReady;
+     /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so
+      * that a sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. */
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -5,4 +5,5 @@
+ #include "AdrenoPM4.h"
+ #include "Nx769jProducerStats.h"
++extern "C" bool nx769j_gpu_admission_closed(void);
+ extern "C" int32_t nx769j_presenter_pid(void);
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+@@ -445,4 +446,9 @@
+     uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock,const nx769j_access::Plan *plan)
+ {
++    if(nx769j_gpu_admission_closed()) {
++        next_owner_=0;
++        if(fence)*fence=0;
++        return kIOReturnNotReady;
++    }
+     nx769j_fence::Idle::Dispatch publishing(display_idle_);
+     const int32_t owner=next_owner_;
+@@ -899,4 +905,5 @@
+     if(!attached_)return kIOReturnNotReady;
+     if(!restart)return kIOReturnUnsupported;
++    if(nx769j_gpu_admission_closed())return kIOReturnNotReady;
+     display_idle_.disable();
+     /* The newest fence of either ring and what the CP last wrote on the ring the restart left it on (the first ring). */
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -4,4 +4,5 @@
+ #include "NativeAdrenoUserClient.h"
+ #include "Nx769jGpuCoherence.h"
++extern "C" bool nx769j_gpu_admission_closed(void);
+ #include <kern/task.h>
+ #include <sys/resource_private.h>   /* PRIO_DARWIN_GPU_*: the process's GPU role, set by the system */
+@@ -440,5 +441,5 @@
+ {
+     if(!request || !reply)return kIOReturnBadArgument;reply->fence=0;
+-    if(!open_)return kIOReturnNotReady;
++    if(!open_ || nx769j_gpu_admission_closed())return kIOReturnNotReady;
+     if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers ||
+         request->reserved)return kIOReturnBadArgument;

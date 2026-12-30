@@ -1,0 +1,54 @@
+--- a/HoujiDpu10Backend.cpp
++++ b/HoujiDpu10Backend.cpp
+@@ -479,13 +479,28 @@
+     return key.mapping && native_adreno_surface_fences(&key, 1, issued, retired, status);
+ }
+ 
+-bool dpu10ScanoutBusy(void *, uint64_t surfaceKey) {
+-    if (!surfaceKey || !gScanoutLock) return false;
+-    KeyGuard guard;
++static bool busyLocked(uint64_t surfaceKey) {
+     auto uses = [surfaceKey](const native_dpu::SurfaceKey &key) {
+         return key.first == surfaceKey || key.anchorPa == surfaceKey;
+     };
+     return uses(gStaged) || uses(gLive) || uses(gReserved) || uses(gPreview);
++}
++
++bool dpu10ScanoutBusy(void *, uint64_t surfaceKey) {
++    if (!surfaceKey || !gScanoutLock) return false;
++    KeyGuard guard;
++    return busyLocked(surfaceKey);
++}
++
++// Withdraw a declined post and test the other pins in one critical section.
++// The wakeup can enter the publisher and must run outside the pin lock.
++static void withdrawStaged(uint64_t first) {
++    {
++        KeyGuard guard;
++        gStaged = {};
++        if (first && busyLocked(first)) return;
++    }
++    native_adreno_scanout_released();
+ }
+ 
+ uint32_t dpu10ActiveScanoutKeys(void *, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
+@@ -920,8 +935,7 @@
+         uint32_t issued = 0, retired = 0, status = 0;
+         const bool ready=dpu10QuerySurfaceFences(nullptr, &L.surface, 1, &issued, &retired, &status);
+         if (!ready || int32_t(retired - issued) < 0) {
+-            { KeyGuard guard; gStaged = {}; }
+-            if (!dpu10ScanoutBusy(nullptr, key.first)) native_adreno_scanout_released();
++            withdrawStaged(key.first);
+             if (!ready && status == native_dpu::kFenceLockContended)
+                 gDpu.deferredFence = key;
+             return decline(ready ? Writer :
+@@ -936,8 +950,7 @@
+     if (!matching || (!observe(gDpu.shown, frame, true, 0, true) && !replaceFailedImage(L))) {
+         IOLockUnlock(gUbwcLock);
+         if (key.first) {
+-            { KeyGuard guard; gStaged = {}; }
+-            if (!dpu10ScanoutBusy(nullptr, key.first)) native_adreno_scanout_released();
++            withdrawStaged(key.first);
+         }
+         return decline(matching ? Pipes : Companion);
+     }

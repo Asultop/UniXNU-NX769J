@@ -39,6 +39,8 @@ def check_toml(root: Path) -> tuple[dict, dict]:
         if not (root / name).is_file():
             fail(f'{name}: missing')
     for path in sorted(root.rglob('*.toml')):
+        if path.relative_to(root).parts[0] in ('.git', 'out'):
+            continue
         load(path)
     return load(root / 'board.toml'), load(root / 'porting.toml')
 

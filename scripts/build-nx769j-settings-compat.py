@@ -18,7 +18,7 @@ INSTALL_NAME = "/private/var/nx769j-settings/libnx769j_settings_compat.dylib"
 INJECT_LINE = "; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences"
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_ARM64E = 2
-INJECT_CONFIG = "/etc/inject.conf"
+INJECT_CONFIG = "/private/var/nx769j-settings/inject.conf"
 RUNTIME_LOG_MARKER = "[nx769j-settings] loaded in Preferences"
 KERNEL_EXEC_INJECT_MARKERS = (b"kern.exec_inject", b"LIBRARY NAME")
 

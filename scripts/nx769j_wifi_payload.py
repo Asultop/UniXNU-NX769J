@@ -7,8 +7,8 @@ import zlib
 
 PAGE = 4096
 LIMIT = 256 << 20
-BASE = 'ede64c080d0b128d5202757d3f0520eb3c0f139f1474a1dfc3a63b9937e62fbb'
-POSTER_BASE = 'd22f00d124837c4d667f77c837fad459cf607204bb82b175dacabebf6720c37e'
+BASE = 'b869be4c51f96cc8810cc1feccea17d37196c30dd5d5fec7ae87c4a9a10c4823'
+POSTER_BASE = 'eceaa24ea0ca0cb59a80e063edffeb220ddb992834ea8315723d1ce794f8a80d'
 # System ExtensionKit processes observed on NX769J. @ios-apps covers the
 # PosterBoard application but not these top-level .appex executables.
 POSTERS = (b'CollectionsPoster', b'ClockPosterExtension', b'MercuryPosterExtension',
@@ -140,10 +140,10 @@ def with_firmware(base, directory, *, posters=False):
 
 
 def verify_addon(data, *, posters=None):
-    require(3900296 < len(data) <= 64 << 20, 'Invalid addon size')
+    require(3893936 < len(data) <= 64 << 20, 'Invalid addon size')
     require(struct.unpack_from('<8sIIQ', data) == (b'NGPUADD2', 11 + len(SIZES), 0, len(data)),
             'Invalid extended addon')
-    for enabled, pos, expected in ((False, 3900296, BASE), (True, 3900408, POSTER_BASE)):
+    for enabled, pos, expected in ((False, 3893936, BASE), (True, 3894048, POSTER_BASE)):
         if posters is not None and enabled != posters:
             continue
         base = struct.pack('<8sIIQ', b'NGPUADD2', 11, 0, pos) + data[24:pos]

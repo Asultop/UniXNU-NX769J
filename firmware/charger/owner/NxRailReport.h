@@ -8,7 +8,10 @@
 #define NX_RAIL_WORDS 22U
 /* Diagnostic marker. It authorizes a kernel read, never a cached baseline. */
 #define NX_RAIL_PROVIDER_DENIED 6U
+#define NX_RAIL_PROVIDER_LOADED_ONLY 7U
+#define NX_RAIL_PROVIDER_FV_ERROR 8U
 #define NX_RAIL_EFI_ACCESS_DENIED 0x800000000000000fULL
+#define NX_RAIL_PROVIDER_COUNT 18U
 enum { NxRailAbsent, NxRailNoDrv, NxRailObserved };
 enum { NxRailEmpty, NxRailProviderMissing, NxRailDbMissing, NxRailCacheInvalid, NxRailCaptured };
 typedef struct {

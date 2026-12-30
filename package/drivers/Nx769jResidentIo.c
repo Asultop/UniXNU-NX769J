@@ -88,21 +88,20 @@ int nx769j_resident_claim_panel(void) {
     return 0; // Retry the held frame at the next tick after CPU0 finishes.
 }
 
+#include "Nx769jResidentDisk.inc"
+
 extern int nx769j_resident_ufs_read(uint64_t,unsigned,void *);
-extern int nx769j_ufs_drain(void);
-int nx769j_resident_disk_stop(void);
-static int disk_stopped;
-static int disk_available(void) {
-    struct nx_resident_page *page=&nx769j_resident_page;
-    return !disk_stopped && !page->stop && page->online==2 && page->blocks==NX_UNIXNU_BLOCKS;
-}
-int nx769j_resident_disk_stop(void) {
+#if defined(NX769J_UFS_ROOT_PAIR) && NX769J_UFS_ROOT_PAIR
+extern int nx769j_resident_ufs_read_pair(uint64_t,void *,void *);
+int nx769j_resident_read_pair(uint64_t,void *,void *);
+int nx769j_resident_read_pair(uint64_t block,void *first,void *second) {
+    if (!first || !second || first==second || block>NX_UNIXNU_BLOCKS-2*NX_READ_BLOCKS) return EINVAL;
     lck_mtx_lock(&nx_disk_lock);
-    disk_stopped=1;
-    int ok=nx769j_ufs_drain();
+    const int result=disk_available() ? nx769j_resident_ufs_read_pair(block,first,second) : EIO;
     lck_mtx_unlock(&nx_disk_lock);
-    return ok;
+    return result;
 }
+#endif
 int nx769j_resident_read(uint64_t block,unsigned count,void *dst) {
     if (!dst || !count || count>NX_READ_BLOCKS || block>NX_UNIXNU_BLOCKS-count) return EINVAL;
     lck_mtx_lock(&nx_disk_lock);
@@ -119,5 +118,3 @@ void nx769j_resident_stop(void) {
     __asm__ volatile("dsb sy\nsev" ::: "memory");
     lck_mtx_unlock(&nx_disk_lock);
 }
-
-#include "Nx769jResidentDisk.inc"

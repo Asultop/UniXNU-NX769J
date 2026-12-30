@@ -1,0 +1,39 @@
+Add an EDL action to the menu: pick it and the phone enters 9008.
+
+Qualcomm's reset handler enters download mode for a platform-specific reset
+whose reason data is the "EDL" string, which EFIResetReason.h names
+STR_RESET_PLAT_SPECIFIC_EDL. That keeps recovery possible from the menu when the
+key combination is awkward or the panel is not responding.
+
+--- a/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -203,3 +203,4 @@
+   UniXNUActionReset,
+   UniXNUActionShutdown,
+   UniXNUActionExit,
++  UniXNUActionEdl,
+--- a/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1147,5 +1147,7 @@
+     } else if (AsciiStrCmp (Action, "shutdown") == 0) {
+       Entry->Action = UniXNUActionShutdown;
+     } else if (AsciiStrCmp (Action, "exit") == 0) {
+       Entry->Action = UniXNUActionExit;
++    } else if (AsciiStrCmp (Action, "edl") == 0) {
++      Entry->Action = UniXNUActionEdl;
+     } else if (AsciiStrCmp (Action, "tools") == 0) {
+--- a/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -24,8 +24,12 @@
+     case UniXNUActionShutdown:
+       UniXNULog ("action: shutdown");
+       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+       break;
+     case UniXNUActionExit:
+       UniXNULog ("action: exit");
+       return EFI_SUCCESS;
++    case UniXNUActionEdl:
++      UniXNULog ("action: edl");
++      gRT->ResetSystem (EfiResetPlatformSpecific, EFI_SUCCESS, sizeof (L"EDL"), (VOID *)L"EDL");
++      break;
+     default:

@@ -2,17 +2,19 @@
 """Build the NX769J side-key driver with the target IOKit compile record."""
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get('NX769J_KEYS_TREE') or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE, check_object  # noqa: E402
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
 SOURCES = (DEVICE / 'package/keys/Nx769jKeys.cpp',)
-OUT = ROOT / 'build/nx769j-keys'
+OUT = Path(os.environ.get('NX769J_KEYS_OUT') or ROOT / 'build/nx769j-keys').resolve()
 RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 
 
@@ -37,6 +39,35 @@ def compile_command(record, destination, source):
         index += 1
     if os.environ.get('UNIXNU_IPSW_BUILD') == '24A446':
         command.append('-DNX769J_KEY_MONITOR=1')
+        local = os.environ.get('NX769J_LOCAL_POWER', '0')
+        if local not in ('0', '1') or (local == '1' and os.environ.get('XNU_RESIDENT_IO') != '1'):
+            raise ValueError('Local power requires the 24A446 resident key observer')
+        pulse = os.environ.get('NX769J_FAN_PULSE', '0')
+        if pulse not in ('0', '1') or (pulse == '1' and
+                (local != '1' or os.environ.get('NX769J_HFS_SHADOW') != '1')):
+            raise ValueError('Fan pulse requires the resident shadow and local power observer')
+        auto = os.environ.get('NX769J_FAN_AUTO', '0')
+        touch = os.environ.get('NX769J_FAN_TOUCH', '0')
+        if touch not in ('0', '1') or (touch == '1' and auto != '1'):
+            raise ValueError('Touch cooling requires automatic cooling')
+        persistent = (os.environ.get('NX769J_HFS_SHADOW') == '0' and
+                      os.environ.get('NX769J_HFS_16G') == '1' and
+                      os.environ.get('NX769J_HFS_BV4') == '1' and
+                      os.environ.get('NX769J_APFS_APP_ALIAS') == '1')
+        if auto not in ('0','1') or (auto == '1' and
+                (local != '1' or pulse != '0' or
+                 (os.environ.get('NX769J_HFS_SHADOW') != '1' and not persistent))):
+            raise ValueError('Automatic cooling requires a supervised Data profile without the pulse')
+        if auto == '1':
+            command.append('-DNX769J_FAN_AUTO=1')
+            if touch == '1':
+                command.append('-DNX769J_FAN_TOUCH=1')
+            if persistent:
+                command.append('-DNX769J_HFS_16G=1')
+        if pulse == '1':
+            command.append('-DNX769J_FAN_PULSE=1')
+        if local == '1':
+            command.append('-DNX769J_LOCAL_POWER=1')
         if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') == '1' or os.environ.get('XNU_RESIDENT_IO') == '1':
             command.append('-DNX769J_KEY_HID=1')
     # The same warning set as build-nx769j-probes.py: XNU's own headers trip the rest.
@@ -44,6 +75,17 @@ def compile_command(record, destination, source):
                       '-Wno-missing-designated-field-initializers', '-Wno-reorder-init-list',
                       '-Wno-deprecated-enum-enum-conversion',
                       '-Wno-unnecessary-virtual-specifier', '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+
+
+def check_clock(obj):
+    # Darwin assembly treats a semicolon as a comment after ISB. An output
+    # constraint alone cannot prove the physical counter was actually read.
+    objdump = ['llvm-objdump'] if shutil.which('llvm-objdump') else ['xcrun', 'llvm-objdump']
+    code = subprocess.check_output([*objdump, '-d', str(obj)], text=True)
+    if not re.search(r'\bisb\s*\n[^\n]*\bmrs\s+x\d+,\s*cntpct_el0\b', code, re.I):
+        raise ValueError('Resident PMK8550 clock missing the ordered CNTPCT_EL0 read')
+    if not re.search(r'\bmrs\s+x\d+,\s*cntfrq_el0\b', code, re.I):
+        raise ValueError('Resident PMK8550 clock missing the counter frequency')
 
 
 def main():
@@ -64,6 +106,8 @@ def main():
         if result.returncode:
             raise SystemExit(result.stdout[-3500:])
         check_object(destination.read_bytes(), name)
+        if os.environ.get('XNU_RESIDENT_IO') == '1' and name == 'Nx769jKeys':
+            check_clock(destination)
         objects.append(destination)
     if os.environ.get('XNU_RESIDENT_IO') == '1':
         objects.extend(resident_hid(record))
@@ -110,7 +154,15 @@ def resident_hid(record):
         if result.returncode:
             raise SystemExit(result.stdout[-3500:])
         check_object(hid_object.read_bytes(), 'NativeHidInput')
-        objects.append(hid_object)
+        # Keep the NativeHidInput MetaClass constructor out of kernel C++ init.
+        # nx769j_hid_start registers it after IOHIDDevice exists.
+        hid_late = OUT / 'NativeHidInput.late.o'
+        subprocess.run([sys.executable, '-B', str(DEVICE / 'scripts/macho-object-edit.py'),
+                        '--empty-section=__DATA,__mod_init_func',
+                        '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+                        str(hid_object), str(hid_late)], check=True)
+        check_object(hid_late.read_bytes(), 'NativeHidInput.late')
+        objects.append(hid_late)
     family = OUT / 'Nx769jHidFamily.o'
     crec = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
     command = compiler(crec, family, DEVICE / 'package/hid/Nx769jHidFamily.c', ROOT)

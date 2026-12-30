@@ -1,0 +1,311 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -67,6 +67,10 @@
+ #include <kern/kalloc.h>
+ #include <kern/zalloc.h>
+ #include <kern/thread.h>
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++#include <kern/sched_prim.h>
++#include <kern/thread_call.h>
++#endif
+ #include <vm/pmap.h>
+ #include <vm/vm_pageout.h>
+ #include <vm/vm_map.h>
+@@ -104,7 +108,7 @@
+ static boolean_t ubc_cs_supports_multilevel_hash(struct cs_blob *blob);
+ static kern_return_t ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob);
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+-static int cs_native4k_prepare(vnode_t vp, struct cs_blob *blob);
++static int cs_native4k_prepare(vnode_t vp, struct cs_blob *blob, bool parallel);
+ #endif
+ 
+ ZONE_DEFINE_TYPE(ubc_info_zone, "ubc_info zone", struct ubc_info,
+@@ -5004,7 +5008,12 @@
+ 
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ 	/* Authenticate before publishing the signed object or taking its locks. */
+-	error = cs_native4k_prepare(vp, &tmp_blob);
++	bool parallel = false;
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++	/* Only the PID 1 fcntl path, never an exec image. */
++	parallel = !imgp && cputype == CPU_TYPE_ANY && proc_getpid(current_proc()) == 1;
++#endif
++	error = cs_native4k_prepare(vp, &tmp_blob, parallel);
+ 	if (error != 0) {
+ 		goto out;
+ 	}
+@@ -5898,18 +5907,146 @@
+ #define CS_NATIVE4K_CHUNK       (1024 * 1024)
+ #define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
+ 
++/* Both ranges borrow one already-read buffer and write disjoint page slots.
++ * Only the owner performs I/O, accounts the serial prefix and publishes. */
++struct cs_native4k_range {
++	const struct cs_blob *blob;
++	const uint8_t *buffer;
++	vm_offset_t storage;
++	uint64_t chunk;
++	size_t start, end;
++	unsigned long verified;
++	bool bad_hash;
++	int error;
++};
++
++static void
++cs_native4k_verify_range(struct cs_native4k_range *range)
++{
++	const struct cs_blob *blob = range->blob;
++	const CS_CodeDirectory *cd = blob->csb_cd;
++	const struct cs_hash *md = blob->csb_hashtype;
++	const char *lower = blob->csb_mem_kaddr;
++	const char *upper = lower + blob->csb_mem_size;
++
++	for (size_t block = range->start; block < range->end; block += 16384) {
++		union cs_hash_union ctx;
++		uint8_t digest[CS_HASH_MAX_SIZE];
++		const uint8_t *expected;
++		const uint8_t *data = range->buffer + block;
++		size_t length = MIN((size_t)16384, range->end - block);
++		uint64_t offset = range->chunk + block;
++		expected = hashes(cd, (uint32_t)(offset >> 14), md->cs_size, lower, upper);
++		if (expected == NULL) {
++			return;
++		}
++		md->cs_init(&ctx);
++		md->cs_update(&ctx, data, length);
++		md->cs_final(digest, &ctx);
++		if (bcmp(expected, digest, md->cs_size)) {
++			range->bad_hash = true;
++			return;
++		}
++		range->verified++;
++		for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
++			size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
++			vm_size_t index = (offset + sub) >> PAGE_SHIFT;
++			md->cs_init(&ctx);
++			md->cs_update(&ctx, data + sub, bytes);
++			md->cs_final(digest, &ctx);
++			memcpy((void *)(range->storage + index * md->cs_size), digest, md->cs_size);
++		}
++	}
++	range->error = 0;
++}
++
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++#if defined(NX769J_CS_POOL) && NX769J_CS_POOL == 1
++/* Each item owns eight 16 KiB signed blocks and their page slots. The
++ * callback never performs I/O. The pool joins all users of this stack
++ * frame before we reduce the results in logical file order. */
++extern int nx769j_boot_parallel(uint32_t, int (*)(void *, uint32_t, uint32_t), void *);
++#define CS_POOL_ITEMS 8
++#define CS_POOL_SPAN (CS_NATIVE4K_CHUNK / CS_POOL_ITEMS)
++struct cs_native4k_batch {
++	const struct cs_native4k_range *input;
++	struct {
++		unsigned long verified;
++		int error;
++		bool bad_hash;
++	} results[CS_POOL_ITEMS];
++};
++
++static int
++cs_native4k_item(void *arg, uint32_t item, uint32_t worker)
++{
++	struct cs_native4k_batch *batch = arg;
++	struct cs_native4k_range part = *batch->input;
++	if (item >= CS_POOL_ITEMS || worker >= 4) {
++		return EIO;
++	}
++	part.start = item * CS_POOL_SPAN;
++	part.end = part.start + CS_POOL_SPAN;
++	cs_native4k_verify_range(&part);
++	batch->results[item].verified = part.verified;
++	batch->results[item].error = part.error;
++	batch->results[item].bad_hash = part.bad_hash;
++	return 0;
++}
++
++static void
++cs_native4k_pool(struct cs_native4k_range *head)
++{
++	struct cs_native4k_batch batch = { .input = head };
++	for (unsigned i = 0; i < CS_POOL_ITEMS; ++i) {
++		batch.results[i].error = EIO;
++	}
++	head->error = nx769j_boot_parallel(CS_POOL_ITEMS, cs_native4k_item, &batch);
++	for (unsigned i = 0; !head->error && i < CS_POOL_ITEMS; ++i) {
++		head->verified += batch.results[i].verified;
++		head->bad_hash = batch.results[i].bad_hash;
++		head->error = batch.results[i].error;
++		if (!head->error && batch.results[i].verified != CS_POOL_SPAN / 16384) {
++			head->error = EIO;
++		}
++	}
++}
++#endif
++
++unsigned long cs_native4k_submitted = 0;
++unsigned long cs_native4k_canceled = 0;
++unsigned long cs_native4k_completed = 0;
++
++static void
++cs_native4k_worker(thread_call_param_t arg, thread_call_param_t unused)
++{
++	(void)unused;
++	cs_native4k_verify_range(arg);
++}
++#endif
++
+ __attribute__((noinline))
+ static int
+-cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
++cs_native4k_prepare(vnode_t vp, struct cs_blob *blob, bool parallel)
+ {
+ 	const CS_CodeDirectory *cd = blob->csb_cd;
+ 	const struct cs_hash *md = blob->csb_hashtype;
+ 	vm_offset_t storage = 0;
+ 	vm_size_t allocation = 0, count = 0;
+ 	uint8_t *buffer = NULL;
+-	uint64_t limit, offset, chunk;
++	uint64_t limit, chunk;
+ 	int error = EBADEXEC, ioflags;
+ 	kern_return_t kr;
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++	struct cs_native4k_range tail;
++	thread_call_t call = NULL;
++	unsigned long submitted = 0, canceled = 0, completed = 0;
++#if defined(NX769J_CS_POOL) && NX769J_CS_POOL == 1
++	unsigned long pooled = 0;
++#endif
++#else
++	(void)parallel;
++#endif
+ 
+ 	if (blob->csb_hash_pageshift <= PAGE_SHIFT) {
+ 		return 0;
+@@ -5944,6 +6081,12 @@
+ 	}
+ 	/* Executables are faulted in right after their signature is added and stay cached. */
+ 	ioflags = limit > CS_NATIVE4K_UNCACHED ? IO_NOCACHE : 0;
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++	if (parallel && limit > CS_NATIVE4K_UNCACHED && preemption_enabled()) {
++		call = thread_call_allocate_with_options(cs_native4k_worker, &tail,
++		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	}
++#endif
+ 	for (chunk = 0; chunk < limit; chunk += CS_NATIVE4K_CHUNK) {
+ 		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, limit - chunk);
+ 		int resid = 0;
+@@ -5963,37 +6106,60 @@
+ 			error = error ? error : EIO;
+ 			goto out;
+ 		}
+-		for (size_t block = 0; block < chunk_length; block += 16384) {
+-			union cs_hash_union ctx;
+-			uint8_t digest[CS_HASH_MAX_SIZE];
+-			const uint8_t *expected;
+-			const uint8_t *data = buffer + block;
+-			const char *lower = blob->csb_mem_kaddr;
+-			const char *upper = lower + blob->csb_mem_size;
+-			size_t length = MIN((size_t)16384, chunk_length - block);
+-			offset = chunk + block;
+-			expected = hashes(cd, (uint32_t)(offset >> 14), md->cs_size, lower, upper);
+-			if (expected == NULL) {
+-				error = EBADEXEC;
+-				goto out;
++		struct cs_native4k_range head = {
++			.blob = blob, .buffer = buffer, .storage = storage,
++			.chunk = chunk, .start = 0, .end = chunk_length,
++			.error = EBADEXEC,
++		};
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1 && defined(NX769J_CS_POOL) && NX769J_CS_POOL == 1
++		if (call && chunk_length == CS_NATIVE4K_CHUNK && preemption_enabled()) {
++			cs_native4k_pool(&head);
++			submitted++;
++			completed++;
++			pooled++;
++		} else
++#endif
++		{
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++			/* Split only at a signed block boundary, including a short last block. */
++			const size_t blocks = (chunk_length + 16383) / 16384;
++			const bool dispatched = call && blocks >= 2 && preemption_enabled();
++			if (dispatched) {
++				tail = head;
++				tail.start = head.end = (blocks / 2) * 16384;
++				(void)thread_call_enter(call);
++				submitted++;
+ 			}
+-			md->cs_init(&ctx);
+-			md->cs_update(&ctx, data, length);
+-			md->cs_final(digest, &ctx);
+-			if (bcmp(expected, digest, md->cs_size)) {
+-				os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
+-				error = EBADEXEC;
+-				goto out;
++#endif
++			cs_native4k_verify_range(&head);
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++			if (dispatched) {
++				/* Private ONCE call, one enter per join. Drain it even on a
++				 * head error before reusing the buffer or releasing storage. */
++				if (thread_call_cancel_wait(call)) {
++					canceled++;
++					if (!head.error) {
++						cs_native4k_verify_range(&tail);
++					}
++				} else {
++					completed++;
++				}
++				/* Report precisely the serial prefix up to the first error. */
++				if (!head.error) {
++					head.verified += tail.verified;
++					head.bad_hash = tail.bad_hash;
++					head.error = tail.error;
++				}
+ 			}
+-			os_atomic_inc(&cs_native4k_full_blocks, relaxed);
+-			for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
+-				size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
+-				vm_size_t index = (offset + sub) >> PAGE_SHIFT;
+-				md->cs_init(&ctx);
+-				md->cs_update(&ctx, data + sub, bytes);
+-				md->cs_final(digest, &ctx);
+-				memcpy((void *)(storage + index * md->cs_size), digest, md->cs_size);
+-			}
++#endif
++		}
++		os_atomic_add(&cs_native4k_full_blocks, head.verified, relaxed);
++		if (head.bad_hash) {
++			os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
++		}
++		if (head.error) {
++			error = head.error;
++			goto out;
+ 		}
+ 		os_atomic_add(&cs_native4k_hash_ticks, mach_absolute_time() - hash_start, relaxed);
+ 	}
+@@ -6009,6 +6175,21 @@
+ 	os_atomic_inc(&cs_native4k_ready_blobs, relaxed);
+ 	error = 0;
+ out:
++#if defined(NX769J_PARALLEL_CS) && NX769J_PARALLEL_CS == 1
++	if (call) {
++		(void)thread_call_free(call);
++	}
++	if (parallel && limit > CS_NATIVE4K_UNCACHED) {
++		os_atomic_add(&cs_native4k_submitted, submitted, relaxed);
++		os_atomic_add(&cs_native4k_canceled, canceled, relaxed);
++		os_atomic_add(&cs_native4k_completed, completed, relaxed);
++#if defined(NX769J_CS_POOL) && NX769J_CS_POOL == 1
++		printf("NX769J CSPOOL chunks=%lu slices=%lu max_workers=4\n", pooled, pooled * CS_POOL_ITEMS);
++#endif
++		printf("NX769J CSPAR bytes=%llu submitted=%lu canceled=%lu completed=%lu error=%d\n",
++		    (unsigned long long)limit, submitted, canceled, completed, error);
++	}
++#endif
+ 	kfree_data(buffer, CS_NATIVE4K_CHUNK);
+ 	if (storage) {
+ 		kmem_free(kernel_map, storage, allocation);

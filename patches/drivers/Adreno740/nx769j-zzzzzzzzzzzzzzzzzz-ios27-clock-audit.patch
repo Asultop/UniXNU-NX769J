@@ -1,0 +1,202 @@
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -5,4 +5,5 @@
+ #include <stddef.h>
+ #include <stdint.h>
++#include "Nx769jGpuClock.h"
+
+ /* A7XX command processor ring and timestamp fence, not a scheduler.
+@@ -80,10 +81,11 @@
+     IOReturn writeWptr(uint32_t value);
+     IOReturn readRptr(uint32_t *);
+-    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number);
++    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number,bool cycles);
+     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
+     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
+-    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield);
++    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield,bool cycles=false);
+     /* The one submission path: `number` is the fence this submission issues (the ring's next, or the caller's). */
+-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *issued);
++    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *issued,
++                         nx769j_clock::Probe *probe=nullptr);
+     IOReturn program();
+ public:
+@@ -151,4 +153,6 @@
+     /* Turns the timeline stamps on or off for the framed submissions after this call; off by default. */
+     void setTimeline(bool on) {stamps_=on;}
++    IOReturn submitClock(const uint32_t *words,size_t count,uint32_t *fence,nx769j_clock::Probe &probe);
++    uint64_t clockDelta(nx769j_clock::Probe &probe,uint32_t fence,uint64_t first,uint64_t last);
+     /* The always-on counter ticks the CP read before and after the user buffers of a fence's submission (a status word: 1 attached, 2 stamps on, 4 page big enough, 8 page acquired, 16 slot read). Invalidates the fence page first. */
+     uint32_t timeline(uint32_t fence,uint64_t *start,uint64_t *end);
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -194,8 +194,31 @@
+     return at+1+count;
+ }
++// The A750 exposes CP0 at dwords 0x300 and 0x301. Read the global
++// selector and enable without changing either. An uncertain read disables
++// this observation and leaves the normal framed submission intact.
++static bool nxClockSelected(const NativeAdrenoRingIo &io,nx769j_clock::Probe &p)
++{
++    p.select=p.control=UINT32_MAX;
++    if(io.read32(io.cookie,nx769j_clock::Control,&p.control) || p.control!=1)return false;
++    return !io.read32(io.cookie,nx769j_clock::Selector,&p.select) && !p.select;
++}
++static uint64_t nxClockWord(const volatile uint32_t *page,unsigned offset)
++{
++    return uint64_t(page[offset/4])|(uint64_t(page[offset/4+1])<<32);
++}
++static_assert(nx769j_clock::Offset>=RingStampOffset+64*16);
++static_assert(RingStampWords==4);
+ /* CP_REG_TO_MEM of the always-on counter into the timeline slot of this fence (second: the end half). */
+-static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end)
++static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end,bool cycles)
+ {
+     const uint64_t to=fence_iova+RingStampOffset+(uint64_t)(seqno&63)*16+(end?8:0);
++    if(cycles) {
++        // Same BR thread and order as Linux a7xx_submit. The counter read
++        // immediately precedes each existing XO packet on this exact fence.
++        const uint64_t addr=to+(nx769j_clock::Offset-RingStampOffset);
++        const uint32_t cp[3]={nx769j_clock::Counter|(2u<<18)|(1u<<30),(uint32_t)addr,(uint32_t)(addr>>32)};
++        at=packet(words,at,RingRegToMem,cp,3);
++        if(!at)return 0;
++    }
+     const uint32_t payload[3]={RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
+     return packet(words,at,RingRegToMem,payload,3);
+@@ -205,11 +228,11 @@
+  * Every prologue ends its BR-only part with the GPU cache flush and invalidate described at RingCacheFlush7. */
+ /* `number` is the fence this submission ends with: the start stamp goes to that fence's slot, which is not seqno_+1 once the two rings share one numbering. */
+-IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number)
++IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number,bool cycles)
+ {
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+-    uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+RingStampWords+RingPseudoWords]={0};
++    uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+2*RingStampWords+RingPseudoWords]={0};
+     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,marker=0x101;
+     if(table && !reset)return poison();
+-    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);
++    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(cycles?RingStampWords:0)+(preempt_?RingPseudoWords:0);
+     size_t n=packet(words,0,RingThreadControl,&br,1);
+     if(reset) {
+@@ -242,5 +265,5 @@
+     if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
+     if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
+-    if(n && stamps_)n=stamp(words,n,fence_iova_,number,false);
++    if(n && stamps_)n=stamp(words,n,fence_iova_,number,false,cycles);
+     if(n && preempt_) {
+         const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
+@@ -278,5 +301,5 @@
+     return emitFramedFence(at,seqno,end,preempt_);
+ }
+-IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield)
++IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield,bool cycles)
+ {
+     /* The A750 command stream can stop before its first framed fence retires. Keep the production sequence by default and
+@@ -286,6 +309,6 @@
+     PE_parse_boot_argn("nx769j-gpu-ccu",&ccu,sizeof(ccu));
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+-    uint32_t words[RingFramedFenceWords+RingStampWords+RingYieldWords]={0};
+-    const uint32_t total=RingFramedFenceWords-(ccu?0:4)+(stamps_?RingStampWords:0)+(yield?RingYieldWords:0);
++    uint32_t words[RingFramedFenceWords+2*RingStampWords+RingYieldWords]={0};
++    const uint32_t total=RingFramedFenceWords-(ccu?0:4)+(stamps_?RingStampWords:0)+(cycles?RingStampWords:0)+(yield?RingYieldWords:0);
+     if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success)return poison();
+     words[1]=seqno;
+@@ -298,5 +321,5 @@
+     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
+     size_t n=packet(words,2,RingThreadControl,&br,1);
+-    if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true);
++    if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true,cycles);
+     if(n && ccu)n=packet(words,n,RingFenceOpcode,&depth,1);
+     if(n && ccu)n=packet(words,n,RingFenceOpcode,&color,1);
+@@ -570,5 +593,25 @@
+     return submitWords(words,word_count,number,true,current_,issued);
+ }
+-IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *fence)
++IOReturn NativeAdrenoRing::submitClock(const uint32_t *words,size_t count,uint32_t *fence,nx769j_clock::Probe &probe)
++{
++    probe.fence=0;
++    if(!fence)return kIOReturnBadArgument;
++    return submitWords(words,count,seqno_+1,true,current_,fence,&probe);
++}
++uint64_t NativeAdrenoRing::clockDelta(nx769j_clock::Probe &p,uint32_t fence,uint64_t first,uint64_t last)
++{
++    // The caller just acquired the whole fence page through timeline().
++    // Reject reused slots, non-advancing words, and short or anomalous jobs.
++    if(!p.fence || p.fence!=fence || seqno_!=fence || !attached_ || poisoned_ ||
++       !stamps_ || preempt_ || secondary_ || !current_ || fence_bytes_ < nx769j_clock::Offset+nx769j_clock::Bytes ||
++       !first || last<=first || first==p.oldXoStart || last==p.oldXoEnd ||
++       last-first<9600 || last-first>960000 || !nxClockSelected(io_,p))return 0;
++    const unsigned slot=nx769j_clock::Offset+(fence&63)*16;
++    const uint64_t a=nxClockWord(fence_,slot),b=nxClockWord(fence_,slot+8);
++    if(!a || b<=a || a==p.oldStart || b==p.oldEnd || b-a>64*(last-first))return 0;
++    return b-a;
++}
++IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *fence,
++                                       nx769j_clock::Probe *probe)
+ {
+     if(!fence)return kIOReturnBadArgument;*fence=0;
+@@ -585,7 +628,23 @@
+     const uint32_t used=(next_-rptr)&mask;
+     if(word_count+extra+8>size_words-used)return kIOReturnNoResources;
++    // Keep the original two XO packets, ring guard and all context reset,
++    // TTBR, preemption and recovery paths. No extra words on a tight ring.
++    bool cycles=false;
++    if(probe && probe->epoch && number && framed && give_wptr && stamps_ &&
++       !reset && !table_pending_ && !preempt_ && !secondary_ && current_ &&
++       fence_bytes_>=nx769j_clock::Offset+nx769j_clock::Bytes &&
++       word_count+extra+8+2*RingStampWords<=size_words-used &&
++       nxClockSelected(io_,*probe) && !cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {
++        const unsigned slot=(number&63)*16;
++        probe->oldStart=nxClockWord(fence_,nx769j_clock::Offset+slot);
++        probe->oldEnd=nxClockWord(fence_,nx769j_clock::Offset+slot+8);
++        probe->oldXoStart=nxClockWord(fence_,RingStampOffset+slot);
++        probe->oldXoEnd=nxClockWord(fence_,RingStampOffset+slot+8);
++        probe->fence=number;
++        cycles=true;
++    }
+     uint32_t at=next_;
+     if(framed) {
+-        status=emitPrologue(at,reset,table,&at,number);
++        status=emitPrologue(at,reset,table,&at,number,cycles);
+         if(status)return status;
+     }
+@@ -595,5 +654,5 @@
+     /* Every framed submission of a ring with a preemption record ends with the yield: the second ring's too, or the CP never
+      * leaves it (the switch back stays pending with STOP set). */
+-    status=framed?emitFramedFence(at,number,&end,preempt_):emitFence(at,number,&end);
++    status=framed?emitFramedFence(at,number,&end,preempt_,cycles):emitFence(at,number,&end);
+     if(status)return status;
+     /* Whole-ring publication is deliberate: a submission may wrap, and one
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -68,4 +68,5 @@
+         NativeAdrenoVm *vm=nullptr;   /* the GPU address space (process page table) the job's buffers belong to */
+         uint32_t context=0;           /* the ring context it ran in (NativeAdrenoRing::useContext) */
++        nx769j_clock::Probe nx_clock{};
+         uint64_t nx_issue_us=0;
+         uint64_t submit_us=0;         /* the clock when the write pointer moved (0: no clock), and the GPU level then (native_gpu_dcvs) */
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -381,4 +381,9 @@
+         NativeAdrenoRing *r=ringOfFence(job.fence);
+         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
++        if(job.nx_clock.epoch) {
++            const uint64_t cycles=executed && !job.replays && !job.nx_suppressed && r && stamped==31 ?
++                r->clockDelta(job.nx_clock,job.fence,start,end) : 0;
++            nx769j_clock::meter.record(job.nx_clock,cycles ? end-start : 0,cycles);
++        }
+         if(executed && !job.nx_suppressed && !job.replays && job.owner>0 && r && stamped==31)
+             nx769j_cp_record(uint32_t(job.owner),job.fence,r->lastSubmitted(),stamped,start,end);
+@@ -607,5 +612,11 @@
+     for(unsigned i=0;i<ring_count_;++i)if((int32_t)(ring(i)->lastSubmitted()-base)>0)base=ring(i)->lastSubmitted();
+     const uint32_t number=(value=base)+1;
+-    status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
++    job->nx_clock={};
++    if(nx769j_clock::meter.wanted() && !preemption() && ring_count_==1 && number && owner>0 && owner==nx769j_presenter_pid() &&
++       plan && plan->complete && !plan->owned && plan->render.count && !outstanding() &&
++       nx769j_clock::meter.reserve(job->nx_clock))
++        status=target->submitClock(words,word_count,&value,job->nx_clock);
++    else
++        status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
+     if(status) {
+         if(!value)fence_issued_=base;

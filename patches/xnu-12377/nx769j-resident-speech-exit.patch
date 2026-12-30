@@ -1,0 +1,27 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2019,6 +2019,8 @@
+ 		return;
+ 	}
+ 	enum { updater = 8192u, analytics = 16384u, biome = 32768u, power = 65536u };
++	enum { maui_ausp = 1u << 17, macintalk_ausp = 1u << 18,
++	       kona_synth = 1u << 19, siri_ausp = 1u << 20 };
+ 	unsigned ui = !strcmp(p->p_name, "SpringBoard") ? 1u :
+ 	    !strcmp(p->p_name, "backboardd") ? 2u :
+ 	    !strcmp(p->p_name, "Preferences") ? 4u :
+@@ -2035,8 +2037,13 @@
+ 	    !strcmp(p->p_name, "analyticsd") ? analytics :
+ 	    !strcmp(p->p_name, "biomed") ? biome :
+ 	    !strcmp(p->p_name, "powerd") ? power :
++	    !strcmp(p->p_name, "MauiAUSP") ? maui_ausp :
++	    !strcmp(p->p_name, "MacinTalkAUSP") ? macintalk_ausp :
++	    !strcmp(p->p_name, "KonaSynthesizer") ? kona_synth :
++	    !strcmp(p->p_name, "SiriAUSP") ? siri_ausp :
+ 	    !strcmp(p->p_name, "spotlightknowledged.updater") ? updater : 0u;
+-	const bool first_only = (ui & (updater | analytics | biome | power)) != 0;
++	const bool first_only = (ui & (updater | analytics | biome | power |
++	    maui_ausp | macintalk_ausp | kona_synth | siri_ausp)) != 0;
+ 	if (pid > 64 && !ui) {
+ 		return;
+ 	}

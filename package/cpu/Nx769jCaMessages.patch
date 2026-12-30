@@ -1,0 +1,47 @@
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -113,6 +113,10 @@
+ 
+ #include <sys/kdebug.h>
+ #include <sys/proc_ro.h>
++#if defined(NX769J_CA_MESSAGES) && NX769J_CA_MESSAGES
++
++#include "Nx769jCaMessages.inc"
++#endif
+ 
+ #ifndef offsetof
+ #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
+@@ -349,6 +353,9 @@
+ 
+ 	/* Save destination port context for the trailer before copyout */
+ 	msgr.msgr_context = ikm_header(kmsg)->msgh_remote_port->ip_context;
++#if defined(NX769J_CA_MESSAGES) && NX769J_CA_MESSAGES
++	struct nx_ca_span ca_recv = nx_ca_begin(ikm_header(kmsg)->msgh_id, 1);
++#endif
+ 
+ 	/*
+ 	 * restore the recv_bufs values that are used by
+@@ -375,6 +382,9 @@
+ 		mr = ipc_kmsg_put_to_user(kmsg, &recv_bufs, &msgr,
+ 		    options, map, mr);
+ 	}
++#if defined(NX769J_CA_MESSAGES) && NX769J_CA_MESSAGES
++	nx_ca_end(ca_recv, 1, mr);
++#endif
+ 	/* kmsg freed */
+ 
+ out:
+@@ -721,7 +731,13 @@
+ 		return mr;
+ 	}
+ 
++#if defined(NX769J_CA_MESSAGES) && NX769J_CA_MESSAGES
++	struct nx_ca_span ca_send = nx_ca_begin(ikm_header(kmsg)->msgh_id, 0);
++#endif
+ 	mr = ipc_kmsg_send(kmsg, options, msg_timeout);
++#if defined(NX769J_CA_MESSAGES) && NX769J_CA_MESSAGES
++	nx_ca_end(ca_send, 0, mr);
++#endif
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+ 		mr |= mach_msg_receive_pseudo(kmsg, send_uctx, options, space, map);

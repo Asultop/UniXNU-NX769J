@@ -32,11 +32,10 @@ public:
     {
         if (!process || !*process) return Count;
         for (uint8_t i = 0; i < Count; ++i) {
-            const char *candidate = name(i);
-            const char *p = process;
-            while (*p && *p == *candidate) { ++p; ++candidate; }
-            if (*p == *candidate) return i;
+            if (exactName(process, name(i))) return i;
         }
+        // Keep the existing CDC label for the full 24A446 executable name.
+        if (exactName(process, "CalendarWidgetExtension")) return CalendarWidget;
         // PosterBoard hosts several poster extensions whose names all carry "Poster".
         for (const char *start = process; *start; ++start) {
             static constexpr char word[] = "Poster";
@@ -95,8 +94,10 @@ public:
         const uint64_t last = (uint64_t(uint32_t(pid)) << 32) | fence;
         __atomic_store_n(&counter.last, last, __ATOMIC_RELAXED);
         __atomic_add_fetch(&counter.count, 1u, __ATOMIC_RELEASE);
+#ifndef NX769J_RESIDENT_IO
         if (owner == Backboardd && stage == Submitted && nx769j_smp_wake)
             nx769j_smp_wake();
+#endif
     }
 
     Sample read(unsigned owner, Stage stage) const
@@ -108,6 +109,12 @@ public:
     }
 
 private:
+    static bool exactName(const char *a, const char *b)
+    {
+        while (*a && *a == *b) { ++a; ++b; }
+        return !*a && !*b;
+    }
+
     struct Counter { uint64_t last; uint32_t count; };
     Counter counters_[Count][StageCount]{};
     Discovery discovery_[Count]{};

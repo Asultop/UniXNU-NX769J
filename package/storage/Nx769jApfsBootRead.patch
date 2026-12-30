@@ -1,0 +1,258 @@
+--- a/apfs_lib.h
++++ b/apfs_lib.h
+@@ -269,7 +269,7 @@
+ 	void             *parallel_ctx;
+ 	uint32_t          parallel_max;         /* threads it can bring, the caller's included */
+ 	/*
+-	 * Reads in flight on the container, kept by the caller with the lock held.  The
++	 * Reads in flight on the container, updated atomically without the lock.  The
+ 	 * threads nx->parallel brings are shared out among them, parallel_max / requests
+ 	 * each: with four, all of them to a request that is alone, two each to two, none
+ 	 * from three up -- the processors are busy already, and on the phone four readers
+@@ -588,6 +588,8 @@
+  */
+ int apfs_read_file(struct apfs_vol *vol, const struct apfs_inode *ino,
+     struct apfs_cfile *cf, uint64_t off, void *buf, size_t len, size_t *out);
++int apfs_read_file_io(struct apfs_vol *vol, const struct apfs_inode *ino,
++    struct apfs_cfile *cf, uint64_t off, void *buf, size_t len, size_t *out, bool boot_pair);
+ 
+ /*
+  * Where a file's bytes lie on the device, when they lie in one piece as they are: not
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -18,6 +18,7 @@
+ #include <sys/ubc.h>
+ #include <sys/uio.h>
+ #include <sys/uio_internal.h>
++#include <sys/proc.h>
+ #include <sys/mount_internal.h>
+ #include <sys/unistd.h>
+ #include <sys/vnode_internal.h>
+@@ -606,7 +607,7 @@
+ 
+ /* read(2) the old way: into a buffer of the driver's and out of it, every time (apfs_ubc_read=0) */
+ static int
+-apfs_read_direct(struct vnop_read_args *ap)
++apfs_read_direct(struct vnop_read_args *ap, bool system_scan)
+ {
+ 	vnode_t vp = ap->a_vp;
+ 	struct uio *uio = ap->a_uio;
+@@ -641,13 +642,18 @@
+ 		 * buffer given back, the counts) needs no am_lock.
+ 		 */
+ 		for (;;) {
+-			size_t round = (os_atomic_load(&am->am_nx.requests, relaxed) <= 1)
++			/* Admission is a hint. Use one observation for the size and the helper. */
++			uint32_t readers = os_atomic_load(&am->am_nx.requests, relaxed);
++			size_t round = (readers <= 1)
+ 			    ? am->am_iobuf_size : MIN(am->am_iobuf_size, APFS_ROUND_SHARED);
+ 			size_t want = (size_t)MIN((user_ssize_t)round, uio_resid(uio));
+ 			size_t got = 0;
+ 
+-			error = apfs_read_file(&am->am_vol, &ino, &APFS_VP(vp)->an_cf,
+-			    (uint64_t)uio_offset(uio), buf, want, &got);
++			bool boot_pair = system_scan && readers == 1 &&
++			    want == 1024u * 1024u && proc_selfpid() == 1;
++
++			error = apfs_read_file_io(&am->am_vol, &ino, &APFS_VP(vp)->an_cf,
++			    (uint64_t)uio_offset(uio), buf, want, &got, boot_pair);
+ 			apfs_unlock(am);
+ 			if (error || got == 0) {
+ 				break;
+@@ -700,9 +706,9 @@
+ 	 * Copy through the mount's verified read buffer without filling UBC.
+ 	 * Keep page-in, user reads and ordinary kernel reads on their prior paths.
+ 	 */
+-	if (!am->am_ubc_read || !UBCINFOEXISTS(vp) ||
+-	    ((ap->a_ioflag & IO_NOCACHE) && uio->uio_segflg == UIO_SYSSPACE)) {
+-		return apfs_read_direct(ap);
++	bool system_scan = (ap->a_ioflag & IO_NOCACHE) && uio->uio_segflg == UIO_SYSSPACE;
++	if (!am->am_ubc_read || !UBCINFOEXISTS(vp) || system_scan) {
++		return apfs_read_direct(ap, system_scan);
+ 	}
+ 	ino = APFS_VP(vp)->an_ino;
+ 	size = APFS_VP(vp)->an_size;
+--- a/apfs_vfsops.c
++++ b/apfs_vfsops.c
+@@ -1014,7 +1014,7 @@
+ 
+ 		for (pj = apfs_pool_jobs; pj != NULL; pj = pj->pj_next) {
+ 			if (pj->pj_joined < pj->pj_workers &&
+-			    (uint32_t)pj->pj_taken < pj->pj_items) {
++			    (uint32_t)__atomic_load_n(&pj->pj_taken, __ATOMIC_RELAXED) < pj->pj_items) {
+ 				break;
+ 			}
+ 		}
+--- a/apfs_lib.c
++++ b/apfs_lib.c
+@@ -3706,6 +3706,16 @@
+ 	*ticks += apfs_ticks() - t0;
+ }
+ 
++/* Other readers enter and leave without the mount lock. Sample once for
++ * each scheduling decision, including the divisor used by read-ahead. */
++static uint32_t
++apfs_worker_share(const struct apfs_nx *nx)
++{
++	uint32_t readers = __atomic_load_n(&nx->requests, __ATOMIC_RELAXED);
++
++	return readers > 1 ? nx->parallel_max / readers : nx->parallel_max;
++}
++
+ /*
+  * Do the `n` jobs gathered in sc->jobs: let go of the lock, spread them over the threads
+  * nx->parallel brings (one scratch each, sc being the caller's), take the lock back and
+@@ -3726,7 +3736,7 @@
+ 	b.sc[0] = sc;
+ 	if (nx->parallel != NULL && n > 1) {
+ 		/* the threads shared out among the requests in flight: all of them to one alone */
+-		workers = nx->requests > 1 ? nx->parallel_max / nx->requests : nx->parallel_max;
++		workers = apfs_worker_share(nx);
+ 		if (workers < 1) {
+ 			workers = 1;
+ 		}
+@@ -3934,8 +3944,7 @@
+ 				 */
+ 				if (i == last && i >= 1 && i == cf->ra_expect && !cf->ra_filling &&
+ 				    vol->nx->parallel != NULL && i + 1 < cf->piece_count &&
+-				    vol->nx->parallel_max / (vol->nx->requests > 1 ?
+-				    vol->nx->requests : 1) >= 2) {
++				    apfs_worker_share(vol->nx) >= 2) {
+ 					uint64_t k;
+ 
+ 					/*
+@@ -4116,12 +4125,92 @@
+ }
+ 
+ /*
++ * Only the PID 1 uncached read path opts in. The caller has dropped the
++ * volume lock. Each item owns its output bytes and accounting, and the APFS
++ * pool joins all work before the caller can copy bytes or return the buffer.
++ * The device serializes transport and verifies every block as usual.
++ */
++#define NX_BOOT_HALF (512u * 1024u)
++#define NX_BOOT_ROUND (2u * NX_BOOT_HALF)
++#if defined(NX769J_APFS_BOOT_QUARTERS) && NX769J_APFS_BOOT_QUARTERS == 1
++#define NX_BOOT_MAX_ITEMS 4u
++/* Recheck the hint after dropping the lock. Bound the work by the pool
++ * actually started at mount. Keep this decision visible in a linked audit. */
++static uint32_t __attribute__((noinline))
++nx_boot_read_width(const struct apfs_nx *nx)
++{
++	return nx->parallel_max >= 4 && __atomic_load_n(&nx->requests, __ATOMIC_RELAXED) == 1
++	    ? 4u : 2u;
++}
++#else
++#define NX_BOOT_MAX_ITEMS 2u
++#endif
++
++struct nx_boot_read {
++	struct apfs_nx *nx;
++	uint8_t *dst;
++	uint64_t addr;
++	uint32_t items;
++	struct {
++		uint64_t calls, bytes;
++		int error;
++	} item[NX_BOOT_MAX_ITEMS];
++};
++
++static int
++nx_boot_read_one(void *arg, uint32_t item, uint32_t worker)
++{
++	struct nx_boot_read *job = arg;
++	if (item >= job->items || worker >= job->items) {
++		return EIO;
++	}
++	size_t slice = NX_BOOT_ROUND / job->items;
++	size_t pos = item * slice;
++
++	job->item[item].error = dev_read_data(job->nx, job->addr + pos / 4096,
++	    job->dst + pos, slice, &job->item[item].calls, &job->item[item].bytes);
++	/* Finish every item. The owner selects the lowest failed file offset. */
++	return 0;
++}
++
++static int
++nx_boot_read_round(struct apfs_nx *nx, uint64_t addr, uint8_t *dst,
++    uint64_t *calls, uint64_t *bytes)
++{
++	/* Check the whole range in blocks before converting to byte offsets.
++	 * The current checkpoint and the underlying device must both contain it. */
++	const uint64_t blocks = NX_BOOT_ROUND / 4096;
++	const uint64_t device_blocks = nx->dev.size / 4096;
++	if (addr >= nx->block_count || blocks > nx->block_count - addr ||
++	    addr >= device_blocks || blocks > device_blocks - addr) {
++		return EIO;
++	}
++	struct nx_boot_read job = { .nx = nx, .dst = dst, .addr = addr, .items = 2 };
++#if NX_BOOT_MAX_ITEMS == 4
++	job.items = nx_boot_read_width(nx);
++#endif
++	for (uint32_t i = 0; i < job.items; ++i) {
++		job.item[i].error = EIO;
++	}
++	int error = nx->parallel(nx->parallel_ctx, job.items, job.items, nx_boot_read_one, &job);
++
++	for (uint32_t i = 0; i < job.items; ++i) {
++		*calls += job.item[i].calls;
++		*bytes += job.item[i].bytes;
++		if (!error) {
++			error = job.item[i].error;
++		}
++	}
++	return error;
++}
++
++/*
+  * An uncompressed file's contents: planned with the lock, read without it, whole blocks
+  * straight into the caller's buffer.
+  */
+ static int
+ read_plain(struct apfs_vol *vol, uint64_t stream_id, uint64_t stream_size, uint64_t off,
+-    uint8_t *buf, size_t len, size_t *out)
++    uint8_t *buf, size_t len, size_t *out, bool boot_pair)
+ {
+ 	struct apfs_run runs[APFS_MAX_RUNS];
+ 	struct apfs_scratch *sc;
+@@ -4154,8 +4243,15 @@
+ 		}
+ 		t0 = apfs_ticks();
+ 		nx_unlock(vol->nx);
+-		error = stream_fetch(vol->nx, runs, nruns, covered, buf + done, sc->raw, &calls,
+-		    &bytes);
++		if (boot_pair && vol->nx->parallel != NULL && vol->nx->parallel_max >= 2 &&
++		    vol->nx->dev.read_data != NULL && vol->nx->dev.size && vol->nx->block_size == 4096 &&
++		    done == 0 && (off % 4096) == 0 && len == NX_BOOT_ROUND && covered == len &&
++		    nruns == 1 && runs[0].at == 0 && runs[0].skew == 0 && runs[0].len == covered) {
++			error = nx_boot_read_round(vol->nx, runs[0].addr, buf, &calls, &bytes);
++		} else {
++			error = stream_fetch(vol->nx, runs, nruns, covered, buf + done, sc->raw,
++			    &calls, &bytes);
++		}
+ 		nx_relock(vol->nx);
+ 		vol->nx->data_calls += calls;
+ 		vol->nx->data_bytes += bytes;
+@@ -4175,6 +4271,13 @@
+ int
+ apfs_read_file(struct apfs_vol *vol, const struct apfs_inode *ino,
+     struct apfs_cfile *cf, uint64_t off, void *buf, size_t len, size_t *out)
++{
++	return apfs_read_file_io(vol, ino, cf, off, buf, len, out, false);
++}
++
++int
++apfs_read_file_io(struct apfs_vol *vol, const struct apfs_inode *ino,
++    struct apfs_cfile *cf, uint64_t off, void *buf, size_t len, size_t *out, bool boot_pair)
+ {
+ 	struct apfs_cfile own;
+ 	bool borrowed = false;
+@@ -4215,7 +4318,7 @@
+ 	if (error == 0) {
+ 		if (!cf->compressed) {
+ 			error = ino->has_dstream
+-			    ? read_plain(vol, ino->private_id, ino->size, off, buf, len, out)
++			    ? read_plain(vol, ino->private_id, ino->size, off, buf, len, out, boot_pair)
+ 			    : 0;
+ 		} else if (cf->in_rsrc) {
+ 			error = read_cfile_rsrc(vol, ino, cf, off, buf, len, out);

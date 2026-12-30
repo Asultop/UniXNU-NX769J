@@ -62,7 +62,7 @@
  #undef NX_SA_PAIR
  #undef NX_SA_PREFIX
  #undef NX_SA_VIEW
-@@ -10062,6 +10116,7 @@
+@@ -10062,6 +10114,7 @@
  	if (!error && desktop && nx769j_desktop_arg("nx-data", 1) && nx769j_desktop_arg("nx-sa", 1)) {
  		nx769j_storage_service(p, scratch, data_mount);
  	}

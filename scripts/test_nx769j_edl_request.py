@@ -20,6 +20,16 @@ class EdlRequestTest(unittest.TestCase):
             out = subprocess.check_output([str(exe)]).decode()
         self.assertIn('ignores everything else', out)
 
+    def test_dload_clear_and_cookie_rollback(self):
+        compiler = shutil.which('cc') or shutil.which('gcc')
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / 'edl.exe'
+            subprocess.run([compiler, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                            '-I', str(ROOT/'package/usb'), str(ROOT/'package/tests/Nx769jEdl.c'),
+                            str(ROOT/'package/usb/Nx769jEdl.c'), '-o', str(exe)], check=True)
+            out = subprocess.check_output([str(exe)]).decode()
+        self.assertIn('dload clear', out)
+
 
 if __name__ == '__main__':
     unittest.main()

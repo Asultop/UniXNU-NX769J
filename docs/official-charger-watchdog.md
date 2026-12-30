@@ -41,7 +41,15 @@ The two Q payloads match in `1000..14fff` and the two P code sections match.
   `out/deepseek-device-20261212-183830/boot.cdc` this byte changes from
   `04` at 30.815994 s to `05` at 40.669890 s. Its specific cause is unknown.
 
-## Read-only trial
+## Kernel-owned watchdog policy
+
+The firmware input stays outside Git. `scripts/patch-nx769j-charger-watchdog.py`
+checks the pinned 8751-byte stock identity and changes only byte 5188 from `2`
+to `1`. The output remains 8751 bytes. The host test creates a synthetic image,
+checks that this is the sole byte difference, and refuses an unknown size or
+policy value. A firmware build must run the tool against the staged vendor copy
+before EDK II consumes `RAW.inc`.
+
 
 Pair each [SCPQ](../package/keys/Scpq.h) sample with the matching
 [dual QBG](official-qbg-validity.md) sample number. `plug` reports the

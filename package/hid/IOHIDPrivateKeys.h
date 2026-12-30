@@ -205,7 +205,32 @@ typedef enum {
     kIOHIDHomeButtonTypeNone        = 2
 } IOHIDHomeButtonType;
 
+/* 24A446 IOHIDFamily keys recovered from donor kernelcache strings. */
+#define kIOHIDRequiresTCCAuthorizationKey   "RequiresTCCAuthorization"
+#define kIOHIDRegisterServiceKey            "RegisterService"
+#define kIOHIDMultipleInterfaceEnabledKey   "MultipleInterfaceEnabled"
+#define kIOHIDProtectedAccessKey            "ProtectedAccess"
+#define kIOHIDRMDeviceStateKey              "HIDRMDeviceState"
+#define kIOHIDDeviceForceInterfaceRematchKey "IOHIDDeviceForceInterfaceRematch"
+#define kIOHIDDKStartKey                    "HIDDKStart"
+#define kIOHIDDeviceMessagePropertyUpdateKeys "HIDRMDeviceState"
+#define kIOHIDSupportsIOFastPathKey         "SupportsIOFastPath"
+#define kIOHIDSpatialBluetoothAccessoryKey  "IsSpatialBluetoothHID"
+#define kIOHIDDeviceTypeHintKey             "DeviceTypeHint"
+#define kIOHIDDeviceTypeHeadsetKey          "Headset"
+#define kIOHIDPropagatePropertyKeys         "HIDRMDeviceState"
+#define kIOHIDDeviceOpenedByEventSystemKey  "DeviceOpenedByEventSystem"
+#define kIOHIDSupportsInputTopology         "SupportsHIDInputTopology"
 
+#ifndef NX769J_HIDRM_DEVICE_STATE_DEFINED
+typedef enum {
+    kHIDRMDeviceStateUnknown = 0,
+    kHIDRMDeviceStateAllowed,
+    kHIDRMDeviceStateDenied,
+    kHIDRMDeviceStateApproving
+} HIDRMDeviceState;
+#define NX769J_HIDRM_DEVICE_STATE_DEFINED 1
+#endif
 
 __END_DECLS
 

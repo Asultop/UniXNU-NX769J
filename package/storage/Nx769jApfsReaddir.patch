@@ -1,0 +1,247 @@
+--- a/apfs_lib.c
++++ b/apfs_lib.c
+@@ -1716,7 +1716,8 @@
+ 		return error;
+ 	}
+ 	for (;;) {
+-		char name[256];
++		char local[256], *name;
++		const uint8_t *bytes;
+ 		uint32_t name_len;
+ 		uint64_t file_id;
+ 		uint8_t d_type;
+@@ -1744,10 +1745,7 @@
+ 			if (name_len == 0 || 12 + name_len > rec.key_len) {
+ 				return EIO;
+ 			}
+-			if (name_len > sizeof(name)) {
+-				return EIO;
+-			}
+-			memcpy(name, rec.key + 12, name_len);
++			bytes = rec.key + 12;
+ 		} else {
+ 			if (rec.key_len < 10) {
+ 				return EIO;
+@@ -1756,19 +1754,23 @@
+ 			if (name_len == 0 || 10 + name_len > rec.key_len) {
+ 				return EIO;
+ 			}
+-			if (name_len > sizeof(name)) {
+-				return EIO;
+-			}
+-			memcpy(name, rec.key + 10, name_len);
+-		}
+-		name_len--;                     /* the stored length counts the zero byte */
+-		name[name_len] = '\0';
+-		if (rec.val == NULL || rec.val_len < 18) {
++			bytes = rec.key + 10;
++		}
++		/* DREC lengths count UTF-8 bytes including the terminator.
++		 * Copy before callbacks can recycle the cached tree block. */
++		if (name_len < 2 || name_len > 1024 || bytes[name_len - 1] ||
++		    memchr(bytes, 0, name_len - 1) || memchr(bytes, '/', name_len - 1) ||
++		    rec.val == NULL || rec.val_len < 18) {
+ 			return EIO;
+ 		}
++		name = name_len <= sizeof(local) ? local : apfs_alloc(name_len);
++		if (!name) return ENOMEM;
++		memcpy(name, bytes, name_len);
++		name_len--;
+ 		file_id = le64(rec.val);
+ 		d_type = (uint8_t)(le16(rec.val + 16) & APFS_DREC_TYPE_MASK);
+ 		error = cb(ctx, name, name_len, file_id, d_type);
++		if (name != local) apfs_free(name, name_len + 1);
+ 		if (link && error == EEXIST) {
+ 			/* name_len excludes the terminator. Test the actual key,
+ 			 * since the copied component has already been terminated. */
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -847,6 +847,11 @@
+ 	off_t       rd_pos;             /* where we are in the stream of entries */
+ 	int         rd_count;
+ 	bool        rd_full;
++	struct direntry *rd_extended;
++	char        *rd_batch;
++	size_t      rd_capacity;
++	size_t      rd_used;
++	bool        rd_seek32;
+ 	int         rd_error;
+ };
+ 
+@@ -855,29 +860,69 @@
+     uint64_t file_id, uint8_t d_type)
+ {
+ 	struct dirent de;
+-
+-	if (name_len > MAXNAMLEN) {
+-		return 0;               /* cannot be named through this interface; skip it */
+-	}
+-	bzero(&de, sizeof(de));
+-	de.d_fileno = (ino_t)file_id;
+-	de.d_type = d_type;
+-	de.d_namlen = (uint8_t)name_len;
+-	de.d_reclen = (uint16_t)APFS_DIRSIZ(name_len);
+-
+-	if (rc->rd_pos >= rc->rd_start) {
+-		if (uio_resid(rc->rd_uio) < (user_ssize_t)de.d_reclen) {
+-			rc->rd_full = true;
+-			return EEXIST;      /* stop the walk: no room for this one */
+-		}
++	struct direntry *ext = rc->rd_extended;
++	caddr_t record;
++	size_t length;
++	off_t next;
++
++	/* Keep the legacy byte cookie independent of the output ABI. */
++	if (!name_len || name_len >= MAXPATHLEN || memchr(name, 0, name_len) ||
++	    memchr(name, '/', name_len)) {
++		return EIO;
++	}
++	if (__builtin_add_overflow(rc->rd_pos, (off_t)APFS_DIRSIZ(name_len), &next) ||
++	    (rc->rd_seek32 && next > UINT32_MAX)) {
++		return EOVERFLOW;
++	}
++	if (rc->rd_pos < rc->rd_start) {
++		if (next > rc->rd_start) {
++			return EINVAL;
++		}
++		rc->rd_pos = next;
++		return 0;
++	}
++	/* A legacy name length is one byte. Skip unrepresentable names
++	 * without truncating them or losing the shared resume position. */
++	if (!ext && name_len > MAXNAMLEN) {
++		rc->rd_pos = next;
++		return 0;
++	}
++	/* Match XNU vnode_readdir64's DIRENT64_LEN and zero all padding. */
++	length = ext ? ((sizeof(*ext) + name_len - (MAXPATHLEN - 1) + 7) & ~(size_t)7) :
++	    APFS_DIRSIZ(name_len);
++	size_t available = rc->rd_batch ? rc->rd_capacity - rc->rd_used :
++	    (size_t)uio_resid(rc->rd_uio);
++	if (available < length) {
++		rc->rd_full = true;
++		return EEXIST;
++	}
++	if (ext) {
++		bzero(ext, length);
++		ext->d_ino = file_id;
++		ext->d_seekoff = next;
++		ext->d_reclen = (uint16_t)length;
++		ext->d_namlen = (uint16_t)name_len;
++		ext->d_type = d_type;
++		memcpy(ext->d_name, name, name_len);
++		record = (caddr_t)ext;
++	} else {
++		bzero(&de, length);
++		de.d_fileno = (ino_t)file_id;
++		de.d_type = d_type;
++		de.d_namlen = (uint8_t)name_len;
++		de.d_reclen = (uint16_t)length;
+ 		memcpy(de.d_name, name, name_len);
+-		rc->rd_error = uiomove((caddr_t)&de, de.d_reclen, rc->rd_uio);
+-		if (rc->rd_error) {
+-			return EEXIST;
+-		}
+-		rc->rd_count++;
+-	}
+-	rc->rd_pos += de.d_reclen;
++		record = (caddr_t)&de;
++	}
++	if (rc->rd_batch) {
++		memcpy(rc->rd_batch + rc->rd_used, record, length);
++		rc->rd_used += length;
++	} else {
++		rc->rd_error = uiomove(record, (int)length, rc->rd_uio);
++		if (rc->rd_error) return rc->rd_error;
++	}
++	rc->rd_count++;
++	rc->rd_pos = next;
+ 	return 0;
+ }
+ 
+@@ -897,7 +942,11 @@
+ 	struct apfs_rd_ctx rc;
+ 	int error;
+ 
+-	if (ap->a_flags & (VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF)) {
++	if (ap->a_eofflag) *ap->a_eofflag = 0;
++	if (ap->a_numdirent) *ap->a_numdirent = 0;
++	if (uio_offset(ap->a_uio) < 0 || uio_resid(ap->a_uio) <= 0 ||
++	    ((ap->a_flags & VNODE_READDIR_REQSEEKOFF) &&
++	    !(ap->a_flags & VNODE_READDIR_EXTENDED))) {
+ 		return EINVAL;
+ 	}
+ 	if (!vnode_isdir(vp)) {
+@@ -906,6 +955,24 @@
+ 	bzero(&rc, sizeof(rc));
+ 	rc.rd_uio = ap->a_uio;
+ 	rc.rd_start = uio_offset(ap->a_uio);
++	if (ap->a_flags & VNODE_READDIR_EXTENDED) {
++		rc.rd_seek32 = (ap->a_flags & VNODE_READDIR_SEEKOFF32) != 0;
++		if (rc.rd_seek32 && rc.rd_start > UINT32_MAX) return EOVERFLOW;
++		rc.rd_extended = kalloc_type(struct direntry, Z_WAITOK);
++		if (!rc.rd_extended) return ENOMEM;
++	}
++	/* A user fault can page in from this same mount. Keep the tree
++	 * cursor locked and copy a bounded batch out only after unlock.
++	 * Kernel readers such as bindfs already supply a kernel buffer. */
++	if (uio_isuserspace(rc.rd_uio)) {
++		size_t capacity = (size_t)uio_resid(rc.rd_uio);
++		rc.rd_capacity = capacity < 32768u ? capacity : 32768u;
++		rc.rd_batch = kalloc_data(rc.rd_capacity, Z_WAITOK);
++		if (!rc.rd_batch) {
++			if (rc.rd_extended) kfree_type(struct direntry, rc.rd_extended);
++			return ENOMEM;
++		}
++	}
+ 
+ 	/*
+ 	 * A directory's entries are a run of records in the tree with no index, so there is
+@@ -932,23 +999,34 @@
+ 		}
+ 		apfs_unlock(am);
+ 	}
+-	if (error == EEXIST) {
+-		error = 0;              /* we stopped it ourselves */
+-	}
+-	if (rc.rd_error != 0) {
+-		return rc.rd_error;
+-	}
+-	if (error != 0) {
+-		return error;
+-	}
+-	uio_setoffset(ap->a_uio, rc.rd_pos);
++	if (rc.rd_extended) {
++		kfree_type(struct direntry, rc.rd_extended);
++	}
++	if (rc.rd_error) {
++		error = rc.rd_error;
++	} else if (error == EEXIST && rc.rd_full) {
++		error = rc.rd_count ? 0 : EINVAL;
++	}
++	if (rc.rd_batch) {
++		if (!error && rc.rd_used) {
++			size_t before = (size_t)uio_resid(rc.rd_uio);
++			error = uiomove(rc.rd_batch, (int)rc.rd_used, rc.rd_uio);
++			if (!error && (size_t)uio_resid(rc.rd_uio) != before - rc.rd_used)
++				error = EIO;
++		}
++		kfree_data(rc.rd_batch, rc.rd_capacity);
++		if (error) rc.rd_count = 0;
++	}
++	/* uiomove advanced by wire bytes, possibly only part of a failed
++	 * record. Publish the cookie of the last complete entry only. */
++	uio_setoffset(ap->a_uio, rc.rd_count ? rc.rd_pos : rc.rd_start);
+ 	if (ap->a_eofflag != NULL) {
+-		*ap->a_eofflag = rc.rd_full ? 0 : 1;
++		*ap->a_eofflag = !error && !rc.rd_full;
+ 	}
+ 	if (ap->a_numdirent != NULL) {
+ 		*ap->a_numdirent = rc.rd_count;
+ 	}
+-	return 0;
++	return error;
+ }
+ 
+ static int

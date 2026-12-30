@@ -34,9 +34,10 @@ typedef struct {
     int state;
 } Nx769jAw88261Probe;
 
-/* Starts a two-byte read of chip-ID register 0x00. Only 0x34 and 0x35 are
- * accepted. Controller preparation is required by GeniI2c, but no device
- * write is issued. Returns Nx769jAw88261Pending, Failed, or Unsupported. */
+/* Zero-initialize the probe before first use and serialize it on the bus
+ * owner. Starts a two-byte read of chip-ID register 0x00 on 0x34 or 0x35.
+ * Beginning again while busy returns Failed and keeps the original request
+ * active. Continue feeding that request until it leaves Pending. */
 int nx769j_aw88261_probe_begin(Nx769jAw88261Probe *probe, const GeniIo *io,
                                uint8_t address, uint32_t *config);
 /* Advance with a M_IRQ status word supplied by the bus owner. */

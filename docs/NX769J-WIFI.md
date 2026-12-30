@@ -1,5 +1,194 @@
 # WCN7850 board adapter
 
+## R367 shared clock lifetime
+
+The [stager](../scripts/nx769j_bluetooth_gcc.py) applies the
+[UART14 change](../patches/drivers/Unixnu-sm8650-common/uart14-lifetime.patch)
+to a private copy of Sm8650Gcc.c. It checks the locked SM8650 revision
+`c99896dd`, the local source, patch and final digest. The mainline
+display archive and the Bluetooth check use the same resulting source
+`e92be347b2da`. The common checkout remains unchanged by this fix.
+
+Each acquisition captures a new wrapper baseline while holding the GCC
+lock. An inherited SE6 vote or changed register mapping denies the
+request. A release preserves sibling and IBI votes. Duplicate releases
+leave later owners untouched. Lost ownership or failed readback blocks
+new operations. The Bluetooth worker also reports interrupt mask and
+service publication errors. If it cannot park the interrupt, it keeps
+the clock and rail ownership for another stop attempt.
+
+The [host fixture](../scripts/test_nx769j_bluetooth_gcc.py) covered
+208 combinations with two terminal loss cases. The R366 radio experiment
+linked nine radio objects and one shared GCC object into a private
+24A446 kernel. It found 18 required definitions exactly once, including
+the lock and sysctl startup entries, and no unresolved symbols. No
+image used that experimental kernel. R367 links the GCC fix once and
+does not select the Bluetooth worker. The UART route, power owner,
+firmware, controller address and HCI traffic still need a real session.
+
+Use the prepared tree and a private output on the Linux build host.
+
+```sh
+NX769J_DRIVER_SANITIZERS=1 python3 -B -m unittest scripts.test_nx769j_bluetooth_gcc
+PATH=/usr/bin:$PATH python3 -B scripts/check-bluetooth-runtime.py --tree "$tree" --out "$work/bt"
+```
+
+## Active request observations
+
+The [passive decoder](../package/drivers/Nx769jAmcFloor.h) keeps two
+reads and the corresponding IRQ samples within one live preparation.
+Its X and Y fields use the encoding of Linux bcm-voter.c at
+`a79543c10b2022bbe6bc557a4c2f945f3b959e9e`. The local Android modules
+use a bandwidth query stub. The driver cannot recover the previous
+voter's exact requests from that stub.
+
+Replaying R311 and R312 yielded MC0 and SH0 values 1103 and 9900,
+ACV bit 3, and eight zero WCN voltage and enable pairs. An observed
+minimum is insufficient to restore an earlier client's requests.
+The normal physical Resident image issues no extra TCS transactions.
+The R358 PMIC observations describe aggregate settings. In particular
+smpc3 was already at 976 mV, above the 916 mV Kiwi target. Never lower
+the shared rail to a radio's minimum.
+
+## R355 Resident radio survey
+
+The [offline check](../scripts/nx769j_wifi_resident.py) matched the
+Android vendor FDT, the 24A446 kernel's supply and pin tables, the A
+installation and readback records, and the digest of each saved main
+console. It reads local files only. The two runs use the same
+[system image](NX769J-RESIDENT-SPRINGBOARD-HANDOFF.md#r355-merged-mainline-and-restart)
+with kernel SHA-256 prefix `d055a9dfeb54`. The archived Android vendor
+FDT has prefix `219e7bf84cbd`. Each main console ends with a single
+incomplete byte. All four observed rows per run have timestamps.
+
+| Run | Console SHA-256 prefix | Cmd-db (s) | Radio (s) | DRV2 (s) |
+| --- | --- | ---: | ---: | ---: |
+| `r355-main` | `e918101daa93` | 50.189490 | 50.189806 | 50.519173 |
+| `r355-cadence` | `e57ec80581cb` | 50.141865 | 50.142199 | 50.400882 |
+
+The [survey](../package/drivers/Nx769jResidentPeers.cpp) found all
+eight VRM keys (`wcn=ff`). The following targets come from the linked
+`nx_radio::supplies` array and the Kiwi regulator bindings. Its order
+defines the mask bits. It gives no original HLOS voltage or enable vote.
+
+| Bit | Key | Target mV | Radio consumers |
+| ---: | --- | ---: | --- |
+| 0 | ldob15 | 1800 | WLAN and Bluetooth |
+| 1 | ldoc3 | 1200 | WLAN and Bluetooth |
+| 2 | ldok6 | 1800 | WLAN and Bluetooth |
+| 3 | smpc1 | 1316 | WLAN and Bluetooth |
+| 4 | smpc3 | 916 | WLAN and Bluetooth |
+| 5 | smpc6 | 1864 | WLAN and Bluetooth |
+| 6 | smpc2 | 976 | WLAN |
+| 7 | smpi4 | 940 | WLAN |
+
+USB and audio share L15B. UFS shares L3C and S1C. The separate passive
+ADSP sample read DRV2 version `0x30200`, idle mask 7, pending 0 and
+empty 1. That describes the controller at the sample time. The R355
+kernel defines `nx769j_power::appsDrv2` and the peer observer. Its symbol
+table lacks `nx769j_wifi_late`, `nx769j_wifi_start`,
+`nx769j_bluetooth_start` and both `sheng_wcn_power_get` and
+`sheng_wcn_power_put`. It also lacks the two VOTES trace strings.
+Neither an idle TCS nor the [R311 zero responses](NX769J-RESIDENT-SPRINGBOARD-HANDOFF.md#r310-and-r311-drv2-responses)
+can establish this boot's prior votes.
+
+Both [pin samples](../package/WifiRadio.h) reported GPIO inputs, mux
+and latch masks zero, and input mask `0x60`. Only GPIO95 (CLKREQ#)
+and GPIO96 (WAKE#) read high. The other pins were GPIO16 (WLAN_EN),
+17 (BT_EN), 18 (SW_CTRL), 19 (WLAN_SW_CTRL) and 94 (PERST#).
+The observer does not sample the UART data pins.
+
+* UART14 at `0x898000` uses QUP2 SE6, GPIO24 to GPIO27, SPI 461 and QUP2
+  SID `0x423` on the [pinned SM8650](../drivers/Unixnu-sm8650-common/dts/sm8650.dtsi).
+  The branch word `0x80004000` set CLK_OFF. The sample provides no
+  protocol, FIFO, wake interrupt or HCI evidence. NX789J revision
+  `27f726f` also uses SE6, but routes BT_EN to PM8550VE GPIO3.
+* PCIe0 returned core `0x22f801` and PHY `0x222801`. Both fail the
+  [driver's GDSC checks](../package/WifiPcieLink.cpp). The CLK_OFF
+  mask `0x3f` covers slave AXI, master AXI, CFG AHB, AUX, PIPE and
+  slave Q2A AXI. The PHY rate-change bit was clear. PIPE is checked
+  separately after PHY setup. The archived FDT routes endpoint
+  RID `0x100` to SMMU SID and ITS device `0x1401` for Kiwi `17cb:1107`.
+  NX789J uses Peach `17cb:110e`. No endpoint was probed in this survey.
+
+Keep both radios inactive until an independent current-boot owner
+attests the original supply requests, shared AP users and DRV2
+arbitration. Bluetooth also needs the UART and pin lease. WLAN needs
+the PCIe0 and CRM leases, DMA isolation and interrupt handling.
+
+```sh
+python3 -B scripts/nx769j_wifi_resident.py "$OUT/r355-main"
+python3 -B scripts/nx769j_wifi_resident.py "$OUT/r355-main" --run "$OUT/r355-cadence"
+python3 -B -m unittest scripts.test_nx769j_wifi_resident
+```
+
+Use `--vendor-fdt` for a saved DTB or the Android facts archive.
+The seven host tests cover table drift, changed routes, stale
+receipts, observer echoes, missing keys and invalid samples.
+
+## Resident radio boundary on 24A446
+
+The R346 Data boot, R346 restart and R348 repair main captures each
+reported `wcn=ff` for the eight command database addresses. At 50.547536,
+50.364073 and 50.465171 s respectively the passive observer returned
+`wlan=0 core=22f801 phy=222801 off=3f bt=0 se=80004000 gates=1 pin=0 mux=0 oe=0 in=60 latch=0`.
+Zero is the successful read status. The pins were inputs and the UART
+engine branch was off. The R346 and R348 linked symbol lists contain
+the resident peer survey and lack the WLAN worker hook, Bluetooth
+startup and WCN power entry points. Neither capture establishes a radio
+session.
+
+The archived NX769J vendor FDT routes Kiwi WLAN over PCIe0 with PERST#
+on GPIO94. BT_EN uses GPIO17 and UART14 uses GPIO24 through GPIO27.
+The NX789J reference uses Peach PCI ID 17cb:110e and its Bluetooth
+driver uses a PM8550VE GPIO. Keep the NX769J 17cb:1107 endpoint, UART14
+clock configuration and Hamilton firmware selection.
+
+## Bluetooth-only ownership
+
+An independent AP owner can call
+[`nx_radio::bindBluetoothOwner`](../package/Nx769jWcnPower.h) before
+`nx769j_bluetooth_start`. This is an alternative to installing the WLAN
+provider for that boot. Binding does not access DRV2 or start either radio.
+
+1. Supply the current boot epoch, the owner's eight original voltage
+   and enable pairs, an immutable command database copy, a pinned
+   `NX_RAIL_REPORT` and ordered `WcnRsc` callbacks. The owner must
+   independently attest its requests, other AP consumers, WLAN exclusion
+   and DRV2 arbitration. A missing, denied, dirty, zero or conflicting
+   report cannot create a grant.
+2. Keep the owner's callbacks and report live for the boot. The ready
+   check covers the UART, clock, IRQ and reset pins. The quiescence
+   check applies before acquisition and before each withdrawal. Any
+   ownership or report mismatch after binding blocks further changes.
+3. The existing `sheng_wcn_power_get` and `sheng_wcn_power_put` calls
+   use the six Bluetooth supplies. Inherited enabled rails stay unchanged.
+   WLAN remains disabled. There is no PCIe, DMA or CRM session.
+
+The ten radio objects from the isolated 24A446 build import 102 names
+after resolving their own symbols. Both R346 and R348 have 97 global
+matches, including `armcpu_spi_attach`, `armcpu_spi_mask` and the shared
+`nx769j_power::appsDrv2`. Five startup and UBSan names are local in the
+finished kernels. The R348 inputs `lock_group.o`, `locks.o`,
+`kern_newsysctl.o` and `ubsan_minimal.o` define them before final link.
+Link the radio objects at kernel build time with their startup records.
+The symbol comparison alone cannot verify initialization or a full link.
+
+This path still needs the live AP owner, an attested report, a valid
+device Bluetooth address, the matching firmware under
+`/private/var/ngpu/firmware/qca`, and the resident driver and native
+stack integration. Host tests use a mock register bank. They cover
+owner loss during admission, an issued command and teardown, plus the
+R311 zero response. The routing test reads the archived vendor FDT
+directly when the unpacked copy is absent.
+
+```sh
+python3 -B scripts/test_nx769j_wcn_power.py -v
+python3 -B scripts/check-bluetooth-runtime.py --tree "$tree" --out "$work/bluetooth"
+```
+
+## Earlier Wi-Fi bring-up
+
 R83 takes two snapshots of all eight voltage and enable pairs under one
 DRV2 reservation when the loader reports a refused provider. CDC records
 the command database address, both responses and the requested millivolts.

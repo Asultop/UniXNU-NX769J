@@ -97,8 +97,9 @@ private:
         const uint32_t base = prior[id];
         if (!(demand.paths() & A::entries[id].paths)) return base;
         // Both named paths use untagged maximum average and peak. Preserve
-        // a pre-existing ACV performance bit and any already sufficient vote.
-        if (id == A::SH1 || id == A::ACV) return base | B::Valid | 1u;
+        // the inherited AP memory and performance bits across both paths.
+        if (id == A::ACV) return base | B::Valid | B::AcvEnable;
+        if (id == A::SH1) return base | B::Valid | 1u;
         return B::Valid | B::Payload;
     }
     bool snapshot(Demand expected, bool initial = false) {

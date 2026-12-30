@@ -1,0 +1,140 @@
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -661,6 +661,100 @@
+ 	return error;
+ }
+ 
++#if defined(NX769J_CS_DIRECT_READ) && NX769J_CS_DIRECT_READ
++#define NX_CS_DIRECT_BYTES (1024u * 1024u)
++
++/*
++ * Only nx_cs_read_full owns an unpublished, disposable chunk. Keep the
++ * normal vn_rdwr call, including its credential and MAC checks. Concurrent
++ * callers use the original mount buffer. Only the owning thread can inspect
++ * the other fields, and a nested request on that thread cannot consume them.
++ */
++static struct {
++	uintptr_t thread;
++	vnode_t vp;
++	uint8_t *dst;
++	uint64_t offset;
++	unsigned nested;
++	bool complete;
++} nx_cs_read;
++
++int nx769j_apfs_cs_read(vnode_t, uint64_t, uint8_t *, int *);
++int
++nx769j_apfs_cs_read(vnode_t vp, uint64_t offset, uint8_t *dst, int *resid)
++{
++	if (!vp || !dst || !resid || offset > INT64_MAX - NX_CS_DIRECT_BYTES) {
++		return EINVAL;
++	}
++	const uintptr_t me = (uintptr_t)current_thread();
++	uintptr_t expected = 0;
++	bool owned = me && __atomic_compare_exchange_n(&nx_cs_read.thread, &expected, me,
++	    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
++	bool nested = !owned && me && expected == me;
++	if (owned) {
++		nx_cs_read.vp = vp;
++		nx_cs_read.offset = offset;
++		nx_cs_read.dst = dst;
++	} else if (nested) {
++		++nx_cs_read.nested;
++	}
++	int error = vn_rdwr(UIO_READ, vp, (caddr_t)dst, NX_CS_DIRECT_BYTES, (off_t)offset,
++	    UIO_SYSSPACE, IO_NOCACHE, vfs_context_ucred(vfs_context_current()), resid, current_proc());
++	if (nested) {
++		--nx_cs_read.nested;
++	}
++	if (owned) {
++		bool complete = nx_cs_read.complete;
++		nx_cs_read.dst = NULL;
++		nx_cs_read.vp = NULL;
++		nx_cs_read.offset = 0;
++		nx_cs_read.complete = false;
++		__atomic_store_n(&nx_cs_read.thread, 0, __ATOMIC_RELEASE);
++		if (complete && !error && !*resid) {
++			static unsigned chunks;
++			unsigned n = __atomic_add_fetch(&chunks, 1u, __ATOMIC_RELAXED);
++			if (n == 1 || !(n % 1024)) {
++				printf("NX769J CSDIRECT chunks=%u\n", n);
++			}
++		}
++	}
++	return error;
++}
++
++/* Called under the volume lock. A warm LZBITMAP fork can decode whole
++ * pieces into the same unpublished chunk as a plain file. */
++static uint8_t *
++nx_cs_take_buffer(vnode_t vp, uio_t uio, const struct apfs_inode *ino)
++{
++	const uintptr_t me = (uintptr_t)current_thread();
++	const struct apfs_cfile *cf = &APFS_VP(vp)->an_cf;
++	if (!me || __atomic_load_n(&nx_cs_read.thread, __ATOMIC_ACQUIRE) != me ||
++	    nx_cs_read.nested || nx_cs_read.vp != vp || !nx_cs_read.dst ||
++	    ((uintptr_t)nx_cs_read.dst & 4095) || (nx_cs_read.offset & 4095) ||
++	    !cf->ready || cf->obj_id != ino->obj_id ||
++	    APFS_VP(vp)->an_size < nx_cs_read.offset + NX_CS_DIRECT_BYTES ||
++	    uio->uio_segflg != UIO_SYSSPACE || uio_rw(uio) != UIO_READ ||
++	    uio_offset(uio) != (off_t)nx_cs_read.offset || uio_resid(uio) != NX_CS_DIRECT_BYTES ||
++	    uio_iovcnt(uio) != 1 || uio_curriovlen(uio) != NX_CS_DIRECT_BYTES ||
++	    uio_curriovbase(uio) != (uintptr_t)nx_cs_read.dst) {
++		return NULL;
++	}
++	if (cf->compressed) {
++		if (cf->type != APFS_DECMPFS_TYPE_LZBITMAP_RSRC || !cf->in_rsrc || !cf->rsrc_id ||
++		    !cf->rsrc_size || !cf->piece_off || !cf->piece_len || cf->ra_filling ||
++		    cf->size != APFS_VP(vp)->an_size || nx_cs_read.offset % NX_CS_DIRECT_BYTES ||
++		    cf->piece_count != 1 + (cf->size - 1) / APFS_DECMPFS_BLOCK_SIZE) {
++			return NULL;
++		}
++	} else if (!ino->has_dstream || ino->size != APFS_VP(vp)->an_size) {
++		return NULL;
++	}
++	uint8_t *dst = nx_cs_read.dst;
++	nx_cs_read.dst = NULL;
++	return dst;
++}
++#endif
++
+ /* read(2) the old way: into a buffer of the driver's and out of it, every time (apfs_ubc_read=0) */
+ static int
+ apfs_read_direct(struct vnop_read_args *ap, bool system_scan)
+@@ -708,13 +802,34 @@
+ 			bool boot_pair = system_scan && readers == 1 &&
+ 			    want == 1024u * 1024u && proc_selfpid() == 1;
+ 
++			uint8_t *target = buf;
++#if defined(NX769J_CS_DIRECT_READ) && NX769J_CS_DIRECT_READ
++			if (boot_pair && ap->a_ioflag == IO_NOCACHE) {
++				uint8_t *dst = nx_cs_take_buffer(vp, uio, &ino);
++				if (dst) target = dst;
++			}
++#endif
+ 			error = apfs_read_file_io(&am->am_vol, &ino, &APFS_VP(vp)->an_cf,
+-			    (uint64_t)uio_offset(uio), buf, want, &got, boot_pair);
++			    (uint64_t)uio_offset(uio), target, want, &got, boot_pair);
+ 			apfs_unlock(am);
+ 			if (error || got == 0) {
+ 				break;
+ 			}
+-			error = uiomove((caddr_t)buf, (int)got, uio);
++#if defined(NX769J_CS_DIRECT_READ) && NX769J_CS_DIRECT_READ
++			if (target != buf) {
++				/* The pool joined before apfs_read_file_io returned.
++				 * A short transfer consumes only its actual bytes. */
++				if (got > want) {
++					error = EIO;
++					break;
++				}
++				uio_update(uio, got);
++				nx_cs_read.complete = got == NX_CS_DIRECT_BYTES;
++			} else
++#endif
++			{
++				error = uiomove((caddr_t)buf, (int)got, uio);
++			}
+ 			if (error) {
+ 				break;
+ 			}

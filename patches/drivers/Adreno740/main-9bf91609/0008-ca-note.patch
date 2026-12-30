@@ -1,0 +1,72 @@
+diff --git a/Nx769jCaReadback.h b/Nx769jCaReadback.h
+new file mode 100644
+--- /dev/null
++++ b/Nx769jCaReadback.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: MIT
++// Observer for the existing Method 18 pipeline note after the normal ring write.
++#pragma once
++#include "NativeAdrenoABI.h"
++
++namespace nx_ca_observer {
++static_assert(sizeof(NativeAdrenoAbiNote) == 128 && NativeAdrenoNoteWords == 30);
++constexpr uint32_t Unknown = UINT32_MAX;
++
++inline bool recognized(const NativeAdrenoAbiNote &n) {
++    if (n.kind != NativeAdrenoNotePipeline || n.count != 8) return false;
++    const auto *w = n.words;
++    if (w[0] != 0x4143584eu || w[1] != 1 || w[2] > 6 || !(w[6] | w[7])) return false;
++    for (unsigned i = 8; i < NativeAdrenoNoteWords; ++i) if (w[i]) return false;
++    switch (w[3]) {
++    case 0: return w[4] < 1024 && w[5] <= 1;
++    case 1: case 2: return w[4] == Unknown && w[5] == Unknown;
++    case 3: return w[4] < 1024 && w[5] == Unknown;
++    default: return false;
++    }
++}
++
++struct Gate {
++    uint32_t emitted;
++    bool claim(const NativeAdrenoAbiNote &n, bool presenter) {
++        if (!presenter || !recognized(n)) return false;
++        return !__atomic_exchange_n(&emitted, 1u, __ATOMIC_RELAXED);
++    }
++};
++
++inline const char *effective(uint32_t value) {
++    return value == 1 ? "on" : value == 0 ? "off" : "unknown";
++}
++} // namespace nx_ca_observer
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -1460,6 +1460,9 @@
+ #define NX769J_PRESENTER_TASK 1
+ #include "Nx769jGpuMethods.inc"
+ #undef NX769J_PRESENTER_TASK
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++#include "Nx769jCaReadback.h"
++#endif
+ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
+ {
+     uint64_t lockClock[LockClockWords]={};
+@@ -1555,6 +1558,19 @@
+         volatile uint32_t *row=rows+(n%NativeAdrenoNoteRows)*NativeAdrenoNoteRowWords;
+         row[0]=note.count;row[1]=uint32_t(proc_selfpid());
+         for(uint32_t i=0;i<NativeAdrenoNoteWords;++i)row[2+i]=i<note.count?note.words[i]:0;
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++        // The note cannot affect the ring, return status, lease or submission policy.
++        if(!pass && note.count==8 && note.words[0]==0x4143584eu) {
++            static nx_ca_observer::Gate gate{};
++            const int32_t pid=proc_selfpid();
++            if(gate.claim(note,nx769j_methods::presenterCall(pid,nx769j_presenter_pid()))) {
++                const auto *w=note.words;
++                const uint64_t trigger=(uint64_t(w[7])<<32)|w[6];
++                IOLog("NX769J CA v=1 pid=%d trigger=%llu startup=%u lookup=%u index=%u effective=%s\n",
++                      pid,(unsigned long long)trigger,w[2],w[3],w[4],nx_ca_observer::effective(w[5]));
++            }
++        }
++#endif
+         return kIOReturnSuccess;
+     }
+     if(method==NativeAdrenoMethodSetPriority) {

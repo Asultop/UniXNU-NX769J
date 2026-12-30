@@ -1,0 +1,49 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -23,6 +23,9 @@
+ #include "NativeAdrenoUserClient.h"
+ #include "NativeAdrenoGpuContext.h"
+ #include "NativeGpuTrace.inc"
++#include "GpuBridge.h"
++#include "Nx769jGpuPoll.h"
++#define NX769J_GPU_POLL_BACKOFF 1
+ 
+ extern "C" void proc_selfname(char *, int);
+ extern "C" volatile uint32_t native_adreno_table_switches[8];
+@@ -89,7 +92,7 @@
+ static_assert(sizeof(NativeAdrenoCallRec)==32,"call record");
+ extern "C" {NativeAdrenoCallRec *native_adreno_call_ring;volatile uint32_t native_adreno_call_count;int proc_selfpid(void);}
+ /* A call's lock clock: [0] waited for the lock, [1] held it (mach units), [2] when it was last taken. */
+-enum {LockWaited,LockHeld,LockSince,LockClockWords};
++enum {LockWaited,LockHeld,LockSince,LockPauses,LockExtended,LockClockWords};
+ static void lockTimed(uint64_t *clock);
+ static void unlockTimed(uint64_t *clock);
+ /* A large BoAlloc's phases for the boot export (kernel.boalloc.bin, the board fills it with the caller's user stack): microseconds waiting
+@@ -627,6 +630,8 @@
+          * wait path on a long stall so noteStall can see the same fence
+          * more than once before a 60-second client deadline. */
+         uint64_t checkAt=50000;
++        const bool boardIdle=lockWait && timeout_us>1000 && g.clock.idle &&
++            g.clock.idle==nx769j_gpu::commandClock().idle;
+         status=kIOReturnTimeout;
+         for(;;) {
+             waited=g.clock.now_us(g.clock.cookie)-began;
+@@ -642,6 +647,18 @@
+                 if(status!=kIOReturnTimeout || waited>=timeout_us)break;
+             } else native_adreno_wait_outer[4]=native_adreno_wait_outer[4]+1;
+             native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
++            if(lockWait)++lockWait[LockPauses];
++            // The NX769J idle callback is a 20 us delay. Space out only
++            // lock-free pending checks. Leave custom callbacks, mailbox,
++            // completed fences and locked stall checks on their original path.
++            if(boardIdle && !polled) {
++                const unsigned pause=nx769j_gpu::pendingPauseUs(waited,timeout_us,checkAt);
++                if(pause) {
++                    if(pause>20)++lockWait[LockExtended];
++                    IODelay(pause);
++                    continue;
++                }
++            }
+             if(!g.clock.idle || g.clock.idle(g.clock.cookie)) {
+                 if(!polled) {
+                     lockTimed(lockWait);

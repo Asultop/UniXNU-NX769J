@@ -21,6 +21,28 @@ The common payload writer lives in UniXNU `scripts/unixnu/payload.py`. A menu
 change is complete only after rebuilding the payload and reading
 `unixnu.toml` back from the resulting FAT image.
 
+
+## Current application in the UEFI FD
+
+Build the current power-on application and replace only the embedded
+application GUID in an accepted 3 MiB FD. The integrator rejects a changed
+module count, preserves every unrelated FFS record byte-for-byte and verifies
+the replacement PE through a decode round trip.
+
+~~~sh
+export UNIXNU_EDK2=/path/to/Mu_Basecore
+bash firmware/menu/build-selector.sh --power-on "$HOME/unixnu/UniXNU" out/r38-menu
+python3 -B firmware/menu/integrate-fd.py --core "$HOME/unixnu/UniXNU" \
+  --base /path/to/accepted/normal.fd --menu out/r38-menu/Nx769jPowerOnMenu.efi \
+  --out out/r38-menu/normal.fd --report out/r38-menu/menu-fd-report.json
+~~~
+
+The accepted transport has two root FFS files and a 42-file compressed
+`FVMAIN`; 40 of those files are loaded images. The menu GUID is
+`9B665204-A133-47A2-9396-9E2B370A4E25`, and DarwinBoot is
+`1B64AF87-8415-4B57-9B16-680D70913B9F`. The output must remain exactly
+3,145,728 bytes.
+
 ## TWRP (Recovery)
 
 The A-slot recovery partition uses `TWRPNX769J.img`, 100 MiB,

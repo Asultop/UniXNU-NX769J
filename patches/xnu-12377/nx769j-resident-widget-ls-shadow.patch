@@ -1,0 +1,60 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10069,20 +10069,24 @@
+ #include "Nx769jCalendarCache.inc"
+ #endif
+
+-static void
++#if defined(NX769J_WIDGET_LS_SHADOW) && NX769J_WIDGET_LS_SHADOW == 1
++#include "Nx769jWidgetLsShadow.inc"
++#endif
++
++static int
+ nx769j_d94_runtime(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount)
+ {
+ 	if (!nx769j_desktop_arg("offline-legacy-cpu-present", 1) || nx769j_desktop_arg("gpu-addon", 1) ||
+ 	    !nx769j_desktop_arg("owner-staged-apps", 1) ||
+ 	    strcmp(XNU_OWNER_ROOT_VOLUME_UUID, "E3F4AED0-4454-4D5B-833C-E27E99C4F67B") ||
+-	    strcmp(XNU_OWNER_CACHE_VOLUME_UUID, "8B599D21-9ABD-4050-8BA2-C61349890BED")) return;
++	    strcmp(XNU_OWNER_CACHE_VOLUME_UUID, "8B599D21-9ABD-4050-8BA2-C61349890BED")) return 0;
+ 	if (!vnode_isvroot(data_root) || vnode_mount(data_root) != data_mount || vfs_isrdonly(data_mount) ||
+ 	    vnode_mountedhere(data_root) || native_owner_cache_status || !native_owner_cache_authorized ||
+ 	    !native_owner_cache_readonly || !native_owner_cache_native_union || !native_owner_cache_root_recheck ||
+ 	    native_owner_cache_selected_device == NODEV || native_owner_cache_mounted_device != native_owner_cache_selected_device ||
+ 	    native_owner_cache_current_root != (uintptr_t)rootvnode) {
+ 		printf("NX769J D94 runtime skipped: unverified mounts\n");
+-		return;
++		return 0;
+ 	}
+ 	bool ready = nx769j_cryptex_prepare(p, scratch, data_root);
+ 	/* Require both layers of the sealed application union, including an
+@@ -10126,6 +10130,19 @@
+ 		printf("NX769J CHRONO expired shadow moved=%u status=%d\n", moved, status);
+ 	}
+ #endif
++#if defined(NX769J_WIDGET_LS_SHADOW) && NX769J_WIDGET_LS_SHADOW == 1
++	if (nx769j_desktop_arg("nx-widget-ls", 1)) {
++		unsigned moved = 0;
++		int status = !ready ? ENXIO : error;
++		if (!status) status = nx769j_widget_ls_shadow(p, scratch, data_root, data_mount, &moved);
++		printf("NX769J WIDGET LS ready=%d apps=%d moved=%u status=%d\n",
++		    ready, error, moved, status);
++		/* A refused trial may retain both originals. Never admit a
++		 * partial pair or an unverified rollback to launchd. */
++		if ((status && moved) || (!status && moved != 2)) return EIO;
++	}
++#endif
++	return 0;
+ }
+ #endif /* NX769J_D94_RUNTIME */
+
+@@ -10652,7 +10669,7 @@
+ #error "HFSX preboot requires the D94 runtime"
+ #endif
+ #if defined(NX769J_D94_RUNTIME)
+-		nx769j_d94_runtime(p, scratch, data_root, data_mount);
++		error = nx769j_d94_runtime(p, scratch, data_root, data_mount);
+ #endif
+ 	}
+ 	if (!error) native_gpu_addon_prepare(p, scratch, hfs != 0);

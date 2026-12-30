@@ -39,6 +39,25 @@ class Fake:
 
 
 class Runner(unittest.TestCase):
+    def test_interleaved_feed_ack_does_not_truncate_swipe_reply(self):
+        class WithAck(Fake):
+            def write(self, msg):
+                length = super().write(msg)
+                self.pending = self.pending.replace(b"samples=3\n", b"samples=3\r\nNX769J WD ACK 0123abcd\r\n2\n")
+                return length
+
+        cap = ui.Capture(WithAck(), io.BytesIO())
+        self.assertEqual(cap.command("ping")["samples"], 32)
+        self.assertEqual(bytes(cap.data), cap.out.getvalue())
+        self.assertIn(b"WD ACK 0123abcd", cap.data)
+
+    def test_observer_inside_stop_marker_still_stops(self):
+        cap = ui.Capture(Fake(), io.BytesIO())
+        cap.link.pending = b"NX769J DI\r\nNX769J WD ACK abcd1234\r\nRECT quarantine\n"
+        with self.assertRaisesRegex(RuntimeError, "DIRECT quarantine"):
+            while cap.link.pending:
+                cap.read()
+
     def test_recovery_is_visible_even_with_complete_latches(self):
         class WithRecovery(Fake):
             def write(self, msg):

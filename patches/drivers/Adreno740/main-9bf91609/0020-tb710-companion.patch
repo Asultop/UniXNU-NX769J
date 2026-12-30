@@ -1,0 +1,252 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -2320,6 +2320,27 @@
+ }
+ // A busy lock gives no evidence. Require software retirement, ring progress
+ // and unambiguous hardware and VM state before the owner can release a page.
++// Complete only a retired, single-ring companion on a healthy live owner.
++extern "C" bool nx769j_tb710_commit_locked(uint64_t,unsigned,uint32_t,uint32_t,uint32_t,bool);
++extern "C" bool nx769j_tb710_seal(uint64_t seq,unsigned slot,uint32_t linear,uint32_t ticket,bool publish)
++{
++    if(!g.published || !g.submit || !g.lock || !g.ring || !g.vm)return false;
++    IOLockLock(g.lock);
++    uint32_t issued=0,prefix=0,rings[2]={};
++    if(g.retire_in_flight) {
++        uint64_t deadline=0;
++        clock_interval_to_deadline(2000,NSEC_PER_USEC,&deadline);
++        (void)waitRetireIdleLockedDeadline(deadline);
++    }
++    const bool ok=!nx769j_gpu_admission_closed() && !g.retire_in_flight &&
++        !g.vm->poisoned() && !g.ring->poisoned() && !g.submit->poisoned() &&
++        g.submit->nxSingleRing(g.ring) && !g.submit->recoveryEpoch() &&
++        g.submit->softwareFenceStatus(&issued,&prefix,rings) && prefix && prefix==rings[0] &&
++        int32_t(issued-prefix)>=0 && (ticket || issued==prefix) &&
++        nx769j_tb710_commit_locked(seq,slot,linear,ticket,prefix,publish);
++    IOLockUnlock(g.lock);
++    return ok;
++}
+ extern "C" bool nx769j_display_idle(uint32_t *fence)
+ {
+     if(!fence || !g.published || !g.submit || !g.ring || !g.vm || !IOLockTryLock(g.lock))return false;
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -11,6 +11,8 @@
+ #include "Nx769jProducerStats.h"
+ extern "C" bool nx769j_gpu_admission_closed(void);
+ extern "C" bool nx769j_gc_pa_active(uint64_t);
++extern "C" bool nx769j_tb710_read(uint64_t);
++extern "C" void tb710fu_dpu_ubwc_note_gpu_write(uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);
+ extern "C" bool nx769j_is_current_presenter(void);
+ extern "C" bool nx769j_producer_closed(void);
+ extern "C" int32_t nx769j_presenter_pid(void);
+@@ -1320,7 +1322,10 @@
+     for(unsigned i=0;i<ring_count_;++i)if((int32_t)(ring(i)->lastSubmitted()-base)>0)base=ring(i)->lastSubmitted();
+     // No old display reply or stale client can authorize a new slot write.
+     if(manifest && manifest->nx_slot_pa && (!presenter || nx769j_producer_closed() ||
+-       !nx769j_gc_pa_active(manifest->nx_slot_pa))) {
++       !nx769j_gc_pa_active(manifest->nx_slot_pa) ||
++       bool(manifest->nx_companion_pa)!=nx769j_tb710_read(manifest->nx_slot_pa) ||
++       (manifest->nx_companion_pa && (!manifest->nx_companion_write ||
++        !nx769j_gc_pa_active(manifest->nx_companion_pa))))) {
+         memset(&pending_manifest_,0,sizeof(pending_manifest_));
+         while(handle_count) {
+             if(vm_->retireJobAfterCompletion(handles[--handle_count]))return poison();
+@@ -1402,6 +1407,15 @@
+         job->writes_complete=vm_->collectWriteTargets(pending_manifest_,job->writes,Job::JobWriteMax,&job->write_count);
+     }
+     recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);
++    // limingerf/UniXNU-tb710fu bf0838d0, build-tb710fu-a750.py.
++    // Match the whole submitted layout and the retained NX anchor.
++    if(presenter && manifest && manifest->nx_companion_pa && job->writes_complete) {
++        for(uint8_t k=0;k<job->write_count;++k) {
++            const auto &w=job->writes[k];
++            if(w.first_pa==manifest->nx_companion_pa)
++                tb710fu_dpu_ubwc_note_gpu_write(w.first_pa,value,uint32_t(index),w.mid_pa,w.last_pa,w.byte_len);
++        }
++    }
+     memcpy(&job->manifest,&pending_manifest_,sizeof(job->manifest));memset(&pending_manifest_,0,sizeof(pending_manifest_));
+     gpuTraceEvent(GpuTraceSubmit,job->owner,value,queue,index,job->priority,job->role,job->loaded,job->flight,job->context,job->submit_us,handle_count);
+     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -457,13 +457,17 @@
+ constexpr uint64_t nxSplashStart=0xe3940000ull, nxSplashEnd=0xe6440000ull;
+ constexpr uint64_t nxPageBytes=(4464ull*2480+4095)&~4095ull, nxSlotStride=0xa90000ull;
+ static_assert(nxSplashStart+4*nxSlotStride<=nxSplashEnd && nxPageBytes<=nxSlotStride);
+-uint32_t nxClaimed[3];
++constexpr uint64_t nxPairBytes=0xafa000;
++extern "C" int nx769j_tb710_slot(uint64_t);
++extern "C" const uint64_t *nx769j_tb710_pages(uint64_t);
++uint32_t nxClaimed[6];
+ 
+ int nxLeaseSlot(uint64_t pa)
+ {
+     for(unsigned i=0;i<3;++i)
+         if(pa==nxSplashStart+(i+1)*nxSlotStride)return int(i);
+-    return -1;
++    const int idx=nx769j_tb710_slot(pa);
++    return idx>=0 && idx<3 ? idx+3 : -1;
+ }
+ 
+ // The physical segment may span the boundary. Check the whole extent.
+@@ -492,7 +496,7 @@
+     // Do not wire an IODeviceMemory mapping. Adoption under the driver lock
+     // resolves the same task, virtual address and live grant a second time.
+     uint64_t slot=0;
+-    if(bytes==nxPageBytes && nx769j_gc_lease_pa(task,address,bytes,&slot)) {
++    if((bytes==nxPageBytes || bytes==nxPairBytes) && nx769j_gc_lease_pa(task,address,bytes,&slot)) {
+         if(NativeAdrenoCpuPageBytes()!=4096 || nxLeaseSlot(slot)<0 || slot>=limit ||
+            bytes>limit-slot || !nx769j_gc_pa_active(slot))return out->status=kIOReturnNotPermitted;
+         out->nx_slot_pa=slot;
+@@ -575,18 +579,41 @@
+         uint64_t checked=0;
+         if(slot<0 || !prepared->attempted || prepared->held() || prepared->status ||
+            !task || task!=prepared->task || address!=prepared->address || bytes!=prepared->bytes ||
+-           bytes!=nxPageBytes || bytes>budget || !outputWidth(bits) || bits!=prepared->bits ||
++           bytes!=(slot>=3 ? nxPairBytes : nxPageBytes) || bytes>budget || !outputWidth(bits) || bits!=prepared->bits ||
+            pa+bytes>(UINT64_C(1)<<bits) || NativeAdrenoCpuPageBytes()!=4096 ||
+            !nx769j_gc_lease_pa(task,address,bytes,&checked) || checked!=pa || !nx769j_gc_pa_active(pa))
+             return kIOReturnNotPermitted;
+         if(__atomic_exchange_n(&nxClaimed[slot],1u,__ATOMIC_ACQ_REL))return kIOReturnBusy;
+-        spans_=IONewData(NativeAdrenoPhysicalSpan,1);
++        // The DPU and GPU consume the very same frozen 4 KiB page list.
++        const uint64_t *pages=slot>=3 ? nx769j_tb710_pages(pa) : nullptr;
++        const unsigned count=slot>=3 ? unsigned(nxPairBytes/4096) : 1u;
++        const uint64_t limit=UINT64_C(1)<<bits;
++        unsigned runs=1;
++        if(slot>=3) {
++            if(!pages || pages[0]!=pa) {
++                __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++                return kIOReturnNotPermitted;
++            }
++            for(unsigned j=0;j<count;++j) {
++                if(!pages[j] || (pages[j]&4095) || pages[j]>=limit || nxSplashOverlap(pages[j],4096)) {
++                    __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
++                    return kIOReturnNotPermitted;
++                }
++                if(j && pages[j]!=pages[j-1]+4096)++runs;
++            }
++        }
++        spans_=IONewData(NativeAdrenoPhysicalSpan,runs);
+         if(!spans_) {
+             __atomic_store_n(&nxClaimed[slot],0u,__ATOMIC_RELEASE);
+             return kIOReturnNoMemory;
+         }
+-        spans_[0]={0,pa,bytes};
+-        span_capacity_=span_count_=1;
++        spans_[0]={0,pa,slot>=3 ? size_t(4096) : bytes};
++        span_capacity_=runs;
++        span_count_=1;
++        for(unsigned j=1;j<count;++j) {
++            if(pages[j]==pages[j-1]+4096)spans_[span_count_-1].bytes+=4096;
++            else spans_[span_count_++]={size_t(j)*4096,pages[j],4096};
++        }
+         leased_pa_=pa;
+         bytes_=bytes;
+         prepared_=owner_uncached_=true;
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -6,6 +6,9 @@
+ extern "C" bool nx769j_is_current_presenter(void);
+ extern "C" bool nx769j_producer_closed(void);
+ extern "C" bool nx769j_gc_pa_active(uint64_t);
++extern "C" int nx769j_tb710_slot(uint64_t);
++extern "C" bool nx769j_tb710_read(uint64_t);
++extern "C" bool nx769j_tb710_metadata(uint64_t,const uint32_t *);
+ extern "C" bool nx769j_gpu_admission_closed(void);
+ #include "NativeAdrenoScanoutSync.h"
+ #include "NativeAdrenoSubmitDiagnostic.h"
+@@ -655,12 +658,20 @@
+         const uint64_t len_bytes=(uint64_t)pages<<12;
+         if(e && e->memory.leasedPa()) {
+             const uint64_t pa=e->memory.leasedPa();
+-            if(!e->mapped_state || e->unreleasable || !pages || !(acc&2u) ||
++            const bool compressed=nx769j_tb710_slot(pa)>=0;
++            const bool reading=!compressed && nx769j_tb710_read(pa);
++            uint64_t &key=compressed?snap.nx_companion_pa:snap.nx_slot_pa;
++            if(!e->mapped_state || e->unreleasable || !pages ||
++               (reading ? acc!=1u : compressed ? !acc : !(acc&2u)) ||
+                off_bytes>=e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes ||
+                !nx769j_is_current_presenter() || nx769j_producer_closed() ||
+-               !nx769j_gc_pa_active(pa) || (snap.nx_slot_pa && snap.nx_slot_pa!=pa))
++               !nx769j_gc_pa_active(pa) || (key && key!=pa))
+                 return kIOReturnNotPermitted;
+-            snap.nx_slot_pa=pa;
++            if(compressed) {
++                if(e->metadata_bytes!=20 || memcmp(e->metadata,"UBW4",4))return kIOReturnNotPermitted;
++                if(acc&2u)snap.nx_companion_write=1;
++            }
++            key=pa;
+         }
+         if(!e || !e->mapped_state || !pages || !acc ||
+            off_bytes>e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes) {
+@@ -723,12 +734,20 @@
+         const uint64_t len_bytes=(uint64_t)pages<<12;
+         if(e && e->memory.leasedPa()) {
+             const uint64_t pa=e->memory.leasedPa();
+-            if(!e->mapped_state || e->unreleasable || !pages || !(acc&2u) ||
++            const bool compressed=nx769j_tb710_slot(pa)>=0;
++            const bool reading=!compressed && nx769j_tb710_read(pa);
++            uint64_t &key=compressed?snap.nx_companion_pa:snap.nx_slot_pa;
++            if(!e->mapped_state || e->unreleasable || !pages ||
++               (reading ? acc!=1u : compressed ? !acc : !(acc&2u)) ||
+                off_bytes>=e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes ||
+                !nx769j_is_current_presenter() || nx769j_producer_closed() ||
+-               !nx769j_gc_pa_active(pa) || (snap.nx_slot_pa && snap.nx_slot_pa!=pa))
++               !nx769j_gc_pa_active(pa) || (key && key!=pa))
+                 return kIOReturnNotPermitted;
+-            snap.nx_slot_pa=pa;
++            if(compressed) {
++                if(e->metadata_bytes!=20 || memcmp(e->metadata,"UBW4",4))return kIOReturnNotPermitted;
++                if(acc&2u)snap.nx_companion_write=1;
++            }
++            key=pa;
+         }
+         if(!e || !e->mapped_state || !pages || !acc ||
+            off_bytes>e->memory.bytes() || len_bytes>e->memory.bytes()-off_bytes) {
+@@ -769,7 +788,12 @@
+         return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitQueue,
+             UINT32_MAX,0,0,request->buffer_count,0,queue_capacity_,request->queue);
+     // An explicit display destination cannot degrade to a partial or full-VM submit.
+-    if(manifest && manifest->nx_slot_pa && !manifest->complete)return kIOReturnNotPermitted;
++    if(manifest && (manifest->nx_slot_pa || manifest->nx_companion_pa)) {
++        if(!manifest->complete || !manifest->nx_slot_pa ||
++           bool(manifest->nx_companion_pa)!=nx769j_tb710_read(manifest->nx_slot_pa) ||
++           (manifest->nx_companion_pa && !manifest->nx_companion_write))
++            return kIOReturnNotPermitted;
++    }
+     if(manifest && blocked_scanout_surface_)return kIOReturnBusy;
+     if(request->wait_fence) {
+         if(!clock)return kIOReturnBadArgument;
+@@ -1333,6 +1357,20 @@
+         entry->ubwc_comp_gen=compGen;
+         return kIOReturnSuccess;
+     }
++    // NX leases already pair the anchor and the WC companion. A UBW4
++    // layout request may describe that exact BO but cannot make it visible.
++    if(entry->memory.leasedPa() && nx769j_tb710_slot(entry->memory.leasedPa())>=0) {
++        uint32_t meta[4]={};
++        if(request->bytes!=20 || memcmp(request->text,"UBW4",4) || !entry->imported ||
++           entry->memory.readOnly() || !nx769j_is_current_presenter() || nx769j_producer_closed())
++            return kIOReturnNotPermitted;
++        memcpy(meta,request->text+4,sizeof(meta));
++        if(!nx769j_tb710_metadata(entry->memory.leasedPa(),meta) || meta[3]!=entry->memory.bytes())
++            return kIOReturnNotPermitted;
++        memcpy(entry->metadata,request->text,20);
++        entry->metadata_bytes=20;
++        return kIOReturnSuccess;
++    }
+     if(entry->imported &&
+        ((request->bytes==28u && memcmp(request->text,"UBWC",4)==0) ||
+         (request->bytes==20u && memcmp(request->text,"UBW4",4)==0) ||
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -98,6 +98,8 @@
+     NativeAdrenoManifestEntry entries[NativeAdrenoAbiMaxManifestFlexAccesses];
+     // Kernel-only proof from a mapped display lease. No new wire flags.
+     uint64_t nx_slot_pa;
++    uint64_t nx_companion_pa;
++    uint32_t nx_companion_write;
+ };
+ static_assert(__is_trivially_copyable(NativeAdrenoSubmitManifest), "manifest snapshot trivially copyable");
+ /* OPT-E1: physical page identity of a GPU-written mapping captured at submit time. */

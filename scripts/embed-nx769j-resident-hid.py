@@ -24,8 +24,47 @@ LC_SEGMENT_64 = 0x19
 LC_SYMTAB = 0x2
 
 
+PAGE = 4096
+
+
+def reserve_load_commands(flags):
+    """Reserve one page before linking either 24A446 Resident pass.
+
+    ld64 interprets -headerpad as hex. The two pinned families and the
+    fixup segment need 3048 bytes. Section alignment alone cannot ensure
+    that much space when the kernel's constants or strings change size.
+    """
+    prefix = '-Wl,-headerpad,'
+    pads = [arg for arg in flags if arg.startswith(prefix)]
+    if len(pads) != 1:
+        raise ValueError('expected one Resident headerpad argument')
+    original = pads[0]
+    size = int(original[len(prefix):], 16)
+    if size < 0:
+        raise ValueError('negative Resident headerpad')
+    if size >= PAGE:
+        return list(flags)
+    return [prefix + format(PAGE, 'x') if arg == original else arg for arg in flags]
+
+
+HIDDEN_SECTIONS = {
+    '__mod_init_func': '__hid_init_fn',
+    '__mod_term_func': '__hid_term_fn',
+}
+S_MOD_INIT_FUNC_POINTERS = 0x9
+S_MOD_TERM_FUNC_POINTERS = 0xa
+
+
 def align(value, size):
     return (value + size - 1) & ~(size - 1)
+
+
+def place_fileoff(cursor, va, page=PAGE):
+    """Return a file offset at or after cursor with the same page offset as va."""
+    fileoff = align(cursor, page) + (va % page)
+    if fileoff < cursor:
+        fileoff += page
+    return fileoff
 
 
 def segments(blob):
@@ -131,13 +170,17 @@ def kmod_info(image, bundle):
 
 
 EMPTY_PRELINK = {
-    '__PRELINK_TEXT', '__PRELINK_INFO', '__PLK_TEXT_EXEC', '__PRELINK_DATA',
+    '__PRELINK_TEXT', '__PLK_TEXT_EXEC', '__PRELINK_DATA',
     '__PLK_DATA_CONST', '__PLK_LLVM_COV', '__PLK_LINKEDIT',
 }
 
 
 def drop_empty_prelink(kernel):
-    """Remove zero-sized prelink segments so the header can hold the HID commands."""
+    """Remove unused zero-sized prelink segments so the header can hold HID commands.
+
+    Keep __PRELINK_INFO.__info even when its size is zero. KLDBootstrap reads
+    that section and treats a missing section as a prelinked kernel.
+    """
     ncmds, sizeofcmds = struct.unpack_from('<II', kernel, 16)
     at = 32
     kept = []
@@ -193,7 +236,6 @@ def embed(kernel_path, donor_path, map_path, output_path):
     resolved = []
     inits = []
     starts = []
-    file_cursor = align(len(kernel), 16384)
     new_commands = []
     placed = []
     for ident, names, image in images:
@@ -208,11 +250,11 @@ def embed(kernel_path, donor_path, map_path, output_path):
                 continue
             raw = kc[seg['fileoff']:seg['fileoff'] + seg['filesize']]
             new_va = seg['va'] + slide
-            new_commands.append(segment_command(kc, seg, names[seg['name']], new_va, file_cursor))
-            placed.append((new_va, seg['size'], file_cursor, len(raw)))
-            kernel.extend(b'\0' * (file_cursor - len(kernel)))
+            fileoff = place_fileoff(len(kernel), new_va)
+            new_commands.append(segment_command(kc, seg, names[seg['name']], new_va, fileoff))
+            placed.append((new_va, seg['size'], fileoff, len(raw)))
+            kernel.extend(b'\0' * (fileoff - len(kernel)))
             kernel.extend(raw)
-            file_cursor = align(len(kernel), 16384)
         for section in image.sections:
             if section['name'] == '__mod_init_func':
                 for index in range(section['size'] // 8):
@@ -249,8 +291,9 @@ def embed(kernel_path, donor_path, map_path, output_path):
     for fn, kmod in starts:
         table.extend(struct.pack('<QQ', fn, kmod))
     fix_va = align(max(va + size for va, size, _off, _raw in placed), 16384)
-    new_commands.append(fix_command(fix_va, file_cursor, len(table)))
-    kernel.extend(b'\0' * (file_cursor - len(kernel)))
+    fix_off = place_fileoff(len(kernel), fix_va)
+    new_commands.append(fix_command(fix_va, fix_off, len(table)))
+    kernel.extend(b'\0' * (fix_off - len(kernel)))
     kernel.extend(table)
 
     extra = b''.join(new_commands)
@@ -279,6 +322,7 @@ def embed(kernel_path, donor_path, map_path, output_path):
     new_low, new_high = kernel_span(rows)
     if new_low != low or new_high - new_low > 128 * 1024 * 1024:
         raise ValueError('embedded kernel span is outside the resident loader limit')
+    verify_embed(final)
     output_path.write_bytes(final)
     report = {
         'kernel_sha256': hashlib.sha256(final).hexdigest(),
@@ -303,13 +347,46 @@ def segment_command(kc, seg, name, new_va, fileoff):
     nsects = struct.unpack_from('<I', command, 64)[0]
     for index in range(nsects):
         at = 72 + index * 80
+        sect = command[at:at + 16].split(b'\0', 1)[0].decode()
         command[at + 16:at + 32] = name.encode().ljust(16, b'\0')
         addr, size = struct.unpack_from('<QQ', command, at + 32)
         struct.pack_into('<Q', command, at + 32, addr + delta)
         offset = struct.unpack_from('<I', command, at + 48)[0]
         if offset:
             struct.pack_into('<I', command, at + 48, fileoff + (offset - seg['fileoff']))
+        flags = struct.unpack_from('<I', command, at + 64)[0]
+        kind = flags & 0xff
+        if sect in HIDDEN_SECTIONS or kind in (S_MOD_INIT_FUNC_POINTERS, S_MOD_TERM_FUNC_POINTERS):
+            hidden = HIDDEN_SECTIONS.get(
+                sect, '__hid_init_fn' if kind == S_MOD_INIT_FUNC_POINTERS else '__hid_term_fn')
+            command[at:at + 16] = hidden.encode().ljust(16, b'\0')
+            struct.pack_into('<I', command, at + 64, flags & ~0xff)
     return bytes(command)
+
+
+def verify_embed(blob):
+    ncmds = struct.unpack_from('<I', blob, 16)[0]
+    at = 32
+    for _ in range(ncmds):
+        cmd, length = struct.unpack_from('<II', blob, at)
+        if cmd == LC_SEGMENT_64:
+            name = blob[at + 8:at + 24].split(b'\0', 1)[0].decode()
+            va, _size, fileoff, _filesize = struct.unpack_from('<4Q', blob, at + 24)
+            if name.startswith(('__CA_', '__HID')) or name == '__HIDFIX':
+                if (fileoff % PAGE) != (va % PAGE):
+                    raise ValueError(name + ' fileoff is not congruent with its VA')
+                nsects = struct.unpack_from('<I', blob, at + 64)[0]
+                for index in range(nsects):
+                    sat = at + 72 + index * 80
+                    sect = blob[sat:sat + 16].split(b'\0', 1)[0].decode()
+                    flags = struct.unpack_from('<I', blob, sat + 64)[0]
+                    if sect in HIDDEN_SECTIONS or sect in ('__mod_init_func', '__mod_term_func'):
+                        raise ValueError(name + ' still exposes ' + sect)
+                    if (flags & 0xff) in (S_MOD_INIT_FUNC_POINTERS, S_MOD_TERM_FUNC_POINTERS):
+                        raise ValueError(name + ' still marks constructor flags on ' + sect)
+        at += length
+    if not any(row['name'] == '__PRELINK_INFO' for row in segments(blob)):
+        raise ValueError('embedded kernel dropped __PRELINK_INFO')
 
 
 def fix_command(va, fileoff, size):

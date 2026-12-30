@@ -19,7 +19,10 @@ namespace {
 using namespace nx769j_dpu_smmu;
 
 constexpr uint32_t kReady = 1u << 31;
-constexpr uint32_t kActive = 0x1027; // ASIDPNE, CFRE, AFE, TRE, M. No fault IRQ handler.
+// Match the APPS SMMU DMA domain. Do not require the optional ASIDPNE
+// hint to stick. No context fault IRQ or stall handler is installed.
+constexpr uint32_t kActive = 0x27; // CFRE, AFE, TRE, M
+constexpr uint32_t kTcr2Fields = 0x38017u; // SEP, AS, PASIZE
 constexpr uint32_t kOffsets[] = {0x10, 0x30, 0x20, 0x24, 0x38};
 struct Context {
     uint32_t words[sizeof(kOffsets) / sizeof(kOffsets[0])];
@@ -76,19 +79,39 @@ void clean(const void *start, size_t length)
 #endif
 }
 
-bool tlbFlush()
+bool tlbFlush(const char *stage = nullptr)
 {
     writeCb(0x610, gProbe.asid); // TLBIASID, all display leaves are non-global.
     writeCb(0x7f0, 0);
     for (uint32_t spin = 0; spin < 100000; ++spin)
         if ((read32(gCb + 0x7f4) & 1u) == 0) return true;
+    if (stage) printf("NX769J DISPLAY SMMU readback=%s off=7f4 busy=1\n", stage);
     return false;
 }
 
-bool matches(const Context &context)
+bool checkWord(uint32_t offset, uint32_t expected, const char *stage)
+{
+    const uint32_t actual = read32(gCb + offset);
+    if (actual == expected) return true;
+    if (stage) {
+        // Never put a TTBR, table address or ASID in a refusal record.
+        if (offset == 0x20 || offset == 0x24) {
+            const uint32_t diff = actual ^ expected;
+            printf("NX769J DISPLAY SMMU readback=%s off=%x base_diff=%u asid_diff=%u\n",
+                   stage, offset, unsigned(offset == 0x20 || (diff & 0xffffu)),
+                   unsigned(offset == 0x24 && (diff >> 16)));
+        } else {
+            printf("NX769J DISPLAY SMMU readback=%s off=%x want=%x got=%x\n",
+                   stage, offset, expected, actual);
+        }
+    }
+    return false;
+}
+
+bool matches(const Context &context, const char *stage = nullptr)
 {
     for (size_t i = 0; i < sizeof(kOffsets) / sizeof(kOffsets[0]); ++i)
-        if (read32(gCb + kOffsets[i]) != context.words[i]) return false;
+        if (!checkWord(kOffsets[i], context.words[i], stage)) return false;
     return true;
 }
 
@@ -123,6 +146,17 @@ void releaseResources()
 bool ready()
 {
     return (__atomic_load_n(&nx769j_display_dpu_state, __ATOMIC_ACQUIRE) & kReady) != 0;
+}
+
+void reportInspection(const char *stage, const Inspection &d)
+{
+    printf("NX769J DISPLAY SMMU inspect=%s why=%s cr0=%x id=%x/%x/%x valid_seen=%u "
+           "slot=%x smr=%x s2cr=%x peer=%x/%x/%x\n",
+           stage, d.reason ? d.reason : "changed", d.cr0, d.id0, d.id1, d.id2,
+           d.seen, d.slot, d.smr, d.s2cr, d.peer, d.peerSmr, d.peerRoute);
+    if (d.slot != UINT32_MAX)
+        printf("NX769J DISPLAY SMMU bank=%u cbar=%x cba2r=%x sctlr=%x fsr=%x tlb=%x\n",
+               d.s2cr & 255u, d.cbar, d.cba2r, d.sctlr, d.fsr, d.tlb);
 }
 
 bool mapSlot(unsigned slot, const uint64_t *pages, unsigned count)
@@ -168,6 +202,19 @@ extern "C" uint32_t nx769j_display_dpu_map(unsigned slot, const uint64_t *pages,
     return synced ? kWindow + slot * kSlotBytes : 0;
 }
 
+// Only called while preparing a companion or checking a completed offer.
+// This never reprograms a stream or clears a fault behind the active scanout.
+extern "C" bool nx769j_display_dpu_live(unsigned slot)
+{
+    if (!ready() || slot < 4 || slot > 6 || !gLock || !IOLockTryLock(gLock)) return false;
+    const bool ok = ready() && gOccupied[slot] && read32(gCb)==kActive &&
+        matches(gInstalled) && !(read32(gCb+0x58)&kFaults) &&
+        read32(kSmmuBase+0x800+4*gProbe.slot)==gProbe.smr &&
+        read32(kSmmuBase+0xc00+4*gProbe.slot)==gProbe.s2cr;
+    IOLockUnlock(gLock);
+    return ok;
+}
+
 extern "C" void nx769j_display_dpu_start(void)
 {
     using namespace nx769j_dpu_smmu;
@@ -208,7 +255,9 @@ extern "C" void nx769j_display_dpu_start(void)
     gLeafAttrs = (1ull << 11) | (1ull << 10) | (1ull << 6) | (coherent ? 3ull << 8 : 0);
 
     AppsSmmuLock guard;
-    if (!guard.ready() || !inspect(read32, gProbe)) {
+    Inspection first{};
+    if (!guard.ready() || !inspect(read32, gProbe, &first)) {
+        reportInspection("initial", first);
         printf("NX769J DISPLAY SMMU start=refused id0=%x id1=%x id2=%x\n",
                read32(kSmmuBase + 0x20), read32(kSmmuBase + 0x24), read32(kSmmuBase + 0x28));
         releaseResources();
@@ -226,22 +275,34 @@ extern "C" void nx769j_display_dpu_start(void)
     for (size_t i = 0; i < sizeof(kOffsets) / sizeof(kOffsets[0]); ++i)
         old.words[i] = read32(gCb + kOffsets[i]);
     const uint32_t tcr = 32u | (walkCoherent ? 0x3500u : 0u) | (1u << 23);
-    gInstalled = {{gProbe.paSize | (7u << 15), tcr, uint32_t(tablePhysical),
+    // CBA2R.VA64 and CBAR already select the inherited S1 view. Preserve
+    // its non-owned TCR2 bits (including TBI) exactly, as in QcomUsbDmaDomain.
+    // AS selects the AArch64 ASID format before TTBR0. The chosen ASID
+    // remains in the collision-checked low range. All readbacks stay exact.
+    const uint32_t tcr2 = (old.words[0] & ~kTcr2Fields) | 0x38010u | gProbe.paSize;
+    gInstalled = {{tcr2, tcr, uint32_t(tablePhysical),
                    uint32_t(tablePhysical >> 32) | (gProbe.asid << 16), coherent ? 0xffu : 0x44u}};
 
     Probe current{};
-    if (!inspect(read32, current) || current.slot != gProbe.slot || current.bank != gProbe.bank ||
+    Inspection second{};
+    if (!inspect(read32, current, &second) || first.cr0 != second.cr0 || first.id0 != second.id0 ||
+        first.id1 != second.id1 || first.id2 != second.id2 ||
+        current.slot != gProbe.slot || current.bank != gProbe.bank ||
+        current.smr != gProbe.smr || current.s2cr != gProbe.s2cr ||
         current.pages != gProbe.pages || current.asid != gProbe.asid || current.sctlr != gProbe.sctlr ||
         current.cbar != gProbe.cbar || current.cba2r != gProbe.cba2r || !matches(old)) {
+        reportInspection("recheck", second);
         releaseResources();
         printf("NX769J DISPLAY SMMU start=context-changed\n");
         return;
     }
+    printf("NX769J DISPLAY SMMU selected slot=%u bank=%u smr=%x s2cr=%x cbar=%x cba2r=%x sctlr=%x\n",
+           gProbe.slot, gProbe.bank, gProbe.smr, gProbe.s2cr, gProbe.cbar, gProbe.cba2r, gProbe.sctlr);
     program(gInstalled);
-    bool installed = matches(gInstalled) && tlbFlush();
+    bool installed = matches(gInstalled, "config") && tlbFlush("sync");
     if (installed) {
         writeCb(0, kActive);
-        installed = read32(gCb) == kActive;
+        installed = checkWord(0, kActive, "enable");
     }
     uint32_t waitedUs = 0;
     uint32_t fault = read32(gCb + 0x58);
@@ -250,7 +311,8 @@ extern "C" void nx769j_display_dpu_start(void)
         waitedUs += 500;
         fault = read32(gCb + 0x58);
     }
-    if (!installed || (fault & kFaults) || read32(gCb) != kActive || !matches(gInstalled)) {
+    if (!installed || (fault & kFaults) || !checkWord(0, kActive, "settled") ||
+        !matches(gInstalled, "settled")) {
         const bool restored = restoreContext(old);
         // If hardware could still walk the new tables, retain their allocation.
         if (restored) releaseResources();
@@ -264,4 +326,12 @@ extern "C" void nx769j_display_dpu_start(void)
            "table=0x%llx groups=%u valid=%u bits=%u asid=%u fsr=0x%x us=%u\n",
            kStream, gProbe.slot, gProbe.bank, kWindow, static_cast<unsigned long long>(tablePhysical),
            gProbe.groups, gProbe.valid, gProbe.inputBits, gProbe.asid, fault, waitedUs);
+}
+
+extern "C" void nx769j_display_dpu_retire(void)
+{
+    // Keep SMMU resources owned by the resident display backend. Retire only
+    // the lifecycle publication; a future carrier must restore the saved
+    // context before freeing tables or handing the window back.
+    __atomic_store_n(&nx769j_display_dpu_state, 0, __ATOMIC_RELEASE);
 }

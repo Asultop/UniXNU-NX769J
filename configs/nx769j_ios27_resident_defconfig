@@ -1,0 +1,17 @@
+# Standalone 24A446 resident build. Select the GPU dependency closure.
+# XNU arm_init owns threaded-start rebasing/signing. Build with --skip-prelink.
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=n
+CONFIG_XNU_RESIDENT_DRIVERS=y
+CONFIG_XNU_RESIDENT_IO=y
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NX769J_DRIVER_FRAMEWORK=1 -DNX769J_RESIDENT_IO=1"
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="8B08A137-2902-40D5-8DC1-44B8F570ABB8"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/nx769j-drivers/libNX769JDrivers.a -Wl,-force_load,{tree}/build/nx769j-keys/libNX769JKeys.a -Wl,-force_load,{tree}/build/nx769j-cdc/libNX769JCdc.a -Wl,-force_load,{tree}/build/verified-root/libVerifiedRoot.a -Wl,-force_load,{tree}/build/apple-key-store-state/libAppleKeyStoreState.a -Wl,-force_load,{tree}/build/nx769j-keystore/libNX769JKeyStore.a -Wl,-force_load,{tree}/build/native-resident-display/libNX769JDisplay.a -Wl,-force_load,{tree}/build/nx769j-display/libNX769JDisplay.a -Wl,-force_load,{tree}/build/sheng-ufs/libShengUfs.a -Wl,-force_load,{tree}/build/nx769j-gpu/libNX769JGpu.a -Wl,-force_load,{tree}/build/resident-apfs/libNX769JApfs.a"

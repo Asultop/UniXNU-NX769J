@@ -3,14 +3,42 @@
 ## 24A446 supervised previews
 
 The diagnostic RAM image selects `nx769j-fb=1`. This sends screen content
-to the connected host. Omit this argument and rebuild the payload to disable
-it. Keep captures private. Use the normal [watchdog capture](EARLY-CDC.md)
+to the connected host. The resident skip-prelink kernel uses the same
+argument. After selected GOP copies it samples the 1116x2480 scanout.
+The observer publishes V3 rows over CDC. Omit this argument and rebuild the
+payload to disable it. Keep captures private. Use the normal [watchdog capture](EARLY-CDC.md)
 and extract PNGs offline with Python and Pillow:
 
 ```sh
 python scripts/nx769j-milestone.py out/ios27/ram08/boot.cdc
 python scripts/nx769j_gop_preview.py out/ios27/ram08/boot.cdc --out out/ios27/ram08/previews
 ```
+
+### Follow a Resident capture
+
+Run the following command alongside the existing CDC collector. It only
+reads the growing file. Use `--replay` to process an existing capture.
+
+```sh
+python -B scripts/nx769j_gop_live.py RUN/handset-cdc
+```
+
+`live/index.json` identifies the last complete GOP image. In R267,
+`live/mini/index.json` tracks a separate 144 by 320 RGB565 preview of
+the converted staging buffer. Its center samples come from the completed
+GPU conversion. Neither feed proves the physical panel latched the frame.
+Wait for `file` before opening an image. Check `sample_us` and `age` on
+the device clock. The age can lag wall time during console gaps.
+
+The staging sampler uses one independent slot at most every four seconds.
+Touch, a stationary hold, the 250 ms release cooldown and scripted gestures
+suspend sampling. Staging rows older than three seconds are discarded.
+The worker can resume an interrupted full GOP image. Only a complete set
+of 320 valid rows produces a staging PNG. Each `NX769J MINI V1` row carries
+sequence, copy, microseconds, row, CRC32 and 288 bytes as lowercase hex.
+The CRC covers eight little-endian 32-bit words followed by raw RGB565 data.
+The words are sequence, copy, time low, time high, row, 1, 144 and 320.
+Mini sequences are independent of V3 and never consume a GOP sample.
 
 The callback timestamps CPU copies on the device with `mach_absolute_time`
 converted to microseconds. After the store barrier and before the log
@@ -28,14 +56,13 @@ a submitted frame, even during boot. `time=probe` measures the callback.
 Compare the counts and units, not USB arrival times. None measures GPU
 execution or panel refresh rate.
 
-The two-slot queue holds about 10.6 MiB and accepts up to five samples.
+The two-slot queue holds about 10.6 MiB and accepts up to twelve samples.
 `capture_us` measures the time from the callback timestamp through sampling,
 not USB delivery. If queue allocation or worker startup fails, the console
-reports `preview=0 timing only`. The lightweight probes remain active. Keep the initial logo and
-the first different frame, then wait at least 2, 10 and 30 seconds from
-the preceding accepted sample. Repeated later images are retried at most
-twice a second. Image capture stops after the fifth sample. This is **not** a
-video. A gap does not demonstrate a freeze, an unchanged screen or a later
+reports `preview=0 timing only`. After the logo and transition samples,
+minimum intervals are 2, 10, 30, 25, 30 and then 40 seconds. Repeated
+images are retried at most twice a second. The full queue is freed
+after twelve accepted samples. A gap cannot establish a freeze or a later
 unlock. `GOP timing` measures only the span between confirmed logo samples.
 The `other` marker may still show a fading logo. Use the last clear image
 and the first clear new image to bound a visual transition, not the CDC
@@ -49,7 +76,7 @@ sixth native pixel at x=241..869 and y=2241..2375. It matches 32 to 800
 samples with mean RGB of at least 64. This excludes the info button and
 rejects a white screen. It is not an OCR or language detector. The probes
 budget 16 bar and 48 band reports, plus the end of any open run. Both keep
-working after the fifth preview. Each record identifies the current
+working after the final preview. Each record identifies the current
 copy and the preceding observation on the same device clock.
 
 ```text

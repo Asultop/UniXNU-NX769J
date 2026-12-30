@@ -494,13 +494,15 @@ uint32_t pad_ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t tok
 {
     W w;
     if (!out || !bytes || bytes > 0xfffff000u) return 0;
+    const uint32_t rounded = (bytes + 4095u) & ~4095u;
+    if (address > UINT64_MAX - (rounded - 1u)) return 0;
     begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_MEM_MAP);
     put16(&w, 3);
     put16(&w, 1);
     put32(&w, 0);
     put32(&w, (uint32_t)address);
     put32(&w, (uint32_t)(address >> 32));
-    put32(&w, (bytes + 4095u) & ~4095u);
+    put32(&w, rounded);
     pad_to(&w, w.n + CMD_HEADER);
     return finish(&w);
 }
@@ -521,7 +523,7 @@ uint32_t pad_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t t
                       uint32_t handle, uint32_t bytes)
 {
     W w;
-    if (!out || !handle || !bytes) return 0;
+    if (!out || !handle || !bytes || address > UINT64_MAX - (bytes - 1u)) return 0;
     begin(&w, out, capacity, port, PAD_AR_IID_PLAY_SHMEM, token, PAD_AR_OP_WRITE);
     put32(&w, (uint32_t)address);
     put32(&w, (uint32_t)(address >> 32));
@@ -540,34 +542,38 @@ uint32_t pad_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t t
 int pad_ar_parse(const uint8_t *in, uint32_t length, PadArAnswer *a)
 {
     GprPacket p;
-    if (!in || !a) return PadArBad;
+    if (!a) return PadArBad;
     for (unsigned i = 0; i < sizeof(*a); ++i) ((uint8_t *)a)[i] = 0;
-    if (gpr_decode(in, length, &p) != GprOk) return PadArBad;
-    a->opcode = p.opcode;
-    a->token = p.token;
-    a->src_port = p.src_port;
+    if (!in || gpr_decode(in, length, &p) != GprOk) return PadArBad;
+    int kind = PadArUnknown;
     const uint8_t *d = p.payload;
     switch (p.opcode) {
     case GPR_OP_BASIC_RESULT:
         if (p.payload_bytes < 8u) return PadArBad;
         a->result_opcode = le32(d);
         a->status = le32(d + 4);
-        return PadArBasicResult;
+        kind = PadArBasicResult;
+        break;
     case GPR_OP_APM_SPF_STATE:
         if (p.payload_bytes < 4u) return PadArBad;
         a->status = le32(d);
-        return PadArFrameworkState;
+        kind = PadArFrameworkState;
+        break;
     case PAD_AR_OP_MEM_MAP_DONE:
         if (p.payload_bytes < 4u) return PadArBad;
         a->handle = le32(d);
-        return PadArMapped;
+        kind = PadArMapped;
+        break;
     case PAD_AR_OP_WRITE_DONE:
         if (p.payload_bytes < 16u) return PadArBad;
         a->address = (uint64_t)le32(d) | ((uint64_t)le32(d + 4) << 32);
         a->handle = le32(d + 8);
         a->status = le32(d + 12);
-        return PadArWriteDone;
-    default:
-        return PadArUnknown;
+        kind = PadArWriteDone;
+        break;
     }
+    a->opcode = p.opcode;
+    a->token = p.token;
+    a->src_port = p.src_port;
+    return kind;
 }

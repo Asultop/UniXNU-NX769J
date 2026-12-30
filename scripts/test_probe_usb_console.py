@@ -455,6 +455,29 @@ class BootProgressTest(unittest.TestCase):
             self.assertFalse(stream.progress.ui_pids)
             self.assertIsNone(stream.failure)
 
+    def test_lsd_exit_and_frames_are_diagnostic_only(self):
+        rows = [b'NX769J exit pid=103 name=lsd status=0x5 reason=2/0x5',
+                b'NX769J lsd images err=0 main=0x1 dyld=0x2 cache=0x3 slide=0x4 frames=16 bt_err=0',
+                b'NX769J lsd frame 0 pc=0x1000', b'NX769J lsd frame 15 pc=0x100f']
+        data = b''.join(b'[  100.123456]: ' + row + b'\r\n' + row + b'\n' for row in rows)
+        data = data.replace(b'lsd', b'ls\r\nNX769J WD ACK 12341234\r\nd')
+        for width in (1, 37, 4096):
+            stream = ObserverText()
+            for i in range(0, len(data), width):
+                stream.console(data[i:i+width])
+            self.assertEqual(list(stream.progress.events.values()), [row.decode() for row in rows])
+            for name in (b'ls', b'lsd2', b'xlsd', b'LSD'):
+                stream.console(rows[0].replace(b'103', b'110').replace(b'lsd', name) + b'\n')
+                stream.console(rows[2].replace(b'lsd', name) + b'\n')
+            stream.console(b'NX769J lsd frame 16 pc=0x1010\n')
+            for pid in (104, 1024, 1025):
+                stream.console(rows[0].replace(b'103', str(pid).encode()) + b'\n')
+            self.assertEqual(len(stream.progress.events), len(rows) + 2)
+            self.assertFalse(stream.progress.ui_pids)
+            self.assertIsNone(stream.progress.ui_loop)
+            self.assertFalse(stream.progress.settings_events)
+            self.assertIsNone(stream.failure)
+
     def test_ui_exits_require_distinct_pids_and_matching_service_status_and_reason(self):
         def exited(pid, name='SpringBoard', status=5, reason='2/0x5'):
             return f'NX769J exit pid={pid} name={name} status=0x{status:x} reason={reason}\n'.encode()

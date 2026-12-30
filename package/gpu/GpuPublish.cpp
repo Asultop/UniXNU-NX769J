@@ -115,11 +115,19 @@ OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
 	return IORegistryEntry::copyProperty(key);
 }
 
+#ifdef NX769J_RESIDENT_IO
+#include <kern/task.h>
+extern "C" void nx769j_display_client_opened(void);
+#endif
 IOReturn
 AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
     IOUserClient **handler)
 {
 	const auto result = native_adreno_new_user_client(this, owningTask, securityID, type, properties, handler, 0);
+#ifdef NX769J_RESIDENT_IO
+	if (result==kIOReturnSuccess && handler && *handler && owningTask==current_task())
+		nx769j_display_client_opened();
+#endif
 	if (native_adreno_diag) {
 		nx769j_gpu::gJobOwners.driverReturn(callerIndex(), type, unsigned(result),
 		    result == kIOReturnSuccess && handler && *handler);

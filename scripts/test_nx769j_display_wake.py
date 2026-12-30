@@ -162,6 +162,57 @@ def between(text, start, end):
 
 
 class WakeTests(unittest.TestCase):
+    def test_mainline_retired_prefix_and_board_unlock(self):
+        compile_run("#define NX769J_GOP_MAINLINE 1\n" + WAKE + r"""
+static void (*cb)(void *);
+static void *cookie;
+static unsigned owner, posted;
+static bool immediate;
+extern "C" void native_adreno_register_display_wake(void (*f)(void *), void *ctx) {
+    assert(!nxWakeLock || nxWakeLock->try_lock());
+    if(nxWakeLock) nxWakeLock->unlock();
+    cb=f;cookie=ctx;
+}
+extern "C" void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t t, bool surface) {
+    assert(!a && !b && t && !surface);
+    if(immediate && cb) cb(cookie);
+}
+extern "C" void native_adreno_disarm_display_watch() {}
+static void signal(void *ctx) {assert(ctx==&owner); ++posted;}
+int main() {
+    nxRegisterDisplayWake(signal,&owner);
+    assert(cb && cookie==nxWakeLock);
+    immediate=true;
+    nxArmDisplayWatch(44);
+    assert(posted==1);
+    nx769j_display_progress(44);
+    assert(posted==1 && nx769j_display_consume(&owner)==2);
+    nxArmDisplayWatch(0);
+    cb(cookie);
+    assert(posted==1);
+    nx769j_display_progress(0);
+    assert(posted==2 && nx769j_display_consume(&owner)==1);
+    immediate=false;
+    nxArmDisplayWatch(57);
+    nx769j_display_progress(56);
+    contention=true;
+    cb(cookie);
+    contention=false;
+    assert(posted==2);
+    nx769j_display_progress(57);
+    cb(cookie);
+    assert(posted==3 && nx769j_display_consume(&owner)==2);
+    nxArmDisplayWatch(59);
+    nxDisarmDisplayWatch();
+    cb(cookie);
+    assert(posted==3);
+    nxRegisterDisplayWake(nullptr,&posted);
+    assert(cb);
+    nxRegisterDisplayWake(nullptr,&owner);
+    assert(!cb && !cookie);
+}
+""")
+
     def test_one_shot_and_unregister(self):
         compile_run(WAKE + RACES)
 

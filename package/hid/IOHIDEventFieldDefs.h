@@ -164,6 +164,7 @@ static const IOHIDEventField kIOHIDEventFieldDigitizerMajorRadius               
 static const IOHIDEventField kIOHIDEventFieldDigitizerButtonMask                               =  (kIOHIDEventFieldDigitizerBase | 3);
 static const IOHIDEventField kIOHIDEventFieldDigitizerIrregularity                             =  (kIOHIDEventFieldDigitizerBase | 19);
 static const IOHIDEventField kIOHIDEventFieldDigitizerDidUpdateMask                            =  (kIOHIDEventFieldDigitizerBase | 29);
+static const IOHIDEventField kIOHIDEventFieldDigitizerRoll                                     =  (kIOHIDEventFieldDigitizerBase | 23);
 
 #define kIOHIDEventFieldCompassBase IOHIDEventFieldBase(kIOHIDEventTypeCompass)
 static const IOHIDEventField kIOHIDEventFieldCompassType                                       =  (kIOHIDEventFieldCompassBase | 3);
@@ -320,5 +321,16 @@ static const IOHIDEventField kIOHIDEventFieldPointerZ                           
 static const IOHIDEventField kIOHIDEventFieldPointerY                                          =  (kIOHIDEventFieldPointerBase | 1);
 static const IOHIDEventField kIOHIDEventFieldPointerX                                          =  (kIOHIDEventFieldPointerBase | 0);
 static const IOHIDEventField kIOHIDEventFieldPointerButtonMask                                 =  (kIOHIDEventFieldPointerBase | 3);
+
+#define kIOHIDEventFieldCollectionBase IOHIDEventFieldBase(kIOHIDEventTypeCollection)
+static const IOHIDEventField kIOHIDEventFieldCollectionUsagePage                               =  (kIOHIDEventFieldCollectionBase | 0);
+static const IOHIDEventField kIOHIDEventFieldCollectionUsage                                   =  (kIOHIDEventFieldCollectionBase | 1);
+static const IOHIDEventField kIOHIDEventFieldCollectionUngroupForLegacy                        =  (kIOHIDEventFieldCollectionBase | 2);
+
+#define kIOHIDEventFieldHeartRateBase IOHIDEventFieldBase(kIOHIDEventTypeHeartRate)
+static const IOHIDEventField kIOHIDEventFieldHeartRateRate                                     =  (kIOHIDEventFieldHeartRateBase | 0);
+static const IOHIDEventField kIOHIDEventFieldHeartRateConfidence                               =  (kIOHIDEventFieldHeartRateBase | 1);
+static const IOHIDEventField kIOHIDEventFieldHeartRateLocation                                 =  (kIOHIDEventFieldHeartRateBase | 2);
+static const IOHIDEventField kIOHIDEventFieldHeartRateGenerationCount                          =  (kIOHIDEventFieldHeartRateBase | 3);
 
 #endif

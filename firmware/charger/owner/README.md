@@ -60,3 +60,49 @@ through exit. Keep ShengUfs responsible for stopping the request list
 before taking over stream `0x60`. Verify its first authenticated read.
 This audit supplies no owner callback, firmware changes or permission to
 boot the isolated FD.
+
+## Provider loading
+
+Use --provider-fv with the pinned HyperOS4 uefi.img and --wifi-kernel.
+The builder compresses the PE sections of BdsDxe, HiiDatabase and PmicDxe
+and checks each round trip. The 18 additional files use FREEFORM records
+so the DXE dispatcher leaves them alone. The base APRIORI list stays
+unchanged. Keep the RAM archive and PIL config.
+
+DarwinBoot checks the FV2 section against the authenticated RAM index,
+then calls LoadImage with the complete device path for that file and no
+source buffer. Security and Security2 remain installed. The first pass
+uses --provider-load-only. R93b reported result 7, count 18 on the
+handset after unloading all images. Result 6 denotes access denial and
+8 denotes an FV read or load error. None of these records grants a vote.
+
+Without the qualification flag, the FV loader checks protocol ownership
+before each StartImage. A failed committed launch requests EDL before
+the first exit attempt. The watchdog remains the fallback if reset returns.
+Do not retry a partially started set. Validate PIL, the final mailbox,
+bidirectional PMIC traffic and battery current independently.
+
+Use --provider-start-limit N only as a diagnostic with N from 1 through 16.
+It starts N modules, validates the Nth publication and then requests EDL
+before ADSP/PIL. The builder and the C static assertion reject 17 and 18
+before a firmware image can be built, because entry 17 is PILDxe.
+The checkpoints cover the prefix before each StartImage and the
+completed count after it. A nonzero started count forbids unloading
+and returning to the menu. The EDL helper runs at TPL_HIGH_LEVEL so
+queued provider callbacks do not run during the reset attempt.
+
+R95 through R101 on 24A446 reached 9008 after the helper with N=1, 9,
+14, 15 and 16. These values cover SmemDxe through PILProxyDxe. N=17
+did not reach the helper and the handset entered ZTE MemoryDump Mode.
+N=18 also entered MemoryDump Mode before CDC. The first failing entry
+is therefore PILDxe, not a failed publication in the first 16 modules.
+The R101 entry disassembly at 0x1000 branches to the initialization
+sequence at 0x1148, which calls a large set of hardware-facing
+routines. That sequence must not be started by the late loader.
+
+The builder rejects an unqualified full FV start and limits the diagnostic
+prefix to 16 modules. Keep R93b as the bootable fallback. A future production
+path must replace the PILDxe
+entry, establish the required protocol and hardware owners, and prove
+a safe transition without another MemoryDump. A QEMU menu pass does
+not exercise the handset-only provider start path.

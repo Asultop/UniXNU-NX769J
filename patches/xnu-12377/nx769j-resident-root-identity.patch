@@ -1,0 +1,311 @@
+Present the verified OS volume ID at the resident SystemOS union root.
+Mode 1 projects and samples. Mode 2 samples only. Mode 3 projects without
+collecting any samples. Omit NX769J_ROOT_IDENTITY to disable this feature.
+Use the same mode for vfs_syscalls.c, vfs_attrlist.c and kern_descrip.c.
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3737,6 +3737,88 @@
+ }
+ #endif /* QUOTA */
+
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++#if (NX769J_ROOT_IDENTITY < 1 || NX769J_ROOT_IDENTITY > 3) || !NX769J_RESIDENT_IO || !CONFIG_UNION_MOUNTS || XNU_TARGET_OS_OSX
++#error "Expected the NX769J iOS resident union and root identity mode 1, 2 or 3"
++#endif
++#if NX769J_ROOT_IDENTITY == 1
++static const char nx769j_root_identity_profile[] __attribute__((used)) = "NX769J LSFS project=OS";
++#elif NX769J_ROOT_IDENTITY == 2
++static const char nx769j_root_identity_profile[] __attribute__((used)) = "NX769J LSFS observe=1";
++#else
++static const char nx769j_root_identity_profile[] __attribute__((used)) = "NX769J LSFS production=OS";
++#endif
++extern volatile int native_owner_cache_status, native_owner_cache_authorized;
++extern volatile int native_owner_cache_root_recheck, native_owner_cache_native_union;
++extern volatile uintptr_t native_owner_cache_original_root, native_owner_cache_current_root;
++extern volatile dev_t native_owner_cache_selected_device, native_owner_cache_mounted_device;
++extern dev_t nx769j_resident_device(unsigned);
++mount_t nx769j_user_root_identity(mount_t, vnode_t);
++void nx769j_user_root_stat(vnode_t, void *, int);
++
++/*
++ * Both APFS roots have ID 2. Match the verified OS device ID that iOS
++ * statfs64 reports for the SystemOS union root. Keep child device IDs
++ * distinct for fsgetpath. The caller holds the upper vnode or, for the
++ * legacy statfs volume query with a null vnode, the upper mount.
++ */
++mount_t
++nx769j_user_root_identity(mount_t upper, vnode_t vp)
++{
++	if (NX769J_ROOT_IDENTITY == 2 || !upper || (vp && vp != rootvnode) ||
++	    !(upper->mnt_flag & MNT_UNION) || !(upper->mnt_flag & MNT_RDONLY) ||
++	    !rootvnode || (uintptr_t)rootvnode != native_owner_cache_current_root ||
++	    (vp && (!(vp->v_flag & VROOT) || vp->v_mount != upper)) ||
++	    native_owner_cache_status || !native_owner_cache_authorized ||
++	    !native_owner_cache_native_union || !native_owner_cache_root_recheck) {
++		return NULL;
++	}
++	vnode_t covered = upper->mnt_vnodecovered;
++	if (!covered || (uintptr_t)covered != native_owner_cache_original_root ||
++	    !(covered->v_flag & VROOT) || covered->v_mountedhere != upper) {
++		return NULL;
++	}
++	mount_t lower = covered->v_mount;
++	if (!lower || lower == upper || !(lower->mnt_flag & MNT_ROOTFS) ||
++	    !(lower->mnt_flag & MNT_RDONLY) || (lower->mnt_flag & MNT_UNION) ||
++	    strcmp(upper->mnt_vfsstat.f_fstypename, "apfs") ||
++	    strcmp(lower->mnt_vfsstat.f_fstypename, "apfs")) {
++		return NULL;
++	}
++	dev_t os = nx769j_resident_device(0), system = nx769j_resident_device(1);
++	if (os == NODEV || system == NODEV || os == system ||
++	    native_owner_cache_selected_device != system || native_owner_cache_mounted_device != system ||
++	    lower->mnt_vfsstat.f_fsid.val[0] != os || upper->mnt_vfsstat.f_fsid.val[0] != system) {
++		return NULL;
++	}
++	return lower;
++}
++
++/* Change only the syscall's private result after authorization. */
++void
++nx769j_user_root_stat(vnode_t vp, void *data, int wide)
++{
++	if (vp != rootvnode || !vp) {
++		return;
++	}
++	mount_t lower = nx769j_user_root_identity(vp->v_mount, vp);
++	if (!lower) {
++		return;
++	}
++	if (wide) {
++		struct stat64 *sb = data;
++		if (sb->st_ino == 2 && sb->st_dev == vp->v_mount->mnt_vfsstat.f_fsid.val[0]) {
++			sb->st_dev = lower->mnt_vfsstat.f_fsid.val[0];
++		}
++	} else {
++		struct stat *sb = data;
++		if (sb->st_ino == 2 && sb->st_dev == vp->v_mount->mnt_vfsstat.f_fsid.val[0]) {
++			sb->st_dev = lower->mnt_vfsstat.f_fsid.val[0];
++		}
++	}
++}
++#endif
++
+ static int
+ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+ {
+@@ -7491,6 +7573,11 @@
+ 		error = vn_stat(ndp->ni_vp, statptr, (xsecurity != USER_ADDR_NULL ? &fsec : NULL),
+ 		    isstat64, needsrealdev, ctx);
+ 	}
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++	if (!error && !needsrealdev && ndp->ni_vp == rootvnode) {
++		nx769j_user_root_stat(ndp->ni_vp, statptr, isstat64);
++	}
++#endif
+
+ #if NAMEDRSRCFORK
+ 	if (is_namedstream) {
+@@ -14677,6 +14764,10 @@
+ {
+ 	int             error;
+ 	int             my_size, copy_size;
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++	/* statfs and fstatfs only. Leave mount enumeration unchanged. */
++	mount_t logical_root = partial_copy ? nx769j_user_root_identity(mp, NULLVP) : NULL;
++#endif
+
+ 	if (is_64_bit) {
+ 		struct user64_statfs sfs;
+@@ -14693,6 +14784,11 @@
+ 		sfs.f_files = (user64_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
+ 		sfs.f_fsid = sfsp->f_fsid;
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++		if (logical_root) {
++			sfs.f_fsid = logical_root->mnt_vfsstat.f_fsid;
++		}
++#endif
+ 		sfs.f_owner = sfsp->f_owner;
+ 		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
+@@ -14767,6 +14863,11 @@
+ 		sfs.f_files = (user32_long_t)sfsp->f_files;
+ 		sfs.f_ffree = (user32_long_t)sfsp->f_ffree;
+ 		sfs.f_fsid = sfsp->f_fsid;
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++		if (logical_root) {
++			sfs.f_fsid = logical_root->mnt_vfsstat.f_fsid;
++		}
++#endif
+ 		sfs.f_owner = sfsp->f_owner;
+ 		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
+ 		strlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -5759,6 +5759,12 @@
+ 			} else {
+ 				error = vn_stat((vnode_t)data, sbptr, &fsec, isstat64, 0, ctx);
+ 			}
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++			if (!error && (vnode_t)data == rootvnode) {
++				extern void nx769j_user_root_stat(vnode_t, void *, int);
++				nx769j_user_root_stat((vnode_t)data, sbptr, isstat64);
++			}
++#endif
+
+ 			AUDIT_ARG(vnpath, (struct vnode *)data, ARG_VNODE1);
+ 			(void)vnode_put((vnode_t)data);
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -989,6 +989,82 @@
+ }
+
+
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++extern mount_t nx769j_user_root_identity(mount_t, vnode_t);
++#if NX769J_ROOT_IDENTITY != 3
++/* Sample only fixed system slots after copyout. Never print names or IDs. */
++static void
++nx769j_root_attr_sample(vfs_context_t ctx, vnode_t vp, struct _attrlist_buf *ab,
++    ssize_t copied, int realdev, unsigned slot, const struct vnode_attr *va,
++    const char *path, ssize_t pathlen)
++{
++	static unsigned seen;
++	unsigned attrs = ab->actual.commonattr;
++	if (!vp || !vp->v_mount || !(attrs & ATTR_CMN_FSID) || (attrs & ATTR_CMN_ERROR) || !ctx) {
++		return;
++	}
++	proc_t p = vfs_context_proc(ctx);
++	if (!p || strncmp(p->p_comm, "lsd", sizeof("lsd"))) {
++		return;
++	}
++	const char *expected = "/";
++	if (vp != rootvnode) {
++		if (slot || !va || !(vp->v_mount->mnt_flag & MNT_ROOTFS) ||
++		    !VATTR_IS_SUPPORTED(va, va_fileid) ||
++		    (vp->v_mount->mnt_flag & (MNT_RDONLY | MNT_UNION)) != MNT_RDONLY ||
++		    strcmp(vp->v_mount->mnt_vfsstat.f_fstypename, "apfs")) {
++			return;
++		}
++		switch (va->va_fileid) {
++		case 0x0fffffff00086c6cULL:
++			slot = 1;
++			expected = "/Applications/MobileCal.app";
++			break;
++		case 0x0fffffff0008a75eULL:
++			slot = 2;
++			expected = "/Applications/Weather.app";
++			break;
++		case 0x0fffffff00004965ULL:
++			slot = 3;
++			expected = "/Applications/Preferences.app";
++			break;
++		case 0x0fffffff00086ccfULL:
++			slot = 4;
++			expected = "/Applications/MobileCal.app/PlugIns/CalendarWidgetExtension.appex";
++			break;
++		case 0x0fffffff0008a859ULL:
++			slot = 5;
++			expected = "/Applications/Weather.app/PlugIns/WeatherWidget.appex";
++			break;
++		default:
++			return;
++		}
++	}
++	size_t at = sizeof(uint32_t);
++	if (attrs & ATTR_CMN_RETURNED_ATTRS) at += sizeof(attribute_set_t);
++	if (attrs & ATTR_CMN_NAME) at += sizeof(struct attrreference);
++	if (attrs & ATTR_CMN_DEVID) at += sizeof(dev_t);
++	if (slot > 7 || copied < 0 || (size_t)copied < at + sizeof(fsid_t)) {
++		return;
++	}
++	unsigned full = 0;
++	if (attrs & ATTR_CMN_FULLPATH) {
++		full = path && pathlen >= 0 && (size_t)pathlen == strlen(expected) &&
++		    !memcmp(path, expected, (size_t)pathlen) ? 1 : 2;
++	}
++	unsigned bit = 1u << (slot + (realdev ? 8 : 0) + (full ? 16 : 0));
++	if (__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit) {
++		return;
++	}
++	fsid_t returned;
++	memcpy(&returned, ab->base + at, sizeof(returned));
++	printf("NX769J LSFS mode=%u slot=%u real=%u raw=%x out=%x full=%u\n",
++	    (unsigned)NX769J_ROOT_IDENTITY, slot, (unsigned)realdev,
++	    (unsigned)vp->v_mount->mnt_vfsstat.f_fsid.val[0], (unsigned)returned.val[0], full);
++}
++#endif
++#endif
++
+ static int
+ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+     user_addr_t attributeBuffer, size_t bufferSize, uint64_t options,
+@@ -1348,12 +1424,23 @@
+ 		attrlist_pack_string(&ab, cnp, cnl);
+ 		ab.actual.commonattr |= ATTR_CMN_NAME;
+ 	}
++	mount_t report_mnt = mnt;
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++	/* Volume queries can substitute VFS_ROOT(mnt) for a child.
++	 * Test that result after the original mount and vnode checks. */
++	if (vp == rootvnode && !(options & FSOPT_RETURN_REALDEV) && UIO_SEG_IS_USER_SPACE(segflg)) {
++		mount_t lower = nx769j_user_root_identity(mnt, vp);
++		if (lower) {
++			report_mnt = lower;
++		}
++	}
++#endif
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+-		ATTR_PACK4(ab, mnt->mnt_vfsstat.f_fsid.val[0]);
++		ATTR_PACK4(ab, report_mnt->mnt_vfsstat.f_fsid.val[0]);
+ 		ab.actual.commonattr |= ATTR_CMN_DEVID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+-		ATTR_PACK8(ab, mnt->mnt_vfsstat.f_fsid);
++		ATTR_PACK8(ab, report_mnt->mnt_vfsstat.f_fsid);
+ 		ab.actual.commonattr |= ATTR_CMN_FSID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_OBJTYPE) {
+@@ -1719,6 +1806,12 @@
+ 	if (UIO_SEG_IS_USER_SPACE(segflg)) {
+ 		error = copyout(ab.base, CAST_USER_ADDR_T(attributeBuffer),
+ 		    ulmin((uint32_t)bufferSize, (uint32_t)ab.needed));
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY && NX769J_ROOT_IDENTITY != 3
++		if (!error && !pack_invalid && vp == rootvnode) {
++			nx769j_root_attr_sample(ctx, vp, &ab, ulmin(bufferSize, ab.needed),
++			    !!(options & FSOPT_RETURN_REALDEV), root_vp ? 7 : 6, NULL, NULL, 0);
++		}
++#endif
+ 	} else {
+ 		bcopy(ab.base, (void *)attributeBuffer, (size_t)ulmin((uint32_t)bufferSize, (uint32_t)ab.needed));
+ 	}
+@@ -3087,7 +3180,15 @@
+ 	ab.needed = ab.allocated;
+
+ 	/* common attributes ************************************************/
+-	error = attr_pack_common(ctx, (options & FSOPT_RETURN_REALDEV ? mp : NULL),
++	mount_t report_mnt = is_realdev ? mp : NULL;
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY
++	if (!is_realdev && !is_bulk && vp && vp == rootvnode && uio_isuserspace(auio)) {
++		/* attr_pack_common uses this argument only for DEVID and FSID.
++		 * Extended REALDEVID and REALFSID continue to use mp below. */
++		report_mnt = nx769j_user_root_identity(mp, vp);
++	}
++#endif
++	error = attr_pack_common(ctx, report_mnt,
+ 	    vp, alp, &ab, vap, proc_is64, cnp, cnl, fullpathptr, fullpathlen,
+ 	    return_valid, pack_invalid, vtype, is_bulk);
+
+@@ -3146,5 +3247,11 @@
+ 	/* Only actually copyout as much out as the user buffer can hold */
+ 	if (alloc_local_buf) {
+ 		error = uiomove(ab.base, (int)copy_size, auio);
++#if defined(NX769J_ROOT_IDENTITY) && NX769J_ROOT_IDENTITY && NX769J_ROOT_IDENTITY != 3
++		if (!error && !is_bulk && !pack_invalid && uio_isuserspace(auio)) {
++			nx769j_root_attr_sample(ctx, vp, &ab, copy_size, is_realdev, 0, vap,
++			    fullpathptr, fullpathlen);
++		}
++#endif
+ 	} else {
+ 		off_t orig_offset = uio_offset(auio);

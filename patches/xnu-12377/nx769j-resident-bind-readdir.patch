@@ -1,0 +1,230 @@
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -379,99 +379,142 @@
+ 	kfree_type(struct bind_node, xp);
+ 
+ 	return 0;
+ }
+ 
+-/* Get dirent length padded to 4 byte alignment */
+-#define DIRENT_LEN(namelen) \
+-	((sizeof(struct dirent) + (namelen + 1) - (__DARWIN_MAXNAMLEN + 1) + 3) & ~3)
+-
+-/* Get the end of this dirent */
+-#define DIRENT_END(dep) \
+-	(((char *)(dep)) + (dep)->d_reclen - 1)
+-
+-static int
+-bindfs_readdir(struct vnop_readdir_args * ap)
+-{
+-	struct vnode *vp, *lvp, *dvp;
+-	int error;
++/* Bindfs remaps the root inode only. Keep lower offsets and seek cookies
++ * opaque, including when the VFS expands legacy entries into direntry. */
++static int
++bindfs_fix_dots(char *data, size_t bytes, bool extended, bool root)
++{
++	const size_t header = extended ? offsetof(struct direntry, d_name) :
++	    offsetof(struct dirent, d_name);
++	const size_t capacity = extended ? sizeof(((struct direntry *)0)->d_name) :
++	    sizeof(((struct dirent *)0)->d_name);
++
++	while (bytes) {
++		if (bytes < header) {
++			return EIO;
++		}
++		struct direntry *wide = (struct direntry *)data;
++		struct dirent *legacy = (struct dirent *)data;
++		const size_t length = extended ? wide->d_reclen : legacy->d_reclen;
++		const size_t namesize = extended ? wide->d_namlen : legacy->d_namlen;
++		const char *name = data + header;
++		if (length > bytes || (length & (extended ? 7u : 3u)) ||
++		    namesize >= capacity || header + namesize >= length || name[namesize]) {
++			return EIO;
++		}
++		if ((root && namesize == 1 && name[0] == '.') ||
++		    (namesize == 2 && name[0] == '.' && name[1] == '.')) {
++			if (extended) {
++				wide->d_ino = BIND_ROOT_INO;
++			} else {
++				legacy->d_ino = BIND_ROOT_INO;
++			}
++		}
++		data += length;
++		bytes -= length;
++	}
++	return 0;
++}
++
++static int
++bindfs_readdir(struct vnop_readdir_args *ap)
++{
++	vnode_t vp = ap->a_vp;
++	vnode_t lvp = BINDVPTOLOWERVP(vp);
+ 	uio_t uio = ap->a_uio;
+-
+-	BINDFSDEBUG("%s %p\n", __FUNCTION__, ap->a_vp);
+-	/* assumption is that any vp that comes through here had to go through lookup
+-	 */
+-
+-	if (ap->a_flags & (VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF)) {
++	const int flags = ap->a_flags;
++	const bool extended = (flags & VNODE_READDIR_EXTENDED) != 0;
++	const bool root = vnode_isvroot(vp);
++	bool fix = root;
++	int eof = 0, count = 0;
++	char *buffer = NULL;
++	size_t size = 0;
++	uio_t reader = uio;
++
++	if (uio_resid(uio) <= 0 || (!extended && (flags & VNODE_READDIR_REQSEEKOFF))) {
+ 		return EINVAL;
+ 	}
+-
+-	vp    = ap->a_vp;
+-	dvp = vnode_parent(vp);
+-	lvp   = BINDVPTOLOWERVP(vp);
+-	error = vnode_getwithref(lvp);
+-	if (error != 0) {
+-		goto lb_end;
+-	}
+-
+-	if (vnode_isvroot(vp) || (dvp != NULL && vnode_isvroot(dvp))) {
+-		size_t bufsize;
+-		void * bufptr;
+-		uio_t auio;
+-		struct dirent *dep;
+-		size_t bytesread;
+-		bufsize = 3 * MIN((user_size_t)uio_resid(uio), 87371u) / 8;
+-		bufptr = kalloc_data(bufsize, Z_WAITOK);
+-		if (bufptr == NULL) {
+-			vnode_put(lvp);
+-			return ENOMEM;
+-		}
+-		auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+-		uio_addiov(auio, (uintptr_t)bufptr, bufsize);
+-		uio_setoffset(auio, uio_offset(uio));
+-		error = VNOP_READDIR(lvp, auio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
+-		vnode_put(lvp);
+-		if (error != 0) {
+-			goto lb_end;
+-		}
+-
+-		dep = (struct dirent *)bufptr;
+-		bytesread = bufsize - uio_resid(auio);
+-		while (error == 0 && (char *)dep < ((char *)bufptr + bytesread)) {
+-			if (DIRENT_END(dep) > ((char *)bufptr + bytesread) ||
+-			    DIRENT_LEN(dep->d_namlen) > dep->d_reclen) {
+-				printf("%s: %s: Bad dirent received from directory %s\n", __func__,
+-				    vfs_statfs(vnode_mount(vp))->f_mntonname,
+-				    vp->v_name ? vp->v_name : "<unknown>");
+-				error = EIO;
+-				break;
++	if (!root) {
++		vnode_t parent = vnode_getparent(vp);
++		if (parent) {
++			fix = vnode_isvroot(parent);
++			vnode_put(parent);
++		}
++	}
++	int error = vnode_getwithref(lvp);
++	if (error) {
++		return error;
++	}
++
++	/* The legacy adapter sets d_seekoff to zero. It cannot supply a
++	 * required per-entry cookie even when the final uio offset is valid. */
++	if (flags & VNODE_READDIR_REQSEEKOFF) {
++		mount_t mp = vnode_mount(lvp);
++		if (!(mp->mnt_vtable->vfc_vfsflags & VFC_VFSREADDIR_EXTENDED) ||
++		    (mp->mnt_kern_flag & MNTK_DENY_READDIREXT)) {
++			error = ENOTSUP;
++			goto out;
++		}
++	}
++	if (fix) {
++		/* No expansion in this layer. vnode_readdir64 sizes its own
++		 * legacy conversion buffer. A short read must fit one record. */
++		size = MIN((user_size_t)uio_resid(uio), 32768u);
++		buffer = kalloc_data(size, Z_WAITOK | Z_ZERO);
++		if (!buffer) {
++			error = ENOMEM;
++			goto out;
++		}
++		reader = uio_create(1, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++		if (!reader) {
++			error = ENOMEM;
++			goto out;
++		}
++		if (uio_addiov(reader, (uintptr_t)buffer, size)) {
++			error = EINVAL;
++			goto out;
++		}
++	}
++
++	error = extended ?
++	    vnode_readdir64(lvp, reader, flags, &eof, &count, ap->a_context) :
++	    VNOP_READDIR(lvp, reader, flags, &eof, &count, ap->a_context);
++	if (!error && fix) {
++		if ((user_size_t)uio_resid(reader) > size) {
++			error = EIO;
++			goto out;
++		}
++		const size_t bytes = size - (size_t)uio_resid(reader);
++		error = bindfs_fix_dots(buffer, bytes, extended, root);
++		if (!error) {
++			const off_t initial = uio_offset(uio);
++			if (bytes) {
++				error = uiomove(buffer, (int)bytes, uio);
+ 			}
+-			if (dep->d_name[0] == '.') {
+-				/* re-write the inode number for the mount root */
+-				/* if vp is the mount root then . = 2 and .. = 2 */
+-				/* if the parent of vp is the mount root then .. = 2 */
+-				if ((vnode_isvroot(vp) && dep->d_namlen == 1) ||
+-				    (dep->d_namlen == 2 && dep->d_name[1] == '.')) {
+-					dep->d_ino = BIND_ROOT_INO;
+-				}
+-			}
+-			/* Copy entry64 to user's buffer. */
+-			error = uiomove((caddr_t)dep, dep->d_reclen, uio);
+-			/* Move to next entry. */
+-			dep = (struct dirent *)((char *)dep + dep->d_reclen);
+-		}
+-		/* Update the real offset using the offset we got from VNOP_READDIR. */
+-		if (error == 0) {
+-			uio_setoffset(uio, uio_offset(auio));
+-		}
+-		uio_free(auio);
+-		kfree_data(bufptr, bufsize);
+-	} else {
+-		error = VNOP_READDIR(lvp, ap->a_uio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
+-		vnode_put(lvp);
+-	}
+-
+-lb_end:
++			uio_setoffset(uio, error ? initial : uio_offset(reader));
++		}
++	}
++	if (!error) {
++		/* getdirentries_common owns union continuation and the EOF flag. */
++		if (ap->a_eofflag) {
++			*ap->a_eofflag = eof;
++		}
++		if (ap->a_numdirent) {
++			*ap->a_numdirent = count;
++		}
++	}
++out:
++	if (reader && reader != uio) {
++		uio_free(reader);
++	}
++	if (buffer) {
++		kfree_data(buffer, size);
++	}
++	vnode_put(lvp);
+ 	return error;
+ }
+ 
+ static int
+ bindfs_readlink(struct vnop_readlink_args * ap)

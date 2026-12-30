@@ -1,0 +1,61 @@
+{
+  "nativemetal": {
+    "repository": "https://github.com/UniXNU/NativeMetal.git",
+    "commit": "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911",
+    "patches": "patches/nativemetal/ios27/main-7b8620cb",
+    "note": "TB710FU iPadOS plugin16 NativeMetal source with NX769J D94AP 24A446 display, writer, UBWC and CoreAnimation integration."
+  },
+  "mesa": {
+    "repository": "https://gitlab.freedesktop.org/mesa/mesa.git",
+    "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+    "note": "Compiler-only static archives: NIR, freedreno IR3, isaspec, compiler and util. No Vulkan/Turnip runtime is loaded by NativeMetal V2."
+  },
+  "target": {
+    "platform": "iphoneos",
+    "architecture": "arm64e",
+    "deployment_target": "26.5",
+    "minimum_os": "26.5"
+  },
+  "pac_rewriter": {
+    "repository": "UniXNU/UniXNU",
+    "commit": "fed8ee0afac76b60b02ef549c244bc39ec4dc63c",
+    "path": "scripts/rust-pac-rewrite.py",
+    "sha256": "ca45f191f8d153016f981a49925a11155b662b3ab0cd3d055d80927fdbabe75e"
+  },
+  "mesa_archives": [
+    "src/freedreno/ir3/libfreedreno_ir3.a",
+    "src/freedreno/isa/libir3encode.a",
+    "src/freedreno/common/libfreedreno_common.a",
+    "src/compiler/nir/libnir.a",
+    "src/compiler/isaspec/libisaspec.a",
+    "src/compiler/libcompiler.a",
+    "src/util/libmesa_util.a",
+    "src/c11/impl/libmesa_util_c11.a",
+    "src/util/blake3/libblake3.a"
+  ],
+  "metal_profile": "mainline",
+  "kernel": {
+    "adreno740_revision": "0bd6c5e4528833401bd635224862c3f111587866",
+    "kernel_abi_sha256": "94c04889d1a1659311a8e0775e7a5ed8b2adfdcf590e7aff54f5da59c5df4584"
+  },
+  "upstream_tree_sha256": "ef0ab94877ea643826bc45d398b6c97fe58fa6fd5745658de1792862171eccd3",
+  "source_tree_sha256": "06ff27c7d5495087a812a0487129682b91e833a1ed32074111d1b527b2732bef",
+  "patch_series_sha256": "f0b226eee584b7cbbb6be10cae9244b75ff1471dd98fda653d1cb755e7ec42c5",
+  "mesa_archive_sha256": {
+    "src/freedreno/ir3/libfreedreno_ir3.a": "464045f522acf03db89420e77d27add4c915dc0b6389eb42171e99648146f68f",
+    "src/freedreno/isa/libir3encode.a": "659af53e9efd8c0c220ada35f19737056f2e2948c3aa4ea983d1068c786d92dd",
+    "src/freedreno/common/libfreedreno_common.a": "5593c086d84a0cb88c9f68ae44af8400a3d8841f85e990e4783af4c44a2022c1",
+    "src/compiler/nir/libnir.a": "66ce1d4a8a4f42d8af8d6f2efdc51ed32d34bf178d963446e5455583d8f74a2a",
+    "src/compiler/isaspec/libisaspec.a": "c3cc4c98fb37a2a771a307d9352a2d0bf34b5d38794d13d032522529f49c24d5",
+    "src/compiler/libcompiler.a": "3263a3caa60dd4c7a86572f96bd3eddf2b53b28c60741937df082d99920d3a35",
+    "src/util/libmesa_util.a": "464fefd61cfa3aef32323dfe299b5cbce13b7636e8f9e2df0398b59f266ce264",
+    "src/c11/impl/libmesa_util_c11.a": "4f52b73878f1855947050a64ca0a0bd5cd2349157a477056f927fbe0776e48f8",
+    "src/util/blake3/libblake3.a": "c770d89f1c36a2a471c16d6e4779e9a078cdf50b255690554f9df0ff800b93b0"
+  },
+  "board_inputs": {
+    "include/IOSurface/IOSurface.h": "b5c8175974c5ac56f2b3696fe1a02979d86f69d6cfffb22f303c8f582d7d382e",
+    "nmgpubench.entitlements": "69a69f564794ce37ba047d16c9c3efe7c93b56e393f0fe61c5856d59e0615b5f"
+  },
+  "source_count": 208,
+  "ca_note": true
+}

@@ -341,6 +341,18 @@ class DiagnosticTests(unittest.TestCase):
         survey = governor + ['nx769j-adsp-ro=1']
         power = bounded + b'NX769J ADSP smem rc=\0NX769J ADSP cmd-db ok=\0'
         boot.check_early_console(power, paired, survey, root)
+        cold = survey + ['nx769j-adsp-stage=1', 'nx769j-adsp-cold=1']
+        cold_kernel = (power + b'nx769j-adsp-stage\0NX769J ADSP stage alloc=\0NX769J ADSP proxy \0'
+                              b'NX769J ADSP aoss \0nx769j-adsp-cold\0NX769J ADSP cold ready=\0'
+                              b' ready=%u layout=%u pas=%u\0')
+        boot.check_early_console(cold_kernel, paired, cold, root)
+        for bad in (survey + ['nx769j-adsp-cold=1'], cold + ['nx769j-adsp-cold=1'],
+                    cold + ['nx769j-adsp-proxy=1']):
+            with self.subTest(cold=bad), self.assertRaisesRegex(ValueError, 'ADSP cold'):
+                boot.check_early_console(cold_kernel, paired, bad, root)
+        with self.assertRaisesRegex(ValueError, 'ADSP cold'):
+            boot.check_early_console(cold_kernel.replace(b'NX769J ADSP cold ready=', b'blocked'),
+                                     paired, cold, root)
         gpu = survey + ['nx769j-gpu-ro=1']
         observed = power + b'NX769J GPU gates stage=\0NX769J GPU ARC match=\0'
         boot.check_early_console(observed, paired, gpu, root)
@@ -644,7 +656,8 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_d94ap_gop_needs_one_nub_and_original_surface_bindings(self):
         fixture = json.loads((HERE / 'legacy-display-24A446-d94ap.json').read_bytes())
-        args = payload['kernel_args']
+        args = [arg for arg in payload['kernel_args']
+                if arg.partition('=')[0] not in ('sheng-fb-gpu', 'fb-gpu')]
         chosen = {'name': 'chosen', 'props': {'display-scale': struct.pack('<I', 3), 'display-rotation': bytes(4)}}
         display = {'name': 'disp0', 'props': {'device_type': b'display-subsystem\0', 'compatible': b'nx769j,display\0'}}
         buttons = {'name': 'buttons', 'props': {'device_type': b'buttons\0', 'compatible': b'buttons\0',
@@ -676,9 +689,19 @@ class DiagnosticTests(unittest.TestCase):
         for dt in (tree(), tree(display, display), tree(display, dict(display, name='gop-display'))):
             with self.assertRaisesRegex(ValueError, 'provider'):
                 boot.check_gop_display(dt, record, args)
-        for flag in ('nx769j-keyinject=2', 'fb-diff=1', 'fb-gpu=1', 'dpu-scanout=2', 'vsync=120', 'nx769j-hid=0',
-                     'offline-hid-home=1', 'offline-hid-auto-home=30', 'nx769j-fb=1', 'nx769j-touch=0',
-                     'offline-key-events=0', 'sheng-aks=0', 'offline-keystore=1', 'sheng-aks-sls=1'):
+        gpu_pair = ['sheng-fb-gpu=1', 'fb-gpu=1']
+        boot.check_gop_display(tree(display), record, args + gpu_pair)
+        without_gpu_addon = [arg for arg in args if arg.partition('=')[0] not in ('sheng-gpu-addon', 'nx769j-gpu')]
+        with self.assertRaisesRegex(ValueError, 'GPU GOP handoff'):
+            boot.check_gop_display(tree(display), record, without_gpu_addon + gpu_pair)
+        for partial in ('fb-gpu=1', 'sheng-fb-gpu=1'):
+            with self.assertRaisesRegex(ValueError, 'GPU GOP handoff'):
+                boot.check_gop_display(tree(display), record, args + [partial])
+        for flag in ('nx769j-keyinject=2', 'fb-diff=1', 'fb-gpu=0', 'fb-gpu=2', 'sheng-fb-gpu=0',
+                     'sheng-fb-gpu=2', 'dpu-scanout=1', 'dpu-scanout=2', 'dpu-scanout=3', 'vsync=120',
+                     'nx769j-hid=0', 'offline-hid-home=1', 'offline-hid-auto-home=30', 'nx769j-fb=1',
+                     'nx769j-touch=0', 'offline-key-events=0', 'sheng-aks=0', 'offline-keystore=1',
+                     'sheng-aks-sls=1'):
             with self.assertRaises(ValueError):
                 boot.check_gop_display(tree(display), record, args + [flag])
         for bad in (dict(record, collection_slide='-0x1000000'), dict(record, native_original_branches=branches[:-1]),

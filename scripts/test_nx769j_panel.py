@@ -49,6 +49,91 @@ int main() {
 
 class BootLogTests(unittest.TestCase):
     @unittest.skipUnless(CXX, 'C++ compiler required')
+    def test_framebuffer_selector_logging(self):
+        source = r'''
+#include "Nx769jSelectorLog.h"
+#include <atomic>
+#include <cassert>
+#include <thread>
+int main() {
+    Nx769jSelectorLog log{};
+    std::atomic<unsigned> count{0};
+    std::thread workers[7];
+    for (auto &worker : workers) worker = std::thread([&]() {
+        for (unsigned i=0; i<10000; ++i)
+            if (log.first(82, false)) ++count;
+    });
+    for (auto &worker : workers) worker.join();
+    assert(count == 1 && log.first(82, true) && !log.first(82, true));
+    for (unsigned i=0; i<128; ++i) {
+        if (i != 82) assert(log.first(i, false));
+        assert(!log.first(i, false));
+    }
+    assert(log.first(UINT32_MAX, false) && !log.first(128, false));
+    assert(log.first(128, true) && !log.first(UINT32_MAX, true));
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / 'selectors.exe'
+            subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
+                            '-I', str(ROOT / 'package/display'), '-x', 'c++', '-', '-o',
+                            str(program)], input=source, text=True, check=True)
+            subprocess.run([str(program)], check=True)
+
+    @unittest.skipUnless(CXX, 'C++ compiler required')
+    def test_resident_portrait_log_and_milestones(self):
+        source = r'''
+#define NX_RESIDENT_FULLSCREEN 1
+#include "Nx769jBootLog.h"
+#include <cassert>
+#include <cstring>
+int main() {
+    nx_boot_log log{};
+    unsigned char font[4096];
+    memset(font, 255, sizeof(font));
+    uint32_t row[NX_BOOT_WIDTH + 2] = {};
+    for (unsigned stage = 1; stage <= 20; ++stage) {
+        for (unsigned fault = 0; fault <= 1; ++fault) {
+            nx_boot_row(row+1, font, &log, 2403, "boot", stage, fault);
+            for (unsigned i = 0; i < 20; ++i) {
+                unsigned base = 52 + 51*i;
+                unsigned color = i < 5 ? 0xff439bfau : i < 10 ? 0xff8477fdu :
+                                 i < 15 ? 0xff20c0c8u : 0xff45d89eu;
+                if (i + 1 == stage) color = fault ? 0xffff514du : 0xffffbd45u;
+                if (i >= stage) color = 0xff243344u;
+                assert(row[base-1] == NX_BOOT_BG && row[base+45] == NX_BOOT_BG);
+                for (unsigned x = 0; x < 45; ++x) assert(row[base+x] == color);
+            }
+        }
+    }
+    nx_boot_row(row+1, font, &log, NX_LOG_Y, "boot", 1, 0);
+    for (unsigned x = 1; x <= NX_BOOT_WIDTH; ++x) assert(row[x] == NX_BOOT_BG);
+    for (unsigned n = 0; n < 73; n++)
+        nx_boot_line(&log, n % 2 ? "even" : "odd");
+    for (unsigned y = 0; y < NX_BOOT_HEIGHT; y++) {
+        memset(row, 0, sizeof(row));
+        nx_boot_row(row+1, font, &log, y, "boot", 16, 0);
+        assert(!row[0] && !row[NX_BOOT_WIDTH+1]);
+        for (unsigned x = 1; x <= NX_BOOT_WIDTH; x++) assert(row[x] != 0);
+        if (y == NX_LOG_Y) assert(row[1+NX_LOG_X] == 0xffb7c9d8u);
+        if (y == 2360) {
+            assert(row[52] == 0xff439bfau);
+            assert(row[52+51*15] == 0xffffbd45u);
+            assert(row[52+51*16] == 0xff243344u);
+        }
+    }
+    nx_boot_row(row+1, font, &log, 2370, "boot", 20, 1);
+    assert(row[52+51*19] == 0xffff514du);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / 'portrait.exe'
+            subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I',
+                            str(ROOT / 'package/usb'), '-x', 'c++', '-', '-o', str(program)],
+                           input=source, text=True, check=True)
+            subprocess.run([str(program)], check=True)
+
+    @unittest.skipUnless(CXX, 'C++ compiler required')
     def test_panel_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'panel.cpp'

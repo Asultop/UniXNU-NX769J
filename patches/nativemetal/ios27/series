@@ -4,3 +4,6 @@ main-24d15979/0003-nx769j-cache.patch
 main-24d15979/0004-nx769j-submit.patch
 main-24d15979/0005-nx769j-scanout.patch
 main-24d15979/0006-nx769j-frontend.patch
+main-24d15979/0007-nx769j-fmt542.patch
+main-24d15979/0008-nx769j-rgb444.patch
+main-24d15979/0009-nx769j-frame-cost.patch

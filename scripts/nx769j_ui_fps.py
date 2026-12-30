@@ -38,13 +38,15 @@ from pathlib import Path
 import re
 from typing import NamedTuple
 
+from nx769j_cdc_boot import ObserverText
+
 
 POINT = re.compile(rb"NX769J TL p id=(\d{1,10}) phase=([1234]) x=(\d{1,10}) y=(\d{1,10}) "
                    rb"us=(\d{1,20})(?=[\r\n])")
 LATCH = re.compile(rb"NX769J TL l n=(\d{1,10}) frame=(\d{1,10}) us=(\d{1,20}) "
                    rb"fence=(\d{1,10}) gpu=(\d{1,10}) copy=(\d{1,10}) swap=(\d{1,20})(?=[\r\n])")
 DETAIL = re.compile(rb"NX769J TL d n=(\d{1,10}) enter=(\d{1,20}) fenced=(\d{1,20}) "
-                    rb"ready=(\d{1,20}) posted=(\d{1,20})(?=[\r\n])")
+                    rb"ready=(\d{1,20}) posted=(\d{1,20})(?: change=[012])?(?=[\r\n])")
 U32 = (1 << 32) - 1
 U64 = (1 << 64) - 1
 GROUPS = ("moving", "post_release", "touch_anim")
@@ -226,10 +228,24 @@ def edge_stages(previous, current, beats, beat, stamps):
                    for i in range(1, beats))
 
 
+def timeline_console(data: bytes) -> bytes:
+    """Strip complete observer frames before interpreting any numeric field."""
+    if b"NX769J EARLY dropped=" in data or b"NX769J WD RESET" in data:
+        raise ValueError("console loss or watchdog reset during gesture capture")
+    if b"NX769J WD " not in data and b"NX769J EARLY " not in data:
+        return data
+    stream = ObserverText()
+    console = stream.console(data) + stream.pending
+    if b"NX769J WD CPU1" in console or b"NX769J WD ACK" in console:
+        raise ValueError("incomplete watchdog frame in gesture capture")
+    return console
+
+
 def analyze(data: bytes, hz: float, *, since_us: int = -1) -> dict:
     """Analyze a fresh capture. Empty groups have no FPS estimate."""
     if not math.isfinite(hz) or not 1 <= hz <= 1000:
         raise ValueError("panel frequency must be between 1 and 1000 Hz")
+    data = timeline_console(data)
     beat = 1e6 / hz
     diag = Counter(malformed=data.count(b"NX769J TL p ") + data.count(b"NX769J TL l "),
                    echoes=0, point_conflicts=0, latch_conflicts=0, cancelled=0, incomplete=0,

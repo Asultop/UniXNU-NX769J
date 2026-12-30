@@ -2,10 +2,13 @@
 import argparse
 import hashlib
 import lzma
+import os
 from pathlib import Path
 import re
 import runpy
 import struct
+import sys
+from uuid import UUID
 
 from nx769j_adsp import check_service, check_split, require
 
@@ -29,15 +32,52 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_providers(data, drivers):
+def verify_providers(data, drivers, fd=None):
     loader = drivers['DarwinBoot']
     require(digest(data) == PROVIDER_SHA and PROVIDER_MARKER in loader and
             bytes.fromhex(PROVIDER_SHA) in loader and bytes.fromhex(CONFIG_SHA) in loader and
             digest(drivers.get('uefipil.cfg', b'')) == CONFIG_SHA, 'ADSP provider identity mismatch')
     tool = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'firmware/charger/owner/ram_providers.py'))
     records = tool['verify'](data)
-    require(len(records) == 18 and not any(r['name'] in drivers for r in records),
-            'ADSP providers must be inert before normal XNU selection')
+    require(len(records) == 18, 'ADSP provider count mismatch')
+    if fd is None:
+        require(not any(r['name'] in drivers for r in records), 'Provider names require an audited FD')
+        return set()
+    extractor = runpy.run_path(str(Path(__file__).with_name('extract-uefi-drivers.py')))
+    rows = list(extractor['flatten'](extractor['collect'](fd)))
+    guids = {UUID(r['guid']).bytes_le.hex() for r in records}
+    if not any(r['name'] in drivers for r in records) and not any(r['guid'] in guids for r in rows):
+        return set()
+    # FV-backed images must all be FREEFORM, never DXE dispatch candidates.
+    from uefi_firmware import efi_compressor
+    result = set()
+    for record in records:
+        name = record['name']
+        guid = UUID(record['guid']).bytes_le.hex()
+        matches = [r for r in rows if r['name'] == name or r['guid'] == guid]
+        require(len(matches) == 1 and matches[0]['name'] == name and matches[0]['guid'] == guid
+                and matches[0]['type'] == 2 and drivers.get(name) == b'', 'Unexpected provider ' + name)
+        result.add(name)
+    # Extract the compressed sections from the actual FV, not the RAM archive.
+    default = Path(__file__).resolve().parents[1] / 'out/ios27/core'
+    core = Path(os.environ.get('UNIXNU_ROOT', default))
+    sys.path.insert(0, str(core / 'scripts'))
+    try:
+        from unixnu import boot_template as bt
+    finally:
+        sys.path.pop(0)
+    files = bt.fv_files(bt.compressed_volume(fd)[4], 8)[2]
+    for record in records:
+        f, = (f for _, guid, f in files if guid == record['guid'])
+        (_, kind, body), (_, ui, title) = bt.sections(f, 24, len(f))
+        length = record['size'] + 4
+        require(kind == 1 and ui == 21 and title[4:] == (record['name'] + '\0').encode('utf-16le')
+                and body[4:9] == struct.pack('<IB', length, 1)
+                and body[9:17] == struct.pack('<II', len(body) - 17, length), 'Invalid FV section')
+        pe = efi_compressor.EfiDecompress(body[9:], len(body) - 9)
+        require(len(pe) == length and pe[:4] == length.to_bytes(3, 'little') + b'\x10'
+                and digest(pe[4:]) == record['sha256'], 'FV provider PE mismatch')
+    return result
 
 
 def read_release(modem):

@@ -1,0 +1,184 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -402,10 +402,14 @@
+         native_adreno_retire_unlocked[0]=native_adreno_retire_unlocked[0]+1;
+         native_adreno_retire_unlocked[1]=native_adreno_retire_unlocked[1]+batch.acquire_count;
+         IOLockUnlock(g.lock);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        batch.nxRunAcquires();
++#else
+         for(size_t i=0;i<batch.acquire_count;++i) {
+             auto &it=batch.acquires[i];
+             it.status=it.memory->acquireDeviceWrites(it.offset,it.bytes,NativeAdrenoPhaseComplete);
+         }
++#endif
+         IOLockLock(g.lock);
+         (void)g.submit->finishRetireCompleted(batch);
+         publishSharedStatus();
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -2,6 +2,9 @@
+ #include "NativeGpuTrace.h"
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoSubmit.h"
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++#include "Nx769jImportAlias.h"
++#endif
+ #include "NativeAdrenoSubmitDiagnostic.h"
+ #include "AdrenoPM4.h"
+ #include "GpuJobOwners.h"
+@@ -1867,6 +1870,9 @@
+             continue;
+         }
+         if(batch->job_count>=RetireBatchMaxJobs) {batch->more=true;break;}
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        const size_t first=batch->acquire_count;
++#endif
+         NativeAdrenoVm::AcquireCollect col=NativeAdrenoVm::AcquireCollect::Error;
+         if(job.scoped_imports && vm->maintainScopedEnabled()) {
+             size_t write_count=0;
+@@ -1883,6 +1889,20 @@
+             ++stats_.completed;
+             ++batch->inline_retired;
+         } else if(col==NativeAdrenoVm::AcquireCollect::Collected) {
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++            // Compare while the gate still protects every pinned descriptor.
++            // This cache starts empty for each retired job and cannot bridge fences.
++            if(!job.scoped_imports && job.manifest.complete && vm->maintainScopedEnabled()) {
++                nx769j_alias::Pass pending;
++                for(size_t i=first;i<batch->acquire_count;++i) {
++                    const auto &it=batch->acquires[i];
++                    if(it.vm!=vm)continue;
++                    const unsigned earlier=pending.prior(it.memory,it.offset,it.bytes,true);
++                    if(earlier)batch->nx_prior[i]=(uint8_t)earlier;
++                    else pending.remember(it.memory,it.offset,it.bytes,true,unsigned(i+1));
++                }
++            }
++#endif
+             job.retiring=true;
+             ring_blocked[rg]=true; /* No later job on this ring may retire ahead of this retiring job */
+             batch->jobs[batch->job_count++]=&job;
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -349,6 +349,19 @@
+         size_t job_count=0;
+         NativeAdrenoVm::AcquireItem acquires[RetireBatchMaxAcquires]{};
+         size_t acquire_count=0;
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        // One-based index of an identical earlier operation in this job.
++        // Every record keeps its own original pin, count and completion.
++        uint8_t nx_prior[RetireBatchMaxAcquires]{};
++        void nxRunAcquires() {
++            for(size_t i=0;i<acquire_count;++i) {
++                auto &it=acquires[i];
++                const unsigned prior=nx_prior[i];
++                if(prior && prior<=i)it.status=acquires[prior-1].status;
++                else it.status=it.memory->acquireDeviceWrites(it.offset,it.bytes,NativeAdrenoPhaseComplete);
++            }
++        }
++#endif
+         uint32_t inline_retired=0;
+         bool more=false;
+     };
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -1,5 +1,8 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoVm.h"
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++#include "Nx769jImportAlias.h"
++#endif
+ #include "NativeAdrenoVmAlias.h"
+ extern "C" volatile uint32_t native_adreno_trace_stage;
+ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_adreno_cached_read32)(uint64_t,uint32_t *);
+@@ -899,6 +902,9 @@
+     native_adreno_maint_walk[0]=native_adreno_maint_walk[0]+1;
+     native_adreno_maint_walk[2]=native_adreno_maint_walk[2]+objects_;
+     native_adreno_maint_walk[1]=native_adreno_maint_walk[1]+care_count_;
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++    nx769j_alias::Pass published;
++#endif
+     const uint32_t seed_mode=impwSeedSkipMode();
+     uint64_t skipped=0,seed_skip_calls=0,seed_skip_bytes=0;
+     for(size_t i=0;i<care_count_;++i) {
+@@ -958,9 +964,25 @@
+             native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
+             continue;
+         }
+-        if(m.memory->publishForDevice((size_t)min_lo,sub_bytes,gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+-            return fail(ArmSmmu4KIoError);
+-        noteKind(m.kind,sub_bytes);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        // CPU-tag hits above did no work and cannot cover a peer.
++        const bool eligible=m.alias_peers && !m.alias_flags && !alias_degraded_ && !imported_aliases_owned_;
++        if(eligible && published.prior(m.memory,min_lo,sub_bytes,gpu_writes)) {
++            static uint64_t hits,kib;
++            ++hits;kib+=sub_bytes>>10;
++            if(hits==1 || !(hits&1023))
++                IOLog("NX769J GPU alias publish hits=%llu kib=%llu\n",hits,kib);
++            native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
++        } else
++#endif
++        {
++            if(m.memory->publishForDevice((size_t)min_lo,sub_bytes,gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
++                return fail(ArmSmmu4KIoError);
++            noteKind(m.kind,sub_bytes);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++            if(eligible)published.remember(m.memory,min_lo,sub_bytes,gpu_writes);
++#endif
++        }
+         if(cpu_tag==0) {
+             m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;
+         } else if(cpu_tag!=m.last_cleaned_cpu_tag) {
+@@ -997,6 +1019,9 @@
+     sync();
+     native_adreno_maint_walk[3]=native_adreno_maint_walk[3]+1;
+     native_adreno_maint_walk[4]=native_adreno_maint_walk[4]+care_count_;
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++    nx769j_alias::Pass acquired;
++#endif
+     uint64_t skipped=0;
+     for(size_t i=0;i<care_count_;++i) {
+         Mapping &m=mappings_[care_[i]];
+@@ -1020,8 +1045,17 @@
+             ++skipped;
+             continue;
+         }
+-        if(m.memory->acquireDeviceWrites((size_t)min_lo,(size_t)(max_hi-min_lo),NativeAdrenoPhaseComplete))
+-            return fail(ArmSmmu4KIoError);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++        const bool eligible=m.alias_peers && !m.alias_flags && !alias_degraded_ && !imported_aliases_owned_;
++        if(!eligible || !acquired.prior(m.memory,min_lo,max_hi-min_lo,true))
++#endif
++        {
++            if(m.memory->acquireDeviceWrites((size_t)min_lo,(size_t)(max_hi-min_lo),NativeAdrenoPhaseComplete))
++                return fail(ArmSmmu4KIoError);
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++            if(eligible)acquired.remember(m.memory,min_lo,max_hi-min_lo,true);
++#endif
++        }
+         if(m.gpu_write_jobs)--m.gpu_write_jobs;
+     }
+     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
+@@ -1531,6 +1565,21 @@
+                     ++alias_merged;
+                     continue;
+                 }
++#if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
++                // Identical, non-self-aliasing spans project to the same
++                // offsets. Avoid sorting and probing thousands of pages.
++                if(!src->alias_flags && !dst.alias_flags && decl_lo==0 &&
++                   decl_hi==src->memory->bytes() && nx769j_alias::same(src->memory,dst.memory)) {
++                    const uint32_t pages=(uint32_t)(decl_hi>>12);
++                    if(!obs3MergeEntry(resolved,dst.handle,0,pages,e.access)) {
++                        resolved->complete=false;
++                        resolved->reasons|=(1u<<4);
++                        break;
++                    }
++                    alias_merged+=ssc;
++                    continue;
++                }
++#endif
+                 if(ssc<=4096 && dsc<=4096 && ssc*dsc<=4096) {
+                     uint64_t s_cur=0;
+                     for(size_t si=0;si<ssc && resolved->complete;++si) {

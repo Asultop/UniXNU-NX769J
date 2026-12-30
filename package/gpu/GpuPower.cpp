@@ -46,10 +46,50 @@ void nx769j_gpu_report(void);
 #include "NativeAdrenoGmuContext.h"
 #include "GpuBridge.h"
 #include "Nx769jDisplayVote.h"
+#if defined(NX769J_GPU_CLOCK_AUDIT) && NX769J_GPU_CLOCK_AUDIT
+#include "Nx769jGpuClock.h"
+namespace nx769j_clock {
+Meter meter{};
+static void tick(unsigned id, unsigned level)
+{
+    Report r{};
+    if (!meter.tick(id,level,r)) return;
+    const auto *b=r.levels;
+    printf("NX769J GCLK id=%u n=%u armed=%u sel=%x ctl=%x f=%u/%llu/%llu r=%u/%llu/%llu t=%u/%llu/%llu\n",
+        r.gesture,r.attempts,r.armed,r.select,r.control,
+        b[0].count,(unsigned long long)b[0].cycles,(unsigned long long)b[0].ticks,
+        b[1].count,(unsigned long long)b[1].cycles,(unsigned long long)b[1].ticks,
+        b[2].count,(unsigned long long)b[2].cycles,(unsigned long long)b[2].ticks);
+}
+} // namespace nx769j_clock
+#endif
+#ifdef NX769J_RESIDENT_IO
+#include "Nx769jGpuVote.h"
+extern "C" {
+#include "../usb/Nx769jObserverUsb.h"
+bool nx769j_producer_snapshot(uint64_t *, uint64_t *, uint64_t *);
+bool nx769j_producer_closed(void);
+#if NX769J_GPU_WAIT_RESULTS
+void nx769j_gpu_methods_tick(bool stopping);
+uint32_t nx769j_ui_trace_active(void);
+#ifdef NX769J_FAN_TOUCH
+unsigned nx769j_gpu_fan_demand(uint32_t generation, uint32_t beat, bool eligible);
+#endif
+#endif
+void nx769j_resident_gpu_vote_start(unsigned (*supplyMv)(int));
+int nx769j_resident_gpu_vote_stop(void);
+}
+#endif
 
 extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern "C" bool nx769j_gpu_render_cool(void) __attribute__((weak_import));
+#ifdef NX769J_RESIDENT_IO
+// The static bootstrap link cannot resolve an absent weak_import. The
+// touch provider overrides this no-input fallback in the resident link.
+extern "C" __attribute__((weak,noinline)) uint64_t nx769j_last_touch_abs(void) { return 0; }
+#else
 extern "C" uint64_t nx769j_last_touch_abs(void) __attribute__((weak_import));
+#endif
 #ifdef NX769J_HOT_RECOVERY
 extern "C" unsigned nx769j_hot_profile(void);
 extern "C" bool native_adreno_fences(uint32_t *, uint32_t *);
@@ -416,32 +456,44 @@ bool gpuOn()
 		io.read32(io.cookie, w, at, &v);
 		return v;
 	};
+	// A diagnostic sentinel can have bit 31 set. Never use it as the
+	// acknowledgement of GPU_SET or as proof of a usable GX window.
+	constexpr uint32_t ack = 1u << 31, fault = 1u << 23;
+	auto readCore = [&](uint32_t offset, uint32_t &out) {
+		return !io.read32(io.cookie, ShengGmuCore, offset, &out) && out != UINT32_MAX;
+	};
+	auto refuse = [&](unsigned phase) {
+		line("GX handshake failed phase=%u", phase);
+		return false;
+	};
 	stage(0x81);
-	io.write32(io.cookie, ShengGmuCore, kG2hClr, ~0u);
-	io.write32(io.cookie, ShengGmuCore, kG2hMask, ~(1u << 23));   // only CM3_FAULT
-	io.barrier(io.cookie);
-	const uint32_t gxBefore = rd32(ShengGmuCore, kGxStatus);
+	uint32_t gxBefore = 0, info = 0;
+	if (io.write32(io.cookie, ShengGmuCore, kG2hClr, ~0u) ||
+	    io.write32(io.cookie, ShengGmuCore, kG2hMask, ~fault) ||
+	    io.barrier(io.cookie) || !readCore(kGxStatus, gxBefore)) return refuse(1);
 	unsigned bw = 1;
 	const unsigned perf = ShengGmuPerfVote(1, &bw);
+	if (perf != 1 || bw != 1) return refuse(2);
 	const uint32_t vote[3] = {1, perf, bw};
 	uint32_t out[16], error = 0;
 	size_t count = 0;
 	const unsigned voted = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
 	unsigned polls = 0;
 	stage(0x82);
-	if (!voted) {
-		io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << 30);   // OOB GPU_SET request
-		io.barrier(io.cookie);
+	if (voted == AdrenoHfiSuccess && !error) {
+		if (!readCore(kG2hInfo, info) || (info & (ack | fault))) return refuse(3);
+		if (io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << 30) ||
+		    io.barrier(io.cookie)) return refuse(4);
 		for (polls = 1; polls <= 100; ++polls) {
-			if (rd32(ShengGmuCore, kG2hInfo) & (1u << 31)) {
-				break;
-			}
+			if (!readCore(kG2hInfo, info) || (info & fault)) return refuse(5);
+			if (info & ack) break;
 			IODelay(100);
 		}
-		io.write32(io.cookie, ShengGmuCore, kG2hClr, 1u << 31);
-		io.barrier(io.cookie);
+		if (io.write32(io.cookie, ShengGmuCore, kG2hClr, ack) || io.barrier(io.cookie) ||
+		    !readCore(kG2hInfo, info) || (info & (ack | fault))) return refuse(6);
 	}
-	const uint32_t gxAfter = rd32(ShengGmuCore, kGxStatus);
+	uint32_t gxAfter = 0;
+	if (!readCore(kGxStatus, gxAfter)) return refuse(7);
 	const uint32_t gdscr = gVa[GPB_WIN_GPUCC] ? *reinterpret_cast<volatile uint32_t *>(gVa[GPB_WIN_GPUCC] + GPB_CC_GX_GDSCR) : 0;
 	const bool gx = polls && polls <= 100 && !(gxAfter & 3);   // a7xx_gmu_gx_is_on: GDSC power-off and clock-off bits clear
 	stage(0x83);
@@ -455,9 +507,10 @@ bool gpuOn()
 	return gx;
 }
 
-// The startup worker remains the only HFI command producer. Never send a
-// power vote from inside the display work loop or the GPU submission lock.
+// After startup one worker owns HFI. Never send a performance vote from
+// inside the display work loop, thermal heartbeat or GPU submission lock.
 static unsigned gPerformanceOwner;
+#ifndef NX769J_RESIDENT_IO
 void displayVotes()
 {
     using Policy = nx769j_gpu::DisplayVote;
@@ -515,6 +568,265 @@ void displayVotes()
     }
 }
 
+#else
+using Vote = nx769j_gpu::ResidentVote;
+enum VoteState : unsigned { Off, Running, Stopping, Restored, Unresolved };
+unsigned gVoteState;
+unsigned (*gSupplyMv)(int);
+
+void requestVoteStop()
+{
+    unsigned running = Running;
+    __atomic_compare_exchange_n(&gVoteState,&running,Stopping,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+}
+
+bool voteReady()
+{
+    // Read only always-powered GMU registers. CP recovery owns GX exclusively.
+    auto &d = gColdDevice;
+    auto check = [&](uint32_t reg, uint32_t mask, uint32_t expected) {
+        uint32_t v = 0;
+        return !d.io.read32(d.io.cookie,ShengGmuCore,reg,&v) && v != UINT32_MAX && (v & mask) == expected;
+    };
+    return !d.poisoned && d.startup.completed && !d.startup.poisoned &&
+        !d.hfi.poisoned && !d.hfi.pending_header &&
+        check(kGmuSysReset,~0u,0) && check(kGmuHfiStatus,1,1) &&
+        check(kGmuReg(0x23b05),kAoFatal,0) && check(kG2hInfo,1u << 23,0) &&
+        check(kGxStatus,3,0);
+}
+
+int voteWait(void *) { IODelay(10); return 0; }
+
+struct VoteExchange {
+    unsigned level = 0, bw = 0, rc = AdrenoHfiInvalid;
+    uint32_t error = 0;
+    Vote::Result send(unsigned target) {
+        level = target;
+        if (ShengGmuPerfVote(level,&bw) != level || !bw || bw >= gStartup.bandwidth_count ||
+            !voteReady()) return Vote::Uncertain;
+        const uint32_t payload[] = {1,level,bw};
+        uint32_t out[16];
+        size_t count = 0;
+        auto &hfi = gColdDevice.hfi;
+        rc = AdrenoHfiExchange(&hfi,30,payload,3,160,voteWait,out,16,&count,&error);
+        if (rc == AdrenoHfiNoSpace && !hfi.poisoned && !hfi.pending_header)
+            return Vote::RefusedBeforeSend;
+        return rc == AdrenoHfiSuccess && !error && voteReady() ? Vote::Accepted : Vote::Uncertain;
+    }
+};
+
+// The automatic cooling build exposes the three-state CDC reader. A writer
+// caught in the middle of publishing is the only reason to try once more.
+// The new sample must pass all normal freshness and heartbeat checks.
+bool voteSample(nx_observer_usb_status &s, bool &retried)
+{
+    retried = false;
+#ifdef NX769J_FAN_AUTO
+    auto result = nx769j_cdc_fan_sample(&s);
+    if (result == NX_USB_PUBLISHING) {
+        retried = true;
+        IODelay(10);
+        result = nx769j_cdc_fan_sample(&s);
+    }
+    return result == NX_USB_CURRENT;
+#else
+    return nx769j_cdc_observer_status(&s);
+#endif
+}
+
+#if NX769J_GPU_WAIT_RESULTS
+// Count policy polls while a touch request is live. Acknowledged indices
+// describe GMU requests, not the instantaneous clock. The worker owns all
+// fields and emits one summary after dropping the performance lock.
+struct TouchVotes {
+    uint64_t start = 0;
+    unsigned id = 0, low = 0, render = 0, touch = 0;
+    unsigned retries = 0, invalid = 0, heartbeat = 0, supply = 0, deferred = 0, fan = 0;
+    void finish(uint64_t now) {
+        if (!start) return;
+        printf("NX769J GV id=%u us=%llu ms=%llu ack=%u/%u/%u retry=%u invalid=%u beat=%u supply=%u defer=%u fan=%u\n",
+            id,(unsigned long long)(start/1000),(unsigned long long)((now-start)/1000000),
+            low,render,touch,retries,invalid,heartbeat,supply,deferred,fan);
+        *this = {};
+    }
+    void record(uint64_t now, uint64_t touchAge, bool retried, bool healthy,
+                bool supervised, unsigned mv, unsigned target, unsigned ack, unsigned fanWait = 0) {
+        if (touchAge >= nx769j_gpu::DisplayVote::TouchNs) {
+            finish(now);
+            return;
+        }
+        const auto gesture = nx769j_ui_trace_active();
+        if (start && gesture && gesture != id) finish(now);
+        if (!start) {
+            start = now;
+            id = gesture;
+        }
+        low += ack == Vote::Floor;
+        render += ack == Vote::Render;
+        touch += ack == Vote::Touch;
+        retries += retried;
+        invalid += !healthy;
+        heartbeat += healthy && !supervised;
+        supply += supervised && !mv;
+        fan += fanWait;
+        deferred += target != ack;
+    }
+};
+
+// Keep the touch-window GV and CP samples comparable across builds.
+// Count any continued 11/6 ACK separately, once per scripted gesture.
+struct TailVotes {
+    uint64_t start = 0;
+    unsigned id = 0, polls = 0;
+    void finish(uint64_t now, unsigned ack) {
+        if (!start) return;
+        printf("NX769J GTAIL id=%u us=%llu ms=%llu polls=%u exit=%u\n",
+            id,(unsigned long long)(start/1000),(unsigned long long)((now-start)/1000000),
+            polls,ack);
+        *this = {};
+    }
+    void record(uint64_t now, unsigned gesture, uint64_t touchAge, unsigned target, unsigned ack) {
+        if (touchAge < nx769j_gpu::DisplayVote::TouchNs || target != Vote::Touch || ack != Vote::Touch) {
+            finish(now,ack);
+            return;
+        }
+        if (!start && gesture) {
+            start = now;
+            id = gesture;
+        }
+        if (start) ++polls;
+    }
+};
+#endif
+
+void residentVotes(void *,wait_result_t)
+{
+    constexpr unsigned required = NX_OBSERVER_USB_LIVE | NX_OBSERVER_USB_CONFIGURED |
+        NX_OBSERVER_USB_DTR | NX_OBSERVER_USB_EDL | NX_OBSERVER_USB_XNU_WD;
+    Vote policy;
+    unsigned changes = 0, touch = 1;
+    PE_parse_boot_argn("nx769j-gpu-touch",&touch,sizeof(touch));
+    const bool interactive = touch == 1;
+    uint64_t stamp = 0;
+#if NX769J_GPU_WAIT_RESULTS
+    TouchVotes window{};
+    TailVotes tail{};
+#endif
+    printf("NX769J GPU resident vote armed floor=1/1 render=6/3 touch=%u poll_ms=8\n",
+           interactive ? Vote::Touch : 0u);
+    for (;;) {
+        nx_observer_usb_status s{};
+        bool retried;
+        const bool healthy = voteSample(s,retried) && s.state == required &&
+            !s.error && !s.thermal_flags && s.peak_dC > 0;
+        uint64_t observed = 0, jobs = 0, ticks = 0;
+        // A concurrent retirement can invalidate a snapshot. Keep the old
+        // deadline in that case and never renew it with the polling time.
+        nx769j_gpu::ProducerSample producer{};
+        if (nx769j_producer_snapshot(&observed,&jobs,&ticks)) {
+            stamp = observed;
+            if (policy.current == Vote::Touch && observed) {
+                absolutetime_to_nanoseconds(observed,&producer.observedNs);
+                producer.jobs = jobs;
+                producer.ticks = ticks;
+            }
+        }
+        const uint64_t lastTouch = interactive ? nx769j_last_touch_abs() : 0;
+        const uint64_t now = mach_absolute_time();
+        auto age = [now](uint64_t time) {
+            uint64_t ns = UINT64_MAX;
+            if (time && now >= time) absolutetime_to_nanoseconds(now-time,&ns);
+            return ns;
+        };
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now,&ns);
+        const bool supervised = policy.supervised(ns,s.rx_generation,s.kernel_heartbeat,healthy);
+        const unsigned mv = supervised ? gSupplyMv(s.peak_dC) : 0;
+        const uint64_t touchAge = age(lastTouch);
+        // An overlapping writer can lose one snapshot. A confirmed GOP
+        // close instead revokes all retained render and animation demand.
+        auto dropClosedProducer = [&]() {
+            if (!stamp || !nx769j_producer_closed()) return false;
+            stamp = 0;
+            producer = {};
+            return true;
+        };
+        dropClosedProducer();
+        unsigned target = policy.target(age(stamp),touchAge,s.peak_dC,mv,producer);
+        bool stopping = __atomic_load_n(&gVoteState,__ATOMIC_ACQUIRE) != Running;
+        if (stopping) target = Vote::Floor;
+#if NX769J_GPU_WAIT_RESULTS
+        unsigned fanWait = 0;
+#ifdef NX769J_FAN_TOUCH
+        // Permit the key sampler to finish a hot pair during a live
+        // animation. Only the original touch window can begin that pair.
+        // This request has no effect on the GMU target or vote lifetime.
+        using Display = nx769j_gpu::DisplayVote;
+        const bool cooling = touchAge < Display::TouchNs ||
+            (touchAge < Display::AnimationNs && age(stamp) < Display::HoldNs &&
+             !nx769j_producer_closed());
+        fanWait = nx769j_gpu_fan_demand(s.rx_generation,s.kernel_heartbeat,
+            !stopping && supervised && !mv && cooling && s.peak_dC >= 450 && s.peak_dC < 550);
+#endif
+#endif
+        if (target != policy.current) {
+            unsigned free = 0;
+            if (__atomic_compare_exchange_n(&gPerformanceOwner,&free,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+                // A recovery or quiesce can arrive between sampling and ownership.
+                if (__atomic_load_n(&gVoteState,__ATOMIC_ACQUIRE) != Running) {
+                    stopping = true;
+                    target = Vote::Floor;
+                } else if (!stopping && dropClosedProducer()) {
+                    // The owner may have closed after the first decision.
+                    // A real touch still has its own supply and thermal checks.
+                    target = policy.target(UINT64_MAX,touchAge,s.peak_dC,mv);
+                }
+                VoteExchange attempt{}, fallback{};
+#if defined(NX769J_GPU_CLOCK_AUDIT) && NX769J_GPU_CLOCK_AUDIT
+                nx769j_clock::meter.invalidate();
+#endif
+                const bool ok = policy.transition(target,[&](unsigned level) {
+                    return (attempt.level ? fallback : attempt).send(level);
+                });
+                __atomic_store_n(&gPerformanceOwner,0u,__ATOMIC_RELEASE);
+                // Never hold off CP recovery for the console.
+                if (attempt.level && (++changes <= 24 || !(changes % 32) || !ok || stopping))
+                    printf("NX769J GPU resident vote n=%u level=%u mhz=%u bw=%u rc=%u error=%x peak_dC=%d mv=%u ack=%u fallback=%u\n",
+                        changes,attempt.level,unsigned(gStartup.gpu[attempt.level].hz/1000000),
+                        attempt.bw,attempt.rc,attempt.error,s.peak_dC,mv,policy.current,fallback.level);
+                if (!ok) break;
+            }
+        }
+        if (stopping && policy.current == Vote::Floor) break;
+#if NX769J_GPU_WAIT_RESULTS
+        if (!stopping) {
+            tail.record(ns,window.id,touchAge,target,policy.current);
+            window.record(ns,touchAge,retried,healthy,supervised,mv,target,policy.current,fanWait);
+#if defined(NX769J_GPU_CLOCK_AUDIT) && NX769J_GPU_CLOCK_AUDIT
+            nx769j_clock::tick(window.id,policy.current);
+#endif
+            nx769j_gpu_methods_tick(false);
+        }
+#endif
+        IOSleep(stopping ? 1 : 8);
+    }
+    const bool restored = policy.current == Vote::Floor;
+    __atomic_store_n(&gVoteState,restored ? Restored : Unresolved,__ATOMIC_RELEASE);
+#if NX769J_GPU_WAIT_RESULTS
+    uint64_t endNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&endNs);
+    tail.finish(endNs,policy.current);
+    window.finish(endNs);
+#if defined(NX769J_GPU_CLOCK_AUDIT) && NX769J_GPU_CLOCK_AUDIT
+    nx769j_clock::tick(0,0);
+#endif
+    nx769j_gpu_methods_tick(true);
+#endif
+    printf("NX769J GPU resident vote stopped level=%u restored=%u changes=%u\n",
+        policy.current,unsigned(restored),changes);
+    thread_terminate(current_thread());
+}
+#endif
 void worker(void *, wait_result_t)
 {
 	IOSleep(8000);
@@ -552,7 +864,9 @@ void worker(void *, wait_result_t)
 	}
     const bool published=nx769j_gpu::publish();
     stage(published ? 0xfc : 0xfb);
+#ifndef NX769J_RESIDENT_IO
     if(published)displayVotes();
+#endif
 }
 
 void gpuHeartbeat(void *, wait_result_t)
@@ -570,7 +884,15 @@ bool beginRecovery()
 {
     if (gMode != 11 || !gVerified || gVoteInputs.enable_ifpc || gVoteInputs.enable_acd ||
         gStartup.enable_ifpc || gStartup.acd_count) return false;
-    for (unsigned i=0; i<100; ++i) {
+#ifdef NX769J_RESIDENT_IO
+    // Do not resume boosts across a command processor restart. Let an in-flight
+    // HFI exchange finish before taking ownership of the power domain.
+    requestVoteStop();
+    constexpr unsigned attempts = 250;
+#else
+    constexpr unsigned attempts = 100;
+#endif
+    for (unsigned i=0; i<attempts; ++i) {
         unsigned free=0;
         if (__atomic_compare_exchange_n(&gPerformanceOwner,&free,2u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
             return true;
@@ -677,3 +999,65 @@ nx769j_gpu_report(void)
 		printf("NX769J GPU %s\n", gLines[i]);
 	}
 }
+
+#ifdef NX769J_RESIDENT_IO
+// The resident graph invokes these stages synchronously. The separate HFI
+// worker is admitted only after the local power owner has attached.
+extern "C" int nx769j_resident_gpu_probe(void) {
+    if (gLines || !PE_parse_boot_argn("nx769j-gpu",&gMode,sizeof(gMode)) || gMode!=11) return 0;
+    gLines=static_cast<char (*)[kWidth]>(IOMallocZero(kLines*kWidth));
+    return gLines!=nullptr;
+}
+extern "C" int nx769j_resident_gpu_power(void) {
+    powerStages();
+    return gPower.smmu==GPB_DONE && !gPower.io_error && gpb_gdsc_on(gPower.cx_gdscr);
+}
+extern "C" int nx769j_resident_gpu_smmu(void) { return gmuContext(); }
+extern "C" int nx769j_resident_gpu_firmware(void) {
+    unsigned parse=9,build=9;
+    return gmuPrerequisites(parse,build) && gmuColdStart() && gpuOn();
+}
+extern "C" int nx769j_resident_gpu_command(void) {
+    return nx769j_gpu::commandStart(true) && gVerified!=0;
+}
+extern "C" int nx769j_resident_gpu_publish(void) {
+    if (!gVerified || !nx769j_gpu::publish()) return 0;
+    stage(0xfc);
+    return 1;
+}
+
+extern "C" void nx769j_resident_gpu_vote_start(unsigned (*supplyMv)(int))
+{
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("nx769j-gpu-display-vote",&enabled,sizeof(enabled)) || enabled != 1) return;
+    if (!supplyMv || gMode != 11 || !gVerified || gStage != 0xfc ||
+        gVoteInputs.enable_ifpc || gVoteInputs.enable_acd ||
+        gColdResult.protocol_status != AdrenoHfiStartupSuccess ||
+        !Vote::supported(gStartup,ShengGmuPerfVote)) {
+        printf("NX769J GPU resident vote refused startup or OPP table\n");
+        return;
+    }
+    unsigned off = Off;
+    if (!__atomic_compare_exchange_n(&gVoteState,&off,Running,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
+    gSupplyMv = supplyMv;
+    thread_t thread;
+    if (kernel_thread_start(residentVotes,nullptr,&thread) != KERN_SUCCESS) {
+        __atomic_store_n(&gVoteState,Restored,__ATOMIC_RELEASE);
+        printf("NX769J GPU resident vote worker unavailable\n");
+        return;
+    }
+    thread_deallocate(thread);
+}
+
+extern "C" int nx769j_resident_gpu_vote_stop(void)
+{
+    requestVoteStop();
+    for (unsigned i = 0; i < 100; ++i) {
+        const auto state = __atomic_load_n(&gVoteState,__ATOMIC_ACQUIRE);
+        if (state != Stopping) return state == Off || state == Restored;
+        IOSleep(1);
+    }
+    printf("NX769J GPU resident vote stop timeout\n");
+    return 0;
+}
+#endif

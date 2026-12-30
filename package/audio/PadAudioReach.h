@@ -224,8 +224,9 @@ uint32_t pad_ar_unmap(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t t
 uint32_t pad_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address,
                       uint32_t handle, uint32_t bytes);
 
-/* Classifies one received packet. PadArBad for a malformed packet or a payload shorter than its
- * answer needs, PadArUnknown for an opcode this layer does not read. */
+/* Classifies one received packet. PadArBad leaves the provided answer empty
+ * on a malformed or short reply. PadArUnknown reports an unhandled opcode.
+ * The session must also check both domains and ports, the token and the expected operation. */
 int pad_ar_parse(const uint8_t *in, uint32_t length, PadArAnswer *a);
 
 #ifdef __cplusplus

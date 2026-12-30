@@ -10,21 +10,57 @@
 static EFI_BOOT_SERVICES services;
 EFI_BOOT_SERVICES *gBS = &services;
 EFI_HANDLE gImageHandle = &services;
+EFI_GUID gEfiLoadedImageProtocolGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+static EFI_LOADED_IMAGE_PROTOCOL selfImage;
+static EFI_DEVICE_PATH_PROTOCOL selfPath;
 static EFI_FILE_PROTOCOL root, file;
 static EFI_TPL tpl;
 static UINT8 packed[PACKED_BYTES + 1], expected[RAW_BYTES];
 static EFI_GUID publications[COUNT+1];
 static UINTN image[COUNT], handles[COUNT+1], interfaces[COUNT+1];
-static UINTN loaded, dispatched, bytes, cursor, closes, which, cases;
+static UINTN loaded, dispatched, unloaded, bytes, cursor, closes, which, cases;
 static int pools, allocation, failAlloc;
+#ifdef NX_PROVIDER_FV
+EFI_GUID gEfiFirmwareVolume2ProtocolGuid = EFI_FIRMWARE_VOLUME2_PROTOCOL_GUID;
+static EFI_FIRMWARE_VOLUME2_PROTOCOL fv;
+static int badSection;
+static EFI_STATUS readPe (const EFI_FIRMWARE_VOLUME2_PROTOCOL *vol, const EFI_GUID *name,
+                          EFI_SECTION_TYPE type, UINTN instance, void **data, UINTN *size, UINT32 *auth)
+{
+  RECORD *row = &((RECORD *)(expected + 64))[loaded];
+  assert (vol == &fv && !memcmp (name, &row->File, 16) && type == EFI_SECTION_PE32 && !instance);
+  *size = row->Size;
+  *data = AllocatePool (*size);
+  memcpy (*data, expected + row->Offset, *size);
+  if (badSection == 1) ((UINT8 *)*data)[0] ^= 1;
+  *auth = badSection == 2 ? EFI_AUTH_STATUS_TEST_FAILED : 0;
+  return EFI_SUCCESS;
+}
+EFI_DEVICE_PATH_PROTOCOL *DevicePathFromHandle (EFI_HANDLE h)
+{
+  assert (h == &fv);
+  return &selfPath;
+}
+void EfiInitializeFwVolDevicepathNode (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *node, const EFI_GUID *name)
+{
+  memset (node, 0, sizeof *node);
+  memcpy (&node->FvFileName, name, 16);
+}
+EFI_DEVICE_PATH_PROTOCOL *AppendDevicePathNode (const EFI_DEVICE_PATH_PROTOCOL *base,
+                                               const EFI_DEVICE_PATH_PROTOCOL *node)
+{
+  assert (base == &selfPath);
+  void *p = AllocatePool (sizeof (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH));
+  return memcpy (p, node, sizeof (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH));
+}
+#endif
 static enum {
   Normal, BadClose, OpenError, NoDt, Duplicate, Missing, Preexisting, LoadError,
-  StartError, DuplicateImage, NullImage, NullOutput, Replacement, Stale, Mutated,
-  WrongTpl, Reenter, Warning
+  LoadDenied, StartError, DuplicateImage, NullImage, NullOutput, Replacement, Stale,
+  Mutated, WrongTpl, Reenter, Warning
 } fault;
 
 #ifdef NX_RAIL_DIAGNOSTIC
-EFI_GUID gEfiLoadedImageProtocolGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
 static EFI_LOADED_IMAGE_PROTOCOL rpmh;
 static _Alignas(4096) UINT8 rpmhBytes[SIZE_64KB], cache[4096];
 static unsigned captures, lookups, dbReads, maps;
@@ -152,13 +188,28 @@ static EFI_STATUS locate (EFI_LOCATE_SEARCH_TYPE type, EFI_GUID *guid, VOID *key
 }
 static EFI_STATUS protocol (EFI_HANDLE handle, EFI_GUID *guid, VOID **interface)
 {
-#ifdef NX_RAIL_DIAGNOSTIC
+#ifdef NX_PROVIDER_FV
+  if (guid == &gEfiFirmwareVolume2ProtocolGuid && handle == &fv) {
+    *interface = &fv;
+    return EFI_SUCCESS;
+  }
+#endif
   if (guid == &gEfiLoadedImageProtocolGuid) {
-    assert (handle == &image[9] && tpl == TPL_APPLICATION);
+    assert (tpl == TPL_APPLICATION);
+    if (handle == gImageHandle) {
+      *interface = &selfImage;
+      return EFI_SUCCESS;
+    }
+#ifdef NX_RAIL_DIAGNOSTIC
+    assert (handle == &image[9]);
     if (railFault == RailNoImage) return EFI_NOT_FOUND;
     *interface = &rpmh;
     return EFI_SUCCESS;
+#else
+    return EFI_NOT_FOUND;
+#endif
   }
+#ifdef NX_RAIL_DIAGNOSTIC
   if (railFault == RailHandle && handle == &handles[COUNT] && !memcmp (guid, &publications[9], 16)) {
     *interface = rpmhBytes + 0xe108;
     return EFI_SUCCESS;
@@ -174,15 +225,29 @@ static EFI_STATUS protocol (EFI_HANDLE handle, EFI_GUID *guid, VOID **interface)
   if (fault == Replacement && i == 0 && dispatched == 14) *interface = &interfaces[1];
   return EFI_SUCCESS;
 }
+static EFI_STATUS unloadImage (EFI_HANDLE img)
+{
+  assert (unloaded < loaded && img == &image[unloaded]);
+  ++unloaded;
+  return EFI_SUCCESS;
+}
 static EFI_STATUS loadImage (BOOLEAN bootPolicy, EFI_HANDLE parent, EFI_DEVICE_PATH_PROTOCOL *path,
                              VOID *buffer, UINTN size, EFI_HANDLE *result)
 {
   UINTN i = loaded++;
   RECORD *row = &((RECORD *)(expected + 64))[i];
   assert (i < COUNT && !dispatched && !bootPolicy && parent == gImageHandle);
-  assert (path && path->Type == HARDWARE_DEVICE_PATH && path->SubType == HW_VENDOR_DP);
-  assert (!memcmp (&((VENDOR_DEVICE_PATH *)path)->Guid, &row->File, 16));
+#ifdef NX_PROVIDER_FV
+  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *fileNode = (VOID *)path;
+  assert (!buffer && !size && !memcmp (&fileNode->FvFileName, &row->File, 16));
+  buffer = expected + row->Offset;
+  size = row->Size;
+#else
+  // A non-FV path is deferred and a NULL path is rejected by the image-required
+  // security handlers. Use the FV-backed path of the loading image itself.
+  assert (path == &selfPath);
   assert (size == row->Size && !memcmp (buffer, expected + row->Offset, size));
+#endif
 #ifdef NX_RAIL_DIAGNOSTIC
   if (i == 9) {
     assert (size == sizeof rpmhBytes);
@@ -198,6 +263,7 @@ static EFI_STATUS loadImage (BOOLEAN bootPolicy, EFI_HANDLE parent, EFI_DEVICE_P
   if (fault == Mutated && i == 0) mRaw[RAW_BYTES-1] ^= 1;
   if (i == which) {
     if (fault == LoadError) return EFI_SECURITY_VIOLATION;
+    if (fault == LoadDenied) { *result = NULL; return EFI_ACCESS_DENIED; }
     if (fault == NullImage) *result = NULL;
     if (fault == DuplicateImage) *result = i ? &image[i-1] : parent;
   }
@@ -230,7 +296,7 @@ static void reset (int mode, UINTN index)
   memset (mImages, 0, sizeof mImages);
   memset (mOutputs, 0, sizeof mOutputs);
   mPhase = Empty;
-  mStarted = loaded = dispatched = cursor = closes = allocation = failAlloc = 0;
+  mStarted = loaded = dispatched = unloaded = cursor = closes = allocation = failAlloc = 0;
   bytes = PACKED_BYTES;
   fault = mode;
   which = index;
@@ -250,7 +316,8 @@ static void finish (EFI_STATUS status, UINTN loads, UINTN starts, UINTN owned)
   assert (NxAdspProvidersStart () == EFI_ALREADY_STARTED);
   assert (NxAdspProvidersDiscard () == EFI_ACCESS_DENIED);
   assert (NxAdspProvidersLoad (&root) == EFI_ALREADY_STARTED);
-  assert (loaded == loads && dispatched == starts && mStarted == owned);
+  assert (loaded == loads && dispatched == starts && mStarted == owned &&
+          NxAdspProvidersStarted () == owned);
   assert (!NxAdspProvidersOwns (NULL) && !NxAdspProvidersOwns (gImageHandle));
   for (UINTN i = 0; i < COUNT; ++i) assert (NxAdspProvidersOwns (&image[i]) == (i < owned));
 }
@@ -355,12 +422,18 @@ static void railChecks (void)
 
 int main (void)
 {
+  selfImage.FilePath = &selfPath;
+#ifdef NX_PROVIDER_FV
+  selfImage.DeviceHandle = &fv;
+  fv.ReadSection = readPe;
+#endif
   root.Open = openArchive;
   file.Read = readArchive;
   file.Close = closeArchive;
   services.LocateHandle = locate;
   services.HandleProtocol = protocol;
   services.LoadImage = loadImage;
+  services.UnloadImage = unloadImage;
   services.StartImage = startImage;
 #ifdef NX_RAIL_DIAGNOSTIC
   services.RaiseTPL = enter;
@@ -391,6 +464,56 @@ int main (void)
     assert (NxAdspProvidersStart () == EFI_NOT_READY && !loaded && !dispatched);
     if (!i) packed[10] ^= 1;
   }
+  prepare (LoadDenied, 2);
+  assert (NxAdspProvidersStart () == EFI_ACCESS_DENIED);
+  assert (NxAdspProvidersDeniedAt () == 2 && loaded == 3 && !dispatched);
+  assert (NxAdspDiscardDenied () && unloaded == 2 && !pools);
+  assert (NxAdspProvidersDeniedAt () == 2 && !NxAdspDiscardDenied ());
+  assert (NxAdspProvidersStart () == EFI_ALREADY_STARTED);
+#ifdef NX_PROVIDER_FV
+  for (badSection = 1; badSection <= 2; ++badSection) {
+    prepare (Normal, 0);
+    assert (NxAdspProvidersStart () == EFI_SECURITY_VIOLATION && !loaded && !dispatched);
+    assert (NxAdspDiscardDenied () && !pools);
+  }
+  badSection = 0;
+#ifdef NX_PROVIDER_LOAD_ONLY
+  prepare (Normal, 0);
+  assert (NxAdspProvidersStart () == EFI_NOT_STARTED && loaded == COUNT && !dispatched);
+  assert (NxAdspDiscardDenied () && unloaded == COUNT && !pools && NxAdspProvidersDeniedAt () == COUNT);
+  assert (NxAdspProvidersStart () == EFI_ALREADY_STARTED);
+  puts ("PASS FV load-only, 18 unstarted images retired");
+  return 0;
+#elif defined (NX_PROVIDER_START_LIMIT)
+  prepare (Normal, 0);
+  assert (NxAdspProvidersStart () == EFI_NOT_STARTED);
+  assert (dispatched == NX_PROVIDER_START_LIMIT && mStarted == NX_PROVIDER_START_LIMIT &&
+          NxAdspProvidersStarted () == NX_PROVIDER_START_LIMIT &&
+          NxAdspProvidersDeniedAt () == NX_PROVIDER_START_LIMIT);
+  assert (unloaded == 0 && pools == 1);
+  assert (!NxAdspDiscardDenied ());
+  assert (NxAdspProvidersStart () == EFI_ALREADY_STARTED);
+  for (UINTN i = 0; i < COUNT; ++i)
+    assert (NxAdspProvidersOwns (&image[i]) == (i < NX_PROVIDER_START_LIMIT));
+  prepare (Missing, NX_PROVIDER_START_LIMIT - 1);
+  assert (NxAdspProvidersStart () == EFI_PROTOCOL_ERROR);
+  assert (dispatched == NX_PROVIDER_START_LIMIT && mStarted == NX_PROVIDER_START_LIMIT &&
+          NxAdspProvidersStarted () == NX_PROVIDER_START_LIMIT && unloaded == 0 && pools == 1);
+  prepare (Duplicate, NX_PROVIDER_START_LIMIT - 1);
+  assert (NxAdspProvidersStart () == EFI_PROTOCOL_ERROR);
+  assert (dispatched == NX_PROVIDER_START_LIMIT && mStarted == NX_PROVIDER_START_LIMIT && unloaded == 0);
+  prepare (NullOutput, NX_PROVIDER_START_LIMIT - 1);
+  assert (NxAdspProvidersStart () == EFI_PROTOCOL_ERROR);
+  assert (dispatched == NX_PROVIDER_START_LIMIT && mStarted == NX_PROVIDER_START_LIMIT && unloaded == 0);
+  prepare (StartError, NX_PROVIDER_START_LIMIT - 1);
+  assert (NxAdspProvidersStart () == EFI_DEVICE_ERROR);
+  assert (dispatched == NX_PROVIDER_START_LIMIT &&
+          mStarted == NX_PROVIDER_START_LIMIT - 1 &&
+          NxAdspProvidersStarted () == NX_PROVIDER_START_LIMIT - 1 && unloaded == 0);
+  puts ("PASS FV start limit: publications, errors and no unsafe unload");
+  return 0;
+#endif
+#endif
   prepare (Normal, 0);
 #ifdef NX_RAIL_DIAGNOSTIC
   capture (NxRailProviderMissing, EFI_NOT_READY, 0, 0);

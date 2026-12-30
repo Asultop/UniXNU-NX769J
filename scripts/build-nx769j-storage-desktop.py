@@ -56,6 +56,14 @@ LITE_JOBS = ('identityservicesd', 'locationd', 'CommCenter', 'cameracaptured',
              'siriknowledged', 'passd', 'perfpowermetricd', 'PerfPowerServices')
 
 
+# Resident RAMFS imports the same group list before the first MCM launch.
+# The shared parent belongs to root. Each group and its caches belong to mobile.
+SYSTEM_GROUP_NAMES = tuple('systemgroup.com.apple.' + name
+                           for name in ROOT_BUILD['USERLAND_SYSTEM_GROUP_NAMES'])
+SYSTEM_GROUP_DIRS = tuple((path, 0 if path == 'containers/Shared/SystemGroup' else 501, 0o755)
+                          for path in ROOT_BUILD['USERLAND_SYSTEM_GROUPS'])
+
+
 def install(mount, folder, name, values, owner, mode, fmt, write):
     parent = mount
     for part in folder.split('/'):
@@ -76,11 +84,46 @@ def install(mount, folder, name, values, owner, mode, fmt, write):
         raise ValueError(f'Incorrect plist bytes or ownership at {path}')
 
 
+def system_groups(mount, write):
+    """Create and verify the houji-aligned SystemGroup parent on writable Data."""
+    created = []
+    can_own = os.name != 'posix' or os.geteuid() == 0
+    for relative, owner, mode in SYSTEM_GROUP_DIRS:
+        path = mount / relative
+        exists = path.exists()
+        if not exists and not write:
+            raise ValueError(f'Missing system-group directory at {path}')
+        if not exists:
+            path.mkdir(parents=True)
+            created.append(relative)
+        if write:
+            os.chmod(path, mode)
+            if can_own and hasattr(os, 'chown'):
+                os.chown(path, owner, owner)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f'Unexpected system-group type at {path}')
+        if os.name == 'posix' and can_own and (
+                (info.st_mode & 0o777) != mode or
+                (info.st_uid, info.st_gid) != (owner, owner)):
+            raise ValueError(f'Incorrect system-group metadata at {path}')
+    return {
+        'root': '/private/var/containers/Shared/SystemGroup',
+        'directories': [relative for relative, _, _ in SYSTEM_GROUP_DIRS],
+        'created': created,
+    }
+
+
 def preferences(mount, volume, *, write, lite=False, direct=False):
+    roles = volume.get('APFSVolumeRoles') or []
+    # macOS may omit APFSVolumeRoles when attaching a raw iOS APFS carrier.
+    # Direct NX769J uses the fixed OwnerData UUID and selects Data by board
+    # policy, matching Houji's UUID-based mount rather than trusting this hint.
+    direct_role = direct and (not roles or roles == ['Data'])
+    ram_role = not direct and not roles
     if (volume['VolumeName'] != 'OwnerData' or volume['VolumeUUID'] != VOLUME or
-            (volume.get('APFSVolumeRoles') or []) != (['Data'] if direct else []) or
-            volume['Writable'] != write):
-        raise ValueError('Expected direct OwnerData with Data role' if direct else
+            not (direct_role or ram_role) or volume['Writable'] != write):
+        raise ValueError('Expected direct OwnerData with stable UUID' if direct else
                          'Expected the roleless D94AP RAM test volume')
     for domain, values in PROFILE.items():
         install(mount, 'mobile/Library/Preferences', domain + '.plist', values,
@@ -319,9 +362,16 @@ def build(unixnu, source, output, *, lite=False, wallpapers=None, settings_dylib
                 f.write(data)
         # The pinned direct seed already has preferences, wallpapers and the Data role.
         # Never attach a device or an existing user volume. Edit only this private copy.
-        for readonly in ((True,) if direct and not settings else (False, True)):
+        wallpaper = None
+        settings_report = None
+        groups_report = None
+        # Always use a write/readback pair. Direct mode still never rewrites the
+        # existing preferences or wallpaper payloads, but it can add the missing
+        # system-group skeleton without changing the Data window.
+        for readonly in (False, True):
             with attach(disk, mount, raw=True, readonly=readonly) as volume:
                 preferences(mount, volume, write=not readonly, lite=lite, direct=direct)
+                groups_report = system_groups(mount, not readonly)
                 if overlay:
                     wallpaper = install_wallpaper(mount, overlay, not readonly and not direct)
                 settings_report = install_settings(mount, settings, not readonly) if settings else None
@@ -337,7 +387,7 @@ def build(unixnu, source, output, *, lite=False, wallpapers=None, settings_dylib
     return dict(metadata, build=BUILD, uuid=VOLUME, base_sha256=base,
                 data_sha256=data_sha256, preferences=list(PROFILE),
                 disabled=['com.apple.' + job for job in LITE_JOBS] if lite else [],
-                wallpaper=wallpaper, settings=settings_report)
+                wallpaper=wallpaper, settings=settings_report, system_groups=groups_report)
 
 
 if __name__ == '__main__':

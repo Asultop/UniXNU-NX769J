@@ -29,7 +29,51 @@ struct Smp2pLayout {
         return ok;
     }
 
+    // Both cold and transferred GLINK writers need an unambiguous
+    // partition and the same uncached FIFOs as the first-match survey.
+    // This check grants no ownership and never reads FIFO payloads.
+    bool scanGlink(HoujiSmemReader &r, Survey &s) {
+        if (scan(r) && !s.scan(r) && s.txLayout() && s.valid == s.present &&
+            in == s.offsets[Survey::In] && out == s.offsets[Survey::Out] &&
+            s.part.offset == part.offset && s.part.size == part.size &&
+            s.part.hosts == part.hosts && s.part.cacheline == part.cacheline &&
+            s.part.uncached == part.uncached && s.part.cached == part.cached &&
+            uniqueFifos(r, s) && !houji_smem_same_header(&r, &s.part)) return true;
+        *this = {};
+        s = {};
+        return false;
+    }
+
 private:
+    static bool uniqueFifos(HoujiSmemReader &r, const Survey &s) {
+        const auto &p = s.part;
+        unsigned seen = 0;
+        const unsigned slot = p.cacheline < 16 ? 16 : p.cacheline;
+        for (unsigned cached = 0; cached < 2; ++cached) {
+            unsigned at = cached ? p.size : 32;
+            while (cached ? at > p.cached : at < p.uncached) {
+                if (cached && at - p.cached <= slot) return false;
+                const unsigned addr = p.offset + (cached ? at - slot : at);
+                uint32_t tag, bytes, pads;
+                if (!houji_smem_read(&r, addr, &tag) || (tag & 0xffff) != 0xa5a5 ||
+                    !houji_smem_read(&r, addr + 4, &bytes) ||
+                    !houji_smem_read(&r, addr + 8, &pads)) return false;
+                unsigned id = tag >> 16;
+                if (id >= 478 && id <= 480) {
+                    unsigned bit = 1u << (id - 478);
+                    const unsigned item = Survey::Desc + (id - 478);
+                    if (cached || (seen & bit) || pads ||
+                        s.offsets[item] != addr + 16 || s.sizes[item] != bytes) return false;
+                    seen |= bit;
+                }
+                const uint64_t extent = uint64_t(bytes) + (cached ? slot : 16 + (pads >> 16));
+                if (extent > (cached ? at - p.cached : p.uncached - at)) return false;
+                at = cached ? at - extent : at + extent;
+            }
+        }
+        return seen == (s.sizes[Survey::Rx] ? 7u : 3u);
+    }
+
     bool walk(HoujiSmemReader &r) {
         if (r.size != SmemSize) return false;
         const int rc = houji_smem_partition_ro(&r, 0, 2, &part);

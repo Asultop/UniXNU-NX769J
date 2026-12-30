@@ -66,14 +66,14 @@
 +#define NX_ANDROID_DESCRIPTION L"Start HyperOS"
 +#define NX_ANDROID_DETAIL L"Tango kernel  /  active Android slot"
  #include "Nx769jMenu.inc"
-
  VOID
-@@ -1090,7 +1092,7 @@
-     return;
-   }
-   mNxMenu = (Config->EntryCount == 2) && (Ui->Width >= 340) && (Ui->Height >= 245) &&
--            (Config->Entries[0].Action == UniXNUActionReset) && (Config->Entries[1].Type == UniXNUEntryXnu);
-+            (Config->Entries[0].Action == UniXNUActionBootAndroid) && (Config->Entries[1].Type == UniXNUEntryXnu);
+ UniXNUUiOcLikeDrawFrame (
+@@ -1091,7 +1093,7 @@
+   mNxMenu = (Config->EntryCount >= 2) && (Config->EntryCount <= 6) && (Ui->Width >= 340) &&
+             (Ui->Height >= 135 + 40 * MIN ((UINTN)Config->EntryCount, (UINTN)6)) &&
+             (Config->Entries[0].Type == UniXNUEntryXnu) &&
+-            (Config->Entries[1].Type == UniXNUEntryAction);
++            (Config->Entries[1].Action == UniXNUActionBootAndroid);
    if (mNxMenu) {
-     mNxUnit = MAX ((UINTN)1, MIN (Ui->Width / 340, Ui->Height / 245));
-     NxFrame (Ui);
+     NxFrame (Ui, Config);
+     return;

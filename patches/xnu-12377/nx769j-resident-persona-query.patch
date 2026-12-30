@@ -1,0 +1,152 @@
+Trace bounded numeric persona registrations and delivered lookup results on Resident.
+
+--- a/bsd/kern/sys_persona.c
++++ b/bsd/kern/sys_persona.c
+@@ -87,5 +87,5 @@
+ 
+ static int
+-kpersona_copyout(struct kpersona_info *kinfo, user_addr_t infop)
++kpersona_copyout(struct kpersona_info *kinfo, user_addr_t infop, uint32_t *version)
+ {
+ 	uint32_t info_v;
+@@ -107,4 +107,8 @@
+ 	default:
+ 		return EINVAL;
++	}
++
++	if (version) {
++		*version = info_v;
+ 	}
+ 
+@@ -179,5 +183,5 @@
+ 
+ 	kinfo.persona_id = persona->pna_id;
+-	error = kpersona_copyout(&kinfo, infop);
++	error = kpersona_copyout(&kinfo, infop, NULL);
+ 	if (error) {
+ 		goto out_persona_err;
+@@ -185,4 +189,11 @@
+ 
+ 	persona_init_end(persona, error);
++#if defined(NX769J_RESIDENT_IO)
++	static unsigned int reports;
++	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 8) {
++		printf("NX769J PREG id=%u type=%d uid=%u\n",
++		    kinfo.persona_id, kinfo.persona_type, kinfo.persona_uid);
++	}
++#endif
+ 
+ 	/*
+@@ -196,4 +207,11 @@
+ 	assert(error != 0);
+ 	persona_init_end(persona, error);
++#if defined(NX769J_RESIDENT_IO)
++	static unsigned int failures;
++	if (__atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED) < 8) {
++		printf("NX769J PREG failed id=%u type=%d uid=%u errno=%d\n",
++		    kinfo.persona_id, kinfo.persona_type, kinfo.persona_uid, error);
++	}
++#endif
+ 
+ #if PERSONA_DEBUG
+@@ -321,4 +339,36 @@
+ }
+ 
++#if defined(NX769J_RESIDENT_IO)
++/* A voucher can select a different persona from the one stored on a
++ * process. Report the result delivered by this lookup, using only fields
++ * already available in the syscall. Names only select trace budgets. */
++static void
++nx_persona_result(unsigned op, unsigned target, uint32_t version,
++    const struct kpersona_info *info, int error)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	unsigned role = !strcmp(name, "usermanagerd") ? 1 :
++	    !strcmp(name, "lsd") ? 2 :
++	    !strcmp(name, "containermanagerd") ? 3 :
++	    !strcmp(name, "containermanagerd_system") ? 4 : 0;
++	if (role && (op == PERSONA_OP_INFO || op == PERSONA_OP_PIDINFO)) {
++		static unsigned int events[4][2][2];
++		unsigned int *n = &events[role - 1][op == PERSONA_OP_PIDINFO][error != 0];
++		unsigned limit = error || role == 2 ? 4 : 32;
++		if (__atomic_load_n(n, __ATOMIC_RELAXED) < limit &&
++		    __atomic_fetch_add(n, 1, __ATOMIC_RELAXED) < limit) {
++			printf("NX769J PLOOK role=%u pid=%d op=%u target=%u v=%u errno=%d id=%u type=%d uid=%u\n",
++			    role, proc_getpid(current_proc()), op, target, version, error,
++			    error ? PERSONA_ID_NONE : info->persona_id,
++			    error ? -1 : (int)info->persona_type,
++			    !error && version == PERSONA_INFO_V2 ? info->persona_uid : KAUTH_UID_NONE);
++		}
++	}
++}
++#else
++#define nx_persona_result(op, target, version, info, error) ((void)0)
++#endif
++
+ static int
+ kpersona_info_syscall(user_addr_t idp, user_addr_t infop)
+@@ -343,4 +393,5 @@
+ 		if (!kauth_cred_issuser(kauth_cred_get()) &&
+ 		    !IOCurrentTaskHasEntitlement(PERSONA_MGMT_ENTITLEMENT)) {
++			nx_persona_result(PERSONA_OP_INFO, persona_id, 0, NULL, EPERM);
+ 			return EPERM;
+ 		}
+@@ -350,4 +401,5 @@
+ 	persona = persona_lookup(lookup_persona_id);
+ 	if (!persona) {
++		nx_persona_result(PERSONA_OP_INFO, persona_id, 0, NULL, ESRCH);
+ 		return ESRCH;
+ 	}
+@@ -360,5 +412,7 @@
+ 	persona_put(persona);
+ 
+-	error = kpersona_copyout(&kinfo, infop);
++	uint32_t version = 0;
++	error = kpersona_copyout(&kinfo, infop, &version);
++	nx_persona_result(PERSONA_OP_INFO, persona_id, version, &kinfo, error);
+ 
+ 	return error;
+@@ -380,4 +434,5 @@
+ 	if (!kauth_cred_issuser(kauth_cred_get())
+ 	    && (pid != proc_getpid(current_proc()))) {
++		nx_persona_result(PERSONA_OP_PIDINFO, pid, 0, NULL, EPERM);
+ 		return EPERM;
+ 	}
+@@ -385,4 +440,5 @@
+ 	persona = persona_proc_get(pid);
+ 	if (!persona) {
++		nx_persona_result(PERSONA_OP_PIDINFO, pid, 0, NULL, ESRCH);
+ 		return ESRCH;
+ 	}
+@@ -392,5 +448,7 @@
+ 	persona_put(persona);
+ 
+-	error = kpersona_copyout(&kinfo, infop);
++	uint32_t version = 0;
++	error = kpersona_copyout(&kinfo, infop, &version);
++	nx_persona_result(PERSONA_OP_PIDINFO, pid, version, &kinfo, error);
+ 
+ 	return error;
+@@ -506,4 +564,21 @@
+ 	}
+ 
++#if defined(NX769J_RESIDENT_IO)
++	/* Keep only the result, calling process and current thread identity.
++	 * A spawn trace can describe the parent instead of this thread. */
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	unsigned role = !strcmp(name, "usermanagerd") ? 1 :
++	    !strcmp(name, "lsd") ? 2 : !strncmp(name, "containermanagerd", 17) ? 3 : 0;
++	if (role && op > 0 && op <= PERSONA_OP_FIND_BY_TYPE) {
++		static unsigned int events[3][PERSONA_OP_FIND_BY_TYPE][2];
++		unsigned int *n = &events[role - 1][op - 1][error != 0];
++		if (__atomic_load_n(n, __ATOMIC_RELAXED) < 4 &&
++		    __atomic_fetch_add(n, 1, __ATOMIC_RELAXED) < 4) {
++			printf("NX769J PQUERY role=%u pid=%d op=%u errno=%d current=%u\n",
++			    role, proc_getpid(p), op, error, current_persona_get_id());
++		}
++	}
++#endif
+ 	return error;
+ }

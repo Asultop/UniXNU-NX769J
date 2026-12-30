@@ -1,0 +1,19 @@
+Bounded diagnostics for the resident 4 KiB dyld slide splitter. This is
+temporary evidence, not a success condition; it records the first eight
+failures without changing the fallback behavior.
+
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -663,3 +663,6 @@
+ 	if (kr == KERN_SUCCESS && part + 1 < parts && os_atomic_load(&mine[part + 1], relaxed) == SRP_PART_UNKNOWN) {
+ 		SRP_RESOLVE(part + 1, next);
+ 	}
++	if (kr != KERN_SUCCESS && os_atomic_load(&shared_region_pager_slid_error, relaxed) < 8) {
++		printf("NX769J DYLD slide final kr=%d page=%u part=%u start=%u\\n", kr, page_index, part, start);
++	}
+@@ -932,2 +932,5 @@
+ 				if (kr != KERN_SUCCESS) {
++					if (shared_region_pager_slid_error < 8) {
++						printf("NX769J DYLD slide request kr=%d offset=0x%llx page_size=%u\\n", kr, offset_in_backing_object, slide_info_page_size);
++					}
+ 					if (panic_on_dyld_issue) {

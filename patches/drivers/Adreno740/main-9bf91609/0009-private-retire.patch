@@ -1,0 +1,146 @@
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -755,6 +755,9 @@
+     mapping_=nullptr;spans_=backing_spans_=nullptr;bytes_=backing_bytes_=backing_span_count_=span_count_=span_capacity_=0;
+ #if defined(NX769J_GPU_PRIVATE_BO)
+     nx_no_cpu_view_=false;
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    nx_deferred_acquire_=false;
++#endif
+ #endif
+     read_only_=false;owner_uncached_=false;imported_wc_promoted_=false;synchronized_=false;
+     return kIOReturnSuccess;
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -93,6 +93,11 @@
+     // Only a successful new user allocation can set this. An issued CPU
+     // token permanently ends the proof, even after the last CPU unmap.
+     bool nx_no_cpu_view_=false;
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    friend class NativeAdrenoVm;
++    // A completed GPU write may still require an acquire before the first CPU token.
++    bool nx_deferred_acquire_=false;
++#endif
+ #endif
+     bool read_only_=false;
+     /* An import whose every page the pmap holds non-cacheable (iPadOS 27's display surfaces are write-combined): nothing to maintain. */
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -953,7 +953,13 @@
+     /* A process's address space that was taken out of use keeps every buffer it mapped (NativeAdrenoVm::failAt), so its job has
+      * nothing to give back; the job ends here and the other processes go on. The kernel's own address space failing stops all. */
+     if(vm!=vm_ && vm->poisoned()) {++dropped_jobs_;native_adreno_recover_trace[0]=20;native_adreno_recover_trace[1]=dropped_jobs_;job.reset();return kIOReturnSuccess;}
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    const bool scoped=job.fence && !job.nx_dropped && !job.replays &&
++        (job.scoped_imports || job.manifest.complete);
++    if(vm->nxAcquireCachedSystem(scoped))return poison();
++#else
+     if(vm->nxAcquireCachedSystem())return poison();
++#endif
+     for(size_t i=0;i<job.count;++i) {
+         IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);
+         if(retired)status=retired;else ++stats_.references_retired;
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -1122,7 +1122,16 @@
+     if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
+ #if defined(NX769J_GPU_PRIVATE_BO)
+     // g.lock also covers publication, retirement and clientMemoryForType.
+-    // A GPU mapping may predate this lease. Preserve all completion work.
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    // Complete every deferred GPU write before exposing a CPU view. A failed
++    // acquire issues no lease. Jobs still in flight must acquire at retirement.
++    if(entry->memory.nx_deferred_acquire_) {
++        if(!vm_ || !submit_ || vm_->poisoned() || submit_->poisoned())return kIOReturnNotReady;
++        const IOReturn rc=entry->memory.publishForDevice(0,entry->memory.bytes(),true,false,NativeAdrenoPhaseComplete);
++        if(rc)return rc;
++        entry->memory.nx_deferred_acquire_=false;
++    }
++#endif
+     entry->memory.nx_no_cpu_view_=false;
+ #endif
+     ++entry->mapping_leases;
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -767,7 +767,7 @@
+     return false;
+ }
+ #if defined(NX769J_GPU_PRIVATE_BO)
+-bool NativeAdrenoVm::nxSkipPrivateSubmit(const Mapping &m) const
++bool NativeAdrenoVm::nxPrivateMapping(const Mapping &m) const
+ {
+     // A successful ordinary NC map already published every owned page.
+     // No CPU view has existed since allocation. Keep the full walk for
+@@ -777,6 +777,11 @@
+        imported_aliases_owned_ || m.permissions!=3 || m.shareability!=2 ||
+        !m.spans || m.mapped_spans!=m.spans || !m.memory->nxPrivateSystem() ||
+        !maintainScoped() || native_adreno_io_coherent!=1)return false;
++    return true;
++}
++bool NativeAdrenoVm::nxSkipPrivateSubmit(const Mapping &m) const
++{
++    if(!nxPrivateMapping(m))return false;
+     native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
+     static uint64_t skips,kib;
+     ++skips;
+@@ -826,15 +831,40 @@
+ // NX769J keeps non-coherent cached system BOs. Include those writes
+ // before dropping job references. Imported buffers use upstream retirement.
+ IOReturn NativeAdrenoVm::nxAcquireCachedSystem()
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++{
++    return nxAcquireCachedSystem(false);
++}
++IOReturn NativeAdrenoVm::nxAcquireCachedSystem(bool scoped)
++#endif
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     sync();
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    const bool defer=scoped && !native_adreno_cached_read32 && !native_adreno_line_audit &&
++        NativeAdrenoCpuPageBytes()==4096;
++#endif
+     for(size_t i=0;i<care_count_;++i) {
+         const Mapping &m=mappings_[care_[i]];
+         if(!(m.work&WorkSubmit) || !(m.permissions&ArmSmmu4KWrite) || !m.memory ||
+            !m.memory->system() || m.memory->writeCombined() || m.memory->imported())continue;
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++        // Only a never-exposed, fully published system BO may defer. All
++        // references, normal unmap invalidation and job fences stay in place.
++        if(defer && nxPrivateMapping(m)) {
++            m.memory->nx_deferred_acquire_=true;
++            static uint64_t skips,kib;
++            ++skips;kib+=m.memory->bytes()>>10;
++            if(skips==1 || !(skips&4095))
++                IOLog("NX769J GPU deferred acquire skips=%llu kib=%llu\n",skips,kib);
++            continue;
++        }
++#endif
+         if(m.memory->publishForDevice(0,m.memory->bytes(),true,false,NativeAdrenoPhaseComplete))
+             return fail(ArmSmmu4KIoError);
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++        m.memory->nx_deferred_acquire_=false;
++#endif
+     }
+     return kIOReturnSuccess;
+ }
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -143,6 +143,7 @@
+     uint32_t mode() const;
+     void sync();
+ #if defined(NX769J_GPU_PRIVATE_BO)
++    bool nxPrivateMapping(const Mapping &) const;
+     bool nxSkipPrivateSubmit(const Mapping &) const;
+ #endif
+     void enlist(Mapping *);
+@@ -247,6 +248,9 @@
+      * (an IOSurface) reads what the GPU wrote, not a line prefetched while the GPU ran. Jobs name only their IBs, so every such BO
+      * is covered. int-071: an imported render target read back 672 of 4096 texels stale. */
+     IOReturn nxAcquireCachedSystem();
++#if defined(NX769J_GPU_PRIVATE_RETIRE)
++    IOReturn nxAcquireCachedSystem(bool scoped);
++#endif
+     IOReturn acquireImported(const uint64_t *retiring_vm_next=nullptr,size_t retiring_count=0);
+     bool maintainScopedEnabled() const;
+     /* OPT-A1: manifest-scoped cache maintenance (falls back to full publishMapped/acquireImported

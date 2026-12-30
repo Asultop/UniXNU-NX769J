@@ -327,13 +327,19 @@ def check_gop_display(root, record, arguments):
     """A RAM boot must pair the D94AP framebuffer provider with one real DT nub."""
     for arg in ('offline-mobile-graphics-load=1', 'offline-legacy-register=1', 'offline-legacy-phase=4',
                 'offline-legacy-gop=1', 'offline-legacy-pm=1', 'offline-legacy-validate=1',
-                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'vsync=120', 'nx769j-keys=1', 'nx769j-hid=1',
+                'offline-legacy-transfer=1', 'offline-legacy-cpu-present=1', 'dpu-scanout=0', 'vsync=120', 'nx769j-keys=1', 'nx769j-hid=1',
                 'nx769j-touch=1', 'offline-key-events=1', 'sheng-aks=1'):
         require([a for a in arguments if a.partition('=')[0] == arg.partition('=')[0]] == [arg],
                 'CPU display requires exactly one ' + arg)
-    forbidden = ('dpu-scanout', 'fb-diff', 'fb-gpu', 'sheng-fb-gpu', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home',
+    forbidden = ('fb-diff', 'nx769j-keyinject', 'offline-hid-home', 'offline-hid-auto-home',
                  'offline-keystore', 'sheng-aks-sls')
     require(not any(a.partition('=')[0] in forbidden for a in arguments), 'Unsupported display, input or RAM state override')
+    # Houji separates presenter ownership from the component's GPU-copy mode.
+    # Keep both defaults absent and require this exact pair for the controlled slice.
+    gpu_pair = [a for a in arguments if a.partition('=')[0] in ('sheng-fb-gpu', 'fb-gpu')]
+    require(not gpu_pair or (sorted(gpu_pair) == ['fb-gpu=1', 'sheng-fb-gpu=1'] and
+                             'sheng-gpu-addon=1' in arguments and 'nx769j-gpu=11' in arguments),
+            'The GPU GOP handoff requires sheng-fb-gpu=1 and fb-gpu=1 with the checked GPU addon')
     buttons = [node['props'] for node in root['children'] if node['name'] == 'buttons']
     require(len(buttons) == 1 and buttons[0].get('compatible') == b'buttons\0' and
             buttons[0].get('device_type') == b'buttons\0' and
@@ -378,7 +384,7 @@ def check_large_firmware(entry, driver):
     require(FAT_TAG in entry and FAT_TAG in driver, 'Rebuild both the normal entry and firmware for 128 MiB')
 
 
-OBSERVER_SMP = ('cpumask=0xfd', 'smp=1', 'armcpu-spi-ipi=1', 'armcpu-self-ipi=1', 'armcpu-diagnostics=1')
+OBSERVER_SMP = ('cpumask=0xfd', 'smp=1', 'armcpu-spi-ipi=1', 'armcpu-self-ipi=1')
 
 
 def check_observer_cpus(root):
@@ -474,8 +480,8 @@ def check_storage_addon(kernel, arguments, report):
     def values(name):
         return [arg for arg in arguments if arg.partition('=')[0] == name]
 
-    addon = 'ede64c080d0b128d5202757d3f0520eb3c0f139f1474a1dfc3a63b9937e62fbb'
-    trust = '425f32a054d3e6813859726d10b9a0b83917782725bfa1810f3795e3980d2cd2'
+    addon = 'b869be4c51f96cc8810cc1feccea17d37196c30dd5d5fec7ae87c4a9a10c4823'
+    trust = '1fa325d301a38e33bc07b67f64f701911ee803a99740a9ee1c52c6758cd7162b'
     has_addon = report.get('gpu_addon_sha256') == addon
     has_trust = report.get('trust_cache_sha256') == trust
     if not (values('nx-sa') or has_addon or has_trust):
@@ -583,6 +589,7 @@ def check_early_console(kernel, loader, arguments, root=None):
                 'BCL requires the supervised governor, SPMI keys and a guarded GPU mode')
     split = [a for a in arguments if a.partition('=')[0] == 'nx769j-split-ro']
     stage = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-stage']
+    cold = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-cold']
     aop = [a for a in arguments if a.partition('=')[0] == 'nx769j-aop-link']
     smp2p = [a for a in arguments if a.partition('=')[0] == 'nx769j-smp2p']
     proxy = [a for a in arguments if a.partition('=')[0] == 'nx769j-adsp-proxy']
@@ -602,6 +609,12 @@ def check_early_console(kernel, loader, arguments, root=None):
                 all(marker in kernel for marker in (b'nx769j-batt\0', b'NX769J BATT adsp start gen=',
                                                      b'NX769J BATT adsp reset reason=')),
                 'Battery publication requires the authenticated PMIC GLINK owner and its result markers')
+    if cold:
+        require(cold == ['nx769j-adsp-cold=1'] and survey == ['nx769j-adsp-ro=1'] and
+                stage == ['nx769j-adsp-stage=1'] and not proxy and
+                all(marker in kernel for marker in (b'nx769j-adsp-cold\0', b'NX769J ADSP cold ready=',
+                                                     b' ready=%u layout=%u pas=%u')),
+                'ADSP cold preflight requires the supervised RAM image, stage pin and exclusive read-only mode')
     bcm = [a for a in arguments if a.partition('=')[0] == 'nx769j-bcm-ro']
     if bcm:
         require(bcm == ['nx769j-bcm-ro=1'] and proxy == ['nx769j-adsp-proxy=1'] and
@@ -788,7 +801,7 @@ def check_ram_data(blob, kernel, arguments):
     magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', blob)
     if 'nx-data=1' in arguments:
         require(logical == 4 << 30 and hashlib.sha256(blob).hexdigest() ==
-                '308b245a0d31d120b14c167a55fc6e132442bdaaea5392a5409bf75b4086cbdd',
+                '630404bf839e01bbebd280a646e667194e57783cecd1cba2f38750d558e92cd9',
                 'Unexpected APFS Data role or seed for the NX769J direct window')
     require((magic, version, page) == (b'DBRDISK1', 1, 4096) and 0 < logical <= 4 << 30 and
             logical % page == 0 and 0 < count <= 65536 and 32 + count * 16 <= len(blob),
@@ -1085,7 +1098,8 @@ def build(args, work):
     if providers:
         require(large and args.adsp_ram and not args.edl_menu_test,
                 'Late ADSP requires the normal 24A446 volume and verified RAM disk')
-        adsp_ram.verify_providers(providers.read_bytes(), drivers)
+        inert = adsp_ram.verify_providers(providers.read_bytes(), drivers, fd)
+        names = names - inert
     if getattr(args, 'adsp_ram', None) is not None:
         require(large and not {'UFSDxe', 'PartitionDxe', 'GLinkDxe', 'PILDxe', 'PILProxyDxe'} & names,
                 'RAM media qualification requires the 24A446 FD without vendor UFS, PIL or GLINK producers')

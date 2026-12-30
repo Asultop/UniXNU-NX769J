@@ -5,6 +5,760 @@ Follow the [R82 procedure](../../docs/NX769J-FRAME-PACING.md) for the paired
 120 Hz test. The sections below preserve earlier hardware experiments.
 Legacy build commands apply only to their historical revisions.
 
+## Final reset with GPU ownership retained
+
+The 24A446 Resident build enables this path with
+`NX769J_ORDERLY_EDL=1` in the GPU, driver framework and pack module
+builders. Keep the kernel and prelinked callbacks from the same build.
+The GPU archive records `orderly_edl` in `gpu-build.json`.
+
+Only a ready GPU and the final reset gate can request parking. The
+driver seals admissions, including conversion and shared submissions,
+and blocks hang recovery and replay. The gate stays closed on timeout.
+The drain uses the existing submit lock and retires completed jobs
+through the normal cache and reference path. It requires a healthy
+single ring, zero outstanding jobs and exact agreement between the
+issued fence, retired prefix, hardware fence and last submission.
+The hardware idle check also requires the ring read pointer to catch
+up and the GPU busy bit to clear.
+
+The polling budget is the earlier of the manager deadline and 500 ms.
+Each failed attempt releases the lock before sleeping. A late result
+cannot authorize parking. A successful `NX769J GPU drain parked=1`
+leaves the GPU power domain, SMMU and backing allocations owned until
+hardware reset. The driver manager records the GPU in its parked mask.
+An ordinary stop or a partial startup keeps the previous refusal when
+the GPU still owns resources.
+
+Set `NX769J_GPU_TREE` to the resolved 24A446 tree and run
+`python3 -B scripts/test_nx769j_gpu_drain.py`. Check the GPU drain,
+driver manager, storage drain and matching observer receipt separately
+on hardware.
+
+On R334 (`r334-park`, 24A446), the handset returned to EDL after the
+vote worker reported level 1 restored. The GPU drain reported
+`parked=1 result=1 issued=82 hardware=82 elapsed_ms=0`. The time field
+uses whole milliseconds. The matching observer receipt `0x90e17`
+records GPU ownership retained, shadow Data and a successful idle UFS
+drain. The UFS record has `sync_ok=0 persist_eligible=0`. This run
+qualifies the supervised reset with live allocations retained. It
+provides no evidence of GPU power-off, DMA release, physical Data
+persistence or the GPU frequency reached during the run.
+
+## R367 GX acknowledgement
+
+The startup exchange requires the existing 1/1 floor performance and
+bandwidth pair. Check each core register operation and barrier. After
+the HFI response, bit 31 must be clear before GPU_SET, asserted within
+the original 100 polls and clear after acknowledgement. A CM3 fault,
+an unavailable status word or failed access rejects startup before
+reading the GX debug registers. The old diagnostic fallback value
+`0xdeadbeef` happened to contain bit 31. A host failure injection
+reproduced the false positive. No handset occurrence is established.
+
+The runtime vote checks also reject an all-ones HFI status before and
+after exchange. An uncertain pair stops voting. The existing voltage,
+Hall, temperature and heartbeat limits remain in force. The
+[startup replay](../../scripts/test_nx769j_gpu_gx.py) covers 25 cases
+including 14 failed operations. The [vote worker](../../scripts/test_nx769j_gpu_resident_vote.py)
+checks the four feature combinations. A GMU acknowledgement cannot
+measure DDR traffic. See [large BO allocation](../../docs/NX769J-GPU-BO.md#r366-and-r367-prepared-spans)
+for the independent memory path.
+
+## Effective CP rate during compositor jobs
+
+For mainline use `NX769J_GPU_CP_RATE=1`. The board builder records
+`cp_rate` and the selected tenth patch in `gpu-build.json`. With the
+option off the builder omits that patch. The earlier R272 profile uses
+`NX769J_GPU_CLOCK_AUDIT=1` and the separate `clock_audit` field. The experiment uses the existing supervised GPU vote
+worker, scripted touch windows and CP timeline. It leaves the power
+policy, counter selection, access permissions and user ABI unchanged.
+
+The NX769J Android 14 graphics driver assigns its Gen7 9.1 target the
+Gen7 9.0 register list in `adreno-gpulist.h`. The global list in
+`adreno_gen7_9_0_snapshot.h` covers CP0, its selector and the counter
+enable register without a pipe selection. Linux v6.16
+`a6xx_gpu.c` reads CP cycles before each matching always-on timestamp
+in `a7xx_submit`. Its `hw_init` selects event zero for CP0.
+This board reads the existing selector at dword 0x8d0 and control at
+0x500. Only selector zero and control one qualify.
+
+At most 16 render attempts per scripted vote window can qualify. The
+driver requires a single current ring with no outstanding predecessor.
+It leaves context resets, pending table switches, preemption, conversion
+jobs and tight ring reservations on the original path. Two extra
+four-word CP_REG_TO_MEM packets read CP0 at dwords 0x300 and 0x301
+into bytes 1536 to 2559 of the 4096-byte fence page. The existing XO
+slots at bytes 512 to 1535, CCU operations and fence ordering stay intact.
+Retirement checks the same fence, counter mode and vote epoch. The mainline prologue includes both-thread IFPC control before context
+reset. The extra reads precede the original two XO packets at words 11
+and 29 for a four-word IB. Removing those two packets reproduces the
+unmodified command stream in the host fixture. A replay,
+stale slot, intervening submission, non-advancing value or interval
+outside 0.5 to 50 ms cannot supply a rate.
+
+The worker emits one `NX769J GCLK` row per completed scripted window.
+`n` counts attempts and `armed` counts returned probes with both CP
+reads requested. The final selector and control values are hexadecimal.
+`f`, `r` and `t` group valid jobs by the acknowledged floor, render
+and interactive requests. Each triplet gives job count, summed CP
+cycles and summed 19.2 MHz XO ticks. The offline
+`nx769j_gpu_window.py` decoder checks the matching vote and clock
+records and computes `cp_effective_mhz = cycles * 19.2 / ticks`.
+An empty or unqualified sample leaves the rate unknown. This measures
+the CP interval only. It cannot establish an instantaneous PLL rate,
+clock residency outside those intervals or achieved DDR throughput.
+
+With `NX769J_GPU_TREE` set, run
+`python3 -B -m unittest scripts.test_nx769j_gpu_clock scripts.test_nx769j_gpu_window`.
+The host tests check the board register lists, packet order, slot reuse,
+ring wrap, space limits, vote transitions and missing evidence.
+
+## Timing a slow Method 21 submit
+
+The mainline `0011-method21.patch` records the longest completed
+`SubmitManifestFlex` from the current presenter in each scripted GPU
+window. It works with CP sampling on or off. At the end of the window
+the vote worker emits at most one `NX769J M21` row, only above 8,333 µs.
+The submitter uses the existing nonblocking meter after dispatch. It
+neither prints nor waits for the meter.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `us`, `dt` | Gesture, absolute call entry in boot microseconds and elapsed microseconds |
+| `lock` | Time waiting for the GPU lock after a failed try-lock |
+| `retire` | Sum of waits for in-flight retirement, including lock reacquisition |
+| `dispatch` | Timed lock span after subtracting those waits, including synchronous cache work |
+| `other` | Remaining call time outside both measured lock intervals |
+| `fail`, `drop` | Nonzero return status and window-wide dropped method samples |
+
+Durations are split in Mach ticks before conversion to whole microseconds.
+The four spans may sum to three microseconds less than `dt`. The original
+`GM` lock span still includes the retirement sleep. Compare `us` and
+`us + dt` to each `TL b` begin and end. These counters cover both producer
+and conversion calls. They cannot identify a surface, isolate GPU execution,
+or prove a frame depended on the call. A missing row can mean an incomplete
+window, no qualifying call or inconsistent timing.
+
+R358 and R359 precede this change. Their longest Method 21 calls during
+the first right swipe lasted 23,468 and 15,022 µs. The rounded `GM`
+timestamps place the calls within swaps 1047 and 1045 respectively.
+Only three contact pairs matched completely. R359 retained one malformed
+`COST` record and the full overlap audit stayed incomplete.
+
+Run `python3 -B scripts/test_nx769j_gpu_method21.py` to check sample
+selection, error handling and the output budget. With a fresh mainline
+archive and the resolved tree, also set `NX769J_MAINLINE_GPU_OUT` and
+`NX769J_GPU_TREE` and run `python3 -B scripts/test_nx769j_gpu_mainline.py`.
+
+## Method 4 release and timing
+
+The 24A446 arm64e Resident mainline build accepts four optional switches.
+All default to zero. The GPU builder records the selected Adreno740
+patches and the following fields in `gpu-build.json`.
+
+| Set to 1 | Receipt | Effect |
+| --- | --- | --- |
+| `NX769J_GPU_FREE_SPANS` | `free_spans` | Delete eligible physical span arrays after releasing the GPU lock |
+| `NX769J_GPU_FREE_TRACE` | `free_trace` | Report the longest sampled BoFree from another process in each scripted window |
+| `NX769J_GPU_FREE_PHASES` | `free_phases` | Measure three intervals in that same call. Requires both preceding switches |
+| `NX769J_GPU_SMMU_SAME_LIST` | `smmu_same_list` | Use the private ArmSmmu4K translation unit described below, independently of tracing |
+
+Either of the first two switches selects `0012-free-spans.patch`.
+With deferred spans enabled, one noncopyable stack object owns the
+descriptor and the logical and backing arrays detached by that call.
+The client withdraws this destination before a retirement sleep and
+before unlocking. The driver still checks leases and device references,
+acquires GPU writes, removes the mapping, synchronizes the TLB and
+clears page ownership under the lock. Only the final array deletes
+move out, before the existing descriptor completion and release.
+Allocation offers cannot adopt that destination. Pool grants, scanout
+leases, promoted imports, occupied outputs and quarantine retain their
+original release rules.
+
+The worker prints at most one `NX769J M4` at window close. It uses the
+same nonblocking meter and boot clock as `GM` and `M21`. A same-PID
+task mismatch or closed producer cannot qualify. There is no minimum
+duration. The first completed call wins an exact tie.
+
+| Field | Meaning |
+| --- | --- |
+| `id us dt` | Gesture ID, absolute call entry and elapsed time in microseconds |
+| `take give` | Absolute acquisition and pre-unlock timestamps in boot microseconds |
+| `lock retire post` | Initial lock wait, retirement sleep including reacquisition, and time from the pre-unlock timestamp through cleanup |
+| `bo src` | Logical bytes handed off for disposal and their source. 0 means none, 1 owned descriptor, 2 imported descriptor, 3 pool grant |
+| `meta` | Allocated bytes in the arrays actually transferred for deletion after unlock |
+| `fail drop` | Nonzero return status and dropped method samples for the window |
+
+When `retire` is nonzero the lock can be released within `take..give`.
+A positive wait shorter than a microsecond prints as 1. The time
+intersection with an M21 call bounds possible contention. It cannot
+identify the owner of every wait. `post` includes other completion
+work and scheduling. `meta` measures capacity, so it cannot reveal
+how many physical runs the BO contains.
+
+`0013-free-phases.patch` carries timings in that call's own storage.
+Join `NX769J M4P` to M4 using both `id` and `us`. The worker omits
+this row on failure, a retry, a dropped method sample, missing or
+inconsistent timings, or a release outside the measured path. The VM
+and client must identify the same writable, cacheable system BO, with
+an owned descriptor and transferred arrays. Each duration is measured
+in Mach ticks and rounded down independently to whole microseconds.
+
+| Field | Measured operation |
+| --- | --- |
+| `spans` | Logical physical runs used by the VM unmap |
+| `cache` | Full `acquireDeviceWrites` call, including any worker waits |
+| `table` | `ArmSmmu4KLiveUpdateContextBatch`, including verification, publication, TLB invalidation and synchronization |
+| `owner` | `noteOwned` clearing page ownership |
+
+The three spans exclude constructing the range array, retiring earlier
+jobs, removing client records and disposing of the detached objects.
+Each is elapsed time, so a descheduled caller can inflate the result.
+A missing row leaves the breakdown unknown.
+
+### Identical unmap lists
+
+The GPU builder checks the ArmSmmu4K gitlink and checkout at
+`caa70b01196ddc4c19f464076478aece48e1e389` and the pinned SHA-256
+values for the original source, patch and result. Only this GPU archive
+compiles `gpu-smmu/ArmSmmu4KLive.c` from its own output directory.
+The receipt includes the relative path and object digest. A null
+`smmu_same_list` selects the shared source unchanged.
+
+The VM passes its unmap ranges as both `before` and `changes`. Under
+the driver gate they stay immutable through the transaction. The kit
+checks every range for alignment, bounds, table-page overlap and
+budget. It rejects any start at or below the previous range's last
+byte. All of these checks finish before the first optimized lookup.
+
+When the arrays have the same base pointer and count, two facts apply.
+
+1. The current page address is `changes[i].iova + offset` with
+   `offset < changes[i].bytes`. Sorted, disjoint ranges make index
+   `i` the unique lookup result. Both the unmap preflight and the
+   existing-leaf check reuse this range. The actual descriptor must
+   still match. A 2 MiB block base can precede the current range and
+   retains its own lookup.
+2. After checking a changed leaf, the kit reads a 64 KiB sibling only
+   if its address is absent from `changes` and present in `before`.
+   The same immutable list cannot give those two answers. R363 and
+   R364 applied only this second optimization.
+
+Different pointers or counts retain the original searches. Both
+changes preserve every descriptor read, table publication, TLB
+operation, synchronization and failure path. With the option off
+the builder applies neither change.
+
+With `NX769J_GPU_TREE` set to the resolved tree and
+`NX769J_MAINLINE_GPU_OUT` to a fresh GPU build, run on Linux with GNU
+host compilers and LLVM object tools available.
+
+```sh
+NX769J_DRIVER_SANITIZERS=1 python3 -B -m unittest \
+  scripts.test_nx769j_gpu_same_list scripts.test_nx769j_gpu_mainline \
+  scripts.test_nx769j_gpu_method4 scripts.test_nx769j_gpu_method21
+```
+
+The host comparison matched 383 cases, including 19 layouts of an
+82 MiB BO, 136 mixed lower and upper address-space cases, eight
+range mismatches and three post-publication mutations. Another 128
+of the 383 cases test overlaps, duplicate starts, reordered disjoint
+ranges and out-of-bounds addresses at every adjacent pair of a
+32-page list and the final pair of a 20,992-page list. All 128
+refused before a descriptor read, store, publication or MMIO call.
+The suite compares table and register digests, descriptor operations,
+invalidations, synchronization and error retention.
+
+R364's `364009` M4P observed 20,992 runs in 85,983,232 bytes. Every
+run was one 4 KiB GPU page. A 48-bit host replay with that shape took
+12 warm samples per case. The table-update median was 2,006 µs with
+the R364 code, 1,485 µs with just the preflight lookup replaced,
+1,563 µs with just the existing-leaf lookup replaced and 1,036 µs
+with both replaced. The aligned fixture eliminated 41,984 searches
+and kept 147,313 descriptor reads, 20,992 writes and 41 publications.
+Starting one page later gave 2,011 µs and 1,018 µs respectively.
+
+An earlier host Method 4 replay isolated the R363 sibling search
+change. It used the actual client, VM and ownership code with software
+registers and counted cache requests. The table shows median
+microseconds over 18 warm observations per layout and build, in
+A/B/B/A process order.
+
+| Physical layout | Runs | Original table | Private table | Original owner | Private owner |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scattered 4 KiB | 20,992 | 5,413 | 1,875 | 41 | 40 |
+| Paired 8 KiB | 10,496 | 4,987 | 1,716 | 35 | 34 |
+| One 2 MiB-aligned range | 1 | 747 | 740 | 30 | 31 |
+| One range offset by 4 KiB | 1 | 1,119 | 731 | 30 | 30 |
+
+Every replay requested an acquire of 85,983,232 bytes and transferred
+1,007,616 bytes of span metadata. The cache fixture counts requested
+bytes only. These host results cannot predict Arm cache costs, hardware
+TLB latency, the handset's physical layout or a change in frame rate.
+
+## Pending fence polls and compositor gaps
+
+Set `NX769J_GPU_POLL_BACKOFF=1` for a 24A446 Resident comparison.
+The GPU builder records `poll_backoff` in `gpu-build.json`. Leave it
+unset or set it to `0` for the control. Rebuild the GPU and Sweet
+display archives together. Keep the display mode, gesture path, power
+limits, cooling and GPU addon fixed.
+
+The board uses a 20 us idle callback. Like NX789J's
+`RedwoodGPU.cpp` wait loop, the trial increases the interval only
+while a fence is pending outside the GPU lock. Method 6 keeps its
+original callback for the first 500 us and for budgets up to 1 ms.
+It requests 40 us until 1 ms, then 80 us, clipped to the next locked
+stall check or timeout. Mailbox and custom callbacks keep their own
+policy. Completion still requires the original locked fence check.
+
+With `NX769J_GPU_TREE` set to the prepared tree, run
+`python3 -B scripts/test_nx769j_gpu_poll.py`. The test executes both
+pinned method 6 loops on a deterministic clock. At a 3 ms completion,
+the pause count falls from 150 to 63. The largest additional detection
+delay across integer completion times up to 12 ms is 60 us per wait,
+0.72% of a 120 Hz period. Real timer delivery and scheduling can add
+more time. The trial's `NX769J GW` counts pauses and extended intervals
+for the compositor's completed method 6 calls inside each scripted GM
+window. These counts do not measure CPU time or hardware interrupts.
+
+Use `scripts/nx769j_gpu_window.py` with the ordered gesture IDs.
+`prebegin.peak` joins consecutive client swaps during contact and
+measures the previous enqueue to the next SwapBegin. Its signed latch
+offset shows whether the first page was already confirmed. The GPU
+worker emits at most one `NX769J GAP` per scripted window, for the
+longest observed gap above 16,667 us from successful SwapEnd return
+to the next SwapBegin. The last touch must be within 16,667 us and
+the SwapBegin sample within 100 us of entry. A missing row leaves
+`prebegin.caller` empty. The two intervals have different start points.
+
+`contact_pipeline` uses pairs with both enqueues and both confirmations
+inside one contact. It requires consecutive swap IDs, consecutive
+confirmed frames, consistent panel timing and movement between the
+confirmations. The first moving interval can include an earlier enqueue,
+so this subset can be smaller than the full FPS sample. A short gap
+ends within one panel period of the previous enqueue. The signed
+confirmation offset is negative when the next SwapBegin was already
+under way at the previous latch.
+
+The CPU delta uses XNU's current thread runtime. A changed caller or an
+inconsistent clock gives `cpu_us=-1`. Off-CPU time includes sleep and
+scheduler delay. Wait, object and submission totals count the wall time
+of completed GPU methods on the previous SwapEnd thread. They can overlap
+its CPU time. The probe pair counts busy and total nonblocking SwapWait
+queries for that thread and the previous or latest swap. Check GAP
+`drop` and GM `d` before interpreting zero activity.
+
+## Compact Method 19 seed trial
+
+The R272 control uses the nine patches in
+`patches/nativemetal/ios27/series`. The optional
+[compact seed patch](../../patches/nativemetal/ios27/experiments/0010-nx769j-compact-seeds.patch)
+applies only to a fresh copy. Set `NX769J_NATIVE_SEED_REPO` to a
+NativeMetal checkout containing the pinned commit and choose two new
+output directories.
+
+```sh
+python3 -B scripts/nx769j_gpu_seed_trial.py --repo "$NX769J_NATIVE_SEED_REPO" --out "$WORK/control"
+python3 -B scripts/nx769j_gpu_seed_trial.py --repo "$NX769J_NATIVE_SEED_REPO" --out "$WORK/trial" --compact-seeds
+export NX769J_NATIVE_SEED_BASE="$WORK/control/NativeMetal"
+export NX769J_NATIVE_SEED_TRIAL="$WORK/trial/NativeMetal"
+python3 -B -m unittest scripts.test_nx769j_gpu_seed_trial -v
+(cd "$NX769J_NATIVE_SEED_TRIAL" && cargo test --offline --locked -p native-metal-v2-ffi -p backend-xnu-adreno --lib)
+```
+
+Each source package has an adjacent `sources.json` with the revision,
+patch digests, output hashes and archive hash. The compiler checks need
+host Clang, the GNU Objective-C runtime and a Rust 2024 toolchain.
+
+An eligible backboardd batch omits ordinary IOSurface seed collection
+because the compact 16-byte range has no CPU tag field. The runtime
+checks the A750, current ABI, capability bits, owner, address-space
+generation and live leases. Unknown modes, scanout batches, unverified
+roots and managed or transitioning NoCopy roots retain the full path.
+The query releases both Rust locks before the Objective-C root check.
+Both commit paths keep normal validation, cache actions, resource pins,
+fence completion and sweep scheduling.
+
+The host fixture compares seed calls and visits with synthetic roots.
+Use the [normal arm64e build](../../docs/NATIVEMETAL-IOS27.md#host-build)
+for a complete trial. Device timing, invalid submissions, surface
+lifetimes, thermal limits and matched GPU votes still need separate
+verification.
+
+## Auditing a missing touch prefix
+
+`nx769j_gpu_window.py --audit-touch` takes the same two captures and
+ordered IDs as `--compare`. It reports strict matches separately from
+complete movement payloads missing the line prefix. A fragment must
+have its own ID, coordinates and timestamp, fall between adjacent
+raw events and match one missing point in the other trajectory.
+Both end acknowledgements must agree on the number of samples.
+This mode leaves the captures and independent timing results unchanged.
+The default comparison still rejects different trajectories.
+
+## Prepared system buffers
+
+Set `NX769J_GPU_PREPARED_RUNS=1` for an optional 24A446 Resident IO
+build. The GPU builder records `prepared_runs` in `gpu-build.json`.
+Omit the variable or set it to `0` to keep the per-page walk. Use a
+fresh output directory for each build.
+
+Only a system buffer adopted from a successful cache clean can use the
+physical run length returned by its still-wired descriptor. The entire
+run must fit the buffer and the GPU address width. Imports, kernel
+allocations and write-combined buffers keep their existing walks.
+No cache operation or page ownership check is skipped.
+
+With `NX769J_GPU_TREE` set to the resolved UniXNU tree, run
+`python3 -B scripts/test_nx769j_gpu_prepared_runs.py`. The test stages
+both variants from the pinned driver and checks the returned spans,
+descriptor query counts, error paths and release. Measure allocation
+latency and frame pacing separately on the device.
+
+R323 delivered 55.862 confirmed frames per second on the four Home
+swipes. The R322 run measured 61.017. Sparse GMU messages cannot establish
+identical clock residency for those contacts. Keep the option disabled
+until a comparable device run demonstrates a benefit.
+
+## Cache maintenance across physical runs
+
+Set `NX769J_GPU_CACHE_RANGES=1` on 24A446 Resident IO to use
+[bounded aperture lookups](../../patches/drivers/Adreno740/nx769j-zzz-ios27-cache-ranges.patch).
+The GPU builder records `cache_ranges` in `gpu-build.json`. It defaults
+to false and is independent of `NX769J_GPU_PREPARED_RUNS`.
+
+For a multi-page run, `NativeAdrenoMaintainSpans` limits the request to
+the current physical span, logical request, DRAM extent and remaining
+part of the 64-page batch. XNU's `phystokv_range` may shorten it further.
+The normal aperture fallback covers one page. Single pages keep
+`phystokv`. Invalid lengths and unusable aliases fail the operation.
+The selected clean, clean-and-invalidate or invalidate loop still visits
+every cache line in order. Each batch keeps the issuing CPU pinned through
+both barriers. The submit and retirement paths retain all mapping holds,
+cache checks and fence handling.
+
+With `NX769J_GPU_TREE` set to the prepared 24A446 tree, run
+`python3 -B scripts/test_nx769j_gpu_cache_ranges.py`. It stages both
+variants and exercises the target XNU translation functions with synthetic
+aperture entries. A contiguous 5425-page example in one entry needs 85
+lookups. The 129-page fragmented and single-page fallback cases still
+need 129 each. These are host lookup counts. Compare device cache time,
+producer issue and retirement, confirmed frame intervals and GPU vote
+distribution under matched workloads before attributing a speedup.
+
+## Resident display votes
+
+The R318 24A446 image uses `--gpu-display-vote` with the R272 addon,
+managed fan, PMIC observer and capped SMP profile. The default command
+keeps the option off. The power owner starts the GPU worker after
+attachment. Quiesce requests the floor before stopping the drivers.
+
+| Request | GPU table level | Bandwidth index |
+| --- | ---: | ---: |
+| Startup or idle, 231 MHz | 1 | 1 |
+| Recent producer, 578 MHz | 6 | 3 |
+| Interactive, 834 MHz | 11 | 6 |
+
+The GMU receives HFI message 30. The worker leaves AP DRV2 requests
+alone. It checks the startup table, electrical and cooling state, and
+observer heartbeat. A stale signal removes permission to increase the
+request. At 55 C the policy caps at render, and at 60 C it requests
+the floor. Thermal hysteresis applies when cooling. An indeterminate
+HFI result stops requests and can leave the last state unresolved.
+Check each logged request against its acknowledgement. The first
+24 changes and every 32nd change are reported, along with failures
+and stops. These events do not measure physical frequency or FPS.
+
+With automatic cooling enabled, the 24A446 worker uses the three-state
+observer reader. A concurrent publication allows one new sample after
+10 microseconds. The worker discards an invalid sample and any second
+collision. Heartbeat, temperature, voltage and fan checks still apply.
+
+During each touch request the worker counts the acknowledged floor,
+render and interactive levels. `NX769J GV` emits these counts in that
+order after the request ends. `retry` counts collisions, `invalid`
+counts rejected observer states, `beat` counts heartbeat holds and
+`supply` counts missing electrical or fan clearance. `defer` counts
+polls where the requested level differed from the acknowledged level.
+The totals count samples, so different poll intervals can skew their
+fractions. The desktop pacing decoder associates a summary only when
+both its gesture ID and start time match a complete contact.
+
+### Continuing a vote during a moving animation
+
+R337 (`r337-wfi`, 24A446, kernel SHA-256
+`c6e90e7b073c3220f29b70a0a8eb7443e28b2b9843c235dc9e1e3f11b5f29068`)
+provides the baseline. Its four Home drags 337008 through 337011
+stayed at the render pair 6/3 for all 264 polls. The 61 valid CP
+samples totaled 165129663 cycles over 5485277 XO ticks, or 578.000 MHz.
+The recent SID7 observations were 3637 mV. The interactive pair 11/6
+requires more than 3650 mV. These drags show the voltage cap working.
+The home gesture 337006 had three attempts and no armed counter.
+
+The up gesture 337004 supplied 16 valid CP samples at 834.001 MHz.
+Its last motion was at 213206247 us. At 213394616 us, vote 22 changed
+from 11/6 to 6/3 at 3687 mV and 46.7 C. The compositor was still busy.
+Match each `TL b` enqueue time to `TL l` by `swap`. Within each range,
+take consecutive snapshots whose job counts advance by one. Divide
+the CP tick delta by 19.2 and measure the later swap's end minus begin.
+
+| Swaps in 337004 | Matched latches | Adjacent pairs | Median CP duration | Median swap duration |
+| --- | ---: | ---: | ---: | ---: |
+| 97–108, before the downshift | 12 | 11 | 2931.9 us | 6073 us |
+| 109–143, through 650 ms after motion | 35 | 34 | 4154.5 us | 7987 us |
+
+These are two phases of one animation. Their contents can differ.
+The CP samples cover the original touch window only. Achieved memory
+bandwidth and an FPS benefit from the new policy remain unverified.
+
+The NX789J reference at `2399474` uses staged touch requests in
+`hakios_dada_cpu.c` and limits ordinary downshifts in
+`dada_gpu_smooth_target_speed`. NX769J uses its existing A750 table
+and the 650 ms animation bound in `Nx769jDisplayVote.h`. The Resident
+worker can continue an acknowledged 11/6 pair beyond the original
+180 ms while two successive compositor retirement observations show
+progress. Both the age and the interval between new observations must
+be below 32 ms. The added CP time must be 1 to 32 ms. Reading an
+unchanged snapshot keeps the original deadline.
+
+Missing or invalid progress ends the extension. The worker cannot
+start a new interactive vote in the tail. Every poll still requires
+valid voltage, cooling, temperature and observer progress. A cap,
+shutdown or failed exchange retains its original priority. The
+650 ms limit runs from the last movement, including the first 180 ms.
+The existing 250 ms render deadline still starts at retirement.
+
+Rebuild the Resident GPU archive with the same supervised vote settings.
+Run `python3 -B scripts/test_nx769j_gpu_resident_vote.py` for worker,
+cutoff, shutdown and recorded-snapshot cases. On device, compare the
+same gesture at matched voltage, temperature and cooling. Keep the
+original `GV` and `GCLK` windows separate. A scripted extension emits
+one `NX769J GTAIL` row with gesture ID, start time in microseconds,
+elapsed milliseconds, polls retaining 11/6 and the last acknowledged
+level at exit. An exit level of zero indicates an unresolved exchange.
+Compare confirmation intervals, missing frames and CP durations through
+650 ms after motion. Verify the return to the floor and the final drain.
+
+### R338 gesture and cooling measurements
+
+The R338 `r338-grow` kernel is `ae7eff5fadf4`. The closed 24A446
+capture has SHA-256
+`3887c6b907014c91881c66cac7f5f48da5e2589de5b649dc2965f15efbaad7bb`.
+Run the independent phase decoder once per capture. Use a complete
+chronological list of gesture IDs. The gesture plan supplies action
+names only. The clock comes from the handset.
+
+```sh
+python3 -B scripts/nx769j_gpu_phases.py "$RUN/handset-cdc/cdc.raw" \
+  --gestures "$RUN/handset-cdc/gestures.jsonl" \
+  --ids 338002 338004 338006 338008 338009 338010 338011
+python3 -B -m unittest scripts.test_nx769j_gpu_phases
+```
+
+The paired panel check recorded 30 beats in 251028 and 251029 us at
+the published 120 Hz mode. The CP reference was 19.2 MHz with state 5.
+`moving_fps` uses adjacent confirmed panel frames that contain movement.
+Within a phase, the decoder also computes a separate rate using only
+matched swaps and confirmations entirely inside its time range. The
+two populations can differ. A first latch does not prove that the
+corresponding pixels changed.
+
+| ID and action | GV polls 1/6/11 | Valid jobs by CP rate | First matched latch after down (ms) | Moving FPS | GTAIL ms / polls / exit |
+| --- | --- | --- | ---: | ---: | --- |
+| 338002 close | 0/0/48 | 9 at 834 MHz | 353.490 after lift | Unavailable | 472 / 54 / 6 |
+| 338004 up | 0/0/73 | 16 at 834 MHz | 223.758 | 115.556 | 243 / 28 / 1 |
+| 338006 home | 0/0/43 | 1 at 834 MHz | 274.027 after lift | Unavailable | None |
+| 338008 left | 12/0/54 | 15 at 834 MHz | 47.568 | 52.308 | None |
+| 338009 right | 20/0/47 | 14 at 834 MHz | 48.365 | 61.277 | None |
+| 338010 left | 39/27/0 | 2 at 231 and 14 at 578 MHz | 42.691 | 55.000 | None |
+| 338011 right | 0/0/66 | 15 at 834 MHz | 44.650 | 62.500 | 246 / 28 / 6 |
+
+The CP rates here are rounded job measurements. The acknowledged
+GPU and bandwidth pairs remain 1/1, 6/3 and 11/6. The first 16
+attempts can miss later transitions. There is no measured DDR rate.
+The tail rows count continuing high votes beyond the touch window.
+Their durations end at a policy check, which can follow the 650 ms
+threshold by a polling interval. The up gesture had 25 confirmations
+fully inside the continued vote, with a median 2895 us CP delta
+from 26 consecutive single-job samples. Its exit at level 1 does
+not identify the disqualifying condition.
+
+#### First frame and sustained movement
+
+On 338004 the first swap began 61.985 ms after down, occupied
+151.077 ms, reached the enqueue point in another 0.004 ms and took
+10.692 ms from enqueue to confirmation. The 115.556 FPS value covers
+26 movement intervals after that initial wait. On 338006 the same
+four measurements were 67.337, 199.393, 0.004 and 7.293 ms. Both
+windows were entirely at the interactive ACK. The longest compositor
+method in those windows was method 2, buffer allocation, at 47.496
+and 48.219 ms. The reported completion offsets place each allocation
+inside the first swap. The aggregates cannot assign either call to
+that swap's thread or account for the full delay.
+
+The four Home drags in `logs/matched-contacts.json` cover 88 moving
+intervals and 182 beats, giving 58.022 FPS. Compare the following
+two independent clocks. The first gap runs from a client enqueue to
+the next swap begin. The second starts at the previous confirmation.
+
+| ID | Largest gap before begin (ms) | After prior latch (ms) | Median swap duration (ms) | Median one-job CP delta (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 338008 | 69.543 | 59.864 | 9.803 | 2.847 |
+| 338009 | 39.758 | 26.923 | 8.641 | 3.372 |
+| 338010 | 30.452 | 22.121 | 10.102 | 4.381 |
+| 338011 | 40.170 | 31.369 | 8.716 | 3.360 |
+
+Each matched GAP record had zero completed GPU methods on the tracked
+caller and no same-thread CPU time. A different client can still have
+work in flight. In `logs/frame-cost.json`, the cumulative surface writer
+drain time divided by the change in reported sequence was 6.977, 5.905,
+8.292 and 5.268 ms for the first and last in-contact snapshots of the
+four drags. The corresponding value on 338004 was 0.002 ms. The
+snapshots bracketing the largest 338009 and 338011 gaps each added
+only 5 us to the writer counter. No sampled contact delta reported
+a writer timeout or a cold compile. These sparse counters overlap
+other work and cannot label individual frames. The capture contains
+no identified foreground application benchmark.
+
+#### Supply and fan timing
+
+The four Home windows had no invalid observer, stale heartbeat or
+deferred polls. Their 71 floor polls matched 71 missing supply
+clearances. Of those, 47 polls explicitly reported waiting for the fan.
+The driver records no per-poll timestamps. The following conditional
+bounds assume each interval includes at least the requested 8 ms sleep.
+For k of n polls and a truncated GV duration of m ms, the lower bound
+is 8k and the exclusive upper bound is m + 1 − 8(n − k). These are
+bounds on sampled decisions. Actual GPU residency is unknown.
+
+| ID | GV ms / polls | Supply polls | Fan wait polls | Modeled supply ms | Modeled fan wait ms |
+| --- | ---: | ---: | ---: | --- | --- |
+| 338008 | 573 / 66 | 12 | 12 | [96, 142) | [96, 142) |
+| 338009 | 586 / 67 | 20 | 20 | [160, 211) | [160, 211) |
+| 338010 | 576 / 66 | 39 | 15 | [312, 361) | [120, 169) |
+| 338011 | 582 / 66 | 0 | 0 | 0 | 0 |
+
+All blocked polls on 338008 or 338009 could fit after lift. On 338010
+the same model leaves at least 128.468 ms of supply restriction during
+contact. The 24 other supply polls span a modeled [192, 241) ms.
+The reasons for those individual polls remain unresolved.
+
+The last observed cool stop was at 102.285291 s. Periodic SID7 at
+231.867236 s was 3687 mV. Touch-triggered samples at 234.587922
+and 236.090384 s recorded 3637 mV at 45.9 and 45.5 C. That voltage
+limits a cleared request to render. Another periodic sample at
+237.041046 s was 3687 mV. At 237.210409 s the fan controller
+reported level 3 using the earlier 3637 mV observation. At
+237.210448 s it reported 10540 RPM over 500010 us.
+
+The second demand log preceded the Hall result by 1120.064 ms.
+`Nx769jFanDrive.h` requires a 100 ms supply wait, 500 ms of PWM settling
+and a 500 ms Hall measurement. During startup `Nx769jFanAuto.inc`
+sets `qualifying`, which excludes those polls from `fan_wait` in
+`Nx769jKeys.cpp`. This fits the 338010 timing. Other supply checks can
+produce the same result. Keep the voltage, temperature, freshness,
+qualification and fault gates. The evidence supports measuring
+qualification separately and splitting preparation from locked buffer
+allocation before changing either policy. Even with 66 interactive
+polls on 338011, a 40 ms pre-begin gap remained.
+
+### Touch cooling
+
+The R324 desktop sample had 113 floor and 152 interactive polls. Each
+floor poll lacked supply clearance. The original log cannot attribute
+every failure to a particular check. In the touch cooling build, `fan`
+counts the subset seen with a valid voltage, an idle fan, a temperature
+from 45 C to below 55 C and a live interactive request.
+
+Select `NX769J_FAN_TOUCH=1` in both the GPU and keys builds alongside
+automatic cooling. Two distinct, consecutive hot heartbeats can ask
+the key thread for a fresh SID7 and SCPQ pair. The request expires
+after 150 ms. Allow at most two extra reads in 5.5 seconds and require
+at least 250 ms since the previous power sample. The normal reporting
+loop keeps its original schedule. Only the existing serialized fan
+controller can start the fan. It still needs two qualified samples,
+a 20-second delay after a stop and a working Hall signal. A touch
+request grants no GPU or fan permission on its own.
+
+#### Completing the second power sample
+
+The physical R346 restart predates this change. On 346108 the vote
+worker observed 34 floor and 32 touch polls. All 34 floor polls lacked
+clearance and reported a fan wait. On 346109 the counts were 41 floor
+and 26 touch, with 13 fan waits. The `supply` counter includes any
+supervised poll without clearance. It cannot identify low voltage by
+itself.
+
+The normal samples at 231.805 and 236.998 s bracketed a 3936 mV
+supplemental read at 235.493 s. These gaps were below 6.5 s. The first
+touch window ended at 235.674 s, leaving 181 ms for a second read that
+required at least 250 ms. The first qualified Hall result after the
+swipes began was 10671 RPM at 238.120 s. The 28 remaining floor polls
+on 346109 overlap the expected startup and Hall measurement interval.
+The log cannot assign a cause to each of those polls.
+
+An active touch can begin a pair. During an animation the GPU worker
+can request completion only while the last compositor retirement is
+less than 250 ms old and the last movement is less than 650 ms old.
+The [key sampler](../keys/README.md) rechecks demand and supply. No
+boost is allowed during startup qualification, including a temperature
+dip below 45 C with zero published RPM. The original 180 ms touch
+request, animation vote rules, GMU bandwidth table and voltage limits
+are unchanged.
+
+Rebuild keys and GPU together. Run the worker and controller checks
+with `python3 -B scripts/test_nx769j_gpu_resident_vote.py` and
+`python3 -B scripts/test_nx769j_gpu_cooling.py`. These host cases
+establish the admission rules. A runtime comparison requires the same
+gestures, the actual Hall window, supply clearance and confirmed
+display intervals.
+
+#### Ending render demand on handoff close
+
+After R350b, the resident voter distinguishes a temporarily busy
+producer snapshot from a terminal display handoff. A confirmed close
+clears the cached render timestamp on the next policy poll. The voter
+also checks for closure before committing a pending transition. This
+ends the 250 ms render hold and prevents a stale animation from
+extending the touch vote or requesting a second hot sample. A current
+touch still qualifies under the original 180 ms, supply, temperature
+and Hall rules. No operation cancels an already submitted HFI exchange.
+
+The presenter and the voter share the private
+`nx769j_producer_closed` query. Use the paired archives. The host
+voter test covers closure during contact, after lift, on a late
+snapshot and during transition acquisition. The R350b hardware record
+predates this change.
+
+#### Identifying the submitting task
+
+The 24A446 Resident DIRECT build selects the presenter task patch with
+`NX769J_GOP_CLIENT_CLOSE=1`. It follows the optional BO prefix patch
+and works with that patch disabled. Check `presenter_task` in
+`gpu-build.json`. The other profiles keep their original behavior.
+
+After consuming and clearing the pending owner PID, the submitting
+thread checks the boot-time compositor task and the open handoff. A
+job carries one Boolean in existing padding. Retirement checks that
+Boolean, the original PID and the terminal state. It never looks up the
+retiring thread's task. Conversion, replay, suppressed and dropped jobs
+cannot update the producer clock. The CP receipt path remains separate
+so a closing display can still prove conversion retirement.
+
+The BO, method and swap counters also check the caller's task. A reused
+PID cannot count as the compositor. The isolated arm64e job layout has
+size 0x2a18, with the Boolean at 0x21c9 and `vm_next` still at 0x21d0.
+Rebuild the GPU archive and use the matching resident presenter. Check
+the actual pinned sources and the host counter fixture from the board
+checkout.
+
+```sh
+NX769J_GPU_TREE="$tree" python3 -B scripts/test_nx769j_gpu_presenter_task.py -v
+python3 -B scripts/test_nx769j_gpu_methods.py -v
+```
+
 With `nx769j-gpu-diag=1`, job counters read process names through a 64-byte
 buffer. Exact names remain separate, poster-family processes aggregate as
 `Poster`, and non-empty unmatched processes aggregate as `unknown`. Empty

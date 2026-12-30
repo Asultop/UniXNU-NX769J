@@ -1,0 +1,557 @@
+{
+  "schema": 1,
+  "device": "NX769J",
+  "os": "ios-27.0.1-24A446",
+  "arch": "arm64e",
+  "xnu": "12377.121.6",
+  "stages": [
+    "probe",
+    "power",
+    "controller",
+    "firmware",
+    "protocol",
+    "service",
+    "ready"
+  ],
+  "modules": [
+    {
+      "name": "platform",
+      "depends": [],
+      "components": [
+        "ArmDTPlatform",
+        "ArmCpu"
+      ],
+      "sources": [
+        "package/cpu/SmpReport.cpp"
+      ],
+      "area": "core",
+      "legacy_builder": "scripts/build-nx769j-probes.py",
+      "legacy_archives": [
+        "build/armdt-platform/libArmDTPlatform.a",
+        "build/armcpu/libArmCpu.a"
+      ],
+      "native_binding": "implemented",
+      "required_for_daily_use": true,
+      "applicable_stages": [
+        "probe",
+        "service",
+        "ready"
+      ],
+      "native_adapter": {
+        "source": "package/drivers/Nx769jPlatformAdapter.c",
+        "export": "nx769j_driver_ops_platform"
+      },
+      "externalized": true,
+      "pack_symbol": "nx769j_pack_data_slot",
+      "pack_slot": {
+        "text_offset": 0,
+        "text_bytes": 4096,
+        "data_offset": 512,
+        "data_bytes": 512
+      },
+      "migration": "foundation",
+      "deferred": false
+    },
+    {
+      "name": "memory",
+      "depends": [
+        "platform",
+        "display"
+      ],
+      "components": [],
+      "sources": [
+        "firmware/xnup/Nx769jMemoryPlan.h",
+        "firmware/xnup/Nx769jBootArgs.h",
+        "package/drivers/Nx769jMemoryContract.h",
+        "package/drivers/Nx769jMemoryAdapter.cpp"
+      ],
+      "area": "core",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "implemented",
+      "required_for_daily_use": true,
+      "migration": "priority_migration",
+      "deferred": false,
+      "reference_evidence": {
+        "status": "resident-window",
+        "result": "Resident mode reconciles the allocated contiguous window with boot_args. Full DRAM and outside ranges still require qualification."
+      },
+      "applicable_stages": ["probe", "controller", "protocol", "service", "ready"],
+      "native_adapter": {
+        "source": "package/drivers/Nx769jMemoryAdapter.cpp",
+        "export": "nx769j_driver_ops_memory"
+      },
+      "externalized": true,
+      "pack_symbol": "nx769j_pack_data_slot",
+      "pack_slot": {
+        "text_offset": 16384,
+        "text_bytes": 4096,
+        "data_offset": 2560,
+        "data_bytes": 4096
+      }
+    },
+    {
+      "name": "usb",
+      "depends": [
+        "platform"
+      ],
+      "components": [
+        "QcomDwc3"
+      ],
+      "sources": [
+        "package/usb/Nx769jCdc.c",
+        "package/usb/Dwc3.c",
+        "package/usb/Nx769jEarlyConsole.h",
+        "package/usb/Nx769jObserverUsb.h",
+        "package/usb/Nx769jObserverClient.inc",
+        "package/drivers/Nx769jResidentThermal.cpp",
+        "package/cpu/Tsens.h",
+        "firmware/early-cdc/Observer.c"
+      ],
+      "area": "console",
+      "legacy_builder": "scripts/build-nx769j-cdc.py",
+      "legacy_archives": [
+        "build/nx769j-cdc/libNX769JCdc.a"
+      ],
+      "native_binding": "implemented",
+      "required_for_daily_use": true,
+      "migration": "priority_migration",
+      "deferred": false,
+      "applicable_stages": [
+        "probe",
+        "controller",
+        "protocol",
+        "service",
+        "ready"
+      ],
+      "native_adapter": {
+        "source": "package/drivers/Nx769jUsbAdapter.c",
+        "export": "nx769j_driver_ops_usb"
+      },
+      "externalized": true,
+      "pack_symbol": "nx769j_pack_data_slot",
+      "pack_slot": {
+        "text_offset": 4096,
+        "text_bytes": 4096,
+        "data_offset": 1024,
+        "data_bytes": 512
+      },
+      "scope": "Observer-backed CDC service; observer keeps controller/DMA/EDL ownership. No host transfer acceptance is implied.",
+      "reference_evidence": {
+        "status": "legacy_device_verified",
+        "record": "D:/Unixnu-build/out/r112-native/r93b-reboot/record.json",
+        "image_sha256": "2c907cca7f3280ea22015241096ca90567e7557393f2dd037bd9a9ee6f419bff",
+        "scope": "R93b observer CDC transport only. New native bindings and USB telemetry are host-only."
+      }
+    },
+    {
+      "name": "power",
+      "depends": [
+        "platform",
+        "memory",
+        "gpu"
+      ],
+      "components": [],
+      "sources": [
+        "package/cpu/ObserverEpss.cpp",
+        "package/keys/Nx769jKeys.cpp",
+        "package/drivers/Nx769jPowerContract.h",
+        "package/drivers/Nx769jPowerAdapter.cpp"
+      ],
+      "area": "power",
+      "legacy_builder": "scripts/build-nx769j-keys.py",
+      "legacy_archives": [
+        "build/nx769j-keys/libNX769JKeys.a"
+      ],
+      "native_binding": "implemented",
+      "runtime_bound": false,
+      "required_for_daily_use": true,
+      "migration": "priority_migration",
+      "deferred": false,
+      "reference_evidence": {
+        "status": "fresh-rail-backend-required",
+        "result": "Host contract requires rail requested/readback equality, XNU owner and non-fabricated charge state; physical PMIC/charger ownership remains open"
+      },
+      "applicable_stages": ["probe", "power", "protocol", "service", "ready"],
+      "native_adapter": {
+        "source": "package/drivers/Nx769jPowerAdapter.cpp",
+        "export": "nx769j_driver_ops_power"
+      }
+    },
+    {
+      "name": "storage",
+      "depends": [
+        "platform",
+        "memory"
+      ],
+      "components": [
+        "ShengUfs",
+        "VerifiedRoot"
+      ],
+      "sources": [
+        "package/storage/Nx769jLoaderUfs.h",
+        "package/storage/Nx769jResidentDirect.inc",
+        "package/storage/Nx769jResidentUfs.h",
+        "package/storage/Nx769jOwnerDisk.h",
+        "package/storage/Nx769jResidentRoot.cpp",
+        "package/storage/Nx769jResidentSeed.inc",
+        "package/drivers/Nx769jResidentDisk.inc",
+        "package/drivers/Nx769jResident.h",
+        "firmware/xnup/Nx769jResidentService.h",
+        "package/storage/Nx769jUfsAdapter.h",
+        "package/storage/Nx769jUfsAdapter.cpp"
+      ],
+      "area": "storage",
+      "legacy_builder": "scripts/build-nx769j-sheng-ufs.py",
+      "legacy_archives": [
+        "build/sheng-ufs/libShengUfs.a"
+      ],
+      "native_binding": "implemented",
+      "required_for_daily_use": true,
+      "migration": "priority_migration",
+      "deferred": false,
+      "reference_evidence": {
+        "status": "resident-block-io",
+        "result": "XNU owns the UFS controller and authenticates both root disks. Optional OwnerData uses a separate bounded block device. The resident APFS mount remains read-only."
+      },
+      "applicable_stages": ["probe", "controller", "protocol", "service", "ready"],
+      "native_adapter": {
+        "source": "package/storage/Nx769jUfsAdapter.cpp",
+        "export": "nx769j_driver_ops_storage"
+      },
+      "externalized": true,
+      "pack_symbol": "nx769j_pack_data_slot",
+      "pack_slot": {
+        "text_offset": 20480,
+        "text_bytes": 4096,
+        "data_offset": 6656,
+        "data_bytes": 6144
+      }
+    },
+    {
+      "name": "display",
+      "depends": [
+        "platform",
+        "usb",
+        "touch"
+      ],
+      "components": [
+        "GopFramebuffer"
+      ],
+      "sources": [
+        "package/display/Nx769jResidentPresenter.cpp",
+        "package/display/Nx769jPanelRefresh.cpp",
+        "package/display/Nx769jDpuSmmu.cpp",
+        "package/display/dpu/DpuQualifyProbe.cpp",
+        "package/drivers/Nx769jDisplayAdapter.cpp"
+      ],
+      "area": "display",
+      "legacy_builder": "scripts/build-gop-legacy-display-27.py",
+      "legacy_archives": [
+        "build/native-legacy-display/libNativeLegacyDisplay.late.a"
+      ],
+      "native_binding": "implemented",
+      "required_for_daily_use": true,
+      "migration": "priority_migration",
+      "deferred": false,
+      "reference_evidence": {
+        "status": "device_evidence_exists_but_native_service_is_new",
+        "reference": "docs/NATIVEMETAL-IOS27-HARDWARE.md",
+        "result": "CRC-checked GOP captures and DPU register qualification exist in legacy/fileset captures; native display ownership and visible UI response remain unverified"
+      },
+      "applicable_stages": ["probe", "controller", "protocol", "service", "ready"],
+      "native_adapter": {
+        "source": "package/drivers/Nx769jDisplayAdapter.cpp",
+        "export": "nx769j_driver_ops_display"
+      },
+      "externalized": true,
+      "pack_symbol": "nx769j_pack_data_slot",
+      "pack_slot": {
+        "text_offset": 12288,
+        "text_bytes": 4096,
+        "data_offset": 2048,
+        "data_bytes": 512
+      }
+    },
+    {
+      "name": "touch",
+      "depends": [
+        "platform",
+        "usb"
+      ],
+      "components": [],
+      "sources": [
+        "package/touch/GoodixTouch.cpp",
+        "package/drivers/Nx769jResidentIo.c",
+        "package/touch/GoodixBus.cpp",
+        "package/touch/GoodixBus.h",
+        "package/touch/GoodixContacts.h",
+        "package/touch/GoodixDigitizer.h",
+        "package/drivers/Nx769jTouchAdapter.cpp"
+      ],
+      "area": "input",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "implemented",
+      "required_for_daily_use": true,
+      "migration": "priority_migration",
+      "deferred": false,
+      "reference_evidence": {
+        "status": "device_evidence_exists_but_native_service_is_new",
+        "reference": "docs/NATIVEMETAL-IOS27-HARDWARE.md",
+        "result": "GT9916R identified, HID registered and active in a legacy/fileset capture; physical contact acceptance remains unverified"
+      },
+      "applicable_stages": ["probe", "controller", "protocol", "service", "ready"],
+      "native_adapter": {
+        "source": "package/drivers/Nx769jTouchAdapter.cpp",
+        "export": "nx769j_driver_ops_touch"
+      },
+      "externalized": true,
+      "pack_symbol": "nx769j_pack_data_slot",
+      "pack_slot": {
+        "text_offset": 8192,
+        "text_bytes": 4096,
+        "data_offset": 1536,
+        "data_bytes": 512
+      }
+    },
+    {
+      "name": "gpu",
+      "depends": [
+        "display",
+        "memory",
+        "storage"
+      ],
+      "components": [],
+      "sources": [
+        "package/gpu/GpuPower.cpp",
+        "package/gpu/GpuCommand.cpp",
+        "package/gpu/GpuPublish.cpp",
+        "package/gpu/Nx769jGpuAdapter.h",
+        "package/drivers/Nx769jGpuAdapter.cpp"
+      ],
+      "area": "gpu",
+      "legacy_builder": "scripts/build-nx769j-gpu.py",
+      "legacy_archives": [
+        "build/nx769j-gpu/libNX769JGpu.a"
+      ],
+      "native_binding": "implemented",
+      "required_for_daily_use": true,
+      "migration": "priority_migration",
+      "deferred": false,
+      "reference_evidence": {
+        "status": "source-linked-adreno750",
+        "result": "Resident mode selects synchronous GPUCC, SMMU, GMU, CP and publication callbacks. Hardware acceptance remains open."
+      },
+      "applicable_stages": ["probe", "power", "controller", "firmware", "protocol", "service", "ready"],
+      "native_adapter": {
+        "source": "package/drivers/Nx769jGpuAdapter.cpp",
+        "export": "nx769j_driver_ops_gpu"
+      },
+      "externalized": true,
+      "pack_symbol": "nx769j_pack_data_slot",
+      "pack_slot": {
+        "text_offset": 24576,
+        "text_bytes": 4096,
+        "data_offset": 12800,
+        "data_bytes": 1024
+      }
+    },
+    {
+      "name": "adsp",
+      "depends": [
+        "storage",
+        "power",
+        "memory"
+      ],
+      "components": [],
+      "sources": [],
+      "area": "dsp",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [
+        "package/battery/adsp/Survey.cpp",
+        "package/battery/transport/PilService.cpp"
+      ],
+      "reference_builder": null,
+      "reference_archives": [
+        "build/nx769j-battery/libNX769JBattery.a"
+      ]
+    },
+    {
+      "name": "battery",
+      "depends": [
+        "adsp",
+        "power"
+      ],
+      "components": [],
+      "sources": [],
+      "area": "power",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [
+        "package/battery/Nx769jBattery.cpp"
+      ],
+      "reference_builder": "scripts/build-nx769j-battery.py",
+      "reference_archives": [
+        "build/nx769j-battery/libNX769JBattery.a"
+      ]
+    },
+    {
+      "name": "wifi",
+      "depends": [
+        "storage",
+        "power",
+        "memory"
+      ],
+      "components": [
+        "Ath12kWifi"
+      ],
+      "sources": [],
+      "area": "network",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [
+        "package/WifiWorker.cpp",
+        "package/WifiPlatform.cpp",
+        "package/WifiNet.cpp"
+      ],
+      "reference_builder": "scripts/build-nx769j-wifi.py",
+      "reference_archives": []
+    },
+    {
+      "name": "bluetooth",
+      "depends": [
+        "power",
+        "memory"
+      ],
+      "components": [
+        "QcaBluetooth"
+      ],
+      "sources": [],
+      "area": "network",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [
+        "package/BluetoothRuntime.cpp",
+        "package/BluetoothFirmware.c"
+      ],
+      "reference_builder": null,
+      "reference_archives": []
+    },
+    {
+      "name": "baseband",
+      "depends": [
+        "storage",
+        "power",
+        "memory"
+      ],
+      "components": [],
+      "sources": [],
+      "area": "network",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [
+        "package/baseband/Nx769jBaseband.c",
+        "package/baseband/Nx769jMpssLink.c",
+        "package/storage/Nx769jMpssWorker.cpp"
+      ],
+      "reference_builder": "scripts/build-nx769j-baseband.py",
+      "reference_archives": []
+    },
+    {
+      "name": "audio",
+      "depends": [
+        "adsp",
+        "power"
+      ],
+      "components": [],
+      "sources": [],
+      "area": "audio",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [
+        "package/audio/PadAudioReach.c",
+        "package/audio/Nx769jAw88261.c"
+      ],
+      "reference_builder": null,
+      "reference_archives": []
+    },
+    {
+      "name": "sensors",
+      "depends": [
+        "adsp",
+        "power"
+      ],
+      "components": [],
+      "sources": [],
+      "area": "sensors",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [],
+      "reference_builder": null,
+      "reference_archives": []
+    },
+    {
+      "name": "camera",
+      "depends": [
+        "storage",
+        "power",
+        "memory",
+        "gpu"
+      ],
+      "components": [],
+      "sources": [],
+      "area": "camera",
+      "legacy_builder": null,
+      "legacy_archives": [],
+      "native_binding": "pending",
+      "required_for_daily_use": true,
+      "migration": "fresh_implementation",
+      "deferred": true,
+      "reference_sources": [
+        "package/camera/PadCamera.cpp"
+      ],
+      "reference_builder": null,
+      "reference_archives": []
+    }
+  ],
+  "migration_order": [
+    "usb",
+    "touch",
+    "display",
+    "memory",
+    "storage",
+    "gpu",
+    "power"
+  ],
+  "deferred_policy": "Implement remaining modules from scratch after the ordered migration; existing sources are reference-only."
+}

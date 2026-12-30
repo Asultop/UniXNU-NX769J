@@ -12,7 +12,7 @@ FIRMWARE = ROOT / 'firmware/early-cdc'
 USB = ROOT / 'package/usb'
 
 
-def build(out, llvm=None):
+def build(out, llvm=None, *, fan_auto=False):
     def tool(name):
         return str(llvm / name) if llvm else name
 
@@ -26,6 +26,7 @@ def build(out, llvm=None):
                             '-fno-builtin', '-mgeneral-regs-only', '-mstrict-align', '-fpie',
                             '-ffunction-sections', '-fdata-sections', '-fvisibility=hidden',
                             '-fno-stack-protector', '-Wall', '-Werror', '-DNX769J_DUAL_CDC=1', '-I', USB,
+                            *(['-DNX769J_FAN_AUTO=1'] if fan_auto else []),
                             '-c', source, '-o', obj], check=True)
             objs.append(obj)
         elf = Path(tmp) / 'monitor.elf'

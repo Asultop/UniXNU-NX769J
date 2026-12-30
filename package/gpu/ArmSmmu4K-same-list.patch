@@ -1,0 +1,212 @@
+--- a/ArmSmmu4KLive.c
++++ b/ArmSmmu4KLive.c
+@@ -325,16 +325,37 @@
+     }
+     return ArmSmmu4KSuccess;
+ }
++/* A pass holds the arena gate. A confirmed path stays in the same
++ * 2 MiB block. Read every parent again before reusing the table page.
++ * The provider keeps these pages until the caller releases the arena. */
++struct walk_pages {
++    uint64_t block;
++    volatile uint64_t *table;
++    volatile uint64_t *slot[3];
++    uint64_t value[3];
++};
++static int walk_hit(struct walk_pages *cache,uint64_t va,unsigned start,unsigned end,ArmSmmu4KLiveResult *r)
++{
++    if(!cache || !cache->table)return 0;
++    if(cache->block!=(va>>21)) {cache->table=0;return 0;}
++    for(unsigned i=start;i<end;++i) {
++        ++r->descriptor_reads;
++        if(*cache->slot[i]!=cache->value[i])return -1;
++    }
++    return 1;
++}
+ static ArmSmmu4KStatus l2_entry(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,const ArmSmmu4KLiveVisibility *visibility,
+-    uint64_t va,int create,volatile uint64_t **entry,volatile uint64_t **l2table,ArmSmmu4KLiveResult *r)
++    uint64_t va,int create,struct walk_pages *cache,volatile uint64_t **entry,volatile uint64_t **l2table,ArmSmmu4KLiveResult *r)
+ {
+     const ArmSmmu4KResult *shape=&state->tables;
+     uint64_t physical_limit=UINT64_C(1)<<a->config.output_bits;
+     *entry=*l2table=0;
+     if(shape->start_level>2)return ArmSmmu4KStateMismatch;
+-    volatile uint64_t *table=a->pages->find(a->pages->cookie,shape->root_physical);
++    const int hit=walk_hit(cache,va,shape->start_level,2,r);
++    if(hit<0)return ArmSmmu4KStateMismatch;
++    volatile uint64_t *table=hit?cache->table:a->pages->find(a->pages->cookie,shape->root_physical);
+     if(!table)return ArmSmmu4KStateMismatch;
+-    for(unsigned level=shape->start_level;level<2;++level) {
++    for(unsigned level=hit?2:shape->start_level;level<2;++level) {
+         unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
+         size_t slot=(size_t)((va>>shift)&((UINT64_C(1)<<width)-1));
+         uint64_t value=table[slot];++r->descriptor_reads;
+@@ -354,9 +375,11 @@
+         }
+         uint64_t physical=value&PA_MASK;
+         if(value!=(physical|3u))return ArmSmmu4KStateMismatch;
++        if(cache) {cache->slot[level]=&table[slot];cache->value[level]=value;}
+         table=a->pages->find(a->pages->cookie,physical);
+         if(!table)return ArmSmmu4KStateMismatch;
+     }
++    if(cache && !hit) {cache->block=va>>21;cache->table=table;}
+     unsigned l2_width=shape->start_level==2?a->config.input_bits-21:9;
+     *l2table=table;*entry=&table[(va>>21)&((UINT64_C(1)<<l2_width)-1)];
+     return ArmSmmu4KSuccess;
+@@ -365,14 +388,16 @@
+  * is 0. With create an absent table is allocated, checked zero, published, linked and its parent published, so the walker never meets
+  * a table it cannot read: a linked empty table translates nothing, as the absent one did. */
+ static ArmSmmu4KStatus leaf_entry(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,const ArmSmmu4KLiveVisibility *visibility,
+-    uint64_t va,int create,volatile uint64_t **entry,volatile uint64_t **leaf,ArmSmmu4KLiveResult *r)
++    uint64_t va,int create,struct walk_pages *cache,volatile uint64_t **entry,volatile uint64_t **leaf,ArmSmmu4KLiveResult *r)
+ {
+     const ArmSmmu4KResult *shape=&state->tables;
+     uint64_t physical_limit=UINT64_C(1)<<a->config.output_bits;
+     *entry=*leaf=0;
+-    volatile uint64_t *table=a->pages->find(a->pages->cookie,shape->root_physical);
++    const int hit=walk_hit(cache,va,shape->start_level,3,r);
++    if(hit<0)return ArmSmmu4KStateMismatch;
++    volatile uint64_t *table=hit?cache->table:a->pages->find(a->pages->cookie,shape->root_physical);
+     if(!table)return ArmSmmu4KStateMismatch;
+-    for(unsigned level=shape->start_level;level<3;++level) {
++    for(unsigned level=hit?3:shape->start_level;level<3;++level) {
+         unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
+         size_t slot=(size_t)((va>>shift)&((UINT64_C(1)<<width)-1));
+         uint64_t value=table[slot];++r->descriptor_reads;
+@@ -392,9 +417,11 @@
+         }
+         uint64_t physical=value&PA_MASK;
+         if(value!=(physical|3u))return ArmSmmu4KStateMismatch;
++        if(cache) {cache->slot[level]=&table[slot];cache->value[level]=value;}
+         table=a->pages->find(a->pages->cookie,physical);
+         if(!table)return ArmSmmu4KStateMismatch;
+     }
++    if(cache && !hit) {cache->block=va>>21;cache->table=table;}
+     *leaf=table;*entry=&table[(va>>12)&511];
+     return ArmSmmu4KSuccess;
+ }
+@@ -407,7 +434,7 @@
+ {
+     const uint64_t block=(va>>21)+1;
+     if(cache->leaf && cache->block==block) {*leaf=cache->leaf;*entry=&cache->leaf[(va>>12)&511];return ArmSmmu4KSuccess;}
+-    ArmSmmu4KStatus status=leaf_entry(a,state,visibility,va,0,entry,leaf,r);
++    ArmSmmu4KStatus status=leaf_entry(a,state,visibility,va,0,0,entry,leaf,r);
+     if(status==ArmSmmu4KSuccess && *leaf) {cache->block=block;cache->leaf=*leaf;}
+     return status;
+ }
+@@ -418,11 +445,13 @@
+     const ArmSmmu4KRange *before,size_t count,const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,ArmSmmu4KLiveResult *r)
+ {
+     struct leaf_cache cache={0,0};
++    struct walk_pages checked={0};
++    struct walk_pages *reuse=(!map && !after && before==changes && count==changed)?&checked:0;
+     for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
+         const uint64_t va=changes[i].iova+offset;
+         if(map && can_l2_block(&changes[i],va)) {
+             volatile uint64_t *l2e=0,*l2t=0;
+-            ArmSmmu4KStatus st=l2_entry(a,state,visibility,va,0,&l2e,&l2t,r);
++            ArmSmmu4KStatus st=l2_entry(a,state,visibility,va,0,reuse,&l2e,&l2t,r);
+             if(st!=ArmSmmu4KSuccess)return st;
+             const uint64_t l2v=l2e?*l2e:0;
+             ++r->descriptor_reads;
+@@ -437,7 +466,7 @@
+             }
+         } else if(!map && !after) {
+             volatile uint64_t *l2e=0,*l2t=0;
+-            ArmSmmu4KStatus st=l2_entry(a,state,visibility,va,0,&l2e,&l2t,r);
++            ArmSmmu4KStatus st=l2_entry(a,state,visibility,va,0,reuse,&l2e,&l2t,r);
+             if(st!=ArmSmmu4KSuccess)return st;
+             const uint64_t l2v=l2e?*l2e:0;
+             ++r->descriptor_reads;
+@@ -451,7 +480,7 @@
+             }
+         } else if(!map && after && can_l2_block(&changes[i],va)) {
+             volatile uint64_t *l2e=0,*l2t=0;
+-            ArmSmmu4KStatus st=l2_entry(a,state,visibility,va,0,&l2e,&l2t,r);
++            ArmSmmu4KStatus st=l2_entry(a,state,visibility,va,0,reuse,&l2e,&l2t,r);
+             if(st!=ArmSmmu4KSuccess)return st;
+             const uint64_t l2v=l2e?*l2e:0;
+             ++r->descriptor_reads;
+@@ -463,14 +492,18 @@
+         if(map==after) {
+             if(map)want=descriptor(&changes[i],va);
+             else {
+-                const ArmSmmu4KRange *r0=find(before,count,va);
++                /* The existing descriptor must still match this page. */
++                const ArmSmmu4KRange *r0=(before==changes && count==changed)?
++                    &changes[i]:find(before,count,va);
+                 if(!r0)return ArmSmmu4KStateMismatch;
+                 want=descriptor(r0,va);
+             }
+         }
+         ++r->descriptor_reads;
+         if((entry?*entry:0)!=want)return ArmSmmu4KStateMismatch;
+-        if(!map && after && leaf) {
++        /* Identical immutable lists cannot have a surviving sibling in before
++         * that is absent from changes. The changed entry was verified above. */
++        if(!map && after && leaf && (before!=changes || count!=changed)) {
+             const uint64_t blk=va&~(CONTIG_64K-1);
+             if(!can_l3_contig(&changes[i],va)) {
+                 const size_t base_slot=(size_t)(((va>>12)&511u)&~15u);
+@@ -654,7 +687,10 @@
+         (!exclusive && any_conflicting_alias(a,changes,change_count,before,count))))return ArmSmmu4KOverlap;
+     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+         uint64_t va=changes[i].iova+offset;
+-        const ArmSmmu4KRange *old_r=find(before,count,va);
++        /* Each VA is in this validated, disjoint range. Unmapping the
++         * identical list needs no binary search to recover that range. */
++        const ArmSmmu4KRange *old_r=(!map && before==changes && count==change_count)?
++            &changes[i]:find(before,count,va);
+         if(map) {if(old_r)return ArmSmmu4KStateMismatch;}
+         else if(!old_r || descriptor_base(old_r,va)!=descriptor_base(&changes[i],va))return ArmSmmu4KStateMismatch;
+     }
+@@ -686,11 +722,12 @@
+     /* A map first links every table its leaves (or L2 blocks) need: empty tables, published before they are linked, change no
+      * translation. One that cannot be had ends the update here, with no leaf written and the tables made so far kept. */
+     if(map) {
++        struct walk_pages linked={0};
+         for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+             const uint64_t va=changes[i].iova+offset;
+             if(can_l2_block(&changes[i],va)) {
+                 volatile uint64_t *l2e=0,*l2t=0;
+-                status=l2_entry(a,state,visibility,va,1,&l2e,&l2t,r);
++                status=l2_entry(a,state,visibility,va,1,0,&l2e,&l2t,r);
+                 if(status==ArmSmmu4KCapacity)return status;
+                 if(status!=ArmSmmu4KSuccess)goto poisoned;
+                 if(!l2e || (*l2e!=0 && (*l2e&3u)!=3u)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+@@ -698,7 +735,7 @@
+                 continue;
+             }
+             volatile uint64_t *entry,*leaf;
+-            status=leaf_entry(a,state,visibility,va,1,&entry,&leaf,r);
++            status=leaf_entry(a,state,visibility,va,1,exclusive?&linked:0,&entry,&leaf,r);
+             if(status==ArmSmmu4KCapacity)return status;
+             if(status!=ArmSmmu4KSuccess)goto poisoned;
+             /* Each leaf table holds 512 pages: skip to the next one. */
+@@ -709,6 +746,8 @@
+     /* All validation precedes the first leaf/block store. Caller keeps every master
+      * quiesced and retains both old/new object references through this call. */
+     struct leaf_cache stores={0,0};
++    struct walk_pages checked={0};
++    struct walk_pages *reuse=(!map && before==changes && count==change_count)?&checked:0;
+     volatile uint64_t *last_l2=0,*last_leaf=0;
+     int unmapped_large=0;
+     const uint64_t physical_limit=UINT64_C(1)<<a->config.output_bits;
+@@ -716,7 +755,7 @@
+         const uint64_t va=changes[i].iova+offset;
+         if(can_l2_block(&changes[i],va)) {
+             volatile uint64_t *l2e=0,*l2t=0;
+-            status=l2_entry(a,state,visibility,va,0,&l2e,&l2t,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
++            status=l2_entry(a,state,visibility,va,0,reuse,&l2e,&l2t,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+             if(map && l2e && *l2e==0) {
+                 *l2e=block_descriptor(&changes[i],va);++r->descriptor_writes;++r->l2_blocks_mapped;
+                 if(l2t!=last_l2) {
+@@ -736,7 +775,7 @@
+         } else if(!map) {
+             /* Partial unmap of an existing 2 MiB L2 block: split into an L3 table preserving surviving pages. */
+             volatile uint64_t *l2e=0,*l2t=0;
+-            status=l2_entry(a,state,visibility,va,0,&l2e,&l2t,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
++            status=l2_entry(a,state,visibility,va,0,reuse,&l2e,&l2t,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+             if(l2e && ((*l2e)&3u)==1u) {
+                 const uint64_t va_2m=va&~(BLOCK_2M-1);
+                 const ArmSmmu4KRange *r0=find(before,count,va_2m);

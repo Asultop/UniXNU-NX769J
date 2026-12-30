@@ -1,0 +1,25 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -158,6 +158,22 @@
+ {
+     for(unsigned i=0;i<count;++i) {
+         const uintptr_t end=ranges[i].address+ranges[i].bytes;
++#if defined(NX769J_GPU_LINES8)
++        // The upstream batch owns the CPU pin, barriers and aperture checks.
++        // Use this loop only for whole groups of eight 64-byte cache lines.
++        if(line==64 && !(ranges[i].bytes&511u)) {
++            auto visit=[](uintptr_t address) __attribute__((always_inline)) {
++                if constexpr(Op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
++                else if constexpr(Op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
++                else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
++            };
++            for(uintptr_t p=ranges[i].address;p<end;p+=512) {
++                visit(p);visit(p+64);visit(p+128);visit(p+192);
++                visit(p+256);visit(p+320);visit(p+384);visit(p+448);
++            }
++            continue;
++        }
++#endif
+         for(uintptr_t address=ranges[i].address;address<end;address+=line) {
+             if constexpr(Op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
+             else if constexpr(Op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");

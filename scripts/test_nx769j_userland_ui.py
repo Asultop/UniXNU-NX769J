@@ -63,6 +63,11 @@ int main(void) {
   assert(!Nx769jVolumeBytes(1048576, UINT64_MAX, 4096, &total, &available));
   assert(!Nx769jVolumeBytes(UINT64_MAX, 0, 4096, &total, &available));
   assert(!Nx769jVolumeBytes(100, 10, 0, &total, &available));
+  assert(Nx769jIsWritableDataFS("apfs"));
+  assert(Nx769jIsWritableDataFS("hfs"));
+  assert(!Nx769jIsWritableDataFS("ramfs"));
+  assert(!Nx769jIsWritableDataFS(""));
+  assert(!Nx769jIsWritableDataFS(NULL));
   assert(Nx769jComputeDiskStats(100, 40, 50, 20, &stats));
   assert(stats.total_bytes == 150 && stats.free_bytes == 60 &&
          stats.used_bytes == 90 && stats.system_used_bytes == 60 &&
@@ -92,6 +97,22 @@ int main(void) {
                            check=True)
             subprocess.run([str(binary)], check=True, timeout=10)
 
+    def test_storage_hooks_prefer_native_space_attribution(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertIn('objc_getClass("SAVolumeSizer")', source)
+        self.assertIn('objc_getClass("SAAppSizer")', source)
+        self.assertIn("NxDispatchVolumeCompletion", source)
+        self.assertIn("NxDispatchAppSizerCompletion", source)
+        self.assertNotIn("bootstrap_look_up", source)
+        self.assertNotIn('"com.apple.spaceattributiond"', source)
+        self.assertNotIn("NxSpaceAttributionAvailable", source)
+        for wrapper, fallback in (("NxSaVolumeOptions", "NxDispatchVolumeCompletion"),
+                                  ("NxSaVolumeSimple", "NxDispatchVolumeCompletion"),
+                                  ("NxSaSizerOptions", "NxDispatchAppSizerCompletion"),
+                                  ("NxSaSizerSimple", "NxDispatchAppSizerCompletion")):
+            body = source.split("static void " + wrapper + "(", 1)[1].split("}", 1)[0]
+            self.assertIn(fallback, body)
+
     def test_runtime_source_is_preferences_only_and_bounded(self):
         source = SOURCE.read_text(encoding="utf-8")
         for marker in (
@@ -102,6 +123,14 @@ int main(void) {
             '"getDiskUsed"',
             '"deviceSize"',
             '"storageSpace"',
+            '"SAVolumeSizer"',
+            '"SAAppSizer"',
+            '"SAAppSizerResults"',
+            '"SAVolumeSizeInfo"',
+            '"setDiskCapacity:"',
+            '"setDiskUsed:"',
+            '"setMountedOn:"',
+            '"ramfs"',
             '"deviceName:"',
             "Nx769jComputeDiskStats",
             "instancesRespondToSelector:InitSelector",
@@ -150,7 +179,7 @@ class SettingsBuildTests(unittest.TestCase):
             self.assertEqual(recipe["inject_line"],
                              "; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences")
             self.assertEqual(recipe["data_path"], BUILD["INSTALL_NAME"])
-            self.assertEqual(recipe["inject_config"], "/etc/inject.conf")
+            self.assertEqual(recipe["inject_config"], "/private/var/nx769j-settings/inject.conf")
             self.assertFalse(recipe["loading_verified"])
 
             inject = room / "inject.conf"
@@ -166,7 +195,7 @@ class SettingsBuildTests(unittest.TestCase):
             supported.write_bytes(bytes(32) + b"kern.exec_inject\0LIBRARY NAME")
             report = BUILD["validate_kernel_loader"](supported)
             self.assertEqual(report["sysctl"], "kern.exec_inject")
-            self.assertEqual(report["inject_config"], "/etc/inject.conf")
+            self.assertEqual(report["inject_config"], "/private/var/nx769j-settings/inject.conf")
 
             unsupported = room / "unsupported.macho"
             unsupported.write_bytes(bytes(64))

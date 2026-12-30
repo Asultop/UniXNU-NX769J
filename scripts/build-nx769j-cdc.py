@@ -19,8 +19,19 @@ def build(record, sources, out):
     if build_id not in ('20F66', '24A446'):
         raise ValueError(f'Unsupported CDC target: {build_id}')
     objects = []
-    units = ['Dwc3', 'QcomUsbQualify', 'QcomUsbDmaDomain', 'Nx769jEdl', 'Nx769jCdc']
-    panel = build_id == '24A446' and os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') == '1'
+    native_observer=build_id=='24A446' and os.environ.get('XNU_RESIDENT_DRIVERS')=='1'
+    orderly = os.environ.get('NX769J_ORDERLY_EDL', '0')
+    if orderly not in ('0', '1') or (orderly == '1' and (not native_observer or
+            os.environ.get('XNU_RESIDENT_IO') != '1')):
+        raise ValueError('Orderly EDL requires the native resident observer')
+    capture = os.environ.get('NX769J_AIR_CAPTURE', '0')
+    if capture not in ('0', '1') or (capture == '1' and
+            (orderly != '1' or os.environ.get('NX769J_METAL_PROFILE') != 'r272' or
+             os.environ.get('NX769J_HFS_SHADOW') != '1' or os.environ.get('NX769J_HFS_16G', '0') != '0' or
+             os.environ.get('NX769J_HFS_SHADOW_GROW') != '1' or os.environ.get('NX769J_ROOT_IDENTITY') != '1')):
+        raise ValueError('AIR capture needs an orderly R272 shadow')
+    units = ['Nx769jCdc'] if native_observer else ['Dwc3', 'QcomUsbQualify', 'QcomUsbDmaDomain', 'Nx769jEdl', 'Nx769jCdc']
+    panel = build_id == '24A446' and os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') == '1' and not native_observer
     if panel:
         units.append('Nx769jPanel')
     for name in units:
@@ -38,14 +49,26 @@ def build(record, sources, out):
             else:
                 command.append(str(sources / (name + '.c')) if arg == record['file'] else arg)
         if build_id == '24A446':
-            command.extend(['-DNX769J_CDC_EARLY=1', '-DNX769J_CDC_LATE_FEATURES=1', '-DNX769J_CDC_BUILD="24A446"'])
+            command.extend(['-DNX769J_CDC_EARLY=1', '-DNX769J_CDC_BUILD="24A446"'])
+            if native_observer:
+                command.append('-DNX769J_OBSERVER_USB_STATUS=1')
+                if os.environ.get('XNU_RESIDENT_IO')=='1':
+                    command.append('-DNX769J_RESIDENT_IO=1')
+                    if orderly == '1':
+                        command.append('-DNX769J_ORDERLY_EDL=1')
+                        if capture == '1':
+                            command.append('-DNX769J_AIR_CAPTURE=1')
+                    if os.environ.get('NX769J_FAN_AUTO') == '1':
+                        command.append('-DNX769J_FAN_AUTO=1')
+            else:
+                command.append('-DNX769J_CDC_LATE_FEATURES=1')
         if panel:
             command.append('-DNX769J_BOOT_PANEL=1')
         command.append(f'-ffile-prefix-map={DEVICE}=/nx769j')
         subprocess.run(command, cwd=record['directory'], check=True)
         data = obj.read_bytes()
         check_object(data, name)
-        if name == 'Nx769jCdc':
+        if name == 'Nx769jCdc' and not native_observer:
             check_edl_text(data)
         objects.append(obj)
     archive = out / 'libNX769JCdc.a'

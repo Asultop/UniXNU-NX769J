@@ -31,6 +31,15 @@ enum nx_edl_request nx_edl_byte(struct nx_edl_input *s, uint8_t byte)
         return NX_EDL_PREPARE;
     char token[16];
     nx_edl_hex(token, s->challenge);
+#ifdef NX769J_DUAL_CDC
+    static const char orderly[] = "NX769J EDL ORDERLY ";
+    if (s->challenge && length == sizeof(orderly) - 1 + sizeof(token) &&
+        !__builtin_memcmp(s->line, orderly, sizeof(orderly) - 1) &&
+        !__builtin_memcmp(s->line + sizeof(orderly) - 1, token, sizeof(token))) {
+        s->challenge = 0;
+        return NX_EDL_ORDERLY;
+    }
+#endif
     int valid = s->challenge && length == sizeof(go) - 1 + sizeof(token) &&
                 !__builtin_memcmp(s->line, go, sizeof(go) - 1) &&
                 !__builtin_memcmp(s->line + sizeof(go) - 1, token, sizeof(token));
@@ -58,6 +67,22 @@ static const char *request_stock_reset(nx_edl_call call)
     if (check.status || (uint32_t)check.value != 1) return "MODE READBACK";
     call(STOCK_WARM_RESET, 0, 0, 0);
     return "STOCK RESET RETURNED";
+}
+
+const char *nx_edl_clear_dload(nx_edl_call call)
+{
+    struct nx_edl_result before = call(SCM_IO_READ, 1, BOOT_MISC, 0);
+    if (before.status) return "DLOAD READ";
+    // The NX769J vendor qcom-scm path disables SDI through this proven
+    // TZ_CONFIG_HW_FOR_RAM_DUMP command. Keep going to clear the cookie even
+    // if SDI disable reports an error, and report both outcomes separately.
+    struct nx_edl_result sdi = call(TZ_CONFIG_HW_FOR_RAM_DUMP, 2, 1, 0);
+    if ((uint32_t)before.value != 0 &&
+        call(SCM_IO_WRITE, 2, BOOT_MISC, 0).status) return "DLOAD WRITE";
+    struct nx_edl_result after = call(SCM_IO_READ, 1, BOOT_MISC, 0);
+    if (after.status || (uint32_t)after.value != 0) return "DLOAD READBACK";
+    if (sdi.status) return "DLOAD SDI";
+    return "DLOAD CLEAR";
 }
 
 const char *nx_edl_reset(nx_edl_call call)

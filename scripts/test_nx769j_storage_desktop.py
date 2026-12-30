@@ -90,6 +90,36 @@ class DesktopSeedTest(unittest.TestCase):
             self.assertEqual(len(report['sha256']), 64)
             self.assertFalse(report['loading_verified'])
 
+    def test_hardware_named_system_groups_and_fixed_data_window(self):
+        expected = tuple(path for path, _, _ in seed['SYSTEM_GROUP_DIRS'])
+        self.assertEqual(expected[0], 'containers/Shared/SystemGroup')
+        groups = seed['SYSTEM_GROUP_NAMES']
+        self.assertEqual(len(groups), 26)
+        self.assertEqual(len(set(groups)), len(groups))
+        self.assertIn('systemgroup.com.apple.mobilegestaltcache', groups)
+        self.assertEqual(len(expected), 1 + 3 * len(groups))
+        self.assertEqual(len(set(expected)), len(expected))
+        self.assertEqual(seed['SYSTEM_GROUP_DIRS'][0], (expected[0], 0, 0o755))
+        for group in groups:
+            for suffix in ('', '/Library', '/Library/Caches'):
+                self.assertIn((f'{expected[0]}/{group}{suffix}', 501, 0o755), seed['SYSTEM_GROUP_DIRS'])
+        self.assertIn('containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches', expected)
+        self.assertIn('containers/Shared/SystemGroup/systemgroup.com.apple.iconservices/Library/Caches', expected)
+        self.assertIn('containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/Caches', expected)
+        self.assertEqual((seed['ROOT_BUILD']['DIRECT_BYTES'], seed['ROOT_BUILD']['DIRECT_FIRST']),
+                         (4 << 30, 120856320))
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp)
+            report = seed['system_groups'](mount, True)
+            self.assertEqual(tuple(report['directories']), expected)
+            self.assertEqual(tuple(report['created']), expected)
+            for relative in expected:
+                self.assertTrue((mount / relative).is_dir())
+            verified = seed['system_groups'](mount, False)
+            self.assertEqual(verified['created'], [])
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, 'Missing system-group'):
+            seed['system_groups'](Path(tmp), False)
+
     def test_reject_unknown_input_and_existing_output_before_attach(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
@@ -128,7 +158,7 @@ class DesktopSeedTest(unittest.TestCase):
             seed['preferences'](None, volume, write=True, direct=True)
             self.assertEqual(install.call_count, 4)
             self.assertTrue(all(call.args[-1] is False for call in install.call_args_list))
-            for change in (dict(APFSVolumeRoles=[]), dict(VolumeUUID='other')):
+            for change in (dict(APFSVolumeRoles=['System']), dict(VolumeUUID='other')):
                 with self.assertRaisesRegex(ValueError, 'direct OwnerData'):
                     seed['preferences'](None, {**volume, **change}, write=True, direct=True)
 

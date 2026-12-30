@@ -1,5 +1,54 @@
 # NX769J ADSP proxy rails and DRV2 readback
 
+## Resident PMIC controls
+
+R309 on 24A446 verified a complete Goodix transaction on TCS0 and then
+read these control pairs twice through the shared primary SPMI observer.
+The PPID includes the slave. The identity word covers offsets 4 and 5.
+VSET uses 0x40 and 0x41. Control uses mode at 0x45 and enable at 0x46.
+An enable bit of zero leaves the setpoint stored. It cannot prove the
+output voltage or determine which DRV last requested it.
+
+| Resource | PPID | Type word | VSET in mV | Control |
+| --- | --- | --- | --- | --- |
+| ldob14 | 0x1ce | 0x9104 | 3200 | 0x8007 |
+| ldob15 | 0x1cf | 0xae04 | 1800 | 0x8007 |
+| ldoc3 | 0x2c3 | 0xad04 | 1200 | 0x8003 |
+| ldok6 | 0xac6 | 0xad04 | 1776 | 0x0007 |
+| smpc1 | 0x29b | 0x111c | 1256 | 0x8007 |
+| smpc3 | 0x2a1 | 0x111c | 976 | 0x8003 |
+| smpc6 | 0x2aa | 0x111c | 1856 | 0x8003 |
+| smpc2 | 0x29e | 0x111c | 852 | 0x0007 |
+| smpi4 | 0x8a4 | 0x111c | 852 | 0x0007 |
+| smpd4 | 0x3a4 | 0x111c | 552 | 0x8007 |
+| ldod2 | 0x3c2 | 0xad04 | 824 | 0x8003 |
+
+Both pinned AOP configuration images have their peripheral bitmap at
+0x2d2c. Each row has 32 bytes. LDO positions start at 0xc1. The SMPS
+bank includes multiple peripheral types. R308 rejected the 0x99 origin
+and found 0x161c blocks with zero settings. R309 found one valid
+controller per supply at 0x9b plus three times its zero-based index.
+The map in `package/keys/Nx769jRailSense.h` checks both the identity and
+the limits from the two firmware records. It follows WCN supply order
+and includes the two VRM aliases for the ADSP.
+
+R310 adds an opt-in comparison on the Goodix slot. Set
+`NX769J_TCS_CONTROL=1` when compiling the Q6 driver with managed cooling
+and pass `--tcs-control` to the supervised shadow packer. The control
+checks the eleven observations and live AP endpoint before each session.
+Only reads of 0x41600, 0x41604 and 0x41608 can trigger. CMD_DATA remains
+untouched. The driver records the first pending response and the final
+pre-retirement response. It retains the AP reservation after uncertain
+cleanup. A match grants no access to an inherited ARC or BCM vote.
+
+On the R310 handset, TCS0 returned 0x80000c80, 0x80000001 and 0x80000007
+at both sample points. The old comparison against 3200, 1 and 7 returned
+code 5. The complete words differ by bit 31. All three commands retired
+and the Q6 check released the AP reservation. The earlier TCS1 zero
+readings remain unqualified. R311 requires this exact tagged tuple for
+the TCS0 control and preserves the existing TCS1 comparison. It never
+masks the upper bit of an arbitrary response.
+
 ## Board result and production limit
 
 RAM51 completed three sets of ARC reads. Before, active and restored

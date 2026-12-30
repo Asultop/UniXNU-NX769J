@@ -11,8 +11,14 @@ inline bool geometry(uint64_t first, uint64_t last, uint64_t rootBytes) {
     return first == 115613440 && last == 124002047 && rootBytes &&
            rootBytes <= (First - first - 1024) * Page;
 }
+namespace detail {
+template<uint64_t Count>
+inline bool inRange(uint64_t block, uint64_t n) {
+    return block < Count && n && n <= Chunk && n <= Count - block;
+}
+}
 inline bool range(uint64_t block, uint64_t n) {
-    return block < Blocks && n && n <= Chunk && n <= Blocks - block;
+    return detail::inRange<Blocks>(block,n);
 }
 inline bool validHeader(const uint8_t *p) {
     if (!p) return false;
@@ -38,11 +44,24 @@ inline bool container(const uint8_t *p, const uint8_t *seed) {
     return validHeader(p) && validHeader(seed);
 }
 
-// The caller serializes I/O and owns the staging buffer. Unaligned endpoints
-// are read before modification. Every write is durable before completion.
-template<class Device, class Buffer>
-uint64_t transfer(Device &disk, Buffer &buffer, bool write, uint64_t offset, uint64_t bytes, uint8_t *stage) {
-    if (!stage || !bytes || offset >= Blocks * Page || bytes > Blocks * Page - offset) return 0;
+namespace detail {
+// Count is a compile-time block limit, never a value read from media.
+// The caller serializes I/O and provides Chunk * Page scratch bytes.
+// Unaligned writes preserve adjacent bytes. A failed chunk reports only
+// the completed prefix, including when a device refuses a durable write.
+template<uint64_t Count, class Device, class Buffer>
+uint64_t transferBounded(Device &disk, Buffer &buffer, bool write, uint64_t offset,
+                         uint64_t bytes, uint8_t *stage) {
+#if defined(NX_HFS_HOST_GEOMETRY) && !defined(KERNEL) && __STDC_HOSTED__
+    static_assert(Count==Blocks || Count==4194304ULL, "unexpected host transfer geometry");
+#elif (defined(NX769J_HFS_16G) && NX769J_HFS_16G == 1) || \
+      (defined(NX769J_HFS_SHADOW_GROW) && NX769J_HFS_SHADOW_GROW == 1 && NX769J_HFS_SHADOW == 1)
+    static_assert(Count==Blocks || Count==4194304ULL, "unexpected resident transfer geometry");
+#else
+    static_assert(Count==Blocks, "only the existing OwnerData transfer is permitted");
+#endif
+    constexpr uint64_t capacity = Count * Page;
+    if (!stage || !bytes || offset >= capacity || bytes > capacity - offset) return 0;
     uint64_t done = 0;
     while (done < bytes) {
         const uint64_t at = offset + done;
@@ -50,7 +69,7 @@ uint64_t transfer(Device &disk, Buffer &buffer, bool write, uint64_t offset, uin
         const uint64_t limit = Chunk * Page - skip;
         const uint64_t take = bytes - done < limit ? bytes - done : limit;
         const uint32_t blocks = uint32_t((skip + take + Page - 1) / Page);
-        if (!range(first, blocks)) break;
+        if (!inRange<Count>(first, blocks)) break;
         if ((!write || skip || take % Page) && !disk.read(first, blocks, stage)) break;
         if (write) {
             if (buffer.read(done, stage + skip, take) != take || !disk.write(first, blocks, stage)) break;
@@ -58,5 +77,12 @@ uint64_t transfer(Device &disk, Buffer &buffer, bool write, uint64_t offset, uin
         done += take;
     }
     return done;
+}
+}
+
+// The APFS ABI stays at 4 GiB in every HFSX profile.
+template<class Device, class Buffer>
+inline uint64_t transfer(Device &disk, Buffer &buffer, bool write, uint64_t offset, uint64_t bytes, uint8_t *stage) {
+    return detail::transferBounded<Blocks>(disk,buffer,write,offset,bytes,stage);
 }
 }

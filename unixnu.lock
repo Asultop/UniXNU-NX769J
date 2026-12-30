@@ -1,19 +1,34 @@
 # Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
 
+[source."Adreno740"]
+commit = "9bf9160945029173f2c64a688f8caed8d74927c5"
+
+[source."AdrenoFirmware"]
+commit = "20ad3d7aca14bd46aecab6335c780f5413fa054b"
+
+[source."AdrenoPM4"]
+commit = "282606b528b2595bc4274ea7490b62b323f35a5f"
+
+[source."AppleKeyStoreState"]
+commit = "2051df32d057e101848fee7ed94020df1ddce129"
+
 [source."ArmCpu"]
-commit = "9066b53bbc82e92a98ec44a11dd50fd13eaf1a1b"
+commit = "3c8744fc103254033712706f8c45d31d4e386a72"
 
 [source."ArmDTPlatform"]
-commit = "417ff95d6a6e8607ddea9309ec45c3bfd4a67c60"
+commit = "8491e9868afb0571385a875a9c1a4cb3f0dadd18"
+
+[source."ArmSmmu4K"]
+commit = "caa70b01196ddc4c19f464076478aece48e1e389"
 
 [source."AvailabilityVersions"]
 commit = "149b1777f3e8c2133042d8e188f72e3adf6a7110"
 
 [source."DarwinBoot"]
-commit = "3325e352d7df68a9f9ad74832ed94a6acbbd7390"
+commit = "e27fa7b0708023282b7bc9850e2b913efe96b51c"
 
 [source."GopFramebuffer"]
-commit = "cf3b42979a9c44219e7bb149543e6fc3388b58ed"
+commit = "526b52c107b3ed530683c0ae14dde0e400f4d24b"
 
 [source."IOHIDFamily"]
 commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
@@ -21,20 +36,26 @@ commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
 [source."IOStorageFamily"]
 commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 
+[source."NativeMetal"]
+commit = "6e484f522ef620d1fa93a58a32f3f27ea054b43e"
+
+[source."RamBlock"]
+commit = "847e7207056bd9d2b93543b43cc272fdf6ebf57d"
+
 [source."ShengUfs"]
-commit = "8f7ea0f20edef952a62233275c2e1ac659f281e2"
+commit = "31f953f472bc6c06a0483585583283a7fb3ff2ce"
 
 [source."SoftwareAES"]
-commit = "4a45326da5c2cd6fe6813d79ee43db20805628af"
+commit = "f0a748968973a1eb865d431e358cf1be902dbb11"
 
 [source."VerifiedRoot"]
-commit = "def026642c6c6e71be0dea267d989df1d29ddc64"
+commit = "974f043d0c71ba2e60331483a41c6c6d35274ee3"
 
 [source."VirtioMmioBlock"]
-commit = "8ee3a5ab5a3726b0641990228346aec338246eaf"
+commit = "4e1013eb8c45077b57f8d38d61b389fe899ea1c3"
 
 [source."XnuPrelink"]
-commit = "f876e3ee62e18fc06653dd75ed7dafcfb3950ac0"
+commit = "0ac4483f0ae82dda136c6fb831e43ddeb7924c30"
 
 [source."corecrypto-2023"]
 commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
@@ -52,7 +73,7 @@ commit = "b7ed7cf5cf7dd12b98672435db2225a860f199d8"
 commit = "1f4f5265b319111142f1bf3a27d4484ef5a98314"
 
 [source."sm8650"]
-commit = "c99896dd954ddd43cb0094f792da4870b5a72ace"
+commit = "c85bc243c4725e6ec8ff3cf5affd04c53879a8b1"
 
 [source."xnu"]
 commit = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"

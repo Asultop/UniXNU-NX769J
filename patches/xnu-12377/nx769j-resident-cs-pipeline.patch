@@ -1,0 +1,191 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5907,6 +5907,12 @@
+ #define CS_NATIVE4K_CHUNK       (1024 * 1024)
+ #define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
+
++#if defined(NX769J_CS_PIPELINE) && NX769J_CS_PIPELINE == 1
++#if !defined(NX769J_PARALLEL_CS) || NX769J_PARALLEL_CS != 1 || !defined(NX769J_CS_POOL) || NX769J_CS_POOL != 1 || !defined(NX769J_RESIDENT_IO) || NX769J_RESIDENT_IO != 1
++#error "NX769J_CS_PIPELINE requires the Resident APFS and signature pools"
++#endif
++#endif
++
+ /* Both ranges borrow one already-read buffer and write disjoint page slots.
+  * Only the owner performs I/O, accounts the serial prefix and publishes. */
+ struct cs_native4k_range {
+@@ -5918,6 +5924,10 @@
+ 	unsigned long verified;
+ 	bool bad_hash;
+ 	int error;
++#if defined(NX769J_CS_PIPELINE) && NX769J_CS_PIPELINE == 1
++	bool pooled;
++	uint64_t began, ended;
++#endif
+ };
+
+ static void
+@@ -6021,7 +6031,126 @@
+ cs_native4k_worker(thread_call_param_t arg, thread_call_param_t unused)
+ {
+ 	(void)unused;
++#if defined(NX769J_CS_PIPELINE) && NX769J_CS_PIPELINE == 1
++	struct cs_native4k_range *range = arg;
++	if (range->pooled) {
++		range->began = mach_absolute_time();
++		cs_native4k_pool(range);
++		range->ended = mach_absolute_time();
++		return;
++	}
++#endif
+ 	cs_native4k_verify_range(arg);
++}
++#endif
++
++#if defined(NX769J_CS_PIPELINE) && NX769J_CS_PIPELINE == 1
++/* Only the original PID 1 CodeDirectory scan may overlap a full chunk
++ * with its immediate successor. This predicate selects scheduling only.
++ * Both verifiers and the signed hash lookup remain mandatory. */
++static bool
++nx_cs_cache_scan(vnode_t vp, const struct cs_blob *blob)
++{
++	static const char cache_id[] = "com.apple.dyld.cache.arm64e.universal";
++	const CS_CodeDirectory *cd = blob->csb_cd;
++	const uintptr_t lower = (uintptr_t)blob->csb_mem_kaddr;
++	const uintptr_t addr = (uintptr_t)cd;
++	if (!vp || vp != blob->csb_vnode || proc_getpid(current_proc()) != 1 ||
++	    !vnode_isreg(vp) || blob->csb_base_offset || !lower || addr < lower ||
++	    addr - lower > blob->csb_mem_size || sizeof(*cd) > blob->csb_mem_size - (addr - lower)) {
++		return false;
++	}
++	mount_t mp = vnode_mount(vp);
++	if (!mp || !vfs_isrdonly(mp) || strcmp(vfs_statfs(mp)->f_fstypename, "apfs")) {
++		return false;
++	}
++	const uint32_t length = ntohl(cd->length), offset = ntohl(cd->identOffset);
++	return ntohl(cd->version) == 0x20400 && cd->pageSize == 14 && cd->hashType == 2 && cd->hashSize == 32 &&
++	       length <= blob->csb_mem_size - (addr - lower) && offset == 88 &&
++	       offset <= length && sizeof(cache_id) <= length - offset &&
++	       !memcmp((const uint8_t *)cd + offset, cache_id, sizeof(cache_id));
++}
++
++struct nx_cs_stats {
++	uint64_t read, hash, overlap;
++	unsigned long chunks, ahead, canceled;
++};
++
++/* Only the original caller reads, always with the original vnode and
++ * credentials. A one-chunk lookahead can read past a bad signature but
++ * never past codeLimit. Count every attempted transfer, including errors. */
++static int
++nx_cs_read_full(vnode_t vp, uint64_t offset, uint8_t *dst,
++    uint64_t *begin, uint64_t *end, struct nx_cs_stats *stats)
++{
++	int resid = 0;
++	*begin = mach_absolute_time();
++#if defined(NX769J_CS_DIRECT_READ) && NX769J_CS_DIRECT_READ
++	_Static_assert(CS_NATIVE4K_CHUNK == 1024 * 1024, "APFS scan buffer size");
++	extern int nx769j_apfs_cs_read(vnode_t, uint64_t, uint8_t *, int *);
++	int error = nx769j_apfs_cs_read(vp, offset, dst, &resid);
++#else
++	int error = vn_rdwr(UIO_READ, vp, (caddr_t)dst, CS_NATIVE4K_CHUNK, (off_t)offset,
++	    UIO_SYSSPACE, IO_NOCACHE, vfs_context_ucred(vfs_context_current()), &resid, current_proc());
++#endif
++	*end = mach_absolute_time();
++	stats->read += *end - *begin;
++	os_atomic_add(&cs_native4k_read_ticks, *end - *begin, relaxed);
++	os_atomic_add(&cs_native4k_bytes, (uint64_t)CS_NATIVE4K_CHUNK, relaxed);
++	return error ? error : (resid ? EIO : 0);
++}
++
++/* Two independent APFS jobs. Both owners run their own items without
++ * holding the pool lock. The hash job does no vnode I/O. A blocked read
++ * cannot strand a worker waiting on another thread call. Never abandon
++ * an entered call on a short read, transport error or timeout. */
++static int
++nx_cs_pipeline(vnode_t vp, struct cs_blob *blob, vm_offset_t storage,
++    uint8_t *current, uint8_t *spare, uint64_t full, thread_call_t call,
++    struct cs_native4k_range *range, struct nx_cs_stats *stats)
++{
++	uint64_t begin, end;
++	int error = nx_cs_read_full(vp, 0, current, &begin, &end, stats);
++	if (error) return error;
++	for (uint64_t at = 0; at < full; at += CS_NATIVE4K_CHUNK) {
++		*range = (struct cs_native4k_range){
++			.blob = blob, .buffer = current, .storage = storage,
++			.chunk = at, .start = 0, .end = CS_NATIVE4K_CHUNK,
++			.error = EBADEXEC, .pooled = true,
++		};
++		const uint64_t next = at + CS_NATIVE4K_CHUNK;
++		if (next < full) {
++			/* This ONCE call is private and has no other submitter. */
++			if (thread_call_enter(call)) {
++				(void)thread_call_cancel_wait(call);
++				return EIO;
++			}
++			stats->ahead++;
++			error = nx_cs_read_full(vp, next, spare, &begin, &end, stats);
++			if (thread_call_cancel_wait(call)) {
++				stats->canceled++;
++				cs_native4k_worker(range, NULL);
++			}
++			const uint64_t left = begin > range->began ? begin : range->began;
++			const uint64_t right = end < range->ended ? end : range->ended;
++			if (right > left) stats->overlap += right - left;
++		} else {
++			cs_native4k_worker(range, NULL);
++		}
++		stats->chunks++;
++		/* Reduce in file order, even if the later read failed first. */
++		os_atomic_add(&cs_native4k_full_blocks, range->verified, relaxed);
++		if (range->bad_hash) os_atomic_inc(&cs_validate_page_bad_hash, relaxed);
++		if (range->error) return range->error;
++		if (range->verified != CS_NATIVE4K_CHUNK / 16384) return EIO;
++		stats->hash += range->ended - range->began;
++		os_atomic_add(&cs_native4k_hash_ticks, range->ended - range->began, relaxed);
++		if (error) return error;
++		uint8_t *old = current;
++		current = spare;
++		spare = old;
++	}
++	return 0;
+ }
+ #endif
+
+@@ -6087,7 +6216,35 @@
+ 		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+ 	}
+ #endif
+-	for (chunk = 0; chunk < limit; chunk += CS_NATIVE4K_CHUNK) {
++	chunk = 0;
++#if defined(NX769J_CS_PIPELINE) && NX769J_CS_PIPELINE == 1
++	if (call && parallel && ioflags == IO_NOCACHE && preemption_enabled() &&
++	    nx_cs_cache_scan(vp, blob)) {
++		/* Large Z_NOWAIT allocations always fail in kalloc_large.
++		 * Match the first allocation and fall back if this one fails. */
++		uint8_t *second = kalloc_data(CS_NATIVE4K_CHUNK, Z_WAITOK);
++		if (second) {
++			struct nx_cs_stats stats = { 0 };
++			const uint64_t full = limit - limit % CS_NATIVE4K_CHUNK;
++			const uint64_t start = mach_absolute_time();
++			error = nx_cs_pipeline(vp, blob, storage, buffer, second, full, call, &tail, &stats);
++			const uint64_t wall = mach_absolute_time() - start;
++			/* Both buffers are idle after every join, including failure. */
++			kfree_data(second, CS_NATIVE4K_CHUNK);
++			pooled += stats.chunks;
++			submitted += stats.chunks;
++			completed += stats.chunks - stats.canceled;
++			canceled += stats.canceled;
++			printf("NX769J CSPIPE chunks=%lu ahead=%lu canceled=%lu read=%llu hash=%llu overlap=%llu wall=%llu error=%d\n",
++			    stats.chunks, stats.ahead, stats.canceled, (unsigned long long)stats.read,
++			    (unsigned long long)stats.hash, (unsigned long long)stats.overlap,
++			    (unsigned long long)wall, error);
++			if (error) goto out;
++			chunk = full;
++		}
++	}
++#endif
++	for (; chunk < limit; chunk += CS_NATIVE4K_CHUNK) {
+ 		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, limit - chunk);
+ 		int resid = 0;
+ 		off_t position;

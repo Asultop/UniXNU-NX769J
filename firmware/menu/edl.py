@@ -14,6 +14,24 @@ HELPER = r'''
 #include "Nx769jEdl.inc"
 #include "Nx769jEdlSmc.h"
 
+EFI_STATUS
+NxClearDload (VOID)
+{
+  CONST CHAR8  *Failure;
+  UINT64       Midr;
+  UINT64       Level;
+
+  __asm__ volatile ("mrs %0, midr_el1" : "=r" (Midr));
+  __asm__ volatile ("mrs %0, CurrentEL" : "=r" (Level));
+  Midr &= 0xff00fff0ULL;
+  if ((Level != 4) || ((Midr != 0x4100d800) && (Midr != 0x4100d810) && (Midr != 0x4100d820))) {
+    return EFI_UNSUPPORTED;
+  }
+  Failure = nx_edl_clear_dload (edl_smc_quiet);
+  UniXNULog ("menu: dload cookie %a", Failure);
+  return (AsciiStrCmp (Failure, "DLOAD CLEAR") == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
 STATIC
 EFI_STATUS
 NxEnterEdl (VOID)
@@ -60,6 +78,8 @@ def main():
         shutil.copyfile(USB / name, LIB / name.replace('.c', '.inc'))
     extend('Internal.h', '  UniXNUActionExit,\n', '  UniXNUActionEdl,\n')
     extend('Internal.h', '  UniXNUActionEdl,\n', '  UniXNUActionRecovery,\n')
+    extend('Internal.h', '  UniXNUActionRecovery,\n', '  UniXNUActionFastboot,\n')
+    extend('Internal.h', '  IN CONST CHAR8  *Format,\n  ...\n  );\n', '\nEFI_STATUS\nNxClearDload (\n  VOID\n  );\n')
     extend('Menu.c', '#include "Internal.h"\n', '#include "Nx769jAndroidBoot.h"\n')
     extend('Menu.c', '  RotateMs = Config->RotateSeconds * 1000;\n',
            '''
@@ -127,12 +147,30 @@ def main():
            '    } else if (AsciiStrCmp (Action, "edl") == 0) {\n'
            '      Entry->Action = UniXNUActionEdl;\n')
     extend('Boot.c', '#include <Protocol/UniXNULoader.h>\n', HELPER)
+    # Use the board's EE0-only SPMI request and verified readback. The
+    # NX769J PMK8550 restart cell stores the bootloader reason 2 in bits 7:1.
+    restart = (Path(__file__).resolve().parents[1] /
+               'Platforms/ZTE/nx769jPkg/Drivers/Nx769jRecoveryFatDxe/RecoveryInitrd.h').read_text()
+    restart = restart[restart.index('STATIC BOOLEAN\nNxReasonWait'):restart.index('STATIC BOOLEAN\nNxRecoveryReason')]
+    extend('Boot.c', HELPER, restart)
+    extend('Config.c', '      Entry->Action = UniXNUActionEdl;\n',
+           '    } else if (AsciiStrCmp (Action, "fastboot") == 0) {\n'
+           '      Entry->Action = UniXNUActionFastboot;\n')
     extend('Boot.c',
            '    case UniXNUActionExit:\n'
            '      UniXNULog ("action: exit");\n'
            '      return EFI_SUCCESS;\n',
            '    case UniXNUActionEdl:\n'
-           '      return NxEnterEdl ();\n')
+           '      return NxEnterEdl ();\n'
+           '''    case UniXNUActionFastboot:
+      if (EFI_ERROR (NxClearDload ())) return EFI_DEVICE_ERROR;
+      if (!NxRestartMode ((volatile UINT32 *)(UINTN)0xc400000,
+                          (volatile UINT32 *)(UINTN)0xc42d000,
+                          (volatile UINT32 *)(UINTN)0xc440000,
+                          (volatile UINT32 *)(UINTN)0xc500000, 4U)) return EFI_DEVICE_ERROR;
+      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+      return EFI_DEVICE_ERROR;
+''')
     # Keep a manual recovery entry even with an old or unreadable payload.
     # ConfigLoad has already resolved the default by ID. Never change it.
     extend('Config.c',
@@ -174,6 +212,10 @@ def main():
     # Never alternate between two failed entries.
     extend('Main.c', '  BOOLEAN          Countdown;\n',
            '  BOOLEAN          RecoveryTried = FALSE;\n')
+    extend('Main.c', '  gBS->SetWatchdogTimer (0, 0, 0, NULL);\n  UniXNULogInit ();\n',
+           '  if (EFI_ERROR (NxClearDload ())) {\n'
+           '    UniXNULog ("menu: dload cookie cleanup failed");\n'
+           '  }\n')
     extend('Main.c',
            '    gBS->SetWatchdogTimer (0, 0, 0, NULL);\n'
            '    Countdown = FALSE;\n',

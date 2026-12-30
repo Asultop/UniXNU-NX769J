@@ -35,14 +35,27 @@ static int classify(Nx769jAw88261Probe *probe, int result)
     return finish(probe);
 }
 
+static int state(const Nx769jAw88261Probe *probe)
+{
+    if (!probe) return Nx769jAw88261Failed;
+    if (probe->state != Nx769jAw88261Pending) return probe->state;
+    // Pending is encoded as zero. A zeroed object has no bus transaction.
+    if (!geni_i2c_busy(&probe->bus) || !probe->bus.io.read || !probe->bus.io.write)
+        return Nx769jAw88261Failed;
+    return Nx769jAw88261Pending;
+}
+
 int nx769j_aw88261_probe_begin(Nx769jAw88261Probe *probe, const GeniIo *io,
                                uint8_t address, uint32_t *config)
 {
-    if (!probe) return Nx769jAw88261Failed;
+    // Preserve a live owner through both cancel and abort acknowledgement.
+    if (!probe || geni_i2c_busy(&probe->bus)) return Nx769jAw88261Failed;
+    GeniIo bus;
+    if (io) bus = *io;
     for (unsigned i = 0; i < sizeof(*probe); ++i) ((uint8_t *)probe)[i] = 0;
     probe->state = Nx769jAw88261Failed;
-    if (!io || !nx769j_aw88261_address_valid(address)) return probe->state;
-    if (geni_i2c_prepare(&probe->bus, io, address, config) != 0) return probe->state;
+    if (!io || !bus.read || !bus.write || !nx769j_aw88261_address_valid(address)) return probe->state;
+    if (geni_i2c_prepare(&probe->bus, &bus, address, config) != 0) return probe->state;
     const uint8_t id_register = NX769J_AW88261_REG_ID;
     if (geni_i2c_start_read_bytes(&probe->bus, &id_register, 1, 2) != 0) return probe->state;
     probe->address = address;
@@ -52,21 +65,21 @@ int nx769j_aw88261_probe_begin(Nx769jAw88261Probe *probe, const GeniIo *io,
 
 int nx769j_aw88261_probe_event(Nx769jAw88261Probe *probe, uint32_t status)
 {
-    if (!probe || probe->state != Nx769jAw88261Pending)
-        return probe ? (int)probe->state : (int)Nx769jAw88261Failed;
+    const int current = state(probe);
+    if (current != Nx769jAw88261Pending) return current;
     return classify(probe, geni_i2c_event(&probe->bus, status));
 }
 
 int nx769j_aw88261_probe_poll(Nx769jAw88261Probe *probe)
 {
-    if (!probe || probe->state != Nx769jAw88261Pending)
-        return probe ? (int)probe->state : (int)Nx769jAw88261Failed;
+    const int current = state(probe);
+    if (current != Nx769jAw88261Pending) return current;
     return classify(probe, geni_i2c_poll(&probe->bus));
 }
 
 int nx769j_aw88261_probe_timeout(Nx769jAw88261Probe *probe)
 {
-    if (!probe || probe->state != Nx769jAw88261Pending)
-        return probe ? (int)probe->state : (int)Nx769jAw88261Failed;
+    const int current = state(probe);
+    if (current != Nx769jAw88261Pending) return current;
     return classify(probe, geni_i2c_timeout(&probe->bus));
 }

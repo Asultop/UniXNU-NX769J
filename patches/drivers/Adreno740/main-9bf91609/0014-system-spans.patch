@@ -1,0 +1,178 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -15,2 +15,3 @@
+     uint64_t made=0,wired=0;NativeAdrenoPoolGrant *grant=nullptr;IOMemoryDescriptor *imported=nullptr;
++    class NativeAdrenoSpanOffer *nx_offer=nullptr;
+     bool held() const {return descriptor || grant || imported;}};
+@@ -57,6 +58,24 @@
+     uint32_t stage=0;
+     uint64_t fail_pa=0,fail_offset=0;
+     bool held() const {return descriptor!=nullptr;}
++};
++// A single BoAlloc call owns the offer. Only its wired descriptor can take
++// these tables. Unused metadata dies outside the device lock.
++class NativeAdrenoSpanOffer final {
++    friend class NativeAdrenoMemory;
++    NativeAdrenoPhysicalSpan *logical_=nullptr,*backing_=nullptr;
++    IOBufferMemoryDescriptor *descriptor_=nullptr;
++    size_t capacity_=0,count_=0;
++    unsigned bits_=0;
++    bool taken_=false;
++public:
++    NativeAdrenoSystemPages pages{};
++    NativeAdrenoSpanOffer() {pages.nx_offer=this;}
++    NativeAdrenoSpanOffer(const NativeAdrenoSpanOffer &)=delete;
++    NativeAdrenoSpanOffer &operator=(const NativeAdrenoSpanOffer &)=delete;
++    ~NativeAdrenoSpanOffer();
++    bool built() const {return count_!=0;}
++    bool taken() const {return taken_;}
+ };
+ struct NativeAdrenoCpuState {
+     uint64_t tcr,ttbr0,ttbr1,sctlr;
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -274,12 +274,19 @@
+     if(wired)*wired=mach_absolute_time();
+     return descriptor;
+ }
++NativeAdrenoSpanOffer::~NativeAdrenoSpanOffer()
++{
++    if(logical_)IODeleteData(logical_,NativeAdrenoPhysicalSpan,capacity_);
++    if(backing_)IODeleteData(backing_,NativeAdrenoPhysicalSpan,capacity_);
++}
+ IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out,unsigned bits,bool coherent)
+ {
+     if(!out || out->held() || !bytes || (bytes&4095) || (bits && !outputWidth(bits)))return kIOReturnBadArgument;
+     const size_t backing=backingAllocationBytes(bytes);
+     if(!backing)return kIOReturnUnsupported;
+     const size_t cpu=NativeAdrenoCpuPageBytes();
++    auto *offer=out->nx_offer;
++    out->nx_offer=nullptr;
+     /* Pool pages first: taken and zero-filled here, outside the driver's lock. Nothing to clean, no cache holds them. */
+     if(bits) {
+         NativeAdrenoPoolGrant *grant=nullptr;
+@@ -298,15 +305,43 @@
+     /* Default-attribute pages may still hold the zero fill in a CPU's cache: written back here, by physical runs, as allocateSystem would.
+      * R1-1: Under gpu-owned-coherent=1 (coherent==true), the GPU reads owned BOs coherently via SMMU WB-IS PTEs; skip the zero-fill clean. */
+     if(!write_combined && !coherent) {
+-        cleaned=true;
+-        for(size_t offset=0;offset<backing && cleaned;) {
+-            IOByteCount length=0;
+-            const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+-            if(!physical || (physical&(cpu-1)) || length<cpu) {cleaned=false;break;}
+-            if(length>backing-offset)length=backing-offset;
+-            length&=~IOByteCount(cpu-1);
+-            if(NativeAdrenoMaintainPhysicalPages(physical,length,NativeAdrenoClean)!=kIOReturnSuccess)cleaned=false;
+-            offset+=length;
++        // Limit early handoff to fresh 4 KiB user BOs with equal logical and
++        // backing extents. Run the normal page checks before batching zero-fill
++        // maintenance. A failed walk or clean forces the original locked
++        // walk and full clean. No partial table is offered to the client.
++        NativeAdrenoCpuState state{};
++        if(offer && &offer->pages==out && !offer->capacity_ && bits && cpu==4096 &&
++           bytes==backing && bytes>=(size_t(256)<<10) && !NativeAdrenoQueryCpuPages(&state)) {
++            NativeAdrenoMemory scratch;
++            scratch.backing_bytes_=backing;
++            const IOReturn walk=scratch.takeSegments(descriptor,bytes,UINT64_C(1)<<bits,false);
++            if(!walk && scratch.span_count_ && scratch.span_count_==scratch.backing_span_count_ &&
++               !NativeAdrenoMaintainPhysicalSpans(scratch.backing_spans_,scratch.backing_span_count_,
++                                                   0,backing,NativeAdrenoClean)) {
++                offer->capacity_=scratch.span_capacity_;
++                offer->logical_=scratch.spans_;offer->backing_=scratch.backing_spans_;
++                scratch.spans_=scratch.backing_spans_=nullptr;
++                offer->descriptor_=descriptor;
++                offer->bits_=bits;
++                offer->count_=scratch.span_count_;
++                out->nx_offer=offer;
++                cleaned=true;
++            } else {
++                // Do not hold failed metadata across the locked retry.
++                if(scratch.spans_)IODeleteData(scratch.spans_,NativeAdrenoPhysicalSpan,scratch.span_capacity_);
++                if(scratch.backing_spans_)IODeleteData(scratch.backing_spans_,NativeAdrenoPhysicalSpan,scratch.span_capacity_);
++            }
++        } else {
++            cleaned=true;
++            for(size_t offset=0;offset<backing && cleaned;) {
++                IOByteCount length=0;
++                const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
++                if(!physical || (physical&(cpu-1)) || length<cpu) {cleaned=false;break;}
++                if(length>backing-offset)length=backing-offset;
++                length&=~IOByteCount(cpu-1);
++                if(NativeAdrenoMaintainPhysicalPages(physical,length,NativeAdrenoClean)!=kIOReturnSuccess)cleaned=false;
++                offset+=length;
++            }
+         }
+         if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
+     }
+@@ -336,7 +371,22 @@
+     bool cleaned=false;
+     if(prepared && prepared->held() && !prepared->imported && prepared->bytes==bytes &&
+        (prepared->backing_bytes==backing || !prepared->backing_bytes) && prepared->write_combined==write_combined) {
+-        descriptor_=prepared->descriptor;grant_=prepared->grant;cleaned=prepared->cleaned;*prepared=NativeAdrenoSystemPages{};
++        descriptor_=prepared->descriptor;grant_=prepared->grant;cleaned=prepared->cleaned;
++        if(auto *offer=prepared->nx_offer) {
++            cleaned=false;
++            if(&offer->pages==prepared && descriptor_ && !grant_ && !write_combined && !coherent &&
++               prepared->cleaned && offer->descriptor_==descriptor_ && bits==offer->bits_ &&
++               NativeAdrenoCpuPageBytes()==4096 && bytes==backing && prepared->backing_bytes==backing &&
++               descriptor_->getLength()==backing && offer->capacity_==backing/4096 &&
++               offer->count_ && offer->count_<=offer->capacity_ && !offer->taken_ &&
++               offer->logical_ && offer->backing_) {
++                spans_=offer->logical_;backing_spans_=offer->backing_;
++                span_count_=backing_span_count_=offer->count_;span_capacity_=offer->capacity_;
++                offer->logical_=offer->backing_=nullptr;
++                offer->taken_=cleaned=true;
++            }
++        }
++        *prepared=NativeAdrenoSystemPages{};
+     } else if(prepared || NativeAdrenoPoolAllocate(bytes,UINT64_C(1)<<bits,write_combined,&grant_)!=kIOReturnSuccess) {
+         /* A caller that offers prepared pages holds the driver's lock: the pool's zero fill maps its run in the kernel map and is not
+          * done under it (prepareSystem already asked the pool, outside the lock). */
+@@ -356,7 +406,7 @@
+     status=descriptor_ || grant_?kIOReturnSuccess:kIOReturnNoMemory;
+     if(status==kIOReturnSuccess) {
+         system_=true;prepared_=true;bytes_=bytes;backing_bytes_=backing;write_combined_=write_combined;owner_pid_=proc_selfpid();noteSystem((int64_t)backing,owner_pid_);
+-        if(descriptor_)status=descriptor_->getLength()==backing?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
++        if(descriptor_ && !spans_)status=descriptor_->getLength()==backing?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
+         /* Default-attribute pages may still hold the zero fill in this CPU's cache: written back before the GPU reads them (unless owned-coherent). */
+         if(status==kIOReturnSuccess && descriptor_ && !write_combined && !coherent && !cleaned) {
+             status=NativeAdrenoMaintainPhysicalSpans(backing_spans_,backing_span_count_,0,backing_bytes_,NativeAdrenoClean);
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -224,6 +224,10 @@
+ struct NativeAdrenoBoTrace {uint64_t entered;uint32_t kib,flags,limit_us,create_us,wire_us,clean_us,lock_us,dispatch_us,discard_us,spans;
+     int32_t status;uint32_t reserved;};
+ static_assert(sizeof(NativeAdrenoBoTrace)==56,"bo trace");
++namespace nx769j_methods {
++static bool spanActive();
++static void spanTrace(const NativeAdrenoBoTrace &,uint64_t,uint32_t);
++}
+ extern "C" {void (*native_adreno_bo_hook)(const NativeAdrenoBoTrace *);}
+ /* BoFrees whose pages were unwired and freed after the lock (the BoFree row of the boot log). */
+ extern "C" {volatile uint32_t native_adreno_freed_outside;}
+@@ -1369,7 +1373,8 @@
+         /* A BoAlloc's system pages are made and wired before the lock is taken (NativeAdrenoMemory::prepareSystem): i14aef633e spent 4.0 s
+          * in 5454 allocations under it, while every other process's submit, map and wait poll queued behind. The lock is held briefly
+          * first for the client's limits; pages the call does not take are given back after it. */
+-        NativeAdrenoSystemPages pages{};
++        NativeAdrenoSpanOffer spanOffer;
++        NativeAdrenoSystemPages &pages=spanOffer.pages;
+         const bool alloc=method==NativeAdrenoMethodBoAlloc && input && input_size==sizeof(NativeAdrenoAbiBoAlloc);
+         NativeAdrenoAbiBoAlloc request{};
+         uint64_t began=0,limited=0,made=0,wired=0,prepared=0,locked=0,dispatched=0;
+@@ -1492,3 +1497,3 @@
+         if(alloc && request.bytes>=(UINT64_C(256)<<10))
+-            if(void (*hook)(const NativeAdrenoBoTrace *)=native_adreno_bo_hook) {
++            if(auto hook=native_adreno_bo_hook;hook || nx769j_methods::spanActive()) {
+                 NativeAdrenoBoTrace trace{};
+@@ -1500,7 +1505,9 @@
+                 trace.clean_us=offered?microseconds(wired,prepared):0;
+                 trace.lock_us=microseconds(prepared,locked);trace.dispatch_us=microseconds(locked,dispatched);
+                 trace.discard_us=microseconds(dispatched,mach_absolute_time());trace.spans=spans;trace.status=int32_t(status);
+-                hook(&trace);
++                const uint32_t flags=(spanOffer.built()?32u:0u)|(spanOffer.taken()?64u:0u);
++                nx769j_methods::spanTrace(trace,dispatched,flags);
++                if(hook)hook(&trace);
+             }
+     }
+     native_adreno_metal_diag.inflight=0;

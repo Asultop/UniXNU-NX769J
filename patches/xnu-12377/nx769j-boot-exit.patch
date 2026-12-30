@@ -2,10 +2,44 @@ Report early tasks, Settings activation, storage exec and exit, and bounded exit
 
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1962,4 +1962,65 @@
+@@ -1962,4 +1962,127 @@
  }
 
 +#if DEVELOPMENT || DEBUG
++#if defined(__arm64__) && defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++#include <arm/thread.h>
++/* 24A446 arm64e Swift assertion ABI. Read only the numeric line argument. */
++static unsigned
++nx769j_assert_line(unsigned ui, const uintptr_t *frames, unsigned count,
++    const struct user64_dyld_all_image_infos *infos, int err)
++{
++	uint64_t slide = infos->sharedCacheSlide;
++	if (err || count < 2 || (ui != 64u && ui != 128u) ||
++	    infos->sharedCacheBaseAddress < slide ||
++	    infos->sharedCacheBaseAddress - slide != 0x180000000ULL ||
++	    frames[0] < slide || frames[0] - slide != 0x181edaf54ULL ||
++	    frames[1] < slide ||
++	    frames[1] - slide != (ui == 64u ? 0x1d2c79048ULL : 0x187060490ULL)) {
++		return 0;
++	}
++	struct arm_saved_state *state = get_user_regs(current_thread());
++	if (!state || !is_saved_state64(state)) {
++		return 0;
++	}
++	uint64_t fp = get_saved_state_fp(state);
++	uint64_t line = 0;
++	if (!fp || (fp & 15) || fp > UINT64_MAX - 23 ||
++	    copyin(fp + 16, &line, sizeof(line))) {
++		return 0;
++	}
++	if (ui == 64u ? line == 124 :
++	    (line == 88 || line == 108 || line == 139 || line == 147)) {
++		return (unsigned)line;
++	}
++	return 0;
++}
++#endif
++
 +/* Called before the normal coredump and panic, while this task can still fault. */
 +static void
 +nx769j_boot_exit(proc_t p, int rv)
@@ -28,9 +62,31 @@ Report early tasks, Settings activation, storage exec and exit, and bounded exit
 +		}
 +		return;
 +	}
++	enum { updater = 8192u, analytics = 16384u, biome = 32768u, power = 65536u };
 +	unsigned ui = !strcmp(p->p_name, "SpringBoard") ? 1u :
-+	    !strcmp(p->p_name, "backboardd") ? 2u : !strcmp(p->p_name, "Preferences") ? 4u : 0u;
++	    !strcmp(p->p_name, "backboardd") ? 2u :
++	    !strcmp(p->p_name, "Preferences") ? 4u :
++	    !strcmp(p->p_name, "lsd") ? 8u :
++	    !strcmp(p->p_name, "containermanagerd") ? 16u :
++	    !strcmp(p->p_name, "runningboardd") ? 32u :
++	    !strcmp(p->p_name, "securityd") ? 64u :
++	    !strcmp(p->p_name, "ClockPosterExtension") ? 128u :
++	    !strcmp(p->p_name, "CollectionsPoster") ? 256u :
++	    !strcmp(p->p_name, "PosterBoard") ? 512u :
++	    !strcmp(p->p_name, "installcoordinationd") ? 1024u :
++	    !strcmp(p->p_name, "IntelligencePlatformComputeServi") ? 2048u :
++	    !strcmp(p->p_name, "MercuryPosterExtension") ? 4096u :
++	    !strcmp(p->p_name, "analyticsd") ? analytics :
++	    !strcmp(p->p_name, "biomed") ? biome :
++	    !strcmp(p->p_name, "powerd") ? power :
++	    !strcmp(p->p_name, "spotlightknowledged.updater") ? updater : 0u;
++	const bool first_only = (ui & (updater | analytics | biome | power)) != 0;
 +	if (pid > 64 && !ui) {
++		return;
++	}
++	/* Capture one abnormal exit per diagnostic service. */
++	static unsigned captured;
++	if (first_only && (rv == 0 || (os_atomic_or_orig(&captured, ui, relaxed) & ui))) {
 +		return;
 +	}
 +	os_reason_t reason = p->p_exit_reason;
@@ -42,12 +98,11 @@ Report early tasks, Settings activation, storage exec and exit, and bounded exit
 +	}
 +
 +	/* A restart loop must not fill the console ring with stacks. */
-+	static unsigned captured;
-+	if (ui && (rv == 0 || (os_atomic_or_orig(&captured, ui, relaxed) & ui))) {
++	if (ui && !first_only && (rv == 0 || (os_atomic_or_orig(&captured, ui, relaxed) & ui))) {
 +		return;
 +	}
-+	const char *label = ui == 1 ? "SpringBoard" : ui == 2 ? "backboardd" :
-+	    ui == 4 ? "Preferences" : "init";
++	/* Preserve the process name when a service restarts after launch. */
++	const char *label = ui ? p->p_name : "init";
 +	uintptr_t frames[16];
 +	struct backtrace_user_info bt = BTUINFO_INIT;
 +	unsigned count = backtrace_user(frames, 16, NULL, &bt);
@@ -60,6 +115,13 @@ Report early tasks, Settings activation, storage exec and exit, and bounded exit
 +	printf("NX769J %s images err=%d main=0x%llx dyld=0x%llx cache=0x%llx slide=0x%llx frames=%u bt_err=%d\n",
 +	    label, err, (unsigned long long)first.imageLoadAddress, (unsigned long long)infos.dyldImageLoadAddress,
 +	    (unsigned long long)infos.sharedCacheBaseAddress, (unsigned long long)infos.sharedCacheSlide, count, bt.btui_error);
++#if defined(__arm64__) && defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	if (ui == 64u || ui == 128u) {
++		unsigned line = nx769j_assert_line(ui, frames, count, &infos, err);
++		printf("NX769J ASSERT name=%s pid=%d line=%u known=%u\n",
++		    label, pid, line, (unsigned)(line != 0));
++	}
++#endif
 +	for (unsigned i = 0; i < count; ++i) {
 +		printf("NX769J %s frame %u pc=0x%llx\n", label, i, (unsigned long long)frames[i]);
 +	}
@@ -68,7 +130,7 @@ Report early tasks, Settings activation, storage exec and exit, and bounded exit
 +
  static void
  proc_handle_critical_exit(proc_t p, int rv)
-@@ -2048,4 +2109,7 @@
+@@ -2048,4 +2171,7 @@
  	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
 
 +#if DEVELOPMENT || DEBUG
@@ -90,10 +152,10 @@ Report early tasks, Settings activation, storage exec and exit, and bounded exit
 -}
 +#if DEVELOPMENT || DEBUG
 +	/* Image activation precedes the first user frame. It does not prove a launch. */
-+	if (!strcmp(p->p_name, "Preferences") && proc_getpid(p) <= 1024) {
++	if ((!strcmp(p->p_name, "Preferences") || !strcmp(p->p_name, "SpringBoard")) && proc_getpid(p) <= 1024) {
 +		int early = 0;
 +		if (PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) && early == 1) {
-+			printf("NX769J Preferences activation pid=%d\n", proc_getpid(p));
++			printf("NX769J %s activation pid=%d\n", p->p_name, proc_getpid(p));
 +		}
 +	}
 +#endif
@@ -132,3 +194,14 @@ Report early tasks, Settings activation, storage exec and exit, and bounded exit
 +#endif
  		proc_knote(p, NOTE_EXEC);
  	}
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -3538,5 +3538,8 @@
+ 	else {
+ 		do {
+ 			if (!_wireCount) {
++#if DEVELOPMENT || DEBUG
++				OSReportWithBacktrace("NX769J unwired descriptor flags=0x%x", (unsigned)_flags);
++#endif
+ 				panic("IOGMD: not wired for the IODMACommand");
+ 			}

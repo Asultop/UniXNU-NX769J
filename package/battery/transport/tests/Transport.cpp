@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../Transport.h"
-#include "MappedEdge.h"
+#include "../GlinkHandoff.h"
+#include "Smp2pEdge.h"
 #include <cassert>
 #include <cstring>
 #include <initializer_list>
@@ -504,12 +505,148 @@ static void adapterGates() {
     e.in[4] = 1;
     assert(e.step() == Step::Reconnect && !e.link.bound() && e.kicks == 1);
     e.in[9] = 0;
+    assert(!e.link.bind(5, o)); // A new epoch cannot absorb an unfinished restart.
+    e.in[4] = 0;
     assert(!e.link.bind(4, o) && e.link.bind(5, o));
     e.time = {5, 0};
     e.in[9] = 2;
     assert(e.step() == Step::Progress && e.d[1] == 16);
     e.in[9] = 0;
     assert(e.step() == Step::Reconnect && !e.link.bound());
+}
+
+static void adapterIdentity() {
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        Edge e;
+        if (!mode) e.item(e.Rx, 513, e.RxSize);
+        if (mode == 1) e.in[4] = Smp2p::RestartAck;
+        assert(e.link.bind(4, e.owner()) == (mode != 1));
+        if (!mode) e.addRx(); // A renamed allocation predates the baseline.
+        if (mode == 2) e.in[4] = Smp2p::RestartAck;
+        e.in[9] = Smp2p::Ready;
+        assert(e.step() == (mode == 1 ? Step::Stale : Step::Reconnect));
+        assert(!e.link.bound() && !e.d[1] && !e.d[2] && !e.tx[0] && !e.kicks);
+    }
+    // Reject an alias both at enrollment and on the final rescan before
+    // VERSION. The diagnostic survey alone will find the original first.
+    for (unsigned id : {478u, 479u, 480u, 429u, 443u}) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            Edge e;
+            const bool late = mode & 1;
+            if (late) assert(e.link.bind(4, e.owner()));
+            if (mode & 2) {
+                auto *header = e.part + e.part[2] / 4 - 8;
+                header[0] = (id << 16) | 0xa5a5;
+                header[1] = 64;
+                header[2] = 0;
+                e.part[4] -= 32 + 64;
+            } else {
+                e.item(e.Part + e.part[3] + 16, id, 64);
+                e.part[3] += 16 + 64;
+            }
+            if (late) {
+                e.in[9] = Smp2p::Ready;
+                assert(e.step() == Step::Reconnect && e.step() == Step::Stale);
+            } else {
+                assert(!e.link.bind(4, e.owner()));
+            }
+            assert(!e.link.bound() && !e.d[1] && !e.d[2] && !e.tx[0] && !e.kicks);
+        }
+    }
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        Edge e;
+        auto *toc = e.mem + e.Table / 4;
+        assert(e.link.bind(4, e.owner()));
+        switch (mode) {
+        case 0:
+            toc[2] = 2;
+            std::memcpy(toc + 20, toc + 8, 48);
+            break;
+        case 1: toc[12] = 64; break;
+        case 2: e.in[1] |= 0x4000; break;
+        case 3: e.in[3] = 0x1000f; break;
+        case 4:
+            std::memcpy(e.in + 10, e.in + 5, 20);
+            std::memset(e.in + 5, 0, 20);
+            e.in[3] = 0x20010; // A low sample in a different slot is not a fresh baseline.
+            break;
+        case 5:
+            e.in[3] = 0x20010; // A neighbor may appear without moving slave-kernel.
+            assert(e.step() == Step::Idle && e.link.bound());
+            e.in[3] = 0x10010;
+            break;
+        }
+        assert(e.step() == Step::Reconnect && !e.link.bound());
+        e.in[mode == 4 ? 14 : 9] = Smp2p::Ready;
+        assert(e.step() == Step::Stale && !e.d[1] && !e.d[2] && !e.tx[0] && !e.kicks);
+    }
+    Edge e;
+    auto owner = e.owner();
+    owner.smem = reinterpret_cast<volatile uint32_t *>(UINTPTR_MAX - 3);
+    assert(!e.link.bind(4, owner) && !e.checks);
+}
+
+static void handoffClose() {
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        Smp2pEdge e;
+        GlinkHandoff link;
+        auto owner = e.smpOwner();
+        owner.doorbell = [](void *ctx, uint32_t client, uint32_t signal) {
+            auto *edge = static_cast<Smp2pEdge *>(ctx);
+            assert(!edge->held);
+            return signal ? Smp2pEdge::bell(ctx, client, signal) : MappedEdge::ring(edge, client, signal);
+        };
+        GlinkHandoff::Proof proof{4, 1, NX769J_CHARGER_MAGIC, 'a', {}};
+        Stamp time{4, 20};
+        Result event{};
+        auto tick = [&]() { return link.service(time, event); };
+        assert(link.bind(4, owner, proof) && tick() == Step::Progress);
+        e.addPeer();
+        assert(tick() == Step::Idle);
+        e.addRx();
+        e.in[9] = Smp2p::Ready;
+        const uint32_t open[] = {Peer::AP | glink::VersionAck, glink::Reuse, Peer::DSP | glink::Open,
+                                 19, 0, 0, 0, 0, 0, 0, Peer::AP | glink::OpenAck, 0};
+        std::memcpy(e.rx, open, sizeof(open));
+        std::memcpy(e.rx + 4, BatteryTransport::Channel, sizeof(BatteryTransport::Channel));
+        e.d[3] = sizeof(open);
+        for (unsigned i = 0; i < 3; ++i) assert(tick() == Step::Progress);
+        assert(link.up() && e.d[1] == 48 && e.d[2] == sizeof(open));
+        auto push = [&](uint32_t cmd, uint32_t value) {
+            e.rx[e.d[3] / 4] = Peer::DSP | cmd;
+            e.rx[e.d[3] / 4 + 1] = value;
+            e.d[3] = (e.d[3] + 8) % e.RxSize;
+        };
+        if (mode == 4) {
+            // Fill TX with rejected oversized requests. A long-lived channel
+            // gets its own closing wait if both replies cannot fit yet.
+            for (unsigned pos = 48; pos < e.TxSize - 24; pos += 8) {
+                push(glink::IntentRequest, 1025);
+                assert(tick() == Step::Progress && e.d[1] == pos + 8);
+            }
+            time.ms += Battmgr::FreshMs;
+        }
+        const auto head = e.d[1], tail = e.d[2], kicks = e.kicks;
+        push(glink::Close, 0);
+        if (mode == 1) e.deliver = false;
+        if (mode == 2) e.denyAt = e.grants + 6; // Last owner check under the lock.
+        if (mode == 3) e.in[9] |= Smp2p::Fatal;
+        if (mode == 4) {
+            assert(tick() == Step::Blocked && !link.up() && !link.fresh(time));
+            assert(e.d[1] == head && e.d[2] == tail && e.kicks == kicks);
+            e.d[0] = head;
+            ++time.ms;
+        }
+        assert(tick() == Step::Reconnect && !link.bound() && !e.held && event == Result::Ignored);
+        assert(tick() == Step::Stale && !link.refresh(4) && !link.fresh(time) && !link.bind(4, owner, proof));
+        if (mode == 2 || mode == 3) {
+            assert(e.d[1] == head && e.d[2] == tail && e.kicks == kicks);
+        } else {
+            assert(e.d[1] == head + 16 && e.d[2] == e.d[3] && e.kicks == kicks + 1);
+            assert(e.tx[head / 4] == (Peer::DSP | glink::CloseAck));
+            assert(e.tx[head / 4 + 2] == (Peer::AP | glink::Close));
+        }
+    }
 }
 
 static void adapterWrap() {
@@ -626,6 +763,8 @@ static void adapterFailures() {
 
 int main() {
     adapterGates();
+    adapterIdentity();
+    handoffClose();
     adapterWrap();
     adapterBackpressure();
     adapterLargeRx();

@@ -22,6 +22,10 @@ static unsigned mapped, advance;
 static bool change;
 static const auto hw = dpu::sm8650();
 static const auto model = state(hw, kNx769j);
+// MinGW PE resolves an undefined weak function to 0x100000000 and calls it
+// unconditionally above -O0. Define the runtime symbol explicitly in this
+// host fixture; zero keeps the firmware horizontal-total fallback path.
+extern "C" unsigned native_legacy_refresh_hz(void) { return 0; }
 IODeviceMemory *IODeviceMemory::withRange(uint64_t base, uint64_t size) {
     assert(mapped < 4 && !(size % 4));
     bases[mapped] = base;

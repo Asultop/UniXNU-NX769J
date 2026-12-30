@@ -1,0 +1,90 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -243,7 +243,18 @@
+     NativeAdrenoCacheOperation op;
+     IOReturn status;
+ };
+-thread_call_t gReadCleanWorkers[3]={nullptr,nullptr,nullptr};
++#if defined(NX769J_GPU_CLEAN_GROUPS) && NX769J_GPU_CLEAN_GROUPS
++// Keep the original three HIGH callbacks for writes and invalidation.
++// Only a large CVAC pass may borrow the two additional call groups.
++constexpr unsigned kReadCleanSlots=5;
++#else
++constexpr unsigned kReadCleanSlots=3;
++#endif
++thread_call_t gReadCleanWorkers[kReadCleanSlots]={};
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++static_assert(NativeAdrenoClean==0 && NativeAdrenoCleanInvalidate==1 && NativeAdrenoInvalidate==2);
++extern "C" void nx769j_gpu_clean_sample(uint64_t,uint64_t,uint64_t,unsigned,unsigned,unsigned,bool);
++#endif
+ bool gReadCleanWorkerBusy=false;
+ void runReadCleanTail(thread_call_param_t,thread_call_param_t context)
+ {
+@@ -252,10 +263,15 @@
+ }
+ thread_call_t ensureReadCleanWorker(unsigned idx)
+ {
+-    if(idx>=3u)return nullptr;
++    if(idx>=kReadCleanSlots)return nullptr;
+     thread_call_t worker=__atomic_load_n(&gReadCleanWorkers[idx],__ATOMIC_ACQUIRE);
+     if(worker)return worker;
+-    worker=thread_call_allocate_with_priority(runReadCleanTail,nullptr,THREAD_CALL_PRIORITY_HIGH);
++    // XNU normally executes HIGH calls serially. KERNEL and USER have
++    // separate pending queues and allow parallel work. The caller still
++    // joins every submitted job or executes a canceled job itself.
++    const auto priority=idx==3?THREAD_CALL_PRIORITY_KERNEL:
++                        idx==4?THREAD_CALL_PRIORITY_USER:THREAD_CALL_PRIORITY_HIGH;
++    worker=thread_call_allocate_with_priority(runReadCleanTail,nullptr,priority);
+     if(!worker)return nullptr;
+     thread_call_t empty=nullptr;
+     if(!__atomic_compare_exchange_n(&gReadCleanWorkers[idx],&empty,worker,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE)) {
+@@ -271,6 +287,9 @@
+         return kIOReturnBadArgument;
+     const uint64_t began=mach_absolute_time();
+     IOReturn status=kIOReturnSuccess;
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++    unsigned started=0,canceled=0;
++#endif
+     bool idle=false;
+     if(bytes>=512u*1024u && ml_get_interrupts_enabled() &&
+         !ml_at_interrupt_context() && !get_preemption_level() &&
+@@ -279,10 +298,17 @@
+         thread_call_t workers[3]={nullptr,nullptr,nullptr};
+         unsigned nWorkers=0;
+         for(unsigned w=0;w<wantWorkers;++w) {
+-            thread_call_t tc=ensureReadCleanWorker(w);
++            unsigned slot=w;
++#if defined(NX769J_GPU_CLEAN_GROUPS) && NX769J_GPU_CLEAN_GROUPS
++            if(w && op==NativeAdrenoClean)slot=w+2u;
++#endif
++            thread_call_t tc=ensureReadCleanWorker(slot);
+             if(!tc)break;
+             workers[nWorkers++]=tc;
+         }
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++        started=nWorkers;
++#endif
+         if(nWorkers) {
+             const unsigned parts=nWorkers+1u;
+             const size_t chunk=(bytes/parts)&~size_t(4095u);
+@@ -298,6 +324,9 @@
+             status=walkPhysicalSpans(spans,count,offset,chunk,op);
+             for(unsigned w=0;w<nWorkers;++w) {
+                 if(thread_call_cancel_wait(workers[w])) {
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++                    canceled|=1u<<w;
++#endif
+                     if(!status)runReadCleanTail(nullptr,&jobs[w]);
+                     else jobs[w].status=status;
+                 }
+@@ -311,6 +340,10 @@
+     } else {
+         status=walkPhysicalSpans(spans,count,offset,bytes,op);
+     }
++#if defined(NX769J_GPU_CLEAN_TRACE) && NX769J_GPU_CLEAN_TRACE
++    if(bytes>=2u*1024u*1024u)
++        nx769j_gpu_clean_sample(began,mach_absolute_time(),bytes,unsigned(op),started,canceled,status!=0);
++#endif
+     if(status)return status;
+     noteMaintenance(began,bytes);
+     return kIOReturnSuccess;

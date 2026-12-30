@@ -1,0 +1,84 @@
+--- a/ObserverEpss.cpp
++++ b/ObserverEpss.cpp
+@@ -260,7 +260,13 @@
+     printf("NX769J DVFS stop d=%u reason=%s\n", id, why);
+ }
+ 
+-void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
++// Reuse one inventory and base row per domain for this sample only.
++// The MMIO ownership, voltage and thermal checks stay on the write path.
++struct FrameRows {
++    bool valid;
++    unsigned base;
++};
++void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp, FrameRows rows) {
+     auto &p = policies[id];
+     if (p.failed) return;
+     auto &lut = tables[id];
+@@ -269,7 +275,7 @@
+     // Do not guess how another firmware assigns per-core requests.
+     uint32_t enable = readReg(regs, 0), ctrl = readReg(regs, ep::ControlOffset);
+     uint32_t req = readReg(regs, ep::requestOffset());
+-    if (!lut.matches(id)) return stop(id, "inventory");
++    if (!rows.valid) return stop(id, "inventory");
+     if (enable == UINT32_MAX || !(enable & 1) || (ctrl & 1) || req >= kRows ||
+         readReg(regs, ep::StateOffset) == UINT32_MAX) return stop(id, "layout");
+     if (!p.started && !p.start(lut, req)) return stop(id, "request");
+@@ -279,8 +285,9 @@
+     // the R385 limit. Keep raw request indices separate from policy rows.
+     // Thermal hysteresis must run over the usable rows so that a warm
+     // sample can lower the cap even when it is below the original floor.
+-    const unsigned base = lut.atMost(kPrelinkLimitKHz);
+-    const unsigned limit = lut.atMost(frameDemand.ceiling[id]);
++    const unsigned base = rows.base;
++    const unsigned limit = frameDemand.ceiling[id] == kPrelinkLimitKHz ?
++        base : lut.atMost(frameDemand.ceiling[id]);
+     if (lut.khz[base] > kPrelinkLimitKHz || lut.khz[limit] > frameDemand.ceiling[id] || !lut.containsRequest(req) ||
+         readReg(regs, ep::lutOffset(req)) != lut.words[req]) return stop(id, "inventory");
+     // Run the original thermal hysteresis on the original rows. A
+@@ -299,11 +306,19 @@
+     auto &scan = scanHint[id];
+     // Keep current/last bound to the actual hardware for ownership and
+     // stop checks. Evaluate the unboosted trajectory on a local copy.
+-    auto demand = p;
+-    if (scan.active) demand.current = scan.normal;
+-    unsigned target = demand.choose(lut, busy, touch, frames);
+-    p.low = demand.low;
+-    p.hints = demand.hints;
++    unsigned target;
++    if (touch) {
++        // Policy::choose always selects the admitted ceiling on touch.
++        target = p.ceiling;
++        p.low = 0;
++        ++p.hints;
++    } else {
++        auto demand = p;
++        if (scan.active) demand.current = scan.normal;
++        target = demand.choose(lut, busy, false, frames);
++        p.low = demand.low;
++        p.hints = demand.hints;
++    }
+     scan.normal = target;
+     scan.active = target < p.ceiling && scanAllowed(busy, touch, frames);
+     if (scan.active) {
+@@ -455,12 +470,16 @@
+     const bool finger = nsSince(now,__atomic_load_n(&touchStart,__ATOMIC_ACQUIRE)) < 180000000;
+     bool healthy = !late && !thermalStop.active && nsSince(now,lastThermal) <= 150000000 &&
+                    !nx769j_gpu_admission_closed();
+-    for (unsigned i = 1; i < kDomains; ++i)
+-        healthy &= policies[i].started && !policies[i].conservative && !policies[i].failed &&
+-                   tables[i].matches(i) && policies[i].thermal.row == tables[i].atMost(kPrelinkLimitKHz);
++    FrameRows rows[kDomains]{};
++    for (unsigned i = 1; i < kDomains; ++i) {
++        rows[i].valid = !policies[i].failed && tables[i].matches(i);
++        if (rows[i].valid) rows[i].base = tables[i].atMost(kPrelinkLimitKHz);
++        healthy &= policies[i].started && !policies[i].conservative && rows[i].valid &&
++                   policies[i].thermal.row == rows[i].base;
++    }
+     frameDemand.update(supply, temperature, healthy, busy, frames || finger, finger);
+     if (frameDemand.l3KHz) voteL3(frameDemand.l3KHz);
+-    for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample);
++    for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample, rows[i]);
+     if (!frameDemand.l3KHz || policies[1].failed || policies[2].failed || policies[3].failed)
+         voteL3(0);
+     if (report)

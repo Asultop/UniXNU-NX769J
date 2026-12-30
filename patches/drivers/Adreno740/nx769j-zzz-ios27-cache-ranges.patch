@@ -1,0 +1,71 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -6,6 +6,7 @@
+ #include <kern/clock.h>
+ #include <vm/memory_types.h>
+ extern "C" vm_offset_t phystokv(uint64_t pa);
++extern "C" vm_map_address_t phystokv_range(uint64_t pa,vm_size_t *max_len);
+ extern "C" uint64_t gPhysBase,gPhysSize;   /* the physical range phystokv covers (the kernel's own DRAM); anything else panics in phystokv */
+ extern "C" void pmap_set_cache_attributes(ppnum_t pn,unsigned int cacheattr);
+ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
+@@ -120,22 +121,51 @@
+         const size_t line=(size_t)4<<((ctr>>16)&15);
+         if(line>4096) {enable_preemption();return kIOReturnUnsupported;}
+         __asm__ volatile("dsb sy":::"memory");
+-        for(unsigned run=0;run<64 && cursor<end;++run,cursor+=4096) {
++        const size_t batchEnd=end-cursor>64*4096?cursor+64*4096:end;
++        while(cursor<batchEnd) {
+             if(i==count) {status=kIOReturnBadArgument;break;}
+             const auto &span=spans[i];
+             if(!span.physical || !span.bytes || ((span.offset|span.physical|span.bytes)&4095) ||
+                span.physical>UINT64_MAX-span.bytes || span.offset>UINT64_MAX-span.bytes ||
+                cursor<span.offset || cursor-span.offset>=span.bytes) {status=kIOReturnBadArgument;break;}
++            const uint64_t remaining=span.bytes-(cursor-span.offset);
+             const uint64_t page=span.physical+(cursor-span.offset);
+-            if(cursor-span.offset+4096==span.bytes)++i;
+-            if(page<gPhysBase || page-gPhysBase>=gPhysSize)continue;
+-            const vm_offset_t alias=phystokv(page);
+-            if(!alias) {status=kIOReturnUnsupported;break;}
+-            for(uintptr_t address=alias,stop=alias+4096;address<stop;address+=line) {
+-                if(op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");
+-                else if(op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");
+-                else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
++            size_t chunk=4096;
++            if(page>=gPhysBase && page-gPhysBase<gPhysSize) {
++                vm_offset_t alias;
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++                // Never infer virtual adjacency from PA order. XNU may stop
++                // at a shorter aperture boundary or return just one page.
++                size_t cap=batchEnd-cursor;
++                if(cap>remaining)cap=remaining;
++                const uint64_t dram=gPhysSize-(page-gPhysBase);
++                if(cap>dram)cap=dram&~uint64_t(4095);
++                if(cap>4096) {
++                    vm_size_t mapped=cap;
++                    alias=phystokv_range(page,&mapped);
++                    if(!mapped || (mapped&4095) || mapped>cap) {status=kIOReturnUnsupported;break;}
++                    chunk=mapped;
++                } else
++#endif
++                {
++                    alias=phystokv(page);
++                }
++                if(!alias || (alias&4095) || alias>UINTPTR_MAX-chunk) {status=kIOReturnUnsupported;break;}
++                const uintptr_t stop=alias+chunk;
++                // Keep the operation choice outside the cache-line loop.
++                if(op==NativeAdrenoClean) {
++                    for(uintptr_t address=alias;address<stop;address+=line)
++                        __asm__ volatile("dc cvac, %0"::"r"(address):"memory");
++                } else if(op==NativeAdrenoCleanInvalidate) {
++                    for(uintptr_t address=alias;address<stop;address+=line)
++                        __asm__ volatile("dc civac, %0"::"r"(address):"memory");
++                } else {
++                    for(uintptr_t address=alias;address<stop;address+=line)
++                        __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
++                }
+             }
++            cursor+=chunk;
++            if(chunk==remaining)++i;
+         }
+         __asm__ volatile("dsb sy":::"memory");
+         enable_preemption();

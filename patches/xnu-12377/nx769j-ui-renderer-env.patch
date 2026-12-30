@@ -1,0 +1,52 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6957,6 +6957,29 @@
+ 	return any;
+ }
+ 
++/* Keep software rendering on iconservicesagent until IconRendering can
++ * produce complete image layers. SpringBoard stays on the Metal path so
++ * wallpaper and liquid glass can start. */
++static bool
++exec_ui_renderer_env(struct image_params *imgp, char *env, size_t size)
++{
++	static const char value[] = "FORCE_SOFTWARE_RENDERER=1";
++	const char *name;
++	size_t length;
++
++	if (size < sizeof(value) || imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	length = imgp->ip_ndp->ni_cnd.cn_namelen;
++	if (length != sizeof("iconservicesagent") - 1 ||
++	    strncmp(name, "iconservicesagent", length) != 0) {
++		return false;
++	}
++	memcpy(env, value, sizeof(value));
++	return true;
++}
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -7132,6 +7155,19 @@
+ 	}
+ 
+ 	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++
++	if (exec_ui_renderer_env(imgp, inject_env, sizeof(inject_env))) {
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+ 			goto bad;

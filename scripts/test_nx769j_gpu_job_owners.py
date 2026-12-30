@@ -14,6 +14,9 @@ FIXTURE = r'''
 #include "GpuJobOwners.h"
 #include <cassert>
 
+static unsigned smpWakes;
+extern "C" void nx769j_smp_wake(void) { ++smpWakes; }
+
 int main()
 {
     using nx769j_gpu::GpuJobOwners;
@@ -36,6 +39,16 @@ int main()
     assert(preferences == GpuJobOwners::Preferences && widgetDefault == GpuJobOwners::WidgetDefault);
     assert(widgetHome == GpuJobOwners::WidgetHome && weather == GpuJobOwners::Weather);
     assert(weatherWidget == GpuJobOwners::WeatherWidget && calendarWidget == GpuJobOwners::CalendarWidget);
+    // The full executable fits 24A446 p_name. A 16-character p_comm loses its suffix.
+    static_assert(sizeof("CalendarWidgetExtension") <= 33);
+    static_assert(sizeof("CalendarWidgetExtension") <= GpuJobOwners::ProcessNameBytes);
+    const auto extension = GpuJobOwners::classify("CalendarWidgetExtension");
+    assert(extension == calendarWidget);
+    owners.note(extension, GpuJobOwners::Submitted, 237, 17);
+    assert(owners.read(calendarWidget, GpuJobOwners::Submitted).pid == 237);
+    for (const char *other : {"CalendarWidgetEx", "CalendarWidgetExten", "CalendarWidgetExtensio",
+                              "CalendarWidgetExtension2", "XCalendarWidgetExtension", "calendarwidgetextension"})
+        assert(GpuJobOwners::classify(other) == GpuJobOwners::Unknown);
     assert(posterBoard == GpuJobOwners::Poster && posterExtension == GpuJobOwners::Poster);
     assert(posterProvider == GpuJobOwners::Poster && unknown == GpuJobOwners::Unknown);
     assert(vktest == GpuJobOwners::VkTest && mtltest == GpuJobOwners::MtlTest);
@@ -66,7 +79,12 @@ int main()
     owners.note(backboardd, GpuJobOwners::Submitted, 55, 0); // no accepted fence
     owners.note(backboardd, GpuJobOwners::Submitted, 0, 20); // no process
     const auto absent = owners.read(backboardd, GpuJobOwners::Submitted);
-    assert(!absent.count && !absent.pid && !absent.fence);
+    assert(!absent.count && !absent.pid && !absent.fence && !smpWakes);
+
+    owners.note(backboardd, GpuJobOwners::Submitted, 61, 40);
+    assert(owners.read(backboardd, GpuJobOwners::Submitted).count == 1 && smpWakes == 1);
+    owners.note(backboardd, GpuJobOwners::Retired, 61, 40);
+    assert(smpWakes == 1);
 
     owners.note(springboard, GpuJobOwners::Submitted, 71, 23);
     owners.note(springboard, GpuJobOwners::Dropped, 71, 23);
@@ -91,6 +109,8 @@ int main()
     assert(owners.read(widgetDefault, GpuJobOwners::Retired).count == 1);
     assert(owners.read(posterBoard, GpuJobOwners::Retired).count == 1);
     assert(owners.read(unknown, GpuJobOwners::Submitted).count == 1);
+    owners.note(backboardd, GpuJobOwners::Submitted, 62, 41);
+    assert(smpWakes == 2);
     const auto last = owners.read(vktest, GpuJobOwners::Retired);
     assert(last.count == 64 && last.pid == 163 && last.fence == 88);
 }

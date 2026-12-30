@@ -51,6 +51,34 @@ def sdk_path(explicit):
     return subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
 
 
+def check_build_inputs(sdk, archives, signing):
+    """Catch kernel-only SDKs and no-op host tools before compiling the plugin."""
+    problems = []
+    frameworks = Path(sdk) / 'System/Library/Frameworks'
+    for name in ('Foundation', 'Metal', 'IOSurface'):
+        header = frameworks / f'{name}.framework/Headers/{name}.h'
+        if name == 'IOSurface' and all((header.parent / h).is_file()
+                                       for h in ('IOSurfaceRef.h', 'IOSurfaceObjC.h')):
+            continue
+        if not header.is_file():
+            problems.append(f'missing iOS SDK header {header}')
+    for archive in archives:
+        if not archive.is_file() or not archive.stat().st_size:
+            problems.append(f'missing or empty Mesa archive {archive}')
+    if signing:
+        tool = shutil.which('codesign')
+        if not tool:
+            problems.append('missing codesign')
+        else:
+            # A real verifier must reject this unsigned Python source.
+            result = subprocess.run([tool, '--verify', '--strict', str(Path(__file__).resolve())],
+                                    capture_output=True)
+            if result.returncode == 0:
+                problems.append(f'{tool} accepted unsigned source during verification')
+    if problems:
+        raise SystemExit('NativeMetal build prerequisites failed\n' + '\n'.join(problems))
+
+
 def clang_path(explicit_sdk):
     if explicit_sdk:
         return 'clang++'
@@ -146,6 +174,30 @@ def objc_compile_command(clangxx, sdk, target, nativemetal, source, output):
         '-c', str(source), '-o', str(output),
     ]
     return flags
+
+
+def build_tb710fu_ycbcr(source, obj, sdk, dry_run):
+    """Build the matching TB710FU shader and expose the header through -I obj."""
+    shader = source.with_name('ycbcr_convert.metal')
+    generator = source.with_name('make_ycbcr_blob.py')
+    if not shader.is_file() or not generator.is_file():
+        raise SystemExit('Incomplete TB710FU YCbCr compiler inputs')
+    air = obj / 'ycbcr_convert.air'
+    library = obj / 'ycbcr_convert.metallib'
+    header = obj / 'ycbcr_convert_blob.h'
+    run(['xcrun', '--sdk', sdk, 'metal', '-c', shader, '-o', air,
+         '-mios-version-min=17.0'], dry_run=dry_run)
+    run(['xcrun', '--sdk', sdk, 'metallib', air, '-o', library], dry_run=dry_run)
+    run([sys.executable, '-B', generator, library, header], dry_run=dry_run)
+    if dry_run:
+        return None
+    data = library.read_bytes()
+    if data[:4] != b'MTLB' or b'nm_v2_ycbcr420_to_rgba' not in data:
+        raise SystemExit('Invalid TB710FU YCbCr metallib')
+    if (','.join(str(b) for b in data)) not in header.read_text(encoding='ascii'):
+        raise SystemExit('TB710FU shader embedding mismatch')
+    return {'source_sha256': sha256(shader), 'metallib_sha256': sha256(library),
+            'header_sha256': sha256(header)}
 
 
 def build_scanout_shader(source, obj, sdk, dry_run):
@@ -257,7 +309,23 @@ def main():
     parser.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 1))
     args = parser.parse_args()
 
+    profile = os.environ.get('NX769J_METAL_PROFILE', '')
+    mainline = None
+    if profile == 'mainline':
+        import nx769j_nativemetal_mainline as upstream
+        if args.pins == DEFAULT_PINS:
+            args.pins = upstream.PINS
+        if (args.skip_rust or args.rust_library or args.skip_sign or args.probe_only or
+                args.entitlements != DEFAULT_ENTITLEMENTS):
+            raise SystemExit('Mainline requires a fresh complete signed arm64e build')
+        if (not args.mesa_build or args.out.exists() or args.out.is_symlink() or
+                args.out.resolve().is_relative_to(args.nativemetal.resolve())):
+            raise SystemExit('Mainline requires Mesa and a fresh output separate from the source')
     pins = json.loads(args.pins.read_text(encoding='utf-8'))
+    if profile == 'mainline':
+        mainline = upstream.verify_inputs(args.nativemetal, pins, args.mesa_build)
+    elif pins.get('metal_profile') == 'mainline' or (args.nativemetal / '.unixnu-ios27-mainline.json').exists():
+        raise SystemExit('Use NX769J_METAL_PROFILE=mainline with the mainline sources')
     target = pins['target']
     backend_audit = None
     pac_audit = None
@@ -275,6 +343,8 @@ def main():
         if sha256(args.pac_rewriter) != expected:
             raise SystemExit('PAC rewriter differs from the reviewed UniXNU implementation')
     if not args.dry_run:
+        archives = [] if args.probe_only else [args.mesa_build / name for name in pins['mesa_archives']]
+        check_build_inputs(sdk, archives, not args.skip_sign)
         if not Path(args.nativemetal).is_dir():
             raise SystemExit(f'missing NativeMetal checkout: {args.nativemetal}')
         if args.mesa_build and not Path(args.mesa_build).is_dir():
@@ -284,8 +354,20 @@ def main():
         if not args.skip_sign and not args.entitlements.is_file():
             raise SystemExit(f'missing probe entitlements: {args.entitlements}')
     out.mkdir(parents=True, exist_ok=True)
+    identity_flags = []
+    if mainline:
+        identity_header = out / 'NxNativeMetalIdentity.h'
+        identity_flags = ['-include', str(identity_header)]
+        if mainline['ca_note'] is not True:
+            raise SystemExit('Expected mainline CA readback configuration')
+        if not args.dry_run:
+            tag = upstream.marker(mainline).decode('ascii')
+            identity_header.write_text(
+                f'__attribute__((used)) static const char nxNativeMetalIdentity[] = "{tag}";\n',
+                encoding='ascii')
 
     scanout_shader = None
+    tb710fu_ycbcr = None
     if not args.probe_only:
         required = [args.nativemetal / 'cpp/pm4-a740/src', args.nativemetal / 'cpp/air-to-nir/src',
                     args.nativemetal / 'objc/NativeAdrenoMetalV2']
@@ -357,8 +439,11 @@ def main():
             raise SystemExit('incomplete NX769J presenter source pair')
         if shader.is_file():
             scanout_shader = build_scanout_shader(shader.resolve(), obj, sdk, args.dry_run)
+        if mainline and mainline['nativemetal_revision'] == '7b8620cbd28a257d87d67d1ce3298dd4ad7f8911':
+            tb710fu_ycbcr = build_tb710fu_ycbcr(objc_source, obj, sdk, args.dry_run)
         objc_object = obj / 'NativeAdrenoMetalV2.o'
-        run(objc_compile_command(clangxx, sdk, target, args.nativemetal, objc_source, objc_object),
+        objc_options = ['-DNX769J_CA_NOTE=1'] if mainline else []
+        run(objc_compile_command(clangxx, sdk, target, args.nativemetal, objc_source, objc_object) + identity_flags + objc_options,
             dry_run=args.dry_run)
         plugin = unsigned_bundle / 'NativeAdrenoMetal'
         run(link_command(clangxx, sdk, target, objc_object, rust_library, pm4_archive, air_archive,
@@ -377,7 +462,7 @@ def main():
     probe_source = args.nativemetal / 'tools/nm-gpubench/nm_gpubench.mm'
     unsigned_probe = out / 'unsigned/nm-gpubench'
     unsigned_probe.parent.mkdir(parents=True, exist_ok=True)
-    run(probe_command(clangxx, sdk, target, probe_source, unsigned_probe), dry_run=args.dry_run)
+    run(probe_command(clangxx, sdk, target, probe_source, unsigned_probe) + identity_flags, dry_run=args.dry_run)
     if not args.dry_run:
         audit_architecture(unsigned_probe, target)
 
@@ -408,12 +493,17 @@ def main():
 
     manifest = {
         'scanout_shader': scanout_shader,
+        **({'tb710fu_ycbcr': tb710fu_ycbcr} if tb710fu_ycbcr else {}),
         'pins': pins,
         'sdk': sdk,
         'hardware_backend': backend_audit,
         'pac_boundary': pac_audit,
         'outputs': {},
     }
+    if mainline:
+        manifest['mainline'] = upstream.verify_inputs(args.nativemetal, pins, args.mesa_build)
+        if manifest['mainline'] != mainline:
+            raise SystemExit('Mainline sources changed during compilation')
     for relative in ([] if args.probe_only else ['signed/NativeAdrenoMetal.bundle/NativeAdrenoMetal',
                                                   'signed/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources',
                                                   'signed/NativeAdrenoMetal.bundle/Info.plist']) + [
@@ -421,6 +511,8 @@ def main():
         path = out / relative
         entry = {'bytes': path.stat().st_size, 'sha256': sha256(path)}
         if relative.endswith(('nm-gpubench', 'vktest')) or relative.endswith('/NativeAdrenoMetal'):
+            if mainline and path.read_bytes().count(upstream.marker(mainline)) != 1:
+                raise SystemExit('Missing mainline source identity in ' + relative)
             entry['cdhash'] = cdhash(path)
         manifest['outputs'][relative] = entry
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')

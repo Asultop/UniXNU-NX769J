@@ -1,0 +1,155 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3798,8 +3798,32 @@
+     NMV2PhysRange range;
+     NmV2ResourceInfo token;
+     BOOL isWrite;
+ };
++
++// NXW1 reports capture retirement. It never grants CPU or display
++// access and never returns a compositor writer before its own fence.
++namespace nx_writer {
++constexpr uint32_t version = 0x4e585731u;
++enum Counter : unsigned { Writers, Capture, Other, Segmented, Retried, Reused, Waited, Failed, Count };
++struct Request { uint64_t sequence; uint32_t magic, value[Count], reserved; };
++static_assert(sizeof(Request) == 48);
++static std::atomic<uint32_t> counts[Count]{};
++static std::atomic<bool> paired{false};
++static void count(Counter reason) { counts[reason].fetch_add(1, std::memory_order_relaxed); }
++static Request sample(uint64_t seq) {
++    Request r{seq, version, {}, 0};
++    for (unsigned i = 0; i < Count; ++i) r.value[i] = counts[i].load(std::memory_order_relaxed);
++    return r;
++}
++static bool reuse(uint64_t waited, uint64_t submitted, uint64_t lease, bool commitOk,
++                  bool retired, bool segmented, bool reserved, bool presented) {
++    // The initial wait includes the software retirement and cache acquire.
++    // No new result is inferred from a different or missing fence.
++    return waited && waited == submitted && lease && commitOk && retired &&
++           !segmented && !reserved && !presented;
++}
++} // namespace nx_writer
+ 
+ struct NMV2InFlightDirectLease {
+     uint64_t leaseId;
+     BOOL gpuSubmitted; // #510 P5-2: set right before nm_v2_batch_commit for BOTH read & write leases (strict DAG vs _activeCpuPrepHolds)
+@@ -29363,8 +29387,9 @@
+     std::vector<NmV2ResourceInfo> sharedArenaDirtyBos;
+     BOOL hasAnyPresent = NO;
+     BOOL hasShadowedPresent = NO;
+     BOOL hasDirectCaptureWrite = NO;
++    uint64_t nxWaitedFence = 0;
+     NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);
+     uint64_t submittedFence = 0;
+     uint64_t lastAsyncSegFence = 0;
+     int32_t commitRc = NM_V2_OK;
+@@ -29953,9 +29978,10 @@
+         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
+         if (capFence != 0ULL) {
+             const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
+                 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+-            (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
++            if (nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK)
++                nxWaitedFence = capFence;
+             if (__builtin_expect(t0 != 0ULL, 0)) {
+                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
+                 gNmCpuProf.capWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
+             }
+@@ -30093,9 +30119,24 @@
+     if (needSyncRetire) {
+         int32_t finalRc = commitRc;
+         BOOL allRetired = allSubmittedFencesRetired;
+         if (submittedFence != 0 && st && st->_dev) {
+-            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++            const bool report = _nxSurfaceWriter && nx_writer::paired.load(std::memory_order_acquire);
++            const bool segmented = segs.count || lastAsyncSegFence;
++            const bool reuse = report && hasDirectCaptureWrite &&
++                nx_writer::reuse(nxWaitedFence, submittedFence, tailDirectLeaseId, tailCommitOk,
++                                 allSubmittedFencesRetired, segmented, tailReservationsHeld,
++                                 hasShadowedPresent || hasAnyPresent);
++            const int32_t wrc = reuse ? NM_V2_OK :
++                nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++            if (report) {
++                nx_writer::count(nx_writer::Writers);
++                if (hasDirectCaptureWrite) nx_writer::count(nx_writer::Capture);
++                nx_writer::count(reuse ? nx_writer::Reused : !hasDirectCaptureWrite ? nx_writer::Other :
++                                 segmented ? nx_writer::Segmented : !nxWaitedFence ? nx_writer::Retried :
++                                 nx_writer::Waited);
++                if (wrc != NM_V2_OK) nx_writer::count(nx_writer::Failed);
++            }
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+             allRetired = (allSubmittedFencesRetired && tailRetired);
+             finalRc = nm_v2_merge_submit_and_wait_rc(commitRc, wrc);
+         }
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -206,8 +206,10 @@
+         uint64_t address, bytes, age;
+         id<MTLBuffer> buffer;
+     };
+     Import sources[4] = {};
++    bool writerMode = false;
++    uint32_t writerSample = 0;
+     uint64_t age = 0;
+     id<MTLDevice> device;
+     id<MTLBuffer> target, tables[2] = {};
+     id<MTLCommandQueue> queue;
+@@ -297,8 +299,37 @@
+ public:
+     uint32_t retiredFence = 0;
+     uint64_t beforeCommitUs = 0, afterWaitUs = 0;
+     Presenter(id<MTLDevice> dev, Staging out) : device(dev), output(out) {}
++    void pair(Channel &c) {
++        if (!nx_display_scheduler() || !nm_v2_bootarg_set("nx-writer=1")) return;
++        struct Pair { uint64_t address; uint32_t magic, reserved; } info{};
++        static_assert(sizeof(Pair) == 16);
++        writerMode = !c.invoke(0x7001, &nx_writer::version, sizeof(nx_writer::version), &info, sizeof(info)) &&
++                     info.magic == nx_writer::version && !info.reserved && !info.address;
++        nx_writer::paired.store(writerMode, std::memory_order_release);
++    }
++    ~Presenter() {
++        if (writerMode) nx_writer::paired.store(false, std::memory_order_release);
++    }
++    uint32_t lease(Channel &c, uint64_t sequence, Lease &reply) {
++        if (!writerMode || (writerSample++ & 31u))
++            return c.invoke(0x7001, &sequence, sizeof(sequence), &reply, sizeof(reply));
++        struct Reply { Lease lease; uint32_t magic, surface; uint64_t epoch; } value{};
++        static_assert(sizeof(Reply) == 40);
++        const auto request = nx_writer::sample(sequence);
++        const auto result = c.invoke(0x7001, &request, sizeof(request), &value, sizeof(value));
++        if (!result && value.magic == nx_writer::version && !value.surface && !value.epoch) {
++            reply = value.lease;
++            return 0;
++        }
++        // The opening staging frames have no DIRECT slot yet.
++        if (result == kNotReady) return result;
++        // Never retry a consumed slot or accept a grant in reporting mode.
++        writerMode = false;
++        nx_writer::paired.store(false, std::memory_order_release);
++        return result ? result : 0xe00002c2u;
++    }
+     uint32_t warmup() {
+         queue = [device newCommandQueue];
+         if (!queue) return 5;
+         target = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)output.address
+@@ -360,9 +391,9 @@
+         id<MTLBuffer> input = source(s);
+         if (!input) return 13;
+         Lease reply = {};
+         id<MTLBuffer> destination = nil;
+-        if (c.invoke(0x7001, &s.sequence, sizeof(s.sequence), &reply, sizeof(reply)) == 0) {
++        if (lease(c, s.sequence, reply) == 0) {
+             @try { destination = importLease(reply, s); }
+             @catch (NSException *exception) { destination = nil; }
+         }
+         if (destination && !verified[reply.slot]) {
+@@ -399,8 +430,9 @@
+     if (!validMapping(out)) return c.fail(4, (uint32_t)out.bytes);
+     Presenter presenter(device, out);
+     status = presenter.warmup();
+     if (status) return c.fail(status, 0);
++    presenter.pair(c);
+     NSLog(@"NX769J NATIVEPRESENT ready selector=%u bytes=%llu warmup=ok", c.selector, out.bytes);
+     unsigned frames = 0;
+     uint64_t directFrames = 0;
+     nx_frame_cost::Reporter frameCost;

@@ -1,0 +1,298 @@
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -157,6 +157,44 @@
+     }
+     return true;
+ }
++// Independent NX adaptation. TB710FU bf0838d06cd6aa7c33d939f428a0bd99aa9b775c
++// patch 0055 and GopDisplaySupport.cpp motivated separate companion storage.
++// NX769J private presenter extension. An accepted lease requires a
++// separate, same-sequence retirement receipt before either output can post.
++struct UbRequest { uint64_t sequence; uint32_t magic, slot; };
++struct UbReply {
++    uint64_t address, bytes;
++    uint32_t slot, magic, pixelOffset, pixelPitch, flagPitch, reserved;
++};
++struct UbReceipt { uint64_t sequence; uint32_t magic, slot, linear, compressed; };
++static_assert(sizeof(UbRequest) == 16 && sizeof(UbReply) == 40 && sizeof(UbReceipt) == 24);
++constexpr uint32_t kUbRequest = 0x4e585531u, kUbPublish = 0x4e585532u, kUbCancel = 0x4e585533u;
++constexpr uint32_t kUbComplete = 0x4e580200u;
++constexpr uint32_t kUbOffset = 81920u, kUbPitch = 4608u, kUbFlags = 128u;
++constexpr uint64_t kUbScratch = uint64_t(kUbPitch) * kHeight, kUbBytes = kUbOffset + kUbScratch;
++static_assert(kUbBytes == 0xafa000u && kWidth == 1116 && kHeight == 2480 && kStride == 4464);
++static bool validCompanion(const UbReply &r, const NGPSwap &s, const Lease &lease,
++                           const Staging &output, const Staging (&mapped)[kSlots],
++                           const Staging (&companions)[kSlots]) {
++    if (!s.reserved || s.stride != 8960u || s.bytes != 8960ull * kHeight ||
++        !validLease(lease, s, output, mapped) || !mapped[lease.slot].address ||
++        r.slot != lease.slot || r.magic != kUbRequest || r.reserved ||
++        !r.address || (r.address & (kPage - 1u)) || r.bytes != kUbBytes ||
++        r.address > UINT64_MAX - r.bytes || r.pixelOffset != kUbOffset ||
++        r.pixelPitch != kUbPitch || r.flagPitch != kUbFlags) return false;
++    const Staging ub{r.address, r.bytes};
++    if (overlaps(ub, output) || overlaps(ub, {s.address, rounded(s.bytes)})) return false;
++    for (unsigned i = 0; i < kSlots; ++i) {
++        if (mapped[i].address && overlaps(ub, mapped[i])) return false;
++        if (!companions[i].address) continue;
++        if (i == r.slot) {
++            if (companions[i].address != r.address || companions[i].bytes != r.bytes) return false;
++        } else if (overlaps(ub, companions[i])) return false;
++    }
++    return true;
++}
++enum class UbOutcome { Linear, Compressed, Unconfirmed };
++
+ static uint32_t completionStatus(uint32_t error, unsigned slot) {
+     return error ? error : slot < kSlots ? (kDirect | slot) : 0u;
+ }
+@@ -223,9 +261,140 @@
+     id<MTLBuffer> direct[kSlots] = {};
+     id<MTLBuffer> sample;
+     bool verified[kSlots] = {};
++    bool ubEnabled = false;
++    Staging companions[kSlots] = {};
++    NMV2Texture *compression[kSlots] = {};
++    id<MTLComputePipelineState> packRows = nil;
++    id<MTLBuffer> padded = nil, decoded = nil;
++
++    bool makeCompanion(const UbReply &r) {
++        if (compression[r.slot]) return true;
++        for (const auto &src : sources)
++            if (src.buffer && overlaps({src.address, rounded(src.bytes)}, {r.address, r.bytes})) return false;
++        NMV2DeviceState *st = nm_v2_state(device);
++        if (!st || !st->_dev) return false;
++        NmA740Ubwc4Layout layout{};
++        if (nm_a740_compute_ubwc4_layout(kWidth, kHeight, NM_FMT_BGRA8_UNORM, 1, 1, 1, &layout) != NM_EMIT_OK ||
++            layout.cpp != 4u || layout.block_width != 16u || layout.block_height != 4u ||
++            layout.flag_pitch != r.flagPitch || layout.flag_total_bytes != r.pixelOffset ||
++            layout.pixel_offset != r.pixelOffset || layout.pixel_pitch != r.pixelPitch ||
++            layout.pixel_layer_size != kUbScratch || layout.total_bo_bytes != r.bytes) return false;
++        NMV2Texture *tex = [[NMV2Texture alloc] init];
++        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++            width:kWidth height:kHeight mipmapped:NO];
++        if (!tex || !desc) return false;
++        desc.storageMode = MTLStorageModeShared;
++        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        tex->_device = device;
++        tex->_backendBox = st->_backendBox;
++        tex->_desc = [desc copy];
++        tex->_hwSampleCount = 1u;
++        tex->_layout = NM_LAYOUT_UBWC_4;
++        tex->_bytesPerRow = r.pixelPitch;
++        tex->_bytesPerImage = r.bytes;
++        tex->_nmPixelFormat = NM_FMT_BGRA8_UNORM;
++        tex->_physRange = nm_v2_make_phys_range(0, 0, r.address, 0, r.bytes);
++        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++        uint32_t access = 0u;
++        // The XNU backend issues UBW4 using this exact geometry. The texture
++        // owns the imported token and keeps it live across same-slot reuse.
++        const auto rc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_EXTERNAL_IOSURFACE, r.bytes,
++            kPage, NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, kWidth, kHeight, r.pixelPitch,
++            r.address, 3u, &access, &tex->_res);
++        const auto &a = tex->_res;
++        if (rc != NM_V2_OK || access != 3u || !a.token_id || !a.token_generation ||
++            a.token_kind != NM_RES_EXTERNAL_IOSURFACE || !a.gpu_va || (a.gpu_va & (kPage-1)) ||
++            a.cpu_ptr != (void *)(uintptr_t)r.address || a.stride_bytes != kUbPitch ||
++            a.size_bytes != kUbBytes) return false;
++        // A fresh companion has no producer. Initialize only its flag plane
++        // to the A750 uncompressed sentinel before the first partial edge.
++        memset(a.cpu_ptr, 0x1f, kUbOffset);
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        if (nm_v2_resource_mark_cpu_written(st->_dev, a.token_id, a.token_generation,
++                                             a.token_kind, a.token_flags) != NM_V2_OK) return false;
++        compression[r.slot] = tex;
++        companions[r.slot] = {r.address, r.bytes};
++        return true;
++    }
++
++    static bool scratchReady(id<MTLBuffer> object) {
++        if (![(id)object isKindOfClass:[NMV2Buffer class]]) return false;
++        NMV2Buffer *b = (NMV2Buffer *)object;
++        return !b->_isHostImport && !b->_isGpuRo && b->_res.token_id && b->_res.gpu_va &&
++               !(b->_res.gpu_va & 63u) && b->_length == kUbScratch && b->_res.size_bytes >= kUbScratch;
++    }
++
++    bool encodeCompanion(const UbReply &r, bool &attempted, uint32_t &fence) {
++        if (!makeCompanion(r)) return false;
++        if (!padded) padded = [device newBufferWithLength:kUbScratch options:MTLResourceStorageModeShared];
++        if (!decoded) decoded = [device newBufferWithLength:kUbScratch options:MTLResourceStorageModeShared];
++        if (!scratchReady(padded) || !scratchReady(decoded) || decoded == padded) return false;
++        id<MTLCommandBuffer> cb = [queue commandBuffer];
++        if (![(id)cb isKindOfClass:[NMV2CommandBuffer class]]) return false;
++        NMV2CommandBuffer *native = (NMV2CommandBuffer *)cb;
++        if (!native->_batch || native->_segments.count) return false;
++        id<MTLComputeCommandEncoder> cs = [cb computeCommandEncoder];
++        if (!cs) return false;
++        [cs setComputePipelineState:packRows];
++        [cs setBuffer:direct[r.slot] offset:0 atIndex:0];
++        [cs setBuffer:padded offset:0 atIndex:1];
++        [cs dispatchThreadgroups:MTLSizeMake(18, 310, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++        [cs endEncoding];
++        if (native->_error || native->_segments.count || !native->_batch || !native->_hasGpuCommands ||
++            nm_v2_batch_barrier(native->_batch, 1u, 1u) != NM_V2_OK) return false;
++        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        if (!blit) return false;
++        const MTLSize size = MTLSizeMake(kWidth, kHeight, 1);
++        const MTLOrigin origin = MTLOriginMake(0, 0, 0);
++        // A zero destination cannot masquerade as a valid opaque BGRA pixel.
++        uint32_t count = nm_v2_batch_op_count(native->_batch);
++        [blit fillBuffer:decoded range:NSMakeRange(0, kUbScratch) value:0u];
++        if (native->_error || native->_segments.count || !native->_batch ||
++            nm_v2_batch_op_count(native->_batch) <= count) {
++            [blit endEncoding];
++            return false;
++        }
++        count = nm_v2_batch_op_count(native->_batch);
++        [blit copyFromBuffer:padded sourceOffset:0 sourceBytesPerRow:kUbPitch
++              sourceBytesPerImage:kUbScratch sourceSize:size toTexture:compression[r.slot]
++              destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
++        if (native->_error || native->_segments.count || !native->_batch ||
++            nm_v2_batch_op_count(native->_batch) <= count ||
++            nm_v2_batch_barrier(native->_batch, 1u, 1u) != NM_V2_OK) {
++            [blit endEncoding];
++            return false;
++        }
++        count = nm_v2_batch_op_count(native->_batch);
++        [blit copyFromTexture:compression[r.slot] sourceSlice:0 sourceLevel:0 sourceOrigin:origin
++              sourceSize:size toBuffer:decoded destinationOffset:0 destinationBytesPerRow:kUbPitch
++              destinationBytesPerImage:kUbScratch];
++        [blit endEncoding];
++        if (native->_error || native->_segments.count || !native->_batch ||
++            nm_v2_batch_op_count(native->_batch) <= count) return false;
++        attempted = true;
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (cb.status != MTLCommandBufferStatusCompleted || !native->_gpuFenceRetired ||
++            !native->_fenceValue || native->_fenceValue > UINT32_MAX ||
++            native->_fenceValue == retiredFence) return false;
++        fence = uint32_t(native->_fenceValue);
++        NMV2DeviceState *st = nm_v2_state(device);
++        const auto &a = ((NMV2Buffer *)decoded)->_res;
++        if (!st || !st->_dev || !a.cpu_ptr ||
++            nm_v2_resource_prepare_cpu_read(st->_dev, a.token_id, a.token_generation,
++                                             a.token_kind, a.token_flags) != NM_V2_OK) return false;
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        const auto *actual = static_cast<const uint8_t *>(a.cpu_ptr);
++        const auto *linear = (const uint8_t *)(uintptr_t)mapped[r.slot].address;
++        for (unsigned y = 0; y < kHeight; ++y)
++            if (memcmp(actual + y * kUbPitch, linear + y * kStride, kStride)) return false;
++        return true;
++    }
+ 
+     id<MTLBuffer> importLease(const Lease &reply, const NGPSwap &s) {
+         if (!validLease(reply, s, output, mapped)) return nil;
++        for (const Staging &ub : companions)
++            if (ub.address && overlaps(ub, {reply.address, reply.bytes})) return nil;
+         const unsigned slot = reply.slot;
+         for (const auto &input : sources)
+             if (input.buffer && overlaps({input.address, rounded(input.bytes)},
+@@ -346,6 +515,17 @@
+         id<MTLFunction> fn = [library newFunctionWithName:@"nx_present"];
+         if (fn) pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
+         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 128) return 7;
++        if (nx_display_scheduler() && nm_v2_bootarg_set("nx-ub=1") && !nm_v2_bootarg_set("nx-ub=0")) {
++            @try {
++                id<MTLFunction> stage = [library newFunctionWithName:@"nx_ub_stage"];
++                if (stage) packRows = [device newComputePipelineStateWithFunction:stage error:&error];
++                if ([(id)packRows isKindOfClass:[NMV2ComputePipelineState class]]) {
++                    NMV2ComputePipelineState *ps = (NMV2ComputePipelineState *)packRows;
++                    ubEnabled = ps->_hasBindingReflection && (ps->_rwBufSlotMask & 3u) == 2u &&
++                                packRows.maxTotalThreadsPerThreadgroup >= 128;
++                }
++            } @catch (NSException *exception) { ubEnabled = false; }
++        }
+         for (unsigned t = 0; t < 2; ++t) {
+             tables[t] = [device newBufferWithLength:65536 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+             uint32_t *table = (uint32_t *)tables[t].contents;
+@@ -388,10 +568,48 @@
+         }
+         return samplePixels(proof, s, lease, output, mapped);
+     }
++    UbOutcome companion(Channel &c, const NGPSwap &s, const Lease &lease, id<MTLBuffer> input) {
++        if (!ubEnabled || !s.reserved || !retiredFence || lease.slot >= kSlots ||
++            !verified[lease.slot] || s.stride != 8960u || s.bytes != 8960ull * kHeight ||
++            !proofView(input, s.address, s.bytes, false) ||
++            !proofView(direct[lease.slot], lease.address, lease.bytes, true)) return UbOutcome::Linear;
++        bool current = false;
++        for (const auto &entry : sources)
++            if (entry.mapping == s.reserved && entry.address == s.address && entry.bytes == s.bytes &&
++                entry.buffer == input) current = true;
++        if (!current) return UbOutcome::Linear;
++        const UbRequest request{s.sequence, kUbRequest, lease.slot};
++        UbReply reply{};
++        const uint32_t rc = c.invoke(0x7001, &request, sizeof(request), &reply, sizeof(reply));
++        if (rc == kNotReady) return UbOutcome::Linear;
++        if (rc) {
++            ubEnabled = false;
++            return rc == kTimeout ? UbOutcome::Unconfirmed : UbOutcome::Linear;
++        }
++        bool attempted = false;
++        uint32_t ticket = 0;
++        bool match = false;
++        @try {
++            if (validCompanion(reply, s, lease, output, mapped, companions))
++                match = encodeCompanion(reply, attempted, ticket);
++        } @catch (NSException *exception) { match = false; }
++        if (!match) ubEnabled = false;
++        if (attempted && !ticket) return UbOutcome::Unconfirmed;
++        const UbReceipt finish{s.sequence, match ? kUbPublish : kUbCancel, lease.slot, retiredFence, ticket};
++        uint64_t ack = 0;
++        if (c.invoke(0x7001, &finish, sizeof(finish), &ack, sizeof(ack)) || ack != s.sequence) {
++            ubEnabled = false;
++            return UbOutcome::Unconfirmed;
++        }
++        return match ? UbOutcome::Compressed : UbOutcome::Linear;
++    }
++    void disableCompanion() { ubEnabled = false; }
+     uint32_t present(Channel &c, const NGPSwap &s, unsigned &directSlot,
+                      Lease &retiredLease, id<MTLBuffer> __strong &retiredInput) {
+         for (const Staging &view : mapped)
+             if (view.address && overlaps(view, {s.address, rounded(s.bytes)})) return 12;
++        for (const Staging &ub : companions)
++            if (ub.address && overlaps(ub, {s.address, rounded(s.bytes)})) return 12;
+         id<MTLBuffer> input = source(s);
+         if (!input) return 13;
+         Lease reply = {};
+@@ -486,6 +704,7 @@
+             if (!accepted || proof.mismatches || s.stride != 8960u || s.bytes != 8960ull * 2480u)
+                 store.requested = false;
+             nm::pm4::nx_store_mode(store.requested ? 2u : 1u);
++            if (!accepted || proof.mismatches) presenter.disableCompanion();
+             if (accepted && !proof.mismatches) {
+                 struct Passes { uint64_t seq; uint32_t counts[6]; };
+                 static_assert(sizeof(Passes) == 32);
+@@ -495,7 +714,15 @@
+             }
+         }
+         if (!result && !diagnostic) frameCost.sample(c, s.sequence, began);
+-        status = c.complete(s.sequence, completionStatus(result, directSlot), timing);
++        UbOutcome ub = UbOutcome::Linear;
++        if (!result && ticket && !diagnostic && directSlot < kSlots && retiredLease.slot == directSlot)
++            ub = presenter.companion(c, s, retiredLease, retiredInput);
++        if (ub == UbOutcome::Unconfirmed) {
++            NSLog(@"NX769J NATIVEPRESENT unconfirmed UBWC retirement");
++            return; // No COMPLETE_SWAP. The kernel retains ownership on close.
++        }
++        status = c.complete(s.sequence, ub == UbOutcome::Compressed
++            ? (kUbComplete | directSlot) : completionStatus(result, directSlot), timing);
+ #if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
+         if (caNote.claim(s.sequence, ticket, result, diagnostic, status) && !c.noteChannel.expired()) {
+             const auto weak = c.noteChannel;
+--- a/objc/NativeAdrenoMetalV2/NxNativeScanout.metal
++++ b/objc/NativeAdrenoMetalV2/NxNativeScanout.metal
+@@ -14,3 +14,15 @@
+     dst[gid.y * layout.w + gid.x] = 0xff000000u |
+         (codes[rg & 65535u] << 16) | (codes[rg >> 16] << 8) | codes[ba & 65535u];
+ }
++
++// NX769J. The verified linear page is 4464 bytes per row. The A750
++// buffer-to-texture blit requires 64-byte pitch alignment. Only copy
++// visible pixels, then zero the 144 bytes of scratch padding on each row.
++kernel void nx_ub_stage(device const uint4 *linear [[buffer(0)]],
++                        device uint4 *padded [[buffer(1)]],
++                        uint2 p [[thread_position_in_grid]]) {
++    if (p.x >= 288u || p.y >= 2480u) return;
++    uint4 v = uint4(0u);
++    if (p.x < 279u) v = linear[p.y * 279u + p.x];
++    padded[p.y * 288u + p.x] = v;
++}

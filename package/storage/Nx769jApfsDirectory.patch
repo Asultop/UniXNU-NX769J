@@ -1,0 +1,98 @@
+--- a/apfs_lib.h
++++ b/apfs_lib.h
+@@ -490,6 +490,8 @@
+  * apfs_inode_size() where the size reported to a caller has to be right.
+  */
+ int apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino);
++int apfs_inode_get_named(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino,
++    char *name, size_t capacity);
+ 
+ /*
+  * The logical size of a file: the uncompressed size for a compressed one, the length of
+--- a/apfs_lib.c
++++ b/apfs_lib.c
+@@ -1571,6 +1571,13 @@
+ int
+ apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino)
+ {
++	return apfs_inode_get_named(vol, obj_id, ino, NULL, 0);
++}
++
++int
++apfs_inode_get_named(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino,
++    char *name, size_t capacity)
++{
+ 	struct apfs_cursor cur;
+ 	struct apfs_rec rec;
+ 	const uint8_t *xf;
+@@ -1606,6 +1613,19 @@
+ 	ino->group = le32(rec.val + 76);
+ 	ino->mode = le16(rec.val + 80);
+ 	ino->is_sparse = (ino->internal_flags & APFS_INODE_IS_SPARSE) != 0;
++
++	/* Copy before another tree lookup can recycle the inode record. */
++	if (name && capacity) {
++		name[0] = '\0';
++		if ((ino->mode & APFS_S_IFMT) == APFS_S_IFDIR &&
++		    xfields_find(rec.val + 92, rec.val_len - 92,
++		    APFS_INO_EXT_TYPE_NAME, &xf, &xf_len) == 0 &&
++		    xf_len > 1 && xf_len <= capacity && xf[xf_len - 1] == 0 &&
++		    !memchr(xf, 0, xf_len - 1) && !memchr(xf, '/', xf_len - 1) &&
++		    !(xf[0] == '.' && (xf_len == 2 || (xf_len == 3 && xf[1] == '.')))) {
++			memcpy(name, xf, xf_len);
++		}
++	}
+ 
+ 	/* the size of the contents is in an extended field, not in the fixed part */
+ 	xf = rec.val + 92;
+--- a/apfs_vfsops.c
++++ b/apfs_vfsops.c
+@@ -501,6 +501,8 @@
+ 	struct vnode_fsparam vfsp;
+ 	struct apfs_node *an;
+ 	struct apfs_inode ino;
++	char component_name[256] = {};
++	struct componentname component;
+ 	uint32_t b = apfs_hash_index(obj_id);
+ 	uint64_t size = 0;
+ 	enum vtype vtype;
+@@ -557,7 +559,8 @@
+ 			error = 0;
+ 		}
+ 	} else {
+-		error = apfs_inode_get(&am->am_vol, obj_id, &ino);
++		error = apfs_inode_get_named(&am->am_vol, obj_id, &ino,
++		    dvp == NULLVP && cnp == NULL ? component_name : NULL, sizeof(component_name));
+ 		if (error == 0) {
+ 			uint32_t i;
+ 
+@@ -570,8 +573,29 @@
+ 			for (i = 0; i < am->am_nsynth; i++) {
+ 				if (am->am_synth[i].alias && am->am_synth[i].id == obj_id) {
+ 					ino.parent_id = am->am_synth[i].parent;
++					component_name[0] = '\0';
+ 				}
+ 			}
++		}
++	}
++	/*
++	 * A cold directory VGET has no lookup component. XNU needs v_name
++	 * before walking va_parentid. Validate the on-disk name against
++	 * its parent and let vnode_create copy it with VNFS_NOCACHE.
++	 */
++	if (!error && component_name[0] && ino.obj_id != am->am_root_id &&
++	    ino.parent_id >= APFS_ROOT_DIR_INO_NUM && ino.parent_id < APFS_SYNTH_BASE &&
++	    ino.parent_id != ino.obj_id) {
++		uint64_t child;
++		uint8_t type;
++		size_t len = strlen(component_name);
++
++		if (apfs_lookup(&am->am_vol, ino.parent_id, component_name, len, &child, &type) == 0 &&
++		    child == ino.obj_id && type == APFS_DT_DIR) {
++			bzero(&component, sizeof(component));
++			component.cn_nameptr = component_name;
++			component.cn_namelen = (int)len;
++			cnp = &component;
+ 		}
+ 	}
+ 	apfs_unlock(am);

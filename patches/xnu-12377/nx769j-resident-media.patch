@@ -1,0 +1,34 @@
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5405,6 +5405,17 @@
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	// The resident BSD disks do not instantiate IOStorageFamily objects.
++	if (!iomediaClass) {
++		LOCKWRITENOTIFY();
++		if (!parent) {
++			gIOServiceHideIOMedia = false;
++		}
++		UNLOCKNOTIFY();
++		return;
++	}
++#endif
+ 	assert(iomediaClass);
+ 
+ 	LOCKWRITENOTIFY();
+@@ -5459,7 +5470,13 @@
+ 
+ 	if (root) {
+ 		ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++		if (!ioblockstoragedriverClass) {
++			root = NULL;
++		}
++#else
+ 		assert(ioblockstoragedriverClass);
++#endif
+ 
+ 		while (root) {
+ 			if (root->metaCast(ioblockstoragedriverClass)) {

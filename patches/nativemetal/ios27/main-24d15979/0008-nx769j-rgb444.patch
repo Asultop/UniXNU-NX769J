@@ -1,0 +1,277 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3221,6 +3221,54 @@
+ 
+ static char kNMV2PresentQueueKey = 0;
+ 
++// NX769J RGB444 begin
++// The A740 two-plane 420 descriptor subsamples the second plane. Use a
++// packed RGBA shadow for full-size R + GB. Caller holds the IOSurface lock.
++static bool nx_rgb444(IOSurfaceRef surface, size_t x, size_t y, size_t w, size_t h,
++                      void *pixels, size_t pitch, bool write) {
++    if (!w || !h || w > UINT32_MAX / 4 || h > UINT32_MAX ||
++        IOSurfaceGetPlaneCount(surface) != 2) return false;
++    const uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(surface);
++    const size_t size = IOSurfaceGetAllocSize(surface);
++    if (!base || size > UINTPTR_MAX - base) return false;
++    uintptr_t start[2], end[2];
++    size_t stride[2];
++    for (size_t i = 0; i < 2; ++i) {
++        const size_t width = IOSurfaceGetWidthOfPlane(surface, i);
++        const size_t height = IOSurfaceGetHeightOfPlane(surface, i);
++        stride[i] = IOSurfaceGetBytesPerRowOfPlane(surface, i);
++        start[i] = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface, i);
++        if (IOSurfaceGetBytesPerElementOfPlane(surface, i) != i + 1 ||
++            width > stride[i] / (i + 1) || x > width || w > width - x ||
++            y > height || h > height - y || start[i] < base || start[i] >= base + size)
++            return false;
++        const size_t available = base + size - start[i];
++        const size_t row = width * (i + 1);
++        if (row > available || height - 1 > (available - row) / stride[i]) return false;
++        end[i] = start[i] + (height - 1) * stride[i] + row;
++    }
++    if (start[0] < end[1] && start[1] < end[0]) return false;
++    if (!pixels) return true; // Validate at import before allocating a shadow.
++    const uintptr_t ptr = (uintptr_t)pixels;
++    if (pitch < w * 4 || h - 1 > (UINTPTR_MAX - ptr) / pitch ||
++        w * 4 > UINTPTR_MAX - ptr - (h - 1) * pitch ||
++        (ptr < base + size && ptr + (h - 1) * pitch + w * 4 > base)) return false;
++    for (size_t j = 0; j < h; ++j) {
++        auto *r = (uint8_t *)start[0] + (y + j) * stride[0] + x;
++        auto *gb = (uint8_t *)start[1] + (y + j) * stride[1] + x * 2;
++        auto *rgba = (uint8_t *)pixels + j * pitch;
++        for (size_t k = 0; k < w; ++k, ++r, gb += 2, rgba += 4) {
++            if (write) {
++                r[0] = rgba[0]; gb[0] = rgba[1]; gb[1] = rgba[2];
++            } else {
++                rgba[0] = r[0]; rgba[1] = gb[0]; rgba[2] = gb[1]; rgba[3] = 255;
++            }
++        }
++    }
++    return true;
++}
++// NX769J RGB444 end
++
+ @interface NMV2IoSurfaceShadowRoot : NSObject {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -3231,6 +3279,7 @@
+     uint64_t _boGeneration;       // Unique monotonic generation (canonical lock order & non-reusable)
+     NSUInteger _plane;
+     NSUInteger _slice;
++    BOOL _nxRgb444;
+     size_t _origBpr;
+     size_t _planeHeight;
+     size_t _lastRowCopyBytes;     // Verified copyable bytes on final row (<= _origBpr)
+@@ -3611,6 +3660,7 @@
+                                                physRange:(const NMV2PhysRange &)physRange
+                                                    plane:(NSUInteger)plane
+                                                    slice:(NSUInteger)slice
++                                                 rgb444:(BOOL)rgb444
+                                                  origBpr:(size_t)origBpr
+                                              planeHeight:(size_t)planeHeight
+                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
+@@ -7852,6 +7902,7 @@
+                                                physRange:(const NMV2PhysRange &)physRange
+                                                    plane:(NSUInteger)plane
+                                                    slice:(NSUInteger)slice
++                                                 rgb444:(BOOL)rgb444
+                                                  origBpr:(size_t)origBpr
+                                              planeHeight:(size_t)planeHeight
+                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
+@@ -7913,7 +7964,7 @@
+             if (sameSurface &&
+                 r->_physRange.relOffset == physRange.relOffset &&
+                 r->_physRange.byteExtent == physRange.byteExtent &&
+-                r->_origBpr == origBpr &&
++                r->_nxRgb444 == rgb444 && r->_origBpr == origBpr &&
+                 r->_planeHeight == planeHeight &&
+                 r->_lastRowCopyBytes == lastRowCopyBytes) {
+                 matched = r;
+@@ -7946,6 +7997,7 @@
+         placeholder->_physRange = physRange;
+         placeholder->_plane = plane;
+         placeholder->_slice = slice;
++        placeholder->_nxRgb444 = rgb444;
+         placeholder->_origBpr = origBpr;
+         placeholder->_planeHeight = planeHeight;
+         placeholder->_lastRowCopyBytes = lastRowCopyBytes;
+@@ -8858,6 +8910,9 @@
+                     r->_physRange.relOffset > (uint64_t)allocSize ||
+                     r->_physRange.byteExtent > (uint64_t)allocSize - r->_physRange.relOffset) {
+                     copyOk = NO;
++                } else if (r->_nxRgb444) {
++                    copyOk = nx_rgb444(r->_iosurface, 0, 0, r->_origBpr / 4, r->_planeHeight,
++                                        (void *)r->_res.cpu_ptr, r->_shadowBpr, false);
+                 } else {
+                     const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
+                     uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
+@@ -9052,7 +9107,10 @@
+             void *surfBase = IOSurfaceGetBaseAddress(r->_iosurface);
+             const size_t allocSize = IOSurfaceGetAllocSize(r->_iosurface);
+             BOOL wbCopyOk = NO;
+-            if (surfBase && r->_physRange.relOffset <= (uint64_t)allocSize &&
++            if (r->_nxRgb444 && r->_res.cpu_ptr) {
++                wbCopyOk = nx_rgb444(r->_iosurface, 0, 0, r->_origBpr / 4, r->_planeHeight,
++                                      (void *)r->_res.cpu_ptr, r->_shadowBpr, true);
++            } else if (!r->_nxRgb444 && surfBase && r->_physRange.relOffset <= (uint64_t)allocSize &&
+                 r->_physRange.byteExtent <= (uint64_t)allocSize - r->_physRange.relOffset) {
+                 const uint8_t *srcBase = (const uint8_t *)r->_res.cpu_ptr;
+                 uint8_t *dstBase = (uint8_t *)surfBase + r->_physRange.relOffset;
+@@ -15712,7 +15770,10 @@
+         if (sr->_iosurface && IOSurfaceLock(sr->_iosurface, 0, nullptr) == kIOReturnSuccess) {
+             void *surfBase = IOSurfaceGetBaseAddress(sr->_iosurface);
+             const size_t allocSize = IOSurfaceGetAllocSize(sr->_iosurface);
+-            if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
++            if (sr->_nxRgb444) {
++                nx_rgb444(sr->_iosurface, region.origin.x, region.origin.y, region.size.width,
++                          region.size.height, (void *)pixelBytes, srcStride, true);
++            } else if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
+                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
+                 uint8_t *dstPlane = (uint8_t *)surfBase + sr->_physRange.relOffset;
+                 const size_t lastDstY = (size_t)(region.origin.y + region.size.height - 1u);
+@@ -15966,7 +16027,10 @@
+         if (sr->_iosurface && IOSurfaceLock(sr->_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+             void *surfBase = IOSurfaceGetBaseAddress(sr->_iosurface);
+             const size_t allocSize = IOSurfaceGetAllocSize(sr->_iosurface);
+-            if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
++            if (sr->_nxRgb444) {
++                nx_rgb444(sr->_iosurface, region.origin.x, region.origin.y, region.size.width,
++                          region.size.height, (void *)pixelBytes, dstStride, false);
++            } else if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
+                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
+                 const uint8_t *srcPlane = (const uint8_t *)surfBase + sr->_physRange.relOffset;
+                 const size_t lastSrcY = (size_t)(region.origin.y + region.size.height - 1u);
+@@ -30901,6 +30965,10 @@
+         }
+         NMV2IoSurfaceShadowRoot *sSr = s->_iosurfaceShadowRoot;
+         NMV2IoSurfaceShadowRoot *dSr = d->_iosurfaceShadowRoot;
++        if ((sSr && sSr->_nxRgb444) || (dSr && dSr->_nxRgb444)) {
++            if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"packed CPU blit cannot alias RGB444 planes");
++            return NO;
++        }
+         if ((!sSr && !s->_res.cpu_ptr) || (!dSr && !d->_res.cpu_ptr)) {
+             if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred copyFromTexture cpu_ptr unavailable");
+             return NO;
+@@ -31504,6 +31572,10 @@
+                                   writeShadowRoots:writeShadows
+                                              block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+             NMV2IoSurfaceShadowRoot *dSr = d->_iosurfaceShadowRoot;
++            if ((dSr && dSr->_nxRgb444)) {
++                if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"packed CPU blit cannot alias RGB444 planes");
++                return NO;
++            }
+             if (!st || !st->_dev || !s->_res.cpu_ptr || (!dSr && !d->_res.cpu_ptr)) {
+                 if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred buffer->texture unavailable");
+                 return NO;
+@@ -32338,6 +32410,10 @@
+                                   writeShadowRoots:nil
+                                              block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+             NMV2IoSurfaceShadowRoot *sSr = s->_iosurfaceShadowRoot;
++            if ((sSr && sSr->_nxRgb444)) {
++                if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"packed CPU blit cannot alias RGB444 planes");
++                return NO;
++            }
+             if (!st || !st->_dev || (!sSr && !s->_res.cpu_ptr) || !d->_res.cpu_ptr) {
+                 if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred texture->buffer unavailable");
+                 return NO;
+@@ -40854,16 +40930,16 @@
+     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
+     // MTLPixelFormatRGB8_444_2P (542) is a private two-plane RGB format used by
+     // backboardd and WidgetRenderer. Import both planes at full resolution.
+-    const BOOL rgb444TwoPlane = (rawMtlFmt == 542u && planeCount == 2u);
+-    if (rgb444TwoPlane && plane == 0u && ycbcrFmt == NM_FMT_NONE) {
+-        ycbcrFmt = NM_FMT_YCBCR_420F;
++    const BOOL rgb444TwoPlane = rawMtlFmt == 542u && plane == 0 && planeCount == 2;
++    if (rawMtlFmt == 542u && (planeCount != 2 || ycbcrFmt != NM_FMT_NONE)) {
++        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "rgb444_layout", desc, 0, 0);
++        return nil;
+     }
+     // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
+     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
+     const BOOL bindBiPlanarYCbCr =
+         (ycbcrFmt != NM_FMT_NONE) &&
+-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u) ||
+-         (rgb444TwoPlane && plane == 0u));
++        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+ 
+     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
+     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
+@@ -40935,9 +41011,11 @@
+             }
+         }
+     }
++    const bool layoutOk = rawMtlFmt != 542u ||
++        nx_rgb444(iosurface, 0, 0, desc.width, desc.height, nullptr, 0, false);
+     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+ 
+-    if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) {
++    if (!layoutOk || !surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
+         return nil;
+     }
+@@ -41023,13 +41101,19 @@
+             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_plane1_zero", desc, fmt, -1);
+             return nil;
+         }
+-        uvW = rgb444TwoPlane ? (uint32_t)desc.width : (uint32_t)((desc.width + 1u) / 2u);
++        uvW = (uint32_t)((desc.width + 1u) / 2u);
+         uvH = (uint32_t)plane1Height;
+         plane1Fmt = (ycbcrFmt == NM_FMT_YCBCR_P010) ? NM_FMT_RG16_UNORM : NM_FMT_RG8_UNORM;
+         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes, needVmObjQuery);
+     }
+ 
+-    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    if (rgb444TwoPlane) {
++        p0PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)surfBase,
++                                             0, allocSize, needVmObjQuery);
++        bpr = desc.width * 4;
++        planeHeight = desc.height;
++    }
++    BOOL p0NeedsShadow = rgb444TwoPlane || nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+     BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+ 
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
+@@ -41053,7 +41137,7 @@
+         const uint32_t p0Bpp = bindBiPlanarYCbCr
+             ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
+             : nm_v2_bytes_per_pixel(fmt);
+-        if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
++        if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, rgb444TwoPlane ? bpr * planeHeight : planeBytes, desc.width, desc.height,
+                                                  p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
+             if (p0NeedsShadow || p1NeedsShadow) {
+                 st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
+@@ -41067,7 +41151,7 @@
+     uint32_t effUvH = uvH;
+     if (bindBiPlanarYCbCr) {
+         const uint32_t p1Bpp = (ycbcrFmt == NM_FMT_YCBCR_P010) ? 4u : 2u;
+-        const NSUInteger reqUvH = rgb444TwoPlane ? desc.height : ((desc.height + 1u) / 2u);
++        const NSUInteger reqUvH = ((desc.height + 1u) / 2u);
+         if (!nm_v2_validate_iosurface_plane_rows(plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, reqUvH,
+                                                  p1Bpp, p1NeedsShadow, &p1LastRowBytes)) {
+             if (p0NeedsShadow || p1NeedsShadow) {
+@@ -41605,6 +41689,7 @@
+                                              physRange:p0PhysRange
+                                                  plane:plane
+                                                  slice:0
++                                               rgb444:rgb444TwoPlane
+                                                origBpr:bpr
+                                            planeHeight:planeHeight
+                                       lastRowCopyBytes:p0LastRowBytes
+@@ -41657,6 +41742,7 @@
+                                                  physRange:p1PhysRange
+                                                      plane:1
+                                                      slice:0
++                                                   rgb444:NO
+                                                    origBpr:plane1Bpr
+                                                planeHeight:plane1Height
+                                           lastRowCopyBytes:p1LastRowBytes
+@@ -41868,6 +41954,7 @@
+                                                         physRange:slicePhysRange
+                                                             plane:plane
+                                                             slice:slice
++                                                          rgb444:NO
+                                                           origBpr:bpr
+                                                       planeHeight:planeHeight
+                                                  lastRowCopyBytes:sliceLastRowBytes

@@ -35,6 +35,14 @@ def stable_platform_archive(tree):
 
 
 if __name__ == '__main__':
+    # A resident-kernel iteration may already have a verified same-profile
+    # RELEASE layout reference.  Allow the caller to reuse that immutable
+    # artifact instead of rebuilding the comparison kernel on Linux.
+    if os.environ.get('XNU_REUSE_FILESET_REFERENCE') == '1':
+        reference = Path.cwd() / 'build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf'
+        if reference.is_file():
+            print(f'Reusing fileset reference: {reference}')
+            raise SystemExit(0)
     if os.environ['XNU_KERNEL_CHAINED_FIXUPS'] == '1':
         stable_platform_archive(Path.cwd())
         reference = Path(__file__).with_name('build-fileset-release-reference.py')

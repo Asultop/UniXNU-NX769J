@@ -11,6 +11,7 @@ import unittest
 import zlib
 
 from nx769j_cdc_boot import BOOT_LEASE, ObserverText
+from nx769j_gop_live import Stream
 from nx769j_gop_preview import HEIGHT, WIDTH, V2_HEIGHT, V2_WIDTH, V3_HEIGHT, V3_WIDTH, captures, previews, rgb888
 
 
@@ -28,6 +29,26 @@ def timed(seq=1, copy=9, us=5_000_000_002, y=0, repeat=V2_HEIGHT, encoded=None):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_native_heartbeat_inside_hex_preserves_crc_and_rejects_gaps(self):
+        # R249 and R250 had observer records inside long V3 pixel rows.
+        payload = bytes(range(8)) * (V3_WIDTH // 4)
+        header = struct.pack('<IIQIIII', 12, 4567, 616924620, 0, V3_HEIGHT, V3_WIDTH, V3_HEIGHT)
+        crc = zlib.crc32(header + payload)
+        prefix = f'NX769J FB V3 12 4567 616924620 0 {V3_HEIGHT} {crc:08x} '.encode()
+        heartbeat = (b'\r\nNX769J WD CPU1 seen=0x0000000000000100 left_ms=0x0000000000003a41 '
+                     b'fault=0x0000000000000000 peak_dC=0x0000000000000211 thermal=0x0000000000000000\r\n')
+        digits = payload.hex().encode()
+        for split in (465, 977):
+            left = BOOT_LEASE + prefix + digits[:split]
+            right = digits[split:] + b'\n'
+            frame, = captures(left + heartbeat + right)
+            self.assertEqual(frame.pixels, payload * V3_HEIGHT)
+            with self.assertRaisesRegex(ValueError, 'Bad CRC'):
+                list(captures(left + heartbeat + b'f' + right[1:]))
+            for marker in (heartbeat[:-3], b'\r\nNX769J EARLY dropped=1\r\n'):
+                with self.assertRaises(ValueError):
+                    list(captures(left + marker + right))
+
     def test_cpu1_watchdog_interleaved_with_pixels(self):
         record = (b'\r\nNX769J WD CPU1 seen=0x0000000000000100 left_ms=0x0000000000003a41 '
                   b'fault=0x0000000000000000 peak_dC=0x00000000000001cb thermal=0x0000000000000000\r\n')
@@ -47,9 +68,9 @@ class PreviewTests(unittest.TestCase):
             header = struct.pack('<IIQIIII', seq, 100 + seq, 500 + seq, 0, V3_HEIGHT, V3_WIDTH, V3_HEIGHT)
             crc = zlib.crc32(header + encoded)
             return f'NX769J FB V3 {seq} {100+seq} {500+seq} 0 {V3_HEIGHT} {crc:08x} {encoded.hex()}\n'.encode()
-        raw = BOOT_LEASE + packet(6) + packet(7)
-        self.assertEqual([f.sequence for f in captures(raw)], [6, 7])
-        for invalid in (packet(8), timed(seq=6), line(seq=6)):
+        raw = BOOT_LEASE + packet(6) + packet(7) + packet(12)
+        self.assertEqual([f.sequence for f in captures(raw)], [6, 7, 12])
+        for invalid in (packet(13), timed(seq=6), line(seq=6)):
             with self.assertRaises(ValueError):
                 list(captures(BOOT_LEASE + invalid))
 
@@ -269,6 +290,28 @@ bool traceActive;
 uint64_t lastTouch;
 extern "C" uint32_t nx769j_ui_trace_active() { return traceActive ? 1u : 0u; }
 extern "C" uint64_t nx769j_last_touch_abs() { return lastTouch; }
+#ifdef NX769J_RESIDENT_IO
+bool contact;
+unsigned untilContact;
+static uint64_t pending;
+static uint32_t number;
+static unsigned reads, revokeAt;
+static const uint32_t *target;
+extern "C" uint64_t nx769j_mini_pending() { return pending; }
+extern "C" bool nx769j_mini_read(uint64_t store, uint32_t *copy, unsigned y,
+                                 void (*sample)(unsigned, const uint32_t *)) {
+    assert(!contact && !traceActive);
+    if (++reads == revokeAt) pending = 0;
+    if (pending != store) return false;
+    *copy = number;
+    sample(y, target);
+    return true;
+}
+extern "C" bool nx769j_touch_busy() {
+    if (untilContact && !--untilContact) contact = true;
+    return contact || (lastTouch && ticks - lastTouch < 250000000ULL);
+}
+#endif
 bool PE_parse_boot_argn(const char *name, unsigned *v, size_t) {
     *v = 1;
     return timingOnly || strcmp(name, "nx769j-fb-timing") != 0;
@@ -276,16 +319,230 @@ bool PE_parse_boot_argn(const char *name, unsigned *v, size_t) {
 int kernel_thread_start(void (*)(void *, int), void *, int *) { return KERN_SUCCESS; }
 void thread_deallocate(thread_t) {}
 extern "C" void nx769j_preview_status() {}
+static unsigned withheld, stopAfter;
 extern "C" int nx769j_cdc_preview_row(const char *p, unsigned n) {
     assert(n <= 96 + 1116 * 4);
+    if (withheld) { --withheld; return 0; }
+    if (stopAfter && !--stopAfter) withheld = 2;
     return fwrite(p, 1, n, stdout) == n;
 }
 '''
         harness = r'''
 int main(int argc, char **) {
-    timingOnly = argc > 1;
+    timingOnly = argc == 2;
     nx769j_preview_start();
     alignas(8) static uint32_t image[1116 * 2480];
+#ifdef NX769J_RESIDENT_IO
+    struct ReleaseMini {
+        ~ReleaseMini() {
+            if (mini) IOFreeData(mini, sizeof(Mini));
+            mini = nullptr;
+        }
+    } releaseMini;
+    if (argc == 4) {
+        assert(mini && queue && !mini->sequence);
+        memset(image, 0xff, sizeof(image));
+        assert(!nx769j_preview_copy(image, width, height, 7));
+        assert(produced == 1 && !consumed);
+        uint32_t guard = 0;
+        contact = true;
+        assert(!nx769j_preview_mini(&guard, 98, ticks));
+        contact = false;
+        traceActive = true;
+        assert(!nx769j_preview_mini(&guard, 99, ticks));
+        traceActive = false;
+        untilContact = 3;
+        assert(!nx769j_preview_mini(image, 100, ticks));
+        assert(contact && !mini->ready && !mini->sequence);
+        assert(mini->rows[0][0] == 0xffff && !mini->rows[16][0]);
+        contact = false;
+        assert(nx769j_preview_mini(image, 101, ticks));
+        withheld = 1;
+        assert(!sendMini() && !mini->row && mini->ready && !withheld);
+        assert(mini->sequence == 1 && sendMini() && mini->row == 1);
+        contact = true;
+        assert(!sendMini() && mini->ready && mini->row == 1);
+        contact = false;
+        ticks += 3000001000ULL;
+        assert(!sendMini() && mini->ready && mini->row == 1);
+        pending = ticks; // A newer store wins before the retry is due.
+        assert(!sendMini() && !mini->ready);
+        pending = 0;
+        assert(!nx769j_preview_mini(&guard, 102, ticks));
+        assert(!mini->ready && mini->sequence == 1);
+
+        // Set only the centers of the 144x320 sample cells. The full
+        // snapshot must still contain the earlier all-white GOP image.
+        memset(image, 0, sizeof(image));
+        for (unsigned y = 0; y < 320; ++y)
+            for (unsigned x = 0; x < 144; ++x)
+                image[((2*y+1)*2480/640)*1116 + (2*x+1)*1116/288] =
+                    x < 48 ? 0xff0000 : x < 96 ? 0x00ff00 : 0x0000ff;
+        ticks += 999999000ULL;
+        assert(nx769j_preview_mini(image, 102, ticks));
+        assert(mini->ready && mini->sequence == 2 && !mini->row);
+        memset(image, 0, sizeof(image));
+        unsigned row = 0;
+        assert(send(queue->frames[0], 1, row) == SendResult::Complete && row == height);
+        assert(mini->row > 0 && mini->row < 320);
+        while (sendMini()) {}
+        assert(!mini->ready && mini->row == 320 && produced == 1 && !consumed);
+
+        // The worker frees the large slots once the last V3 frame drains.
+        produced = consumed = limit;
+        IOFreeData(queue, sizeof(Queue));
+        queue = nullptr;
+        ticks += 4000000000ULL;
+        assert(nx769j_preview_mini(image, 103, ticks));
+        assert(mini->ready && mini->sequence == 3);
+        while (sendMini()) {}
+        assert(!mini->ready && mini->row == 320 && produced == limit && consumed == limit);
+        // The final swipe store precedes trace expiry. Revoke the first
+        // source halfway through sampling and require a complete retry.
+        traceActive = true;
+        ticks += 1000000000ULL;
+        target = image;
+        number = 104;
+        assert(!nx769j_preview_mini(&guard, number, ticks));
+        pending = ticks;
+        ticks += 5000000000ULL;
+        assert(!sendMini() && !reads);
+        traceActive = false;
+        contact = true;
+        assert(!sendMini() && !reads);
+        contact = false;
+        revokeAt = 161;
+        assert(!sendMini() && reads == 161 && !mini->ready && mini->sequence == 3);
+        memset(image, 0xff, sizeof(image));
+        traceActive = true;
+        number = 105;
+        pending = ticks;
+        assert(!nx769j_preview_mini(&guard, number, ticks));
+        ticks += 5000000000ULL;
+        traceActive = false;
+        assert(claimMini() && !sendMini()); // Never transmit a filling slot.
+        __atomic_store_n(&mini->ready, 0, __ATOMIC_RELEASE);
+        assert(sendMini() && mini->sequence == 4 && mini->row == 1);
+        assert(mini->us == pending / 1000 && mini->started == ticks / 1000);
+        memset(image, 0, sizeof(image));
+        traceActive = true;
+        assert(!sendMini() && mini->row == 1);
+        traceActive = false;
+        while (sendMini()) {}
+        ticks += 5000000000ULL;
+        assert(!sendMini() && reads == 481 && !mini->ready);
+        // A final store inside the cadence window survives without a
+        // subsequent presentation. A distinct source must replace white.
+        number = 106;
+        pending = ticks;
+        assert(sendMini() && mini->sequence == 5);
+        number = 107;
+        ticks += 1000000000ULL;
+        pending = ticks;
+        assert(!nx769j_preview_mini(&guard, number, ticks));
+        while (sendMini()) {}
+        assert(mini->sequence == 5 && !mini->ready);
+        ticks += 3000000000ULL;
+        while (sendMini()) {}
+        assert(mini->sequence == 6 && mini->copy == 107 && !mini->ready);
+
+        // Retain a complete snapshot through a timeout. A new sequence
+        // starts at row zero even if the original source has changed.
+        ticks += 4000000000ULL;
+        number = 108;
+        pending = ticks;
+        memset(image, 0xff, sizeof(image));
+        assert(sendMini() && mini->sequence == 7 && mini->row == 1);
+        const unsigned sampled = reads;
+        memset(image, 0, sizeof(image));
+        ticks += 3000001000ULL;
+        assert(!sendMini() && mini->ready && !mini->retry);
+        traceActive = true;
+        ticks += 999999000ULL;
+        assert(!sendMini() && mini->sequence == 7 && mini->row == 1);
+        traceActive = false;
+        assert(sendMini() && mini->sequence == 8 && mini->row == 1 && mini->retry);
+        assert(mini->store == pending && mini->us == pending / 1000);
+        while (sendMini()) {}
+        assert(!mini->ready && reads == sampled);
+
+        // A second timeout releases the slot permanently for this store.
+        ticks += 4000000000ULL;
+        number = 109;
+        pending = ticks;
+        assert(sendMini() && mini->sequence == 9 && !mini->retry);
+        ticks += 4000000000ULL;
+        assert(sendMini() && mini->sequence == 10 && mini->retry);
+        ticks += 4000000000ULL;
+        assert(!sendMini() && !mini->ready);
+        ticks += 4000000000ULL;
+        assert(!sendMini() && mini->sequence == 10 && reads == sampled + 320);
+
+        // A new store preempts a retry even while busy. The retry did
+        // not reset the capture cadence, so the latest store can go now.
+        number = 110;
+        pending = ticks;
+        assert(sendMini() && mini->sequence == 11 && !mini->retry);
+        ticks += 4000000000ULL;
+        assert(sendMini() && mini->sequence == 12 && mini->retry);
+        ticks += 100000000ULL;
+        contact = true;
+        number = 111;
+        pending = ticks;
+        assert(!sendMini() && !mini->ready);
+        contact = false;
+        while (sendMini()) {}
+        assert(mini->sequence == 13 && mini->copy == 111 && !mini->retry && !mini->ready);
+        return 0;
+    }
+    if (argc == 3) {
+        // A stationary finger has no recent coordinate change. It must
+        // still suppress both edge probes and every full frame read.
+        contact = true;
+        assert(!nx769j_preview_copy(image,1116,2480,1));
+        assert(handedOff && !sampling && !produced && !bar.previous && !band.previous);
+        // After handoff even a single readable word suffices during a
+        // gesture. Any attempted probe would read beyond this allocation.
+        auto *guard = new uint32_t(0);
+        assert(!nx769j_preview_copy(guard,1116,2480,2));
+        contact = false;
+        lastTouch = ticks;
+        ticks += 249999999;
+        assert(!nx769j_preview_copy(guard,1116,2480,3));
+        ++ticks;
+        traceActive = true;
+        assert(!nx769j_preview_copy(guard,1116,2480,4));
+        traceActive = false;
+        assert(!sampling && !produced && !bar.previous && !band.previous);
+        // A landing during an idle capture stops at the next strip.
+        memset(image,0xff,sizeof(image));
+        untilContact = 3;
+        assert(!nx769j_preview_copy(image,1116,2480,5));
+        assert(contact && !sampling && !produced);
+        assert(queue->frames[0].rows[0][0] == 0xffff && !queue->frames[0].rows[8][0]);
+        assert(!nx769j_preview_copy(guard,1116,2480,6));
+        delete guard;
+        contact = false;
+        assert(!nx769j_preview_copy(image,1116,2480,7));
+        assert(produced == 1 && bar.previous == 7 && band.previous == 7);
+        unsigned row = 0;
+        untilContact = 2;
+        assert(send(queue->frames[0],1,row) == SendResult::Paused && !row);
+        contact = false;
+        withheld = 12;
+        for (unsigned i=0;i<12;++i) {
+            assert(send(queue->frames[0],1,row) == SendResult::Paused && !row);
+            assert(withheld == 11-i && !consumed);
+        }
+        queue->frames[0].rows[1][0] = 0;
+        stopAfter = 1;
+        assert(send(queue->frames[0],1,row) == SendResult::Paused && row == 1 && withheld == 1);
+        assert(send(queue->frames[0],1,row) == SendResult::Paused && row == 1 && !withheld);
+        assert(send(queue->frames[0],1,row) == SendResult::Complete && row == height);
+        IOFreeData(queue,sizeof(Queue));
+        return 0;
+    }
+#endif
     if (timingOnly) {
         assert(enabled && !queue && produced == limit);
         assert(!nx769j_preview_copy(image, 1116, 2480, 1));
@@ -376,6 +633,43 @@ int main(int argc, char **) {
             self.assertIn(b'GOP phase=other copy=1', timing)
             self.assertIn(b'GOP blank=1', timing)
             self.assertNotIn(b'GOP sample=', timing)
+            subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-DNX769J_RESIDENT_IO=1',
+                            str(unit), '-o', str(program)], check=True)
+            self.assertEqual(subprocess.check_output([str(program)], timeout=10), raw)
+            self.assertEqual(subprocess.check_output([str(program), 'timing'], timeout=5), timing)
+            busy = subprocess.check_output([str(program), 'busy', 'resident'], timeout=5)
+            self.assertEqual(busy.count(b'GOP phase=other'), 1)
+            self.assertIn(b'GOP phase=other copy=1', busy)
+            self.assertIn(b'bar=0 copy=7', busy)
+            self.assertEqual(busy.count(b'NX769J FB V3 '), 3)
+            resumed, = captures(BOOT_LEASE + busy)
+            expected = bytearray(b'\xff\xff' * (V3_WIDTH * V3_HEIGHT))
+            expected[2*V3_WIDTH:2*V3_WIDTH+2] = b'\0\0'
+            self.assertEqual((resumed.copy, resumed.pixels), (7, expected))
+            wire = BOOT_LEASE + subprocess.check_output([str(program), 'mini', 'and', 'gop'], timeout=10)
+            self.assertEqual(wire.count(b'NX769J MINI V1 '), 2246)
+            self.assertEqual(wire.count(b'NX769J FB V3 '), 1)
+            full, staging = [], []
+            decoder = Stream(full.append, mini_publish=staging.append)
+            for off in range(0, len(wire), 503):
+                decoder.feed(wire[off:off+503])
+            decoder.finish()
+            self.assertEqual([(f.sequence, f.copy, f.us) for f in full], [(1, 7, 5000000002)])
+            self.assertEqual(full[0].pixels, b'\xff\xff' * (V3_WIDTH * V3_HEIGHT))
+            self.assertEqual(full, list(captures(wire)))
+            self.assertEqual((decoder.mini.bad_rows, decoder.mini.dropped), (0, 6))
+            self.assertEqual([(f.sequence, f.copy, f.us) for f in staging],
+                             [(2, 102, 5004000002), (3, 103, 5008000002),
+                              (4, 105, 5014000002), (5, 106, 5024000002), (6, 107, 5025000002),
+                              (8, 108, 5032000002), (13, 111, 5056100002)])
+            bands = b'\x00\xf8' * 48 + b'\xe0\x07' * 48 + b'\x1f\x00' * 48
+            self.assertEqual(staging[0].pixels, bands * 320)
+            self.assertEqual(staging[1].pixels, bytes(144 * 320 * 2))
+            self.assertEqual(staging[2].pixels, b'\xff\xff' * (144 * 320))
+            self.assertEqual(staging[3].pixels, staging[1].pixels)
+            self.assertEqual(staging[4].pixels, staging[1].pixels)
+            self.assertEqual(staging[5].pixels, staging[2].pixels)
+            self.assertEqual(staging[6].pixels, staging[1].pixels)
         self.assertEqual(raw.count(b'NX769J GOP blank='), 3)
         self.assertEqual(raw.count(b'NX769J GOP span=band'), 1)
         self.assertIn(b'span=band first=16 last=17 before_us=0 start_us=5003041347 last_us=5003044347 end_us=5003046347 by=clear', raw)

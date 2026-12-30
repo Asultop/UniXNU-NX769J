@@ -1,0 +1,114 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -22,4 +22,6 @@
+     size_t capacity=0,count=0;
+     uint32_t queries=0;
++    unsigned cleanBits=0;
++    bool batchCleaned=false;
+ #endif
+ };
+--- a/NativeAdrenoUserClient.h
++++ b/NativeAdrenoUserClient.h
+@@ -135,4 +135,7 @@
+     static bool systemWriteCombined();
+     uint64_t boLimit() const {return maxBoBytes();}
++#if NX769J_BO_PHASES
++    unsigned boOutputBits() const {return output_bits_;}
++#endif
+     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
+     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -703,4 +703,7 @@
+             lockTimed(lockWait);
+             const uint64_t limit=connection->live_?connection->core_->boLimit():0;
++#if NX769J_BO_PHASES
++            if(connection->live_)pages.cleanBits=connection->core_->boOutputBits();
++#endif
+             unlockTimed(lockWait);
+             limited=mach_absolute_time();
+@@ -715,5 +718,5 @@
+ #if NX769J_BO_PHASES
+         const uint32_t walkQueries=pages.queries;
+-        const bool staged=pages.capacity!=0,exact=pages.count!=0;
++        const bool staged=pages.capacity!=0,exact=pages.count!=0,batch=pages.batchCleaned;
+ #endif
+         lockTimed(lockWait);
+@@ -755,5 +758,6 @@
+ #if NX769J_BO_PHASES
+                 if(sample)nx769j_methods::boTrace(trace,done,walkQueries,
+-                    (staged?16u:0u)|(taken && exact && !status?32u:0u)|(request.contiguous?64u:0u));
++                    (staged?16u:0u)|(taken && exact && !status?(32u|(batch?128u:0u)):0u)|
++                    (request.contiguous?64u:0u));
+ #endif
+                 if(hook)hook(&trace);
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -188,5 +188,6 @@
+     if(!out || out->descriptor || !bytes || (bytes&4095))return kIOReturnBadArgument;
+ #if NX769J_BO_PHASES
+-    if(out->spanOwner || out->spans || out->capacity || out->count)return kIOReturnBadArgument;
++    if(out->spanOwner || out->spans || out->capacity || out->count || out->batchCleaned)
++        return kIOReturnBadArgument;
+ #endif
+     uint64_t made=0,wired=0;
+@@ -207,4 +208,10 @@
+         }
+         bool exact=out->spans!=nullptr;
++        // Defer only the clean of newly wired, cacheable system pages.
++        // Never combine two original aperture lookups into a range here.
++        const uint64_t limit=outputWidth(out->cleanBits)?UINT64_C(1)<<out->cleanBits:0;
++        bool batch=exact && limit && gPhysSize>=4096 && gPhysBase<=UINT64_MAX-gPhysSize;
++#else
++        constexpr bool batch=false;
+ #endif
+         cleaned=true;
+@@ -214,4 +221,19 @@
+ #if NX769J_BO_PHASES
+             ++out->queries;
++            if(batch && (length!=4096 || !physical || (physical&4095) ||
++                         physical>limit-4096 || physical<gPhysBase || physical-gPhysBase>gPhysSize-4096 ||
++                         (out->count && (out->spans[out->count-1].physical+4096==physical ||
++                                         out->spans[out->count-1].physical==physical)))) {
++                // The original walk would already have cleaned the prefix.
++                // Replay it in order before handling this run as usual.
++                batch=false;
++                for(size_t i=0;i<out->count;++i) {
++                    if(NativeAdrenoMaintainPhysicalPages(out->spans[i].physical,4096,NativeAdrenoClean)) {
++                        cleaned=false;
++                        break;
++                    }
++                }
++                if(!cleaned)break;
++            }
+             if(exact && (length>bytes-offset || (length&4095) || length>UINT64_MAX-physical))exact=false;
+ #endif
+@@ -219,5 +241,6 @@
+             if(length>bytes-offset)length=bytes-offset;
+             length&=~IOByteCount(4095);
+-            if(NativeAdrenoMaintainPhysicalPages(physical,length,NativeAdrenoClean)!=kIOReturnSuccess)cleaned=false;
++            if(!batch && NativeAdrenoMaintainPhysicalPages(physical,length,NativeAdrenoClean)!=kIOReturnSuccess)
++                cleaned=false;
+ #if NX769J_BO_PHASES
+             if(exact && cleaned) {
+@@ -230,4 +253,13 @@
+         }
+ #if NX769J_BO_PHASES
++        if(batch) {
++            // The entire table is private until a successful clean. The
++            // existing walker issues DC CVAC with a DSB before and after
++            // each run of at most 64 pages on the same CPU.
++            cleaned=cleaned && exact && out->count==bytes/4096 &&
++                nxBoValidSpans(out->spans,out->count,bytes,limit) &&
++                NativeAdrenoMaintainSpans(out->spans,out->count,0,bytes,NativeAdrenoClean)==kIOReturnSuccess;
++            out->batchCleaned=cleaned;
++        }
+         if(!exact || !cleaned)out->count=0;
+ #endif
+@@ -258,4 +290,6 @@
+     // A mismatched offer cannot supply metadata for a second allocation.
+     if(prepared && prepared->capacity && (!prepared->descriptor || prepared->spanOwner!=prepared->descriptor ||
++       (prepared->batchCleaned && (prepared->cleanBits!=bits || !prepared->cleaned ||
++                                    prepared->count!=prepared->capacity)) ||
+        write_combined || prepared->write_combined || prepared->bytes!=bytes || prepared->capacity!=bytes/4096))
+         return kIOReturnBadArgument;

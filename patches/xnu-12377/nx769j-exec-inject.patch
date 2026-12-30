@@ -1,0 +1,107 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6881,10 +6881,83 @@
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++/*
++ * NX769J Preferences injection. kern.exec_inject contains
++ * "LIBRARY NAME... [; LIBRARY NAME...]". Matching executables receive
++ * DYLD_INSERT_LIBRARIES in their environment. Houji's 24A446 path has no
++ * equivalent interface, so this remains a narrow NX769J compatibility hook.
++ */
++static char exec_inject_conf[1024];
++SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED,
++    exec_inject_conf, sizeof(exec_inject_conf),
++    "kern.exec_inject: LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
++
++static bool
++exec_inject_space(char ch)
++{
++	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
++}
++
++static bool
++exec_inject_env(struct image_params *imgp, char *env, size_t size)
++{
++	const char *name;
++	const char *cursor = exec_inject_conf;
++	size_t used;
++	bool any = false;
++
++	if (size == 0 || *cursor == '\0' || imgp->ip_ndp == NULL) {
++		return false;
++	}
++	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
++	if (used >= size) {
++		return false;
++	}
++
++	while (*cursor != '\0') {
++		const char *library;
++		size_t liblen;
++		bool matched = false;
++
++		while (exec_inject_space(*cursor) || *cursor == ';') {
++			cursor++;
++		}
++		library = cursor;
++		while (*cursor != '\0' && !exec_inject_space(*cursor) && *cursor != ';') {
++			cursor++;
++		}
++		liblen = (size_t)(cursor - library);
++		while (exec_inject_space(*cursor) && *cursor != '\0') {
++			const char *word = ++cursor;
++
++			while (*cursor != '\0' && !exec_inject_space(*cursor) && *cursor != ';') {
++				cursor++;
++			}
++			if (!matched && liblen != 0 && imgp->ip_ndp->ni_cnd.cn_namelen != 0 &&
++			    (size_t)(cursor - word) == imgp->ip_ndp->ni_cnd.cn_namelen &&
++			    strncmp(word, name, imgp->ip_ndp->ni_cnd.cn_namelen) == 0) {
++				matched = true;
++			}
++		}
++		if (matched && used + 1 + liblen < size) {
++			if (any) {
++				env[used++] = ':';
++			}
++			memcpy(env + used, library, liblen);
++			used += liblen;
++			env[used] = '\0';
++			any = true;
++		}
++	}
++	return any;
++}
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+ {
++	char            inject_env[512];
+ 	int error = 0;
+ 	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
+ 	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
+@@ -7051,6 +7124,19 @@
+ 			goto bad;
+ 		}
+ 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
++		imgp->ip_envc++;
++	}
++
++	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+ 	}
+ 

@@ -32,7 +32,7 @@ class MpssEdgeTests(unittest.TestCase):
             subprocess.run([cxx, '-std=c++17', *flags, ROOT / 'package/tests/Nx769jMpssEdge.cpp',
                             *objects, '-o', exe], env=env, cwd=tmp, check=True, timeout=30)
             output = subprocess.check_output([exe], cwd=tmp, env=env, text=True, timeout=10)
-            self.assertIn('PASS: MPSS edge 43 cases', output)
+            self.assertIn('PASS: MPSS edge 50 cases', output)
             print(output.strip())
 
 

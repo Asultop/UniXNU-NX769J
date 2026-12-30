@@ -1,0 +1,32 @@
+schema = 1
+device = "NX769J"
+os = "ios-27.0.1-24A446"
+darwin = "25.5.0"
+xnu = "12377.121.6"
+identity = "iPhone17,2/D94AP"
+
+[carrier]
+preferred = "vendor_boot_a"
+partition_bytes = 100663296
+stock_vendor_boot = "HyperOS4/Firmware/Firmware/vendor_boot.img"
+stock_vendor_boot_sha256 = "8bb1336cf6da36a8e8105ee11465747ac191ed9c018ba76e267e12f73b576906"
+payload_limit_bytes = 95900000
+payload_base = "0xa8000000"
+fd_base = "0xa7100000"
+fd_bytes = "0x300000"
+# These are current NX769J board addresses used by build-power-on-image.py.
+# The XNUP loader must independently prove the reserved range before enabling
+# a carrier; this file does not authorize a write.
+
+[vendor_boot]
+header_version = 4
+page_size = 4096
+ramdisk_offset = 4096
+ramdisk_address = "0x1000000"
+
+[ufs]
+controller = "0x01d84000"
+# LUN 5, Slot B, GPT, recovery, Data, Android, EFS/NV and factory calibration
+# are never write targets. A writable NX769J unixnu window is not enabled until
+# its GPT and controller proof is implemented and host-tested.
+write_policy = "unproven-no-write"

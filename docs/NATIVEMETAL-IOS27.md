@@ -1,9 +1,223 @@
 # NativeMetal V2 on iOS 27 (24A446)
 
-## Current baseline
+## Mainline on NX769J
+
+R366 and R367 use core `44ed3bf26dbbb74b9711cd4b975dabee67ca78bf`.
+The signed R357 executables retain their original PAC source identity
+`fed8ee0a`. The stager accepts only this reviewed pair of core revisions.
+It checks the committed PAC tool and the on-disk tool against the same
+digest, verifies the driver gitlinks and checkouts, then verifies the
+entire effective tree. The binding test checks the actual checkout in
+`link.json` separately from the immutable signed receipt. The observed
+plugin digest starts with `710e24d7f9ef` on all three builds.
+
+`NX769J_METAL_PROFILE=mainline` selects the [mainline pins](../scripts/data/nx769j-nativemetal-mainline.json).
+UniXNU `fed8ee0afac76b60b02ef549c244bc39ec4dc63c` records NativeMetal
+`6e484f522ef620d1fa93a58a32f3f27ea054b43e` and Adreno740
+`9bf9160945029173f2c64a688f8caed8d74927c5` as gitlinks. Its component
+catalog still lists the older NativeMetal revision `677cdbbb`. The
+[source tool](../scripts/nx769j_nativemetal_mainline.py) checks both gitlinks
+and their checked-out revisions. The separate AdrenoMetal component
+uses the legacy Metal2Vulkan and Turnip runtime. This profile uses
+NativeMetal's AIR, NIR, IR3 and PM4 pipeline with nine Mesa compiler
+archives.
+
+The [five patches](../patches/nativemetal/ios27/main-6e484f52/series)
+carry the probe, exact linear GMEM stores, the board presenter, the iOS
+frontend changes and the one-shot CoreAnimation readback. The following choices replace the R272 series.
+
+| Upstream change | Effective NX769J behavior |
+| --- | --- |
+| #95 | Keep A750 layout and rotation checks. Format 542 uses a validated full-resolution RGB444 shadow. Reject a rotated RGB444 request. |
+| #96 | Keep parallel compilation and per-key coalescing. Record compile durations around actual compiler calls. |
+| #111 | Request triple buffering by default. `ca-triple-buffer=0` skips the setter and leaves the QuartzCore value unchanged. |
+| #137 | Keep AIR C ABI 6, cache format 13, the PSO cache and two-plane YCbCr conversion. Omit the old recent-cache patch and format 12 seeds. |
+| #140 | Keep scanout abort handling, UBWC lifetime checks and the upstream Rust submission backend. Use canonical methods 19 and 21. Omit the private compact manifest extensions. |
+
+The presenter still checks each leased slot, CPU mapping and GPU access.
+It completes a direct frame with `0x4e580100 | slot` only after GPU
+retirement and sends format 5 for a valid retired fence. The kernel
+must independently check slot ownership and the submitted writable range.
+
+### R355 submission and CPU access
+
+In the staged `6e484f52` source, `rust/native-metal-v2-ffi/src/lib.rs`
+collects only imported root tokens from the prepared leases. The XNU
+backend filters coherent read-only imports, combines duplicate access
+flags and clears conflicting CPU tags. A complete Method 19 or 21
+manifest therefore covers the imports that need maintenance. It says
+nothing about which owned buffers the job touches. The historical
+`NXRM` list and conversion bit are absent.
+
+The frontend can request `NO_CPU_MAP` (bit `0x20`) for private and
+memoryless textures independently of `NM_PRIVATE_BO_NONCOHERENT`.
+Both Rust allocation paths then omit `BO_CPU_MAP`. Views inherit the
+root pointer. Unmapped UBWC textures initialize their flags on the GPU.
+Private texture reuse can also select an already CPU-mapped allocation.
+Track CPU exposure for the lifetime of the backing storage. The PM4 ring
+and temporary command buffers issue `BO_MAP` **before** `BO_CPU_MAP`.
+The first GPU mapping cannot establish permanent GPU-only use. A late
+CPU mapping must account for earlier GPU writes before exposing bytes.
+
+The four matched gestures in `r355-cadence/logs/gpu-window.json` use
+52 points each and have 265 touch votes on each build. The
+[method counter](../package/gpu/Nx769jGpuMethods.inc) combines rendering
+and conversion submissions on mainline. Sum both R352 categories before
+comparing the completed compositor calls.
+
+| Metric | R352 | R355 |
+| --- | ---: | ---: |
+| Submission time across calls | 392,336 µs / 368 | 623,257 µs / 314 |
+| Mean per submission | 1,066 µs | 1,985 µs |
+| Median SwapBegin to SwapEnd during contact | 9,148 µs | 10,273 µs |
+| Contact intervals above one panel period | 59 / 85 | 74 / 77 |
+| Confirmed moving FPS at 120 Hz | 58.324 | 52.000 |
+
+The windows include different job mixes. These figures establish the
+observed cost change. They cannot isolate cache work or CoreAnimation.
+
+### R372 frontend comparison
+
+The two optional [experimental patches](../patches/nativemetal/ios27/experimental-6e484f52)
+adapt the [batch lookup changes](https://github.com/UniXNU/NativeMetal/pull/144)
+and [linear anchor guard](https://github.com/UniXNU/NativeMetal/pull/145)
+to the five R357 patches on `6e484f52`. R372 kept generation checks and
+propagated the IOSurface flag from seven root assignments to both views
+and the manual 3D subview. The 13 guarded calls leave the original anchor
+lock, layout and reference checks in place for eligible textures.
+
+R372 was rebuilt with the iPhoneOS 26.5 SDK for arm64e. The Apple
+signature checks and the 4,501 code pages passed. The hardware readback
+of `vendor_boot_a` contained the 17-member addon with plugin
+`1e63161862d2c8b63f5506b158be7d5524ffc87c649f250325f17fae364e4e84`.
+The GPU ABI fingerprint was unchanged. The desktop result was 61.006 fps
+against 65.635 for R370. See the [measured comparison](NX769J-DISPLAY-DIRECT-AUDIT.md#r371-and-r372).
+The current five-patch series and pair receipt still select R357.
+The private `nx769j-mainline-6e484f52.r372` build retains its own
+source, signatures and pins. Never mix the two pairs.
+
+### R355 CoreAnimation readback
+
+Run the [offline check](../scripts/nx769j_nativemetal_ca.py) with the
+24A446 owner-symbols cache, prepared inputs and signed plugin.
+
+```sh
+python3 -B scripts/nx769j_nativemetal_ca.py "$CACHE" "$R355/inputs/inputs.json" \
+  "$WORK/build/signed/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+```
+
+QuartzCore UUID `76ce2a6edba4335da5ac77a1c1b286a6` exports
+`CAGetDebugOptionEnvVariableName`, `CAGetDebugOption` and
+`CASetDebugOption`. On this build the name table contains
+`CA_FORCE_TRIPLE_BUFFERED_LATENCY` at index 200. The getter reads the
+low bit of the same byte the setter writes. Resolve the name in the
+compositor process at runtime. The index belongs to this offline check.
+
+The full 980-byte R355 command omits both `ca-triple-buffer=0` and
+`ca-free-wakeup=1`. The constructor checks `/tmp/nm_disable_triple_buf`
+at startup. Periodic checks require the free-wakeup hook. The signed
+plugin remembers the requested value and never calls the getter.
+Its effective option remains unknown. A future same-process check can
+read the option after the setter and at the first external update,
+reporting an unavailable getter separately. This requires a rebuilt
+plugin and preserves the GPU ABI. The three confirmed DPU pages describe
+scanout ownership independently of the CoreAnimation option.
+
+### R357 CoreAnimation observation
+
+The [frontend](../patches/nativemetal/ios27/main-6e484f52/0005-ca-note.patch)
+records the startup request and schedules one read after a completed
+frame with a retired ticket. The utility queue looks up the option by
+name. A weak reference prevents the queued operation from extending
+the channel lifetime. The existing 128-byte Method 18 pipeline note
+carries the result. The [receiver](../patches/drivers/Adreno740/main-9bf91609/0008-ca-note.patch)
+checks the version, length, fields, unused tail and live presenter task
+before a single diagnostic message. Completion and display ownership
+never depend on this message.
+
+On R357 the registered compositor reported `trigger=1 startup=6 lookup=0
+index=200 effective=on` at 53.262896 s. This proves the option value
+at the sample. The independent [source and DPU records](NX769J-DISPLAY-DIRECT-AUDIT.md#r356-and-r357-motion)
+measure different parts of the pipeline. The 980-byte boot arguments
+are unchanged. A missing note or missing getter remains inconclusive.
+
+The private build `nx769j-mainline-6e484f52.r357` used the same pinned
+SDK, ABI, Mesa archives and PAC tool. Both executables passed Apple's
+strict signature verification. The pair check validated 4,501 plugin
+pages and retained 17 carrier records. The [pair receipt](../scripts/data/nx769j-mainline-pair.json)
+records all digests. Its SHA-256 is
+`f84f698375c3db90d8f3d9c5379366c0430aa16009ac5343022a9b8237bf3f6e`.
+
+### Build and verify
+
+Use a fresh workspace outside the UniXNU checkout. Set `ABI` to the
+kernel driver's effective `NativeAdrenoABI.h`. Its expected SHA-256 is
+`c080c225f3b4de38016eac8742573af1e257bedc7428e8d9fcd0f8e6cb963899`.
+The source step compares all 209 effective files with the reviewed tree
+and records `.unixnu-ios27-mainline.json`. Transfer the staged sources,
+the board scripts, pins, include directory, entitlement file and patch
+series to the Mac together with the merged core's PAC tool.
+
+```sh
+python3 -B scripts/nx769j_nativemetal_mainline.py source \
+  --core "$CORE" --kernel-abi "$ABI" --out "$WORK/src/NativeMetal"
+```
+
+On the Mac, use Xcode with iPhoneOS 26.5 and its Metal toolchain,
+Rust with rust-src, Cargo, llvm-objcopy, xxd and Apple codesign.
+The [builder](../scripts/build-nx769j-nativemetal-ios27.py) checks
+all nine arm64e archive hashes. `NM` points at the copied source tree
+and `PAC` at `scripts/rust-pac-rewrite.py` from the pinned core.
+
+```sh
+NX769J_METAL_PROFILE=mainline python3 -B scripts/build-nx769j-nativemetal-ios27.py \
+  --nativemetal "$NM" --mesa-source "$MESA" --mesa-build "$MESA_BUILD" \
+  --pac-rewriter "$PAC" --out "$WORK/build" --jobs 6
+```
+
+Keep `build/manifest.json` with `build/signed/`. The signed plugin and
+probe both embed a fingerprint of the source identity and kernel ABI.
+The pair step checks the physical markers, Mach-O code pages, entitlements,
+dependencies and embedded Metal library. The pinned R245 carrier supplies
+13 auxiliary records and the other trust modules. The new build supplies
+the plugin, bundle metadata, resource seal and probe. Both GPU CDHashes
+are replaced. The output directory must be fresh.
+
+```sh
+python3 -B scripts/nx769j_nativemetal_mainline.py pair \
+  --base "$R245" --build "$WORK/build" --out "$WORK/pair"
+python3 -B scripts/nx769j_nativemetal_mainline.py verify \
+  --base "$R245" --build "$WORK/build" --out "$WORK/pair"
+NX769J_MAINLINE_CORE="$CORE" NX769J_MAINLINE_WORK="$WORK" \
+  python3 -B scripts/test_nx769j_nativemetal_mainline.py -v
+```
+
+### Signed host result
+
+The earlier R355 and R356 `nx769j-mainline-6e484f52.UD8pDp` build used Rust 1.98.0 and
+the pinned PAC tool. The audit recorded 610 indirect calls, 55 tail calls
+and 52 preserved jump tables. Apple strict signature verification passed
+on both executables. The pair check verified 4,501 plugin code pages.
+All six host tests passed. The archived Mesa working tree had a stale
+Git metadata path. Its revision comes from the existing build record and
+the upstream pin. The archive bytes and arm64e architecture were checked
+directly. These results cover host construction and integrity only.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Effective source tree | `679b87b372a49ce33e926f40035dc2517860888dae833391ec68a417e711ea62` |
+| Patch series | `80e49d1db13740fbe683d6e08e4f9d05c820580c10c6b0e23bdeebe3c26f5d56` |
+| Build manifest | `d98c79fe4fb45e7ddf47edf3df2fa3a159bd11b8b7c08f03cacc95416cc917f7` |
+| Signed plugin | `1332ac5cded4ba90c1c03e5f0cc17b187b4c12013f3c5e136a48ff04578a0b74` |
+| Signed probe | `117431defc1ab973ce7fadefae8b62a8576bca06ae48ce9a738430be7bc8cee2` |
+| GPU addon | `4af3160e87d5079986c34f6a9836dd30680c9cd648606f980cf854a84a7addb0` |
+| Trust cache | `0c19494d8facc0d05c9593de745b51c2d77d5ab7d22a691c93e9ef2b3615d513` |
+| Pair receipt | `4229ace092078ff60d37f8c18a3ade6cde2a991ea2b868aa26ded43eebf6be84` |
+
+## Historical R79–R81 baseline
 
 R79 through R81 use [NativeMetal main after PR 88](https://github.com/UniXNU/NativeMetal/commit/24d15979cf470f90b312c2c5db42f41a80638e0b).
-Only the six patches under `main-24d15979/` listed in `series` apply.
+Only the seven patches under `main-24d15979/` listed in `series` apply. Patch 0007 imports private format 542 as a two-plane RGB surface.
 The older patches remain historical fixtures. Rebuild Rust, PM4, AIR,
 the frontend and the probe together. AIR C ABI 6 and cache version 12
 replace ABI 5 and cache version 11. Do not reuse an R78 Rust archive.

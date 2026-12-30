@@ -102,14 +102,20 @@ def main():
         scratch = Path(folder)
         env = dict(os.environ, TMPDIR=folder)
         data = fixture()
-        for name, flags in (("base", []), ("rail", ["-DNX_RAIL_DIAGNOSTIC"])):
+        rail = ["-DNX_RAIL_DIAGNOSTIC"]
+        fv = rail + ["-DNX_PROVIDER_FV"]
+        limits = {f"start-{n}": fv + [f"-DNX_PROVIDER_START_LIMIT={n}"] for n in (1, 6, 16)}
+        for name, flags in (("base", []), ("rail", rail), ("fv", fv),
+                            ("load-only", fv + ["-DNX_PROVIDER_LOAD_ONLY"]),
+                            *limits.items()):
             arm = opts + flags + [f"-I{inc}/AArch64", "-ffreestanding", HERE.parent / "NxAdspProviders.c"]
             obj = scratch / f"{name}.obj"
             subprocess.run(arm + ["--target=aarch64-pc-windows-msvc", "-c", "-o", obj],
                            check=True, env=env)
             symbols = subprocess.check_output(["llvm-nm", obj], env=env).decode()
             assert (" T NxRailCapture" in symbols) == bool(flags)
-            assert (" U NxRailAddresses" in symbols) == bool(flags)
+            # Load-only never reaches Committed. No live RPMh query is reachable.
+            assert (" U NxRailAddresses" in symbols) == (name in ("rail", "fv") or name.startswith("start-"))
             if flags:
                 subprocess.run(arm + ["--target=arm64e-apple-ios27.0", "-fsyntax-only"],
                                check=True, env=env)
@@ -118,6 +124,19 @@ def main():
                                            "-o", scratch / name], check=True, env=env)
             print("Provider model", name, flush=True)
             subprocess.run([scratch / name], input=data, check=True, cwd=scratch)
+        for limit in (0, 17, 18):
+            rejected = subprocess.run(
+                arm + fv + [f"-DNX_PROVIDER_START_LIMIT={limit}", "--target=arm64e-apple-ios27.0",
+                            "-fsyntax-only"], capture_output=True, text=True, env=env)
+            assert rejected.returncode != 0 and "PILDxe" in rejected.stderr
+            print("Provider start limit rejected", limit, flush=True)
+        for limit in (0, 17, 18):
+            rejected = subprocess.run(
+                [sys.executable, str(ROOT / "firmware/charger/build-ram-loader.py"), "--core", "x",
+                 "--mu", "x", "--base", "x", "--menu", "x", "--out", "x", "--provider-fv", "x",
+                 "--provider-start-limit", str(limit)], capture_output=True, text=True)
+            assert rejected.returncode != 0 and "1..16" in rejected.stderr
+            print("Loader start limit rejected", limit, flush=True)
 
 
 if __name__ == "__main__":

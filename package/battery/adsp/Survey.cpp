@@ -31,29 +31,44 @@ unsigned pairVerified;
 struct AopBus {
     volatile uint32_t *ram, *ipcc, *mutex;
     uint64_t deadline;
+    bool writable, masterNotified;
     uint32_t read(unsigned off) const {
         const uint32_t v = ram[off / 4];
         __asm__ volatile("dmb oshld" ::: "memory");
         return v;
     }
-    bool mapSender() {
+    bool mapSender(bool write = true) {
+        writable = write;
         ipcc = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
-            AopLink::Ipcc, 0x1000, VM_PROT_READ | VM_PROT_WRITE));
+            AopLink::Ipcc, 0x1000, write ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ));
+        if (!ipcc) writable = false;
         return ipcc != nullptr;
     }
     void openChannel() {
+        if (!writable || !ram) return;
         ram[AopLink::Channel / 4] = Aoss::Up;
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    void ring(uint32_t message) const {
+    bool ring(uint32_t message) {
+        if (!writable || !ipcc ||
+            (message != AopLink::AopQmp && message != 0x30000u && message != 0x30002u)) return false;
         __asm__ volatile("dsb sy" ::: "memory");
         ipcc[AopLink::Send / 4] = message;
         __asm__ volatile("dsb sy" ::: "memory");
+        if (message == 0x30002u) masterNotified = true;
+        return true;
     }
     void kick() {
+        if (!writable || !ram || !ipcc) return;
         clock_interval_to_deadline(100, kMillisecondScale, &deadline);
         ring(AopLink::AopQmp);
     }
+    void writeBox(unsigned offset, uint32_t value) {
+        if (!writable || !ram || (offset & 3) || offset > Aoss::Size - sizeof(uint32_t)) return;
+        ram[offset / 4] = value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void messageKick() { kick(); }
     bool open() const {
         Aoss current = {};
         return ram && ipcc && current.inspect([this](unsigned at) { return read(at); }) == Aoss::Open &&
@@ -106,16 +121,16 @@ static bool
 batteryOwns(void *context, uint64_t generation)
 {
     auto *owner = static_cast<Q6 *>(context);
-    return owner && generation == Generation &&
+    return owner && generation == Generation && bus.writable && bus.ipcc && bus.masterNotified &&
         owner->checkGlink(generation, !batteryLink.bound());
 }
 
 static bool
 batteryDoorbell(void *, uint32_t client, uint32_t signal)
 {
-    if (client != 3 || signal != 0 || !batteryLink.bound() || bus.ipcc == nullptr) return false;
-    bus.ring((client << 16) | signal);
-    return true;
+    // A suppressed store after cursor publication is terminal, even when
+    // the sender is mapped for the read-only survey.
+    return client == 3 && signal == 0 && batteryLink.bound() && bus.ring((client << 16) | signal);
 }
 
 static void
@@ -185,7 +200,7 @@ nx769j_adsp_battery_sample(void *state, unsigned size, uint64_t nowMs)
     return false;
 }
 static bool preStart(void *, uint64_t gen, Q6::Action action) {
-    return gen == Generation && action == Q6::Action::Prepare &&
+    return gen == Generation && action == Q6::Action::Prepare && bus.writable && bus.ipcc &&
            __atomic_load_n(&pairVerified, __ATOMIC_ACQUIRE);
 }
 static uint64_t nowMs(void *) {
@@ -250,6 +265,10 @@ static void proxyPass() {
     if (!rails.held()) bound(8);
 }
 } // namespace
+
+extern "C" bool nx769j_adsp_battery_active(void) {
+    return __atomic_load_n(&batteryActive, __ATOMIC_ACQUIRE) == 2u;
+}
 
 extern "C" bool nx769j_adsp_pil_pending(void) {
     NX769J_CHARGER_PROOF proof{};
@@ -330,15 +349,33 @@ extern "C" void nx769j_adsp_survey(void) {
     static Aoss initial;
     static bool pending;
     static Smp2p link;
-    static bool master, published;
+    static bool master, published, coldOnly;
     if (!NxChargerVacant(&chargerBox) || samples >= 12) return;
     if (++samples == 1) {
-        uint32_t opt = 0;
-        master = PE_parse_boot_argn("nx769j-smp2p", &opt, sizeof(opt)) && opt == 1 &&
+        uint32_t opt = 0, coldArg = 0;
+        coldOnly = PE_parse_boot_argn("nx769j-adsp-cold", &coldArg, sizeof(coldArg)) && coldArg == 1;
+        master = !coldOnly &&
+                 PE_parse_boot_argn("nx769j-smp2p", &opt, sizeof(opt)) && opt == 1 &&
                  PE_parse_boot_argn("nx769j-aop-link", &opt, sizeof(opt)) && opt == 1;
         base = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(SmemBase, SmemSize,
             master ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ));
-        printf("NX769J ADSP survey smem=%u\n", unsigned(base != nullptr));
+        printf("NX769J ADSP survey smem=%u cold=%u\n", unsigned(base != nullptr), unsigned(coldOnly));
+    }
+    if (coldOnly) {
+        if (samples == 1) {
+            static Q6 preflight(bus, nullptr);
+            if (!bus.ram)
+                bus.ram = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
+                    Aoss::Base, Aoss::Size, VM_PROT_READ));
+            const bool ipcc = bus.mapSender(false);
+            const bool attached = base && bus.ram && ipcc && preflight.attach(base);
+            const bool layout = attached && preflight.coldReady();
+            const bool pas = layout && probePas();
+            printf("NX769J ADSP cold ready=%u layout=%u pas=%u smem=%u aoss=%u ipcc=%u attach=%u\n",
+                   unsigned(layout && pas), unsigned(layout), unsigned(pas), unsigned(base != nullptr),
+                   unsigned(bus.ram != nullptr), unsigned(ipcc), unsigned(attached));
+        }
+        return;
     }
     SmemWindow window{base, SmemSize};
     auto reader = window.reader();
@@ -412,12 +449,14 @@ extern "C" void nx769j_adsp_survey(void) {
         }
         static Q6 owner(bus, nullptr);
         if (!owner.attach(base)) return;
+        bus.masterNotified = false;
         const auto rcMaster = owner.prepare(Generation, {nullptr, preStart, nowMs,
             [](void *, unsigned ms) { IOSleep(ms); }, nullptr});
-        published = rcMaster == Q6::Result::Ok && owner.notified;
+        published = rcMaster == Q6::Result::Ok && owner.notified && bus.masterNotified;
         if (published) binding = &owner;
+        else owner.disconnect(Generation);
         printf("NX769J ADSP master rc=%u lock=%x,%x,%x bell=%u expected=0x%x\n",
-               unsigned(rcMaster), owner.before, owner.claim, owner.after, unsigned(owner.notified), owner.Offset);
+               unsigned(rcMaster), owner.before, owner.claim, owner.after, unsigned(bus.masterNotified), owner.Offset);
         return;
     }
     printf("NX769J ADSP smem rc=%d reads=%u last=0x%x items=0x%x valid=0x%x slave=%u state=0x%x\n",

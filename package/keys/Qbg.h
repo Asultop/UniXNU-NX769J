@@ -18,6 +18,8 @@ constexpr int millivolts(uint16_t raw) {
 }
 
 enum Status : unsigned { Ok, Transport, Identity, Changed };
+// A torn pair can be sampled again on the next scheduled tick.
+constexpr bool park(Status s) { return s == Transport || s == Identity; }
 struct Sample {
     uint16_t ocv[2], ibat, ibat2;
     uint8_t mode;
@@ -38,7 +40,8 @@ template<class Read, class ModeRead> Status sample(Read read, ModeRead mode, Sam
         !read(Ibat, current) || !read(Ibat2, other) || !mode(lastMode)) return Transport;
     uint16_t second[3];
     if (!read(Ocv0, second[0]) || !read(Ocv1, second[1]) || !read(Type, second[2])) return Transport;
-    if (firstMode != lastMode || second[2] != Id || second[0] != a || second[1] != b) return Changed;
+    if (second[2] != Id) return Identity;
+    if (firstMode != lastMode || second[0] != a || second[1] != b) return Changed;
     out = {{a, b}, current, other, firstMode};
     return Ok;
 }

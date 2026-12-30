@@ -342,7 +342,38 @@ inline void partialAndRefresh(uint32_t *words) {
     assert(b.state.rows[7].data == 0x60000003);
 }
 
+inline void retainedMemory(uint32_t *words) {
+    for (unsigned value=0; value<256; ++value) {
+        const bool ok = value==0 || value==1 || value==3 || value==8 || value==9 || value==11;
+        assert(B::acvMask(value)==ok);
+    }
+    for (unsigned first : {lpass, crypto}) for (unsigned prior : {8u,9u,11u}) {
+        Owner b;
+        CmdDb db{words, 0};
+        Tx tx(b);
+        // Model an owner with a confirmed command history and the R311
+        // payloads. An ordinary read of those words remains insufficient.
+        const uint32_t values[] = {0,0,0,0x20004001,0x20000001,
+                                   0x2113e6ac,0x2113e6ac,B::Valid|prior};
+        for (unsigned i=0;i<8;++i) b.state.rows[i].data=values[i];
+        b.state.rows[7].source=Source::ReadResponse;
+        assert(tx.begin(db)==Result::Unknown && !tx.held() && !b.submits);
+        b.state.rows[7].source=Source::OwnedActive;
+        assert(tx.begin(db)==Result::Ok);
+        assert(tx.request(first)==Result::Ok);
+        const unsigned enabled = B::Valid | prior | B::AcvEnable;
+        assert((b.state.rows[7].data & ~B::Commit)==enabled);
+        assert(tx.request(first==lpass ? crypto : lpass)==Result::Ok);
+        assert(tx.withdraw(first)==Result::Ok);
+        assert((b.state.rows[7].data & ~B::Commit)==enabled);
+        assert(tx.rollback()==Result::Ok && !tx.held());
+        for (unsigned i=0;i<8;++i) assert((b.state.rows[i].data & ~B::Commit)==values[i]);
+    }
+    std::puts("PASS 256 ACV masks and six exact AP memory restorations");
+}
+
 inline void run(uint32_t *words) {
+    retainedMemory(words);
     coldStart(words);
     guards(words);
     interruptions(words);

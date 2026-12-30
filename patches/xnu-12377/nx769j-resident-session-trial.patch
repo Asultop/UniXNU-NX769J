@@ -1,0 +1,66 @@
+Limit the native persona regeneration trial to an isolated HFSX mount.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9715,5 +9715,6 @@
+ 	}
+ 	int closed = close_nocancel(p, vfs_context_ucred(ctx), fd);
+-	if (closed) nx769j_ls_error(scan, closed);
++	if (closed && !scan && !error) error = closed;
++	if (closed && scan) nx769j_ls_error(scan, closed);
+ 	return error;
+ }
+@@ -10173,4 +10174,45 @@
+ 
+ extern void nx769j_ram_class_d_enable(mount_t);
++
++#if defined(NX769J_HFS_SESSION_TRIAL)
++#if !defined(NX769J_HFS_SHADOW) || NX769J_HFS_SHADOW != 1 || NX769J_HFS_SESSION_TRIAL != 1
++#error "The native session trial requires an isolated HFSX transport"
++#endif
++extern int nx769j_hfs_shadow_active(void);
++
++/* Trial on a volatile HFSX overlay only. Hold the live session and source
++ * across the exclusive same-directory rename. Never synthesize identities. */
++static int
++nx769j_shadow_trial(proc_t p, user_addr_t scratch, vnode_t root)
++{
++	if (!nx769j_hfs_shadow_active()) return EROFS;
++	vnode_t dir = NULLVP, session = NULLVP, manifest = NULLVP, saved = NULLVP;
++	int error = nx769j_ram_child(root, "keybags", true, &dir);
++	if (!error) error = nx769j_ram_child(dir, "usersession.kb", false, &session);
++	if (!error) error = nx769j_ram_child(dir, "persona.kb", false, &manifest);
++	if (!error && session == manifest) error = EINVAL;
++	for (int i = 0; i < 2 && !error; ++i) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_nlink);
++		VATTR_WANTED(&va, va_data_size);
++		VATTR_WANTED(&va, va_uid);
++		error = vnode_getattr(i ? session : manifest, &va, vfs_context_current());
++		if (!error && (!VATTR_IS(&va, va_nlink, 1) || !VATTR_IS(&va, va_uid, 0) ||
++		    !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_data_size <= 160 ||
++		    va.va_data_size > 65536)) error = EINVAL;
++	}
++	if (!error) error = nx769j_ls_move(p, scratch, dir, "persona.kb", NULL);
++	if (!error) error = nx769j_ram_child(dir, ".nx769j-persona.kb", false, &saved);
++	if (!error && saved != manifest) error = EIO;
++	if (saved) vnode_put(saved);
++	if (manifest) vnode_put(manifest);
++	if (session) vnode_put(session);
++	if (dir) vnode_put(dir);
++	printf("NX769J HFSX isolated native session trial status=%d\n", error);
++	return error;
++}
++#endif
++
+ 
+ static int
+@@ -10264,4 +10306,7 @@
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, hfs ? "hfs" : "ramfs")) error = EINVAL;
+ 	if (!error && hfs) error = nx769j_hfs_validate(data_mount);
++#if defined(NX769J_HFS_SESSION_TRIAL)
++	if (!error && hfs) error = nx769j_shadow_trial(p, scratch, data_root);
++#endif
+ 	printf("NX769J resident Data mount=%d desktop=%d\n", error, desktop);
+ #else

@@ -3,11 +3,11 @@
 ## Partition contract: Android data is never a write target
 
 The handset is the 16 GiB / 512 GiB NX769J with a dedicated `unixnu` partition.
-Two storage locations hold every OS artefact, and no others:
+The Resident pair uses the following storage.
 
 | Location | Contents | Size |
 | --- | --- | --- |
-| `boot_a` / `boot_b` | the complete Android v4 boot image, one active slot at a time | 96 MiB each |
+| `boot_a` and `vendor_boot_a` | matched Android v4 Resident carriers | 96 MiB each |
 | `unixnu` | the read-only OS root, `Cryptex1,SystemOS`, and the writable Data volume | 32 GiB |
 
 ### Windows inside unixnu
@@ -17,15 +17,67 @@ Two storage locations hold every OS artefact, and no others:
 | `OS` | read-only APFS, signed owner policy | from the IPSW | first, after the manifest |
 | `SystemOS` | read-only `Cryptex1,SystemOS` | from the IPSW | after `OS` |
 | `OS.vroot`, `SystemOS.vroot` | block-hash object per window | 32 bytes per 4096 (1/128 of the window) | after `SystemOS` |
-| Data reservation | outside the root manifest | 12884901888 (12 GiB) | last 12 GiB of the partition |
-| `OwnerData` | writable APFS, Data role | 4294967296 (4 GiB) | first 4 GiB of the reservation, LBA 120856320 through 121904895 |
+| `NX769JData` | journaled physical HFSX, Resident minor 2 | 17179869184 (16 GiB) | 16 to 32 GiB, LBA 119807744 through 124002047 |
+
+R346 migrated this handset. The current physical profile requires
+`nx-hfs-16=1`. It rejects simultaneous access to the historical APFS
+container. Preserve the sealed [migration ledger](NX769J-HFS-GROWTH-EDL.md)
+and follow [post-mount recovery](NX769J-HFS-POSTMOUNT.md) for any return
+to an earlier layout.
+
+The optional [aligned HFSX path](NX769J-HFS-ALIGNED.md) skips one CPU
+copy for 4 KiB aligned transfers. It keeps the same physical write
+window, private DMA slots, FUA commands and final synchronization.
+
+### Pre-migration recovery inputs
+
+| Window | Kind | Bytes | Where |
+| --- | --- | --- | --- |
+| `NX769JData` | original journaled HFSX | 3221225472 (3 GiB) | 16 to 19 GiB, LBA 119807744 through 120594175 |
+| Guard | reserved | 1 GiB | 19 to 20 GiB |
+| `OwnerData` | existing APFS, validated read-only | 4294967296 (4 GiB) | 20 to 24 GiB, LBA 120856320 through 121904895 |
+| Tail | reserved, contains the legacy RamBlock overlay | 8 GiB | 24 to 32 GiB |
+
+The R257 survey confirmed a SHNGDATA v1 header at LBA 122691295, a
+32-sector bitmap and an overlay payload at 122691328 through 123739903.
+Two complete reads matched. The bitmap identifies 52 pages. Reconstruct
+this store with the matching historical seed, including unchanged pages.
+The nearby APFS header alone cannot reconstruct the logical filesystem.
+The physical HFSX now overlaps those historical locations. The archived
+R295 chunks preserve the previous state outside the handset.
+See [the recovery procedure](NX769J-DATA-PROVISION.md).
 
 The root manifest at LBA 115613440 describes the system windows and their
 hash tables. The kernel checks its compiled digest. The root image ends at
-the manifest length and leaves at least 4 MiB before the Data reservation.
-Root updates preserve the existing APFS container and the remaining 8 GiB.
+the manifest length and leaves at least 4 MiB before the HFSX window.
+Root updates preserve everything from the 16 GiB boundary onward.
 `unixnu.json` records the exact image digest and separates `data.reserved_bytes`
-from `data.size`. Its Data geometry describes the runtime grant.
+from `data.size`. The legacy `data_bytes` value of 12884901888 covers
+the 12 GiB APFS reservation including its preserved 8 GiB tail.
+The board's `hfs_first_lba` applies to both profiles. The original
+`hfs_blocks` describes the seed. The migrated volume spans
+`hfs_grown_blocks` sectors. Neither value authorizes a write.
+
+### Historical Resident HFSX
+
+The R256 and R257 pairs use `nx-owner-disk=1 nx-hfs=1` and the two FinderInfo
+volume ID words from the original seed. The ADT marks storage as persistent.
+Both older persistence arguments remain disabled. ShengUfs validates the root
+and existing APFS identity before exposing only the HFSX range for writes.
+The new device is `/dev/nxvar`. Every write uses FUA. Synchronization waits
+for the shared disk lock and rejects a failed or busy controller.
+R257 also checks the internal journal extent and header before granting writes.
+An incorrect volume ID, missing seed marker or nonjournaled mount fails boot.
+The R255 pair belongs to the earlier volatile workflow. Keep it offline.
+
+See [Data preparation and readback](NX769J-DATA-PROVISION.md) for the bounded
+installer and read-only snapshot procedure. The partition check below covers
+the regular boot loop. Test the paired installer and HFSX tools separately.
+
+### Historical APFS direct configuration
+
+Keep the following workflow offline on this handset. It describes earlier
+APFS experiments and must never replace an existing Data volume.
 
 The 24A446 direct path uses `nx-data=1 native-ufs-root=1 data-persist=0
 sheng-data-persist=0`, the packed identity seed with SHA-256
@@ -358,11 +410,13 @@ and the explicit 4 GiB desktop image. The builder checks the two input file
 hashes and rejects store and loader reclamation symbols. No overlay persists
 across boots. The 20F66 adapter is unchanged.
 
-With `owner-dataprotect=1`, the desktop kernel stores protection classes in the
-`com.unixnu.dataprotect-class` extended attribute on the verified writable RAM
-mount and reports class D when no stronger class is stored. This satisfies
-class-aware callers on the unencrypted test volume. It is not hardware Data
-Protection. The staged driver also emits one-shot I/O latency and gate counters
+The NX769J `owner-dataprotect=1` fallback reports class D for a missing
+class on the selected unencrypted writable mount. It acknowledges an
+explicit D request without storing a per-file class. The
+`com.unixnu.dataprotect-class` attribute belongs to the Sheng reference.
+Neither behavior implements hardware Data Protection. The R290 Spotlight
+updater rejected a nonempty protection result on a newly created probe.
+The staged driver also emits one-shot I/O latency and gate counters
 at 1024 and 65536 requests so a capture can distinguish RAM I/O delay from
 scheduler or display stalls.
 

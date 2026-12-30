@@ -30,6 +30,7 @@
  * takes the panel from the console. Serial and panic output stay active.
  */
 #include "SweetSurface.h"
+#include "Nx769jSelectorLog.h"
 #include "../usb/Nx769jScreenshot.h"
 extern "C" void houji_surface_use_report(void);
 #include "HoujiSurfaceAcquire.h"
@@ -42,6 +43,7 @@ extern "C" void nx769j_console_handoff(void);
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -51,6 +53,102 @@ extern "C" void nx769j_console_handoff(void);
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include "HoujiFrameQueue.h"
+#ifdef NX769J_RESIDENT_IO
+#include "Nx769jSurfaceUse.h"
+#include "Nx769jCopyTrace.h"
+extern "C" uint32_t nx769j_ui_trace_active(void);
+extern "C" bool nx769j_touch_busy(void);
+extern bool nx769j_sweet_surface_start(IOService *);
+extern "C" unsigned native_legacy_refresh_hz(void);
+extern "C" void nx769j_display_client_opened(void);
+extern "C" bool nx769j_resident_present(IOMemoryDescriptor *, uint64_t, uintptr_t, uintptr_t,
+    bool, nx769j_resident::CopyTrace *, uint64_t, IOInterruptEventSource *);
+extern "C" uint64_t nx769j_resident_producer_retry(IOInterruptEventSource *);
+extern "C" bool nx769j_resident_flip_pending(void);
+extern "C" nx769j_resident::FlipAction nx769j_resident_flip_poll(void);
+extern "C" bool nx769j_resident_recheck_pending(void);
+extern "C" uintptr_t nx769j_resident_capture(uintptr_t);
+extern "C" int nx769j_resident_copy_ready(void);
+extern "C" bool nx769j_is_current_presenter(void);
+extern "C" bool nx769j_producer_snapshot(uint64_t *, uint64_t *, uint64_t *);
+extern "C" void nx769j_swap_edge(bool, uint32_t, uint64_t);
+extern "C" void nx769j_swap_probe(uint32_t, bool);
+extern "C" int nx769j_resident_claim_panel(void);
+#define NX_RESIDENT_FULLSCREEN 1
+#include "../usb/Nx769jBootLog.h"
+#include "../usb/Nx769jEarlyConsole.h"
+extern "C" unsigned char iso_font[4096];
+extern "C" struct nx_early_console nx769j_cdc_mailbox;
+
+namespace {
+// AppleCLCD owns the existing mapping. The first frame requests a permanent
+// stop and retries on its next tick if a paint is still draining.
+enum : unsigned { BootPainting = 1, BootStopped = 2 };
+static unsigned bootOwner;
+static nx_boot_log bootLog;
+static bool claimBootPanel()
+{
+    if (!nx769j_resident_claim_panel()) return false;
+    return !(__atomic_fetch_or(&bootOwner, BootStopped, __ATOMIC_ACQ_REL) & BootPainting);
+}
+
+static bool bootContains(const char *line, const char *key)
+{
+    for (; *line; ++line) {
+        unsigned n = 0;
+        while (key[n] && line[n] == key[n]) ++n;
+        if (!key[n]) return true;
+    }
+    return false;
+}
+
+static void bootConsole(void *context, wait_result_t)
+{
+    auto *pixels = static_cast<volatile uint32_t *>(context);
+    auto &mail = nx769j_cdc_mailbox;
+    unsigned cursor = 0, serial = 0, stage = 17, paints = 0;
+    nx_boot_line(&bootLog, "17 XNU  /  AppleCLCD 1116 x 2480");
+    while (!(__atomic_load_n(&bootOwner, __ATOMIC_ACQUIRE) & BootStopped)) {
+        const unsigned end = __atomic_load_n(&mail.head, __ATOMIC_ACQUIRE);
+        if (end - cursor > NX_EARLY_BYTES / 2) {
+            cursor = end - NX_EARLY_BYTES / 2;
+            bootLog.skip = 1;
+            bootLog.length = 0;
+        }
+        while (cursor != end) {
+            const auto ch = __atomic_load_n(&mail.text[cursor++ & (NX_EARLY_BYTES - 1)], __ATOMIC_RELAXED);
+            const unsigned before = bootLog.serial;
+            nx_log_byte(&bootLog, ch);
+            if (before == bootLog.serial) continue;
+            const char *line = bootLog.lines[(bootLog.next + NX_LOG_ROWS - 1) % NX_LOG_ROWS];
+            if (stage < 18 && bootContains(line, "OwnerData checkpoint=") && bootContains(line, "valid=1")) stage = 18;
+            if (stage < 19 && bootContains(line, "name=launchd ")) stage = 19;
+            if (bootContains(line, "name=SpringBoard ")) stage = 20;
+        }
+        if (serial != bootLog.serial) {
+            unsigned expected = 0;
+            if (!__atomic_compare_exchange_n(&bootOwner, &expected, BootPainting, false,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+            const char *title = stage == 20 ? "20 SPRINGBOARD  /  WAITING FOR FIRST FRAME" :
+                stage == 19 ? "19 LAUNCHD  /  STARTING SYSTEM SERVICES" :
+                stage == 18 ? "18 OWNER DATA  /  CHECKPOINT VERIFIED" : "17 XNU  /  DISPLAY READY";
+            for (unsigned y = 0; y < NX_BOOT_HEIGHT; ++y) {
+                if (__atomic_load_n(&bootOwner, __ATOMIC_ACQUIRE) & BootStopped) break;
+                nx_boot_row(pixels + y * NX_BOOT_WIDTH, iso_font, &bootLog, y, title, stage, 0);
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            __atomic_fetch_and(&bootOwner, ~BootPainting, __ATOMIC_RELEASE);
+            serial = bootLog.serial;
+            ++paints;
+        }
+        IOSleep(125);
+    }
+    IOLog("NX769J boot console handoff stage=%u paints=%u lines=%u\n", stage, paints, serial);
+    thread_terminate(current_thread());
+}
+}
+
+#endif
 #include <sys/proc.h>
 
 enum {
@@ -174,6 +272,19 @@ struct HoujiDisplayFrame {
  uint8_t rec[SWEET_FB_SWAP_REC_SIZE]{};
  SweetSurface *surfaces[SWEET_FB_LAYERS]{};
  uint32_t id=0,fence=0;
+ bool compositor=false;
+#ifdef NX769J_RESIDENT_IO
+ nx769j_use::Frame<SWEET_FB_LAYERS> use;
+ uint64_t queued = 0;
+ uint64_t begin = 0, end = 0, observed = 0, jobs = 0, cpTicks = 0;
+ uint32_t gesture = 0, sourceId = 0;
+#endif
+ void discard() {
+#ifdef NX769J_RESIDENT_IO
+  use.drop();
+#endif
+  for(auto *surface:surfaces)if(surface)surface->release();
+ }
 };
 extern "C" void native_adreno_present_end(void);
 static bool houjiFramebufferAcquire(SweetSurface*s,uintptr_t src,int32_t sx,int32_t sy,int32_t w,int32_t h,unsigned line){
@@ -193,6 +304,67 @@ static bool houjiFramebufferAcquire(SweetSurface*s,uintptr_t src,int32_t sx,int3
 
 #define SWEET_FB_FORMAT_BGRA            0x42475241
 
+#ifdef NX769J_RESIDENT_IO
+// Match the NX789J IOMFB mode record. These are logical compositor timings.
+// Only Nx769jPanelRefresh programs the physical display.
+static bool residentMode(IOService *fb, OSDictionary *timing, OSDictionary *horizontal,
+                         OSDictionary *vertical, uint32_t hz)
+{
+	const uint32_t w = HOUJI_LOGICAL_W, h = HOUJI_LOGICAL_H;
+	const uint32_t ht = w + 82, vt = h + 82, clock = ht * vt * hz;
+	const uint32_t line = uint32_t((uint64_t(vt) * hz << 16) / 1000);
+	const uint32_t words[] = {0, ht, w, 32, 42, 8, line, 1, 0,
+	    vt, h, 8, 42, 32, hz << 16, 1, 0, clock, 13, 0};
+	uint8_t rgb[32] = {8};
+	rgb[12] = 16;
+	OSData *td = OSData::withBytes(words, sizeof(words));
+	OSData *cd = OSData::withBytes(rgb, sizeof(rgb));
+	OSDictionary *color = OSDictionary::withCapacity(12);
+	OSDictionary *layers = OSDictionary::withCapacity(1);
+	OSArray *colors = OSArray::withCapacity(1);
+	bool ok = td && cd && color && layers && colors;
+	auto number = [&](OSDictionary *dict, const char *key, uint32_t value) {
+		if (!ok) return;
+		OSNumber *n = OSNumber::withNumber(value, 32);
+		ok = n && dict->setObject(key, n);
+		OSSafeReleaseNULL(n);
+	};
+	number(horizontal, "Total", ht);
+	number(horizontal, "SyncRate", line);
+	number(horizontal, "PreciseSyncRate", line);
+	number(vertical, "Total", vt);
+	number(timing, "ID", 1);
+	number(timing, "TimingType", 3);
+	number(timing, "ElementType", 0);
+	number(timing, "ValidPixelEncodings", 1);
+	number(timing, "PreciseAspectRatio", (w << 16) / h);
+	number(color, "ID", 1);
+	number(color, "ElementType", 1);
+	number(color, "Depth", 8);
+	number(color, "PixelEncoding", 0);
+	number(color, "Colorimetry", 16);
+	number(color, "EOTF", 0);
+	number(color, "DynamicRange", 0);
+	number(color, "SupportsDSC", 0);
+	number(color, "Score", 240999);
+	number(layers, "MaxNumLayers", 1);
+	ok = ok && color->setObject("ElementData", cd) && color->setObject("IsVirtual", kOSBooleanFalse) &&
+	    colors->setObject(color) && timing->setObject("ColorModes", colors) &&
+	    timing->setObject("IsPreferred", kOSBooleanTrue) && timing->setObject("ElementData", td) &&
+	    fb->setProperty("ColorElements", colors) && fb->setProperty("DPTimingModeId", 1ULL, 32) &&
+	    fb->setProperty("DisplayWidth", w, 32) && fb->setProperty("DisplayHeight", h, 32) &&
+	    fb->setProperty("PixelClock", clock, 64) && fb->setProperty("IOMFBNumLayers", layers) &&
+	    fb->setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse) &&
+	    fb->setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+	OSSafeReleaseNULL(colors);
+	OSSafeReleaseNULL(layers);
+	OSSafeReleaseNULL(color);
+	OSSafeReleaseNULL(cd);
+	OSSafeReleaseNULL(td);
+	return ok;
+}
+#endif
+
 class IOMobileFramebuffer : public IOService {
 	OSDeclareDefaultStructors(IOMobileFramebuffer);
 };
@@ -200,6 +372,13 @@ class IOMobileFramebuffer : public IOService {
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
 class IOMobileFramebufferUserClient;
+
+#ifdef NX769J_RESIDENT_IO
+// One boot-lifetime display. Keep the timer on the copy work loop so
+// that it shares the same gate as the hardware observation and offer.
+static IOTimerEventSource *nxFlipTimer;
+static uint64_t nx_rechecks, nx_recheck_signals, nx_early_resumes;
+#endif
 
 class AppleCLCD : public IOMobileFramebuffer {
 	OSDeclareDefaultStructors(AppleCLCD);
@@ -212,6 +391,9 @@ class AppleCLCD : public IOMobileFramebuffer {
 	uint64_t            fVsyncPeriod, fNextVsync;
 
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+#ifdef NX769J_RESIDENT_IO
+	static void flipFired(OSObject *owner, IOTimerEventSource *sender);
+#endif
 	static void copyFired(OSObject *owner, IOInterruptEventSource *sender, int count);
 
 public:
@@ -226,6 +408,12 @@ public:
 	uint32_t      fSwapID;
 	bool          fConsoleHandoff = false;
 	HoujiFrameQueue<HoujiDisplayFrame,8> fFrames;
+#ifdef NX769J_RESIDENT_IO
+	nx769j_resident::CopyTrace fCopyTrace;
+	nx769j_resident::MotionWindow fMotion;
+	nx769j_resident::CopyCadence fCadence;
+	nx769j_resident::SwapStarts fStarts;
+#endif
 	int           fGpuSync=0,fGpuCache=0;
 	uint32_t      fCacheLine=64;
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
@@ -234,7 +422,7 @@ public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void addClient(IOMobileFramebufferUserClient *client);
 	void removeClient(IOMobileFramebufferUserClient *client);
-	IOReturn swap(const uint8_t *rec);
+	IOReturn swap(const uint8_t *rec, uint64_t entered);
 	IOReturn waitSwap(uint32_t id,uint64_t timeoutRaw);
 	bool present(const HoujiDisplayFrame &frame);
     uint8_t *fCaptureRGB = nullptr;
@@ -287,6 +475,13 @@ extern "C" void nx769j_shot_release(void)
 /* Called only on the display copy workloop, separate from the USB owner. */
 static void captureIfRequested(AppleCLCD *fb)
 {
+    uintptr_t pixels = fb->fPixels;
+#ifdef NX769J_RESIDENT_IO
+    // Retry on the next tick if a post or a restore is still ambiguous.
+    // This work loop cannot issue a new lease during the readback.
+    pixels = nx769j_resident_capture(pixels);
+    if (!pixels) return;
+#endif
     unsigned expected = Requested;
     if (!__atomic_compare_exchange_n(&captureState, &expected, Copying, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
@@ -307,7 +502,7 @@ static void captureIfRequested(AppleCLCD *fb)
     uint8_t *out = fb->fCaptureRGB;
     for (unsigned y = 0; y < NX_SHOT_HEIGHT; ++y) {
         const volatile uint32_t *row = reinterpret_cast<const volatile uint32_t *>(
-            fb->fPixels + (size_t)y * fb->fRowBytes);
+            pixels + (size_t)y * fb->fRowBytes);
         nx_shot_rgb_row(out, row, NX_SHOT_WIDTH);
         out += NX_SHOT_WIDTH * 3u;
     }
@@ -327,7 +522,8 @@ class IOMobileFramebufferUserClient : public IOUserClient {
 public:
 	AppleCLCD          *fFB;
 	task_t              fTask;
-	mach_port_t         fPort;
+	mach_port_t         fPorts[SWEET_FB_NOTIFY_TYPES]{};
+	bool                fNotificationsClosed = false;
 	io_user_reference_t fFunc[SWEET_FB_NOTIFY_TYPES];
 	io_user_reference_t fRefcon[SWEET_FB_NOTIFY_TYPES];
 
@@ -432,18 +628,37 @@ AppleCLCD::start(IOService *provider)
 	if(fCacheLine<16 || fCacheLine>2048)fGpuCache=0;
 	uint32_t hz = 60;
 	houji_fb_hz_arg_found=PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+#ifdef NX769J_RESIDENT_IO
+	hz = native_legacy_refresh_hz();
+#endif
 	houji_fb_config_hz=hz;
 	houji_fb_command_line_bytes=PE_boot_args()?strnlen(PE_boot_args(),608):0;
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
 	houji_fb_flush_every=fFlushTicks;
 	const uint32_t notifyHz = hz == 120 ? 120 : 60;
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / notifyHz, &fVsyncPeriod);
+	// Converting a truncated nanosecond period loses one tick at 19.2 MHz.
+	uint64_t ticksPerSecond = 0;
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &ticksPerSecond);
+	fVsyncPeriod = (ticksPerSecond + notifyHz / 2u) / notifyHz;
+#ifdef NX769J_RESIDENT_IO
+	if (notifyHz == 120) {
+		nxFlipTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::flipFired);
+		if (nxFlipTimer && fCopyWorkLoop->addEventSource(nxFlipTimer) != kIOReturnSuccess)
+			OSSafeReleaseNULL(nxFlipTimer);
+	}
+#endif
 	fNextVsync = mach_absolute_time() + fVsyncPeriod;
 	houji_fb_started_at=mach_absolute_time();
 	fVsyncCount = 0;
 	fVsync->wakeAtTime(fNextVsync);
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+	/* IOMobileFramebuffer.framework matches the service class and also reads
+	 * these legacy identity properties before opening type 0. */
+	setName("IOMobileFramebuffer");
+	setProperty("IOClass", "IOMobileFramebuffer");
+	setProperty("IOMobileFramebuffer", kOSBooleanTrue);
+	provider->setProperty("IOMobileFramebuffer", kOSBooleanTrue);
 	setProperty("external", false);
 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
 	/* Fixed software notification mode. Units match the IOMFB contracts used
@@ -458,7 +673,7 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	struct NumberProperty {OSDictionary *dictionary;const char *key;uint64_t value;};
-	uint64_t intervalMach=0;nanoseconds_to_absolutetime(NSEC_PER_SEC/notifyHz,&intervalMach);
+	const uint64_t intervalMach = fVsyncPeriod;
 	const NumberProperty modeNumbers[]={
 		{horizontal,"Active",HOUJI_LOGICAL_W},{vertical,"Active",HOUJI_LOGICAL_H},
 		{vertical,"SyncRate",(uint64_t)notifyHz<<16},{vertical,"PreciseSyncRate",(uint64_t)notifyHz<<16},
@@ -474,6 +689,9 @@ AppleCLCD::start(IOService *provider)
 	modeOK=timing->setObject("IsVirtual",kOSBooleanFalse)&&modeOK;
 	modeOK=timing->setObject("HorizontalAttributes",horizontal)&&modeOK;
 	modeOK=timing->setObject("VerticalAttributes",vertical)&&modeOK;
+#ifdef NX769J_RESIDENT_IO
+	modeOK=modeOK && residentMode(this,timing,horizontal,vertical,notifyHz);
+#endif
 	modeOK=timings->setObject(timing)&&modeOK;
 	if(modeOK){modeOK=setProperty("TimingElements",timings)&&setProperty("IOMFBDisplayRefresh",refresh);}
 	OSSafeReleaseNULL(horizontal);OSSafeReleaseNULL(vertical);OSSafeReleaseNULL(timing);OSSafeReleaseNULL(refresh);OSSafeReleaseNULL(timings);
@@ -492,6 +710,17 @@ AppleCLCD::start(IOService *provider)
         IOLog("HOUJI FB: capture disabled, %ux%u stride %u is not the %ux%u capture geometry\n",
               fWidth, fHeight, fRowBytes, NX_SHOT_WIDTH, NX_SHOT_HEIGHT);
     }
+#ifdef NX769J_RESIDENT_IO
+    if (fPhys == 0xe3940000ULL && fWidth == NX_BOOT_WIDTH && fHeight == NX_BOOT_HEIGHT &&
+        fRowBytes == NX_BOOT_WIDTH * 4 && !(fPixels & 3u) &&
+        fScanout->allocSize >= uint64_t(fRowBytes) * fHeight &&
+        nx769j_cdc_mailbox.magic == NX_EARLY_MAGIC && nx769j_resident_claim_panel()) {
+        thread_t worker = THREAD_NULL;
+        kern_return_t rc = kernel_thread_start(bootConsole, reinterpret_cast<void *>(fPixels), &worker);
+        if (rc == KERN_SUCCESS) thread_deallocate(worker);
+        IOLog("NX769J boot console start=%d rows=%u stages=20\n", rc, NX_LOG_ROWS);
+    }
+#endif
 	registerService();
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
@@ -515,7 +744,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	uint64_t values[6] = {
 		(uint32_t)count, (uint32_t)(count >> 32),
 		(uint32_t)now, (uint32_t)(now >> 32),
+#ifdef NX769J_RESIDENT_IO
+		(uint32_t)fb->fVsyncPeriod, (uint32_t)(fb->fVsyncPeriod >> 32),
+#else
 		0, 0,
+#endif
 	};
 
 	IOLockLock(fb->fLock);
@@ -524,7 +757,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
 	}
- bool flush=fb->fFrames.count() && (count%fb->fFlushTicks)==0;
+ const bool due=(count%fb->fFlushTicks)==0;
+ bool flush=fb->fFrames.count() && due;
+#ifdef NX769J_RESIDENT_IO
+ if(due) fb->fCadence.tick(now, !fb->fFrames.count());
+ // An idle compositor can leave the last post awaiting a hardware edge.
+ flush = flush || (due && nx769j_resident_flip_pending());
+#endif
  IOLockUnlock(fb->fLock);
  if (flush || (__atomic_load_n(&captureState, __ATOMIC_RELAXED) == Requested &&
                __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE) == fb)) fb->fCopyEvent->interruptOccurred(nullptr,nullptr,0);
@@ -543,25 +782,109 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	sender->wakeAtTime(next);
 }
 
+#ifdef NX769J_RESIDENT_IO
+void
+AppleCLCD::flipFired(OSObject *owner, __unused IOTimerEventSource *sender)
+{
+ if (!nx769j_resident_recheck_pending()) return;
+ __atomic_fetch_add(&nx_recheck_signals, 1ull, __ATOMIC_RELAXED);
+ ((AppleCLCD *)owner)->fCopyEvent->interruptOccurred(nullptr,nullptr,0);
+}
+#endif
+
 void
 AppleCLCD::copyFired(OSObject *owner, __unused IOInterruptEventSource *sender, __unused int count)
 {
  AppleCLCD *fb=(AppleCLCD *)owner;
+#ifdef NX769J_RESIDENT_IO
+ using Action = nx769j_resident::FlipAction;
+ const auto action = nx769j_resident_flip_poll();
+ const uint64_t retry = nx769j_resident_producer_retry(fb->fCopyEvent);
+ // One delayed observation, with no new notification or cadence token.
+ // A failed arm leaves the ordinary VSync and submit checks in place.
+ if (action == Action::CheckAgain && nxFlipTimer &&
+     nxFlipTimer->wakeAtTime(mach_absolute_time() + fb->fVsyncPeriod / 2) == kIOReturnSuccess)
+  __atomic_fetch_add(&nx_rechecks, 1ull, __ATOMIC_RELAXED);
+#endif
  if (__atomic_load_n(&captureState, __ATOMIC_RELAXED) == Requested &&
      __atomic_load_n(&capturePanel, __ATOMIC_ACQUIRE) == fb) captureIfRequested(fb);
  __atomic_add_fetch(&houji_fb_copy_wakes,1ull,__ATOMIC_RELAXED);
  IOLockLock(fb->fLock);
  const HoujiDisplayFrame *head=fb->fFrames.front();
  if(!head){IOLockUnlock(fb->fLock);return;}
+#ifdef NX769J_RESIDENT_IO
+ if(!fb->fCadence.take()) {
+  // A producer wake can continue the first attempt on this retained
+  // head only. It cannot give a cadence token to a new swap.
+  if (action == Action::Resume) {
+   __atomic_fetch_add(&nx_early_resumes, 1ull, __ATOMIC_RELAXED);
+  } else if (!retry || retry != head->queued || !head->compositor || fb->fCopyTrace.attempts != 1) {
+   IOLockUnlock(fb->fLock);
+   return;
+  }
+ }
+#endif
  HoujiDisplayFrame frame=*head; /* queue retains every surface until real copy completion */
  IOLockUnlock(fb->fLock);
  const uint64_t began=mach_absolute_time();
+#ifdef NX769J_RESIDENT_IO
+ if(frame.queued) fb->fCopyTrace.begin(began);
+#endif
  if(fb->present(frame)){
   IOLockLock(fb->fLock);
   const bool retired=fb->fFrames.finish(frame.id);
+#ifdef NX769J_RESIDENT_IO
+  // The CPU or conversion GPU has finished reading the source. The
+  // display retains its distinct output page until a confirmed flip.
+  if(retired) {
+   frame.use.drop();
+   if(!fb->fFrames.count())fb->fCadence.drained();
+  }
+#endif
   if(retired){__atomic_fetch_add(&houji_fb_retired,1ull,__ATOMIC_RELAXED);IOLockWakeup(fb->fLock,&fb->fFrames,false);}
   IOLockUnlock(fb->fLock);
   if(retired)for(auto *surface:frame.surfaces)if(surface)surface->release();
+#ifdef NX769J_RESIDENT_IO
+  if(retired && (frame.queued || fb->fMotion.frames)) {
+   auto &trace = fb->fCopyTrace;
+   auto us=[](uint64_t ticks) {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(ticks,&ns);
+    return (unsigned long long)(ns/1000);
+   };
+   auto &motion = fb->fMotion;
+   const bool tracked = !frame.gesture && frame.queued &&
+       motion.append(trace, frame.queued, mach_absolute_time());
+   if(motion.frames && (!tracked || motion.frames >= 30)) {
+    printf("NX769J MOTION n=%u start_us=%llu last_us=%llu gap_us=%llu queue_us=%llu producer_us=%llu gc_us=%llu copy_us=%llu retire_us=%llu retries=%u\n",
+       motion.frames,us(motion.first),us(motion.last),us(motion.maxGap),
+       us(motion.queued),us(motion.producer),us(motion.conversion),
+       us(motion.copying),us(motion.retirement),motion.retries);
+    motion={};
+   }
+   if(frame.gesture && trace.posted && frame.compositor && frame.end) {
+    // q joins this client swap to TL l swap. A posted page may still
+    // fail to latch, so do not report a staging store or a display FPS.
+    printf("NX769J TL b id=%u swap=%u begin=%llu end=%llu q=%llu observed=%llu jobs=%llu cp=%llu src=%u\n",
+       frame.gesture,frame.id,us(frame.begin),us(frame.end),us(frame.queued),us(frame.observed),
+       (unsigned long long)frame.jobs,(unsigned long long)frame.cpTicks,frame.sourceId);
+   }
+   if(frame.gesture && trace.valid(frame.queued)) {
+    // n counts all retirements. A gap excludes that interval from rate
+    // calculations. This is store completion, never DPU latch evidence.
+    const auto n=(unsigned long long)__atomic_load_n(&houji_fb_retired,__ATOMIC_RELAXED);
+    if(frame.end && frame.compositor) {
+      printf("NX769J TL s id=%u swap=%u n=%llu begin=%llu end=%llu q=%llu store=%llu observed=%llu jobs=%llu cp=%llu\n",
+         frame.gesture,frame.id,n,us(frame.begin),us(frame.end),us(frame.queued),us(trace.stored),
+         us(frame.observed),(unsigned long long)frame.jobs,(unsigned long long)frame.cpTicks);
+    }
+    printf("NX769J TL c id=%u n=%llu q=%llu start=%llu ready=%llu copy=%llu us=%llu tries=%u\n",
+       frame.gesture,n,
+       us(frame.queued),us(trace.first),us(trace.prepared),us(trace.copying),us(trace.stored),trace.attempts);
+   }
+   trace={};
+  }
+#endif
  }
  const uint64_t elapsed=mach_absolute_time()-began;
  __atomic_fetch_add(&houji_fb_copy_worker_ticks,elapsed,__ATOMIC_RELAXED);
@@ -598,6 +921,20 @@ get32(const uint8_t *p, uint32_t off)
 
 static uint32_t sweet_fb_swaps_logged;
 static uint64_t sweet_fb_swap_count;
+#ifdef NX769J_RESIDENT_IO
+static uint64_t nx_idle_dispatches;
+// Sample from the preview thread even when the screen stops changing.
+extern "C" void nx769j_queue_status(void)
+{
+    auto read = [](uint64_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
+    IOLog("NX769J QUEUE swaps=%llu retired=%llu full=%llu timeouts=%llu wakes=%llu missed=%llu\n",
+          read(sweet_fb_swap_count), read(houji_fb_retired), read(houji_fb_queue_full),
+          read(houji_fb_wait_timeout), read(houji_fb_copy_wakes), read(houji_fb_missed_timer_ticks));
+    IOLog("NX769J CADENCE idle_dispatches=%llu\n",read(nx_idle_dispatches));
+    IOLog("NX769J RECHECK armed=%llu signals=%llu resumes=%llu\n",
+          read(nx_rechecks),read(nx_recheck_signals),read(nx_early_resumes));
+}
+#endif
 static uint64_t houji_fb_present_count;
 struct HoujiDisplayHistory {uint32_t sequence;uint64_t values[7];};
 static HoujiDisplayHistory houji_fb_history[40];
@@ -662,22 +999,41 @@ extern "C" void houji_framebuffer_report(void)
 }
 
 
-/* Keep each accepted surface alive, and retire only after its actual CPU
- * copy/store barrier. Unlike the old latest-record slot, later SwapEnd calls
- * cannot silently overwrite an earlier request that SwapWait is waiting for. */
+/* Keep each accepted source alive through CPU stores or GPU conversion
+ * and submission of its independent BGRA page. A later SwapEnd cannot
+ * overwrite an earlier request that SwapWait is waiting for. */
 IOReturn
-AppleCLCD::swap(const uint8_t *rec)
+AppleCLCD::swap(const uint8_t *rec, uint64_t entered)
 {
  HoujiDisplayFrame frame{};memcpy(frame.rec,rec,sizeof(frame.rec));
+#ifdef NX769J_RESIDENT_IO
+ frame.compositor=nx769j_is_current_presenter();
+ frame.end=entered;
+ if(frame.compositor && nx769j_ui_trace_active()) {
+  // The single bounded snapshot cannot block on the GPU or the display lock.
+  nx769j_producer_snapshot(&frame.observed,&frame.jobs,&frame.cpTicks);
+ }
+#else
+ (void)entered;
+#endif
  frame.id=get32(rec,0x50);uint32_t mask=get32(rec,0x104);
  for(unsigned layer=0;layer<SWEET_FB_LAYERS;++layer){
   uint32_t id=get32(rec,0x54+4*layer);
   if((mask&(1u<<layer)) && id){
    frame.surfaces[layer]=sweet_surface_copy(id);
    if(!frame.surfaces[layer]){
-    for(auto *surface:frame.surfaces)if(surface)surface->release();
+    frame.discard();
     return kIOReturnBadArgument;
    }
+#ifdef NX769J_RESIDENT_IO
+   if(!frame.use.take(layer,frame.surfaces[layer]->sharedUse())){
+    frame.discard();
+    return kIOReturnNoResources;
+   }
+   // DIRECT accepts one layer. Keep its numeric ID for the post trace
+   // so retirement never dereferences a released surface.
+   if(mask==(1u<<layer))frame.sourceId=id;
+#endif
   }
  }
  frame.fence=native_adreno_present_capture_fence(); /* never while holding fLock */
@@ -687,16 +1043,39 @@ AppleCLCD::swap(const uint8_t *rec)
   __atomic_fetch_add(&houji_fb_queue_full,1ull,__ATOMIC_RELAXED);
   if(IOLockSleepDeadline(fLock,&fFrames,deadline,THREAD_ABORTSAFE)!=THREAD_AWAKENED)break;
  }
+#ifdef NX769J_RESIDENT_IO
+ frame.gesture=nx769j_ui_trace_active();
+ if(frame.gesture) frame.begin=fStarts.find(frame.id,entered);
+ if(frame.gesture || nx769j_touch_busy()) frame.queued=mach_absolute_time();
+#endif
  bool queued=fFrames.push(frame);unsigned depth=fFrames.count();
+#ifdef NX769J_RESIDENT_IO
+ if(queued) fStarts.accepted(frame.id);
+ // Consume the idle opportunity on any accepted head. Only interactive
+ // compositor frames can use it. The worker still checks the producer
+ // fence and retains every IOSurface until the store barrier completes.
+ const bool dispatch=queued && depth==1 && fCadence.enqueue(frame.queued, fVsyncPeriod) &&
+     frame.compositor && mask && !(mask & (mask-1)) && fFlushTicks==1;
+#endif
  if(depth>__atomic_load_n(&houji_fb_queue_peak,__ATOMIC_RELAXED))__atomic_store_n(&houji_fb_queue_peak,(uint64_t)depth,__ATOMIC_RELAXED);
  IOLockUnlock(fLock);
- if(!queued){for(auto *surface:frame.surfaces)if(surface)surface->release();return kIOReturnTimeout;}
+ if(!queued){frame.discard();return kIOReturnTimeout;}
+#ifdef NX769J_RESIDENT_IO
+ if(dispatch) {
+  __atomic_fetch_add(&nx_idle_dispatches,1ull,__ATOMIC_RELAXED);
+  fCopyEvent->interruptOccurred(nullptr,nullptr,0);
+ }
+#endif
  __atomic_fetch_add(&sweet_fb_swap_count,1ull,__ATOMIC_RELAXED);return kIOReturnSuccess;
 }
 
 IOReturn
 AppleCLCD::waitSwap(uint32_t id,uint64_t timeoutRaw)
 {
+#ifdef NX769J_RESIDENT_IO
+ const uint32_t gesture=nx769j_ui_trace_active();
+ const uint64_t entered=gesture ? mach_absolute_time() : 0;
+#endif
  __atomic_fetch_add(&houji_fb_waits,1ull,__ATOMIC_RELAXED);
  /* 20H392 selector6 has three scalars; the timed frontend multiplies its
   * public floating timeout by 1000. Default 0 waits for retirement, bounded
@@ -705,13 +1084,26 @@ AppleCLCD::waitSwap(uint32_t id,uint64_t timeoutRaw)
  uint64_t ms=timeoutRaw && timeoutRaw<500?timeoutRaw:500;uint64_t ns=ms*1000000ull;
  uint64_t ticks=0;nanoseconds_to_absolutetime(ns,&ticks);uint64_t deadline=mach_absolute_time()+ticks;
  IOLockLock(fLock);
- if(!id){if(!fFrames.count()){IOLockUnlock(fLock);return kIOReturnSuccess;}id=fFrames.latest();}
+ const bool idle=!id && !fFrames.count();
+ if(!id && !idle) id=fFrames.latest();
  bool blocked=false;
- while(!fFrames.complete(id) && mach_absolute_time()<deadline){
+ while(!idle && !fFrames.complete(id) && mach_absolute_time()<deadline){
   if(!blocked){blocked=true;__atomic_fetch_add(&houji_fb_wait_blocked,1ull,__ATOMIC_RELAXED);}
   if(IOLockSleepDeadline(fLock,&fFrames,deadline,THREAD_ABORTSAFE)!=THREAD_AWAKENED)break;
  }
- bool done=fFrames.complete(id);IOLockUnlock(fLock);
+ const bool done=idle || fFrames.complete(id);
+ IOLockUnlock(fLock);
+#ifdef NX769J_RESIDENT_IO
+ if(gesture) {
+  const uint64_t left=mach_absolute_time();
+  uint64_t firstNs=0,lastNs=0;
+  absolutetime_to_nanoseconds(entered,&firstNs);
+  absolutetime_to_nanoseconds(left,&lastNs);
+  printf("NX769J TL w id=%u swap=%u enter=%llu leave=%llu blocked=%u ok=%u\n",
+         gesture,id,(unsigned long long)(firstNs/1000),(unsigned long long)(lastNs/1000),
+         unsigned(blocked),unsigned(done));
+ }
+#endif
  if(!done)__atomic_fetch_add(&houji_fb_wait_timeout,1ull,__ATOMIC_RELAXED);
  return done?kIOReturnSuccess:kIOReturnTimeout;
 }
@@ -724,6 +1116,40 @@ AppleCLCD::present(const HoujiDisplayFrame &frame)
  if(token<0){__atomic_fetch_add(&houji_fb_sync_deferred,1ull,__ATOMIC_RELAXED);return false;}
  struct UnlockGpu {int token;~UnlockGpu(){if(token>0)native_adreno_present_end();}} unlock{token};
 	uint32_t mask = get32(rec, 0x104);
+#ifdef NX769J_RESIDENT_IO
+	// The conversion worker accepts a single full-size RGhA plane only.
+	if (mask && !(mask & (mask - 1)) && mask < (1u << SWEET_FB_LAYERS)) {
+		unsigned layer = __builtin_ctz(mask);
+		SweetSurface *s = frame.surfaces[layer];
+		if (s && s->pixelFormat == 0x52476841 && s->bytesPerElement == 8 && !s->planeCount &&
+		    !s->offset && s->memory && s->width == fWidth && s->height == fHeight &&
+		    s->elementWidth == 1 && s->elementHeight == 1 && fRowBytes == 4464 &&
+		    fWidth == 1116 && fHeight == 2480 && s->bytesPerRow >= fWidth * 8 &&
+		    s->bytesPerRow <= 16384 && !(s->bytesPerRow & 7) &&
+		    s->memory->getLength() >= uint64_t(fHeight - 1) * s->bytesPerRow + fWidth * 8) {
+			const uint8_t *a = rec + 0x64 + 16 * layer;
+			const uint8_t *b = rec + 0xc4 + 16 * layer;
+			auto full = [&](const uint8_t *r) {
+				return !get32(r, 0) && !get32(r, 4) &&
+				    ((!get32(r, 8) && !get32(r, 12)) ||
+				    (get32(r, 8) == fWidth && get32(r, 12) == fHeight));
+			};
+			if (full(a) && full(b)) {
+				if (!claimBootPanel()) return false;
+				return nx769j_resident_present(s->memory, s->bytesPerRow, s->kernelAddress(),
+				    fPixels, frame.compositor, frame.queued ? &fCopyTrace : nullptr, frame.queued,
+				    fFlushTicks == 1 ? fCopyEvent : nullptr);
+			}
+		}
+	}
+	// A multi-layer swap needs one producer snapshot before any CPU read.
+	// A retry of an accepted RGhA job has already returned above.
+	const int ready = mask ? nx769j_resident_copy_ready() : 0;
+	if (ready < 0) return false;
+	const bool acquire = ready > 0;
+#else
+	const bool acquire = fGpuCache && token > 0;
+#endif
 	__atomic_add_fetch(&houji_fb_present_count, 1, __ATOMIC_RELAXED);
 	uint64_t started = mach_absolute_time(), copied = 0;
 
@@ -799,7 +1225,10 @@ AppleCLCD::present(const HoujiDisplayFrame &frame)
 			src = 0;
 		}
 		if (src != 0 && bpe == 4) {
-			if(fGpuCache && token>0 && !houjiFramebufferAcquire(s,src,sx,sy,w,h,fCacheLine)){s->release();return false;}
+#ifdef NX769J_RESIDENT_IO
+			if (!claimBootPanel()) { s->release(); return false; }
+#endif
+			if(acquire && !houjiFramebufferAcquire(s,src,sx,sy,w,h,fCacheLine)){s->release();return false;}
 			if (!fConsoleHandoff) {
 				int quiet = 0;
 				fConsoleHandoff = true;
@@ -846,6 +1275,9 @@ IOMobileFramebufferUserClient::start(IOService *provider)
 		return false;
 	}
 	fFB->addClient(this);
+#ifdef NX769J_RESIDENT_IO
+	if (fTask == current_task()) nx769j_display_client_opened();
+#endif
 	return true;
 }
 
@@ -853,13 +1285,22 @@ IOReturn
 IOMobileFramebufferUserClient::clientClose(void)
 {
 	if (fFB != NULL) {
-		fFB->removeClient(this);
+		mach_port_t old[SWEET_FB_NOTIFY_TYPES];
 		IOLockLock(fFB->fLock);
-		mach_port_t old = fPort;
-		fPort = MACH_PORT_NULL;
+		if (fNotificationsClosed) {
+			IOLockUnlock(fFB->fLock);
+			return kIOReturnSuccess;
+		}
+		fNotificationsClosed = true;
+		for (unsigned i = 0; i < SWEET_FB_NOTIFY_TYPES; ++i) {
+			old[i] = fPorts[i];
+			fPorts[i] = MACH_PORT_NULL;
+			fFunc[i] = fRefcon[i] = 0;
+		}
 		IOLockUnlock(fFB->fLock);
-		if (old != MACH_PORT_NULL) {
-			releaseNotificationPort(old);
+		fFB->removeClient(this);
+		for (auto port : old) {
+			if (port != MACH_PORT_NULL) releaseNotificationPort(port);
 		}
 	}
 	terminate();
@@ -867,13 +1308,20 @@ IOMobileFramebufferUserClient::clientClose(void)
 }
 
 IOReturn
-IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type,
+IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
     __unused io_user_reference_t refCon)
 {
-	mach_port_t old;
+	// Each successful registration transfers one send right. MIG cleans
+	// up rejected requests. A repeated port name can carry a new right.
+	if (type >= SWEET_FB_NOTIFY_TYPES) return kIOReturnBadArgument;
+	if (!fFB) return kIOReturnNotOpen;
 	IOLockLock(fFB->fLock);
-	old = fPort;
-	fPort = port;
+	if (fNotificationsClosed) {
+		IOLockUnlock(fFB->fLock);
+		return kIOReturnNotOpen;
+	}
+	mach_port_t old = fPorts[type];
+	fPorts[type] = port;
 	IOLockUnlock(fFB->fLock);
 	if (old != MACH_PORT_NULL) {
 		releaseNotificationPort(old);
@@ -887,16 +1335,17 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
 {
 	OSAsyncReference64 ref;
 
-	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
+	if (type >= SWEET_FB_NOTIFY_TYPES || fNotificationsClosed ||
+	    fFunc[type] == 0 || fPorts[type] == MACH_PORT_NULL) {
 		return;
 	}
 	bzero(ref, sizeof(ref));
-	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
+	setAsyncReference64(ref, fPorts[type], (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
 	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
 	    kIOUserNotifyOptionCanDrop);
 }
 
-static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
+static Nx769jSelectorLog sweet_fb_logged;
 
 IOReturn
 IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
@@ -912,27 +1361,60 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
 		outCount = 1;
 		break;
-	case kSweetFBSwapBegin:
+	case kSweetFBSwapBegin: {
+#ifdef NX769J_RESIDENT_IO
+		const uint64_t entered = mach_absolute_time();
+#endif
 		IOLockLock(fFB->fLock);
 		out[0] = ++fFB->fSwapID;
+#ifdef NX769J_RESIDENT_IO
+		fFB->fStarts.begin(fFB->fSwapID, entered);
+#endif
 		IOLockUnlock(fFB->fLock);
+#ifdef NX769J_RESIDENT_IO
+		nx769j_swap_edge(true, uint32_t(out[0]), entered);
+#endif
 		outCount = 1;
 		break;
+	}
 	case kSweetFBSwapEnd: {
+#ifdef NX769J_RESIDENT_IO
+		const uint64_t entered = mach_absolute_time();
+#else
+		const uint64_t entered = 0;
+#endif
 		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
-		if (args->structureInputDescriptor != NULL ||
+		if (!args->structureInput || args->structureInputDescriptor != NULL ||
 		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE) {
 			ret = kIOReturnBadArgument;
 			break;
 		}
-		memcpy(rec, args->structureInput, sizeof(rec));
-		ret=fFB->swap(rec);
+		const uint8_t *input = static_cast<const uint8_t *>(args->structureInput);
+#ifdef NX769J_RESIDENT_IO
+		// NX789J's extended SwapEnd has a 0x48-byte prefix.
+		if (args->structureInputSize >= 0x588) input += 0x48;
+#endif
+		memcpy(rec, input, sizeof(rec));
+		ret=fFB->swap(rec,entered);
+#ifdef NX769J_RESIDENT_IO
+		if (ret == kIOReturnSuccess) nx769j_swap_edge(false, get32(rec,0x50), 0);
+#endif
 		break;
 	}
 	case kSweetFBGetID:
+#ifdef NX769J_RESIDENT_IO
+		out[0] = 1;
+#else
 		out[0] = 0;
+#endif
 		outCount = 1;
 		break;
+#ifdef NX769J_RESIDENT_IO
+	case 77: // GetCurrentAbsoluteTime
+		out[0] = mach_absolute_time();
+		outCount = 1;
+		break;
+#endif
 	case kSweetFBGetDisplaySize:
 		out[0] = HOUJI_LOGICAL_W;
 		out[1] = HOUJI_LOGICAL_H;
@@ -947,9 +1429,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		outCount = 1;
 		break;
 	case kSweetFBNotifications:
-		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
+		if (args->scalarInput && args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
 			uint32_t type = (uint32_t)args->scalarInput[2];
 			IOLockLock(fFB->fLock);
+			if (fNotificationsClosed) {
+				IOLockUnlock(fFB->fLock);
+				ret = kIOReturnNotOpen;
+				break;
+			}
 			fFunc[type] = args->scalarInput[0];
 			fRefcon[type] = args->scalarInput[1];
 			IOLockUnlock(fFB->fLock);
@@ -957,6 +1444,23 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			proc_selfname(name, sizeof(name));
 			IOLog("SWEET FB: %s notifications type %u %s\n", name, type,
 			    args->scalarInput[0] ? "on" : "off");
+		} else {
+			ret = kIOReturnBadArgument;
+#ifdef NX769J_RESIDENT_IO
+			// On 24A446 selector 72 carries several event kinds. Log a
+			// rejected small enum once, never the callback or its context.
+			if (args->scalarInput && args->scalarInputCount == 4 && args->scalarInput[2] < 32) {
+				char name[32] = {};
+				proc_selfname(name, sizeof(name));
+				if (!strcmp(name, "backboardd")) {
+					static uint32_t reported;
+					const uint32_t kind = (uint32_t)args->scalarInput[2];
+					const uint32_t bit = 1u << kind;
+					if (!(__atomic_fetch_or(&reported, bit, __ATOMIC_RELAXED) & bit))
+						IOLog("NX769J NOTIFY72 backboardd rejected=%u\n", kind);
+				}
+			}
+#endif
 		}
 		break;
 	case kSweetFBSwapWait:
@@ -964,6 +1468,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		__atomic_store_n(&houji_fb_last_wait_id,args->scalarInput[0],__ATOMIC_RELAXED);
 		__atomic_store_n(&houji_fb_last_wait_mode,args->scalarInput[1],__ATOMIC_RELAXED);
 		__atomic_store_n(&houji_fb_last_wait_ns,args->scalarInput[2],__ATOMIC_RELAXED);
+#ifdef NX769J_RESIDENT_IO
+		if (args->scalarInput[1] & 0x80000000u) {
+			uint32_t id = (uint32_t)args->scalarInput[0];
+			IOLockLock(fFB->fLock);
+			if (id ? !fFB->fFrames.complete(id) : fFB->fFrames.count() != 0) ret = kIOReturnBusy;
+			IOLockUnlock(fFB->fLock);
+			nx769j_swap_probe(id, ret == kIOReturnBusy);
+			break;
+		}
+#endif
 		ret=fFB->waitSwap((uint32_t)args->scalarInput[0],args->scalarInput[2]);
 		break;
 	default:
@@ -975,11 +1489,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	}
 	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
 		bzero(args->structureOutput, args->structureOutputSize);
-	}
-	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
-		if (selector < 64) {
-			sweet_fb_logged |= 1ULL << selector;
+#ifdef NX769J_RESIDENT_IO
+		if (selector == 79 && args->scalarInputCount && args->scalarInput[0] == 0x40 &&
+		    args->structureOutputSize >= 12) {
+			const uint32_t ids[] = {1, 1};
+			memcpy(static_cast<uint8_t *>(args->structureOutput) + 4, ids, sizeof(ids));
 		}
+#endif
+	}
+	if (sweet_fb_logged.first(selector, ret != kIOReturnSuccess)) {
 		char name[32];
 		proc_selfname(name, sizeof(name));
 		IOLog("SWEET FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
@@ -987,5 +1505,29 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		    args->scalarOutputCount, args->structureOutputSize, ret);
 	}
 	return ret;
+}
+
+extern "C" bool nx769j_sweet_display_start(void)
+{
+	IORegistryEntry *entry = IOService::fromPath("/arm-io/disp0", gIODTPlane);
+	IOService *provider = OSDynamicCast(IOService, entry);
+	if (!provider) provider = IOService::getResourceService();
+#ifdef NX769J_RESIDENT_IO
+	if (!provider || !nx769j_sweet_surface_start(provider)) {
+		if (entry) entry->release();
+		return false;
+	}
+#endif
+	AppleCLCD *fb = OSTypeAlloc(AppleCLCD);
+	bool attached = provider && fb && fb->init() && fb->attach(provider);
+	if (!attached || !fb->start(provider)) {
+		if (attached) fb->detach(provider);
+		if (fb) fb->release();
+		if (entry) entry->release();
+		return false;
+	}
+	fb->release();
+	if (entry) entry->release();
+	return true;
 }
 #endif /* SWEET */

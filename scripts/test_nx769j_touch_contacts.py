@@ -108,6 +108,18 @@ int main()
     assert(deliver({}) && last.bytes[1] == 2 && tx.presses == 3 && tx.lifts == 3);
     assert(!deliver({}));
 
+    // An accepted release retried on the next physical frame must not
+    // consume a short tap that reuses its ID. No movement follows this tap.
+    assert(deliver({{2, 0, 100, 200}}));
+    ok = false;
+    assert(!deliver({}) && tx.pending == 4);
+    const auto beforeTap = calls;
+    ok = true;
+    assert(deliver({{2, 0, 600, 750}}));
+    assert(calls == beforeTap + 2 && last.bytes[1] == 3 && last.bytes[2] == 2);
+    assert(tx.presses == 5 && tx.lifts == 4 && !tx.pending);
+    assert(deliver({}) && tx.lifts == 5 && !tx.delivered.mask);
+
     EdgeContact edge{};
     edge.observe({1, 160, 2300 * 16}, true, 1);
     assert(!edge.active);

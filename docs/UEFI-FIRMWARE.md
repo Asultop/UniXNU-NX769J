@@ -1352,6 +1352,23 @@ The command has been run to completion on this package:
 That is the firmware volume inside `boot.img`, and `boot.json` records the same
 `fd_sha256`, so what was packed is what was built.
 
+### Current menu application
+
+`build-ram-loader.py` no longer pins the whole R24 FD or leaves its embedded
+menu application in place. It validates a 3 MiB transport with two root FFS
+files, a 42-file compressed `FvMain` and 40 loaded images. It then replaces the
+application GUID `9B665204-A133-47A2-9396-9E2B370A4E25` with the current
+`Nx769jPowerOnMenu.efi` before replacing DarwinBoot. Every unrelated FFS record
+must remain byte-identical and the nested module count must not change.
+
+Build and insert the application independently with:
+~~~sh
+bash firmware/menu/build-selector.sh --power-on "$HOME/unixnu/UniXNU" out/r38-menu
+python3 -B firmware/menu/integrate-fd.py --core "$HOME/unixnu/UniXNU" \
+  --base /path/to/accepted/normal.fd --menu out/r38-menu/Nx769jPowerOnMenu.efi \
+  --out out/r38-menu/normal.fd --report out/r38-menu/menu-fd-report.json
+~~~
+
 ## Verification
 
 | Check | Method |

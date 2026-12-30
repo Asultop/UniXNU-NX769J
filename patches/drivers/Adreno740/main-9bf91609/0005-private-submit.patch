@@ -1,0 +1,128 @@
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -753,6 +753,9 @@
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+     if(backing_spans_)IODeleteData(backing_spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+     mapping_=nullptr;spans_=backing_spans_=nullptr;bytes_=backing_bytes_=backing_span_count_=span_count_=span_capacity_=0;
++#if defined(NX769J_GPU_PRIVATE_BO)
++    nx_no_cpu_view_=false;
++#endif
+     read_only_=false;owner_uncached_=false;imported_wc_promoted_=false;synchronized_=false;
+     return kIOReturnSuccess;
+ }
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -88,6 +88,12 @@
+     NativeAdrenoPoolGrant *grant_=nullptr;
+     IOMemoryDescriptor *imported_=nullptr;
+     uint64_t leased_pa_=0;
++#if defined(NX769J_GPU_PRIVATE_BO)
++    friend class NativeAdrenoUserClient;
++    // Only a successful new user allocation can set this. An issued CPU
++    // token permanently ends the proof, even after the last CPU unmap.
++    bool nx_no_cpu_view_=false;
++#endif
+     bool read_only_=false;
+     /* An import whose every page the pmap holds non-cacheable (iPadOS 27's display surfaces are write-combined): nothing to maintain. */
+     bool owner_uncached_=false;
+@@ -158,6 +164,13 @@
+     uint64_t leasedPa() const {return leased_pa_;}
+     /* Memory from allocateSystem: the VM owns its pages' attribute, and its client views map the descriptor. */
+     bool system() const {return system_;}
++#if defined(NX769J_GPU_PRIVATE_BO)
++    bool nxPrivateSystem() const {
++        return nx_no_cpu_view_ && system_ && descriptor_ && owned_ && prepared_ &&
++            !mapping_ && !imported() && !grant_ && !write_combined_ && !owner_uncached_ &&
++            !borrowed_ && !shared_ && !quarantined_ && !synchronized_ && device_references_==1;
++    }
++#endif
+     /* The grant of a system BO made of pool pages; null for any other memory. A client view of it describes the grant's runs and
+      * holds a reference of its own (the pages have no VM object that could keep them for the view). */
+     NativeAdrenoPoolGrant *poolGrant() const {return grant_;}
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -383,6 +383,9 @@
+         }
+         return status==kIOReturnUnsupported?kIOReturnUnsupported:status;
+     }
++#if defined(NX769J_GPU_PRIVATE_BO)
++    entry->memory.nx_no_cpu_view_=entry->memory.system() && !write_combined && !ownedCoherent();
++#endif
+     publish(*entry);
+     entry->mapped=0;entry->iova=0;entry->mapped_state=false;
+     reply->handle=entry->handle;
+@@ -1117,6 +1120,11 @@
+     /* An imported BO is the caller's own memory, already mapped where it came from. */
+     if(entry->memory.imported())return kIOReturnUnsupported;
+     if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
++#if defined(NX769J_GPU_PRIVATE_BO)
++    // g.lock also covers publication, retirement and clientMemoryForType.
++    // A GPU mapping may predate this lease. Preserve all completion work.
++    entry->memory.nx_no_cpu_view_=false;
++#endif
+     ++entry->mapping_leases;
+     reply->token=entry->token;reply->bytes=entry->memory.bytes();
+     return kIOReturnSuccess;
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -763,6 +763,26 @@
+     for(size_t i=0;i<count;++i)if(handles[i]==handle)return true;
+     return false;
+ }
++#if defined(NX769J_GPU_PRIVATE_BO)
++bool NativeAdrenoVm::nxSkipPrivateSubmit(const Mapping &m) const
++{
++    // A successful ordinary NC map already published every owned page.
++    // No CPU view has existed since allocation. Keep the full walk for
++    // shared pages, any explicit IB hold, uncertain aliases or debug mode.
++    if(m.kind!=NativeAdrenoKindSystemCached || m.writeback || m.upper || m.jobs ||
++       m.maint_pins || m.alias_flags || m.alias_peers || alias_degraded_ ||
++       imported_aliases_owned_ || m.permissions!=3 || m.shareability!=2 ||
++       !m.spans || m.mapped_spans!=m.spans || !m.memory->nxPrivateSystem() ||
++       !maintainScoped() || native_adreno_io_coherent!=1)return false;
++    native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;
++    static uint64_t skips,kib;
++    ++skips;
++    kib+=m.memory->bytes()>>10;
++    if(skips==1 || !(skips&16383))
++        IOLog("NX769J GPU private submit skips=%llu kib=%llu\n",skips,kib);
++    return true;
++}
++#endif
+ IOReturn NativeAdrenoVm::publishMappedScoped(const uint64_t *import_handles,size_t import_count,
+     const uint64_t *gpu_write_handles,size_t gpu_write_count)
+ {
+@@ -786,6 +806,9 @@
+         }
+         ++visited;
+         m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;
++#if defined(NX769J_GPU_PRIVATE_BO)
++        if(nxSkipPrivateSubmit(m))continue;
++#endif
+         const bool gpu_writes=!m.memory->imported() || containsHandle(m.handle,gpu_write_handles,gpu_write_count);
+         if(m.memory->publishForDevice(0,m.memory->bytes(),gpu_writes,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+             return fail(ArmSmmu4KIoError);
+@@ -882,7 +905,10 @@
+         Mapping &m=mappings_[care_[i]];
+         if(!(m.work&WorkSubmit) || !m.memory)continue;
+         if(!m.memory->imported()) {
+-            /* Owned non-coherent BOs are never in m2v imported-BO manifests: always maintain whole BO. */
++            // The import list alone says nothing about owned BOs.
++#if defined(NX769J_GPU_PRIVATE_BO)
++            if(nxSkipPrivateSubmit(m))continue;
++#endif
+             if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_,NativeAdrenoPhaseSubmit))
+                 return fail(ArmSmmu4KIoError);
+             noteKind(m.kind,m.memory->bytes());
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -142,6 +142,9 @@
+     uint32_t mode_=UINT32_MAX;
+     uint32_t mode() const;
+     void sync();
++#if defined(NX769J_GPU_PRIVATE_BO)
++    bool nxSkipPrivateSubmit(const Mapping &) const;
++#endif
+     void enlist(Mapping *);
+     void delist(Mapping *);
+     Mapping *mappings_=nullptr;

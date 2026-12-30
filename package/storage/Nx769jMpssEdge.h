@@ -365,9 +365,20 @@ public:
         });
     }
     bool stopAcknowledged() {
-        if ((phase != Phase::Stopping && phase != Phase::Acknowledged) || !refresh()) return false;
+        if (phase != Phase::Stopping && phase != Phase::Acknowledged) return false;
+        // The worker polls this edge until the shutdown deadline. A later
+        // high bit cannot repair a lost grant, a changed peer or a fatal
+        // report from this generation. Leave the request asserted.
+        if (!refresh() || !layout.value) {
+            valid = false;
+            return false;
+        }
         const uint32_t state = access.smem[layout.value / 4];
-        if ((state & (Fatal | StopAck)) != StopAck) return false;
+        if ((state & Fatal) || !live() || (phase == Phase::Acknowledged && !(state & StopAck))) {
+            valid = false;
+            return false;
+        }
+        if (!(state & StopAck)) return false;
         phase = Phase::Acknowledged;
         return true;
     }

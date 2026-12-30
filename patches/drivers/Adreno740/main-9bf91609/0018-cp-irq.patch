@@ -1,0 +1,149 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -24,6 +24,7 @@
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include "NativeAdrenoUserClient.h"
+ #include "NativeAdrenoScanoutSync.h"
+ #include "NativeAdrenoSubmitDiagnostic.h"
+@@ -292,7 +293,7 @@
+ namespace {
+ /* A thread waiting for a fence, on its own stack and in g.waiters while it waits. armed: it has not seen its fence complete and may be
+  * asleep on its own address; the completion pass disarms and wakes it. */
+-struct FenceWaiter {uint32_t fence;bool armed;FenceWaiter *next,*prev;};
++struct FenceWaiter {uint32_t fence;bool armed;FenceWaiter *next,*prev;uint32_t nxGeneration=0;};
+ void shiftName(char names[3][17]) {
+     memcpy(names[2], names[1], 17);
+     memcpy(names[1], names[0], 17);
+@@ -385,19 +386,26 @@
+ {
+     uint32_t woken=0;
+     IOLockLock(g.wake_lock);
+-    for(FenceWaiter *w=g.waiters;w;w=w->next)
+-        if(w->armed && !g.submit->fencePending(w->fence)) {w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);}
++    // A later CP fence can become visible while an older batch is acquiring
++    // writes without g.lock. Wake only through the released software prefix.
++    uint32_t issued=0,prefix=0,rings[2]={};
++    const bool valid=g.waiters && !g.submit->poisoned() &&
++        g.submit->softwareFenceStatus(&issued,&prefix,rings);
++    for(FenceWaiter *w=g.waiters;w;w=w->next) {
++        if(!w->armed || (valid && w->fence<=issued && w->fence>prefix))continue;
++        if(!g.submit->fencePending(w->fence)) {
++            w->armed=false;
++            __atomic_add_fetch(&w->nxGeneration,1u,__ATOMIC_RELEASE);
++            ++woken;
++            thread_wakeup(event_t(w));
++        }
++    }
+     IOLockUnlock(g.wake_lock);
+     return woken;
+ }
+-void fencePass(bool periodic)
+-{
+-    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.wake_lock)return;
+-    /* Wake any armed GopFramebuffer direct-scanout fence watch immediately without waiting behind g.lock. */
+-    g.submit->checkDisplayWatchLockFree();
++static void fencePassLocked(bool periodic)
++{
+     uint32_t woken=0;
+-    IOLockLock(g.lock);
+-    waitRetireIdleLocked();
+     g.submit->setDeferSubmitAcquire(g.interrupts && g.wake_by_interrupt);
+     const NativeAdrenoPreemptStats before=g.submit->preemptStats();
+     for(;;) {
+@@ -432,6 +440,15 @@
+     native_adreno_fence_wake[2]=native_adreno_fence_wake[2]+1;
+     native_adreno_fence_wake[periodic?6:3]=native_adreno_fence_wake[periodic?6:3]+woken;
+     native_adreno_fence_wake[7]=native_adreno_fence_wake[7]+(after.triggers-before.triggers)+(after.completed-before.completed);
++}
++void fencePass(bool periodic)
++{
++    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.wake_lock)return;
++    /* Wake any armed GopFramebuffer direct-scanout fence watch immediately without waiting behind g.lock. */
++    g.submit->checkDisplayWatchLockFree();
++    IOLockLock(g.lock);
++    waitRetireIdleLocked();
++    if(!nx769j_gpu_admission_closed())fencePassLocked(periodic);
+     IOLockUnlock(g.lock);
+ }
+ void fenceCall(thread_call_param_t,thread_call_param_t) {fencePass(false);}
+@@ -452,6 +469,7 @@
+     g.interrupts=true;
+     (void)thread_call_enter(g.fence_call);
+ }
++#include "Nx769jCpIrq.inc"
+ #include "Nx769jGpuDrain.inc"
+ 
+ /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
+@@ -496,6 +514,7 @@
+             recoveryLine(text);
+         }
+         last_check=checked;
++        if(checked || hung)(void)nx_irq::stopLocked(nx_irq::Recovery);
+         if(g.submit && !checked && hung) {
+             native_adreno_recovery[0]=native_adreno_recovery[0]+1;
+             const uint32_t recovery=native_adreno_recovery[0];
+@@ -1281,7 +1300,9 @@
+         uint64_t waited=0;
+         status=kIOReturnTimeout;
+         FenceWaiter self{uint32_t(poll.fence),false,nullptr,nullptr};
+-        const bool wake=timeout_us && g.interrupts && g.wake_by_interrupt && g.wake_lock;
++        const bool hint=timeout_us && poll.fence && poll.fence<=UINT32_MAX && nx_irq::active();
++        unsigned budget=16;
++        const bool wake=hint || (timeout_us && g.interrupts && g.wake_by_interrupt && g.wake_lock);
+         bool slept=false;
+         if(wake) {
+             IOLockLock(g.wake_lock);
+@@ -1291,7 +1312,9 @@
+         for(;;) {
+             waited=g.clock.now_us(g.clock.cookie)-began;
+             bool polled=false;
+-            if(wake) {IOLockLock(g.wake_lock);self.armed=true;IOLockUnlock(g.wake_lock);}
++            if(wake && (!hint || (budget && nx_irq::active()))) {
++                IOLockLock(g.wake_lock);self.armed=true;IOLockUnlock(g.wake_lock);
++            }
+             if(waited>=timeout_us || !fencePending(poll.fence)) {
+                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
+                 lockTimed(lockWait);
+@@ -1318,7 +1341,8 @@
+                 if(status!=kIOReturnTimeout || waited>=timeout_us)break;
+             } else native_adreno_wait_outer[4]=native_adreno_wait_outer[4]+1;
+             native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
+-            if(wake) {
++            if(hint && nx_irq::pause(self,began,timeout_us,budget,slept))continue;
++            if(wake && !hint) {
+                 const uint64_t left=timeout_us-waited;
+                 uint64_t deadline=0;
+                 clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&deadline);
+@@ -2360,7 +2384,8 @@
+         PE_parse_boot_argn("gpu-fence-wake",&by_interrupt,sizeof by_interrupt);
+         g.wake_by_interrupt=by_interrupt!=0;
+         g.wake_lock=IOLockAlloc();
+-        g.fence_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;
++        // JerkGPF/UniXNU-tb710fu-ipados bf1f2570, build-tb710fu-a750.py.
++        g.fence_call=g.wake_lock?thread_call_allocate_with_options(fenceCall,nullptr,THREAD_CALL_PRIORITY_HIGH,THREAD_CALL_OPTIONS_ONCE):nullptr;
+     }
+     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
+     /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */
+@@ -2403,6 +2428,7 @@
+         if(gStatusPageEnabled)publishSharedStatus();
+     }
+     g.service=service;__atomic_store_n(&g.published,true,__ATOMIC_RELEASE);
++    nx_irq::install();
+     gpuTraceEvent(GpuTraceConfig,0,1,submit->tableMode(),submit->preemption(),input_bits,output_bits,submit->preemptionMode());
+ #ifdef NATIVE_GPU_BUILD_ID
+     const uint64_t build[]={NATIVE_GPU_BUILD_ID};
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -273,6 +273,9 @@
+      * caller keeps those buffers alive. `on` false keeps the second ring out of use (the first ring alone, as before). The rings
+      * must have been given their own preemption state (NativeAdrenoRing::setPreempt). */
+     IOReturn setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on);
++    bool nxSingleRing(const NativeAdrenoRing *r) const {
++        return attached_ && !preempt_on_ && ring_count_==1 && rings_[0]==r && ring_==r;
++    }
+     bool preemption() const {return preempt_on_ && ring_count_>1;}
+     NativeAdrenoPreemptStats preemptStats() const {return preempt_.stats();}
+     /* The interrupt's side of a switch: the ring the CP moved to is the one whose write pointer is given again. Returns whether a

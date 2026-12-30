@@ -1,0 +1,106 @@
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -796,4 +796,19 @@
+     for(unsigned k=0;k<NativeAdrenoKindCount;++k)
+         native_adreno_maint_kind[k][2]=native_adreno_maint_kind[k][2]+(kind_count_[k]-kind_work_[k]);
++    return kIOReturnSuccess;
++}
++// NX769J keeps non-coherent cached system BOs. Include those writes
++// before dropping job references. Imported buffers use upstream retirement.
++IOReturn NativeAdrenoVm::nxAcquireCachedSystem()
++{
++    if(!attached_ || poisoned_)return kIOReturnNotReady;
++    sync();
++    for(size_t i=0;i<care_count_;++i) {
++        const Mapping &m=mappings_[care_[i]];
++        if(!(m.work&WorkSubmit) || !(m.permissions&ArmSmmu4KWrite) || !m.memory ||
++           !m.memory->system() || m.memory->writeCombined() || m.memory->imported())continue;
++        if(m.memory->publishForDevice(0,m.memory->bytes(),true,false,NativeAdrenoPhaseComplete))
++            return fail(ArmSmmu4KIoError);
++    }
+     return kIOReturnSuccess;
+ }
+--- a/NativeAdrenoGpuContext.h
++++ b/NativeAdrenoGpuContext.h
+@@ -30,5 +30,6 @@
+ enum : size_t {
+     GpuZeroPageBytes=0x10000,
+-    GpuSqeBytes=0x13000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
++    // The A750 SQE payload is 85,360 bytes after removing its first word.
++    GpuSqeBytes=0x16000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
+     /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size, 4192 KiB where the catalog has none (a6xx_gpu.h); the CP stores
+      * its save area in it, so the size is the firmware's, not ours. */
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -242,4 +242,5 @@
+      * (an IOSurface) reads what the GPU wrote, not a line prefetched while the GPU ran. Jobs name only their IBs, so every such BO
+      * is covered. int-071: an imported render target read back 672 of 4096 texels stale. */
++    IOReturn nxAcquireCachedSystem();
+     IOReturn acquireImported(const uint64_t *retiring_vm_next=nullptr,size_t retiring_count=0);
+     bool maintainScopedEnabled() const;
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -3,4 +3,9 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoUserClient.h"
++#include "Nx769jGpuCoherence.h"
++extern "C" bool nx769j_is_current_presenter(void);
++extern "C" bool nx769j_producer_closed(void);
++extern "C" bool nx769j_gc_pa_active(uint64_t);
++extern "C" bool nx769j_gpu_admission_closed(void);
+ #include "NativeAdrenoScanoutSync.h"
+ #include "NativeAdrenoSubmitDiagnostic.h"
+@@ -45,5 +50,5 @@
+  * (native_adreno_io_coherent != 0); boards or boot-args may still opt out by setting native_adreno_owned_coherent = 0. */
+ extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+-extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=1,native_adreno_import_rw_coherent=~0u;extern volatile uint32_t native_adreno_io_coherent;}
++extern "C" {volatile uint32_t native_adreno_wc_enabled=0,native_adreno_owned_coherent=0,native_adreno_import_rw_coherent=0;extern volatile uint32_t native_adreno_io_coherent;}
+ bool NativeAdrenoUserClient::ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
+ bool NativeAdrenoUserClient::importRwCoherentEnabled()
+@@ -450,19 +455,16 @@
+             return kIOReturnUnsupported;
+     }
+-    /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
+-     * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
+-     * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
+-    /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
+-     * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
+-    /* Opt-in WB-IS coherence for non-compositor VM_WIMG_DEFAULT RW imports: reject if IO coherence is off,
+-     * disabled via boot-arg, caller is render server (DPU scanout is non-coherent), backing pages are
+-     * non-cacheable/WC (ownerUncached), or shareability is not inner-shareable (3). */
+-    if(entry->memory.imported() && (permissions&2u) && request->writeback) {
+-        if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)
+-            return kIOReturnBadArgument;
+-    }
+-    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+-    const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
+-        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
++    // The A750 probe qualifies only these board-owned mappings. Imported
++    // surfaces remain non-coherent, including the display's WC destinations.
++    const bool coherent=nx769j_coherence::eligible(&entry->memory,permissions,native_adreno_io_coherent);
++    if(request->writeback && (!coherent || request->shareability!=3u))return kIOReturnBadArgument;
++    const bool render=!request->writeback && request->shareability==2u &&
++        nx769j_coherence::renderCandidate(&entry->memory,permissions,native_adreno_io_coherent) &&
++        nx769j_is_current_presenter() && !nx769j_producer_closed();
++    const bool wb=coherent || render;
++    IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
++        wb?1u:0u,wb?3u:request->shareability,&handle);
++    if(status==kIOReturnBadArgument && wb && !request->writeback && !handle)
++        status=vm_->map(&entry->memory,0,request->iova,permissions,0,request->shareability,&handle);
+     if(status)return status;
+     if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -784,5 +784,5 @@
+ {
+     if(!attached_ || !submitted || !global_retired || !ring_retired)return false;
+-    uint32_t issued=fence_issued_;
++    uint32_t issued=ring_count_==1 ? ring(0)->lastSubmitted() : fence_issued_;
+     uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};
+     if(ring_count_>1) {
+@@ -940,4 +940,5 @@
+      * nothing to give back; the job ends here and the other processes go on. The kernel's own address space failing stops all. */
+     if(vm!=vm_ && vm->poisoned()) {++dropped_jobs_;native_adreno_recover_trace[0]=20;native_adreno_recover_trace[1]=dropped_jobs_;job.reset();return kIOReturnSuccess;}
++    if(vm->nxAcquireCachedSystem())return poison();
+     for(size_t i=0;i<job.count;++i) {
+         IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);

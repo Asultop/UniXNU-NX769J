@@ -445,6 +445,28 @@ static bool loadCmdDb()
     return ok;
 }
 
+static bool authorizeCameraResets(bool capture)
+{
+    // Houji contributes the SM8650 CCI0/1, CSIPHY and VFE-lite0 topology,
+    // but no runtime owner or FigCapture backend. Keep the NX789J lifecycle
+    // here and use Houji only to validate the board resource map.
+    constexpr unsigned resetPins = nx769j::CameraOwner::kResetPins;
+    gCam.owner.resetAuthorized = 0;
+    const unsigned rails = capture ? 15u : 3u;
+    const bool cold = !gCam.owner.gccBusy && !gCam.owner.pinsBusy &&
+        !gCam.owner.resetHeld && (gCam.owner.supplyMask & rails) == rails &&
+        (gCam.owner.resetClaimable & resetPins) == resetPins;
+    // A disabled PMIC setpoint says nothing about the previous AP vote.
+    // Only nx769j_camera_grant can register the external platform owner.
+    if (!cold || !gCam.grant.ready(gCam.arcAddr, gCam.arcNom, gCam.ldoAddr, capture)) {
+        printf("NX769J camera: board grant rejected gcc=0x%x pins=0x%x supplies=0x%x resets=0x%x\n",
+               gCam.owner.gccBusy, gCam.owner.pinsBusy, gCam.owner.supplyMask,
+               gCam.owner.resetClaimable);
+        return false;
+    }
+    return gCam.owner.authorizeResets(resetPins);
+}
+
 static bool cameraOwned(bool capture)
 {
     return gCam.owner.ready(capture) &&
@@ -478,6 +500,8 @@ static bool setVrmLdo(unsigned index, bool enable)
         // Only the independent grant supplies the request to restore.
         target = rail.mv > off ? rail.mv : off;
     }
+    // The independent grant can be revoked during the PMIC reads.
+    if (!cameraOwned(index == 2 || (gCam.held & 4u))) return false;
     CameraRsc bus;
     nx769j::CameraVotes<CameraRsc> votes{bus};
     const bool ok = enable ? votes.issue({a, a + 4}, {target, 1})
@@ -696,9 +720,14 @@ static bool mapCameraGpios()
 
 static bool setPinMux(unsigned idx, uint32_t func, uint32_t pull, uint32_t drv, bool oe)
 {
-    // Preserve EGPIO ownership. GPIO3 and GPIO7 can both belong to LPASS.
+    // NX789J permits APPS eGPIO ownership only for the two saved reset pins.
+    // Every other eGPIO-backed clock or bus pin remains fail-closed.
     const uint32_t before = rd(gCam.gpio[idx], 0);
-    if (before == UINT32_MAX || ((before & (1u << 11)) && !(before & (1u << 12)))) return false;
+    const bool egpio = before & (1u << 11);
+    const bool apps = before & (1u << 12);
+    // Only acquireReset may change eGPIO ownership. A lost claim cannot
+    // be reacquired as a side effect of mux programming.
+    if (before == UINT32_MAX || (egpio && !apps)) return false;
     const uint32_t i2c = idx < 4 ? (1u << 13) : 0u;
     const uint32_t mask = 0x3ffu | i2c;
     const uint32_t v = pull | (func << 2) | (drv << 6) | (oe ? (1u << 9) : 0u) | i2c;
@@ -708,8 +737,17 @@ static bool setPinMux(unsigned idx, uint32_t func, uint32_t pull, uint32_t drv, 
 
 static bool setGpioOut(unsigned idx, bool high)
 {
+    const bool reset = idx == nx769j::CameraOwner::kRearResetPin ||
+                       idx == nx769j::CameraOwner::kFrontResetPin;
+    auto readPin = [&](uint32_t off) { return uint32_t(rd(gCam.gpio[idx], off)); };
+    auto writePin = [&](uint32_t off, uint32_t value) {
+        wr(gCam.gpio[idx], off, value);
+        return uint32_t(rd(gCam.gpio[idx], off)) == value;
+    };
+    if (reset && !gCam.owner.acquireReset(idx, readPin, writePin)) return false;
     const uint32_t before = rd(gCam.gpio[idx], 0);
-    if (before == UINT32_MAX || ((before & (1u << 11)) && !(before & (1u << 12)))) return false;
+    if (before == UINT32_MAX || ((before & (1u << 11)) && !(before & (1u << 12))))
+        return false;
     upd(gCam.gpio[idx], 4, 2, high ? 2u : 0u);
     return setPinMux(idx, 0, 0, 0, true) && (rd(gCam.gpio[idx], 4) & 2u) == (high ? 2u : 0u);
 }
@@ -936,7 +974,7 @@ static bool ensureSubsysReady(bool capture = true)
     if (!gCam.clocksInit && !inspectColdCamera()) { gCam.err = -3; return false; }
     if (!preflightDrv2()) { gCam.err = -2; return false; }
     if (!capture) gCam.stage = 2;
-    if (!cameraOwned(capture)) { gCam.err = -13; return false; }
+    if (!authorizeCameraResets(capture) || !cameraOwned(capture)) { gCam.err = -13; return false; }
 
     // 2. Map MMIO windows once
     if (!gCam.subsysMapped) {
@@ -955,7 +993,10 @@ static bool ensureSubsysReady(bool capture = true)
 
     if (!gCam.clocksInit) {
         // 3. GCC camera clocks: clear HWCG HW_CTL (BIT(1)) and force SW enable (BIT(0)) on hf/sf AXI & QMIP
-        if (!inspectColdCamera() || !cameraOwned(capture)) { gCam.err = -13; return false; }
+        if (!inspectColdCamera() || !authorizeCameraResets(capture) || !cameraOwned(capture)) {
+            gCam.err = -13;
+            return false;
+        }
         if (!cbcrEnable(gCam.gcc, kGccCamAhb, true) || !cbcrEnable(gCam.gcc, kGccCamXo, true)) {
             gCam.err = -8;
             return false;
@@ -1079,6 +1120,25 @@ static bool ensureSubsysReady(bool capture = true)
     return true;
 }
 
+static bool restoreSensorReset(unsigned reset, bool capture)
+{
+    if (!gCam.owner.resetClaimed(reset)) return true;
+    auto readPin = [&](uint32_t off) { return uint32_t(rd(gCam.gpio[reset], off)); };
+    auto writePin = [&](uint32_t off, uint32_t value) {
+        if (!cameraOwned(capture)) return false;
+        wr(gCam.gpio[reset], off, value);
+        return true; // releaseReset verifies the writable bits after each store.
+    };
+    // Keep reset asserted and retain the saved state when a rail is
+    // still held, a TCS is quarantined or the external grant disappeared.
+    if (gCam.held || nx769j_power::appsDrv2.owned(nx769j_power::Drv2::Camera) ||
+        !cameraOwned(capture) || !gCam.owner.releaseReset(reset, readPin, writePin)) {
+        gCam.fault = true;
+        return false;
+    }
+    return true;
+}
+
 static bool powerSensor(bool rear, bool on, bool capture)
 {
     if (on && !rear && (gCam.pll2Mode & 0x80000001u) != 0x80000001u)
@@ -1092,18 +1152,28 @@ static bool powerSensor(bool rear, bool on, bool capture)
         return false;
     }
     const unsigned pin = rear ? 4u : 8u; // MCLK, reset, custom1, standby
-    if (on && !setGpioOut(pin + 1, false)) { gCam.fault = true; return false; }
+    // The CCI and shared proxy observations can outlive an earlier grant.
+    if (on && (!cameraOwned(capture) || !setGpioOut(pin + 1, false))) {
+        gCam.fault = true;
+        (void)restoreSensorReset(pin + 1, capture);
+        return false;
+    }
     if (capture && on) {
-        if (!setVrmLdo(2, true)) return false;
+        if (!setVrmLdo(2, true)) {
+            (void)restoreSensorReset(pin + 1, capture);
+            return false;
+        }
         IOSleep(1);
         if (!cameraOwned(true) || !supplyMatches(3, true) ||
             rd(gCam.csiphy1, 0x1014u) || rd(gCam.csiphy4, 0x1014u)) {
             gCam.fault = true;
             (void)setVrmLdo(2, false);
+            (void)restoreSensorReset(pin + 1, capture);
             return false;
         }
     }
     bool ok = nx769j::power(rear, on, [&](const nx769j::PowerStep &step) {
+        if (!cameraOwned(capture)) { gCam.fault = true; return false; }
         bool enabled = step.value != 0;
         bool done = true;
         switch (step.code) {
@@ -1128,6 +1198,7 @@ static bool powerSensor(bool rear, bool on, bool capture)
     });
     if (capture && (!on || !ok) && !setVrmLdo(2, false)) ok = false;
     if ((!on || !ok) && gCam.held) gCam.fault = true;
+    if ((!on || !ok) && !restoreSensorReset(pin + 1, capture)) ok = false;
     return ok && !gCam.fault;
 }
 

@@ -101,7 +101,7 @@ class KernelProgress:
         rb'BATT adsp: sample|BATT adsp:|GOP (?:refused surface|refused|invalid|no metaclass|meta|graphics|IOSurface|disp0|mapping|'
         rb'default surface|registered|preview|phase=(?:logo|other)|(?:bar|band)=[01] copy=\d{1,10}|'
         rb'span=(?:bar|band) first=\d{1,10}|blank=\d{1,2}|'
-        rb'sample=[1-7]|incomplete|source|pm=[1-4]|'
+        rb'sample=([1-9]|1[0-2])|incomplete|source|pm=[1-4]|'
         rb'swap valid=[01]|vsync event=[0-5]|cpu-copy|transfer failure)|'
         rb'WIFI (?:gcc|worker)|BT gcc|WCN (?:rails|pins|smmu)|ADSP (?:survey|smem|sizes|cmd-db|modem|plan|split|stage|proxy|aoss|qmp|smp2p|master|binding step=[1-8]|grant (?:valid|accepted|revoked|expired)|votes|bcm id=[0-7]|bcm|support|calls|load on=[01]|rail-check|L14B|rails|fifo|link n=(?:1[0-2]|[1-9]))|GPU (?:ARC|DCVS plan|PERF plan|BW plan|ACD plan|HFI plan|CTRL plan|gates|clocks|dispatch|skipped|RO skipped|CX deferred reason=(?:smp|control|opp)|CX deferred|CX skipped|CX blocked|CX|GR0|GMU plan|GMU tcm|GMU tables|GMU clean|GMU released|SMMU scan|SMMU retained|SMMU controls first=(?:10|14|18|2|6))|'
         rb'Cryptex path|WebKit path=/System(?:/Cryptexes/OS/System)?/Library/ExtensionKit/Extensions/'
@@ -140,6 +140,9 @@ class KernelProgress:
     # Never trigger EDL from a helper crash or from service diagnostics.
     ui_helper = re.compile(rb'(liveactivitiesd|chronod)\[([1-9]\d{0,5})\] Corpse (?:allowed|failure)\b')
     ui_services = (b'SpringBoard', b'backboardd')
+    diagnostic_services = (
+        b'Preferences', b'analyticsd', b'biomed', b'powerd', b'lsd', b'spotlightknowledged.updater',
+        b'MauiAUSP', b'MacinTalkAUSP', b'KonaSynthesizer', b'SiriAUSP')
     # A Settings exit is diagnostic only. Never count it toward UI-loop recovery.
     settings = re.compile(
         rb'(NX769J Preferences activation pid=([1-9]\d{0,3})|'
@@ -147,8 +150,9 @@ class KernelProgress:
         rb'Process\[([1-9]\d{0,3})\] crashed: Preferences\.[ -~]{0,96})\r?$')
     boot_exit = re.compile(rb'NX769J exit pid=([1-9]\d{0,3}) name=([\w.+-]{1,31}) '
                            rb'status=0x([0-9a-f]{1,8}) reason=(\d{1,10}/0x[0-9a-f]{1,16})\r?$')
-    task_trace = re.compile(rb'NX769J (init|SpringBoard|backboardd|Preferences) (images|frame (?:1[0-5]|\d)) '
-                            rb'([ -~]{1,180})\r?$')
+    task_trace = re.compile(
+        rb'NX769J (init|' + b'|'.join(map(re.escape, ui_services + diagnostic_services)) +
+        rb') (images|frame (?:1[0-5]|\d)) ([ -~]{1,180})\r?$')
     milestones = (
         (rb'NX769J RAM events status=(0x[0-9a-f]{1,8})\b', 'RAM event provider status '),
         (rb'NX769J AKS: first open\b', 'RAM state client opened'),
@@ -373,7 +377,7 @@ class KernelProgress:
                 self._record(('settings', stage, pid), match[1].decode('ascii'))
         if match := self.boot_exit.search(line):
             pid, name, status, reason = match.groups()
-            if int(pid) > (1024 if name in self.ui_services or name == b'Preferences' else 64):
+            if int(pid) > (1024 if name in self.ui_services or name in self.diagnostic_services else 64):
                 return
             # Older builds reported exec shadow teardown under the same PID.
             if (pid, name, status, reason) == (b'1', b'init', b'0', b'0/0x0'):

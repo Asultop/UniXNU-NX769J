@@ -51,6 +51,11 @@ static const uint8_t *find_table(uint32_t *bytes) {
     return 0;
 }
 
+static uint64_t sign_call(uint64_t target) {
+    return (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(
+        (void *)(uintptr_t)target, ptrauth_key_asia, 0);
+}
+
 static uint64_t sign_pointer(uint64_t target, uint64_t site, uint8_t key, uint8_t addrdiv, uint16_t diversity) {
     uintptr_t discriminator = diversity;
     if (addrdiv) {
@@ -66,49 +71,83 @@ static uint64_t sign_pointer(uint64_t target, uint64_t site, uint8_t key, uint8_
     }
 }
 
-static int started;
+static int prepared, constructed, started;
+static const uint8_t *family_table;
+static uint32_t family_bytes, family_fixups, family_inits, family_starts;
+static uint64_t family_slide;
 
-void nx769j_hid_family_boot(void) {
-    uint32_t bytes = 0;
-    const uint8_t *table;
-    uint64_t slide, header_va;
-    uint32_t fixups, inits, starts, i;
-    const uint8_t *cursor;
-    if (started) return;
-    started = 1;
-    table = find_table(&bytes);
-    if (!table || bytes < 32 || u32(table) != kMagic) {
+static int load_table(void) {
+    uint64_t header_va;
+    if (family_table) return 1;
+    family_table = find_table(&family_bytes);
+    if (!family_table || family_bytes < 32 || u32(family_table) != kMagic) {
         printf("NX769J HID family embed absent\n");
-        return;
+        family_table = 0;
+        return 0;
     }
-    header_va = u64(table + 8);
-    slide = (uint64_t)(uintptr_t)&_mh_execute_header - header_va;
-    fixups = u32(table + 16);
-    inits = u32(table + 20);
-    starts = u32(table + 24);
-    cursor = table + 32;
-    if (32 + fixups * 24 + (inits + starts * 2) * 8 > bytes) {
+    header_va = u64(family_table + 8);
+    family_slide = (uint64_t)(uintptr_t)&_mh_execute_header - header_va;
+    family_fixups = u32(family_table + 16);
+    family_inits = u32(family_table + 20);
+    family_starts = u32(family_table + 24);
+    if (32 + family_fixups * 24 + (family_inits + family_starts * 2) * 8 > family_bytes) {
         printf("NX769J HID family table truncated\n");
-        return;
+        family_table = 0;
+        return 0;
     }
-    for (i = 0; i < fixups; ++i) {
+    return 1;
+}
+
+void nx769j_hid_family_prepare(void) {
+    uint32_t i;
+    const uint8_t *cursor;
+    if (prepared) return;
+    prepared = 1;
+    if (!load_table()) return;
+    cursor = family_table + 32;
+    for (i = 0; i < family_fixups; ++i) {
         const struct nx_hid_fixup *fix = (const struct nx_hid_fixup *)(cursor + i * 24);
-        uint64_t site = fix->site + slide;
-        uint64_t target = fix->target + slide;
+        uint64_t site = fix->site + family_slide;
+        uint64_t target = fix->target + family_slide;
         uint64_t value = fix->auth ? sign_pointer(target, site, fix->key, fix->addrdiv, fix->diversity) : target;
         *(uint64_t *)(uintptr_t)site = value;
     }
-    cursor += fixups * 24;
-    for (i = 0; i < inits; ++i) {
-        uint64_t fn = u64(cursor + i * 8) + slide;
+}
+
+void nx769j_hid_family_construct(void) {
+    uint32_t i;
+    const uint8_t *cursor;
+    if (constructed) return;
+    constructed = 1;
+    if (!load_table()) return;
+    nx769j_hid_family_prepare();
+    cursor = family_table + 32 + family_fixups * 24;
+    for (i = 0; i < family_inits; ++i) {
+        uint64_t fn = sign_call(u64(cursor + i * 8) + family_slide);
         ((void (*)(void))(uintptr_t)fn)();
     }
-    cursor += inits * 8;
-    for (i = 0; i < starts; ++i) {
-        uint64_t fn = u64(cursor + i * 16) + slide;
-        uint64_t kmod = u64(cursor + i * 16 + 8) + slide;
+}
+
+void nx769j_hid_family_start(void) {
+    uint32_t i;
+    const uint8_t *cursor;
+    if (started) return;
+    started = 1;
+    if (!load_table()) return;
+    nx769j_hid_family_construct();
+    cursor = family_table + 32 + family_fixups * 24 + family_inits * 8;
+    for (i = 0; i < family_starts; ++i) {
+        uint64_t fn = sign_call(u64(cursor + i * 16) + family_slide);
+        uint64_t kmod = u64(cursor + i * 16 + 8) + family_slide;
         int rc = ((int (*)(void *, void *))(uintptr_t)fn)((void *)(uintptr_t)kmod, 0);
         printf("NX769J HID family start=%u rc=%d\n", i, rc);
     }
-    printf("NX769J HID family boot fixups=%u inits=%u starts=%u\n", fixups, inits, starts);
+    printf("NX769J HID family boot fixups=%u inits=%u starts=%u\n",
+           family_fixups, family_inits, family_starts);
+}
+
+void nx769j_hid_family_boot(void) {
+    nx769j_hid_family_prepare();
+    nx769j_hid_family_construct();
+    nx769j_hid_family_start();
 }

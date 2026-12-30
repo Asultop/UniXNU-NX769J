@@ -80,7 +80,10 @@ class RuntimeTests(unittest.TestCase):
             work = Path(folder)
             obj, exe = work / "rpmh.o", work / "camera-power.exe"
             src = SOURCE.read_text(encoding="utf-8")
-            runtime = src[src.index("static bool cameraOwned("):src.index("static bool inspectIfeRoutes(")]
+            runtime = src[src.index("static bool authorizeCameraResets("):src.index("static bool inspectIfeRoutes(")]
+            runtime += src[src.index("static bool setPinMux("):src.index("static const Window &cciWindow(")]
+            runtime += src[src.index("static bool restoreSensorReset("):src.index("static void csiphyStart3LaneCphy(")]
+            runtime += src[src.index("bool nx769j_camera_grant("):src.index('extern "C" {\nvoid (*nx769j_camera_late)')]
             (work / "CameraRuntime.inc").write_text(runtime, encoding="utf-8")
             subprocess.run([os.getenv("CC", "gcc"), "-std=c11", "-c",
                             ROOT / "package/QcomRpmh.c", "-o", obj], check=True)
@@ -93,13 +96,17 @@ class RuntimeTests(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         body = source[source.index("static bool ensureSubsysReady"):]
         preflight = body.index("if (!preflightDrv2())")
-        grant = body.index("if (!installBoardCameraGrant())")
-        owned = body.index("if (!cameraOwned(capture))")
+        grant = body.index("if (!authorizeCameraResets(capture)")
+        owned = body.index("!cameraOwned(capture)")
         self.assertLess(preflight, grant)
         self.assertLess(grant, owned)
+        self.assertLess(body.index("if (!capture) gCam.stage = 2;"), grant)
+        self.assertLess(owned, body.index("cbcrEnable(gCam.gcc"))
         self.assertIn("gCam.owner.resetClaimable & resetPins", source)
         self.assertIn("gCam.owner.authorizeResets(resetPins)", source)
-        self.assertIn("gCam.grant = grant;\n    gBoardCameraOwned = true;", source)
+        self.assertNotIn("boardCameraOwned", source)
+        self.assertEqual(source.count("gCam.grant = grant;"), 1)
+        self.assertIn("if (available) gCam.grant = grant;", source)
         self.assertIn("if (reset && !gCam.owner.acquireReset", source)
         self.assertIn("board grant rejected gcc=", source)
         owner = (SOURCE.parent / "Nx769jCameraOwner.h").read_text(encoding="utf-8")

@@ -72,6 +72,7 @@ class Power : private ModemResources {
     const volatile NX_MPSS_RECORD *box = nullptr;
     Memory memory{};
     nx769j_power::AdspLoadState load{};
+    unsigned working = 0;
     Io bus{};
     bool locked = false, crypto = false, rproc = false, aop = false, uncertain = false;
     unsigned raised = 0;
@@ -171,7 +172,8 @@ public:
         return true;
     }
     bool request(Request step) {
-        if (!live()) return false;
+        nx769j_power::AdspLoadState::Guard guard(working);
+        if (!guard.entered || !live()) return false;
         switch (step) {
         case Request::Reserve:
             if (phase != Phase::Idle || !supply() || !bus.bind(grant.dsm) ||
@@ -204,16 +206,23 @@ public:
     // Called only after both PAS contexts have been retired, or on a
     // pre-launch abort. Keep all grants when shutdown cannot be verified.
     bool finish() {
-        if (!live() || phase == Phase::Powered || phase == Phase::Ready || phase == Phase::Handed ||
+        nx769j_power::AdspLoadState::Guard guard(working);
+        if (!guard.entered || !live() || phase == Phase::Powered || phase == Phase::Ready || phase == Phase::Handed ||
             !grant.dsm.quiesced(grant.dsm.context, grant.dsm.generation)) return false;
         if ((crypto && !bandwidth(false, rproc)) || (aop && !signal(false)) || !drop() ||
             (memory.pinned() && !memory.reclaim()) || memory.pinned() || !live()) {
             uncertain = true;
             return false;
         }
+        // A failed handback cannot be retried by a different owner.
+        // Preserve the original mappings for recovery in that case.
+        if (!grant.release(grant.dsm.context, grant.dsm.generation)) {
+            uncertain = true;
+            return false;
+        }
         phase = Phase::Retired;
         bus.close();
-        return grant.release(grant.dsm.context, grant.dsm.generation);
+        return true;
     }
 };
 } // namespace nx_mpss

@@ -1,6 +1,23 @@
 # NX769J camera port
 
-Status: source and host-validated, device capture pending.
+The bridge has host coverage. Device capture remains pending.
+
+## 24A446 virtual USB port routing
+
+The D94AP host stack assigns the first root port at bit 20 of the
+controller location. [Port selection](../package/camera/Nx769jUvc.h)
+uses 0x05100000 and 0x05200000. It accepts the two prior complete
+location values individually. Their shared nibble previously selected
+the first port for both cameras. Unknown routes or stale requests now
+fail. A new connection cannot inherit a partial frame, device object
+or address from the previous generation. A single front camera retains
+port 1.
+
+The [host fixture](../package/camera/tests/UvcPorts.cpp) exercised 260
+reconnections. An independent arm64e partial link kept the 218 USB
+bindings and 269 relocations. The Resident image does not yet publish
+IOUSBHostFamily or a camera service. This check cannot confirm sensor
+power, physical module identity, frame acquisition or Camera.app.
 
 The NX769J board is the ZTE `tiro` SM8650 topology. The stock Android camera
 inventory contains five Parameter Parser V3.6.2 modules:
@@ -52,6 +69,37 @@ unwinds attempted steps on failure. Capture votes on ldoi2 and relies on
 the platform for the ldoi3 proxy supply shared with UFS, DSI and USB.
 RPMh TCS 2 and Apps SMMU use the same Sm8650Platform lock as USB. Missing
 lock hooks prevent transactions.
+
+## Resident admission and reset recovery
+
+The R349 cooling kernel provides the serialized SPMI observer, Apps SMMU
+lock and shared DRV2 reservation. Its symbol list lacks the camera
+worker, grant and virtual UVC entry points. The following changes are
+for the separate camera driver.
+
+Register the platform grant with `nx769j_camera_grant` before invoking
+the late callback. After preflight the driver verifies the external
+owner and its rail history before authorizing GPIO3 or GPIO7. A missing
+or rejected grant leaves the probe at stage 2 with error -13. A cold
+sensor, a disabled PMIC setpoint and a matching command database do
+not establish the prior AP request. Probe admission covers two sensor
+rails. Capture also requires the adjustable PHY request and the shared
+proxy supply. See the [power contract](../package/camera/README.md#r34-camera-ownership).
+
+A new cold inspection clears reset authorization. The pin configuration
+and output latch must still match before acquisition. On early PHY or
+clock failure the driver restores the saved output latch before returning
+eGPIO ownership. It checks the writable latch independently from the
+live input bit. A lost owner, failed latch readback, held rail or
+quarantined TCS leaves the saved reset state held for recovery.
+
+The host check read all five Tiro sensor modules from the official
+`vendor_a` image and matched their archived digests. Regeneration
+reproduced the checked-in tables. The archived Android FDT verified both
+CCI routes and supply bindings. The rear chip ID remains 0x08e5.
+NX789J uses a different SM8750 rear sensor with ID 0x5045.
+
+## Host verification
 
 Verification completed on the host:
 

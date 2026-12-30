@@ -113,6 +113,24 @@ def check_windows(problems, geometry):
         return
     if size < 8 << 30:
         fail(problems, 'the Data window is ' + str(size) + ' bytes, below the 8 GiB floor')
+    # The historical OwnerData container and the grown HFSX overlap.
+    # Never describe both as available partitions on one handset.
+    expected = {'NX_HFS_FIRST': ('hfs_first_lba', 119807744),
+                'NX_HFS_ORIGINAL_BLOCKS': ('hfs_blocks', 786432),
+                'NX_HFS_GROWN_BLOCKS': ('hfs_grown_blocks', 4194304)}
+    header = REPO / 'package/storage/Nx769jHfsWindow.h'
+    text = header.read_text(encoding='utf-8') if header.is_file() else ''
+    for name, (field, value) in expected.items():
+        matches = re.findall(r'(?m)^#define[ \t]+' + name + r'[ \t]+([^\r\n]+)$', text)
+        if type(table.get(field)) is not int or table[field] != value or matches != [str(value) + 'ULL']:
+            fail(problems, 'unexpected NX769J HFSX window for ' + field)
+    if geometry:
+        first, last, block = geometry
+        if ((119807744 - first) * block != 16 << 30 or
+                119807744 + 4194304 != last + 1 or last + 1 >= BACKUP_GPT_LBA):
+            fail(problems, 'physical HFSX window must span the upper 16 GiB of unixnu')
+    if size != 12 << 30:
+        fail(problems, 'OwnerData must retain the 12 GiB reservation')
     if geometry:
         first, last, block = geometry
         capacity = (last - first + 1) * block
@@ -258,7 +276,10 @@ def main():
           str(SPAN_GIB) + ' GiB on 4096-byte LUN 0, backup GPT at ' + str(BACKUP_GPT_LBA))
     print('PASS write targets: ' + ', '.join(sorted(writes)))
     print('PASS read-only control targets: ' + ', '.join(sorted(reads)))
-    print('PASS windows: OS and SystemOS read-only in the manifest, Data writable at the tail')
+    print('PASS physical profile: read-only roots below 16 GiB, HFSX [119807744,124002048), no APFS alias')
+    print('PASS original profile: 3 GiB HFSX seed, 1 GiB guard, historical OwnerData at 20 GiB')
+    print('Profile geometry alone does not identify installed media or authorize writes.')
+    print('Scope: the boot loop check excludes the separate pair and HFSX installers')
     print('PASS nx769j-9008-loop.py constrains writes to the validated active boot slot')
     return 0
 

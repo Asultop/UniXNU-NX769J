@@ -1,0 +1,189 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -6,8 +6,22 @@
+ #include <stdint.h>
+ class IOBufferMemoryDescriptor;
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(NX769J_GPU_WAIT_RESULTS) && NX769J_GPU_WAIT_RESULTS
++#define NX769J_BO_PHASES 1
++struct NativeAdrenoPhysicalSpan;
++uint32_t nx769j_bo_walk_mode();
++#endif
+ /* System memory prepared outside the driver's lock (NativeAdrenoMemory::prepareSystem). */
+ /* made, wired: when the descriptor was made and when its pages were wired (mach units), for the allocation trace. */
+ struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;size_t bytes=0;bool write_combined=false,cleaned=false;
+-    uint64_t made=0,wired=0;};
++    uint64_t made=0,wired=0;
++#if NX769J_BO_PHASES
++    // Temporary ownership of this request's normal span allocation. No BO
++    // or page survives a discard. The descriptor stays wired until release.
++    IOBufferMemoryDescriptor *spanOwner=nullptr;
++    NativeAdrenoPhysicalSpan *spans=nullptr;
++    size_t capacity=0,count=0;
++    uint32_t queries=0;
++#endif
++};
+ class IOMemoryDescriptor;
+ struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -9,2 +9,30 @@
+ 
++#if NX769J_BO_PHASES
++uint32_t nx769j_bo_walk_mode()
++{
++    static uint32_t enabled=UINT32_MAX;
++    const uint32_t cached=__atomic_load_n(&enabled,__ATOMIC_ACQUIRE);
++    if(cached!=UINT32_MAX)return cached;
++    unsigned value=0;
++    // 0 preserves the original walk, 1 enables adoption and 2 only measures.
++    if(!PE_parse_boot_argn("nx-bo-walk",&value,sizeof(value)) || value>2)value=0;
++    __atomic_store_n(&enabled,value,__ATOMIC_RELEASE);
++    return value;
++}
++
++// This is the table that takeSegments would otherwise allocate under the
++// device lock. Validate the complete wire snapshot before publishing any PA.
++static bool nxBoValidSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,size_t bytes,uint64_t limit)
++{
++    if(!spans || !count || count>bytes/4096)return false;
++    uint64_t next=0;
++    for(size_t i=0;i<count;++i) {
++        const auto &s=spans[i];
++        if(s.offset!=next || !s.bytes || !s.physical || ((s.bytes|s.physical)&4095) ||
++           s.bytes>bytes-next || s.physical>=limit || s.bytes>limit-s.physical)return false;
++        next+=s.bytes;
++    }
++    return next==bytes;
++}
++#endif
+ static bool outputWidth(unsigned bits)
+@@ -67,4 +95,10 @@
+ {
++#if NX769J_BO_PHASES
++    if(span_capacity_) {
++        if(!spans_)return kIOReturnNoMemory;
++        if(span_count_)return nxBoValidSpans(spans_,span_count_,bytes,limit)?kIOReturnSuccess:kIOReturnUnsupported;
++    }
++#endif
+     span_capacity_=bytes/4096;
+-    spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
++    if(!spans_)spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
+     if(!spans_)return kIOReturnNoMemory;
+@@ -154,2 +188,5 @@
+     if(!out || out->descriptor || !bytes || (bytes&4095))return kIOReturnBadArgument;
++#if NX769J_BO_PHASES
++    if(out->spanOwner || out->spans || out->capacity || out->count)return kIOReturnBadArgument;
++#endif
+     uint64_t made=0,wired=0;
+@@ -162,2 +199,12 @@
+     if(!write_combined) {
++#if NX769J_BO_PHASES
++        // Smaller allocations, WC memory, imports and physically contiguous
++        // requests keep their existing allocation and publication paths.
++        if(bytes>=(size_t(256)<<10) && nx769j_bo_walk_mode()==1) {
++            out->spanOwner=descriptor;
++            out->capacity=bytes/4096;
++            out->spans=IONewData(NativeAdrenoPhysicalSpan,out->capacity);
++        }
++        bool exact=out->spans!=nullptr;
++#endif
+         cleaned=true;
+@@ -166,2 +213,6 @@
+             const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
++#if NX769J_BO_PHASES
++            ++out->queries;
++            if(exact && (length>bytes-offset || (length&4095) || length>UINT64_MAX-physical))exact=false;
++#endif
+             if(!physical || (physical&4095) || length<4096) {cleaned=false;break;}
+@@ -170,4 +221,14 @@
+             if(NativeAdrenoMaintainPhysicalPages(physical,length,NativeAdrenoClean)!=kIOReturnSuccess)cleaned=false;
++#if NX769J_BO_PHASES
++            if(exact && cleaned) {
++                if(out->count && out->spans[out->count-1].physical+out->spans[out->count-1].bytes==physical)
++                    out->spans[out->count-1].bytes+=length;
++                else out->spans[out->count++]={offset,physical,length};
++            }
++#endif
+             offset+=length;
+         }
++#if NX769J_BO_PHASES
++        if(!exact || !cleaned)out->count=0;
++#endif
+         if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
+@@ -180,2 +241,5 @@
+     if(!pages || !pages->descriptor)return;
++#if NX769J_BO_PHASES
++    if(pages->spans)IODeleteData(pages->spans,NativeAdrenoPhysicalSpan,pages->capacity);
++#endif
+     pages->descriptor->complete();pages->descriptor->release();
+@@ -192,3 +256,16 @@
+     bool cleaned=false;
++#if NX769J_BO_PHASES
++    // A mismatched offer cannot supply metadata for a second allocation.
++    if(prepared && prepared->capacity && (!prepared->descriptor || prepared->spanOwner!=prepared->descriptor ||
++       write_combined || prepared->write_combined || prepared->bytes!=bytes || prepared->capacity!=bytes/4096))
++        return kIOReturnBadArgument;
++#endif
+     if(prepared && prepared->descriptor && prepared->bytes==bytes && prepared->write_combined==write_combined) {
++#if NX769J_BO_PHASES
++        if(prepared->capacity) {
++            spans_=prepared->spans;
++            span_capacity_=prepared->capacity;
++            span_count_=prepared->cleaned ? prepared->count : 0;
++        }
++#endif
+         descriptor_=prepared->descriptor;cleaned=prepared->cleaned;*prepared=NativeAdrenoSystemPages{};
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -105,4 +105,10 @@
+ static_assert(sizeof(NativeAdrenoBoTrace)==56,"bo trace");
+ extern "C" {void (*native_adreno_bo_hook)(const NativeAdrenoBoTrace *);}
++#if NX769J_BO_PHASES
++namespace nx769j_methods {
++static bool boActive();
++static void boTrace(const NativeAdrenoBoTrace &,uint64_t,uint32_t,uint32_t);
++}
++#endif
+ /* BoFrees whose pages were unwired and freed after the lock (the BoFree row of the boot log). */
+ extern "C" {volatile uint32_t native_adreno_freed_outside;}
+@@ -707,4 +713,8 @@
+         NativeAdrenoSystemPages freed{};
+         const bool freeing=method==NativeAdrenoMethodBoFree;
++#if NX769J_BO_PHASES
++        const uint32_t walkQueries=pages.queries;
++        const bool staged=pages.capacity!=0,exact=pages.count!=0;
++#endif
+         lockTimed(lockWait);
+         locked=mach_absolute_time();
+@@ -724,6 +734,13 @@
+         NativeAdrenoMemory::discardSystem(&pages);
+         if(freed.descriptor) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}
+-        if(alloc && request.bytes>=(UINT64_C(256)<<10))
+-            if(void (*hook)(const NativeAdrenoBoTrace *)=native_adreno_bo_hook) {
++        if(alloc) {
++            const bool large=request.bytes>=(UINT64_C(256)<<10);
++            const auto hook=large?native_adreno_bo_hook:nullptr;
++#if NX769J_BO_PHASES
++            const bool sample=nx769j_methods::boActive() && (large || microseconds(began,dispatched)>=2000);
++#else
++            constexpr bool sample=false;
++#endif
++            if(hook || sample) {
+                 NativeAdrenoBoTrace trace{};
+                 trace.entered=began;trace.kib=uint32_t(request.bytes>>10);
+@@ -734,7 +751,13 @@
+                 trace.clean_us=offered?microseconds(wired,prepared):0;
+                 trace.lock_us=microseconds(prepared,locked);trace.dispatch_us=microseconds(locked,dispatched);
+-                trace.discard_us=microseconds(dispatched,mach_absolute_time());trace.spans=spans;trace.status=int32_t(status);
+-                hook(&trace);
++                const uint64_t done=mach_absolute_time();
++                trace.discard_us=microseconds(dispatched,done);trace.spans=spans;trace.status=int32_t(status);
++#if NX769J_BO_PHASES
++                if(sample)nx769j_methods::boTrace(trace,done,walkQueries,
++                    (staged?16u:0u)|(taken && exact && !status?32u:0u)|(request.contiguous?64u:0u));
++#endif
++                if(hook)hook(&trace);
+             }
++        }
+     }
+     native_adreno_metal_diag.inflight=0;

@@ -1,0 +1,125 @@
+--- a/osfmk/kern/mk_timer.c
++++ b/osfmk/kern/mk_timer.c
+@@ -46,16 +46,31 @@
+ 
+ #include <kern/lock_group.h>
+ #include <kern/thread_call.h>
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++#include "Nx769jCaClock.inc"
++#endif
+ 
+ struct mk_timer {
+ 	decl_simple_lock_data(, lock);
+ 	thread_call_data_t      mkt_thread_call;
+ 	bool                    is_dead;
+ 	bool                    is_armed;
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++	uint16_t                nx_clock_tag;  /* two padding bytes */
++#endif
+ 	int                     active;
+ 	ipc_port_t XNU_PTRAUTH_SIGNED_PTR("mk_timer.port") port;
+ 	ipc_kmsg_t XNU_PTRAUTH_SIGNED_PTR("mk_timer.prealloc") prealloc;
+ };
++
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++_Static_assert(sizeof(struct mk_timer) == 168 && _Alignof(struct mk_timer) == 8 &&
++    __builtin_offsetof(struct mk_timer, nx_clock_tag) == 146 &&
++    __builtin_offsetof(struct mk_timer, active) == 148 &&
++    __builtin_offsetof(struct mk_timer, port) == 152 &&
++    __builtin_offsetof(struct mk_timer, prealloc) == 160,
++    "Unexpected 24A446 arm64e timer layout");
++#endif
+ 
+ static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
+     struct mk_timer, ZC_ZFREE_CLEARMEM);
+@@ -127,6 +142,9 @@
+ 	if (thread_call_cancel(&timer->mkt_thread_call)) {
+ 		timer->active--;
+ 	}
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++	nxcd_disarm(&timer->nx_clock_tag, NXCD_CANCEL);
++#endif
+ 	timer->is_armed = false;
+ 
+ 	timer->is_dead = true;
+@@ -154,9 +172,20 @@
+ 	assert(timer->active > 0);
+ 
+ 	while (timer->is_armed && timer->active == 1) {
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++		uint16_t nx_tag = timer->nx_clock_tag;
++		timer->nx_clock_tag = 0;
++		if (!nxcd_transition(nx_tag, NXCD_DISPATCHING, 0)) {
++			nx_tag = 0;
++		}
++#endif
+ 		timer->is_armed = false;
+ 		simple_unlock(&timer->lock);
+ 
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++		uint64_t nx_at = nx_tag ? mach_absolute_time() : 0;
++		enum nxcd_result nx_result = NXCD_BUSY;
++#endif
+ 		if (ipc_kmsg_keep_alive_try_reusing(kmsg)) {
+ 			mk_timer_expire_msg_t *msg;
+ 
+@@ -168,9 +197,16 @@
+ 			msg->header.msgh_size = sizeof(mk_timer_expire_msg_t);
+ 			msg->header.msgh_remote_port = port;
+ 
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++			nx_result = kernel_mach_msg_send_kmsg(kmsg) == MACH_MSG_SUCCESS ? NXCD_SENT : NXCD_ERROR;
++#else
+ 			kernel_mach_msg_send_kmsg(kmsg);
++#endif
+ 		}
+ 
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++		nxcd_transition(nx_tag, nx_result, nx_at);
++#endif
+ 		simple_lock(&timer->lock, LCK_GRP_NULL);
+ 	}
+ 
+@@ -245,6 +281,9 @@
+ static kern_return_t
+ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t mk_leeway, uint64_t mk_timer_flags)
+ {
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++	const struct nxcd_caller nx_caller = nxcd_who(mk_timer_flags, mk_leeway);
++#endif
+ 	struct mk_timer*                timer;
+ 	ipc_object_label_t              label;
+ 	ipc_space_t                     myspace = current_space();
+@@ -273,6 +312,9 @@
+ 
+ 		if (!timer->is_dead) {
+ 			timer->is_armed = true;
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++			const bool nx_record = nx_caller.token && nxcd_enter(nx_caller.token);
++#endif
+ 
+ 			uint64_t now;
+ 			if (mk_timer_flags & MK_TIMER_CONTINUOUS) {
+@@ -306,6 +348,12 @@
+ 					timer->active++;
+ 				}
+ 			}
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++			nxcd_disarm(&timer->nx_clock_tag, NXCD_REPLACED);
++			if (nx_record) {
++				timer->nx_clock_tag = nxcd_record(nx_caller, now, expire_time);
++			}
++#endif
+ 		}
+ 
+ 		simple_unlock(&timer->lock);
+@@ -378,6 +426,9 @@
+ 			if (thread_call_cancel(&timer->mkt_thread_call)) {
+ 				timer->active--;
+ 			}
++#if defined(NX769J_CA_CLOCK) && NX769J_CA_CLOCK
++			nxcd_disarm(&timer->nx_clock_tag, NXCD_CANCEL);
++#endif
+ 			timer->is_armed = false;
+ 		}
+ 

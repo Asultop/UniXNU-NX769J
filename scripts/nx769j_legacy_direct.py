@@ -52,7 +52,14 @@ OLD_REFRESH = '''extern "C" __attribute__((weak)) unsigned native_legacy_refresh
     unsigned hz=0;PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;
 }'''
 STAGING = Path(__file__).resolve().parents[1] / "kits/nx769j/display/Nx769jScanout.inc"
-if not STAGING.exists():
+try:
+    _kit_available = STAGING.is_file()
+except OSError as error:
+    # Windows cannot traverse an LX symlink created by WSL in a shared checkout.
+    if getattr(error, "winerror", None) != 1920:
+        raise
+    _kit_available = False
+if not _kit_available:
     STAGING = Path(__file__).resolve().parents[1] / "package/display/Nx769jScanout.inc"
 
 

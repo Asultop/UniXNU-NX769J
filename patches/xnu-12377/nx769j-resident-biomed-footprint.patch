@@ -1,0 +1,95 @@
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7399,6 +7399,78 @@
+ 	 */
+ 	proc_memstat_skip(cur_bsd_info, FALSE);         /* clear the flag */
+ }
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(MACH_BSD) && defined(__arm64__)
++/*
++ * Observe the first active soft warning and crossing for biomed. Read the
++ * same ledger as the callback without settling remote CPU tabs, taking a VM
++ * lock or changing the watermark. The two balances bracket a non-atomic read.
++ */
++static long long
++nx769j_biomed_balance(ledger_t ledger, ledger_entry_id_t id, unsigned *missing)
++{
++	ledger_amount_t bytes = 0;
++	if (ledger_get_balance(ledger, id, LEO_NO_SETTLE, &bytes) != KERN_SUCCESS) {
++		++*missing;
++	}
++	return (long long)bytes;
++}
++
++static void __attribute__((noinline))
++nx769j_biomed_footprint(task_t task, ledger_amount_t limit, bool crossed)
++{
++	struct proc *p = get_bsdtask_info(task);
++	const char *name = p ? proc_name_address(p) : NULL;
++	if (!name || strncmp(name, "biomed", sizeof("biomed"))) {
++		return;
++	}
++	static unsigned seen;
++	const unsigned bit = crossed ? 2u : 1u;
++	if (os_atomic_or_orig(&seen, bit, relaxed) & bit) {
++		return;
++	}
++
++	unsigned missing = 0;
++	ledger_amount_t peak = 0;
++#define NX_BIO_READ(field) nx769j_biomed_balance(task->ledger, task_ledgers.field, &missing)
++	const long long before = NX_BIO_READ(phys_footprint);
++	const long long resident = NX_BIO_READ(phys_mem);
++	const long long tables = NX_BIO_READ(page_table);
++	const long long wired = NX_BIO_READ(wired_mem);
++	const long long internal = NX_BIO_READ(internal);
++	const long long compressed = NX_BIO_READ(internal_compressed);
++	const long long alt = NX_BIO_READ(alternate_accounting);
++	const long long alt_c = NX_BIO_READ(alternate_accounting_compressed);
++	const long long io = NX_BIO_READ(iokit_mapped);
++	const long long purge = NX_BIO_READ(purgeable_nonvolatile);
++	const long long purge_c = NX_BIO_READ(purgeable_nonvolatile_compress);
++	const long long tagged = NX_BIO_READ(tagged_footprint);
++	const long long tagged_c = NX_BIO_READ(tagged_footprint_compressed);
++	const long long media = NX_BIO_READ(media_footprint);
++	const long long media_c = NX_BIO_READ(media_footprint_compressed);
++	const long long graphics = NX_BIO_READ(graphics_footprint);
++	const long long graphics_c = NX_BIO_READ(graphics_footprint_compressed);
++	const long long neural = NX_BIO_READ(neural_footprint);
++	const long long neural_c = NX_BIO_READ(neural_footprint_compressed);
++	if (ledger_get_lifetime_max(task->ledger, task_ledgers.phys_footprint, LEO_NO_SETTLE, &peak) != KERN_SUCCESS) {
++		++missing;
++	}
++	const long long after = NX_BIO_READ(phys_footprint);
++#undef NX_BIO_READ
++	const int pid = proc_selfpid();
++	printf("NX769J BIOME HWM pid=%d crossed=%u limit=%lld before=%lld after=%lld peak=%lld missing=%u\n",
++	    pid, (unsigned)crossed, (long long)limit, before, after, (long long)peak, missing);
++	printf("NX769J BIOME VM pid=%d crossed=%u kernel=%u map=%u hw=%u ratio=%u resident=%lld tables=%lld wired=%lld\n",
++	    pid, (unsigned)crossed, (unsigned)PAGE_SIZE, (unsigned)vm_map_page_size(task->map),
++	    1u << ARM_PGSHIFT, (unsigned)PAGE_RATIO, resident, tables, wired);
++	printf("NX769J BIOME INT pid=%d crossed=%u internal=%lld compressed=%lld alt=%lld alt_c=%lld\n",
++	    pid, (unsigned)crossed, internal, compressed, alt, alt_c);
++	printf("NX769J BIOME IO pid=%d crossed=%u io=%lld purge=%lld purge_c=%lld tagged=%lld tagged_c=%lld\n",
++	    pid, (unsigned)crossed, io, purge, purge_c, tagged, tagged_c);
++	printf("NX769J BIOME TAG pid=%d crossed=%u media=%lld media_c=%lld graphics=%lld graphics_c=%lld neural=%lld neural_c=%lld\n",
++	    pid, (unsigned)crossed, media, media_c, graphics, graphics_c, neural, neural_c);
++}
++#endif
++
+ /*
+  * Callback invoked when a task exceeds its physical footprint limit.
+  */
+@@ -7490,6 +7562,13 @@
+ 	if (is_fatal) {
+ 		exception_options |= EXC_RESOURCE_FATAL;
+ 	}
++
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(MACH_BSD) && defined(__arm64__)
++	if (is_active && !is_fatal &&
++	    (warning == LEDGER_WARNING_LEVEL_WARNING || warning == LEDGER_WARNING_LEVEL_CRITICAL)) {
++		nx769j_biomed_footprint(task, enforced_limit, !is_warning);
++	}
++#endif
+ 
+ 	if (!is_warning && task_set_exc_resource_bit(task, is_active)) {
+ 		PROC_CROSSED_HIGH_WATERMARK__SEND_EXC_RESOURCE_AND_SUSPEND((int) enforced_limit_mb, exception_options);

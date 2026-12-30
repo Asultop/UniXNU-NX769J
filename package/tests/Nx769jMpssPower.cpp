@@ -6,13 +6,21 @@
 using namespace nx_mpss;
 using A = nx769j_power::AdspBandwidth;
 using B = nx769j_power::AdspBcm;
+using Load = nx769j_power::AdspLoadState;
 alignas(4096) static uint32_t page[1024];
 static NX_MPSS_RECORD box{NX_MPSS_TAG, 19, NX_MPSS_HEAP_FIRST, NX_MPSS_REGIONS, 1};
 static bool granted, cold, hlos, refuse, stalled;
 static unsigned issued, releaseCount, sends, unknown, high;
-static uint32_t payload[17];
+alignas(4096) static uint32_t payload[1024],sender[1024];
+static unsigned badReceipt,closed;
+static bool failRelease;
+static void (*nested)();
 static bool owns(void *, uint64_t gen) { return granted && gen == 19; }
-static bool release(void *, uint64_t gen) { ++releaseCount; return owns(nullptr, gen); }
+static bool release(void *, uint64_t gen) {
+    assert(!closed);
+    ++releaseCount;
+    return !failRelease && owns(nullptr, gen);
+}
 static bool initial(void *, uint64_t) { return hlos; }
 static bool idle(void *, uint64_t) { return cold; }
 
@@ -41,7 +49,8 @@ struct Io {
         if (count == 7) assert(w[0].address == 0x50000 && w[6].address == 0x50068);
         return TcsResult::Done;
     }
-    void close() { assert(granted); }
+    void close() { assert(granted && releaseCount==1 && !failRelease); ++closed; }
+    Load::Endpoint mailbox() {return granted ? Load::Endpoint{this,payload,sender,19} : Load::Endpoint{};}
     bool open() { return payload[0] == 0; }
     uint32_t read(unsigned off) {
         const uint32_t desc[] = {0x4d41494c, 1, 0, 65535, 65535, 65535, 65535,
@@ -52,16 +61,28 @@ struct Io {
         return payload[(off - 296) / 4];
     }
     void writeBox(unsigned off, uint32_t value) { payload[(off - 296) / 4] = value; }
-    void messageKick() {
+    Load::Receipt messageKick(Load::Receipt request) {
         const char on[64] = "{class: image, res: load_state, name: modem, val: on}";
         const char off[64] = "{class: image, res: load_state, name: modem, val: off}";
         assert(payload[0] == 64 && !memcmp(payload + 1, sends ? off : on, 64));
+        assert(request.generation==19 &&
+               request.action==(sends ? Load::Action::ModemOff : Load::Action::ModemOn));
+        if (nested) nested();
         ++sends;
+        if (sends==badReceipt) {
+            payload[0]=0;
+            return {19,Load::Action::AdspOn};
+        }
+        return request;
     }
     bool wait(unsigned) { if (!stalled) payload[0] = 0; return !stalled; }
 };
 using Device = Power<Io, Memory>;
+static Device *active;
 static PowerGrant reset() {
+    closed=badReceipt=0;
+    nested=nullptr;
+    failRelease=false;
     granted = cold = hlos = true;
     refuse = stalled = false;
     issued = sends = releaseCount = unknown = high = 0;
@@ -78,6 +99,21 @@ static PowerGrant reset() {
     return g;
 }
 int main() {
+    for (unsigned mode=0;mode<4;++mode) {
+        Device d;
+        auto g=reset();
+        active=&d;
+        nested=[] { assert(!active->finish() && !active->request(Request::Power)); };
+        if (mode<3) badReceipt=mode;
+        else failRelease=true;
+        assert(d.attach(g,box) && d.request(Request::Reserve));
+        const bool running=d.request(Request::Power);
+        assert(running==(mode!=1));
+        if (running) assert(d.request(Request::Stop));
+        assert(d.finish()==(mode==0) && !d.finish());
+        assert(closed==(mode==0) && releaseCount==(mode==0 || mode==3));
+        assert(sends==(mode==1 ? 1u:2u));
+    }
     for (unsigned n = 0; n < 3; ++n) {
         Device d;
         auto g = reset();

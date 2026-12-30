@@ -2,8 +2,12 @@
 /* Physical monitor for the single-CPU DEVELOPMENT boot. No EFI, scheduler,
  * PAC fixups or allocator. The only USB writer runs here until reset. */
 #include "Handoff.h"
+#define NX769J_OBSERVER_USB_STATUS 1
 #include "Nx769jEarlyConsole.h"
 #include "Nx769jSwipe.h"
+#ifdef NX769J_FAN_AUTO
+#include "Nx769jFanCutoff.h"
+#endif
 #ifdef NX769J_DUAL_CDC
 #include "Nx769jHotStream.h"
 #endif
@@ -106,6 +110,39 @@ static const char *checkpoint(unsigned i)
 }
 
 static uint32_t seen, tail;
+static uint32_t rx_processed;
+static unsigned kernel_watchdog;
+static void publish_usb(volatile struct nx_early_console *m,uint64_t now,int live,int32_t error)
+{
+    if (!nx_observer_usb_requested(m->pad)) return; // Old kernel: do not touch the extension.
+    struct nx_observer_usb_status value={0},*s=&value;
+    struct dwc3_snapshot snapshot={0};
+    if (live) dwc3_snapshot(dev,&snapshot);
+    s->magic=NX_OBSERVER_USB_MAGIC;
+    s->state=(live ? NX_OBSERVER_USB_LIVE:0) |
+        (snapshot.configured ? NX_OBSERVER_USB_CONFIGURED:0) |
+        (snapshot.dtr ? NX_OBSERVER_USB_DTR:0) | NX_OBSERVER_USB_EDL |
+        (kernel_watchdog ? NX_OBSERVER_USB_XNU_WD:0) |
+        (error || snapshot.failed ? NX_OBSERVER_USB_FAILED:0);
+    s->rx_generation=snapshot.rx_generation;
+    s->sample_ticks=now;
+    s->tx_completed=live ? dwc3_tx_completed(dev):0;
+    s->console_tail=tail;s->rx_processed=rx_processed;
+    s->error=error ? error:snapshot.failed;
+    s->kernel_heartbeat=m->heartbeat;s->peak_dC=m->peak_dC;s->thermal_flags=m->thermal_flags;
+    (void)nx_observer_usb_publish(&m->usb,s,barrier);
+}
+/* One CPU1 writer. Hold 512 bytes in the TX queue for control replies. */
+static void text_block(volatile struct nx_early_console *m, uint32_t count)
+{
+    uint8_t block[512];
+    if (count > sizeof(block)) count = sizeof(block);
+    if (!count || dwc3_queued(dev) > DWC3_TX_BYTES - sizeof(block) - 512) return;
+    for (unsigned i = 0; i < count; ++i) block[i] = m->text[(tail + i) & (NX_EARLY_BYTES - 1)];
+    barrier(NULL);
+    if (m->head - tail <= NX_EARLY_BYTES) tail += (unsigned)dwc3_queue(dev, block, count);
+}
+
 static void report(volatile struct nx_early_console *m)
 {
     /* The first host attachment may follow all of the checkpoints. Keep
@@ -136,25 +173,55 @@ static void report(volatile struct nx_early_console *m)
     barrier(NULL);
     uint32_t count = head - tail;
     if (count > NX_EARLY_BYTES) {
-        number("\r\nNX769J EARLY dropped=0x", count - NX_EARLY_BYTES);
-        emit("\r\n");
+        /* The sole queue writer must preserve this boundary. Withhold
+         * tail credit until the entire gap marker fits. A later poll
+         * includes any further overwrites in the same loss count. */
+        char gap[] = "\r\nNX769J EARLY dropped=0x0000000000000000\r\n";
+        const unsigned bytes = sizeof(gap) - 1;
+        if (dwc3_queued(dev) > DWC3_TX_BYTES - bytes) return;
+        nx_edl_hex(gap + bytes - 2 - 16, count - NX_EARLY_BYTES);
+        if (dwc3_queue(dev, gap, bytes) != bytes) return;
         tail = head - NX_EARLY_BYTES;
         count = NX_EARLY_BYTES;
     }
-    uint8_t block[512];
-    if (count > sizeof(block)) count = sizeof(block);
-    if (!count || dwc3_queued(dev) > DWC3_TX_BYTES - sizeof(block) - 512) return;
-    for (unsigned i = 0; i < count; ++i) block[i] = m->text[(tail + i) & (NX_EARLY_BYTES - 1)];
+    text_block(m, count);
+}
+
+/* A matching quiesce acknowledgement can arrive in the same poll as
+ * the last GPU and UFS lines. Pending reset stops ordinary reporting.
+ * Copy only a small stable snapshot if it fits now. Never wait for USB,
+ * consume the reply reserve, or chase another producer during shutdown. */
+static void orderly_tail(volatile struct nx_early_console *m)
+{
+    const uint32_t end = m->head;
     barrier(NULL);
-    if (m->head - tail <= NX_EARLY_BYTES) tail += (unsigned)dwc3_queue(dev, block, count);
+    const uint32_t bytes = end - tail;
+    if (!bytes || bytes > 4096) return;
+    const unsigned room = (bytes + 511u) & ~511u;
+    if (dwc3_queued(dev) > DWC3_TX_BYTES - room - 512) return;
+    for (unsigned i = 0; i < room && tail != end; i += 512) {
+        const uint32_t before = tail;
+        text_block(m, end - before);
+        if (tail == before) break;
+    }
 }
 
 /* Single poll owner. No exclusive stores to device memory with SCTLR.M=0. */
 static uint64_t deadline, offered;
 static struct nx_wd_line feed;
 static struct nx_edl_input edl;
-static unsigned pending, kernel_watchdog;
+static unsigned pending;
+static uint64_t orderly_token;
 static struct nx_swipe_line swipe;
+#ifdef NX769J_FAN_AUTO
+static void fan_before_reset(volatile struct nx_early_console *m)
+{
+    if (!kernel_watchdog || !nx_observer_usb_requested(m->pad) || !nx_fan_armed(m->pad)) return;
+    // SM8650 TLMM 0x0f100000 + GPIO173 * 0x1000. Never touch another pin.
+    int state = nx_fan_cutoff((volatile uint32_t *)(uintptr_t)0x0f1ad000);
+    if (state > 0) emit("\r\nNX769J FAN observer cutoff=1\r\n");
+}
+#endif
 static void publish_swipe(volatile struct nx_early_console *m, uint64_t word)
 {
     /* Never write beyond the original console prefix on a legacy kernel.
@@ -169,7 +236,7 @@ static void input(volatile struct nx_early_console *m, uint8_t byte)
 {
     uint64_t now = counter_ticks();
     if (edl.challenge && now - offered >= 15 * counter_hz) edl.challenge = 0;
-    if (!edl.challenge) {
+    if (!edl.challenge && !orderly_token) {
         uint64_t word = nx_swipe_byte(&swipe, byte, now);
         if (word) publish_swipe(m, word);
     }
@@ -180,6 +247,7 @@ static void input(volatile struct nx_early_console *m, uint8_t byte)
         dwc3_queue(dev, feed.token, NX_WD_TOKEN);
         emit("\r\n");
     }
+    const uint64_t challenge = edl.challenge;
     switch (nx_edl_byte(&edl, byte)) {
     case NX_EDL_PREPARE:
         publish_swipe(m, nx_swipe_word(0, NX_SWIPE_CANCEL, now));
@@ -191,15 +259,53 @@ static void input(volatile struct nx_early_console *m, uint8_t byte)
         emit("\r\nNX769J EDL REQUESTED\r\n");
         pending = 1;
         break;
+    case NX_EDL_ORDERLY:
+        // A new observer must never write the extension of a legacy
+        // mailbox. The XNU worker advertises it after HFSX admission.
+        if (!kernel_watchdog || now >= deadline || orderly_token ||
+            m->reached[30] || m->reached[31] || m->swipe_ready != NX_SWIPE_MAGIC ||
+            m->stop_ready != NX_STOP_MAGIC || !challenge) {
+            emit("\r\nNX769J EDL ERROR ORDERLY UNAVAILABLE\r\n");
+            break;
+        }
+        orderly_token = challenge;
+        barrier(NULL);
+        m->stop_command = challenge;
+        barrier(NULL);
+        number("\r\nNX769J EDL STOPPING ", challenge);
+        emit("\r\n");
+        break;
     default: break;
     }
+}
+
+// Keep polling, reporting and enforcing the original watchdog while BSD
+// shuts down. GO stays available even if the shutdown worker cannot finish.
+static void orderly_poll(volatile struct nx_early_console *m)
+{
+    if (pending || !orderly_token || m->stop_ack != orderly_token ||
+        dwc3_queued(dev) > DWC3_TX_BYTES - 512) return;
+    barrier(NULL);
+    uint32_t status = m->stop_status;
+    if (status & NX_STOP_FAILED) {
+        emit("\r\nNX769J EDL ERROR ORDERLY REFUSED\r\n");
+        orderly_token = 0;
+        return;
+    }
+    if (!(status & NX_STOP_QUIESCED)) return;
+    orderly_tail(m);
+    number("\r\nNX769J EDL QUIESCED ", orderly_token);
+    number(" ", status);
+    emit("\r\nNX769J EDL REQUESTED\r\n");
+    pending = 1;
+    orderly_token = 0;
 }
 
 #ifdef NX769J_DUAL_CDC
 static void hot_poll(volatile struct nx_early_console *m, uint64_t now)
 {
     static struct nx_hot_stream stream;
-    int ready = kernel_watchdog && m->hot_version == NX_HOT_MAGIC && !pending &&
+    int ready = kernel_watchdog && m->hot_version == NX_HOT_MAGIC && !pending && !orderly_token &&
         !edl.challenge && now < deadline && !m->reached[30] && !m->reached[31];
     uint64_t command = hot_step(&stream, dev, now, counter_hz, ready, ready ? m->hot_ack : 0);
     if (command) {
@@ -240,9 +346,14 @@ void observer(struct nx_diag_handoff *h)
         barrier(NULL);
     }
     unsigned generation = 0, connected = 0;
-    uint64_t overflow = 0, retry = 0, next_wd = 0;
+    uint64_t overflow = 0, retry = 0, next_wd = 0, next_usb = 0;
+    int32_t usb_error=live ? 0:(int32_t)nx769j_cdc_stage;
     for (;;) {
         uint64_t now = counter_ticks();
+        if (now>=next_usb) {
+            publish_usb(m,now,live,usb_error);
+            next_usb=now+counter_hz/20;
+        }
         const uint32_t sample = m->heartbeat;
         const unsigned fault = !!m->reached[30] | (!!m->reached[31] << 1);
         if (kernel_watchdog)
@@ -264,6 +375,9 @@ void observer(struct nx_diag_handoff *h)
                 while (dwc3_ready(dev) && dwc3_queued(dev) && counter_ticks() < stop)
                     if (dwc3_poll(dev, 32) < 0) break;
             }
+#ifdef NX769J_FAN_AUTO
+            fan_before_reset(m);
+#endif
             const char *failure = nx_edl_reset(edl_smc_quiet);
             if (live) { emit("\r\nNX769J WD EDL ERROR "); emit(failure); emit("\r\n"); }
         }
@@ -272,6 +386,7 @@ void observer(struct nx_diag_handoff *h)
             reset_session(m, connected);
             connected = 0;
             live = dwc3_restart(dev) == 0;
+            usb_error=live ? 0:-1;
             delay_us(NULL, 1000);
             continue;
         }
@@ -301,9 +416,13 @@ void observer(struct nx_diag_handoff *h)
                 }
                 uint8_t bytes[64];
                 size_t count = dwc3_read(dev, bytes, sizeof(bytes));
-                for (size_t i = 0; i < count && !pending; ++i) input(m, bytes[i]);
+                for (size_t i = 0; i < count && !pending; ++i) { ++rx_processed;input(m, bytes[i]); }
                 report(m);
+                orderly_poll(m);
             } else if (pending && !dwc3_queued(dev)) {
+#ifdef NX769J_FAN_AUTO
+                fan_before_reset(m);
+#endif
                 const char *failure = nx_edl_reset(edl_smc);
                 emit("\r\nNX769J EDL ERROR "); emit(failure); emit("\r\n");
                 pending = 0;

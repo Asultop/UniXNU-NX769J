@@ -5,11 +5,25 @@
 #include <IOKit/IODeviceMemory.h>
 #include "Nx769jCpTiming.h"
 #include "Nx769jPixelProof.h"
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+#include <mach/mach_time.h>
+#include "Nx769jProducerStamp.h"
+#include "Nx769jFrameCost.h"
+#endif
 #define native_gop_handoff_call nx769j_gop_dispatch
 #define native_gop_handoff_memory nx769j_unused_boot_memory
 #include <NativeGOPPresenter.cpp>
 #undef native_gop_handoff_call
 #undef native_gop_handoff_memory
+#ifdef NX769J_GOP_CLIENT_CLOSE
+#include "../gpu/Nx769jGopClient.h"
+static nx769j_handoff::Owner nxGopOwner{};
+static uint64_t nxRetiredSequence;
+static uint32_t nxRetiredTicket;
+#endif
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && !defined(NX769J_GOP_ACCEPT_HOOK)
+#error "Resident scanout requires the staged NativeGOPPresenter completion hook"
+#endif
 
 extern "C" void proc_selfname(char *,int);
 extern "C" unsigned nx769j_dpu_pipe_mask(void);
@@ -18,7 +32,9 @@ extern "C" unsigned nx769j_dpu_pipe_mask(void);
 extern "C" volatile uint64_t native_adreno_cache_stats[5];
 extern "C" volatile uint64_t native_adreno_maint_phase[8][2];
 extern "C" volatile uint32_t native_adreno_submit_ibs[4];
+#ifndef NX769J_GOP_MAINLINE
 extern "C" volatile uint64_t nx769j_gpu_access_stats[10];
+#endif
 namespace {
 constexpr unsigned frameBytes=4464u*2480u;
 constexpr unsigned allocation=(frameBytes+4095u)&~4095u;
@@ -57,6 +73,13 @@ IOReturn leaseSlot(task_t task,uint64_t seq,void *out) {
     const unsigned key=__atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE);
     if(!key || key>3 || __atomic_load_n(&directOff,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     if(__atomic_exchange_n(&slotBusy,1u,__ATOMIC_ACQ_REL))return kIOReturnBusy;
+    // A completion can close the writer between the fast check and entry.
+    // Never create a user mapping for a slot already handed to the display.
+    if(__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE)!=seq ||
+       __atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE)!=key) {
+        __atomic_store_n(&slotBusy,0u,__ATOMIC_RELEASE);
+        return kIOReturnNotReady;
+    }
     const unsigned slot=key-1;
     const uint64_t pa=slotBase+slot*slotStep;
     IOReturn rc=kIOReturnNotReady;
@@ -87,6 +110,9 @@ IOReturn leaseSlot(task_t task,uint64_t seq,void *out) {
 }
 
 void beginCounters(uint64_t sequence) {
+#ifdef NX769J_GOP_CLIENT_CLOSE
+    __atomic_store_n(&nxRetiredSequence,0ull,__ATOMIC_RELEASE);
+#endif
     __atomic_store_n(&gcBegin,mach_absolute_time(),__ATOMIC_RELAXED);
     __atomic_store_n(&gcCache,__atomic_load_n(&native_adreno_cache_stats[0],__ATOMIC_RELAXED),__ATOMIC_RELAXED);
     __atomic_store_n(&gcSubmit,__atomic_load_n(&native_adreno_maint_phase[3][1],__ATOMIC_RELAXED),__ATOMIC_RELAXED);
@@ -95,6 +121,9 @@ void beginCounters(uint64_t sequence) {
     __atomic_store_n(&gcSequence,sequence,__ATOMIC_RELEASE);
 }
 IOReturn endCounters(GpuStamp sample) {
+#ifdef NX769J_GOP_CLIENT_CLOSE
+    const uint32_t ticket=sample.valid==5 ? sample.gpuUs : 0;
+#endif
     // Format 5 carries the last retired conversion fence. The elapsed
     // time must come from the kernel, never from a host wall clock.
     if(sample.valid==5) {
@@ -106,6 +135,14 @@ IOReturn endCounters(GpuStamp sample) {
     uint64_t expected=sample.sequence;
     if(!__atomic_compare_exchange_n(&gcSequence,&expected,0,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
         return kIOReturnBadArgument;
+#ifdef NX769J_GOP_CLIENT_CLOSE
+    // Only format 5 resolved against the kernel's retired CP records.
+    // A duration, a failed query or a diagnostic alone grants no release.
+    if(ticket && sample.valid==1) {
+        __atomic_store_n(&nxRetiredTicket,ticket,__ATOMIC_RELAXED);
+        __atomic_store_n(&nxRetiredSequence,sample.sequence,__ATOMIC_RELEASE);
+    }
+#endif
     const uint64_t ticks=mach_absolute_time()-__atomic_load_n(&gcBegin,__ATOMIC_RELAXED);
     const uint64_t maintenance=__atomic_load_n(&native_adreno_cache_stats[0],__ATOMIC_RELAXED)-
         __atomic_load_n(&gcCache,__ATOMIC_RELAXED);
@@ -127,9 +164,11 @@ IOReturn endCounters(GpuStamp sample) {
     if(n<=3 || !(n%16)) {
         auto get=[](uint64_t &value){return (unsigned long long)__atomic_load_n(&value,__ATOMIC_RELAXED);};
         auto count=[](unsigned i){return __atomic_load_n(&gcStampStatus[i],__ATOMIC_RELAXED);};
+#ifndef NX769J_GOP_MAINLINE
         auto a=[](unsigned i){return (unsigned long long)__atomic_load_n(&nx769j_gpu_access_stats[i],__ATOMIC_RELAXED);};
         IOLog("NX769J ACCESS n=%u scoped=%llu/%llu imports_kib=%llu/%llu owned_kib=%llu/%llu walked=%llu/%llu full=%llu/%llu\n",
               n,a(0),a(1),a(2),a(3),a(4),a(5),a(6),a(7),a(8),a(9));
+#endif
         IOLog("NX769J GC perf n=%u wall_us=%llu gpu_us=%llu stamps=%u/%u/%u/%u/%u cache_us=%llu submit_kib=%llu acquire_kib=%llu jobs=%llu\n",
               n,get(gcWallUs),get(gcGpuUs),count(0),count(1),count(2),count(3),count(4),
               get(gcCacheUs),get(gcSubmitKiB),get(gcAcquireKiB),get(gcCalls));
@@ -138,13 +177,67 @@ IOReturn endCounters(GpuStamp sample) {
 }
 }
 
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+static nx769j_cost::Gate frameCosts;
+extern "C" uint64_t nx769j_frame_cost_sequence(void) {
+    return frameCosts.latest();
+}
+#endif
+
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+#include "Nx769jTb710Companion.inc"
+#endif
+
 extern "C" void nx769j_cp_record(uint32_t pid,uint32_t fence,uint32_t latest,uint32_t status,
                                    uint64_t begin,uint64_t end) {
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+    const uint64_t seq=__atomic_load_n(&nx_tb::writing,__ATOMIC_ACQUIRE);
+    if (seq) nx_tb::retired.put(seq,pid,fence,latest,status,begin,end);
+#endif
     gcCp.put(__atomic_load_n(&gcSequence,__ATOMIC_ACQUIRE),pid,fence,latest,status,begin,end);
 }
 
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+// Only NativeAdrenoSubmit's registered presenter, non-owned job branch
+// calls this. The general CP callback above also sees the conversion job.
+static nx769j_producer::Stamp producerStamp;
+// The WAIT_SWAP owner is terminal for this boot. Keep the task pin and
+// conversion evidence intact for a late completion or closed-offer drain.
+extern "C" bool nx769j_producer_closed(void) {
+#ifdef NX769J_GOP_CLIENT_CLOSE
+    return nxGopOwner.closed();
+#else
+    return false;
+#endif
+}
+
+extern "C" void nx769j_producer_record(uint32_t fence, uint32_t latest, uint32_t status,
+                                       uint64_t begin, uint64_t end) {
+    if (nx769j_producer_closed()) return;
+    producerStamp.record(mach_absolute_time(), fence, latest, status, begin, end);
+}
+
+extern "C" bool nx769j_producer_snapshot(uint64_t *observed, uint64_t *jobs, uint64_t *ticks) {
+    // Only GPU retirement writes the stamp. A close concurrent with a
+    // writer invalidates the view without adding a second writer.
+    if (nx769j_producer_closed() || !producerStamp.snapshot(observed, jobs, ticks)) return false;
+    if (!nx769j_producer_closed()) return true;
+    *observed = *jobs = *ticks = 0;
+    return false;
+}
+#endif
+
 extern "C" int32_t nx769j_presenter_pid(void) {
     return __atomic_load_n(&presenterPid,__ATOMIC_ACQUIRE);
+}
+
+// A recycled PID cannot acquire the compositor path. Registration holds
+// a task reference for the boot and publishes the PID after the task.
+extern "C" bool nx769j_is_current_presenter(void) {
+    const int32_t pid=nx769j_presenter_pid();
+    if(pid<=0 || proc_selfpid()!=pid)return false;
+    const auto task=__atomic_load_n(&compositor,__ATOMIC_ACQUIRE);
+    return task && current_task()==task;
 }
 
 extern "C" void nx769j_display_client_opened(void) {
@@ -169,12 +262,38 @@ extern "C" bool nx769j_gc_reserve(unsigned slot);
 extern "C" int nx769j_gc_release_slot(void);
 
 extern "C" bool nx769j_gc_pa_active(uint64_t pa) {
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+    if (nx769j_tb710_slot(pa)>=0) return nx769j_tb710_pages(pa)!=nullptr;
+#endif
+    // A preempted check must not combine an old reservation with the
+    // nonzero sequence of a later staging-only swap.
+    const uint64_t sequence=__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE);
     const unsigned key=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE);
-    return key && key<=3 && pa==slotBase+(key-1)*slotStep &&
-           __atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE)==key &&
-           __atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE)!=0;
+    const unsigned reserved=__atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE);
+    const bool active=key && key<=3 && pa==slotBase+(key-1)*slotStep &&
+                      reserved==key && sequence!=0 &&
+                      sequence==__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE);
+#ifdef NX769J_RESIDENT_IO
+    if (!active) {
+        static unsigned reports;
+        if (__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<8)
+            IOLog("NX769J lease inactive asked=%u reserved=%u sequence=%llu\n",
+                  key,reserved,(unsigned long long)sequence);
+    }
+#endif
+    return active;
 }
 extern "C" bool nx769j_gc_lease_pa(void *task,uint64_t address,uint64_t bytes,uint64_t *pa) {
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+    if (bytes==nx769j_tb710_dpu::kTotalBytes && pa && address && task==current_task() &&
+        nx769j_is_current_presenter()) {
+        const unsigned slot=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE)-1u;
+        const uint64_t seq=__atomic_load_n(&nx_tb::writing,__ATOMIC_ACQUIRE);
+        if (!nx_tb::active(slot,seq) || address!=nx_tb::memory[slot].user) return false;
+        *pa=nx_tb::slots[slot].compFirstPa;
+        return true;
+    }
+#endif
     if(!task || task!=current_task() || task!=__atomic_load_n(&compositor,__ATOMIC_ACQUIRE) ||
        !pa || bytes!=allocation || !address)return false;
     const unsigned key=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE);
@@ -195,6 +314,9 @@ extern "C" void nx769j_check_pixels(unsigned slot,const volatile uint32_t *pixel
     if(!latched)__atomic_store_n(&postedDigest[slot],word,__ATOMIC_RELEASE);
 }
 extern "C" bool nx769j_gc_reserve(unsigned slot) {
+#ifdef NX769J_GOP_CLIENT_CLOSE
+    if (nxGopOwner.closed()) return false;
+#endif
     if(slot>=3 || __atomic_load_n(&directOff,__ATOMIC_ACQUIRE))return false;
     unsigned idle=0;
     if(!__atomic_compare_exchange_n(&reservedSlot,&idle,slot+1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return false;
@@ -215,6 +337,9 @@ extern "C" void nx769j_gc_disable(void) {
 // The sampler never takes a driver lock or observes object addresses.
 // Counters can advance independently while this snapshot is taken.
 extern "C" void nx769j_gc_status(void) {
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+    nx_tb::report();
+#endif
     auto read=[](unsigned &v){return __atomic_load_n(&v,__ATOMIC_ACQUIRE);};
     auto sequence=[](uint64_t &v){return (unsigned long long)__atomic_load_n(&v,__ATOMIC_ACQUIRE);};
     IOLog("NX769J LEASE issue=%llu timing=%llu reply=%u reserved=%u asked=%u done=%u fail=%u off=%u\n",
@@ -222,10 +347,57 @@ extern "C" void nx769j_gc_status(void) {
           read(askedSlot),read(completedSlot),read(failed),read(directOff));
 }
 extern "C" IOBufferMemoryDescriptor *nx769j_gc_target(void) {
+#ifdef NX769J_GOP_CLIENT_CLOSE
+    if (nxGopOwner.closed()) return nullptr;
+#endif
     if(__atomic_load_n(&failed,__ATOMIC_ACQUIRE) || !__atomic_load_n(&ready,__ATOMIC_ACQUIRE))
         return nullptr;
     return target;
 }
+
+#ifdef NX769J_GOP_ACCEPT_HOOK
+// Called only after the presenter has accepted this exact offered sequence.
+// The presenter gate is held. Do not take another lock or log from here.
+static bool nx769j_accept_handoff(uint64_t sequence, int &status) {
+    uint32_t value=uint32_t(status);
+    // The worker requests a lease synchronously before completing a swap.
+    // Do not wait under the presenter gate if a concurrent mapper is still
+    // preparing this slot. Leave the offer and the mapper untouched.
+    const unsigned reserved=__atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE);
+    unsigned idle=0;
+    if(reserved && !__atomic_compare_exchange_n(&slotBusy,&idle,1u,false,
+                                                __ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return false;
+    const unsigned key=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE);
+    const bool issued=sequence && sequence==__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE);
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+    const bool ub=value>=nx_tb::kTag && value<nx_tb::kTag+3;
+    if (!nx_tb::accept(sequence,key,ub)) {
+        if(reserved)__atomic_store_n(&slotBusy,0u,__ATOMIC_RELEASE);
+        return false;
+    }
+    if (ub) value=0x4e580100u+value-nx_tb::kTag;
+#endif
+    const bool tagged=value>=0x4e580100u && value<=0x4e580102u;
+    const bool valid=(!key || (issued && key==reserved && key<=3)) &&
+                     (!tagged || key==value-0x4e580100u+1);
+    // Close the writer before publishing the result. The display still
+    // owns the reservation until it has confirmed a safe scanout source.
+    if(valid && issued) {
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+        if (!ub) __atomic_store_n(&nx_tb::accepted,0ull,__ATOMIC_RELEASE);
+#endif
+        __atomic_store_n(&issuedSequence,0ull,__ATOMIC_RELEASE);
+        if(tagged) {
+            __atomic_store_n(&completedSlot,key,__ATOMIC_RELEASE);
+            status=0;
+        } else if(key) {
+            __atomic_store_n(&directOff,1u,__ATOMIC_RELEASE);
+        }
+    }
+    if(reserved)__atomic_store_n(&slotBusy,0u,__ATOMIC_RELEASE);
+    return valid;
+}
+#endif
 
 extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,
                                             void *out,size_t outSize) {
@@ -233,6 +405,25 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
         return kIOReturnNotReady;
     if(nx769j_dpu_pipe_mask()!=3u || __atomic_load_n(&failed,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     if(op==NGP_METHOD_PRESENT) {
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+        if(inSize==sizeof(nx769j_cost::Report)) {
+            if(!in || outSize)return kIOReturnBadArgument;
+            if(!__atomic_load_n(&ready,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+            uint64_t ns=0;
+            absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+            const uint64_t us=ns/1000;
+            nx769j_cost::Report cost{};
+            memcpy(&cost,in,sizeof(cost));
+            const auto admitted=frameCosts.accept(cost,issuedSequence,gcTimedSequence,us);
+            if(admitted==nx769j_cost::Result::Invalid)return kIOReturnBadArgument;
+            if(admitted!=nx769j_cost::Result::Accepted)return kIOReturnBusy;
+            const auto &v=cost.metrics;
+            IOLog("NX769J COST seq=%llu us=%llu q=%u cold=%u compile=%u lock=%u drain=%u scheduled=%u shadow=%u writer=%u timeout=%u\n",
+                  (unsigned long long)cost.sequence,(unsigned long long)us,
+                  v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);
+            return kIOReturnSuccess;
+        }
+#endif
         // Process-wide emitter counters are diagnostic only. A report cannot
         // complete a swap, change its proof or extend a buffer lifetime.
         struct Passes { uint64_t seq; uint32_t counts[6]; };
@@ -316,9 +507,26 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
         if(!nx769j_gc_target())return kIOReturnNotReady;
     }
     NGPComplete q={};
+#ifdef NX769J_GOP_ACCEPT_HOOK
+    unsigned fallbackKey=0;
+    bool tagged=false;
+#endif
     if(op==NGP_METHOD_COMPLETE_SWAP && in && inSize==sizeof(NGPComplete)) {
         memcpy(&q,in,sizeof(q));
         const unsigned key=__atomic_load_n(&askedSlot,__ATOMIC_ACQUIRE);
+#ifdef NX769J_GOP_ACCEPT_HOOK
+        if(outSize)return kIOReturnBadArgument;
+        tagged=q.status>=0x4e580100u && q.status<=0x4e580102u;
+#if defined(NX769J_TB_UBWC) && NX769J_TB_UBWC
+        tagged=tagged || (q.status>=nx_tb::kTag && q.status<nx_tb::kTag+3);
+#endif
+        if(tagged && !q.sequence)return kIOReturnBadArgument;
+        if(!tagged && key && q.sequence && q.sequence==__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE))
+            fallbackKey=key;
+        // Forward the unmodified tag. The caller's copy is for counters only.
+        in=&q;
+        if(!tagged && q.status)IOLog("NX769J GC failure stage=%u sequence=%llu\n",q.status,(unsigned long long)q.sequence);
+#else
         if(q.status>=0x4e580100u && q.status<=0x4e580102u) {
             if(!q.sequence || q.sequence!=__atomic_load_n(&issuedSequence,__ATOMIC_ACQUIRE) ||
                key!=q.status-0x4e580100u+1 || key!=__atomic_load_n(&reservedSlot,__ATOMIC_ACQUIRE))
@@ -331,15 +539,28 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
             IOLog("NX769J DIRECT fallback slot=%u status=%u\n",key-1,q.status);
         }
         if(q.status)IOLog("NX769J GC failure stage=%u sequence=%llu\n",q.status,(unsigned long long)q.sequence);
+#endif
         if(!q.sequence && q.status) {nx769j_gc_disable();return kIOReturnSuccess;}
     }
     IOReturn result=nx769j_gop_dispatch(op,task,in,inSize,out,outSize);
+#ifdef NX769J_GOP_ACCEPT_HOOK
+    if(!result && op==NGP_METHOD_COMPLETE_SWAP) {
+        if(tagged)q.status=0;
+        if(fallbackKey)IOLog("NX769J DIRECT fallback slot=%u status=%u\n",fallbackKey-1,q.status);
+    }
+#endif
     if(op==NGP_METHOD_WAIT_SWAP && !result && out && outSize==sizeof(NGPSwap)) {
         NGPSwap swap={};
         memcpy(&swap,out,sizeof(swap));
         __atomic_store_n(&issuedSequence,swap.sequence,__ATOMIC_RELEASE);
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+        frameCosts.issue(swap.sequence);
+#endif
         beginCounters(swap.sequence);
     }
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+    if(op==NGP_METHOD_COMPLETE_SWAP && !result)frameCosts.close(q.sequence);
+#endif
     if(op==NGP_METHOD_MODE)IOLog("NX769J GC mode status=0x%x\n",result);
     if(op==NGP_METHOD_COMPLETE_SWAP && !result && !q.status) {
         unsigned n=__atomic_add_fetch(&completed,1u,__ATOMIC_RELAXED);

@@ -1,0 +1,283 @@
+Mount a preseeded, journaled HFSX Data volume only on explicit resident boots.
+
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -104,6 +104,12 @@
+ #endif /* MOCKFS */
+ 
+ #if defined(NX769J_RESIDENT_IO)
++extern const struct vfsops hfs_vfsops;
++extern const struct vnodeopv_desc hfs_vnodeop_opv_desc;
++extern const struct vnodeopv_desc hfs_specop_opv_desc;
++#if FIFO && SOCKETS
++extern const struct vnodeopv_desc hfs_fifoop_opv_desc;
++#endif
+ extern struct vfsops ramfs_vfsops;
+ extern const struct vnodeopv_desc ramfs_vnodeop_opv_desc;
+ extern struct vfsops apfs_vfsops;
+@@ -202,6 +208,15 @@
+ #endif /* BINDFS */
+ 
+ #if defined(NX769J_RESIDENT_IO)
++	{
++		.vfc_vfsops = &hfs_vfsops,
++		.vfc_name = "hfs",
++		.vfc_typenum = 0x68667370,
++		.vfc_flags = MNT_LOCAL,
++		.vfc_vfsflags = VFC_VFSLOCALARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR |
++		    VFC_VFSREADDIR_EXTENDED | VFC_VFSVNOP_PAGEINV2 | VFC_VFSVNOP_PAGEOUTV2 |
++		    VFC_VFSVNOP_SECLUDE_RENAME,
++	},
+ 	{
+ 		.vfc_vfsops = &ramfs_vfsops,
+ 		.vfc_name = "ramfs",
+@@ -330,6 +345,11 @@
+ #if defined(NX769J_RESIDENT_IO)
+ 	&apfs_vnodeop_opv_desc,
+ 	&ramfs_vnodeop_opv_desc,
++	&hfs_vnodeop_opv_desc,
++	&hfs_specop_opv_desc,
++#if FIFO && SOCKETS
++	&hfs_fifoop_opv_desc,
++#endif
+ #endif
+ #if FIFO && SOCKETS
+ 	&fifo_vnodeop_opv_desc,
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3921,7 +3921,7 @@
+ 		return;
+ 	}
+ 	__atomic_store_n(&nx769j_ram_mount_id, id, __ATOMIC_RELEASE);
+-	printf("NX769J OwnerData class D (unencrypted APFS)\n");
++	printf("NX769J OwnerData class D fs=%s\n", vfs_statfs(mp)->f_fstypename);
+ }
+ 
+ static bool
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8618,10 +8618,11 @@
+ 	return equal;
+ }
+ static int
+-native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode,
++    vfs_context_t ctx, bool create_only)
+ {
+ 	vnode_t vp = NULLVP;
+-	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	int error = create_only ? ENOENT : vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+ 	if (!error) {
+ 		int equal = native_gpu_addon_equal(vp, data, size, mode, ctx);
+ 		vnode_close(vp, FREAD, ctx);
+@@ -8630,7 +8631,8 @@
+ 			return -1;
+ 		}
+ 	}
+-	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++	int flags = create_only ? O_EXCL | O_NOFOLLOW_ANY : O_TRUNC | O_NOFOLLOW;
++	error = vnode_open(path, O_CREAT | FWRITE | flags, mode, 0, &vp, ctx);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -8752,9 +8754,9 @@
+ 		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
+ 		int error = data ? native_gpu_addon_inflate(addon + at, packed, data, size) : ENOMEM;
+ 		if (!error) {
+-			error = native_gpu_addon_write(path, data, size, mode, ctx);
++			error = native_gpu_addon_write(path, data, size, mode, ctx, false);
+ 			if (error == ENOENT && !(error = native_gpu_addon_parents(p, scratch, path))) {
+-				error = native_gpu_addon_write(path, data, size, mode, ctx);
++				error = native_gpu_addon_write(path, data, size, mode, ctx, false);
+ 			}
+ 		}
+ 		if (data) {
+@@ -8924,11 +8926,11 @@
+ 			removed++;
+ 		}
+ 	}
+-	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx, false);
+ 	native_ls_store_status = removed;
+ }
+ static void
+-native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
++native_gpu_addon_prepare(proc_t p, user_addr_t scratch, bool persistent)
+ {
+ 	uint32_t enabled = 0;
+ 	if (!PE_parse_boot_argn("sheng-gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
+@@ -8955,8 +8957,10 @@
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
+ 	native_cryptex_os_view(p, scratch);
+-	native_gestalt_cache_drop(p, scratch);
+-	native_ls_store_drop(p, scratch);
++	if (!persistent) {
++		native_gestalt_cache_drop(p, scratch);
++		native_ls_store_drop(p, scratch);
++	}
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+@@ -9842,7 +9846,9 @@
+ 	if (!error) error = nx769j_app_check("/Applications/Preferences.app/Info.plist", false, false);
+ 	if (!error) error = nx769j_app_check("/Applications/Weather.app/Info.plist", true, false);
+ 	if (error) printf("NX769J LS apps status=%d\n", error);
+-	nx769j_ls_prepare(p, scratch, data_root, ready && !error);
++	if (strcmp(vfs_statfs(data_mount)->f_fstypename, "hfs")) {
++		nx769j_ls_prepare(p, scratch, data_root, ready && !error);
++	}
+ }
+ #endif /* NX769J_D94_RUNTIME */
+ 
+@@ -10081,11 +10087,90 @@
+ #undef NX_SA_VIEW
+ #undef NX_SA_DIR
+ 
++#if defined(NX769J_RESIDENT_IO)
++extern dev_t nx769j_resident_device(unsigned);
++static const char nx769j_var_device[] = "/dev/nxvar";
++
++/* VFC_VFSLOCALARGS consumes the leading 64-bit device pathname pointer.
++ * hfs_mount then copies the remaining 40 bytes from user memory. */
++struct nx769j_hfs_args {
++	user64_addr_t fspec;
++	uint32_t uid, gid;
++	uint16_t mask, pad;
++	uint32_t encoding;
++	int32_t minuteswest, dsttime, flags, journal_buffer, journal_flags, journal_disable;
++};
++_Static_assert(sizeof(struct nx769j_hfs_args) == 48, "HFS mount ABI");
++
++static int
++nx769j_hfs_request(struct mount_args *request, user_addr_t scratch)
++{
++	mount_t root = vnode_mount(rootvnode);
++	dev_t expected = nx769j_resident_device(2);
++	vnode_t vp = vfs_devvp(root);
++	dev_t actual = vp ? vnode_specrdev(vp) : NODEV;
++	if (vp) vnode_put(vp);
++	if (!vfs_isrdonly(root) || strcmp(vfs_statfs(root)->f_fstypename, "apfs") ||
++	    actual == NODEV || actual != nx769j_resident_device(1) ||
++	    !native_verified_block_root_authorized(actual)) return EAUTH;
++	if (expected == NODEV || expected == actual) return ENXIO;
++
++	int error = vnode_lookup(nx769j_var_device, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, vfs_context_current());
++	if (error) return error;
++	bool valid = vnode_isblk(vp) && vnode_specrdev(vp) == expected;
++	vnode_put(vp);
++	if (!valid) return ENXIO;
++
++	struct nx769j_hfs_args args = {.fspec = scratch + 0x160, .mask = 0755};
++	request->flags = MNT_NOATIME;
++	request->data = scratch + 0x200;
++	if ((error = copyout("hfs", request->type, sizeof("hfs"))) ||
++	    (error = copyout(nx769j_var_device, args.fspec, sizeof(nx769j_var_device))) ||
++	    (error = copyout(&args, request->data, sizeof(args)))) return error;
++	strlcpy(native_owner_data_device_path, nx769j_var_device, sizeof(native_owner_data_device_path));
++	printf("NX769J HFSX request dev=%s id=%d root=%d ro=1\n", nx769j_var_device, expected, actual);
++	return 0;
++}
++
++static int
++nx769j_hfs_validate(mount_t mp)
++{
++	static const char stamp[] = "NX769J 24A446 R255\n"
++	    "616df8f8079277cdac6b1784a6e6d949afeb7838f1f1fb6f6146f57a25aae8fe\n";
++	vnode_t vp = vfs_devvp(mp);
++	dev_t actual = vp ? vnode_specrdev(vp) : NODEV;
++	if (vp) vnode_put(vp);
++	native_owner_data_device = actual;
++	uint64_t flags = vfs_flags(mp);
++	printf("NX769J HFSX mounted dev=%d flags=0x%llx journal=%d\n",
++	    actual, (unsigned long long)flags, !!(flags & MNT_JOURNALED));
++	if (actual == NODEV || actual != nx769j_resident_device(2) ||
++	    (flags & (MNT_RDONLY | MNT_JOURNALED | MNT_NOATIME)) != (MNT_JOURNALED | MNT_NOATIME))
++		return EINVAL;
++
++	vfs_context_t ctx = vfs_context_current();
++	int error = vnode_lookup("/private/var/.nx769j-hfs-seed", VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
++	if (error) return error;
++	char data[sizeof(stamp)];
++	int resid = 0;
++	if (vnode_mount(vp) != mp || !vnode_isreg(vp)) {
++		error = EAUTH;
++	} else {
++		error = vn_rdwr(UIO_READ, vp, data, sizeof(data), 0, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && (resid != 1 || memcmp(data, stamp, sizeof(stamp) - 1))) error = EAUTH;
++	}
++	vnode_put(vp);
++	return error;
++}
++#endif
++
+ extern void nx769j_ram_class_d_enable(mount_t);
+ 
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
++	uint32_t hfs = 0;
+ #if defined(NX769J_RESIDENT_IO)
+ 	/* Bind the sealed applications before the seed covers /private/var.
+ 	 * The same D94AP initialization follows both mount implementations. */
+@@ -10096,7 +10181,18 @@
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+ 	    .flags = 0, .data = USER_ADDR_NULL};
+ 	int32_t result = 0;
+-	int error = copyout("ramfs", request.type, sizeof("ramfs"));
++	int error;
++	PE_parse_boot_argn("nx-hfs", &hfs, sizeof(hfs));
++	if (hfs) {
++		native_owner_data_stage = 1;
++		if (hfs != 1 || !desktop || !nx769j_desktop_arg("nx-owner-disk", 1)) {
++			error = EINVAL;
++			goto done;
++		}
++		error = nx769j_hfs_request(&request, scratch);
++	} else {
++		error = copyout("ramfs", request.type, sizeof("ramfs"));
++	}
+ 	if (!error) error = copyout("/private/var", request.path, sizeof("/private/var"));
+ 	if (error) goto done;
+ #else
+@@ -10159,7 +10255,8 @@
+ #if defined(NX769J_RESIDENT_IO)
+ 	native_owner_data_readonly = vfs_isrdonly(data_mount);
+ 	if (!vnode_isvroot(data_root) || native_owner_data_readonly ||
+-	    strcmp(vfs_statfs(data_mount)->f_fstypename, "ramfs")) error = EINVAL;
++	    strcmp(vfs_statfs(data_mount)->f_fstypename, hfs ? "hfs" : "ramfs")) error = EINVAL;
++	if (!error && hfs) error = nx769j_hfs_validate(data_mount);
+ 	printf("NX769J resident Data mount=%d desktop=%d\n", error, desktop);
+ #else
+ 	vnode_t device_node = vfs_devvp(data_mount);
+@@ -10193,7 +10290,7 @@
+ 		nx769j_d94_runtime(p, scratch, data_root, data_mount);
+ #endif
+ 	}
+-	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error) native_gpu_addon_prepare(p, scratch, hfs != 0);
+ 	{
+ 		extern volatile int native_gpu_addon_stage, native_gpu_addon_status;
+ 		extern volatile int native_gpu_addon2_stage, native_gpu_addon2_status;
+@@ -10248,13 +10345,19 @@
+ 		    "/private/var/db/com.apple.xpc.launchd/disabled.plist");
+ 		if (!disabled_error) disabled_error=native_gpu_addon_write(
+ 		    "/private/var/db/com.apple.xpc.launchd/disabled.plist",
+-		    (const uint8_t *)disabled,sizeof(disabled)-1,0644,ctx);
++		    (const uint8_t *)disabled,sizeof(disabled)-1,0644,ctx,hfs != 0);
++		if (hfs && disabled_error == EEXIST) {
++			printf("NX769J HFSX preserving disabled.plist\n");
++			disabled_error = 0;
++		}
++		if (hfs && disabled_error) error = disabled_error;
+ 		printf("NX769J disabled.plist error=%d\n",disabled_error);
+ 	}
+ #if defined(NX769J_RESIDENT_IO)
+ 	if (!error && native_gpu_addon_failed) error = EIO;
+ #endif
+ done:
++	if (hfs) printf("NX769J HFSX Data path=/private/var stage=%d status=%d\n", native_owner_data_stage, error);
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+ 	return error;

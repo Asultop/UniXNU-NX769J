@@ -42,7 +42,9 @@ Verified on the Windows build host:
 Not verified yet:
 
 - The arm64e dylib build against the installed iOS 27 SDK.
-- `kern.exec_inject` availability and delivery in the NX769J 24A446 kernel.
+- Runtime delivery of the board-default `kern.exec_inject` mapping in the
+  NX769J 24A446 kernel. The patch and host checks establish that the persistent
+  Data path is wired; only a handset `Preferences` load can prove delivery.
 - Runtime selector signatures in the deployed iOS 27 `Preferences` cache.
 - Nonzero iPhone Storage values, persistent wallpaper pixels and a stable
   SpringBoard session on the handset.

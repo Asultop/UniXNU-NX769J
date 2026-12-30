@@ -1,0 +1,129 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3170,6 +3170,22 @@
+     NmV2ResourceInfo token;
+     BOOL isWrite;
+ };
++
++// Only direct writes to a single identified IOSurface qualify. A pointer
++// fallback cannot prove identity across mappings. The lease still covers
++// every read and write until the completion worker observes the real fence.
++static inline bool nx_single_direct_writer(const std::vector<NMV2DirectAccessRecord> &accesses) {
++    uint32_t surface = 0;
++    for (const auto &access : accesses) {
++        if (!access.isWrite) continue;
++        const auto &range = access.range;
++        if (!range.iosurfaceId || !range.byteExtent || !access.token.token_id ||
++            !access.token.token_generation || (surface && surface != range.iosurfaceId))
++            return false;
++        surface = range.iosurfaceId;
++    }
++    return surface != 0;
++}
+ 
+ struct NMV2InFlightDirectLease {
+     uint64_t leaseId;
+@@ -12356,6 +12372,7 @@
+     BOOL _hasSegmentsAtCommit;
+     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
+     BOOL _nxSurfaceWriter; // Frozen once with the commit-time access list.
++    BOOL _nxQueuedWriter; // Published under _queueCond before a worker can claim this item.
+     BOOL _nxConversionOnly;
+     BOOL _canCoalesceLeaderAtCommit;
+     BOOL _canCoalesceFollowerAtCommit;
+@@ -12958,6 +12975,14 @@
+     }
+ }
+ 
++static inline bool nx_capture_sync_disabled() {
++    static const bool sDisableCaptureSync = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return sDisableCaptureSync;
++}
++
+ // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
+ // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
+ // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
+@@ -12965,11 +12990,7 @@
+ // retirement + cache invalidation before signaling scheduled/returning.
+ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
+     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
+-    static const bool sDisableCaptureSync = []() {
+-        const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
+-        return e && e[0] != '\0' && e[0] != '0';
+-    }();
+-    if (sDisableCaptureSync || !tex) return NO;
++    if (nx_capture_sync_disabled() || !tex) return NO;
+     __unsafe_unretained NMV2Texture *base = tex;
+     while (base->_parentTexture) base = base->_parentTexture;
+     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
+@@ -24044,6 +24065,10 @@
+         }
+     }
+ 
++    // Keep the existing drain and every prefix/reentrancy exclusion.
++    // Only its freshly committed, non-inline head can return after issue.
++    if (nxDrain && !runInline) cb->_nxQueuedWriter = YES;
++
+     // Schedule `_submitQueue` INSIDE `_queueCond` so no two threads can race dispatch order.
+     if (!runInline && !_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
+         [self _scheduleSubmitDrainLocked];
+@@ -24110,9 +24135,8 @@
+         if (_queueCondWaiters > 0u) [_queueCond broadcast];
+         [_queueCond unlock];
+     }
+-    // Inline heads returned above have already retired the writer. For a
+-    // queued writer, wait only for its submission sequence, never for a
+-    // completed handler that may run on the caller's own serial queue.
++    // Queued writers still wait for _executeCommitOnSubmitQueue to return.
++    // Its eligible direct path issues the fence and queues retirement first.
+     if (nxDrain) {
+         nx_frame_cost::Scope nxWriterDrain(nx_frame_cost::WriterDrainNs);
+         // A blocked queue never fabricates a completion or releases a lease.
+@@ -26878,7 +26902,15 @@
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+     BOOL needSchedDrainer = NO;
++    BOOL nxIssuedWriter = NO;
+     NMV2_LOCK(self) {
++        // Keep capture synchronization and all pending CPU-write tracking.
++        // No later writer or unsubmitted command may inherit this proof.
++        nxIssuedWriter = _nxQueuedWriter && _nxSurfaceWriter && _hasExternalIosurfaceWrite &&
++            !_nxConversionOnly && !_hasShadowAtCommit && !_hasSegmentsAtCommit &&
++            !_waitFlagAtCommit && !_hasTailSignalsAtCommit && !_pendingEventSignals.count &&
++            !_committedShadowWriteRoots.count && _committedDirectWriteId && !_error &&
++            submittedFence && _fenceValue == submittedFence;
+         _resolvedCallbackQueue = cbQ;
+         if (_scheduledHandlers.count == 0) {
+             _schedHandlersSealed = YES;
+@@ -26921,7 +26953,17 @@
+         submittedFence = lastAsyncSegFence;
+     }
+     const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
+-    const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent || _nxSurfaceWriter;
++    // The display worker independently checks the retired GPU prefix.
++    // Keep a real fence wait on the serial completion executor and pass
++    // the intact lease to _completeWithWaitCode, including on timeout.
++    const BOOL nxDeferredWriter = nxIssuedWriter && tailCommitOk && allSubmittedFencesRetired &&
++        !lastAsyncSegFence && tailDirectLeaseId && !tailReservationsHeld && !hasShadowedPresent &&
++        !hasDirectCaptureWrite && !hasAnyPresent && !coalescedFollowers.count &&
++        !waits.count && !segs.count && !tailExplicitShadowSyncs.count && !mergedTailShadowSyncs.count &&
++        st && st->_dev && st->_completionQueue && nm_v2_state_chip_id(st) == NM_ADRENO750_CHIP_ID &&
++        !nx_capture_sync_disabled() && nx_single_direct_writer(tailDirectAccesses);
++    const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent ||
++        (_nxSurfaceWriter && !nxDeferredWriter);
+ 
+     // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on Adreno 750;
+     // default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake Ring 1 client
+@@ -27085,7 +27127,8 @@
+                 return !e || !e[0] || e[0] != '0';
+             }();
+             BOOL canDirectWait = NO;
+-            if (sDirectWaitEnabled && coalescedFollowers.count == 0 && !hasAnyPresent &&
++            // Retire these writers in queue order even if a caller waits directly.
++            if (!nxDeferredWriter && sDirectWaitEnabled && coalescedFollowers.count == 0 && !hasAnyPresent &&
+                 st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
+                 NMV2_LOCK(self) {
+                     canDirectWait =

@@ -1,0 +1,27 @@
+Honor kernel no-cache requests on the read-only APFS volumes.
+
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -17,6 +17,7 @@
+ #include <sys/systm.h>
+ #include <sys/ubc.h>
+ #include <sys/uio.h>
++#include <sys/uio_internal.h>
+ #include <sys/mount_internal.h>
+ #include <sys/unistd.h>
+ #include <sys/vnode_internal.h>
+@@ -687,7 +688,13 @@
+ 	if (uio_offset(uio) < 0) {
+ 		return EINVAL;
+ 	}
+-	if (!am->am_ubc_read || !UBCINFOEXISTS(vp)) {
++	/*
++	 * The large-file code signature scan uses vn_rdwr with IO_NOCACHE.
++	 * Copy through the mount's verified read buffer without filling UBC.
++	 * Keep page-in, user reads and ordinary kernel reads on their prior paths.
++	 */
++	if (!am->am_ubc_read || !UBCINFOEXISTS(vp) ||
++	    ((ap->a_ioflag & IO_NOCACHE) && uio->uio_segflg == UIO_SYSSPACE)) {
+ 		return apfs_read_direct(ap);
+ 	}
+ 	ino = APFS_VP(vp)->an_ino;

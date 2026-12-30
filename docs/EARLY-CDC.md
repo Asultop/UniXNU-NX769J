@@ -1,5 +1,21 @@
 # Early USB diagnostics on NX769J
 
+## R115 native CDC migration, host stage
+
+The current implementation order is CDC/USB, touch, display, memory, UFS, GPU
+and power. Later modules require fresh implementations. Native CDC now builds
+an observer-only bridge and a staged service adapter. Its actual XNU object
+does not import controller, display, battery or SPMI providers. The existing
+observer remains the sole USB/DMA/EDL owner.
+
+USB telemetry is opt-in and occupies its own cache line after the old mailbox.
+Legacy kernels retain their original layout. Reports separate listener,
+configuration/DTR, completed TX, processed RX and watchdog/thermal observations;
+acceptance=UNVERIFIED is explicit. Host fixtures and provider compilation do not
+establish native handset USB. Native loader handoff, independent XNU
+heartbeat/thermal integration and HOT migration remain open. No new image or
+handset flash is part of R115. See `D:/Unixnu-build/out/r115-cdc/record.json`.
+
 ## RAM64, December 15, 2026
 
 The complete RAM63 backup matched `03b4ba0f4e1c650bcf702f67af3b9954f3405b1db295c9a7eba4474cac40d3fb`.

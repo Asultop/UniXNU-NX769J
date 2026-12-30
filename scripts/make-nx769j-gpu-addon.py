@@ -72,7 +72,7 @@ def native_metal_clients(extra=None):
     return names
 
 
-def native_metal_v2_files(directory, clients=None, open_settings=False):
+def native_metal_v2_files(directory, clients=None, open_settings=False, main_owner_job=False):
     names = native_metal_clients(clients)
     # NativeMetal V2 is an arm64e iOS 27 build. The signed input directory is flat:
     # NativeAdrenoMetal.bundle/ (executable, Info.plist, _CodeSignature/CodeResources)
@@ -134,6 +134,17 @@ def native_metal_v2_files(directory, clients=None, open_settings=False):
          ('format NGPUADD2\nbackend NativeMetalV2\nabi 2\nbundle NativeAdrenoMetal\n'
           'probe nm-gpubench\nclients ' + ','.join(names) + '\n').encode()),
     ]
+    if main_owner_job:
+        # main's boot-time bindfs admission checks this historical owner job
+        # name before launchd starts. Keep it opt-in until the resident ramFS
+        # path has device evidence for the full owner-daemon semantics.
+        owner_job = plistlib.dumps(dict(
+            Label='org.blu-sharky.adrenoprobed',
+            ProgramArguments=['/private/var/ngpu/bin/vktest'],
+            EnvironmentVariables=environment,
+            RunAtLoad=False, Disabled=True, UserName='mobile', StandardOutPath='/dev/console',
+            StandardErrorPath='/dev/console'))
+        entries.append(('daemons/org.blu-sharky.adrenoprobed.plist', 0o644, owner_job))
     if open_settings:
         entries.append(('addons/NativeAdrenoMetal.ui-test', 0o644, b'Settings\n'))
     body = b''.join(inline(name, mode, data) for name, mode, data in entries)
@@ -154,11 +165,14 @@ def main():
     policy.add_argument('--clients', help='executable names and optional @ios-apps selector')
     policy.add_argument('--system-clients', action='store_true',
                         help='admit all Metal clients through the service-scoped Sheng policy')
+    parser.add_argument('--main-owner-job', action='store_true',
+                        help='add main-branch org.blu-sharky.adrenoprobed owner job (experimental)')
     args = parser.parse_args()
     trust_in, addon_out, trust_out = args.trust_in, args.addon_out, args.trust_out
     try:
         body, count, executables = native_metal_v2_files(
-            args.nmv2, '*' if args.system_clients else args.clients, args.open_settings)
+            args.nmv2, '*' if args.system_clients else args.clients, args.open_settings,
+            args.main_owner_job)
     except ValueError as exc:
         parser.error(str(exc))
     Path(addon_out).write_bytes(b'NGPUADD2' + struct.pack('<IIQ', count, 0, 24 + len(body)) + body)

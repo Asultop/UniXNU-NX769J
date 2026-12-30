@@ -105,6 +105,7 @@ private:
 	void number64(const char * key, long long value);
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
+	void omitCapacity(const char * key);
 	void dicts(const struct nx769j_battery_state * b, int32_t cycles,
 	    long long chg_mv, long long chg_ma, long long vac_limit_mv);
 	bool ui_registered;
@@ -276,6 +277,18 @@ Nx769jBattery::registerForUI(void)
 	IOLog("Nx769jBattery: AppleSmartBattery published after the first complete reading\n");
 }
 
+// updateStatus copies present keys into the registry. It does not remove
+// old ones when the next source lacks a counter or full-charge reading.
+void
+Nx769jBattery::omitCapacity(const char * key)
+{
+	if (properties && properties->getObject(key)) {
+		properties->removeObject(key);
+		removeProperty(key);
+		settingsChangedSinceUpdate = true;
+	}
+}
+
 void
 Nx769jBattery::dicts(const struct nx769j_battery_state * b, int32_t cycles,
     long long chg_mv, long long chg_ma, long long vac_limit_mv)
@@ -287,14 +300,18 @@ Nx769jBattery::dicts(const struct nx769j_battery_state * b, int32_t cycles,
 		if (cycles > 0) {
 			dict_set_u32(battData, "CycleCount", (long long) cycles);
 		}
-		dict_set_u32(battData, "DesignCapacity",
-		    nx769j_battery_capacity_mah(b->design_uah));
-		dict_set_u32(battData, "AppleRawMaxCapacity",
-		    nx769j_battery_capacity_mah(b->full_uah));
-		dict_set_u32(battData, "NominalChargeCapacity",
-		    nx769j_battery_capacity_mah(b->full_uah));
-		dict_set_u32(battData, "RemainingCapacity",
-		    nx769j_battery_capacity_mah(b->charge_uah));
+		if (b->design_uah > 0)
+			dict_set_u32(battData, "DesignCapacity",
+			    nx769j_battery_capacity_mah(b->design_uah));
+		if (b->full_uah > 0) {
+			dict_set_u32(battData, "AppleRawMaxCapacity",
+			    nx769j_battery_capacity_mah(b->full_uah));
+			dict_set_u32(battData, "NominalChargeCapacity",
+			    nx769j_battery_capacity_mah(b->full_uah));
+		}
+		if (b->charge_uah >= 0)
+			dict_set_u32(battData, "RemainingCapacity",
+			    nx769j_battery_capacity_mah(b->charge_uah));
 		dict_set_u32(battData, "StateOfCharge",
 		    b->percent_hundredths > 0 ? nx769j_clamp_percent(b->percent_hundredths) : 0);
 		dict_set_u32(battData, "Voltage",
@@ -458,9 +475,10 @@ compute_adapter_rating(const struct nx769j_battery_state * b,
 static bool
 batteryCharging(const struct nx769j_battery_state * b)
 {
-	/* The transport has already excluded suspended input from status 1.
-	 * Keep the same pack-current check for explicit diagnostic readings. */
-	return b->present && b->external && b->status == 1 && b->current_ua > 0;
+	/* Houji and Sheng let ADSP Battmgr own charging state. This normalized
+	 * power-supply status is likewise authoritative until Battmgr transfers;
+	 * unverified PMIC current must not hide a firmware FULLON transition. */
+	return b->present && b->external && b->status == 1;
 }
 
 void
@@ -504,6 +522,7 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 	flag("AppleRawExternalConnected", ar.external_connected);
 	setCurrentCapacity((unsigned) percent);
 	setMaxCapacity(100);
+	flag("NX769JCapacityEstimated", b->charge_uah < 0);
 	setVoltage((unsigned) batt_mv);
 	setAmperage((int) current_ma);
 	/* Use 64-bit OSNumber so signed discharge current (e.g. -124 mA) sign-extends cleanly on arm64e. */
@@ -516,21 +535,24 @@ Nx769jBattery::report(const struct nx769j_battery_state * b)
 	if (b->charge_uah >= 0) {
 		number("AppleRawCurrentCapacity",
 		    nx769j_clamp_ll((long long) b->charge_uah / 1000LL, 0LL, NX769J_BATT_MAX_MAH));
-	}
+	} else omitCapacity("AppleRawCurrentCapacity");
 	if (b->full_uah > 0) {
 		long long full_mah = nx769j_clamp_ll((long long) b->full_uah / 1000LL, 0LL, NX769J_BATT_MAX_MAH);
 		number("AppleRawMaxCapacity", full_mah);
 		number("NominalChargeCapacity", full_mah);
+	} else {
+		omitCapacity("AppleRawMaxCapacity");
+		omitCapacity("NominalChargeCapacity");
 	}
 	if (b->design_uah > 0) {
 		number("DesignCapacity",
 		    nx769j_clamp_ll((long long) b->design_uah / 1000LL, 0LL, NX769J_BATT_MAX_MAH));
-	}
+	} else omitCapacity("DesignCapacity");
 	maximum_capacity_percent = nx769j_battery_maximum_capacity_percent(
 	    b->full_uah, b->design_uah);
 	if (maximum_capacity_percent > 0) {
 		number("MaximumCapacityPercent", maximum_capacity_percent);
-	}
+	} else omitCapacity("MaximumCapacityPercent");
 	if (clamped_cycles > 0) {
 		setCycleCount((unsigned) clamped_cycles);
 	}
@@ -823,9 +845,10 @@ autoPublish(int32_t uv)
 		b.temperature_hundredths = NX769J_BATT_TEMP_INVALID;
 	}
 	b.present = 1;
-	b.charge_uah = (int32_t) (5000000LL * percent / 100);
-	b.full_uah = 5000000;
-	b.design_uah = 5000000;
+	// This diagnostic measures voltage only. Discard any earlier raw
+	// measurements, including those in a cached console reading.
+	b.charge_uah = -1;
+	b.full_uah = b.design_uah = 0;
 	gAutoReports = gAutoReports + 1;
 	if (gAutoReports == 1 || gAutoReports % 15 == 0) {
 		IOLog("NX769J BATT auto: %d%% %d mV, %u report(s), %u reject(s)\n",
@@ -988,9 +1011,9 @@ Nx769jBatteryCommand(const char * args)
 	b.present = 1;
 	b.external = external;
 	b.status = status;
-	b.charge_uah = (int32_t) (5000000LL * percent / 100);
-	b.full_uah = 5000000;
-	b.design_uah = 5000000;
+	// The command supplies a percentage and no gauge counter.
+	b.charge_uah = -1;
+	b.full_uah = b.design_uah = 0;
 	b.cycles = 0;
 	b.usb_type = external ? 1 : 0;
 	b.usb_voltage_uv = external ? 5000000 : 0;

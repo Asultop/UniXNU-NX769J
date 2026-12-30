@@ -1,0 +1,85 @@
+--- a/package/display/Nx769jResidentPresenter.cpp
++++ b/package/display/Nx769jResidentPresenter.cpp
+@@ -140,8 +140,12 @@
+ struct ProducerWake {
+     IOInterruptEventSource *event;
+     uint64_t queued;
++    bool afterFence = false;
+ };
+ static ProducerWake producerWake;
++#if defined(NX769J_GOP_MAINLINE) && NX769J_RESIDENT_DIRECT
++static unsigned frozenHints, frozenBusy, frozenImmediate, frozenFollow, frozenProved;
++#endif
+ #if NX769J_DISPLAY_TICKET_AUDIT
+ // Startup precedes AppleCLCD. Only the serialized copy worker uses this
+ // scratch after startup. No descriptor or frame reference escapes the call.
+@@ -517,6 +521,14 @@
+            __atomic_load_n(&presentCompletions, __ATOMIC_RELAXED),
+            __atomic_load_n(&previewCopies, __ATOMIC_RELAXED), native_legacy_refresh_hz());
+ #if NX769J_RESIDENT_DIRECT
++#ifdef NX769J_GOP_MAINLINE
++    printf("NX769J FROZEN hints=%u busy=%u immediate=%u follow=%u proved=%u\n",
++           __atomic_load_n(&frozenHints, __ATOMIC_RELAXED),
++           __atomic_load_n(&frozenBusy, __ATOMIC_RELAXED),
++           __atomic_load_n(&frozenImmediate, __ATOMIC_RELAXED),
++           __atomic_load_n(&frozenFollow, __ATOMIC_RELAXED),
++           __atomic_load_n(&frozenProved, __ATOMIC_RELAXED));
++#endif
+     printf("NX769J DIRECT posts=%u confirmed=%u pending=%u\n",
+            __atomic_load_n(&direct.posted, __ATOMIC_RELAXED),
+            __atomic_load_n(&direct.confirmed, __ATOMIC_RELAXED),
+@@ -553,17 +565,50 @@
+ // wait on one GPU ring is a hint. Confirm the global prefix before asking
+ // AppleCLCD to retry this head. present() checks the frozen target again.
+ extern "C" uint64_t nx769j_resident_producer_retry(IOInterruptEventSource *event) {
+-    if (!event || producerWake.event != event || nx769j_display_consume(producerGate) != 2)
+-        return 0;
++    if (!event || producerWake.event != event) return 0;
++    const auto signal = nx769j_display_consume(producerGate);
++    if (!signal) return 0;
+     const auto queued = producerWake.queued;
++    const bool follow = producerWake.afterFence;
+     producerWake = {};
++    if (!queued || signal != (follow ? 1u : 2u)) return 0;
+ #if NX769J_RESIDENT_DIRECT
+     if (!direct.requested || direct.disabled || direct.paused || direct.restoring ||
+         !direct.modeReady() || swap.input) return 0;
+ #endif
+     auto frozen = producer;
+-    return frozen.captured && frozen.target &&
+-        frozen.ready(native_adreno_fences_detail, nx769j_display_idle) ? queued : 0;
++    if (!frozen.captured || !frozen.target) return 0;
++#if defined(NX769J_GOP_MAINLINE) && NX769J_RESIDENT_DIRECT
++    // A fence notification can arrive while Adreno still owns g.lock.
++    // The first miss consumes the one-shot watch. Keep its original target
++    // for one unlock hint, without sleeping or consuming another frame.
++    bool busy = false;
++    auto query = [&](uint32_t *submitted, uint32_t *retired, uint32_t *detail) {
++        const bool valid = native_adreno_fences_detail(submitted, retired, detail);
++        busy = !valid && detail[2] == 1;
++        return valid;
++    };
++    if (follow) __atomic_fetch_add(&frozenFollow, 1u, __ATOMIC_RELAXED);
++    else __atomic_fetch_add(&frozenHints, 1u, __ATOMIC_RELAXED);
++    if (frozen.ready(query, nx769j_display_idle)) {
++        if (follow) __atomic_fetch_add(&frozenProved, 1u, __ATOMIC_RELAXED);
++        return queued;
++    }
++    if (!busy || follow) return 0;
++    __atomic_fetch_add(&frozenBusy, 1u, __ATOMIC_RELAXED);
++    producerWake = {event, queued, true};
++    nxArmDisplayWatch(0);
++    // Cover unlock between the busy query and registration. An incomplete
++    // prefix, failed query or pending acquire leaves the normal tick in charge.
++    const bool done = frozen.ready(query, nx769j_display_idle);
++    if (!done && busy) return 0;
++    nxDisarmDisplayWatch();
++    producerWake = {};
++    if (done) __atomic_fetch_add(&frozenImmediate, 1u, __ATOMIC_RELAXED);
++    return done ? queued : 0;
++#else
++    return frozen.ready(native_adreno_fences_detail, nx769j_display_idle) ? queued : 0;
++#endif
+ }
+ 
+ extern "C" uintptr_t nx769j_resident_capture(uintptr_t gop) {

@@ -134,3 +134,30 @@ class AudioTests(unittest.TestCase):
         done = subprocess.run([sys.executable, str(check)], capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn('PASS GPR:', done.stdout)
+
+    def test_session_and_probe_lifetimes(self):
+        cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+        cxx = shutil.which('c++') or shutil.which('g++') or shutil.which('clang++')
+        if not cc or not cxx:
+            self.skipTest('C and C++ compilers required')
+        package = Path(__file__).resolve().parents[1] / 'package'
+        audio = package / 'audio'
+        flags = ['-Wall', '-Wextra', '-Werror', '-UNDEBUG']
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            probe = work / 'probe.exe'
+            subprocess.run([cc, '-std=c11', *flags, audio/'tests/Aw88261Lifecycle.c',
+                            audio/'Nx769jAw88261.c', package/'usb/GeniI2c.c', '-o', probe],
+                           check=True, timeout=60)
+            self.assertIn('5 busy phases', subprocess.check_output([probe], text=True, timeout=30))
+            objects = []
+            for source in (package/'ShengGpr.c', audio/'PadAudioReach.c'):
+                objects.append(work / (source.stem + '.o'))
+                subprocess.run([cc, '-std=c11', *flags, '-c', source, '-o', objects[-1]],
+                               check=True, timeout=60)
+            session = work / 'speaker.exe'
+            subprocess.run([cxx, '-std=c++17', *flags, audio/'tests/SpeakerSession.cpp',
+                            *objects, '-o', session], check=True, timeout=60)
+            result = subprocess.check_output([session], text=True, timeout=30)
+            self.assertIn('11 startup drains, 7 terminal faults', result)
+            self.assertIn('19 token boundary cases and 5 shutdown revocations', result)

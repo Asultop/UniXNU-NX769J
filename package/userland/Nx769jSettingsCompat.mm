@@ -8,6 +8,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
@@ -24,6 +25,10 @@ typedef struct {
   IMP StDeviceSize;
   IMP StStorageSpace;
   IMP AboutDeviceName;
+  IMP SaVolumeOptions;
+  IMP SaVolumeSimple;
+  IMP SaSizerOptions;
+  IMP SaSizerSimple;
   volatile int HooksInstalled;
 } Nx769jSettingsHooks;
 
@@ -54,14 +59,26 @@ static bool NxQueryDiskStats(Nx769jDiskStats *Stats) {
 
   const bool HaveRoot = statfs("/", &Root) == 0 &&
       Nx769jVolumeBytes(Root.f_blocks, Root.f_bavail, Root.f_bsize, &RootTotal, &RootFree);
-  if (statfs("/private/var", &Var) != 0 ||
+  if (statfs("/private/var", &Var) != 0 || !Var.f_fstypename[0] ||
+      strcmp(Var.f_fstypename, "ramfs") == 0 ||
       !Nx769jVolumeBytes(Var.f_blocks, Var.f_bavail, Var.f_bsize, &VarTotal, &VarFree)) {
     return false;
   }
   if (HaveRoot && memcmp(&Root.f_fsid, &Var.f_fsid, sizeof(Var.f_fsid)) == 0)
     RootTotal = RootFree = 0;
   if (RootTotal > INT64_MAX - VarTotal) return false;
-  return Nx769jComputeDiskStats(RootTotal, RootFree, VarTotal, VarFree, Stats);
+  if (!Nx769jComputeDiskStats(RootTotal, RootFree, VarTotal, VarFree, Stats))
+    return false;
+  static volatile int Logged;
+  if (__atomic_exchange_n(&Logged, 1, __ATOMIC_RELAXED) == 0) {
+    fprintf(stderr,
+            "[nx769j-settings] Data mount=%s type=%s total=%llu free=%llu used=%llu\n",
+            Var.f_mntfromname, Var.f_fstypename,
+            (unsigned long long)Stats->total_bytes,
+            (unsigned long long)Stats->free_bytes,
+            (unsigned long long)Stats->used_bytes);
+  }
+  return true;
 }
 
 static bool NxMethodReturnMatches(Method Method, const char *Allowed) {
@@ -188,6 +205,160 @@ static id NxStStorageSpace(id Self, SEL Command) {
   return Space != nil ? [Space autorelease] : Original;
 }
 
+static bool NxResponds(id Object, SEL Command) {
+  return Object != nil && [Object respondsToSelector:Command];
+}
+
+static void NxSetUnsignedValue(id Object, const char *Selector, uint64_t Value) {
+  SEL Command = sel_registerName(Selector);
+  if (NxResponds(Object, Command)) {
+    ((void (*)(id, SEL, uint64_t))objc_msgSend)(Object, Command, Value);
+  }
+}
+
+static id NxBuildStorageResult(void) {
+  Nx769jDiskStats Stats;
+  Class ResultsClass = objc_getClass("SAAppSizerResults");
+  if (ResultsClass == Nil || !NxQueryDiskStats(&Stats)) return nil;
+  id Results = ((id (*)(id, SEL))objc_msgSend)((id)ResultsClass,
+                                               sel_registerName("alloc"));
+  Results = ((id (*)(id, SEL))objc_msgSend)(Results, sel_registerName("init"));
+  if (Results == nil) return nil;
+
+  NxSetUnsignedValue(Results, "setDiskCapacity:", Stats.total_bytes);
+  NxSetUnsignedValue(Results, "setDiskUsed:", Stats.used_bytes);
+  NxSetUnsignedValue(Results, "setRawDiskedUsed:", Stats.used_bytes);
+  NxSetUnsignedValue(Results, "setRawDiskUsed:", Stats.used_bytes);
+  NxSetUnsignedValue(Results, "setAPFSDiskUsed:", Stats.used_bytes);
+
+  SEL SystemSelector = sel_registerName("systemApp");
+  if (NxResponds(Results, SystemSelector)) {
+    id System = ((id (*)(id, SEL))objc_msgSend)(Results, SystemSelector);
+    if (System != nil) {
+      NxSetUnsignedValue(System, "setFixedSize:", 0);
+      NxSetUnsignedValue(System, "setDataSize:", 0);
+      NxSetUnsignedValue(System, "setPhysicalSize:", 0);
+    }
+  }
+  SEL DataSelector = sel_registerName("systemDataApp");
+  if (NxResponds(Results, DataSelector)) {
+    id SystemData = ((id (*)(id, SEL))objc_msgSend)(Results, DataSelector);
+    if (SystemData != nil) {
+      NxSetUnsignedValue(SystemData, "setFixedSize:", 0);
+      NxSetUnsignedValue(SystemData, "setDataSize:", Stats.used_bytes);
+      NxSetUnsignedValue(SystemData, "setPhysicalSize:", Stats.used_bytes);
+    }
+  }
+  SEL Populate = sel_registerName("populateAppsData");
+  if (NxResponds(Results, Populate)) {
+    ((void (*)(id, SEL))objc_msgSend)(Results, Populate);
+  }
+  SEL Update = sel_registerName("updateTimestamp");
+  if (NxResponds(Results, Update)) {
+    ((void (*)(id, SEL))objc_msgSend)(Results, Update);
+  }
+  SEL Status = sel_registerName("setStatus:");
+  if (NxResponds(Results, Status)) {
+    ((void (*)(id, SEL, long))objc_msgSend)(Results, Status, 0L);
+  }
+  return Results;
+}
+
+static id NxBuildVolumeResult(id URL) {
+  Nx769jDiskStats Stats;
+  Class InfoClass = objc_getClass("SAVolumeSizeInfo");
+  if (InfoClass == Nil || !NxQueryDiskStats(&Stats)) return nil;
+  id Info = ((id (*)(id, SEL))objc_msgSend)((id)InfoClass,
+                                            sel_registerName("alloc"));
+  Info = ((id (*)(id, SEL))objc_msgSend)(Info, sel_registerName("init"));
+  if (Info == nil) return nil;
+
+  NxSetUnsignedValue(Info, "setCapacity:", Stats.total_bytes);
+  NxSetUnsignedValue(Info, "setUsed:", Stats.used_bytes);
+  NxSetUnsignedValue(Info, "setRawUsed:", Stats.used_bytes);
+  NxSetUnsignedValue(Info, "setPurgeableSize:", 0);
+  SEL Mounted = sel_registerName("setMountedOn:");
+  if (NxResponds(Info, Mounted)) {
+    id MountPath = @"/private/var";
+    SEL PathSelector = sel_registerName("path");
+    if (NxResponds(URL, PathSelector)) {
+      id URLPath = ((id (*)(id, SEL))objc_msgSend)(URL, PathSelector);
+      if ([URLPath isKindOfClass:[NSString class]] && [URLPath length] != 0) {
+        MountPath = URLPath;
+      }
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(Info, Mounted, MountPath);
+  }
+  return Info;
+}
+
+typedef BOOL (^NxStorageCompletion)(id, NSError *);
+
+static void NxDispatchAppSizerCompletion(id Completion) {
+  if (Completion == nil) return;
+  NxStorageCompletion Handler = (NxStorageCompletion)[Completion copy];
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    @autoreleasepool {
+      id Results = NxBuildStorageResult();
+      if (Results != nil) {
+        (void)Handler(Results, nil);
+      } else {
+        (void)Handler(nil, [NSError errorWithDomain:@"NX769JStorage"
+                                               code:1
+                                           userInfo:nil]);
+      }
+    }
+  });
+}
+
+static void NxDispatchVolumeCompletion(id URL, id Completion) {
+  if (Completion == nil) return;
+  NxStorageCompletion Handler = (NxStorageCompletion)[Completion copy];
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    @autoreleasepool {
+      id Info = NxBuildVolumeResult(URL);
+      if (Info != nil) {
+        (void)Handler(Info, nil);
+      } else {
+        (void)Handler(nil, [NSError errorWithDomain:@"NX769JStorage"
+                                               code:2
+                                           userInfo:nil]);
+      }
+    }
+  });
+}
+
+static void NxSaVolumeOptions(id Self, SEL Command, id URL, uint64_t Options,
+                             id Completion) {
+  (void)Self;
+  (void)Command;
+  (void)Options;
+  // Direct NX769J Data reports clones=0, so SAF cannot complete attribution.
+  NxDispatchVolumeCompletion(URL, Completion);
+}
+
+static void NxSaVolumeSimple(id Self, SEL Command, id URL, id Completion) {
+  (void)Self;
+  (void)Command;
+  NxDispatchVolumeCompletion(URL, Completion);
+}
+
+static void NxSaSizerOptions(id Self, SEL Command, uint64_t Options,
+                            id Completion) {
+  (void)Self;
+  (void)Command;
+  (void)Options;
+  // Keep the live aggregate capacity available even when spaceattributiond
+  // exits after checking unsupported clone mapping.
+  NxDispatchAppSizerCompletion(Completion);
+}
+
+static void NxSaSizerSimple(id Self, SEL Command, id Completion) {
+  (void)Self;
+  (void)Command;
+  NxDispatchAppSizerCompletion(Completion);
+}
+
 static NSString *NxAboutDeviceName(id Self, SEL Command, id Specifier) {
   typedef NSString *(*Function)(id, SEL, id);
   NSString *Original = gHooks.AboutDeviceName != NULL
@@ -202,6 +373,8 @@ static void NxInstallHooks(void) {
   Class SaClass;
   Class StClass;
   Class AboutClass;
+  Class SaVolumeClass;
+  Class SaSizerClass;
 
   if (!gTargetProcess ||
       __atomic_load_n(&gHooks.HooksInstalled, __ATOMIC_ACQUIRE) != 0) {
@@ -211,6 +384,8 @@ static void NxInstallHooks(void) {
   SaClass = objc_getClass("SASupport");
   StClass = objc_getClass("STStorageDiskMonitor");
   AboutClass = objc_getClass("PSGAboutDataSource");
+  SaVolumeClass = objc_getClass("SAVolumeSizer");
+  SaSizerClass = objc_getClass("SAAppSizer");
 
   if (UrlClass != Nil) {
     NxInstallClassHook(UrlClass, "fileURLWithPath:isDirectory:",
@@ -234,17 +409,38 @@ static void NxInstallHooks(void) {
     NxInstallInstanceHook(AboutClass, "deviceName:", (IMP)NxAboutDeviceName,
                           &gHooks.AboutDeviceName, "@:");
   }
+  if (SaVolumeClass != Nil) {
+    NxInstallClassHook(SaVolumeClass,
+                       "computeSizeOfVolumeAtURL:options:completionHandler:",
+                       (IMP)NxSaVolumeOptions, &gHooks.SaVolumeOptions, "v");
+    NxInstallClassHook(SaVolumeClass,
+                       "computeSizeOfVolumeAtURL:completionHandler:",
+                       (IMP)NxSaVolumeSimple, &gHooks.SaVolumeSimple, "v");
+  }
+  if (SaSizerClass != Nil) {
+    NxInstallInstanceHook(SaSizerClass,
+                          "startObservingWithScanOptions:updateHandler:",
+                          (IMP)NxSaSizerOptions, &gHooks.SaSizerOptions, "v");
+    NxInstallInstanceHook(SaSizerClass,
+                          "startObservingWithUpdateHandler:",
+                          (IMP)NxSaSizerSimple, &gHooks.SaSizerSimple, "v");
+  }
 
   __atomic_store_n(
       &gHooks.HooksInstalled,
       (gHooks.SaCapacity != NULL && gHooks.SaUsed != NULL &&
        gHooks.StDeviceSize != NULL && gHooks.StStorageSpace != NULL &&
-       gHooks.AboutDeviceName != NULL) ? 1 : 0,
+       gHooks.AboutDeviceName != NULL &&
+       (gHooks.SaVolumeOptions != NULL || gHooks.SaVolumeSimple != NULL) &&
+       (gHooks.SaSizerOptions != NULL || gHooks.SaSizerSimple != NULL)) ? 1 : 0,
       __ATOMIC_RELEASE);
   fprintf(stderr,
-          "[nx769j-settings] installed url=%d/%d sa=%d/%d storage=%d/%d about=%d\n",
+          "[nx769j-settings] installed url=%d/%d sa=%d/%d volume=%d/%d "
+          "sizer=%d/%d storage=%d/%d about=%d\n",
           gHooks.UrlPathClass != NULL, gHooks.UrlPathInstance != NULL,
           gHooks.SaCapacity != NULL, gHooks.SaUsed != NULL,
+          gHooks.SaVolumeOptions != NULL, gHooks.SaVolumeSimple != NULL,
+          gHooks.SaSizerOptions != NULL, gHooks.SaSizerSimple != NULL,
           gHooks.StDeviceSize != NULL, gHooks.StStorageSpace != NULL,
           gHooks.AboutDeviceName != NULL);
 }

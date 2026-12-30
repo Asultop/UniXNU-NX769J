@@ -29,28 +29,94 @@ inline bool advanced(uint32_t before, uint32_t current)
     return before != UINT32_MAX && current != UINT32_MAX && delta && delta < 0x80000000u;
 }
 
-template<class Read, class Write, class Wait>
-bool flipAndConfirm(Read read, Write write, Wait wait, uint32_t iova, uint32_t *frameOut)
+template<class Read>
+bool paired(Read read, uint32_t iova)
 {
-    const uint32_t source = frameSource(read(kAutoRefresh), read(kIntfConfig));
-    if (!source || !iova) return false;
-    const uint32_t before = read(source);
+    if (read(kFlush) & kPipeMask) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (read(kVig0 + 0x14) != iova || read(kVig1 + 0x14) != iova ||
+            read(kVig0 + 0x24) != kStride || read(kVig1 + 0x24) != kStride) return false;
+    }
+    return !(read(kFlush) & kPipeMask);
+}
+
+template<class Read>
+bool pageReady(Read read, uint32_t page)
+{
+    const auto source = frameSource(read(kAutoRefresh), read(kIntfConfig));
+    if (!source) return false;
+    const auto first = read(source);
+    return first != UINT32_MAX && paired(read, page) &&
+        frameSource(read(kAutoRefresh), read(kIntfConfig)) == source && read(source) == first;
+}
+
+template<class Read>
+bool splashReady(Read read)
+{
+    return pageReady(read, kSplash);
+}
+
+// A flush may cross a display edge. Arm the baseline after posting, then
+// require the same counter to bracket both VIG samples and both flush reads.
+struct Observation {
+    uint32_t source = 0;
+    uint32_t baseline = UINT32_MAX;
+    bool posted = false;
+
+    template<class Read>
+    void arm(Read read) {
+        source = frameSource(read(kAutoRefresh), read(kIntfConfig));
+        baseline = source ? read(source) : UINT32_MAX;
+        posted = true;
+    }
+
+    template<class Read>
+    bool confirm(Read read, uint32_t iova, uint32_t *frameOut) {
+        if (!posted || !iova) return false;
+        const uint32_t active = frameSource(read(kAutoRefresh), read(kIntfConfig));
+        const uint32_t frame = active ? read(active) : UINT32_MAX;
+        if (active != source || frame == UINT32_MAX || baseline == UINT32_MAX) {
+            source = active;
+            baseline = frame;
+            return false;
+        }
+        if (!advanced(baseline, frame) || !paired(read, iova)) return false;
+        if (frameSource(read(kAutoRefresh), read(kIntfConfig)) != active ||
+            read(active) != frame) {
+            source = 0;
+            baseline = UINT32_MAX;
+            return false;
+        }
+        if (frameOut) *frameOut = frame;
+        return true;
+    }
+};
+
+template<class Read, class Write>
+bool postWhenIdle(Read read, Write write, uint32_t iova, Observation &proof)
+{
+    if (proof.posted || (iova != kSplash && iova != kSlot0)) return false;
+    if (iova == kSlot0 && !splashReady(read)) return false;
+    if (read(kFlush) & kPipeMask) return false;
     write(kVig0 + 0x14, iova);
     write(kVig1 + 0x14, iova);
     write(kFlush, kPipeMask);
+    proof.arm(read);
+    return true;
+}
+
+template<class Read, class Write, class Wait>
+bool flipAndConfirm(Read read, Write write, Wait wait, uint32_t iova, uint32_t *frameOut,
+                    Observation *pending = nullptr)
+{
+    Observation local;
+    auto &proof = pending ? *pending : local;
+    proof = {};
+    if (iova != kSplash && iova != kSlot0) return false;
     for (unsigned i = 0; i < 500; ++i) {
+        if (!proof.posted) postWhenIdle(read, write, iova, proof);
         wait(100);
-        const uint32_t flush = read(kFlush);
-        const uint32_t left = read(kVig0 + 0x14);
-        const uint32_t right = read(kVig1 + 0x14);
-        const uint32_t pitch0 = read(kVig0 + 0x24);
-        const uint32_t pitch1 = read(kVig1 + 0x24);
-        const uint32_t frame = read(source);
-        if (!(flush & kPipeMask) && left == iova && right == iova &&
-            pitch0 == kStride && pitch1 == kStride && advanced(before, frame)) {
-            if (frameOut) *frameOut = frame;
-            return true;
-        }
+        if (proof.confirm(read, iova, frameOut)) return true;
     }
     return false;
 }

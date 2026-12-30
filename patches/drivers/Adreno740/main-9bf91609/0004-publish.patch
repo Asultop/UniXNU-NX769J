@@ -1,0 +1,195 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -34,5 +34,7 @@
+ extern "C" void proc_selfname(char *, int);
+ extern "C" int proc_selfpid(void);
+-extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));
++extern "C" bool nx769j_gpu_admission_closed(void);
++extern "C" bool nx769j_display_idle(uint32_t *);
++extern "C" void nx769j_display_progress(uint32_t);
+ /* Submission callers hold g.lock. Keep the first failures outside the rolling
+  * trace so a later snapshot still identifies the rejected IB. */
+@@ -123,5 +125,7 @@
+ /* Open type 0x4148 is a connection that serves only the hand-off: it does not mount a GPU core, so it does not need (or take) a
+  * GPU connection slot (the Vulkan driver holds one for as long as the Metal device lives). Same class, so the same sandbox admission. */
+-extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize);
++#include "Nx769jGopClient.h"
++extern "C" IOReturn nx769j_gop_client_call(const void *,uint32_t,task_t,const void *,size_t,void *,size_t);
++extern "C" void nx769j_gop_client_closed(const void *);
+ /* Export (int-147): method NativeAdrenoExportMethod hands one in-order piece of a blob to the board's UFS log (kits/sheng/BootLog.c), which writes
+  * the newest complete blob to its export area. The render server sends its pipeline caches this way, so a later image can be built with them.
+@@ -437,4 +441,6 @@
+     (void)thread_call_enter(g.fence_call);
+ }
++#include "Nx769jGpuDrain.inc"
++
+ /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
+  * fence, [4] the last restart's IOReturn, [5] submissions replayed so far, [6] hangs with a guilty job, [7] hangs of the kernel's own VM. */
+@@ -470,4 +476,5 @@
+         waitRetireIdleLocked();
+         bool hung=false;
++        if(nx769j_gpu_admission_closed()) {IOLockUnlock(g.lock);continue;}
+         const IOReturn checked=g.submit?g.submit->hangCheck(&hung):kIOReturnSuccess;
+         static IOReturn last_check=0;
+@@ -620,4 +627,5 @@
+     bool live_=false;
+     bool handoffOnly_=false;
++    nx769j_handoff::Calls handoffCalls_{};
+     bool kernel_=false;
+     bool glSurfaceOnly_=false;
+@@ -717,4 +725,5 @@
+     if(!core)return false;
+     IOLockLock(g.lock);
++    if(nx769j_gpu_admission_closed()) {IOLockUnlock(g.lock);delete core;return false;}
+     bool ok=false;
+     const bool server=!kernel && isRenderServer(name_,sizeof name_);
+@@ -847,4 +856,5 @@
+     IOLockUnlock(g.lock);
+     if(mailbox)mailbox->release();
++    if(!status && handoffCalls_.close())nx769j_gop_client_closed(this);
+     if(!status)terminate();
+     return status;
+@@ -982,4 +992,13 @@
+  * taken outside the connection lock, [3] the longest wait in us, [4] polls answered without the lock. */
+ extern "C" {volatile uint64_t native_adreno_wait_outer[5];}
++extern "C" {volatile uint32_t nx769j_adreno_wait_outcome[5];}
++static void nx769j_note_wait_result(IOReturn status,uint64_t timeout_us,uint64_t waited)
++{
++    const unsigned result=status==kIOReturnSuccess?1:
++        status==kIOReturnTimeout?(timeout_us==0?2:waited>=timeout_us?3:4):4;
++    __atomic_add_fetch(&nx769j_adreno_wait_outcome[0],1u,__ATOMIC_RELAXED);
++    __atomic_add_fetch(&nx769j_adreno_wait_outcome[result],1u,__ATOMIC_RELAXED);
++}
++
+ static void lockTimed(uint64_t *clock)
+ {
+@@ -997,4 +1016,5 @@
+     IOLockUnlock(g.lock);
+     if(clock)clock[LockHeld]+=now-clock[LockSince];
++    nx769j_display_progress(0);
+ }
+ static uint32_t microseconds(uint64_t from,uint64_t to)
+@@ -1330,4 +1350,7 @@
+             IOLockUnlock(g.wake_lock);
+         }
++        if(status==kIOReturnSuccess && poll.fence && poll.fence<=UINT32_MAX)
++            nx769j_display_progress(uint32_t(poll.fence));
++        nx769j_note_wait_result(status,timeout_us,waited);
+         native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
+         if(waited>native_adreno_wait_outer[3])native_adreno_wait_outer[3]=waited;
+@@ -1412,8 +1435,4 @@
+                   timeoutLog.saw_wake,timeoutLog.wake_state,timeoutLog.wake_gen,
+                   timeoutLog.cancelled?1u:0u,timeoutLog.count);
+-        if(is_submit &&
+-           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&
+-           &sheng_sched_note_gpu_client_thread)
+-            sheng_sched_note_gpu_client_thread();
+         const bool taken=offered && !pages.held();
+         NativeAdrenoMemory::discardSystem(&pages);
+@@ -1439,4 +1458,7 @@
+     return status;
+ }
++#define NX769J_PRESENTER_TASK 1
++#include "Nx769jGpuMethods.inc"
++#undef NX769J_PRESENTER_TASK
+ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
+ {
+@@ -1444,4 +1466,5 @@
+     const uint64_t entered=mach_absolute_time();
+     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
++    nx769j_methods::completed(method,input,input_size,entered,lockClock,status!=kIOReturnSuccess);
+     if(NativeAdrenoCallRec *ring=native_adreno_call_ring) {
+         const uint32_t held=microseconds(0,lockClock[LockHeld])/16;
+@@ -1485,6 +1508,11 @@
+     }
+
+-    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast)
+-        return native_gop_handoff_call(method-NativeAdrenoHandoffBase,current_task(),input,input_size,output,output_size);
++    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast) {
++        if(!handoffCalls_.enter())return kIOReturnNotReady;
++        const IOReturn reply=nx769j_gop_client_call(this,method-NativeAdrenoHandoffBase,
++            current_task(),input,input_size,output,output_size);
++        if(handoffCalls_.leave())nx769j_gop_client_closed(this);
++        return reply;
++    }
+     if(method==NativeAdrenoExportMethod) {
+         struct Piece {uint32_t generation,total,offset,bytes;};
+@@ -1904,5 +1932,5 @@
+ {
+     if(handler)*handler=nullptr;
+-    if(!handler || !g.published)return kIOReturnNotReady;
++    if(!handler || !g.published || nx769j_gpu_admission_closed())return kIOReturnNotReady;
+     /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so
+      * that a sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. */
+@@ -1955,4 +1983,11 @@
+     }
+     shiftName(native_adreno_metal_diag.opener);
++    const bool gl=owningTask!=kernel_task &&
++        (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2);
++    if(type!=NativeAdrenoPluginOpenType && type!=NativeAdrenoHandoffOpenType && !gl) {
++        __atomic_fetch_add(&native_adreno_metal_diag.foreign_opens,1u,__ATOMIC_RELAXED);
++        __atomic_store_n(&native_adreno_metal_diag.foreign_type,type,__ATOMIC_RELAXED);
++        return kIOReturnUnsupported;
++    }
+     AGXDeviceUserClient *connection=new AGXDeviceUserClient;
+     if(!connection)return kIOReturnNoMemory;
+@@ -1975,4 +2010,8 @@
+     }
+     native_adreno_metal_diag.attach_status=attach_state;
++    if(attach_state!=1) {
++        connection->release();
++        return kIOReturnUnsupported;
++    }
+     const bool providerGrants=(provider && provider->getProperty("NativeSandboxGrantProcess")!=nullptr);
+     uint32_t macf=0;
+@@ -2002,5 +2041,5 @@
+         return kIOReturnSuccess;
+     }
+-    if(owningTask!=kernel_task && (type==NativeAdrenoGlSurfaceOpenType0 || type==NativeAdrenoGlSurfaceOpenType2)) {
++    if(gl) {
+         if(providerGrants || macf || resolver!=uint32_t(kIOReturnSuccess)) {
+             connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
+@@ -2010,12 +2049,4 @@
+         *handler=connection;
+         return kIOReturnSuccess;
+-    }
+-    /* Only the Adreno plugin's open (type NativeAdrenoPluginOpenType) is served. The original IOGPU library opens the accelerator with type 1
+-     * (and an API value in the upper bits) for an IOGPUDeviceUserClient, which this driver is not; refuse it cleanly. */
+-    if(type!=NativeAdrenoPluginOpenType) {
+-        connection->release();
+-        native_adreno_metal_diag.foreign_opens=native_adreno_metal_diag.foreign_opens+1;
+-        native_adreno_metal_diag.foreign_type=type;
+-        return kIOReturnUnsupported;
+     }
+     /* Every process that runs the Adreno plugin opens with its type: on Apple hardware every Metal process opens the AGX user client, and the
+@@ -2042,4 +2073,6 @@
+     else if(!connection->mount(kernel))refusal=kIOReturnBusy;   /* no address space or queue range */
+     if(refusal) {
++        connection->stop(provider);
++        connection->detach(provider);
+         connection->release();
+         native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
+@@ -2182,7 +2215,22 @@
+         return false;
+     }
+-    const bool known=g.submit->fenceProgress(submitted,retired,detail);
++    // Do not signal a display consumer while the GPU lock is dropped for cache acquire.
++    const bool known=!g.retire_in_flight && g.submit->fenceProgress(submitted,retired,detail);
+     if(detail)detail[2]=known?2:3;
+     IOLockUnlock(g.lock);return known;
++}
++// A busy lock gives no evidence. Require software retirement, ring progress
++// and unambiguous hardware and VM state before the owner can release a page.
++extern "C" bool nx769j_display_idle(uint32_t *fence)
++{
++    if(!fence || !g.published || !g.submit || !g.ring || !g.vm || !IOLockTryLock(g.lock))return false;
++    uint32_t issued=0, prefix=0, done[2]={};
++    const bool idle=!g.retire_in_flight && !g.submit->outstanding() && !g.submit->preemption() &&
++        !g.vm->poisoned() && !g.ring->poisoned() &&
++        g.submit->fenceProgress(&issued,&prefix,done) && issued &&
++        issued==prefix && issued==done[0] && issued==g.ring->lastSubmitted() && !done[1];
++    if(idle)*fence=issued;
++    IOLockUnlock(g.lock);
++    return idle;
+ }
+ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)

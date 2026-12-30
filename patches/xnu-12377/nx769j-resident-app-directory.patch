@@ -1,0 +1,44 @@
+Check staged file IDs before a dedicated registry recovery.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9962,6 +9962,17 @@
+ #include "Nx769jLsShadow.inc"
+ #endif
+ 
++#if defined(NX769J_APP_DIRECTORY) && NX769J_APP_DIRECTORY == 1
++#include "Nx769jAppDirectory.inc"
++#endif
++#if defined(NX769J_HFS_LS_ARCHIVE)
++#if !defined(NX769J_APP_DIRECTORY) || NX769J_APP_DIRECTORY != 1
++#error "A physical LS archive requires the application directory check"
++#endif
++extern int nx769j_hfs_physical_active(void);
++#include "Nx769jLsArchive.inc"
++#endif
++
+ static void
+ nx769j_d94_runtime(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount)
+ {
+@@ -9985,6 +9996,9 @@
+ 	if (!error) {
+ 		if (!vnode_isvroot(apps) || !nx769j_readonly_bind(vnode_mount(apps),
+ 		    "/private/var/staged_system_apps", "/Applications", true)) error = EXDEV;
++#if defined(NX769J_APP_DIRECTORY) && NX769J_APP_DIRECTORY == 1
++		if (!error) error = nx769j_app_directory(apps);
++#endif
+ 		vnode_put(apps);
+ 	}
+ 	if (!error) error = nx769j_app_check("/Applications/Preferences.app/Info.plist", false, false);
+@@ -9997,6 +10011,11 @@
+ 		int status = !ready ? ENXIO : error;
+ 		if (!status) status = nx769j_ls_shadow_rebuild(p, scratch, data_root);
+ 		printf("NX769J LS shadow ready=%d apps=%d status=%d\n", ready, error, status);
++#elif defined(NX769J_HFS_LS_ARCHIVE)
++	} else {
++		int status = !ready ? ENXIO : error;
++		if (!status) status = nx769j_ls_archive(p, scratch, data_root);
++		printf("NX769J LS archive ready=%d apps=%d status=%d\n", ready, error, status);
+ #endif
+ 	}
+ }

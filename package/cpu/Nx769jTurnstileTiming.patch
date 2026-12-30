@@ -1,0 +1,325 @@
+--- a/osfmk/kern/turnstile.c
++++ b/osfmk/kern/turnstile.c
+@@ -118,16 +118,17 @@
+ turnstile_destroy(struct turnstile *turnstile);
+ static void
+ turnstile_update_inheritor_workq_priority_chain(struct turnstile *in_turnstile, spl_t s);
++struct nx_pi_marks;
+ static void
+ turnstile_update_inheritor_thread_priority_chain(struct turnstile **in_turnstile,
+-    thread_t *out_thread, int total_hop, turnstile_stats_update_flags_t tsu_flags);
++    thread_t *out_thread, int total_hop, turnstile_stats_update_flags_t tsu_flags, struct nx_pi_marks *pi);
+ static void
+ turnstile_update_inheritor_turnstile_priority_chain(struct turnstile **in_out_turnstile,
+-    int total_hop, turnstile_stats_update_flags_t tsu_flags);
++    int total_hop, turnstile_stats_update_flags_t tsu_flags, struct nx_pi_marks *pi);
+ static void
+ thread_update_waiting_turnstile_priority_chain(thread_t *in_thread,
+     struct turnstile **out_turnstile, int thread_hop, int total_hop,
+-    turnstile_stats_update_flags_t tsu_flags);
++    turnstile_stats_update_flags_t tsu_flags, struct nx_pi_marks *pi);
+ static boolean_t
+ turnstile_update_turnstile_promotion_locked(struct turnstile *dst_turnstile,
+     struct turnstile *src_turnstile);
+@@ -2716,6 +2717,77 @@
+ 	return ret;
+ }
+ 
++// Private NX769J 24A446 diagnostic. Only the outermost masked IPC boost
++// contributes. Preserve the original lock, ticket, propagation and spl paths.
++#if !defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO || !defined(__arm64__) || !(DEVELOPMENT || DEBUG) || !SCHED_HYGIENE_DEBUG
++#error "Expected 24A446 Resident IO with interrupt duration accounting"
++#endif
++struct nx_pi_marks {
++	uint64_t start, last, locks, priority, peak;
++	unsigned site, peak_hop, loops, threads;
++};
++struct nx_pi_slot { struct nx_pi_marks active; } __attribute__((aligned(128)));
++static struct nx_pi_slot nx_pi_slots[8];
++
++enum nx_pi_site {
++	NX_PI_OTHER, NX_PI_SEED, NX_PI_THREAD, NX_PI_NEXT,
++	NX_PI_RESERVE, NX_PI_WAIT, NX_PI_RELOCK, NX_PI_RECOMPUTE,
++	NX_PI_TO_THREAD, NX_PI_TO_TS, NX_PI_FROM_THREAD,
++};
++
++static inline void
++nx_pi_mark(struct nx_pi_marks *m, enum nx_pi_site site, unsigned hop, uint64_t now)
++{
++	if (now < m->last) {
++		m->last = UINT64_MAX;
++		return;
++	}
++	uint64_t delta = now - m->last;
++	m->last = now;
++	if (site >= NX_PI_RECOMPUTE) {
++		m->priority += delta;
++	} else if (site != NX_PI_OTHER) {
++		m->locks += delta;
++	}
++	if (delta > m->peak) {
++		m->peak = delta;
++		m->site = site;
++		m->peak_hop = hop;
++	}
++}
++
++// Each operation still executes exactly once even when timing is inactive.
++#define NX_PI_STEP(name, action) do { \
++	if (pi) nx_pi_mark(pi, NX_PI_OTHER, total_hop, ml_get_timebase()); \
++	action; \
++	if (pi) nx_pi_mark(pi, (name), total_hop, ml_get_timebase()); \
++} while (0)
++
++bool nx769j_pi_panic(const kern_timeout_t *, uint64_t, uint64_t, uint64_t *);
++bool
++nx769j_pi_panic(const kern_timeout_t *to, uint64_t start, uint64_t end, uint64_t *p)
++{
++	unsigned cpu = cpu_number();
++	if (cpu >= 8 || !start || end < start || to != &current_thread()->machine.int_timeout) {
++		return false;
++	}
++	struct nx_pi_marks m = nx_pi_slots[cpu].active;
++	if (m.start != start || m.last < start || m.last > end || m.locks > end - start ||
++	    m.priority > end - start - m.locks) {
++		return false;
++	}
++	nx_pi_mark(&m, NX_PI_OTHER, m.loops, end);
++	p[0] = m.loops;
++	p[1] = m.threads;
++	p[2] = m.locks;
++	p[3] = m.priority;
++	p[4] = end - start - m.locks - m.priority;
++	p[5] = m.site;
++	p[6] = m.peak_hop;
++	p[7] = m.peak;
++	return true;
++}
++
+ /*
+  * Name: turnstile_update_inheritor_priority_chain
+  *
+@@ -2743,7 +2815,17 @@
+ 		return;
+ 	}
+ 
++	struct nx_pi_marks *pi = NULL;
+ 	s = splsched();
++	if (s && turnstile_flags == (TURNSTILE_INHERITOR_TURNSTILE | TURNSTILE_UPDATE_BOOST) &&
++	    turnstile_get_type(inheritor) == TURNSTILE_SYNC_IPC) {
++		unsigned cpu = cpu_number();
++		uint64_t start = current_thread()->machine.int_timeout.start_mt;
++		if (cpu < 8 && start) {
++			pi = &nx_pi_slots[cpu].active;
++			*pi = (struct nx_pi_marks){ .last = start };
++		}
++	}
+ 
+ 	if (turnstile_flags & TURNSTILE_INHERITOR_THREAD) {
+ 		thread = inheritor;
+@@ -2752,8 +2834,8 @@
+ 		thread_recompute_kernel_promotion_locked(thread);
+ 	} else if (turnstile_flags & TURNSTILE_INHERITOR_TURNSTILE) {
+ 		turnstile = inheritor;
+-		waitq_lock(&turnstile->ts_waitq);
+-		turnstile_recompute_priority_locked(turnstile);
++		NX_PI_STEP(NX_PI_SEED, waitq_lock(&turnstile->ts_waitq));
++		NX_PI_STEP(NX_PI_RECOMPUTE, turnstile_recompute_priority_locked(turnstile));
+ 		tsu_flags |= turnstile_get_update_flags_for_above_UI_pri_change(turnstile);
+ 	} else {
+ 		/*
+@@ -2764,6 +2846,7 @@
+ 	}
+ 
+ 	while (turnstile != TURNSTILE_NULL || thread != THREAD_NULL) {
++		if (pi) pi->loops++;
+ 		if (turnstile != TURNSTILE_NULL) {
+ 			if (turnstile->ts_inheritor == NULL) {
+ 				turnstile_stats_update(total_hop + 1, TSU_NO_INHERITOR |
+@@ -2775,10 +2858,10 @@
+ 			}
+ 			if (turnstile->ts_inheritor_flags & TURNSTILE_INHERITOR_THREAD) {
+ 				turnstile_update_inheritor_thread_priority_chain(&turnstile, &thread,
+-				    total_hop, tsu_flags);
++				    total_hop, tsu_flags, pi);
+ 			} else if (turnstile->ts_inheritor_flags & TURNSTILE_INHERITOR_TURNSTILE) {
+ 				turnstile_update_inheritor_turnstile_priority_chain(&turnstile,
+-				    total_hop, tsu_flags);
++				    total_hop, tsu_flags, pi);
+ 			} else if (turnstile->ts_inheritor_flags & TURNSTILE_INHERITOR_WORKQ) {
+ 				turnstile_update_inheritor_workq_priority_chain(turnstile, s);
+ 				turnstile_stats_update(total_hop + 1, TSU_NO_PRI_CHANGE_NEEDED | tsu_flags,
+@@ -2789,12 +2872,17 @@
+ 			}
+ 		} else if (thread != THREAD_NULL) {
+ 			thread_update_waiting_turnstile_priority_chain(&thread, &turnstile,
+-			    thread_hop, total_hop, tsu_flags);
++			    thread_hop, total_hop, tsu_flags, pi);
+ 			thread_hop++;
++			if (pi) pi->threads++;
+ 		}
+ 		total_hop++;
+ 	}
+ 
++	if (pi) {
++		nx_pi_mark(pi, NX_PI_OTHER, total_hop, ml_get_timebase());
++		pi->start = current_thread()->machine.int_timeout.start_mt;
++	}
+ 	splx(s);
+ 	return;
+ }
+@@ -2954,7 +3042,7 @@
+ 	struct turnstile **in_turnstile,
+ 	thread_t *out_thread,
+ 	int total_hop,
+-	turnstile_stats_update_flags_t tsu_flags)
++	turnstile_stats_update_flags_t tsu_flags, struct nx_pi_marks *pi)
+ {
+ 	boolean_t needs_update = FALSE;
+ 	struct turnstile *turnstile = *in_turnstile;
+@@ -2973,11 +3061,11 @@
+ 		return;
+ 	}
+ 
+-	thread_lock(thread_inheritor);
++	NX_PI_STEP(NX_PI_THREAD, thread_lock(thread_inheritor));
+ 
+ 	/* adjust turnstile position in the thread's inheritor list */
+-	needs_update = thread_update_turnstile_promotion_locked(
+-		thread_inheritor, turnstile);
++	NX_PI_STEP(NX_PI_TO_THREAD, needs_update = thread_update_turnstile_promotion_locked(
++		thread_inheritor, turnstile));
+ 
+ 	/*
+ 	 * Check if thread needs further priority propagation,
+@@ -3024,7 +3112,7 @@
+ turnstile_update_inheritor_turnstile_priority_chain(
+ 	struct turnstile **in_out_turnstile,
+ 	int total_hop,
+-	turnstile_stats_update_flags_t tsu_flags)
++	turnstile_stats_update_flags_t tsu_flags, struct nx_pi_marks *pi)
+ {
+ 	boolean_t needs_update = FALSE;
+ 	struct turnstile *turnstile = *in_out_turnstile;
+@@ -3044,10 +3132,10 @@
+ 		return;
+ 	}
+ 
+-	waitq_lock(&inheritor_turnstile->ts_waitq);
+-
+-	needs_update = turnstile_update_turnstile_promotion_locked(
+-		inheritor_turnstile, turnstile);
++	NX_PI_STEP(NX_PI_NEXT, waitq_lock(&inheritor_turnstile->ts_waitq));
++
++	NX_PI_STEP(NX_PI_TO_TS, needs_update = turnstile_update_turnstile_promotion_locked(
++		inheritor_turnstile, turnstile));
+ 
+ 	/*
+ 	 * Check if turnstile needs further priority propagation,
+@@ -3095,7 +3183,7 @@
+ 	struct turnstile **out_turnstile,
+ 	int thread_hop,
+ 	int total_hop,
+-	turnstile_stats_update_flags_t tsu_flags)
++	turnstile_stats_update_flags_t tsu_flags, struct nx_pi_marks *pi)
+ {
+ 	boolean_t needs_update = FALSE;
+ 	thread_t thread = *in_thread;
+@@ -3139,15 +3227,17 @@
+ 	 * 2. We are holding other turnstile lock, and doing turnstile free when we dereference it can cause deadlock
+ 	 * 3. Performance optimization
+ 	 */
+-	if (!waitq_lock_reserve(&waiting_turnstile->ts_waitq, &ticket)) {
++	bool acquired;
++	NX_PI_STEP(NX_PI_RESERVE, acquired = waitq_lock_reserve(&waiting_turnstile->ts_waitq, &ticket));
++	if (!acquired) {
+ 		/* take a reference on thread and snapshot of gencount */
+ 		turnstile_gencount = turnstile_get_gencount(waiting_turnstile);
+ 		thread_reference(thread);
+ 
+ 		/* drop the thread lock and wait for turnstile ticket */
+ 		thread_unlock(thread);
+-		waitq_lock_wait(&waiting_turnstile->ts_waitq, ticket);
+-		thread_lock(thread);
++		NX_PI_STEP(NX_PI_WAIT, waitq_lock_wait(&waiting_turnstile->ts_waitq, ticket));
++		NX_PI_STEP(NX_PI_RELOCK, thread_lock(thread));
+ 
+ 		/* Check if the gencount matches and thread is still waiting on same turnstile */
+ 		if (turnstile_gencount != turnstile_get_gencount(waiting_turnstile) ||
+@@ -3170,7 +3260,7 @@
+ 	}
+ 
+ 	/* adjust thread's position on turnstile waitq */
+-	needs_update = turnstile_update_thread_promotion_locked(waiting_turnstile, thread);
++	NX_PI_STEP(NX_PI_FROM_THREAD, needs_update = turnstile_update_thread_promotion_locked(waiting_turnstile, thread));
+ 
+ 	/*
+ 	 * Check if thread needs further priority propagation,
+@@ -3192,6 +3282,9 @@
+ 	thread_unlock(thread);
+ 	*out_turnstile = waiting_turnstile;
+ }
++
++
++#undef NX_PI_STEP
+ 
+ /*
+  * Name: turnstile_stats_update
+--- a/osfmk/kern/timeout.c
++++ b/osfmk/kern/timeout.c
+@@ -311,7 +311,29 @@
+ #if (DEVELOPMENT || DEBUG) && defined(__arm64__)
+-	/* The resident observer only gets the first bounded panic string.
+-	 * Collect callers after the fatal decision, never on the IRQ fast path. */
+-	if (type == KERN_TIMEOUT_INTERRUPT) {
+-		uintptr_t pc[8] = { 0 };
+-		unsigned int n = backtrace(pc, 8, NULL, NULL);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && SCHED_HYGIENE_DEBUG
++	if (type == KERN_TIMEOUT_PREEMPTION) {
++		/* The outermost disable already saved a short trace. Stop at its
++		 * terminator, since later words can belong to a previous timeout.
++		 * Collect the matching exit only after the fatal decision. */
++		_Static_assert(TO_BT_FRAMES == 3, "Review the saved preemption trace");
++		uintptr_t exit_pc[8] = { 0 };
++		const uintptr_t first = to->bt[0];
++		const uintptr_t second = first ? to->bt[1] : 0;
++		const uintptr_t third = second ? to->bt[2] : 0;
++		const unsigned int used = third ? 3 : second ? 2 : first ? 1 : 0;
++		unsigned int n = backtrace(exit_pc, 8, NULL, NULL);
++		/* Whole microseconds avoid ambiguous decimal remainders. */
++		panic_plain("%s gross %llu us, net %llu us >= %llu us nx_preempt=%llu,%llu enter[%u]=%llx,%llx,%llx exit[%u]=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx (start: %llu, end: %llu)%s",
++		    prefix, gross_us, net_us, threshold_us, thread_tid(current_thread()), net_duration,
++		    used, (unsigned long long)first, (unsigned long long)second, (unsigned long long)third,
++		    n, (unsigned long long)exit_pc[0], (unsigned long long)exit_pc[1],
++		    (unsigned long long)exit_pc[2], (unsigned long long)exit_pc[3],
++		    (unsigned long long)exit_pc[4], (unsigned long long)exit_pc[5],
++		    (unsigned long long)exit_pc[6], (unsigned long long)exit_pc[7], start_mt, end_mt, cpi);
++	}
++#endif
++	/* The resident observer only gets the first bounded panic string.
++	 * Collect callers after the fatal decision, never on the IRQ fast path. */
++	if (type == KERN_TIMEOUT_INTERRUPT) {
++		uintptr_t pc[8] = { 0 };
++		unsigned int n = backtrace(pc, 8, NULL, NULL);
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(__arm64__) && (DEVELOPMENT || DEBUG) && SCHED_HYGIENE_DEBUG
+@@ -329,6 +351,20 @@
+ 			    (unsigned long long)parts[2], (unsigned long long)parts[3], start_mt, end_mt, cpi);
+ 		}
+ #endif
++		extern bool nx769j_pi_panic(const kern_timeout_t *, uint64_t, uint64_t, uint64_t *);
++		uint64_t pi[8];
++		if (nx769j_pi_panic(to, start_mt, end_mt, pi)) {
++			panic_plain("%s %s nx_pi_ticks=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu nx_irq[%u]=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx (start: %llu, end: %llu)%s",
++			    prefix, duration,
++			    (unsigned long long)pi[0], (unsigned long long)pi[1],
++			    (unsigned long long)pi[2], (unsigned long long)pi[3],
++			    (unsigned long long)pi[4], (unsigned long long)pi[5],
++			    (unsigned long long)pi[6], (unsigned long long)pi[7],
++			    n, (unsigned long long)pc[0], (unsigned long long)pc[1],
++			    (unsigned long long)pc[2], (unsigned long long)pc[3],
++			    (unsigned long long)pc[4], (unsigned long long)pc[5],
++			    (unsigned long long)pc[6], (unsigned long long)pc[7], start_mt, end_mt, cpi);
++		}
+ 		if (nx769j_waitq_panic(to, start_mt, end_mt, parts)) {
+ 			panic_plain("%s %s nx_irq[%u]=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx nx_wq_ticks=%llu,%llu,%llu,%llu (start: %llu, end: %llu)%s",
+ 			    prefix, duration, n, (unsigned long long)pc[0], (unsigned long long)pc[1],

@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "Nx769jWifiBoard.h"
 #include "WcnPower.h"
+#include "../firmware/charger/owner/NxRailReport.h"
 
 namespace nx_radio {
 // A VRM command block starts at offset 0. Offsets 4 and 8 are enable
@@ -41,6 +42,18 @@ int bindWcnPower(const WcnProvider &, const uint8_t *db, size_t bytes);
 struct WcnVote {
     uint32_t address, millivolts, enabled;
 };
+// Both admission and DRV2 binding use the same CNSS limits. A rail that
+// is already enabled will be left untouched. USB/audio own L15B and UFS
+// owns L3C and S1C, so none of these three may be raised from idle here.
+inline bool wcnVoltageValid(unsigned i, uint32_t mv) {
+    static constexpr unsigned low[] = {1800, 1200, 1776, 1224, 904, 1856, 500, 300};
+    static constexpr unsigned high[] = {1800, 1200, 1860, 1348, 1064, 2000, 1036, 1004};
+    return i < 8 && mv >= low[i] && mv <= high[i];
+}
+inline bool wcnStateValid(unsigned i, uint32_t mv, uint32_t enabled) {
+    return i < 8 && enabled <= 1 && (enabled ? mv == supplies[i].microvolts / 1000U :
+                                     i != 0 && i != 1 && i != 3);
+}
 // Optional exclusive PCIe session. claim can sleep under the WCN lock.
 // release must handle partial claims, including a claim that returned false.
 // owned and quiesced cannot sleep. No callback may call the WCN API.
@@ -77,6 +90,24 @@ struct WcnRsc {
     void (*write)(void *, unsigned, uint32_t);
     void (*delayUs)(void *, unsigned);
 };
+// Independent Bluetooth-only handoff. The AP owner supplies its own eight
+// prior votes, pins the current boot epoch and excludes WLAN transitions,
+// other rail writers and DRV2 IRQ handlers. The report is only a cross-check.
+// owned attests the supplied original votes for the entire lease. ready
+// covers UART14, its clock and IRQ, GPIO17 and GPIO24..27. quiesced confirms
+// BT shutdown before any rail withdrawal. Callbacks cannot sleep or reenter.
+struct BluetoothOwner {
+    uint64_t epoch;
+    WcnVote prior[8];
+    void *context;
+    bool (*owned)(void *, uint64_t epoch, const WcnVote *prior, unsigned count);
+    bool (*ready)(void *, uint64_t epoch);
+    bool (*quiesced)(void *, uint64_t epoch);
+};
+// Bind once before starting the Bluetooth worker. Keep report and callback
+// contexts pinned for this boot. Binding issues no hardware transactions.
+int bindBluetoothOwner(const BluetoothOwner &, const volatile NX_RAIL_REPORT *,
+                       const WcnRsc &, const uint32_t *db, size_t bytes);
 int bindWcnDrv2(const WcnGrant &, const WcnRsc &, const uint32_t *db, size_t bytes);
 #ifdef KERNEL
 int bindWcnDrv2(const WcnGrant &, volatile uint32_t *drv2, size_t mappedBytes,

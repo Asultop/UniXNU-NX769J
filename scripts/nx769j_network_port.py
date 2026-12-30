@@ -8,11 +8,12 @@ controller, writes firmware, or changes a device.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 import hashlib
 import json
-from pathlib import Path
-import re
-from functools import lru_cache
+from os import stat_result
+from pathlib import Path, PureWindowsPath
+import stat
 
 if __package__:
     from . import nx769j_bluetooth as bluetooth
@@ -83,7 +84,8 @@ SOURCE_PINS = {
     "qca_bluetooth": {
         "path": "drivers/QcaBluetooth",
         "commit": "a47409377c4f150fa8a92e5c6199a1c9bb376e2b",
-        "tree_sha256": "ac4840d024af1b46222b808857ae5ab46f04d543b18cac2464fbcfdc3b38cd83",
+        # Board Git tree 753c80ac3facdc8273fad8f9f31ebaf131bbe06f, 46 files.
+        "tree_sha256": "eabd96ee22b53e5c3ed2cc08aa99cbc0a5cd020806076f45e47083ce9df50ae9",
     },
     "qcom_dwc3": {
         "path": "drivers/QcomDwc3",
@@ -157,30 +159,71 @@ def check_bluetooth(paths: list[Path]) -> list[dict]:
     return reports
 
 
-@lru_cache(maxsize=8)
-def tree_identity(path: Path) -> str:
+_GENERATED_DIRS = {"out", "build", "__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+
+
+def _linked(info: stat_result) -> bool:
+    # Windows junctions can report a directory even with follow_symlinks=False.
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _source_files(path: Path) -> Iterator[Path]:
+    for item in path.iterdir():
+        if item.name == ".git":
+            continue
+        info = item.lstat()
+        if _linked(info):
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            if item.name not in _GENERATED_DIRS and not (path.name == "Ath12kWifi" and item.name == "deps"):
+                yield from _source_files(item)
+        elif stat.S_ISREG(info.st_mode) and item.suffix not in {".pyc", ".pyo"}:
+            yield item
+
+
+def _source_tree(path: Path) -> tuple[int, int, str] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if _linked(info) or not stat.S_ISDIR(info.st_mode):
+        return None
+    # Match build-nx769j-wifi.py on every host. Keep the original case and
+    # bytes in the digest, using the spelling to break case-insensitive ties.
+    names = [p.relative_to(path).as_posix() for p in _source_files(path)]
+    names.sort(key=lambda name: (PureWindowsPath(name), name))
     digest = hashlib.sha256()
-    for item in sorted(p for p in path.rglob("*") if p.is_file()):
-        relative = item.relative_to(path).as_posix().encode("utf8")
-        data = item.read_bytes()
+    size = 0
+    for name in names:
+        relative = name.encode("utf8")
+        data = (path / name).read_bytes()
+        size += len(data)
         digest.update(len(relative).to_bytes(4, "big"))
         digest.update(relative)
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
-    return digest.hexdigest()
+    return len(names), size, digest.hexdigest()
+
+
+def tree_identity(path: Path) -> str:
+    tree = _source_tree(path)
+    if tree is None:
+        raise ValueError(f"Expected a local source directory: {path}")
+    return tree[2]
 
 
 def source_inventory() -> dict:
     result = {}
     for name, pin in SOURCE_PINS.items():
         path = ROOT / pin["path"]
-        files = [p for p in path.rglob("*") if p.is_file()] if path.is_dir() else []
-        actual = tree_identity(path) if path.is_dir() else None
+        tree = _source_tree(path)
+        files, size, actual = tree if tree is not None else (0, 0, None)
         result[name] = {
             "path": pin["path"],
-            "present": path.is_dir(),
-            "files": len(files),
-            "bytes": sum(p.stat().st_size for p in files),
+            "present": tree is not None,
+            "files": files,
+            "bytes": size,
             "commit": pin["commit"],
             "tree_sha256": actual,
             "identity_ok": actual == pin["tree_sha256"],

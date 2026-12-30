@@ -147,7 +147,7 @@ def observer_frames(raw, text):
               (f' at {frame.us} us' if frame.us is not None else ' (untimed)') for frame in frames]
     # An entire image can be lost before the first row reaches the observer.
     metadata = {f.sequence: (f.copy, f.us) for f in frames}
-    announced = re.findall(r'NX769J GOP sample=([1-7]) copy=(\d{1,10}) us=(\d{1,20})\b', text)
+    announced = re.findall(r'NX769J GOP sample=([1-9]|1[0-2]) copy=(\d{1,10}) us=(\d{1,20})\b', text)
     for seq, copy, us in dict.fromkeys(announced):
         if int(seq) not in metadata:
             partial.append(f'no complete image for sample {seq}')
@@ -254,7 +254,7 @@ def observer_spans(text):
         else:
             if runs:
                 yield f'GOP {name} spans', 'INFO', '; '.join(runs) + '; pixel samples only'
-    samples = dict.fromkeys(re.findall(prefix + r'sample=([1-7]) copy=(\d{1,10}) us=(\d{1,20}) '
+    samples = dict.fromkeys(re.findall(prefix + r'sample=([1-9]|1[0-2]) copy=(\d{1,10}) us=(\d{1,20}) '
                                       r'capture_us=(\d{1,20})\r?$', text, re.M))
     if samples:
         details = ', '.join(f'#{n} {elapsed} us' for n, _, _, elapsed in samples)

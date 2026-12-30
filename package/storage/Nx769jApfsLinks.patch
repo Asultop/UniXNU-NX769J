@@ -1,0 +1,484 @@
+Preserve one read-only vnode per inode while resolving the caller's hard link.
+
+--- a/apfs.h
++++ b/apfs.h
+@@ -172,6 +172,15 @@
+ 	uint32_t           am_nsynth;
+ };
+
++/* Only multiply linked regular files need these slots. The vnode owns
++ * the storage. Numeric thread IDs never retain or dereference a thread. */
++struct apfs_origins {
++	struct apfs_origin fallback;
++	struct apfs_origin entries[4];
++	uint64_t threads[4];
++	unsigned next;
++};
++
+ /* The private part of a vnode: which object it is. */
+ struct apfs_node {
+ 	struct apfs_node  *an_next;     /* the hash chain */
+@@ -202,6 +211,7 @@
+ 	 * Put in once (atomically), read without the lock, freed with the vnode.
+ 	 */
+ 	struct apfs_link  *an_link;
++	struct apfs_origins *an_origins;
+ 	/* read(2) through the page cache: where a reader in order would read next, and how much it was given ahead (hints, atomic) */
+ 	uint64_t           an_read_next;
+ 	uint32_t           an_read_window;
+@@ -224,6 +234,8 @@
+ int apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx);
+ int apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
+     struct componentname *cnp, vnode_t *vpp);
++int apfs_note_origin(vnode_t, vnode_t, struct componentname *, uint64_t);
++void apfs_current_origin(struct apfs_node *, struct apfs_origin *);
+ void apfs_node_detach(struct apfs_node *an);
+
+ /* the breakdown of where the time went, straight to the log (apfs_vfsops.c) */
+--- a/apfs_lib.c
++++ b/apfs_lib.c
+@@ -1675,8 +1675,36 @@
+
+ /* ------------------------------------------------------------------ directories */
+
+-int
+-apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
++/* Only the matching entry needs a sibling. Validate every descriptor
++ * before accepting it, including padding and a possible duplicate ID. */
++static int
++apfs_drec_link(const uint8_t *p, size_t len, uint64_t *id)
++{
++	if (len < 4) return EIO;
++	size_t count = le16(p), used = le16(p + 2);
++	if (count > (len - 4) / 4) return EIO;
++	size_t off = 4 + 4 * count;
++	if (used != len - off) return EIO;
++	uint64_t found = 0;
++	for (size_t i = 0; i < count; i++) {
++		const uint8_t *field = p + 4 + 4 * i;
++		size_t size = le16(field + 2), padded = (size + 7) & ~(size_t)7;
++		if (padded > len - off) return EIO;
++		if (field[0] == APFS_DREC_EXT_TYPE_SIBLING_ID) {
++			if (found || size != 8) return EIO;
++			found = le64(p + off);
++			if (found <= APFS_ROOT_DIR_INO_NUM || found > APFS_OBJ_ID_MASK) return EIO;
++		}
++		off += padded;
++	}
++	if (!found || off != len) return EIO;
++	*id = found;
++	return 0;
++}
++
++static int
++apfs_readdir_internal(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx,
++    uint64_t *link)
+ {
+ 	struct apfs_cursor cur;
+ 	struct apfs_rec rec;
+@@ -1740,10 +1768,22 @@
+ 		file_id = le64(rec.val);
+ 		d_type = (uint8_t)(le16(rec.val + 16) & APFS_DREC_TYPE_MASK);
+ 		error = cb(ctx, name, name_len, file_id, d_type);
++		if (link && error == EEXIST) {
++			/* name_len excludes the terminator. Test the actual key,
++			 * since the copied component has already been terminated. */
++			if (rec.key[(vol->hashed_names ? 12 : 10) + name_len] ||
++			    apfs_drec_link(rec.val + 18, rec.val_len - 18, link)) return EIO;
++		}
+ 		if (error) {
+ 			return error;
+ 		}
+ 	}
++}
++
++int
++apfs_readdir(struct apfs_vol *vol, uint64_t dir_id, apfs_dir_cb cb, void *ctx)
++{
++	return apfs_readdir_internal(vol, dir_id, cb, ctx, NULL);
+ }
+
+ struct lookup_ctx {
+@@ -1910,7 +1950,7 @@
+  */
+ static int
+ lookup_hashed(struct apfs_vol *vol, uint64_t dir_id, const char *name, size_t name_len,
+-    uint64_t *file_id, uint8_t *d_type)
++    uint64_t *file_id, uint8_t *d_type, uint64_t *link)
+ {
+ 	struct seek_target t = { .obj_id = dir_id, .type = APFS_TYPE_DIR_REC,
+ 		                 .with_nlh = true };
+@@ -1955,6 +1995,10 @@
+ 			if (d_type != NULL) {
+ 				*d_type = (uint8_t)(le16(rec.val + 16) & APFS_DREC_TYPE_MASK);
+ 			}
++			if (link) {
++				if (rec.key[12 + len - 1]) return EIO;
++				return apfs_drec_link(rec.val + 18, rec.val_len - 18, link);
++			}
+ 			return 0;
+ 		}
+ 	}
+@@ -2000,14 +2044,14 @@
+ }
+ #endif
+
+-int
+-apfs_lookup(struct apfs_vol *vol, uint64_t dir_id, const char *name, size_t name_len,
+-    uint64_t *file_id, uint8_t *d_type)
++static int
++apfs_lookup_internal(struct apfs_vol *vol, uint64_t dir_id, const char *name, size_t name_len,
++    uint64_t *file_id, uint8_t *d_type, uint64_t *link)
+ {
+ 	struct lookup_ctx lc;
+ 	int error;
+
+-	error = lookup_hashed(vol, dir_id, name, name_len, file_id, d_type);
++	error = lookup_hashed(vol, dir_id, name, name_len, file_id, d_type, link);
+ 	if (error != EAGAIN) {
+ 		vol->nx->lookups_hashed++;
+ 		return error;
+@@ -2017,7 +2061,7 @@
+ 	lc.name = name;
+ 	lc.name_len = name_len;
+ 	lc.fold = (vol->incompat & APFS_INCOMPAT_CASE_INSENSITIVE) != 0;
+-	error = apfs_readdir(vol, dir_id, lookup_cb, &lc);
++	error = apfs_readdir_internal(vol, dir_id, lookup_cb, &lc, link);
+ 	if (error && error != EEXIST) {
+ 		return error;
+ 	}
+@@ -2031,6 +2075,70 @@
+ 		*d_type = lc.d_type;
+ 	}
+ 	return 0;
++}
++
++int
++apfs_lookup(struct apfs_vol *vol, uint64_t dir_id, const char *name, size_t name_len,
++    uint64_t *file_id, uint8_t *d_type)
++{
++	return apfs_lookup_internal(vol, dir_id, name, name_len, file_id, d_type, NULL);
++}
++
++int
++apfs_link_file(struct apfs_vol *vol, uint64_t link, uint64_t *file)
++{
++	struct apfs_cursor cur;
++	struct apfs_rec rec;
++	if (link <= APFS_ROOT_DIR_INO_NUM || link > APFS_OBJ_ID_MASK) return ENOENT;
++	int error = apfs_seek(&vol->tree, link, APFS_TYPE_SIBLING_MAP, &cur);
++	if (!error) error = apfs_cursor_next(&cur, &rec);
++	if (error) return error;
++	if (rec.obj_id != link || rec.type != APFS_TYPE_SIBLING_MAP) return ENOENT;
++	if (rec.key_len != 8 || !rec.val || rec.val_len != 8) return EIO;
++	uint64_t id = le64(rec.val);
++	if (id <= APFS_ROOT_DIR_INO_NUM || id > APFS_OBJ_ID_MASK || id == link) return EIO;
++	*file = id;
++	return 0;
++}
++
++/* Resolve a particular sibling, a lookup component, or the inode's
++ * fallback parent. Validate both directions before publishing a name. */
++int
++apfs_link_origin(struct apfs_vol *vol, uint64_t file, uint64_t link, uint64_t parent,
++    const char *name, size_t len, struct apfs_origin *out)
++{
++	struct apfs_cursor cur;
++	struct apfs_rec rec;
++	bool fold = (vol->incompat & APFS_INCOMPAT_CASE_INSENSITIVE) != 0;
++	int error = apfs_seek(&vol->tree, file, APFS_TYPE_SIBLING_LINK, &cur);
++	if (error) return error;
++	for (;;) {
++		error = apfs_cursor_next(&cur, &rec);
++		if (error) return error;
++		if (rec.obj_id != file || rec.type != APFS_TYPE_SIBLING_LINK) return ENOENT;
++		if (rec.key_len != 16 || !rec.key || !rec.val || rec.val_len < 12) return EIO;
++		uint64_t sibling = le64(rec.key + 8), dir = le64(rec.val);
++		if ((link && sibling != link) || (parent && dir != parent)) continue;
++		size_t n = le16(rec.val + 8);
++		const char *s = (const char *)rec.val + 10;
++		if (dir < APFS_ROOT_DIR_INO_NUM || dir > APFS_OBJ_ID_MASK || dir == file ||
++		    n < 2 || n > sizeof(out->name) || n != rec.val_len - 10 ||
++		    s[n - 1] || memchr(s, 0, n - 1) || memchr(s, '/', n - 1) ||
++		    (s[0] == '.' && (n == 2 || (n == 3 && s[1] == '.')))) return EIO;
++		if (name && !names_equal(s, n - 1, name, len, fold)) continue;
++		/* Following a cursor can invalidate rec.key and rec.val. */
++		struct apfs_origin result = { .parent = dir, .link = sibling };
++		memcpy(result.name, s, n);
++		uint64_t mapped, entry, entry_link;
++		uint8_t kind;
++		error = apfs_link_file(vol, sibling, &mapped);
++		if (error || mapped != file) return error && error != ENOENT ? error : EIO;
++		error = apfs_lookup_internal(vol, dir, result.name, n - 1, &entry, &kind, &entry_link);
++		if (error || entry != file || entry_link != sibling || kind != APFS_DT_REG)
++			return error && error != ENOENT ? error : EIO;
++		*out = result;
++		return 0;
++	}
+ }
+
+ int
+--- a/apfs_lib.h
++++ b/apfs_lib.h
+@@ -499,6 +499,16 @@
+  * lookup for anything that is not a plain file.
+  */
+ int apfs_inode_size(struct apfs_vol *vol, const struct apfs_inode *ino, uint64_t *size);
++/* A copied link identity, independent of the metadata block cache. */
++struct apfs_origin {
++	uint64_t parent;
++	uint64_t link;
++	char name[256];
++};
++int apfs_link_file(struct apfs_vol *, uint64_t, uint64_t *);
++int apfs_link_origin(struct apfs_vol *, uint64_t, uint64_t, uint64_t,
++    const char *, size_t, struct apfs_origin *);
++
+ int apfs_lookup(struct apfs_vol *vol, uint64_t dir_id, const char *name, size_t name_len,
+     uint64_t *file_id, uint8_t *d_type);
+ int apfs_path_lookup(struct apfs_vol *vol, const char *path, uint64_t *file_id,
+--- a/apfs_vfsops.c
++++ b/apfs_vfsops.c
+@@ -493,9 +493,66 @@
+ 	return (uint32_t)((obj_id ^ (obj_id >> 17)) % APFS_HASH_BUCKETS);
+ }
+
++/* All origin updates use the mount lock. Never call a vnode operation
++ * under it. No cursor, component pointer or thread object escapes. */
++static const struct apfs_origin *
++apfs_origin_for(const struct apfs_origins *origins, uint64_t tid)
++{
++	for (unsigned i = 0; i < 4; ++i)
++		if (origins->threads[i] && origins->threads[i] == tid) return &origins->entries[i];
++	return &origins->fallback;
++}
++
++static void
++apfs_origin_save(struct apfs_origins *origins, uint64_t tid, const struct apfs_origin *value)
++{
++	unsigned i;
++	for (i = 0; i < 4; ++i)
++		if (origins->threads[i] == tid) break;
++	if (i == 4) i = origins->next++ % 4;
++	origins->entries[i] = *value;
++	origins->threads[i] = tid;
++}
++
++void
++apfs_current_origin(struct apfs_node *an, struct apfs_origin *out)
++{
++	uint64_t tid = thread_tid(current_thread());
++	apfs_lock_inner(an->an_mount);
++	*out = *apfs_origin_for(an->an_origins, tid);
++	apfs_unlock_inner(an->an_mount);
++}
++
++int
++apfs_note_origin(vnode_t vp, vnode_t dvp, struct componentname *cnp, uint64_t link)
++{
++	struct apfs_node *an = APFS_VP(vp);
++	struct apfs_origins *origins = an->an_origins;
++	if (!origins) return link ? EIO : 0;
++	struct apfs_mount *am = an->an_mount;
++	uint64_t tid = thread_tid(current_thread());
++	uint64_t parent = dvp ? APFS_VP(dvp)->an_id : 0;
++	struct apfs_origin origin;
++	int error = 0;
++
++	apfs_lock(am);
++	origin = origins->fallback;
++	if (link || (cnp && (parent != origin.parent ||
++	    strlen(origin.name) != (size_t)cnp->cn_namelen ||
++	    memcmp(origin.name, cnp->cn_nameptr, cnp->cn_namelen)))) {
++		error = apfs_link_origin(&am->am_vol, an->an_id, link, parent,
++		    cnp ? cnp->cn_nameptr : NULL, cnp ? (size_t)cnp->cn_namelen : 0, &origin);
++	}
++	if (!error && (origin.link >= APFS_SYNTH_BASE || origin.parent >= APFS_SYNTH_BASE))
++		error = EIO;
++	if (!error) apfs_origin_save(origins, tid, &origin);
++	apfs_unlock(am);
++	return error;
++}
++
+ /* The vnode for an object, making one if there is not one already. */
+-int
+-apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
++static int
++apfs_node_shared(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
+     struct componentname *cnp, vnode_t *vpp)
+ {
+ 	struct vnode_fsparam vfsp;
+@@ -508,12 +565,19 @@
+ 	enum vtype vtype;
+ 	int error;
+
++	struct apfs_origin fallback;
++	unsigned attempts = 0;
++retry:
++	/* Only competing hard-link creators and reclaim enter the retry path. */
++	if (attempts++ >= 4) return EAGAIN;
++	bzero(&fallback, sizeof(fallback));
+ 	/* already have one? */
+ 	apfs_lock(am);
+ 	for (an = am->am_hash[b]; an != NULL; an = an->an_next) {
+ 		if (an->an_id == obj_id && an->an_attached) {
+ 			vnode_t vp = an->an_vp;
+ 			uint32_t vid = vnode_vid(vp);
++			bool linked = an->an_origins != NULL;
+
+ 			apfs_unlock(am);
+ 			if (vnode_getwithvid(vp, vid) == 0) {
+@@ -533,7 +597,9 @@
+ 				*vpp = vp;
+ 				return 0;
+ 			}
+-			/* it was going away under us: fall through and make a new one */
++			/* Reclaim may have freed an. Only use the locked snapshot.
++			 * Ordinary vnodes still proceed to inode lookup as before. */
++			if (linked) goto retry;
+ 			apfs_lock(am);
+ 			break;
+ 		}
+@@ -577,6 +643,13 @@
+ 				}
+ 			}
+ 		}
++	}
++	if (!error && (ino.mode & APFS_S_IFMT) == APFS_S_IFREG && ino.nchildren > 1) {
++		error = apfs_link_origin(&am->am_vol, obj_id, 0, ino.parent_id, NULL, 0, &fallback);
++		if (!error && (fallback.link >= APFS_SYNTH_BASE || fallback.parent >= APFS_SYNTH_BASE))
++			error = EIO;
++		/* A volume without sibling records retains its inode-only behavior. */
++		if (error == ENOENT) error = 0;
+ 	}
+ 	/*
+ 	 * A cold directory VGET has no lookup component. XNU needs v_name
+@@ -641,14 +714,36 @@
+ 	/* let VFS cache the name only when it came from a lookup that has one */
+ 	vfsp.vnfs_flags = (dvp != NULL && cnp != NULL) ? 0 : VNFS_NOCACHE;
+
++	if (fallback.link) {
++		an->an_origins = kalloc_type(struct apfs_origins, Z_WAITOK | Z_ZERO);
++		if (!an->an_origins) {
++			kfree_type(struct apfs_node, an);
++			return ENOMEM;
++		}
++		an->an_origins->fallback = fallback;
++		/* Do not publish a candidate before checking the shared hash. */
++		vfsp.vnfs_flags |= VNFS_NOCACHE;
++	}
+ 	error = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vfsp, &an->an_vp);
+ 	if (error) {
++		if (an->an_origins) kfree_type(struct apfs_origins, an->an_origins);
+ 		kfree_type(struct apfs_node, an);
+ 		return error;
+ 	}
+ 	vnode_settag(an->an_vp, VT_OTHER);
++	if (an->an_origins) vnode_setmultipath(an->an_vp);
+
+ 	apfs_lock(am);
++	if (an->an_origins) {
++		for (struct apfs_node *other = am->am_hash[b]; other; other = other->an_next) {
++			if (other->an_id != obj_id || !other->an_attached) continue;
++			vnode_t loser = an->an_vp;
++			apfs_unlock(am);
++			vnode_recycle(loser);
++			vnode_put(loser);
++			goto retry;
++		}
++	}
+ 	an->an_next = am->am_hash[b];
+ 	am->am_hash[b] = an;
+ 	an->an_attached = true;
+@@ -657,6 +752,20 @@
+
+ 	*vpp = an->an_vp;
+ 	return 0;
++}
++
++int
++apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
++    struct componentname *cnp, vnode_t *vpp)
++{
++	int error = apfs_node_shared(am, obj_id, dvp, cnp, vpp);
++	if (error) return error;
++	error = apfs_note_origin(*vpp, dvp, cnp, 0);
++	if (error) {
++		vnode_put(*vpp);
++		*vpp = NULLVP;
++	}
++	return error;
+ }
+
+ /* A synthetic directory by where it is and its name; with am_lock held. */
+@@ -1428,7 +1537,23 @@
+ static int
+ apfs_vget(mount_t mp, ino64_t ino, vnode_t *vpp, __unused vfs_context_t ctx)
+ {
+-	return apfs_node_vnode(APFS_MP(mp), (uint64_t)ino, NULLVP, NULL, vpp);
++	struct apfs_mount *am = APFS_MP(mp);
++	uint64_t id = (uint64_t)ino, file;
++	int error = apfs_node_vnode(am, id, NULLVP, NULL, vpp);
++	if (error != ENOENT || id >= APFS_SYNTH_BASE) return error;
++	apfs_lock(am);
++	error = apfs_link_file(&am->am_vol, id, &file);
++	apfs_unlock(am);
++	if (error) return error;
++	if (file >= APFS_SYNTH_BASE) return EIO;
++	error = apfs_node_shared(am, file, NULLVP, NULL, vpp);
++	if (error) return error;
++	error = apfs_note_origin(*vpp, NULLVP, NULL, id);
++	if (error) {
++		vnode_put(*vpp);
++		*vpp = NULLVP;
++	}
++	return error;
+ }
+
+ static int
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -290,7 +290,12 @@
+ 	error = cache_lookup(dvp, ap->a_vpp, cnp);
+ 	if (error == -1) {
+ 		os_atomic_inc(&am->am_lookup_positive_hits, relaxed);
+-		return 0;
++		error = apfs_note_origin(*ap->a_vpp, dvp, cnp, 0);
++		if (error) {
++			vnode_put(*ap->a_vpp);
++			*ap->a_vpp = NULLVP;
++		}
++		return error;
+ 	}
+ 	if (error == ENOENT) {
+ 		os_atomic_inc(&am->am_lookup_negative_hits, relaxed);
+@@ -368,8 +373,19 @@
+ 	VATTR_RETURN(vap, va_mode, ino.mode & 07777);
+ 	VATTR_RETURN(vap, va_flags, ino.bsd_flags);
+ 	VATTR_RETURN(vap, va_fileid, an->an_id);
+-	VATTR_RETURN(vap, va_linkid, an->an_id);
+-	VATTR_RETURN(vap, va_parentid, ino.parent_id);
++	if (an->an_origins) {
++		struct apfs_origin origin;
++		apfs_current_origin(an, &origin);
++		VATTR_RETURN(vap, va_linkid, origin.link);
++		VATTR_RETURN(vap, va_parentid, origin.parent);
++		if (VATTR_IS_ACTIVE(vap, va_name) && vap->va_name) {
++			strlcpy(vap->va_name, origin.name, MAXPATHLEN);
++			VATTR_SET_SUPPORTED(vap, va_name);
++		}
++	} else {
++		VATTR_RETURN(vap, va_linkid, an->an_id);
++		VATTR_RETURN(vap, va_parentid, ino.parent_id);
++	}
+ 	VATTR_RETURN(vap, va_fsid, (uint32_t)vfs_statfs(am->am_mp)->f_fsid.val[0]);
+ 	VATTR_RETURN(vap, va_filerev, 0);
+ 	VATTR_RETURN(vap, va_gen, 0);
+@@ -1171,6 +1187,7 @@
+ 		if (an->an_link != NULL) {
+ 			kfree_data(an->an_link, sizeof(*an->an_link) + an->an_link->len);
+ 		}
++		if (an->an_origins) kfree_type(struct apfs_origins, an->an_origins);
+ 		kfree_type(struct apfs_node, an);
+ 	}
+ 	return 0;

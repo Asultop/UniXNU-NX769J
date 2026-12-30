@@ -9,6 +9,22 @@ writer, doorbell provider or live Battmgr sample.
 
 ## Board evidence
 
+### Cold and running link lifetimes
+
+The cold path checks unique uncached items 429 and 478 through 480,
+the single AP/ADSP partition, 443 slot identity, negotiated features,
+cache line geometry and restart state. A later 480 must be a new
+allocation. Reusing another allocation cannot establish the RX FIFO.
+The direct path checks the actual signal store. On an established PIL
+channel a valid close sends CLOSE_ACK and CLOSE together before retirement.
+An untouched full TX ring can retry. A failed notification after a
+published batch cannot be replayed.
+
+Thirteen malformed host cases previously rang VERSION. Each now leaves
+TX head and doorbell count at zero. The valid control advances eight
+bytes and signals once. The [cold battery sequence](../package/battery/adsp/BatteryReadiness.md#pas-and-the-first-peer-sample)
+documents the separate low-state enrollment and readout.
+
 The RAM33 `hw-ram33/verified.json` readback was
 `7dabf24b1197eab33f5eafecdcc53d30c1db1a50f3acccf9a1c1c776cf349d69`.
 The 167350-byte `boot.cdc` has SHA-256

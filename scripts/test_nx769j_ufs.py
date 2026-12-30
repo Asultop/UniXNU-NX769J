@@ -166,7 +166,8 @@ class VolatileRamTest(unittest.TestCase):
                              'logical != nx_owner::Page * nx_owner::Blocks'):
                 self.assertIn(required, text)
             for forbidden in ('native_ufs_store_', 'ml_static_mfree', 'IODTFreeLoaderInfo',
-                              'attachStore(', 'PersistOverlay.h', 'DirectDisk.h'):
+                              'attachStore(', 'PersistOverlay.h', 'DirectDisk.h',
+                              'kMaxTransferBytes', 'kIOMaximumByteCountWriteKey', 'tryTakeStage('):
                 self.assertNotIn(forbidden, text)
             changed = work / 'changed'
             changed.mkdir()
@@ -229,10 +230,34 @@ class UfsTest(unittest.TestCase):
                 self.assertNotIn(key, staged_layout)
             for name in BUILDER['STAGED']:
                 self.assertTrue((work / name).is_file(), name)
+            commands = (work / 'RootCommands.h').read_text()
+            self.assertIn('static uint32_t gSpinUs = 40;', commands)
+            self.assertNotIn('static uint32_t gSpinUs = 200;', commands)
             native = (Path(SOURCE) / 'NativeUfs.cpp').read_text()
             self.assertEqual((work / 'NativeUfs.cpp').read_text(),
-                             BUILDER['rewrite_scratch_native'](native))
-            self.assertEqual((work / 'NativeUfs.cpp').read_text().count('rootScratchAlloc'), 2)
+                             BUILDER['rewrite_completion_wait'](BUILDER['rewrite_scratch_native'](native)))
+            staged_native = (work / 'NativeUfs.cpp').read_text()
+            self.assertEqual(staged_native.count('rootScratchAlloc'), 2)
+            self.assertEqual(staged_native.count('ufsAdaptiveSpinTicks (gSpinTicks,'), 1)
+            self.assertIn('now - started, effSpin);', staged_native)
+            self.assertIn('kUfsAdaptiveSpinBusySlots = 6;', (Path(SOURCE)/'CompletionWait.h').read_text())
+            self.assertIn('static constexpr unsigned kBounces = 16;', staged_native)
+            resident = BUILDER['resident_source'](staged_native)
+            self.assertIn('smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 0);', resident)
+            self.assertIn('hostSlotsUpgrade (regionSlots, entries, wide, true);', resident)
+            self.assertLess(resident.index('if (!hostStopQueue (why))'), resident.index('smmuBypassStream (0x60,'))
+            self.assertLess(resident.index('hostSlotsUpgrade (regionSlots,'), resident.index('if (!hostStartQueue (why))'))
+            self.assertIn('if (!gHost.smmuMap)', resident)
+            self.assertIn('hostEnableInterrupt ();', resident)
+            self.assertIn('dc cvac, %0', resident)
+            cmd = BUILDER['resident_commands'](commands)
+            self.assertIn('!quarantine || gUfsProbing || gUfsCoherent || prds ||', cmd)
+            self.assertIn('!nxPolicy.allows(slot.ucd,direction,dataBytes,slot.entry)', cmd)
+            self.assertIn('if (direction == 1) cacheClean (target, dataBytes);', cmd)
+            for excluded in ('hostRestartQueue (', 'probeUfsCoherence (', 'hostProbeSnoop (',
+                             'hostConfigureAutoHibern8 (', 'hostConfigureWriteBooster (',
+                             'hostQuerySetWbFlagSafe (', 'hostRpmbTransfer (', 'hostSyncCache ('):
+                self.assertNotIn(excluded, resident + cmd)
             for options, expected in [({}, '3 parsed 0 1 1'),
                                       ({'damage': 0}, '1 GPT header CRC/revision 0 0 0'),
                                       ({'damage': 1}, '2 GPT entries CRC 0 0 0'),
@@ -268,6 +293,57 @@ class UfsTest(unittest.TestCase):
             BUILDER['rewrite_scratch_native']('')
         with self.assertRaisesRegex(ValueError, 'policy table read'):
             BUILDER['rewrite_scratch_native']('static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableBytes)\n{\n')
+
+    def test_completion_policy_rewrites(self):
+        wait = ('  const uint64_t effSpin = ufsAdaptiveSpinTicks (gSpinTicks, __atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED));\n'
+                '  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), '
+                'canBlock, preemptPending, now - started, effSpin);\n'
+                '  if (preemptPending && now - started < gSpinTicks) ++yielded;\n')
+        native = (wait +
+                  '  static constexpr unsigned kBounces = 16;\n'
+                  '  uint8_t *bounces[kBounces] = {};\n'
+                  '  windowLock = IOLockAlloc ();\n'
+                  '  if (!windowLock) return false;\n'
+                  '  for (unsigned k = 0; k < kBounces; ++k) {\n'
+                  '    bounces[k] = static_cast<uint8_t *> (IOMalloc (kDataMax));\n'
+                  '    if (!bounces[k]) {\n'
+                  '      if (!k) return false;\n'
+                  '      break;\n'
+                  '    }\n'
+                  '    bounceFree |= 1U << k;\n'
+                  '  }\n'
+                  '  for (unsigned k = 0; k < kBounces; ++k) {\n'
+                  '    if (bounces[k]) IOFree (bounces[k], kDataMax);\n'
+                  '    bounces[k] = nullptr;\n'
+                  '  }\n')
+        rewritten = BUILDER['rewrite_completion_wait'](native)
+        self.assertEqual(rewritten.count('ufsAdaptiveSpinTicks (gSpinTicks,'), 1)
+        self.assertIn('now - started, effSpin);', rewritten)
+        self.assertIn('if (preemptPending && now - started < effSpin)', rewritten)
+        self.assertIn('static constexpr unsigned kBounces = 16;', rewritten)
+        self.assertIn('uint8_t **bounces = nullptr;', rewritten)
+        self.assertNotIn('uint8_t *bounces[kBounces]', rewritten)
+        self.assertIn('IOMalloc (kBounces * sizeof (*bounces))', rewritten)
+        self.assertIn('bzero (bounces, kBounces * sizeof (*bounces))', rewritten)
+        self.assertIn('IOFree (bounces, kBounces * sizeof (*bounces))', rewritten)
+        commands = ('static uint32_t gSpinUs = 200;\n'
+                    '  __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);\n'
+                    '  __atomic_sub_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);\n'
+                    '  __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);\n')
+        rewritten_commands = BUILDER['rewrite_spin_budget'](commands)
+        self.assertIn('static uint32_t gSpinUs = 40;', rewritten_commands)
+        self.assertEqual(rewritten_commands.count('__atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED)'), 2)
+        self.assertIn('__atomic_sub_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED)', rewritten_commands)
+        self.assertNotIn('++gSlotsBusy', rewritten_commands)
+        self.assertNotIn('--gSlotsBusy', rewritten_commands)
+        with self.assertRaisesRegex(ValueError, 'completion spin policy'):
+            BUILDER['rewrite_completion_wait']('')
+        with self.assertRaisesRegex(ValueError, 'bounce pool'):
+            BUILDER['rewrite_completion_wait'](wait)
+        with self.assertRaisesRegex(ValueError, 'spin budget'):
+            BUILDER['rewrite_spin_budget']('')
+        with self.assertRaisesRegex(ValueError, 'slot counters'):
+            BUILDER['rewrite_spin_budget']('static uint32_t gSpinUs = 200;')
 
     @unittest.skipUnless(SOURCE, 'Set SHENG_UFS_SOURCE to the selected ShengUfs checkout')
     def test_staging_rejects_changed_inputs(self):

@@ -25,6 +25,30 @@ def load(name):
 
 
 class TestPinsAndPatchSeries(unittest.TestCase):
+    def test_kernel_sdk_and_noop_verifier_fail_before_build(self):
+        build = load("build-nx769j-nativemetal-ios27.py")
+        with tempfile.TemporaryDirectory() as directory:
+            sdk = Path(directory)
+            with self.assertRaisesRegex(SystemExit, "missing iOS SDK header"):
+                build.check_build_inputs(sdk, [], False)
+            for name in ("Foundation", "Metal", "IOSurface"):
+                header = sdk / f"System/Library/Frameworks/{name}.framework/Headers/{name}.h"
+                header.parent.mkdir(parents=True)
+                header.touch()
+            build.check_build_inputs(sdk, [], False)
+            header.unlink()
+            (header.parent / "IOSurfaceRef.h").touch()
+            with self.assertRaisesRegex(SystemExit, "missing iOS SDK header"):
+                build.check_build_inputs(sdk, [], False)
+            (header.parent / "IOSurfaceObjC.h").touch()
+            with self.assertRaisesRegex(SystemExit, "Mesa archive"):
+                build.check_build_inputs(sdk, [sdk / "libnir.a"], False)
+            build.check_build_inputs(sdk, [], False)
+            with patch.object(build.shutil, "which", return_value="codesign"), patch.object(
+                    build.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                with self.assertRaisesRegex(SystemExit, "accepted unsigned source"):
+                    build.check_build_inputs(sdk, [], True)
+
     def test_partial_series_and_modified_stamp_do_not_silently_skip(self):
         fetch = load("fetch-nx769j-nativemetal.py")
         with tempfile.TemporaryDirectory() as directory:
@@ -108,8 +132,14 @@ class TestPinsAndPatchSeries(unittest.TestCase):
                            "!cb->_nxSurfaceWriter && !cb->_nxConversionOnly", "nm_v2_is_compositor_name",
                            'strcmp(name, "MercuryPosterExtension") == 0',
                            "sDisableHeapTiled || nx_linear_poster()",
-                           "(isDepthStencil || !nx_linear_poster()) && !sDisableUbwc"):
+                           "(isDepthStencil || !nx_linear_poster()) && !sDisableUbwc",
+                           "rgb444TwoPlane", "rawMtlFmt == 542u"):
                 self.assertIn(method, plugin)
+            self.assertNotIn("rgb444TwoPlane && plane == 0u", plugin)
+            self.assertIn("p0NeedsShadow = rgb444TwoPlane ||", plugin)
+            self.assertEqual(plugin.count("nx_rgb444("), 6)
+            self.assertIn("542 => PixelFormat::Rgba8Unorm",
+                          (root / "rust/native-metal-v2-ffi/src/lib.rs").read_text(encoding="utf-8"))
             ffi = (root / "rust/native-metal-v2-ffi/src/lib.rs").read_text(encoding="utf-8")
             submit = ffi.index("let mut prep = match g.backend.prepare_submit_ib_segments_with_manifest")
             scoped = ffi.index("g.backend.nx_scope_prepared(", submit)
@@ -138,12 +168,70 @@ class TestPinsAndPatchSeries(unittest.TestCase):
             self.assertEqual(len(skipped), len(patches))
             self.assertEqual(before, {name: (root / name).read_bytes() for name in names | generated})
 
+    @unittest.skipUnless(shutil.which("clang++") or shutil.which("g++"), "C++ compiler required")
+    def test_rgb444_shadow_roundtrip_and_bounds(self):
+        patch = DEVICE / "patches/nativemetal/ios27/main-24d15979/0008-nx769j-rgb444.patch"
+        body = patch.read_text(encoding="utf-8").split("+// NX769J RGB444 begin")[1].split(
+            "+// NX769J RGB444 end")[0]
+        helper = "\n".join(line[1:] for line in body.splitlines() if line.startswith("+"))
+        source = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+struct Surface {
+    uint8_t bytes[64];
+    size_t size = 64, offset = 24, pitch = 12, element = 2, count = 2;
+};
+using IOSurfaceRef = Surface *;
+size_t IOSurfaceGetPlaneCount(Surface *s) { return s->count; }
+void *IOSurfaceGetBaseAddress(Surface *s) { return s->bytes; }
+size_t IOSurfaceGetAllocSize(Surface *s) { return s->size; }
+size_t IOSurfaceGetWidthOfPlane(Surface *, size_t) { return 5; }
+size_t IOSurfaceGetHeightOfPlane(Surface *, size_t) { return 3; }
+size_t IOSurfaceGetBytesPerRowOfPlane(Surface *s, size_t i) { return i ? s->pitch : 8; }
+size_t IOSurfaceGetBytesPerElementOfPlane(Surface *s, size_t i) { return i ? s->element : 1; }
+void *IOSurfaceGetBaseAddressOfPlane(Surface *s, size_t i) { return s->bytes + (i ? s->offset : 0); }
+''' + helper + r'''
+int main() {
+    Surface s{};
+    memset(s.bytes, 0xab, sizeof(s.bytes));
+    uint8_t rgba[72];
+    memset(rgba, 0xcd, sizeof(rgba));
+    s.bytes[9] = 11; s.bytes[38] = 22; s.bytes[39] = 33;
+    assert(nx_rgb444(&s, 0, 0, 5, 3, rgba, 24, false));
+    assert(rgba[28] == 11 && rgba[29] == 22 && rgba[30] == 33 && rgba[31] == 255);
+    assert(rgba[20] == 0xcd && rgba[71] == 0xcd);
+    rgba[0] = 71; rgba[1] = 72; rgba[2] = 73;
+    assert(nx_rgb444(&s, 4, 2, 1, 1, rgba, 4, true));
+    assert(s.bytes[20] == 71 && s.bytes[56] == 72 && s.bytes[57] == 73);
+    assert(s.bytes[21] == 0xab && s.bytes[58] == 0xab);
+    auto valid = [&]{ return nx_rgb444(&s, 0, 0, 5, 3, rgba, 24, false); };
+    assert(!nx_rgb444(&s, 0, 0, 5, 3, s.bytes, 20, true));
+    assert(!nx_rgb444(&s, 0, 0, 5, 3, rgba, 19, false));
+    assert(!nx_rgb444(&s, SIZE_MAX, 0, 1, 1, rgba, 4, false));
+    s.size = 58; assert(valid());
+    s.size = 57; assert(!valid());
+    s.size = 64; s.offset = 20; assert(!valid());
+    s.offset = 24; s.pitch = 9; assert(!valid());
+    s.pitch = SIZE_MAX; assert(!valid());
+    s.pitch = 12; s.element = 1; assert(!valid());
+    s.element = 2; s.count = 1; assert(!valid());
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "rgb444"
+            subprocess.run([shutil.which("clang++") or shutil.which("g++"), "-std=c++17",
+                            "-Wall", "-Werror", "-x", "c++", "-", "-o", str(exe)],
+                           input=source, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_patches_target_expected_upstream_paths(self):
         fetch = load("fetch-nx769j-nativemetal.py")
         patches = fetch.read_series(DEVICE / "patches/nativemetal/ios27")
         paths = [p.name for p in patches]
         self.assertEqual(paths, [f"{i:04}-nx769j-{name}.patch" for i, name in enumerate(
-            ("probe", "store", "cache", "submit", "scanout", "frontend"), 1)])
+            ("probe", "store", "cache", "submit", "scanout", "frontend", "fmt542", "rgb444", "frame-cost"), 1)])
         text = [p.read_text(encoding="utf-8") for p in patches]
         for item, entries in zip(text, (
                 ("nxClaimBoot()", "nxMemlimit()", "MTLCreateSystemDefaultDevice"),
@@ -151,14 +239,19 @@ class TestPinsAndPatchSeries(unittest.TestCase):
                 ("nm_air_cache_prewarm", "nm_air_cache_lookup_recent"),
                 ("nx_scope_prepared", "nm_v2_batch_mark_nx_scanout", "nx_pack_roots"),
                 ("NativeGopScanout.h", "native_half", "nx_present"),
-                ("nx_client_enabled", "native_present::start", "nx_sync_writer", "_nxConversionOnly"))):
+                ("nx_client_enabled", "native_present::start", "nx_sync_writer", "_nxConversionOnly"),
+                ("rgb444TwoPlane", "rawMtlFmt == 542u", "542 => PixelFormat::Rgba8Unorm"),
+                ("nx_rgb444", "rgb444:rgb444TwoPlane", "r->_nxRgb444 == rgb444"),
+                ("NxFrameCost.h", "sizeof(Report) == 48", "frameCost.sample(c, s.sequence, began)",
+                 "nx_frame_cost::QueueDrainNs", "nx_frame_cost::CompilerLockNs")), strict=True):
             for entry in entries:
                 self.assertIn(entry, item)
 
     @unittest.skipUnless(shutil.which("clang++") or shutil.which("g++"), "C++ compiler required")
     def test_mercury_compatibility_is_process_local(self):
-        frontend = load("fetch-nx769j-nativemetal.py").read_series(
-            DEVICE / "patches/nativemetal/ios27")[-1].read_text(encoding="utf-8")
+        frontend = next(path for path in load("fetch-nx769j-nativemetal.py").read_series(
+            DEVICE / "patches/nativemetal/ios27") if path.name.endswith("frontend.patch")
+                        ).read_text(encoding="utf-8")
         text = "\n".join(line[1:] for line in frontend.splitlines()
                          if line.startswith("+") and not line.startswith("+++"))
         start = text.index("static inline bool nx_linear_poster()")

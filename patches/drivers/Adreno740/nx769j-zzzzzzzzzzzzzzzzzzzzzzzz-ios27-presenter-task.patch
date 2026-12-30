@@ -1,0 +1,60 @@
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -65,4 +65,5 @@
+         uint64_t queue=0;
+         bool active=false;
++        bool nx_presenter=false;      /* submitting task checked at issue, no task reference */
+         uint64_t vm_next=0;   /* NativeAdrenoVm::nextHandle() at submission: a mapping with a handle from it on came later */
+         NativeAdrenoVm *vm=nullptr;   /* the GPU address space (process page table) the job's buffers belong to */
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -7,4 +7,9 @@
+ extern "C" bool nx769j_gpu_admission_closed(void);
+ extern "C" int32_t nx769j_presenter_pid(void);
++#if !defined(NX769J_RESIDENT_IO) || NX769J_RESIDENT_IO != 1 || !defined(NX769J_GPU_WAIT_RESULTS) || NX769J_GPU_WAIT_RESULTS != 1
++#error "Task-qualified producer requires the 24A446 Resident GPU"
++#endif
++extern "C" bool nx769j_is_current_presenter(void);
++extern "C" bool nx769j_producer_closed(void);
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+ extern "C" void nx769j_producer_record(uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);
+@@ -384,5 +389,6 @@
+             nx769j_cp_record(uint32_t(job.owner),job.fence,r->lastSubmitted(),stamped,start,end);
+         if(executed && !job.replays && !job.nx_suppressed && r && clock_now_ &&
+-           job.owner>0 && job.owner==nx769j_presenter_pid() && !job.plan.owned) {
++           job.nx_presenter && job.owner>0 && job.owner==nx769j_presenter_pid() &&
++           !job.plan.owned && !nx769j_producer_closed()) {
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+             nx769j_producer_record(job.fence,r->lastSubmitted(),stamped,start,end);
+@@ -454,4 +460,8 @@
+     const int32_t owner=next_owner_;
+     next_owner_=0;  /* A failed submit must not attribute the next kernel job to this process. */
++    // The caller is still on the submitting thread. Retirement can run on
++    // a different thread, including during drain or recovery.
++    const bool nx_presenter=owner>0 && owner==nx769j_presenter_pid() &&
++        nx769j_is_current_presenter() && !nx769j_producer_closed();
+     if(!fence)return kIOReturnBadArgument;*fence=0;
+     if(!vm)vm=vm_;
+@@ -641,4 +651,5 @@
+     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
+     job->owner=owner;
++    job->nx_presenter=nx_presenter;
+     if(native_adreno_diag && owner>0) {
+         using nx769j_gpu::GpuJobOwners;
+@@ -646,4 +657,6 @@
+         proc_selfname(name, sizeof name);
+         job->nx_owner=GpuJobOwners::classify(name);
++        if(job->nx_owner==GpuJobOwners::Backboardd && !nx_presenter)
++            job->nx_owner=GpuJobOwners::Unknown;
+         nx769j_gpu::gJobOwners.note(job->nx_owner, GpuJobOwners::Submitted, owner, value);
+     }
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -783,5 +783,7 @@
+ }
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++#define NX769J_PRESENTER_TASK 1
+ #include "Nx769jGpuMethods.inc"
++#undef NX769J_PRESENTER_TASK
+ #endif
+ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)

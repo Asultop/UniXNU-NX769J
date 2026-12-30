@@ -113,42 +113,41 @@
            return FALSE;
 --- a/UniXNUPkg/Library/UniXNULib/UiOcLike.c
 +++ b/UniXNUPkg/Library/UniXNULib/UiOcLike.c
-@@ -1036,6 +1036,8 @@
-     Ui->Scale  = (Config->Scale > 0) ? Config->Scale : MAX ((UINTN)2, Ui->Height / 360);
+@@ -1037,6 +1037,7 @@
    }
  }
-+
-+#include "Nx769jMenu.inc"
 
++#include "Nx769jMenu.inc"
  VOID
  UniXNUUiOcLikeDrawFrame (
-@@ -1087,6 +1089,14 @@
+   IN UNIXNU_UI      *Ui,
+@@ -1087,6 +1088,14 @@
    if (Ui->Mode != UniXNUUiGraphics) {
      return;
    }
-+  mNxMenu = (Config->EntryCount == 2) && (Ui->Width >= 340) && (Ui->Height >= 245) &&
-+            (Config->Entries[0].Action == UniXNUActionReset) && (Config->Entries[1].Type == UniXNUEntryXnu);
++  mNxMenu = (Config->EntryCount >= 2) && (Config->EntryCount <= 6) && (Ui->Width >= 340) &&
++            (Ui->Height >= 135 + 40 * MIN ((UINTN)Config->EntryCount, (UINTN)6)) &&
++            (Config->Entries[0].Type == UniXNUEntryXnu) &&
++            (Config->Entries[1].Type == UniXNUEntryAction);
 +  if (mNxMenu) {
-+    mNxUnit = MAX ((UINTN)1, MIN (Ui->Width / 340, Ui->Height / 245));
-+    NxFrame (Ui);
++    NxFrame (Ui, Config);
 +    return;
 +  }
-+
 
    Cw      = UNIXNU_OC_GLYPH_WIDTH * Ui->Scale;
    Ch      = UNIXNU_OC_GLYPH_HEIGHT * Ui->Scale;
-@@ -1308,6 +1318,10 @@
+@@ -1308,6 +1317,10 @@
    CHAR16                         NumBuf[16];
    CHAR16                         Fit[TEXT_FIT_MAX + 1];
 
-+  if (mNxMenu && Index < 2) {
++  if (mNxMenu && Index < Ui->VisibleRows) {
 +    NxEntry (Ui, Config, Index, Selected);
 +    return;
 +  }
    if (Index >= Ui->VisibleRows) {
      return;
    }
-@@ -1386,6 +1400,10 @@
+@@ -1386,6 +1399,10 @@
    UINTN   RightW;
    CHAR16  Fit[TEXT_FIT_MAX + 1];
 

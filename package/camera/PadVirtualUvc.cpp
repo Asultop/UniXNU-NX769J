@@ -80,7 +80,7 @@ static const uint8_t kDeviceDescTemplate[18] = {
     0x01,       // bDeviceProtocol = Interface Association Descriptor
     64,         // bMaxPacketSize0
     0xD9, 0x22, // idVendor = 0x22D9 (OnePlus)
-    0x70, 0x27, // idProduct = 0x2770 (Rear) / 0x2771 (Front)
+    0x70, 0x27, // idProduct = 0x2770 (Front) / 0x2771 (Rear)
     0x00, 0x01, // bcdDevice = 1.00
     1,          // iManufacturer
     2,          // iProduct
@@ -92,7 +92,7 @@ static const uint8_t kDeviceQualDesc[10] = {
     10, 0x06, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 1, 0
 };
 
-// Complete UVC 1.1 Bulk-IN Configuration Descriptor (164 bytes exact!)
+// Complete UVC 1.1 Bulk-IN Configuration Descriptor (182 bytes)
 //   Config (9) + IAD (8)
 //   + VC Ifc0 (9) + VC_HEADER (13) + VC_INPUT_TERM (18) + VC_PROC_UNIT (11) + VC_OUT_TERM (9)
 //     + EP 0x82 Intr (7) + CS_EP Intr (5)
@@ -275,7 +275,8 @@ static uint64_t nowMicroframes()
 struct QueuedReq {
     void     *req = nullptr;
     void     *pipe = nullptr;
-    uint32_t  camIdx = 0;
+    uint32_t  epoch = 0;
+    uint8_t   camIdx = 0;
     bool      isBulk = false;
 };
 
@@ -321,7 +322,6 @@ class PadVirtualUvcPort : public AppleUSBHostPort {
 public:
     uint32_t   camIdx = 0;
     bool       powered = true;
-    IOService *createdDev = nullptr;
 
     IOReturn PORT_POWER_OFF() override {
         powered = false;
@@ -338,9 +338,7 @@ public:
         return kIOReturnSuccess;
     }
     IOService *PORT_RESET_AND_CREATE_DEVICE(uint32_t options) override {
-        IOService *dev = this->PORT_CREATE_DEVICE(options);
-        if (dev) createdDev = dev;
-        return dev;
+        return this->PORT_CREATE_DEVICE(options);
     }
     IOReturn PORT_GET_STATUS_GATED(uint32_t &status) override {
         status |= this->PORT_GET_PORT_TYPE();
@@ -373,10 +371,9 @@ public:
     UvcProbeCommit   probeState[kOpdCamCount]{};
     UvcProbeCommit   commitState[kOpdCamCount]{};
     uint8_t          cfgVal[kOpdCamCount]{};
-    IOService       *devByCam[kOpdCamCount]{};
+    nx769j::UvcDevices<IOService> devices;
     PadVirtualUvcPort *ports[kOpdCamCount]{};
     nx769j::UvcPorts routes{};
-    uint16_t         nextUsbAddr = 0;
     bool             portsCreatedFlag = false;
     bool             streamerRunning = false;
     bool             streamerStop = false;
@@ -474,7 +471,7 @@ public:
             OSData *pnData = OSData::withBytes(&portNum, sizeof(portNum));
             OSData *pData  = OSData::withBytes(&portNum, sizeof(portNum));
             OSNumber *conn = OSNumber::withNumber(255ULL, 32); // Internal built-in connector
-            uint32_t locId = 0x05100000u + (portNum << 16);
+            uint32_t locId = nx769j::UvcPorts::location(portNum);
             OSNumber *loc  = OSNumber::withNumber(locId, 32);
             if (pnData) { pdict->setObject("usb-port-number", pnData); pnData->release(); }
             if (pData)  { pdict->setObject("port", pData); pData->release(); }
@@ -510,35 +507,51 @@ public:
     }
 
     IOService *HC_CREATE_DEVICE(uint32_t speed, uint32_t routeOrPort, uint32_t options) override {
-        uint16_t addr = ++nextUsbAddr;
-        if (addr == 0 || addr > 127u) addr = nextUsbAddr = 1u;
+        const uint32_t camIdx = routes.resolve(routeOrPort);
+        if (camIdx >= kOpdCamCount) return nullptr;
+        IOLockLock(qLock);
+        const uint16_t addr = devices.reserve(camIdx);
+        IOLockUnlock(qLock);
+        if (!addr) return nullptr;
         IOService *dev = this->HC_CREATE_IOUSB_DEVICE(speed ? speed : kUsbSpeedHigh, addr, options);
-        if (dev) {
-            // Note: AppleUSBHostPort::createDevice passes port locationID/route (e.g. 0x00100000 / 0x00200000)
-            // in routeOrPort, so map portIdx from either direct portNum (1..2) or top nibble of locationID.
-            uint32_t portNum = routeOrPort;
-            if (portNum > kOpdCamCount) portNum = (routeOrPort >> 20) & 0xfu;
-            const uint32_t camIdx = routes.camera[(portNum >= 1u && portNum <= routes.count) ? portNum : 1u];
-            if (camIdx < kOpdCamCount) devByCam[camIdx] = dev;
+        IOLockLock(qLock);
+        const bool bound = devices.bind(camIdx, addr, dev);
+        if (bound) {
+            // Negotiated controls belong to this attachment, not the USB address.
+            cfgVal[camIdx] = 0;
+            probeState[camIdx] = commitState[camIdx] = defaultProbeCommit();
             gUvcStats.devicesCreated++;
+        }
+        IOLockUnlock(qLock);
+        if (!bound) {
+            if (dev) dev->release();
+            return nullptr;
         }
         return dev;
     }
 
     IOReturn HC_DESTROY_DEVICE(IOService *dev) override {
-        for (uint32_t i = 0; i < kOpdCamCount; ++i) {
-            if (devByCam[i] == dev) {
-                devByCam[i] = nullptr;
-                opd2404_camera_stream_close(i);
-            }
-        }
+        IOLockLock(qLock);
+        const uint32_t camIdx = devices.detach(dev);
+        IOLockUnlock(qLock);
+        if (camIdx >= kOpdCamCount) return kIOReturnNoDevice;
+        // The closing slot cannot be rebound until both bulk and interrupt
+        // requests have left the queue. Other cameras keep their requests.
+        abortPipeReqs(nullptr, kIOReturnAborted, camIdx);
+        opd2404_camera_stream_close(camIdx);
+        IOLockLock(qLock);
+        devices.finishClose(camIdx);
+        IOLockUnlock(qLock);
         return kIOReturnSuccess;
     }
 
     IOReturn HC_CREATE_PIPE_GATED(void *argsRaw, void **outPipe) override {
         if (!argsRaw || !outPipe) return kIOReturnBadArgument;
+        *outPipe = nullptr;
         const auto *a = static_cast<const CreatePipeArgs *>(argsRaw);
         const uint16_t addr = a->device ? uvc_dev_get_address(a->device) : 0u;
+        uint32_t epoch;
+        if (camForDevice(a->device, addr, epoch) >= kOpdCamCount) return kIOReturnNoDevice;
         void *pipe = uvc_pipe_create(a->endpointDescriptor, a->configurationDescriptor,
                                      this, a->device, a->interface, uint8_t(kUsbSpeedHigh), addr);
         *outPipe = pipe;
@@ -547,33 +560,56 @@ public:
         return kIOReturnSuccess;
     }
 
-    uint32_t camForDevice(IOService *dev) const {
-        if (dev) {
-            for (uint32_t i = 0; i < kOpdCamCount; ++i) {
-                if (ports[i] && (ports[i]->createdDev == dev || dev->getProvider() == ports[i]))
-                    return ports[i]->camIdx;
-            }
-            for (uint32_t i = 0; i < kOpdCamCount; ++i)
-                if (devByCam[i] == dev) return i;
-            const uint16_t addr = uvc_dev_get_address(dev);
-            if (addr >= 1 && addr <= routes.count) return routes.camera[addr];
-        }
-        return routes.camera[1];
+    uint32_t camForDevice(IOService *dev, uint16_t addr, uint32_t &epoch) const {
+        IOLockLock(qLock);
+        const uint32_t camIdx = devices.identify(dev, addr, epoch);
+        IOLockUnlock(qLock);
+        return camIdx;
     }
 
-    IOReturn handleControl(void *req, uint32_t camIdx, const UsbSetupPacket *s) {
+    IOService *copyCameraDevice(uint32_t camIdx) const {
+        IOLockLock(qLock);
+        IOService *dev = devices.device(camIdx);
+        if (dev) dev->retain();
+        IOLockUnlock(qLock);
+        return dev;
+    }
+
+    bool current(const QueuedReq &req) const {
+        IOLockLock(qLock);
+        const bool valid = devices.current(req.camIdx, req.epoch);
+        IOLockUnlock(qLock);
+        return valid;
+    }
+
+    IOReturn handleControl(void *req, uint32_t camIdx, uint32_t epoch, const UsbSetupPacket *s) {
         gUvcStats.ctrlReqs++;
         IOMemoryDescriptor *buf = uvc_req_get_buffer(req);
-        const uint32_t ioLen = uvc_req_get_io_length(req);
+        const uint32_t available = uvc_req_get_io_length(req);
+        const uint32_t ioLen = available < s->wLength ? available : s->wLength;
         const bool isIn = (s->bmRequestType & 0x80u) != 0;
         const uint8_t reqType = (s->bmRequestType >> 5) & 0x03u; // 0=Std, 1=Class
         const uint8_t recip   = s->bmRequestType & 0x1fu;
+
+        // A descriptor callback can outlive this attachment. Snapshot its
+        // controls under qLock and never hold the lock while copying data.
+        IOLockLock(qLock);
+        if (!devices.current(camIdx, epoch)) {
+            IOLockUnlock(qLock);
+            return kIOReturnNoDevice;
+        }
+        uint8_t config = cfgVal[camIdx];
+        UvcProbeCommit probe = probeState[camIdx], commit = commitState[camIdx];
+        IOLockUnlock(qLock);
+        bool setConfig = false, setProbe = false, setCommit = false;
 
         uint8_t resp[256]{};
         uint32_t respLen = 0;
         IOReturn status = kIOReturnSuccess;
 
-        if (reqType == 0) {
+        if (!isIn && available < s->wLength) {
+            status = kIOReturnBadArgument;
+        } else if (reqType == 0) {
             // Standard USB 2.0 requests
             switch (s->bRequest) {
             case 0x06: { // GET_DESCRIPTOR
@@ -600,13 +636,20 @@ public:
             case 0x05: // SET_ADDRESS
                 break;
             case 0x09: // SET_CONFIGURATION
-                cfgVal[camIdx] = uint8_t(s->wValue & 0xffu);
+                if (s->bmRequestType || s->wIndex || s->wLength || s->wValue > 1) {
+                    status = kIOReturnBadArgument;
+                    break;
+                }
+                config = uint8_t(s->wValue);
+                setConfig = true;
                 break;
             case 0x08: // GET_CONFIGURATION
-                resp[0] = cfgVal[camIdx];
+                resp[0] = config;
                 respLen = 1;
                 break;
             case 0x0B: // SET_INTERFACE
+                if (s->bmRequestType != 0x01 || s->wIndex > 1 || s->wLength || s->wValue)
+                    status = kIOReturnBadArgument;
                 break;
             case 0x0A: // GET_INTERFACE
                 resp[0] = 0;
@@ -629,9 +672,9 @@ public:
             const uint8_t cs    = uint8_t(s->wValue >> 8);
             const uint8_t bReq  = s->bRequest;
 
-            if (iface == 1 && (cs == 0x01 || cs == 0x02)) {
+            if (s->wIndex == 1 && !(s->wValue & 0xffu) && (cs == 0x01 || cs == 0x02)) {
                 // VS_PROBE_CONTROL (0x01) or VS_COMMIT_CONTROL (0x02)
-                UvcProbeCommit &st = (cs == 0x01) ? probeState[camIdx] : commitState[camIdx];
+                UvcProbeCommit &st = (cs == 0x01) ? probe : commit;
                 if (cs == 0x01) gUvcStats.uvcProbeReqs++;
                 else            gUvcStats.uvcCommitReqs++;
 
@@ -646,8 +689,10 @@ public:
                     // Clamp to our single supported format (1280x720 YUY2 @ 30fps, 64 KiB Bulk payload)
                     st = defaultProbeCommit();
                     st.bmHint = incoming.bmHint;
+                    setProbe = true;
                     if (cs == 0x02) {
-                        probeState[camIdx] = st;
+                        probe = st;
+                        setCommit = true;
                     }
                     respLen = ioLen;
                 } else if (isIn && (bReq == 0x81 || bReq == 0x82 || bReq == 0x83 || bReq == 0x87)) {
@@ -693,6 +738,16 @@ public:
                 xfer = ioLen;
             }
         }
+        IOLockLock(qLock);
+        if (!devices.current(camIdx, epoch)) {
+            IOLockUnlock(qLock);
+            return kIOReturnNoDevice;
+        }
+        if (setConfig) cfgVal[camIdx] = config;
+        if (setProbe) probeState[camIdx] = probe;
+        if (setCommit) commitState[camIdx] = commit;
+        IOLockUnlock(qLock);
+
         const uint32_t slot = (gUvcStats.ctrlReqs - 1u) & 3u;
         uint64_t rawSetup = 0;
         memcpy(&rawSetup, s, sizeof(rawSetup));
@@ -722,7 +777,9 @@ public:
     IOReturn HC_IO_GATED(void *req) override {
         if (!req) return kIOReturnBadArgument;
         IOService *dev = uvc_req_get_device(req);
-        const uint32_t camIdx = camForDevice(dev);
+        uint32_t epoch;
+        const uint32_t camIdx = camForDevice(dev, dev ? uvc_dev_get_address(dev) : 0u, epoch);
+        if (camIdx >= kOpdCamCount) return kIOReturnNoDevice;
         void *pipe = uvc_req_get_pipe(req);
         const auto *ep = pipe ? static_cast<const uint8_t *>(uvc_pipe_get_ep_desc(pipe, 0)) : nullptr;
         const uint8_t epAddr = ep ? ep[2] : 0u;
@@ -730,11 +787,15 @@ public:
 
         // Control endpoint (EP0 or transfer type Control = 0): AppleUSBIORequest::getRequest() points inline at req+528
         if (!ep || (epAddr & 0x0fu) == 0u || epAttr == 0u) {
+            if (ep && ((epAddr & 0x0fu) || epAttr)) return kIOReturnBadArgument;
             const auto *setup = static_cast<const UsbSetupPacket *>(uvc_req_get_setup(req));
-            if (setup) return handleControl(req, camIdx, setup);
+            if (!setup) return kIOReturnBadArgument;
+            return handleControl(req, camIdx, epoch, setup);
         }
 
-        const bool isBulk = (epAddr == 0x81u);
+        const bool isBulk = epAddr == 0x81u && epAttr == 2u;
+        // The status endpoint waits for an event or an explicit abort.
+        if (!isBulk && !(epAddr == 0x82u && epAttr == 3u)) return kIOReturnUnsupported;
 
         IOLockLock(qLock);
         if (qCount >= kMaxQueue) {
@@ -744,7 +805,11 @@ public:
             uvc_req_complete(req);
             return kIOReturnSuccess;
         }
-        queue[qCount++] = QueuedReq{req, pipe, camIdx, isBulk};
+        if (!devices.current(camIdx, epoch)) {
+            IOLockUnlock(qLock);
+            return kIOReturnNoDevice;
+        }
+        queue[qCount++] = QueuedReq{req, pipe, epoch, uint8_t(camIdx), isBulk};
         if (isBulk) gUvcStats.bulkReqs++;
         bool needStartThread = isBulk && !streamerRunning;
         if (needStartThread) {
@@ -764,14 +829,15 @@ public:
         return kIOReturnSuccess;
     }
 
-    void abortPipeReqs(void *pipe, IOReturn status) {
+    void abortPipeReqs(void *pipe, IOReturn status, uint32_t camera = kOpdCamCount) {
         void *toAbort[kMaxQueue];
         size_t nAbort = 0;
 
         IOLockLock(qLock);
         size_t dst = 0;
         for (size_t i = 0; i < qCount; ++i) {
-            if (!pipe || queue[i].pipe == pipe) {
+            if ((!pipe || queue[i].pipe == pipe) &&
+                (camera == kOpdCamCount || queue[i].camIdx == camera)) {
                 toAbort[nAbort++] = queue[i].req;
             } else {
                 queue[dst++] = queue[i];
@@ -859,7 +925,7 @@ public:
 
         uint32_t openCam = UINT32_MAX;
         uint32_t lastSeq = 0;
-        nx769j::UvcFrame frames[kOpdCamCount]{};
+        nx769j::UvcDeviceFrame<nx769j::UvcFrame> frames[kOpdCamCount]{};
         uint32_t idleTicks = 0;
 
         while (!streamerStop) {
@@ -880,9 +946,13 @@ public:
 
             IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
             const uint32_t reqLen = uvc_req_get_io_length(qr.req);
-            auto &frame = frames[qr.camIdx];
+            auto &frame = frames[qr.camIdx].frame;
             auto *pixels = yuy2Buf + qr.camIdx * kUvcFrameBytes;
             IOReturn status = buf && reqLen > 12 ? kIOReturnSuccess : kIOReturnBadArgument;
+            if (!current(qr)) status = kIOReturnAborted;
+            // A new device must never drain a previous attachment's frame.
+            if (status == kIOReturnSuccess && frames[qr.camIdx].changed(qr.epoch) &&
+                openCam == qr.camIdx) openCam = UINT32_MAX;
             // The shared IFE only switches at capture boundaries. Each port
             // drains its previously captured frame independently.
             if (status == kIOReturnSuccess && frame.empty()) {
@@ -908,6 +978,7 @@ public:
                 }
             }
             uint32_t xfer = 0;
+            if (status == kIOReturnSuccess && !current(qr)) status = kIOReturnAborted;
             if (status == kIOReturnSuccess) {
                 xfer = frame.send(buf, reqLen, pixels, uint16_t((nowMicroframes() >> 3) & 0x7ffu));
                 if (!xfer) status = kIOReturnUnderrun;
@@ -984,7 +1055,7 @@ extern "C" void opd2404_uvc_start(void)
     OSDictionary *props = OSDictionary::withCapacity(6);
     if (props) {
         OSData *pc = OSData::withBytes(&routes.count, sizeof(routes.count));
-        OSNumber *loc = OSNumber::withNumber(0x05000000ULL, 32);
+        OSNumber *loc = OSNumber::withNumber(nx769j::UvcPorts::controller, 32);
         if (pc)  { props->setObject("port-count", pc); pc->release(); }
         if (loc) { props->setObject("locationID", loc); loc->release(); }
     }
@@ -1045,7 +1116,8 @@ extern "C" void opd2404_uvc_start(void)
         }
         if (i == 0) gUvcStats.p0PwrRc = prc;
         IOReturn rrc = uvc_port_reset(p, 0, 0);
-        for (int wait = 0; wait < 25 && !p->createdDev && !hc->devByCam[p->camIdx]; ++wait) {
+        IOService *dev = hc->copyCameraDevice(p->camIdx);
+        for (int wait = 0; wait < 25 && !dev; ++wait) {
             if (wait == 10) {
                 if (p->getPowerState() < 3) {
                     (void)p->powerStateWillChangeTo(kIOPMPowerOn, 3, p);
@@ -1055,13 +1127,12 @@ extern "C" void opd2404_uvc_start(void)
                 rrc = uvc_port_reset(p, 0, 0);
             }
             IOSleep(20);
+            dev = hc->copyCameraDevice(p->camIdx);
         }
         if (i == 0) gUvcStats.p0ResetRc = rrc;
         else if (i == 1) gUvcStats.p1ResetRc = rrc;
 
-        IOService *dev = p->createdDev ? p->createdDev : hc->devByCam[p->camIdx];
         if (!dev) continue;
-        hc->devByCam[p->camIdx] = dev;
         IOReturn drc = kIOReturnSuccess;
         if (dev->getPowerState() < 2) {
             (void)dev->powerStateDidChangeTo(kIOPMPowerOn, 3, p);
@@ -1069,6 +1140,7 @@ extern "C" void opd2404_uvc_start(void)
         }
         if (i == 0) gUvcStats.d0PwrRc = drc;
         else if (i == 1) gUvcStats.d1PwrRc = drc;
+        dev->release();
         // Let this device's GET_DESCRIPTOR / SET_CONFIGURATION control transfers settle before next port
         IOSleep(80);
     }

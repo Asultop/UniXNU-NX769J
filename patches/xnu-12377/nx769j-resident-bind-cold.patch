@@ -1,0 +1,44 @@
+Recover a cold parent path on the sealed application union.
+
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -548,6 +548,25 @@
+ 	return 0;
+ }
+ 
++/* A cold vnode can have a name but no cached parent. Only the sealed
++ * APFS lower supports this retry. No bindfs or APFS lock is held here. */
++static int
++nx769j_bind_lower_path(vnode_t vp, char *path)
++{
++	int length = MAXPATHLEN;
++	int error = vn_getpath(vp, path, &length);
++	if (error == ENOENT) {
++		mount_t lower = vnode_mount(vp);
++		if (lower && vfs_isrdonly(lower) &&
++		    (lower->mnt_kern_flag & MNTK_PATH_FROM_ID) &&
++		    !strcmp(vfs_statfs(lower)->f_fstypename, "apfs")) {
++			length = MAXPATHLEN;
++			error = vn_getpath_fsenter(vp, path, &length);
++		}
++	}
++	return error;
++}
++
+ /* Adapted from UniXNU-sheng's 24A446 bindfs_vget. Return a named upper
+  * vnode only when lookup resolves to the exact same sealed lower object. */
+ static int
+@@ -582,11 +601,9 @@
+ 	} else {
+ 		char *paths = kalloc_data(2 * MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+ 		char *path = paths + MAXPATHLEN;
+-		int len = MAXPATHLEN;
+-		error = vn_getpath(root, paths, &len);
+-		len = MAXPATHLEN;
++		error = nx769j_bind_lower_path(root, paths);
+ 		if (!error) {
+-			error = vn_getpath(lower, path, &len);
++			error = nx769j_bind_lower_path(lower, path);
+ 		}
+ 		if (!error) {
+ 			size_t n = strlen(paths);

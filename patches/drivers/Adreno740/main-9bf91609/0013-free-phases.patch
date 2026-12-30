@@ -1,0 +1,124 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -16,4 +16,8 @@
+     bool held() const {return descriptor || grant || imported;}};
+ #if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
++// Only a fully measured free can publish this stack-owned sample.
++struct NativeAdrenoFreePhases {
++    uint64_t spans=0,cache=0,table=0,owner=0;
++};
+ // One BoFree invocation owns this object on its stack. Allocation offers
+ // never see its descriptor or either span allocation.
+@@ -25,4 +29,5 @@
+     bool draining_=false;
+ public:
++    NativeAdrenoFreePhases phases{};
+     NativeAdrenoDeferredFree()=default;
+     NativeAdrenoDeferredFree(const NativeAdrenoDeferredFree &)=delete;
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -692,4 +692,5 @@
+     const size_t capacity=capacity_;
+     pages_=NativeAdrenoSystemPages{};
++    phases={};
+     logical_=backing_=nullptr;
+     capacity_=0;
+@@ -760,5 +761,7 @@
+         const NativeAdrenoPhysicalSpan *owned_spans=backing_spans_?backing_spans_:spans_;
+         const size_t owned_count=backing_spans_?backing_span_count_:span_count_;
++        const uint64_t ownerStart=deferred && deferred->phases.table?mach_absolute_time():0;
+         noteOwned(owned_spans,owned_count,false);owned_=false;
++        if(ownerStart)deferred->phases.owner=mach_absolute_time()-ownerStart;
+     }
+     if(system_) {noteSystem(-(int64_t)(backing_bytes_?backing_bytes_:bytes_),owner_pid_);system_=false;}
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -230,4 +230,5 @@
+         unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle);
+     IOReturn unmap(uint64_t handle);
++    IOReturn unmapTimed(uint64_t handle,const NativeAdrenoMemory *expected,NativeAdrenoFreePhases *);
+     IOReturn holdJob(uint64_t handle);
+     /* TLBIALL for the context bank plus TLBSYNC: drops every cached translation of the bank whatever its ASID. Unmap already
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -581,5 +581,8 @@
+ }
+ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+-{
++{return unmapTimed(handle,nullptr,nullptr);}
++IOReturn NativeAdrenoVm::unmapTimed(uint64_t handle,const NativeAdrenoMemory *expected,NativeAdrenoFreePhases *timing)
++{
++    if(timing)*timing={};
+     native_adreno_trace_stage=10;
+     result_={};if(!attached_ || poisoned_)return kIOReturnNotReady;
+@@ -604,6 +607,11 @@
+          * impw BOs (98.5% of WS) and BOs whose GPU writes already retired via acquireImported* skip redundant dc civac. */
+         const bool skip_unmap_acquire=record->memory->imported() && record->gpu_write_jobs==0 && !maintainAll();
++        // The client and VM must independently name the same cacheable system BO.
++        const uint64_t cacheStart=timing && expected==record->memory && !skip_unmap_acquire &&
++            expected->system() && expected->descriptor() && !expected->imported() &&
++            expected->needsAcquireDeviceWrites()?mach_absolute_time():0;
+         if(!skip_unmap_acquire && record->memory->acquireDeviceWrites(0,record->memory->bytes())!=kIOReturnSuccess)
+             return fail(ArmSmmu4KIoError);
++        if(cacheStart)timing->cache=mach_absolute_time()-cacheStart;
+     }
+     clock.lap(1,2);
+@@ -619,6 +627,11 @@
+     ArmSmmu4KLiveResult update;
+     native_adreno_trace_stage=12;
++    const uint64_t tableStart=timing && timing->cache?mach_absolute_time():0;
+     status=ArmSmmu4KLiveUpdateContextBatch(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
+         high.arena?&high:nullptr,upper,&visibility_[upper],changes_,spans,0,budget_,&update);
++    if(tableStart && !status) {
++        timing->table=mach_absolute_time()-tableStart;
++        timing->spans=spans;
++    }
+     native_adreno_trace_stage=13;
+     if(status)return fail(status);
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -500,5 +500,6 @@
+         submit_->retireCompleted(); /* a poisoned execbuf refuses and the unmap below stays refused too */
+         native_adreno_trace_stage=3;
+-        const IOReturn unmap=vm_->unmap(entry->mapped);
++        auto *timing=nx_freed_ && !nx_freed_->held() && !entry->imported?&nx_freed_->phases:nullptr;
++        const IOReturn unmap=timing?vm_->unmapTimed(entry->mapped,&entry->memory,timing):vm_->unmap(entry->mapped);
+         native_adreno_trace_stage=4;
+         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -210,5 +210,5 @@
+ /* A call's lock clock: [0] waited for the lock, [1] held it (mach units), [2] when it was last taken. */
+ #if defined(NX769J_GPU_FREE_TRACE) && NX769J_GPU_FREE_TRACE
+-enum {LockWaited,LockHeld,LockSince,LockRetire,LockReleased,LockFreeBytes,LockFreeSource,LockFreeMeta,LockClockWords};
++enum {LockWaited,LockHeld,LockSince,LockRetire,LockReleased,LockFreeBytes,LockFreeSource,LockFreeMeta,LockFreeSpans,LockFreeCache,LockFreeTable,LockFreeOwner,LockClockWords};
+ #else
+ enum {LockWaited,LockHeld,LockSince,LockRetire,LockClockWords};
+@@ -1394,4 +1394,5 @@
+ #if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
+         NativeAdrenoDeferredFree deferred;
++        bool retried=false;
+         const NativeAdrenoSystemPages &freed=deferred.pages();
+         auto collect=[&]() {connection->core_->collectDeferredFree(deferred);};
+@@ -1417,5 +1418,8 @@
+             [&](IOReturn rc) {
+                 if(!retry_retire_busy || rc!=kIOReturnBusy || !g.retire_in_flight || !connection->live_)return false;
+-                if(freeing)connection->core_->collectFreedPages(nullptr);
++                if(freeing) {
++                    retried=true;
++                    connection->core_->collectFreedPages(nullptr);
++                }
+                 // The wait drops and reacquires g.lock. Keep this span inside
+                 // the existing GM interval and split it out for the worker.
+@@ -1470,4 +1474,11 @@
+ #if defined(NX769J_GPU_FREE_SPANS) && NX769J_GPU_FREE_SPANS
+             lockWait[LockFreeMeta]=deferred.metadataBytes();
++            if(!retried && !status && freed.descriptor && lockWait[LockFreeMeta]) {
++                const auto &t=deferred.phases;
++                lockWait[LockFreeSpans]=t.spans;
++                lockWait[LockFreeCache]=t.cache;
++                lockWait[LockFreeTable]=t.table;
++                lockWait[LockFreeOwner]=t.owner;
++            }
+ #endif
+         }

@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 extern "C" {
-// No GPU: no fence to wait for and no frame to bracket.
+// Resident samples the producer on the copy loop after SwapEnd.
 uint32_t native_adreno_present_capture_fence(void) { return 0; }
 int native_adreno_present_begin_frame(uint32_t) { return 0; }
 void native_adreno_present_end(void) {}

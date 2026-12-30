@@ -62,6 +62,57 @@ def trust(*entries):
 
 
 class StorageAddonTests(unittest.TestCase):
+    def test_overlay_directory_admission(self):
+        """Run the actual metadata gates with and without resident I/O."""
+        cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('Requires a host C compiler')
+        for patch_name, count in [(PATCH, 2), (PATCH.with_name('nx769j-interface-namer.patch'), 1)]:
+            added = '\n'.join(s[1:] for s in patch_name.read_text('utf8').splitlines()
+                              if s.startswith('+') and not s.startswith('+++'))
+            start = added.index('status = vnode_getattr(dir, &va, ctx);')
+            body = added[start:added.index('vnode_put(dir);', start)]
+            code = r'''
+#include <errno.h>
+struct attr { unsigned va_uid, va_mode, va_nchildren, supported; };
+#define mask_va_uid 1
+#define mask_va_mode 2
+#define mask_va_nchildren 4
+#define VATTR_IS_SUPPORTED(a,k) ((a)->supported & mask_##k)
+#define VATTR_IS(a,k,v) (VATTR_IS_SUPPORTED(a,k) && (a)->k == (v))
+#define vnode_getattr(d,a,c) (err)
+#define vnode_isdir(d) (is_dir)
+#define vnode_mount(d) (mount)
+static int evaluate(int err, int is_dir, int mount, struct attr va) {
+    int status, data_mount = 1;
+    (void)va;
+''' + body + r'''
+    return status;
+}
+int main(void) {
+    struct attr valid = {0, 0755, EXPECTED, 7};
+    if (evaluate(0, 1, 1, valid)) return 1;
+    if (evaluate(EIO, 1, 1, valid) != EIO) return 2;
+    if (evaluate(0, 0, 1, valid) != EINVAL || evaluate(0, 1, 2, valid) != EINVAL) return 3;
+    struct attr bad[] = {
+        {0, 0755, EXPECTED+1, 7}, {0, 0755, EXPECTED-1, 7},
+        {501, 0755, EXPECTED, 7}, {0, 0775, EXPECTED, 7}, {0, 0757, EXPECTED, 7},
+        {0, 0755, EXPECTED, 6}, {0, 0755, EXPECTED, 5}, {0, 0755, EXPECTED, 3}
+    };
+    for (unsigned i=0; i<sizeof(bad)/sizeof(bad[0]); i++)
+        if (evaluate(0, 1, 1, bad[i]) != EINVAL) return 10+i;
+    return 0;
+}
+'''
+            with tempfile.TemporaryDirectory() as directory:
+                exe = Path(directory) / 'metadata.exe'
+                for flags in ([], ['-DNX769J_RESIDENT_IO=1']):
+                    with self.subTest(patch=patch_name.name, flags=flags):
+                        subprocess.run([cc, '-std=c11', '-Wall', '-Werror', *flags,
+                                        f'-DEXPECTED={count}', '-x', 'c', '-', '-o', exe],
+                                       input=code.encode(), check=True)
+                        self.assertEqual(subprocess.run([exe]).returncode, 0)
+
     def test_kernel_pair_and_capability_checks(self):
         """Exercise the same C predicates that gate the overlay and decode clone support."""
         compiler = shutil.which('cc') or shutil.which('clang') or shutil.which('gcc')
@@ -173,9 +224,9 @@ int main(void) {
             digest = bytes(int(v, 16) for v in re.findall(r'0x[0-9a-f]{2}', body))
             self.assertEqual(len(digest), 32)
             markers.append(digest)
-        report = dict(gpu_addon_sha256='ede64c080d0b128d5202757d3f0520eb3c0f139f1474a1dfc3a63b9937e62fbb',
-                      trust_cache_sha256='425f32a054d3e6813859726d10b9a0b83917782725bfa1810f3795e3980d2cd2',
-                      data_ramdisk_sha256='308b245a0d31d120b14c167a55fc6e132442bdaaea5392a5409bf75b4086cbdd')
+        report = dict(gpu_addon_sha256='b869be4c51f96cc8810cc1feccea17d37196c30dd5d5fec7ae87c4a9a10c4823',
+                      trust_cache_sha256='1fa325d301a38e33bc07b67f64f701911ee803a99740a9ee1c52c6758cd7162b',
+                      data_ramdisk_sha256='630404bf839e01bbebd280a646e667194e57783cecd1cba2f38750d558e92cd9')
         kernel = b''.join(markers)
         CHECK(kernel, ARGS, report)
         for name in report:

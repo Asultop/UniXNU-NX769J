@@ -1,0 +1,17 @@
+--- a/makedefs/MakeInc.rule
++++ b/makedefs/MakeInc.rule
+@@ -540,8 +540,12 @@
+ #   The config tool slickly changes the last source filename char to 'o'
+ #   for the object filename.
+ P_RULE_0=@$(LOG_CXX) "$@"
+-P_RULE_1A=$(_v)$(KC++) -o $@ -c $(CXXFLAGS) $(filter-out $($@_CFLAGS_RM), $(CFLAGS) $(CXXWARNFLAGS)) -MD -MF $(@:o=d) -MJ $(@:o=o.json) -MP $($@_CFLAGS_ADD) $($@_CXXWARNFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
+-P_RULE_1B=$(<F)
++# The portable IIG casts a member pointer into an incompatible handler type.
++# Compile a typed receiver thunk for resident DriverKit units only.
++NX_IIG = $(and $(findstring NX769J_RESIDENT_IO=1,$(CFLAGS) $(CXXFLAGS)),$(filter DriverKit/%.iig.cpp,$<))
++NX_IIG_THUNK = sed 's|^\(.define SimpleMemberFunctionCast(cfnty, self, func)\).*|\1 static_cast<cfnty>([](OSMetaClassBase *object, auto... args) -> decltype(auto) { return (static_cast<decltype(self)>(*object).*func)(args...); })|' "$<" > "$<.nx.cpp" &&
++P_RULE_1A=$(_v)$(if $(NX_IIG),$(NX_IIG_THUNK))$(KC++) -o $@ -c $(CXXFLAGS) $(filter-out $($@_CFLAGS_RM), $(CFLAGS) $(CXXWARNFLAGS)) -MD -MF $(@:o=d) -MJ $(@:o=o.json) -MP $($@_CFLAGS_ADD) $($@_CXXWARNFLAGS_ADD) $(INCFLAGS) $($@_INCFLAGS)
++P_RULE_1B=$(<F)$(if $(NX_IIG),.nx.cpp)
+ P_RULE_2=
+ 
+ P_RULE_3=@$(if $($@_VERIFIER), $(LOG_VERIFIER) "$@")

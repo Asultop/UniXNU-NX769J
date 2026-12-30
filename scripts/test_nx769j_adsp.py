@@ -3,9 +3,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,6 +17,38 @@ from nx769j_cdc_boot import ObserverText
 
 
 class AdspTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('NX769J_ADSP_TREE'), 'provide the staged arm64e 24A446 tree')
+    def test_bcm_xnu_object(self):
+        tree = Path(os.environ['NX769J_ADSP_TREE']).resolve()
+        root = Path(__file__).resolve().parents[1]
+        recipe = tree/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+        record = json.loads(recipe.read_text().strip().rstrip(','))
+        self.assertIn('--target=arm64e-apple-ios27.0', record['arguments'])
+        script = root/'scripts/build-nx769j-battery.py'
+        source = root/'package/battery/adsp/tests/AdspBcmKernel.cpp'
+        # Use the target helper from this exact tree, without changing the
+        # target or import path of other host tests in the same interpreter.
+        helper = """
+import json, runpy, subprocess, sys
+from pathlib import Path
+tree, builder, source, dest, recipe = map(Path,sys.argv[1:])
+sys.path.insert(0,str(tree/'scripts'))
+m = runpy.run_path(str(builder))
+record = json.loads(recipe.read_text().strip().rstrip(','))
+args = m['compile_command'](record,dest,source,tree)
+args += ['-DNX769J_RESIDENT_IO=1','-DNX769J_TCS_CONTROL=1','-DNX769J_FAN_AUTO=1',
+         '-DNX769J_HFS_SHADOW=1','-Wno-missing-field-initializers','-mstrict-align',
+         '-mgeneral-regs-only','-Wframe-larger-than=2048']
+subprocess.run(args,cwd=record['directory'],check=True)
+m['check_object'](dest.read_bytes(),dest.name)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)/'bcm.o'
+            subprocess.run([sys.executable, '-B', '-c', helper, tree, script, source, dest, recipe],
+                           env=dict(os.environ, UNIXNU_XNU_ARCH='arm64e', UNIXNU_IOS_VERSION='27.0',
+                                    UNIXNU_IPSW_BUILD='24A446'), check=True, timeout=60)
+            self.assertIn(b'_nx_test_bcm\0', dest.read_bytes())
+
     def test_sparse_readers(self):
         cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
         if not cxx:
@@ -22,10 +56,39 @@ class AdspTests(unittest.TestCase):
         tests = Path(__file__).resolve().parents[1] / 'package/battery/adsp/tests'
         with tempfile.TemporaryDirectory() as work:
             binary = Path(work) / 'survey.exe'
-            for name in ('Survey.cpp', 'ProxyPower.cpp', 'AopLink.cpp', 'AdspLoadState.cpp', 'AdspRails.cpp', 'AdspBoot.cpp'):
+            for name in ('Survey.cpp', 'ProxyPower.cpp', 'AopLink.cpp', 'AdspLoadState.cpp', 'AdspRails.cpp', 'AdspBcmSlot.cpp', 'AdspBoot.cpp', 'AdspPas.cpp', 'AdspMemory.cpp', 'AdspTail.cpp', 'AdspOwnership.cpp', 'AdspPlatform.cpp'):
                 subprocess.run([cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', str(tests / name),
                                 '-o', str(binary)], check=True)
                 subprocess.run([binary], check=True, timeout=5)
+
+    def test_cold_preflight_is_exclusive_and_read_only(self):
+        source = (Path(__file__).resolve().parents[1] / 'package/battery/adsp/Survey.cpp').read_text()
+        self.assertIn('bool mapSender(bool write = true)', source)
+        self.assertIn('coldOnly = PE_parse_boot_argn("nx769j-adsp-cold"', source)
+        self.assertIn('master = !coldOnly &&', source)
+        self.assertIn('bus.mapSender(false)', source)
+        self.assertIn('Aoss::Size, VM_PROT_READ)', source)
+        self.assertIn('const bool pas = layout && probePas();', source)
+        self.assertIn('!writable || !ram || (offset & 3)', source)
+        marker = '    if (coldOnly) {'
+        start = source.index(marker)
+        depth = 0
+        end = None
+        for index in range(start, len(source)):
+            if source[index] == '{':
+                depth += 1
+            elif source[index] == '}':
+                depth -= 1
+                if depth == 0:
+                    end = index + 1
+                    break
+        self.assertIsNotNone(end)
+        block = source[start:end]
+        for forbidden in ('channel.connect(', 'owner.prepare(', 'proxyPass(', 'writeBox(',
+                          'messageKick(', 'openChannel(', 'ring('):
+            self.assertNotIn(forbidden, block)
+        self.assertTrue(block.rstrip().endswith('}'))
+        self.assertIn('return;', block)
 
     def test_metadata_and_bss_extents(self):
         def fixture(size, tail=b'hash', data=b'fw'):

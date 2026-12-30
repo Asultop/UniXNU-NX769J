@@ -164,9 +164,15 @@ A 50 ms load loop uses the busiest logical CPU in each domain. It measures
 idle time in Mach units directly from XNU recount, following the houji iOS 27
 helper. A missing CPU, a regressing counter or a delayed window resets the
 baseline. The five-second CDC report keeps its separate tick counters. Allow four
-low samples before a downshift. Recent activity can raise the floor for a
-one-second contact window or a stream of GOP copies. The default ceiling
-uses the non-boost rows. Sample TM every 100 ms. A missing group or a
+low samples before a downshift. A frame stream applies houji's 60 percent floor.
+Every accepted Goodix report renews a one-second touch window and requests the
+current thermal and supply ceiling on the P domains, so a long drag keeps the
+boost. Input and accepted backboardd submissions wake the 50 ms worker, while
+successive touch reports coalesce worker wakes to 16 ms. The governor uses every
+non-turbo factory row by default. nx769j-opp-full=0 retains the earlier 75 percent
+bring-up ceiling. Apply the thermal ceiling last. The XNU watchdog heartbeat
+remains a separate nx769j-kick=1 path and is never advanced by an input or
+GPU wake. Sample TM every 100 ms. A missing group or a
 delay over 300 ms selects the minimum row. A transient 85 C sample
 suppresses boosts and repeated samples reduce the frequency ceiling.
 See [the R59 thresholds](../../docs/NX769J-POWER-THERMAL-WATCHDOG.md).

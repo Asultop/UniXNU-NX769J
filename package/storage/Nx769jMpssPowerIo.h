@@ -9,6 +9,7 @@ namespace {
 class ModemIo {
     using A = nx769j_power::Aoss;
     using Link = nx769j_power::AopLink;
+    using Load = nx769j_power::AdspLoadState;
     using Drv = nx769j_power::Drv2;
     struct Window {
         IOMemoryMap *mapping = nullptr;
@@ -103,6 +104,10 @@ public:
         A d{};
         return d.inspect([&](unsigned off) { return read(off); }) == A::Open && Link::idle(d) && live();
     }
+    Load::Endpoint mailbox() {
+        if (!live()) return {};
+        return {this,aoss.words,ipcc.words,grant.generation};
+    }
     void writeBox(unsigned offset, uint32_t value) {
         if (!live() || !aoss.words || offset < Link::Local || (offset & 3) ||
             offset > Link::Local + 64 || (offset == Link::Local && value != 64)) {
@@ -113,11 +118,16 @@ public:
         aoss.words[offset / 4] = value;
         order();
     }
-    void messageKick() {
-        if (!live() || !ipcc.words) { lost = true; return; }
+    Load::Receipt messageKick(Load::Receipt request) {
+        if (!live() || !ipcc.words || request.generation != grant.generation ||
+            (request.action != Load::Action::ModemOn && request.action != Load::Action::ModemOff)) {
+            lost = true;
+            return {};
+        }
         order();
         ipcc.words[Link::Send / 4] = Link::AopQmp;
         order();
+        return live() ? request : Load::Receipt{};
     }
     bool wait(unsigned poll) {
         if (poll <= 16) IODelay(10);

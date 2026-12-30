@@ -1,0 +1,85 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -1027,9 +1027,30 @@
+     }
+     shiftName(native_adreno_metal_diag.opener);
++    // Keep rejected opens in the same ring. The existing resolver sentinel
++    // denotes a policy callback that was never called.
++    constexpr uint32_t unchecked=0xfeedfeed;
++    const auto noteOpen=[type](unsigned attached,uint32_t macf,uint32_t resolver) {
++        native_adreno_metal_diag.attach_status=attached;
++        native_adreno_metal_diag.chk_type=type;
++        native_adreno_metal_diag.chk_macf=macf;
++        native_adreno_metal_diag.chk_res=resolver;
++        const unsigned n=__atomic_fetch_add(&native_adreno_open_log_count,1u,__ATOMIC_RELAXED);
++        NativeAdrenoOpenRecord &record=native_adreno_open_log[n&7];
++        proc_selfname(record.name,sizeof(record.name));
++        record.type=type;record.macf=macf;record.res=resolver;record.attach=attached;record.foreign=type!=NativeAdrenoPluginOpenType;
++    };
++    if(type!=NativeAdrenoPluginOpenType && type!=NativeAdrenoHandoffOpenType) {
++        // This driver has no IOGPUDeviceUserClient ABI. Refuse before
++        // attaching a child that no caller can close.
++        noteOpen(0,unchecked,unchecked);
++        __atomic_store_n(&native_adreno_metal_diag.foreign_type,type,__ATOMIC_RELAXED);
++        __atomic_fetch_add(&native_adreno_metal_diag.foreign_opens,1u,__ATOMIC_RELAXED);
++        return kIOReturnUnsupported;
++    }
+     AGXDeviceUserClient *connection=new AGXDeviceUserClient;
+     if(!connection)return kIOReturnNoMemory;
+     if(!connection->initWithTask(owningTask,securityID,type,properties)) {
+         connection->release();
+-        native_adreno_metal_diag.bad=native_adreno_metal_diag.bad+1;
++        __atomic_fetch_add(&native_adreno_metal_diag.bad,1u,__ATOMIC_RELAXED);
+         return kIOReturnNoResources;
+     }
+@@ -1046,7 +1067,12 @@
+         }
+     }
+-    native_adreno_metal_diag.attach_status=attach_state;
++    if(attach_state!=1) {
++        noteOpen(attach_state,unchecked,unchecked);
++        connection->release();
++        __atomic_fetch_add(&native_adreno_metal_diag.bad,1u,__ATOMIC_RELAXED);
++        return kIOReturnUnsupported;
++    }
+     const uint32_t macf=uint32_t(mac_iokit_check_open(kauth_cred_get(),connection,type));
+-    uint32_t resolver=0xfeedfeed;
++    uint32_t resolver=unchecked;
+     if(gIOUCFilterCallbacks && gIOUCFilterCallbacks->io_filter_resolver) {
+         io_filter_policy_t policy=0;
+@@ -1055,25 +1081,9 @@
+         if(resolved==kIOReturnSuccess && policy && gIOUCFilterCallbacks->io_filter_release)gIOUCFilterCallbacks->io_filter_release(policy);
+     }
+-    native_adreno_metal_diag.chk_type=type;
+-    native_adreno_metal_diag.chk_macf=macf;
+-    native_adreno_metal_diag.chk_res=resolver;
+-    {
+-        NativeAdrenoOpenRecord &record=native_adreno_open_log[native_adreno_open_log_count&7];
+-        proc_selfname(record.name,sizeof(record.name));
+-        record.type=type;record.macf=macf;record.res=resolver;record.attach=attach_state;record.foreign=type!=NativeAdrenoPluginOpenType;
+-        native_adreno_open_log_count=native_adreno_open_log_count+1;
+-    }
++    noteOpen(attach_state,macf,resolver);
+     if(type==NativeAdrenoHandoffOpenType) {
+         connection->setHandoffOnly();
+         *handler=connection;
+         return kIOReturnSuccess;
+-    }
+-    /* Only the Adreno plugin's open (type NativeAdrenoPluginOpenType) is served. The original IOGPU library opens the accelerator with type 1
+-     * (and an API value in the upper bits) for an IOGPUDeviceUserClient, which this driver is not; refuse it cleanly. */
+-    if(type!=NativeAdrenoPluginOpenType) {
+-        connection->release();
+-        native_adreno_metal_diag.foreign_opens=native_adreno_metal_diag.foreign_opens+1;
+-        native_adreno_metal_diag.foreign_type=type;
+-        return kIOReturnUnsupported;
+     }
+     /* Every process that runs the Adreno plugin opens with its type: on Apple hardware every Metal process opens the AGX user client, and the
+@@ -1100,4 +1110,8 @@
+     else if(!connection->mount(kernel))refusal=kIOReturnBusy;   /* no address space or queue range */
+     if(refusal) {
++        // mount publishes the VM, queue and mailbox only on success.
++        // Undo start and the service-plane retain outside the GPU lock.
++        connection->stop(provider);
++        connection->detach(provider);
+         connection->release();
+         native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;

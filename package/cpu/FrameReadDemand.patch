@@ -1,0 +1,72 @@
+--- a/ObserverEpss.cpp
++++ b/ObserverEpss.cpp
+@@ -3,7 +3,7 @@
+ // The CDC core shares d0 with CPU0. Its entire window stays read-only.
+ #include "ObserverPolicy.h"
+ #include "Bcl.h"
+-#include "AdaptiveEpss.h"
++#include "FrameReadDemand.h"
+ extern "C" bool nx769j_gpu_admission_closed(void);
+ #ifndef NX769J_OPP_HOST_TEST
+ #include <IOKit/IOLib.h>
+@@ -77,6 +77,7 @@
+ ScanHint scanHint[kDomains];
+ nx769j_bcl::Guard supply;
+ nx769j_frame::Demand frameDemand;
++nx769j_frame::ReadDemand readDemand;
+ nx769j_frame::Level3 sharedL3;
+ volatile uint32_t *l3Regs;
+ void voteL3(unsigned khz) {
+@@ -238,10 +239,10 @@
+     return ns;
+ }
+ 
+-bool scanAllowed(int busy, bool touch, bool frames) {
++bool scanAllowed(bool touch, bool frames) {
+     // The R390 TSENS-only profile has no BCL worker. When configured,
+     // insist on eight qualified samples as well as the normal supply cap.
+-    if (busy < 0 || (busy == 0 && !supply.enabled) || busy > 100 || touch || frames || thermalStop.active ||
++    if (touch || frames || thermalStop.active ||
+         supply.tripped() || (supply.enabled && !supply.ready())) return false;
+     const auto stamp = nx769j_cs_scan_activity();
+     if (!stamp) return false;
+@@ -263,7 +264,7 @@
+ // Reuse one inventory and base row per domain for this sample only.
+ // The MMIO ownership, voltage and thermal checks stay on the write path.
+ struct FrameRows {
+-    bool valid;
++    bool valid, scan;
+     unsigned base;
+ };
+ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp, FrameRows rows) {
+@@ -320,7 +321,7 @@
+         p.hints = demand.hints;
+     }
+     scan.normal = target;
+-    scan.active = target < p.ceiling && scanAllowed(busy, touch, frames);
++    scan.active = target < p.ceiling && rows.scan && busy > 0 && busy <= 100;
+     if (scan.active) {
+         target = p.ceiling;
+         ++scan.boosts;
+@@ -478,14 +479,19 @@
+                    policies[i].thermal.row == rows[i].base;
+     }
+     frameDemand.update(supply, temperature, healthy, busy, frames || finger, finger);
++    // One scan stamp and thermal check for all three domains.
++    const bool scanning = healthy && scanAllowed(touch, frames);
++    readDemand.update(frameDemand, busy, scanning);
++    for (unsigned i = 1; i < kDomains; ++i) rows[i].scan = scanning;
+     if (frameDemand.l3KHz) voteL3(frameDemand.l3KHz);
+     for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample, rows[i]);
+     if (!frameDemand.l3KHz || policies[1].failed || policies[2].failed || policies[3].failed)
+         voteL3(0);
+     if (report)
+-        printf("NX769J frame cap=%u,%u,%u l3=%u armed=%u writes=%u failed=%u\n",
++        printf("NX769J frame cap=%u,%u,%u l3=%u armed=%u writes=%u failed=%u scan_mid=%u,%u,%u\n",
+                frameDemand.ceiling[1],frameDemand.ceiling[2],frameDemand.ceiling[3],sharedL3.last,
+-               unsigned(sharedL3.armed),sharedL3.writes,unsigned(sharedL3.failed));
++               unsigned(sharedL3.armed),sharedL3.writes,unsigned(sharedL3.failed),
++               readDemand.admitted[1],readDemand.admitted[2],readDemand.admitted[3]);
+     unsigned domains = 0, sensors = 0;
+     const bool clear = !late && !thermalStop.active && powerReady(domains, sensors);
+     __atomic_store_n(&adspClearance, clear ? lastThermal : 0, __ATOMIC_RELEASE);

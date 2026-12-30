@@ -1,0 +1,50 @@
+Map the resident IOHIDFamily segments after XNU rebuilds kernel page tables.
+The resident MH_EXECUTE kernel embeds CoreAnalyticsFamily and IOHIDFamily
+above __LINKEDIT under names that arm_vm_prot_init does not know. Those
+segments sit below end_kern, so the physmap from end_kern to topOfKernelData
+does not cover them. Map each present segment by whole pages: TEXT read-only,
+TEXT_EXEC executable, and CONST, DATA and HIDFIX writable so family boot can
+apply fixups. Missing segments are skipped.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1761,6 +1761,39 @@
+ 		arm_vm_page_granular_RWNX(segPLKLLVMCOVB, segSizePLKLLVMCOV, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // LLVM code coverage data
+ 	}
+ 	arm_vm_page_granular_RWNX(segPRELINKINFOB, segSizePRELINKINFO, 0); /* PreLinkInfoDictionary */
++
++	/*
++	 * NX769J resident IOHIDFamily segments sit above __LINKEDIT. Map the
++	 * covering pages because several donor segments are not page aligned,
++	 * and the granular helper skips a first page whose VA is below start.
++	 */
++	{
++		static const struct {
++			const char *name;
++			int exec;
++			int text;
++		} hid_segments[] = {
++			{"__CA_TEXT", 0, 1}, {"__CA_EXEC", 1, 0}, {"__CA_DATA", 0, 0}, {"__CA_CONST", 0, 0},
++			{"__HID_TEXT", 0, 1}, {"__HID_EXEC", 1, 0}, {"__HID_DATA", 0, 0}, {"__HID_CONST", 0, 0},
++			{"__HIDFIX", 0, 0},
++		};
++		for (unsigned i = 0; i < sizeof(hid_segments) / sizeof(hid_segments[0]); i++) {
++			unsigned long size = 0;
++			vm_offset_t base = (vm_offset_t)getsegdatafromheader(&_mh_execute_header, hid_segments[i].name, &size);
++			if (!base || !size) {
++				continue;
++			}
++			vm_offset_t map_base = trunc_page(base);
++			vm_size_t map_size = round_page(base + size) - map_base;
++			if (hid_segments[i].exec) {
++				arm_vm_page_granular_ROX(map_base, map_size, 0, ARM64_PAGE_GUARDED);
++			} else if (hid_segments[i].text) {
++				arm_vm_page_granular_RNX(map_base, map_size, 0);
++			} else {
++				arm_vm_page_granular_RWNX(map_base, map_size, 0);
++			}
++		}
++	}
+ 
+ 	/* Record the bounds of the kernelcache. */
+ 	vm_kernelcache_base = segLOWEST;

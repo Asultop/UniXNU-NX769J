@@ -3,6 +3,11 @@
 #include "NxAdspRuntime.h"
 #include "NxAdspProviders.h"
 #include "Nx769jAndroidBoot.h"
+#if defined(NX_PROVIDER_FV) && !defined(NX_PROVIDER_LOAD_ONLY)
+#define NX_EDL_QUIET_ONLY 1
+#include "Nx769jEdl.inc"
+#include "Nx769jEdlSmc.h"
+#endif
 #ifdef NX_MPSS_BOOT
 #include "NxMpssPages.h"
 #endif

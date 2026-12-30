@@ -1,0 +1,86 @@
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -30,6 +30,8 @@ extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
+ namespace {
+ constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
+ constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
++constexpr uint32_t kSelLockDevice = 8, kSelGetConfiguration = 31, kSelLockDeviceNow = 32;
++constexpr uint32_t kSelRemotePeer = 57, kSelSepSupportIsSet = 107;
+ constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
+ constexpr uint64_t kUnlockedSinceBoot = 4;
+ constexpr uint32_t kStateFlags = 4;
+@@ -140,7 +142,13 @@
+ IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
+     if (args->structureOutputDescriptor) {
+-        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
+-        args->structureOutputDescriptor->writeBytes(0, data, n);
++        auto *out = args->structureOutputDescriptor;
++        if (n > out->getLength() || n > UINT32_MAX) return kIOReturnNoSpace;
++        IOReturn rc = out->prepare(kIODirectionIn);
++        if (rc != kIOReturnSuccess) return rc;
++        const IOByteCount copied = out->writeBytes(0, data, n);
++        rc = out->complete(kIODirectionIn);
++        if (rc != kIOReturnSuccess) return rc;
++        if (copied != n) return kIOReturnIOError;
+         args->structureOutputDescriptorSize = (uint32_t)n;
+         return kIOReturnSuccess;
+     }
+@@ -226,6 +234,24 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
+     return w.ok ? w.n : 0;
+ }
+ 
++// Configuration DER for selector 31: bd=0, gp=0, mua=10.
++extern "C" size_t native_aks_encode_configuration(uint8_t *out, size_t capacity) {
++    struct Entry { const char *key; uint64_t value; };
++    const Entry entries[] = {{"bd", 0}, {"gp", 0}, {"mua", 10}};
++    size_t total = 0;
++    for (const Entry &e : entries) total += entrySize(e.key, e.value);
++    DerWriter w{out, capacity};
++    w.put(0x31); w.len(total);
++    for (const Entry &e : entries) {
++        uint8_t c[9]; size_t kl = 0; while (e.key[kl]) ++kl;
++        size_t il = derIntegerContent(e.value, c);
++        w.put(0x30); w.len((2 + kl) + (2 + il));
++        w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)e.key[i]);
++        w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
++    }
++    return w.ok ? w.n : 0;
++}
++
+ class AppleKeyStoreUserClient final : public IOUserClient {
+     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
+ public:
+@@ -272,6 +298,33 @@ public:
+             args->scalarOutput[0] = 0;
+             rc = kIOReturnSuccess;
+             break;
++        case kSelLockDevice:
++        case kSelLockDeviceNow:
++            // The RAM fixture stays unlocked. Accept the lock request.
++            args->scalarOutputCount = 0;
++            rc = kIOReturnSuccess;
++            break;
++        case kSelGetConfiguration: {
++            uint8_t der[64];
++            size_t n = native_aks_encode_configuration(der, sizeof der);
++            if (!n) { rc = kIOReturnNoSpace; break; }
++            rc = writeOutput(args, der, n);
++            break;
++        }
++        case kSelRemotePeer:
++            // sharingd treats NotReady as no remote peer.
++            args->scalarOutputCount = 0;
++            rc = kIOReturnNotReady;
++            break;
++        case kSelSepSupportIsSet:
++            if (args->scalarOutput && args->scalarOutputCount >= 1) {
++                args->scalarOutput[0] = 0;
++                args->scalarOutputCount = 1;
++            } else {
++                args->scalarOutputCount = 0;
++            }
++            rc = kIOReturnSuccess;
++            break;
+         default: break;
+         }
+         native_aks_call(selector, (int32_t)rc);

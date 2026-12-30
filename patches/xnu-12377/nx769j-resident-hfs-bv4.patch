@@ -1,0 +1,112 @@
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1148,6 +1148,12 @@
+ 	}
+ 	return ret;
+ }
++
++#if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
++#include <vm/lz4.h>
++#include <sys/proc.h>
++#include "Nx769jHfsCompression.inc"
++#endif
+ 
+ static int
+ compression_type_valid(vnode_t vp, decmpfs_header *hdr)
+@@ -1314,6 +1320,11 @@
+ 	err = decmpfs_fetch_compressed_header(vp, cp, &hdr, 0, &alloc_size);
+ 	if (err != 0) {
+ 		decmpfs_ktriage_record(KTRIAGE_DECMPFS_FETCH_HEADER_FAILED, err);
++#if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
++		if (nx_bv4_target(vp, decmpfs_cnode_cmp_type(cp))) {
++			err = nx_bv4_io_error(err);
++		}
++#endif
+ 		goto out;
+ 	}
+ 
+@@ -1682,6 +1693,14 @@
+ 
+ 	cachedSize = decmpfs_cnode_get_vnode_cached_size(cp);
+ 
++#if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
++	if (nx_bv4_target(vp, decmpfs_cnode_cmp_type(cp))) {
++		err = nx_bv4_clip(cachedSize, uplPos, &uplSize);
++		if (err || !uplSize) {
++			goto out;
++		}
++	}
++#endif
+ 	if ((uint64_t)uplPos + uplSize > cachedSize) {
+ 		/* truncate the read to the size of the file */
+ 		uplSize = (user_ssize_t)(cachedSize - uplPos);
+@@ -1953,6 +1972,17 @@
+ 	DECMPFS_EMIT_TRACE_ENTRY(DECMPDBG_FREE_COMPRESSED_DATA, vp->v_id);
+ 
+ 	int err = decmpfs_fetch_compressed_header(vp, cp, &hdr, 0, &alloc_size);
++#if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
++	/* Never remove a protected xattr, including after a failed header read. */
++	if (nx_bv4_volume(vp) && (err || !hdr ||
++	    nx_bv4_target(vp, decmpfs_cnode_cmp_type(cp)) ||
++	    nx_bv4_target(vp, hdr->compression_type))) {
++		if (hdr) {
++			kfree_data(hdr, alloc_size);
++		}
++		return err ? err : ENOTSUP;
++	}
++#endif
+ 	if (err) {
+ 		ErrorLogWithPath("decmpfs_fetch_compressed_header err %d\n", err);
+ 	} else {
+@@ -2118,6 +2148,19 @@
+ 		goto out;
+ 	}
+ 
++#if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
++	/* Refuse conversion before the state transition, UBC resize or writes. */
++	if (nx_bv4_target(vp, hdr->compression_type) ||
++	    nx_bv4_target(vp, decmpfs_cnode_cmp_type(cp))) {
++		nx_bv4_report(vp, hdr->compression_type, "convert", 0, 0, ENOTSUP);
++		kfree_data(hdr, hdr_size);
++		if (cmpdata_locked) {
++			decmpfs_unlock_compressed_data(cp, 1);
++		}
++		DECMPFS_EMIT_TRACE_RETURN(DECMPDBG_DECOMPRESS_FILE, vp->v_id, ENOTSUP);
++		return ENOTSUP;
++	}
++#endif
+ 	uncompressed_size = hdr->uncompressed_size;
+ 	if (toSize == -1) {
+ 		toSize = hdr->uncompressed_size;
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10517,6 +10517,29 @@
+ 	if (!vnode_isvroot(data_root) || native_owner_data_readonly ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, hfs ? "hfs" : "ramfs")) error = EINVAL;
+ 	if (!error && hfs) error = nx769j_hfs_validate(data_mount);
++#if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
++#if defined(NX769J_HFS_EXPLICIT_D) || defined(NX769J_HFS_SESSION_TRIAL) || defined(NX769J_HFS_LS_REBUILD) || defined(NX769J_HFS_LS_ARCHIVE) || defined(NX769J_HFS_PERSONA_ARCHIVE)
++#error "The bv41 reader requires an ordinary HFSX mount"
++#endif
++	if (!error && hfs) {
++#if defined(NX769J_HFS_16G) && NX769J_HFS_16G == 1
++		printf("NX769J HFSX bv41 geometry=16GiB\n");
++#endif
++#if defined(NX769J_HFS_SHADOW) && NX769J_HFS_SHADOW == 1
++		extern int nx769j_hfs_bv4_start(mount_t);
++		extern int nx769j_hfs_shadow_active(void);
++		error = nx769j_hfs_shadow_active() ? nx769j_hfs_bv4_start(data_mount) : EROFS;
++		printf("NX769J HFSX bv41 register=%d shadow=1\n", error);
++#elif defined(NX769J_HFS_16G) && NX769J_HFS_16G == 1
++		extern int nx769j_hfs_bv4_start(mount_t);
++		extern int nx769j_hfs_16g_active(void);
++		error = nx769j_hfs_16g_active() ? nx769j_hfs_bv4_start(data_mount) : EROFS;
++		printf("NX769J HFSX bv41 register=%d shadow=0\n", error);
++#else
++#error "The bv41 reader requires ordinary shadow or 16 GiB HFSX"
++#endif
++	}
++#endif
+ #if defined(NX769J_HFS_SESSION_TRIAL)
+ 	if (!error && hfs) error = nx769j_shadow_trial(p, scratch, data_root);
+ #elif defined(NX769J_HFS_PERSONA_ARCHIVE)

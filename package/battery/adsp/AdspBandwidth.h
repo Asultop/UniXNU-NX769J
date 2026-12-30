@@ -47,6 +47,25 @@ struct AdspBandwidth {
 // Active-command evidence and wire format for AdspBandwidthTransaction.
 struct AdspBcm {
     static constexpr uint32_t Payload = 0x0fffffff, Valid = 1u << 29, Commit = 1u << 30;
+    // R311 retained bit 3 on the AP memory path before any local BCM
+    // request. Keep it independent of the Pineapple enable and perf bits.
+    static constexpr uint32_t AcvMemory = 8, AcvEnable = 1, AcvPerf = 2;
+    static constexpr bool acvMask(uint32_t xy) {
+        return !(xy & ~(AcvMemory | AcvEnable | AcvPerf)) &&
+            (!(xy & AcvPerf) || (xy & AcvEnable));
+    }
+    // Wire format alone is useful for outbound commands. It is insufficient
+    // to authorize a request or mark a saved response as a previous vote.
+    static constexpr bool validWord(unsigned id, uint32_t data) {
+        using A = AdspBandwidth;
+        if (id >= A::Count || (data & ~(Payload | Valid | Commit))) return false;
+        const uint32_t xy = data & Payload;
+        if (bool(data & Valid) != bool(xy)) return false;
+        if (!xy && (id == A::MC0 || id == A::SH0 || id == A::SN0)) return false;
+        if (id == A::SH1) return xy <= 1;
+        if (id == A::ACV) return acvMask(xy);
+        return true;
+    }
     // Only the exclusive writer can attest a completed active command. There
     // is deliberately no conversion from the raw DRV2 READ pairs to State.
     enum class Source : unsigned { Unknown, ReadResponse, External, OwnedActive };
@@ -56,18 +75,16 @@ struct AdspBcm {
 
         bool supported(unsigned id) const {
             using A = AdspBandwidth;
-            if (id >= A::Count || source != Source::OwnedActive || address != A::entries[id].address ||
-                (data & ~(Payload | Valid | Commit))) return false;
-            // The stock post-sync voter keeps these three resources nonzero.
-            const uint32_t xy = data & Payload;
-            if (bool(data & Valid) != bool(xy)) return false;
-            if (!xy && (id == A::MC0 || id == A::SH0 || id == A::SN0)) return false;
-            if (id == A::SH1) return xy <= 1;
-            if (id == A::ACV) return xy <= 1 || xy == 3; // Enable, optionally with performance.
-            return true;
+            return id < A::Count && source == Source::OwnedActive &&
+                   address == A::entries[id].address && validWord(id,data);
         }
     };
-    struct State { Record rows[AdspBandwidth::Count]{}; };
+    struct State {
+        Record rows[AdspBandwidth::Count]{};
+        void reset() {
+            for (auto &r : rows) r = Record{0,~0u,Source::Unknown};
+        }
+    };
     struct Command { uint32_t address, data, wait = 0; };
     struct Batch {
         Command commands[AdspBandwidth::Count]{};

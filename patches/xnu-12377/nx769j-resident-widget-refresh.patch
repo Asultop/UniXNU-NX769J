@@ -1,0 +1,42 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10174,6 +10174,12 @@
+ #if defined(NX769J_WIDGET_LS_SHADOW) && NX769J_WIDGET_LS_SHADOW == 1
+ #include "Nx769jWidgetLsShadow.inc"
+ #endif
++#if defined(NX769J_WIDGET_REFRESH)
++#if NX769J_WIDGET_REFRESH != 1 || !defined(NX769J_WIDGET_LS_SHADOW) || !defined(NX769J_HFS_SHADOW_GROW) || defined(NX769J_CALENDAR_CACHE)
++#error "Combined widget refresh requires isolated registration and native growth"
++#endif
++#include "Nx769jCalendarCache.inc"
++#endif
+ 
+ static int
+ nx769j_d94_runtime(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount)
+@@ -10233,7 +10239,11 @@
+ 	}
+ #endif
+ #if defined(NX769J_WIDGET_LS_SHADOW) && NX769J_WIDGET_LS_SHADOW == 1
++#if defined(NX769J_WIDGET_REFRESH)
++	if (nx769j_desktop_arg("nx-widget-ls", 2)) {
++#else
+ 	if (nx769j_desktop_arg("nx-widget-ls", 1)) {
++#endif
+ 		unsigned moved = 0;
+ 		int status = !ready ? ENXIO : error;
+ 		if (!status) status = nx769j_widget_ls_shadow(p, scratch, data_root, data_mount, &moved);
+@@ -10242,6 +10252,14 @@
+ 		/* A refused trial may retain both originals. Never admit a
+ 		 * partial pair or an unverified rollback to launchd. */
+ 		if ((status && moved) || (!status && moved != 2)) return EIO;
++#if defined(NX769J_WIDGET_REFRESH)
++		if (!status) {
++			unsigned expired = 0;
++			int refresh = nx_cal_refresh(p, scratch, data_mount, &expired);
++			printf("NX769J WIDGET refresh moved=%u status=%d\n", expired, refresh);
++			if ((refresh && expired) || (!refresh && expired != 2)) return EIO;
++		}
++#endif
+ 	}
+ #endif
+ 	return 0;

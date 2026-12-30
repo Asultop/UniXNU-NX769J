@@ -1,0 +1,70 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5930,6 +5930,30 @@
+ #endif
+ };
+
++#if defined(NX769J_RESIDENT_SHA2) && NX769J_RESIDENT_SHA2 == 1
++#if !defined(NX769J_CS_PIPELINE) || NX769J_CS_PIPELINE != 1 || !CRYPTO_SHA2
++#error "Resident SHA2 requires the 24A446 pipeline and the SHA-256 provider"
++#endif
++#include "Nx769jResidentSha2.inc"
++#endif
++
++static void
++nx_cs_digest(const struct cs_hash *md, bool cache, const uint8_t *data,
++    size_t length, uint8_t *digest)
++{
++#if defined(NX769J_RESIDENT_SHA2) && NX769J_RESIDENT_SHA2 == 1
++	if (cache && md == &cs_hash_sha256 && nx769j_try_sha256(data, length, digest)) {
++		return;
++	}
++#else
++	(void)cache;
++#endif
++	union cs_hash_union ctx;
++	md->cs_init(&ctx);
++	md->cs_update(&ctx, data, length);
++	md->cs_final(digest, &ctx);
++}
++
+ static void
+ cs_native4k_verify_range(struct cs_native4k_range *range)
+ {
+@@ -5939,8 +5963,12 @@
+ 	const char *lower = blob->csb_mem_kaddr;
+ 	const char *upper = lower + blob->csb_mem_size;
+
++#if defined(NX769J_CS_PIPELINE) && NX769J_CS_PIPELINE == 1
++	const bool cache = range->pooled;
++#else
++	const bool cache = false;
++#endif
+ 	for (size_t block = range->start; block < range->end; block += 16384) {
+-		union cs_hash_union ctx;
+ 		uint8_t digest[CS_HASH_MAX_SIZE];
+ 		const uint8_t *expected;
+ 		const uint8_t *data = range->buffer + block;
+@@ -5950,9 +5978,7 @@
+ 		if (expected == NULL) {
+ 			return;
+ 		}
+-		md->cs_init(&ctx);
+-		md->cs_update(&ctx, data, length);
+-		md->cs_final(digest, &ctx);
++		nx_cs_digest(md, cache, data, length, digest);
+ 		if (bcmp(expected, digest, md->cs_size)) {
+ 			range->bad_hash = true;
+ 			return;
+@@ -5961,9 +5987,7 @@
+ 		for (size_t sub = 0; sub < length; sub += PAGE_SIZE) {
+ 			size_t bytes = MIN((size_t)PAGE_SIZE, length - sub);
+ 			vm_size_t index = (offset + sub) >> PAGE_SHIFT;
+-			md->cs_init(&ctx);
+-			md->cs_update(&ctx, data + sub, bytes);
+-			md->cs_final(digest, &ctx);
++			nx_cs_digest(md, cache, data + sub, bytes, digest);
+ 			memcpy((void *)(range->storage + index * md->cs_size), digest, md->cs_size);
+ 		}
+ 	}

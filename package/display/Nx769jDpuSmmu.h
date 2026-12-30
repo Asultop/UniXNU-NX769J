@@ -64,62 +64,112 @@ inline uint32_t minimumAddressBits(uint32_t idr2)
     return bits;
 }
 
-template <class Read>
-bool inspect(Read &read, Probe &out)
+// NX live Android FDT 3665d7f18758: non-secure SDE uses SID 0x1c00,
+// mask 0x2. Bit 0 must remain significant to exclude secure SID 0x1c01.
+// Keep the older single-SID handoff. Reject split or overlapping entries.
+constexpr uint16_t kStreamMask = 0x2;
+constexpr uint32_t kExactSmr = 0x80000000u | kStream;
+constexpr uint32_t kPairedSmr = kExactSmr | (uint32_t(kStreamMask) << 16);
+
+constexpr bool matchesSid(uint32_t smr, uint16_t sid)
 {
-    const uint32_t id0 = read(kSmmuBase + 0x20);
-    const uint32_t id1 = read(kSmmuBase + 0x24);
-    const uint32_t id2 = read(kSmmuBase + 0x28);
+    return (smr & 0x80000000u) && !((smr ^ sid) & 0x7fffu & ~(smr >> 16));
+}
+static_assert(matchesSid(kPairedSmr,0x1c00) && matchesSid(kPairedSmr,0x1c02) &&
+              !matchesSid(kPairedSmr,0x1c01) && !matchesSid(kPairedSmr,0x1c03));
+
+// Only non-address control and routing words may enter a refusal record.
+// A missing slot or peer is UINT32_MAX. Never log TTBRs, ASIDs or fault VAs.
+struct Inspection {
+    const char *reason = "lock";
+    uint32_t cr0 = 0, id0 = 0, id1 = 0, id2 = 0, seen = 0;
+    uint32_t slot = UINT32_MAX, smr = 0, s2cr = 0;
+    uint32_t peer = UINT32_MAX, peerSmr = 0, peerRoute = 0;
+    uint32_t cbar = 0, cba2r = 0, sctlr = 0, fsr = 0, tlb = 0;
+};
+
+template <class Read>
+bool inspect(Read &read, Probe &out, Inspection *report = nullptr)
+{
+    Inspection trace{};
+    const auto finish = [&](const char *why) {
+        trace.reason = why;
+        if (report) *report = trace;
+        return !why;
+    };
+    const uint32_t id0 = trace.id0 = read(kSmmuBase + 0x20);
+    const uint32_t id1 = trace.id1 = read(kSmmuBase + 0x24);
+    const uint32_t id2 = trace.id2 = read(kSmmuBase + 0x28);
     const uint32_t banks = id1 & 255u;
     const uint32_t pages = 1u << (((id1 >> 28) & 7u) + 1);
     const uint32_t inputBits = minimumAddressBits(id2);
-    if ((read(kSmmuBase) & 0x9u) || !(id0 & (1u << 30)) || !(id0 & (1u << 27)) ||
-        !(id2 & (1u << 12)) || (id1 & (1u << 31)) || !banks || banks > 128 ||
-        !inputBits || (uint64_t(pages) + banks) * 4096u > kSmmuBytes ||
-        uint64_t(kWindow) + uint64_t(kSlots) * kSlotBytes > (1ull << inputBits))
-        return false;
+    trace.cr0 = read(kSmmuBase);
+    if (trace.cr0 & 0x9u) return finish("cr0");
+    if (!(id0 & (1u << 30)) || !(id0 & (1u << 27))) return finish("stage1");
+    if (!(id2 & (1u << 12)) || (id1 & (1u << 31))) return finish("granule");
+    if (!banks || banks > 128 || (uint64_t(pages) + banks) * 4096u > kSmmuBytes)
+        return finish("banks");
+    if (!inputBits || uint64_t(kWindow) + uint64_t(kSlots) * kSlotBytes > (1ull << inputBits))
+        return finish("width");
 
     const uint32_t groups = id0 & 255u;
-    if (!groups || groups > 128) return false;
-    bool routed[128]{};
+    if (!groups || groups > 128) return finish("groups");
+    uint8_t routed[128]{}; // First translation route for each bank, plus one.
     Probe found{};
     found.groups = groups;
     found.banks = banks;
     found.pages = pages;
     found.inputBits = inputBits;
-    found.paSize = (id2 >> 4) & 15u;
+    // S1 outputs an IPA (IDR2.IAS). Bound every physical extent by both
+    // IAS and OAS via minimumAddressBits above.
+    found.paSize = id2 & 15u;
     for (uint32_t index = 0; index < groups; ++index) {
         const uint32_t smr = read(kSmmuBase + 0x800u + 4u * index);
         if (!(smr & 0x80000000u)) continue;
-        ++found.valid;
+        trace.seen = ++found.valid;
         const uint32_t s2cr = read(kSmmuBase + 0xc00u + 4u * index);
         const uint32_t bank = s2cr & 255u;
-        if (smr != (0x80000000u | kStream)) {
-            if (!((smr ^ kStream) & 0x7fffu & ~(smr >> 16))) return false;
-            if (((s2cr >> 16) & 3u) == 0) {
-                if (bank >= banks) return false;
-                routed[bank] = true;
+        const bool allowed = smr == kExactSmr || smr == kPairedSmr;
+        if (!allowed || found.smr) {
+            const bool overlap = matchesSid(smr, kStream) || matchesSid(smr, kStream | kStreamMask);
+            const bool translated = ((s2cr >> 16) & 3u) == 0;
+            if (overlap || (translated && bank >= banks) || s2cr == UINT32_MAX) {
+                trace.peer = index;
+                trace.peerSmr = smr;
+                trace.peerRoute = s2cr;
+                return finish(allowed ? "duplicate" : overlap ? "overlap" : "foreign-route");
             }
+            if (translated && !routed[bank]) routed[bank] = uint8_t(index + 1);
             continue;
         }
-        if (found.smr) return false;
-        if (bank >= banks) return false;
+        trace.slot = index;
+        trace.smr = smr;
+        trace.s2cr = s2cr;
+        if (bank >= banks) return finish("bank");
+        if (s2cr & ~0xffu) return finish("route");
         const uintptr_t cb = kSmmuBase + (uintptr_t(pages) + bank) * 4096u;
-        const uint32_t cbar = read(kSmmuBase + 0x1000u + 4u * bank);
-        const uint32_t cba2r = read(kSmmuBase + 0x1800u + 4u * bank);
-        const uint32_t sctlr = read(cb);
-        if ((s2cr & ~0xffu) || ((cbar >> 16) & 3u) != 1 || !(cba2r & 1u) ||
-            (sctlr & 1u) || (read(cb + 0x58) & kFaults) || (read(cb + 0x7f4) & 1u))
-            return false;
+        found.cbar = trace.cbar = read(kSmmuBase + 0x1000u + 4u * bank);
+        found.cba2r = trace.cba2r = read(kSmmuBase + 0x1800u + 4u * bank);
+        found.sctlr = trace.sctlr = read(cb);
+        if (((found.cbar >> 16) & 3u) != 1) return finish("cbar");
+        if (!(found.cba2r & 1u) || found.cba2r == UINT32_MAX) return finish("cba2r");
+        if (found.sctlr & 1u) return finish("enabled");
+        trace.fsr = read(cb + 0x58);
+        if (trace.fsr & kFaults) return finish("fault");
+        trace.tlb = read(cb + 0x7f4);
+        if (trace.tlb & 1u) return finish("tlb");
         found.slot = index;
         found.bank = bank;
         found.smr = smr;
         found.s2cr = s2cr;
-        found.cbar = cbar;
-        found.cba2r = cba2r;
-        found.sctlr = sctlr;
     }
-    if (!found.smr || routed[found.bank]) return false;
+    if (!found.smr) return finish("no-route");
+    if (routed[found.bank]) {
+        trace.peer = routed[found.bank] - 1u;
+        trace.peerSmr = read(kSmmuBase + 0x800u + 4u * trace.peer);
+        trace.peerRoute = read(kSmmuBase + 0xc00u + 4u * trace.peer);
+        return finish("shared");
+    }
     // Use an unclaimed 8-bit ASID for the non-global display translations.
     bool taken[256]{};
     for (uint32_t bank = 0; bank < banks; ++bank) {
@@ -131,9 +181,9 @@ bool inspect(Read &read, Probe &out)
     for (uint32_t id = 1; id < 256; ++id) {
         if (!taken[id]) { found.asid = id; break; }
     }
-    if (!found.asid) return false;
+    if (!found.asid) return finish("asid");
     out = found;
-    return true;
+    return finish(nullptr);
 }
 
 inline bool buildTables(uint64_t *tables, size_t bytes, uint64_t tablePhysical,

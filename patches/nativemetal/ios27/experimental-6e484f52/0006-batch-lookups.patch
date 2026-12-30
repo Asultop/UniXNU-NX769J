@@ -1,0 +1,267 @@
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3792,8 +3792,7 @@
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
+ 
+-        // R16-2 / v412: Packed 16-byte 2-slot MRU cache + `#[cold]` miss path so `ensure_res`
+-        // stays small and avoids out-of-line `pacibsp`/8-reg-spill prologues on hot draws.
++        // A miss still resolves against the original snapshot or live registry.
+         #[cold]
+         #[inline(never)]
+         fn ensure_res_miss(
+@@ -3810,8 +3809,8 @@
+             map.insert(key, idx);
+             Ok(idx)
+         }
+-        let mut last_res0: (u64, u32, u32) = (0, 0, 0);
+-        let mut last_res1: (u64, u32, u32) = (0, 0, 0);
++        let lookup = &mut scratch.resource_lookup;
++        lookup.begin_batch();
+         let snap_index_opt = match registry {
+             RegistryView::Snap(meta) => Some(&meta.index_by_tok),
+             RegistryView::Live(_) => None,
+@@ -3821,14 +3820,8 @@
+                               map: &mut crate::FxHashMap<(u64, u32), u32>|
+          -> Result<u32, PlanError> {
+             let key = (tok.id, tok.generation);
+-            if key.0 != 0 {
+-                if last_res0.0 == key.0 && last_res0.1 == key.1 {
+-                    return Ok(last_res0.2);
+-                }
+-                if last_res1.0 == key.0 && last_res1.1 == key.1 {
+-                    core::mem::swap(&mut last_res0, &mut last_res1);
+-                    return Ok(last_res0.2);
+-                }
++            if let Some(idx) = lookup.get(key) {
++                return Ok(idx);
+             }
+             let lookup_map: &crate::FxHashMap<(u64, u32), u32> = snap_index_opt.unwrap_or(map);
+             let idx = if let Some(&i) = lookup_map.get(&key) {
+@@ -3836,8 +3829,7 @@
+             } else {
+                 ensure_res_miss(registry_opt, tok, key, resources, map)?
+             };
+-            last_res1 = last_res0;
+-            last_res0 = (key.0, key.1, idx);
++            lookup.remember(key, idx);
+             Ok(idx)
+         };
+ 
+@@ -4514,9 +4506,7 @@
+         let hoist_seen = &mut scratch.hoist_seen;
+         let hoist_targets = &mut scratch.hoist_targets;
+         let pass_read_synced = &mut scratch.pass_read_synced;
+-        if !pass_read_synced.is_empty() {
+-            pass_read_synced.clear();
+-        }
++        pass_read_synced.advance();
+         let mut in_concurrent_compute = false;
+         let pending_concurrent_compute = &mut scratch.pending_concurrent_compute;
+         pending_concurrent_compute.clear();
+@@ -4752,9 +4742,7 @@
+                     cur_pass_id = pass_id;
+                     cur_pass_unsplittable = unsplittable;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    pass_read_synced.advance();
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                     let mut pay_off = 0u32;
+@@ -6393,9 +6381,7 @@
+                     cur_pass_id = 0;
+                     cur_pass_unsplittable = false;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    pass_read_synced.advance();
+                 }
+                 PlannedOp::BindRenderPipeline { pipeline } => {
+                     let (
+@@ -7002,7 +6988,7 @@
+                     } else {
+                         stage_mask::VERTEX | stage_mask::FRAGMENT
+                     };
+-                    if cur_pass_id == 0 || pass_read_synced.insert((pool.id, pool.generation)) {
++                    if cur_pass_id == 0 || pass_read_synced.first(ridx) {
+                         emit_barrier_if_needed(
+                             hazards,
+                             &mut commands,
+@@ -7018,9 +7004,7 @@
+                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                         ref_indices.push((idx, access));
+                         if (access & ACCESS_WRITE) != 0 {
+-                            if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                            pass_read_synced.advance();
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -7030,7 +7014,7 @@
+                                 bl_stage,
+                                 access,
+                             );
+-                        } else if cur_pass_id == 0 || pass_read_synced.insert((tok.id, tok.generation)) {
++                        } else if cur_pass_id == 0 || pass_read_synced.first(idx) {
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -9076,9 +9060,7 @@
+                     dst_stages,
+                     res_hints,
+                 } => {
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    pass_read_synced.advance();
+                     let mut bflags = base_flags;
+                     if flush_cache {
+                         bflags |= command_flags::REQUIRES_CACHE_FLUSH;
+@@ -9462,6 +9444,122 @@
+     (flags.get(pass_id as usize).copied().unwrap_or(0) & bit) != 0
+ }
+ 
++// NativeMetal #144. Indices are stable only within one prepare_batch_impl.
++// Each pool entry is independent. Check the token generation on every hit.
++#[derive(Default, Debug)]
++struct BatchResourceLookup {
++    entries: Vec<(u64, u32, u32, u32)>,
++    epoch: u32,
++}
++
++impl BatchResourceLookup {
++    fn begin_batch(&mut self) {
++        if self.entries.is_empty() {
++            self.entries.resize(256, (0, 0, 0, 0));
++        }
++        self.epoch = self.epoch.wrapping_add(1);
++        if self.epoch == 0 {
++            self.entries.fill((0, 0, 0, 0));
++            self.epoch = 1;
++        }
++    }
++
++    #[inline(always)]
++    fn slot(id: u64) -> usize {
++        (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
++    }
++
++    #[inline(always)]
++    fn get(&self, key: (u64, u32)) -> Option<u32> {
++        let (id, generation, idx, epoch) = self.entries[Self::slot(key.0)];
++        (key.0 != 0 && epoch == self.epoch && (id, generation) == key).then_some(idx)
++    }
++
++    #[inline(always)]
++    fn remember(&mut self, key: (u64, u32), idx: u32) {
++        if key.0 != 0 {
++            self.entries[Self::slot(key.0)] = (key.0, key.1, idx, self.epoch);
++        }
++    }
++}
++
++// Keep both existing read sites and all five reset sites. An index names one
++// (id, generation) in this batch, including when two resources alias a BO.
++#[derive(Default, Debug)]
++struct PassReadMarks {
++    stamps: Vec<u32>,
++    epoch: u32,
++}
++
++impl PassReadMarks {
++    #[inline]
++    fn advance(&mut self) {
++        self.epoch = self.epoch.wrapping_add(1);
++        if self.epoch == 0 {
++            self.stamps.fill(0);
++            self.epoch = 1;
++        }
++    }
++
++    #[inline(always)]
++    fn first(&mut self, index: u32) -> bool {
++        let i = index as usize;
++        if self.stamps.len() <= i {
++            self.stamps.resize(i + 1, 0);
++        }
++        let first = self.stamps[i] != self.epoch;
++        self.stamps[i] = self.epoch;
++        first
++    }
++}
++
++#[cfg(test)]
++mod lookup_tests {
++    use super::*;
++
++    #[test]
++    fn resource_collision_generation_reuse_and_epoch_wrap() {
++        let mut tab = BatchResourceLookup::default();
++        tab.begin_batch();
++        let id = (2..1024).find(|&x| BatchResourceLookup::slot(x) == BatchResourceLookup::slot(1)).unwrap();
++        tab.remember((0, 5), 99);
++        assert_eq!(tab.get((0, 5)), None);
++        tab.remember((1, 7), 0);
++        assert_eq!(tab.get((1, 7)), Some(0));
++        assert_eq!(tab.get((1, 8)), None);
++        assert_eq!(tab.get((id, 7)), None);
++        tab.remember((id, 7), 25);
++        assert_eq!(tab.get((1, 7)), None);
++        assert_eq!(tab.get((id, 7)), Some(25));
++        tab.begin_batch();
++        assert_eq!(tab.get((id, 7)), None);
++        tab.epoch = u32::MAX;
++        tab.begin_batch();
++        assert_eq!(tab.get((id, 7)), None);
++    }
++
++    #[test]
++    fn read_marks_match_per_pass_sets_through_reuse_and_wrap() {
++        let mut seen = crate::FxHashSet::default();
++        let mut marks = PassReadMarks::default();
++        marks.advance();
++        for i in 0u32..12000 {
++            if i % 257 == 0 {
++                marks.advance();
++                seen.clear();
++            }
++            let idx = (i % 31) * 137;
++            assert_eq!(marks.first(idx), seen.insert(idx));
++        }
++        marks.epoch = 1;
++        assert!(marks.first(8000));
++        marks.epoch = u32::MAX;
++        marks.advance();
++        assert!(marks.first(8000));
++        assert!(!marks.first(8000));
++    }
++}
++
+ /// Reusable scratch storage for `CommandPlan::prepare_inprocess_in_place_with_scratch` (R14-1A).
+ /// Eliminates per-commit HashMap/BTreeMap/HazardTracker allocations across all processes.
+ #[derive(Debug, Default)]
+@@ -9481,7 +9579,8 @@
+     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
+     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
+     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
+-    pass_read_synced: crate::FxHashSet<(u64, u32)>,
++    resource_lookup: BatchResourceLookup,
++    pass_read_synced: PassReadMarks,
+     ext2_relocs: Vec<(u32, u64)>,
+     vb_relocs: Vec<(u32, u64, u64)>,
+     ref_indices: Vec<(u32, u32)>,
+@@ -9527,8 +9626,8 @@
+             self.hoist_seen.clear();
+         }
+         clear_and_cap(&mut self.hoist_targets);
+-        if !self.pass_read_synced.is_empty() {
+-            self.pass_read_synced.clear();
++        if self.pass_read_synced.stamps.capacity() > 4096 {
++            self.pass_read_synced = PassReadMarks::default();
+         }
+         clear_and_cap(&mut self.ext2_relocs);
+         clear_and_cap(&mut self.vb_relocs);

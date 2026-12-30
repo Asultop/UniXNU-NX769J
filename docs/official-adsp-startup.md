@@ -1,5 +1,20 @@
 # NX769J ADSP startup contract
 
+## Resident update
+
+R313 observed 73 EFI descriptors and full reserved, uncached coverage of
+all 16 target regions including both DSP ranges. XNU verified the main
+and outside allocations independently. The result covers allocation
+exclusion only. No PAS operation was submitted.
+
+The board SCM transport returns the raw x0 and x1 registers. In the
+vendor 6.1 tree, `drivers/firmware/qcom_scm.c` returns the first result
+word as an integer status for init, memory setup, authentication and
+shutdown. Only the support path treats it as a Boolean. R314 fixes the
+host adapter and both fixtures. A successful transport with first result
+zero accepts an operation. The support query still requires one.
+Transport errors remain uncertain and keep the pinned buffers.
+
 **RAM36 leaves both ADSP ranges outside XNU and loader allocations.** The
 board reserves them for firmware. The boot evidence cannot establish current
 DSP ownership, secure-world permissions or safe AP writes. Keep both ranges

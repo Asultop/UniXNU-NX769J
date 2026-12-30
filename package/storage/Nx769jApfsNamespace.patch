@@ -1,0 +1,314 @@
+--- a/apfs.h
++++ b/apfs.h
+@@ -170,6 +170,9 @@
+ 	 */
+ 	struct apfs_synth *am_synth;        /* APFS_SYNTH_MAX of them, made at the first */
+ 	uint32_t           am_nsynth;
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	bool               am_alias_apps;
++#endif
+ };
+ 
+ /* Only multiply linked regular files need these slots. The vnode owns
+@@ -188,6 +191,9 @@
+ 	vnode_t            an_vp;
+ 	uint64_t           an_id;       /* the object identifier */
+ 	uint64_t           an_parent;
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	bool               an_staged;
++#endif
+ 	uint16_t           an_mode;
+ 	uint64_t           an_size;     /* the logical size, as a reader of the file sees it */
+ 	bool               an_attached; /* an_vp is set and the node is in the hash */
+--- a/apfs_vfsops.c
++++ b/apfs_vfsops.c
+@@ -550,6 +550,135 @@
+ 	return error;
+ }
+ 
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++extern bool nx769j_apfs_vnops_alias_v1(size_t, size_t, size_t, size_t);
++
++/* Only the sealed 24A446 root. Validate the complete list before publishing
++ * any names. This runs before vfs_setfsprivate and before the first VGET. */
++#define NX_APPS_ID 0x0fffffff0000001eULL
++#define NX_STAGE_ID 0x0fffffff00084695ULL
++#define NX_APPS_COUNT 52u
++_Static_assert(APFS_SYNTH_MAX >= NX_APPS_COUNT, "app alias capacity");
++struct nx_app_list {
++	struct apfs_synth *table;
++	unsigned count;
++};
++
++static int
++nx_app_collect(void *arg, const char *name, size_t len, uint64_t id, uint8_t type)
++{
++	struct nx_app_list *list = arg;
++	if (list->count >= NX_APPS_COUNT || type != APFS_DT_DIR || len < 5 ||
++	    len >= APFS_SYNTH_NAMELEN || memcmp(name + len - 4, ".app", 4) ||
++	    memchr(name, 0, len) || memchr(name, '/', len) ||
++	    id <= UINT32_MAX || id >= APFS_SYNTH_BASE || id == NX_STAGE_ID || id == NX_APPS_ID) return EIO;
++	for (unsigned i = 0; i < list->count; i++) {
++		const struct apfs_synth *s = &list->table[i];
++		if (s->id == id || (strlen(s->name) == len && !memcmp(s->name, name, len))) return EEXIST;
++	}
++	struct apfs_synth *s = &list->table[list->count++];
++	s->parent = NX_APPS_ID;
++	s->id = id;
++	s->alias = true;
++	memcpy(s->name, name, len);
++	s->name[len] = 0;
++	return 0;
++}
++
++static int
++nx_app_install(struct apfs_mount *am)
++{
++	static const uint8_t uuid[16] = {0xe3,0xf4,0xae,0xd0,0x44,0x54,0x4d,0x5b,
++	    0x83,0x3c,0xe2,0x7e,0x99,0xc4,0xf6,0x7b};
++	struct apfs_vol *vol = &am->am_vol;
++	if (am->am_synth || am->am_nsynth || am->am_alias_apps ||
++	    memcmp(vol->volume_uuid, uuid, sizeof(uuid)) ||
++	    (vol->incompat & APFS_INCOMPAT_CASE_INSENSITIVE)) return EXDEV;
++	for (unsigned i = 0; i < APFS_HASH_BUCKETS; i++) {
++		if (am->am_hash[i]) return EBUSY;
++	}
++	const size_t bytes = APFS_SYNTH_MAX * sizeof(struct apfs_synth);
++	struct nx_app_list list = { kalloc_data(bytes, Z_WAITOK | Z_ZERO), 0 };
++	if (!list.table) return ENOMEM;
++	uint64_t id = 0;
++	uint8_t type = 0;
++	int error = apfs_path_lookup(vol, "/Applications", &id, &type);
++	if (!error && (id != NX_APPS_ID || type != APFS_DT_DIR)) error = EXDEV;
++	if (!error) error = apfs_path_lookup(vol, "/private/var/staged_system_apps", &id, &type);
++	if (!error && (id != NX_STAGE_ID || type != APFS_DT_DIR)) error = EXDEV;
++	if (!error) error = apfs_readdir(vol, id, nx_app_collect, &list);
++	if (!error && list.count != NX_APPS_COUNT) error = ESTALE;
++	for (unsigned i = 0; !error && i < list.count; i++) {
++		struct apfs_synth *s = &list.table[i];
++		char name[APFS_SYNTH_NAMELEN] = {};
++		struct apfs_inode ino;
++		error = apfs_lookup(vol, NX_APPS_ID, s->name, strlen(s->name), &id, &type);
++		if (error != ENOENT) {
++			if (!error) error = EEXIST;
++			break;
++		}
++		error = apfs_inode_get_named(vol, s->id, &ino, name, sizeof(name));
++		if (!error && (ino.obj_id != s->id || ino.parent_id != NX_STAGE_ID ||
++		    strcmp(s->name, name) || ino.mode != (APFS_S_IFDIR | 0755) ||
++		    ino.owner != 501 || ino.group != 501)) error = ESTALE;
++	}
++	if (error) {
++		kfree_data(list.table, bytes);
++		return error;
++	}
++	am->am_synth = list.table;
++	am->am_nsynth = list.count;
++	am->am_alias_apps = true;
++	return 0;
++}
++
++/* Retain the existing upper view's root ownership for staged descendants.
++ * All 20,568 entries in this sealed tree are single-parent objects. Never
++ * infer membership from an inode number range or owner alone. */
++static int
++nx_app_identity(struct apfs_mount *am, struct apfs_inode *ino, vnode_t dvp,
++    struct componentname *cnp, bool *staged)
++{
++	*staged = false;
++	if (!am->am_alias_apps) return 0;
++	if (ino->parent_id == NX_STAGE_ID) {
++		if (!cnp || !cnp->cn_nameptr || cnp->cn_namelen <= 0 ||
++		    (dvp && APFS_VP(dvp)->an_id != NX_APPS_ID)) return ESTALE;
++		const struct apfs_synth *sy = apfs_synth_find(am, NX_APPS_ID,
++		    cnp->cn_nameptr, (size_t)cnp->cn_namelen);
++		if (!sy || !sy->alias || sy->id != ino->obj_id) return ESTALE;
++		ino->parent_id = NX_APPS_ID;
++		*staged = true;
++	} else if (dvp) {
++		*staged = APFS_VP(dvp)->an_staged;
++	} else if (ino->owner == 501 && ino->group == 501 && ino->obj_id != NX_STAGE_ID) {
++		uint64_t parent = ino->parent_id;
++		for (unsigned depth = 0; parent > APFS_ROOT_DIR_INO_NUM && parent < APFS_SYNTH_BASE; depth++) {
++			if (depth == 64) return ELOOP;
++			struct apfs_inode ancestor;
++			int error = apfs_inode_get(&am->am_vol, parent, &ancestor);
++			if (error) return error;
++			if ((ancestor.mode & APFS_S_IFMT) != APFS_S_IFDIR) return EIO;
++			if (ancestor.parent_id == NX_STAGE_ID) {
++				for (unsigned i = 0; i < NX_APPS_COUNT; i++) {
++					if (am->am_synth[i].id == parent) *staged = true;
++				}
++				if (!*staged) return ESTALE;
++				break;
++			}
++			parent = ancestor.parent_id;
++		}
++	}
++	if (*staged) {
++		if ((ino->mode & APFS_S_IFMT) != APFS_S_IFDIR &&
++		    ((ino->mode & APFS_S_IFMT) != APFS_S_IFREG || ino->nchildren != 1)) return EIO;
++		if ((ino->owner || ino->group) && (ino->owner != 501 || ino->group != 501)) return ESTALE;
++		ino->owner = ino->group = 0;
++	}
++	return 0;
++}
++#endif
++
+ /* The vnode for an object, making one if there is not one already. */
+ static int
+ apfs_node_shared(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
+@@ -566,6 +695,9 @@
+ 	enum vtype vtype;
+ 	int error;
+ 
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	bool staged = false;
++#endif
+ 	struct apfs_origin fallback;
+ 	unsigned attempts = 0;
+ retry:
+@@ -638,6 +770,9 @@
+ 			/* a directory with another name: ".." is where that name is */
+ 			for (i = 0; i < am->am_nsynth; i++) {
+ 				if (am->am_synth[i].alias && am->am_synth[i].id == obj_id) {
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++					if (am->am_alias_apps && i < NX_APPS_COUNT) break;
++#endif
+ 					ino.parent_id = am->am_synth[i].parent;
+ 					component_name[0] = '\0';
+ 				}
+@@ -682,6 +817,9 @@
+ 			cnp = &component;
+ 		}
+ 	}
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	if (!error) error = nx_app_identity(am, &ino, dvp, cnp, &staged);
++#endif
+ 	apfs_unlock(am);
+ 	if (error) {
+ 		return error;
+@@ -705,6 +843,9 @@
+ 	}
+ 	an->an_mount = am;
+ 	an->an_id = obj_id;
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	an->an_staged = staged;
++#endif
+ 	an->an_parent = ino.parent_id;
+ 	an->an_mode = ino.mode;
+ 	an->an_size = size;
+@@ -878,6 +1019,12 @@
+ 	}
+ 	dn = APFS_VP(dvp);
+ 	am = dn->an_mount;
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	if (am->am_alias_apps && (tvp || dn->an_id == NX_APPS_ID || dn->an_id == NX_STAGE_ID)) {
++		error = EROFS;
++		goto out;
++	}
++#endif
+ 	apfs_lock(am);
+ 	if (am->am_synth == NULL) {
+ 		am->am_synth = kalloc_data(APFS_SYNTH_MAX * sizeof(*am->am_synth), Z_WAITOK | Z_ZERO);
+@@ -1331,6 +1478,26 @@
+ 		}
+ 	}
+ 	am->am_root_id = APFS_ROOT_DIR_INO_NUM;
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	if (vfs_flags(mp) & MNT_ROOTFS) {
++		/* Require the matching vnode implementation before exposing any alias. */
++		if (!nx769j_apfs_vnops_alias_v1(sizeof(*am), sizeof(struct apfs_node),
++		    __builtin_offsetof(struct apfs_mount, am_alias_apps),
++		    __builtin_offsetof(struct apfs_node, an_staged))) {
++			error = EXDEV;
++		} else {
++			apfs_lock(am);
++			error = nx_app_install(am);
++			apfs_unlock(am);
++		}
++		printf("NX769J APPNS names=%u status=%d\n", am->am_nsynth, error);
++		if (error) {
++			kfree_type(struct apfs_devctx, dc);
++			apfs_free_mount(am);
++			return error;
++		}
++	}
++#endif
+ 
+ 	vfs_setfsprivate(mp, am);
+ 	vfs_setflags(mp, MNT_RDONLY | MNT_LOCAL);
+@@ -1667,3 +1834,31 @@
+     if (!mp || mp->mnt_op != &apfs_vfsops || !APFS_MP(mp)) return NULLVP;
+     return APFS_MP(mp)->am_devvp;
+ }
++
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++int nx769j_apfs_app_view(vnode_t);
++int nx769j_apfs_app_member(vnode_t, const char *, size_t, uint64_t);
++int
++nx769j_apfs_app_view(vnode_t apps)
++{
++	if (!apps || !vnode_isdir(apps) || vnode_isvroot(apps) || vnode_mountedhere(apps)) return 0;
++	mount_t mp = vnode_mount(apps);
++	if (!mp || mp->mnt_op != &apfs_vfsops || !vfs_isrdonly(mp) ||
++	    !(vfs_flags(mp) & MNT_ROOTFS) || (vfs_flags(mp) & MNT_UNION)) return 0;
++	struct apfs_mount *am = APFS_MP(mp);
++	return am && am->am_alias_apps && APFS_VP(apps)->an_id == NX_APPS_ID &&
++	    am->am_nsynth >= NX_APPS_COUNT;
++}
++int
++nx769j_apfs_app_member(vnode_t apps, const char *name, size_t len, uint64_t id)
++{
++	if (!nx769j_apfs_app_view(apps)) return -1;
++	struct apfs_mount *am = APFS_MP(vnode_mount(apps));
++	for (unsigned i = 0; i < NX_APPS_COUNT; i++) {
++		const struct apfs_synth *s = &am->am_synth[i];
++		if (strlen(s->name) == len && !memcmp(s->name, name, len)) return id == s->id ? 1 : -1;
++		if (s->id == id) return -1;
++	}
++	return 0;
++}
++#endif
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -283,6 +283,10 @@
+ 		return apfs_node_vnode(am, dn->an_parent, NULLVP, NULL, ap->a_vpp);
+ 	}
+ 
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	/* Never let the old staged parent win the vnode/name cache race. */
++	if (am->am_alias_apps && dn->an_id == 0x0fffffff00084695ULL) return ENOENT;
++#endif
+ 	/*
+ 	 * The name cache first, as a file system's lookup is to ask it (namei's own quick path
+ 	 * leaves the entries for names that are not there to us): -1, the vnode, with an iocount;
+@@ -987,7 +991,11 @@
+ 		uint32_t i;
+ 
+ 		apfs_lock(am);
+-		if (an->an_id < APFS_SYNTH_BASE) {
++		if (an->an_id < APFS_SYNTH_BASE
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++		    && !(am->am_alias_apps && an->an_id == 0x0fffffff00084695ULL)
++#endif
++		    ) {
+ 			error = apfs_readdir(&am->am_vol, an->an_id, apfs_readdir_cb, &rc);
+ 		}
+ 		/* the synthetic directories in this one, after what is on the volume */
+@@ -1352,4 +1360,15 @@
+ const struct vnodeopv_desc apfs_vnodeop_opv_desc = {
+ 	.opv_desc_vector_p = &apfs_vnodeop_p,
+ 	.opv_desc_ops = apfs_vnodeop_entries
+ };
++
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++bool nx769j_apfs_vnops_alias_v1(size_t, size_t, size_t, size_t);
++__attribute__((used, noinline)) bool
++nx769j_apfs_vnops_alias_v1(size_t mount_size, size_t node_size, size_t alias_offset, size_t staged_offset)
++{
++	return mount_size == sizeof(struct apfs_mount) && node_size == sizeof(struct apfs_node) &&
++	    alias_offset == __builtin_offsetof(struct apfs_mount, am_alias_apps) &&
++	    staged_offset == __builtin_offsetof(struct apfs_node, an_staged);
++}
++#endif

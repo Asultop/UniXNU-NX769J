@@ -9,10 +9,16 @@
 extern "C" void nx769j_preview_status(void);
 extern "C" int nx769j_cdc_preview_row(const char *, unsigned);
 extern "C" uint32_t nx769j_ui_trace_active(void);
+#ifdef NX769J_RESIDENT_IO
+extern "C" bool nx769j_touch_busy(void);
+extern "C" uint64_t nx769j_mini_pending(void);
+extern "C" bool nx769j_mini_read(uint64_t, uint32_t *, unsigned, void (*)(unsigned, const uint32_t *));
+#else
 extern "C" uint64_t nx769j_last_touch_abs(void);
+#endif
 
 namespace {
-constexpr unsigned width = 1116, height = 2480, limit = 7;
+constexpr unsigned width = 1116, height = 2480, limit = 12;
 struct Preview {
     uint64_t us;
     uint32_t copy;
@@ -77,6 +83,10 @@ uint64_t deviceUs() {
 // settle before capturing a new preview or resuming an existing one.
 bool interactionBusy() {
     if (nx769j_ui_trace_active()) return true;
+#ifdef NX769J_RESIDENT_IO
+    // The Goodix owner also tracks stationary contacts and the lift.
+    return nx769j_touch_busy();
+#else
     const uint64_t touch = nx769j_last_touch_abs();
     if (!touch) return false;
     const uint64_t now = mach_absolute_time();
@@ -84,6 +94,7 @@ bool interactionBusy() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(now - touch, &ns);
     return ns < 250000000ULL;
+#endif
 }
 
 // The display work loop serializes CPU copies and clears. Keep each closed
@@ -172,13 +183,126 @@ unsigned encode(const uint16_t *row, uint16_t *out) {
 
 enum class SendResult { Paused, Complete, Failed };
 
+#ifdef NX769J_RESIDENT_IO
+// This is the converted staging image. It is never a GOP readback or a
+// panel latch. The copy thread fills one slot and the CDC worker drains it.
+// Its lifetime is independent of the twelve full captures.
+constexpr unsigned miniWidth = 144, miniHeight = 320;
+struct Mini {
+    uint64_t us, started, attempt, store;
+    uint32_t sequence, copy, ready;
+    unsigned row;
+    bool retry;
+    uint16_t rows[miniHeight][miniWidth];
+    char line[96 + miniWidth * 4];
+};
+Mini *mini;
+
+// Idle, published or filling. Both producers are nonblocking. The worker
+// alone consumes published rows and releases the slot after transmission.
+bool claimMini() {
+    uint32_t idle = 0;
+    return __atomic_compare_exchange_n(&mini->ready, &idle, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+void sampleMiniRow(unsigned y, const uint32_t *pixels) {
+    const auto row = pixels + ((2 * y + 1) * height / (2 * miniHeight)) * width;
+    for (unsigned x = 0; x < miniWidth; ++x)
+        mini->rows[y][x] = rgb565(row[(2 * x + 1) * width / (2 * miniWidth)]);
+}
+
+bool fillMini(const uint32_t *pixels, uint32_t copy, uint64_t store) {
+    if (!claimMini()) return false;
+    const uint64_t now = deviceUs();
+    bool valid = store != mini->store && (!mini->sequence || now - mini->started >= 4000000ULL)
+        && !interactionBusy();
+    for (unsigned y = 0; valid && y < miniHeight; ++y) {
+        if (!(y & 15u) && interactionBusy()) valid = false;
+        else if (pixels) sampleMiniRow(y, pixels);
+        else valid = nx769j_mini_read(store, &copy, y, sampleMiniRow);
+    }
+    if (valid) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(store, &ns);
+        mini->us = ns / 1000;
+        mini->started = mini->attempt = now;
+        mini->retry = false;
+        mini->store = store;
+        mini->copy = copy;
+        mini->row = 0;
+        ++mini->sequence;
+        __atomic_store_n(&mini->ready, 1, __ATOMIC_RELEASE);
+        return true;
+    }
+    __atomic_store_n(&mini->ready, 0, __ATOMIC_RELEASE);
+    return false;
+}
+
+bool sendMini() {
+    if (!mini) return false;
+    if (!__atomic_load_n(&mini->ready, __ATOMIC_ACQUIRE)) {
+        const auto store = nx769j_mini_pending();
+        if (store && !interactionBusy()) fillMini(nullptr, 0, store);
+    }
+    if (__atomic_load_n(&mini->ready, __ATOMIC_ACQUIRE) != 1) return false;
+    // Keep ownership of the complete cached pixels across one restart.
+    // A fresh store takes priority even during the retry. Retrying never
+    // advances the capture clock or reads the staging target again.
+    const uint64_t now = deviceUs();
+    const bool expired = now - mini->attempt > 3000000ULL;
+    if ((expired && mini->retry) ||
+        ((expired || mini->retry) && nx769j_mini_pending() > mini->store)) {
+        __atomic_store_n(&mini->ready, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (interactionBusy()) return false;
+    if (expired) {
+        if (now - mini->started < 4000000ULL) return false;
+        mini->retry = true;
+        mini->attempt = now;
+        mini->row = 0;
+        ++mini->sequence;
+    }
+    const unsigned y = mini->row;
+    const uint32_t header[] = {mini->sequence, mini->copy, uint32_t(mini->us),
+        uint32_t(mini->us >> 32), y, 1, miniWidth, miniHeight};
+    const auto bytes = reinterpret_cast<const uint8_t *>(mini->rows[y]);
+    const unsigned size = sizeof(mini->rows[y]);
+    uint32_t sum = ~crc(crc(~0u, header, sizeof(header)), bytes, size);
+    auto line = mini->line;
+    int n = snprintf(line, 96, "\nNX769J MINI V1 %u %u %llu %u %08x ", mini->sequence,
+                     mini->copy, (unsigned long long)mini->us, y, sum);
+    if (n <= 0 || n >= 96) return false;
+    static constexpr char digits[] = "0123456789abcdef";
+    for (unsigned i = 0; i < size; ++i) {
+        line[n++] = digits[bytes[i] >> 4];
+        line[n++] = digits[bytes[i] & 15];
+    }
+    line[n++] = '\n';
+    if (interactionBusy() || (mini->retry && nx769j_mini_pending() > mini->store)) return false;
+    if (!nx769j_cdc_preview_row(line, unsigned(n))) return false;
+    if (++mini->row == miniHeight)
+        __atomic_store_n(&mini->ready, 0, __ATOMIC_RELEASE);
+    IOSleep(2);
+    return true;
+}
+#endif
+
 SendResult send(const Preview &frame, uint32_t sequence, unsigned &y) {
     static const char hex[] = "0123456789abcdef";
     char *line = queue->line;
     for (; y < height;) {
         if (interactionBusy()) return SendResult::Paused;
+#ifdef NX769J_RESIDENT_IO
+        // Give a new thumbnail a bounded turn between long V3 rows.
+        for (unsigned i = 0; i < 12 && sendMini(); ++i) {}
+        if (interactionBusy()) return SendResult::Paused;
+#endif
         unsigned end = y + 1;
-        while (end < height && !memcmp(frame.rows[y], frame.rows[end], sizeof(frame.rows[y]))) end++;
+        while (end < height && !memcmp(frame.rows[y], frame.rows[end], sizeof(frame.rows[y]))) {
+            if (!((end - y) & 31u) && interactionBusy()) return SendResult::Paused;
+            ++end;
+        }
         const uint32_t header[] = {sequence, frame.copy, (uint32_t)frame.us, (uint32_t)(frame.us >> 32),
                                    y, end - y, width, height};
         unsigned words = encode(frame.rows[y], queue->runs);
@@ -195,12 +319,18 @@ SendResult send(const Preview &frame, uint32_t sequence, unsigned &y) {
         line[n++] = '\n';
         // Only this worker may retry a busy mailbox. Console and panic
         // writers never wait. Do not duplicate a successfully published row.
+#ifdef NX769J_RESIDENT_IO
+        // CPU1 credit updates every 50 ms. Yield to the outer loop and
+        // retain the first unsent row through backpressure or reconnect.
+        if (interactionBusy() || !nx769j_cdc_preview_row(line, (unsigned)n)) return SendResult::Paused;
+#else
         for (unsigned attempt = 0;; ++attempt) {
             if (interactionBusy()) return SendResult::Paused;
             if (nx769j_cdc_preview_row(line, (unsigned)n)) break;
             if (attempt == 7) return SendResult::Failed;
             IOSleep(1);
         }
+#endif
         // Leave room for kernel messages, watchdog ACKs and recovery traffic.
         y = end;
         IOSleep(1 + (unsigned)n / 384);
@@ -213,6 +343,11 @@ void worker(void *, wait_result_t) {
     unsigned row = 0;
     uint64_t start = mach_absolute_time();
     for (;;) {
+#ifdef NX769J_RESIDENT_IO
+        if (sendMini()) {
+            // Account for this turn in the heartbeat at the end of the loop.
+        } else
+#endif
         if (i < limit && __atomic_load_n(&produced, __ATOMIC_ACQUIRE) != i) {
             const auto result = send(queue->frames[i & 1], i + 1, row);
             if (result == SendResult::Paused) {
@@ -230,7 +365,11 @@ void worker(void *, wait_result_t) {
                 }
             }
         } else {
+#ifdef NX769J_RESIDENT_IO
+            IOSleep(mini ? 100 : (i == limit ? 1000 : 100));
+#else
             IOSleep(i == limit ? 1000 : 100);
+#endif
         }
         uint64_t elapsed = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
@@ -251,11 +390,18 @@ extern "C" void nx769j_preview_start(void) {
     if (!requested("nx769j-fb") || !requested("nx769j-cdc-early") || !requested("nx769j-cdc-wd")) return;
     thread_t thread = THREAD_NULL;
     if (!requested("nx769j-fb-timing")) queue = static_cast<Queue *>(IOMallocZeroData(sizeof(Queue)));
+#ifdef NX769J_RESIDENT_IO
+    if (queue) mini = static_cast<Mini *>(IOMallocZeroData(sizeof(Mini)));
+#endif
     // The status thread also reports idle periods with no incoming swaps.
     if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
     } else {
         if (queue) IOFreeData(queue, sizeof(Queue));
+#ifdef NX769J_RESIDENT_IO
+        if (mini) IOFreeData(mini, sizeof(Mini));
+        mini = nullptr;
+#endif
         queue = nullptr;
         printf("NX769J GOP status worker unavailable\n");
     }
@@ -266,6 +412,14 @@ extern "C" void nx769j_preview_start(void) {
     }
     __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
 }
+
+#ifdef NX769J_RESIDENT_IO
+extern "C" bool nx769j_preview_mini(const uint32_t *pixels, uint32_t copy, uint64_t store) {
+    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || !mini || !pixels || !copy ||
+        (reinterpret_cast<uintptr_t>(pixels) & 3) || !store) return true;
+    return fillMini(pixels, copy, store);
+}
+#endif
 
 // kind 1 is a store-barrier-complete GOP clear, not a CPU surface copy.
 // Record it even if the compositor never asks for another frame.
@@ -286,9 +440,19 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
     if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != width || h != height ||
         pitch < width || pitch > UINT32_MAX / height ||
         !copy || __atomic_exchange_n(&sampling, 1, __ATOMIC_ACQUIRE)) return false;
+    // Boot ownership still needs the logo verdict. After handoff a busy
+    // frame must not touch GOP memory, even in timing-only mode. Pattern
+    // observations resume with a gap in the copy numbers.
+    const bool busy = interactionBusy();
+    if (busy && handedOff) {
+        __atomic_store_n(&sampling, 0, __ATOMIC_RELEASE);
+        return false;
+    }
     const uint64_t us = deviceUs();
-    if (bar.events < 16 || bar.first) bar.observe("bar", brightBar(pixels, pitch), copy, us);
-    if (band.events < 48 || band.first) band.observe("band", brightBand(pixels, pitch), copy, us);
+    if (!busy) {
+        if (bar.events < 16 || bar.first) bar.observe("bar", brightBar(pixels, pitch), copy, us);
+        if (band.events < 48 || band.first) band.observe("band", brightBand(pixels, pitch), copy, us);
+    }
     uint32_t index = __atomic_load_n(&produced, __ATOMIC_RELAXED);
     // Decide ownership on every boot copy even when USB has a backlog.
     bool logo = !handedOff && bootLogo(pixels, pitch);
@@ -302,9 +466,10 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
     }
     // Reserve a sample for the transition and a short follow-up. Intervals
     // are between capture instants, independent of CDC arrival time.
-    // RAM45 exhausted five samples before Settings activated. Keep two later views.
-    constexpr uint64_t spacing[limit] = {0, 0, 2, 10, 30, 25, 30};
-    if (index < limit && (!index || !logo) && us >= nextAttempt &&
+    // RAM45 exhausted five samples before Settings activated. Keep later views
+    // through SpringBoard, icon services and the first 120 Hz present windows.
+    constexpr uint64_t spacing[limit] = {0, 0, 2, 10, 30, 25, 30, 40, 40, 40, 40, 40};
+    if (!busy && index < limit && (!index || !logo) && us >= nextAttempt &&
         us - last >= spacing[index] * 1000000ULL && index - __atomic_load_n(&consumed, __ATOMIC_ACQUIRE) < 2 &&
         !interactionBusy()) {
         Preview &frame = queue->frames[index & 1];
@@ -314,7 +479,7 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
         for (unsigned y = 0; y < height; y++) {
             // A contact can arrive while reading an idle frame. Stop at
             // the next strip, leaving this unpublished slot producer-owned.
-            if ((y & 31u) == 31u && interactionBusy()) {
+            if ((y & 7u) == 7u && interactionBusy()) {
                 __atomic_store_n(&sampling, 0, __ATOMIC_RELEASE);
                 return logo;
             }

@@ -1,0 +1,100 @@
+--- a/bsd/hfs/hfs.h
++++ b/bsd/hfs/hfs.h
+@@ -982,6 +982,8 @@
+ 
+ extern u_int32_t hfs_free_cnids(struct hfsmount * hfsmp);
+ extern u_int32_t hfs_freeblks(struct hfsmount * hfsmp, int wantreserve);
++extern uint32_t nx769j_hfs_available(struct hfsmount *);
++extern int nx769j_hfs_check_write(struct hfsmount *, off_t, off_t, ssize_t);
+ 
+ short MacToVFSError(OSErr err);
+ 
+--- a/bsd/hfs/hfs_vfsutils.c
++++ b/bsd/hfs/hfs_vfsutils.c
+@@ -2110,6 +2110,54 @@
+ 	return (freeblks);
+ }
+ 
++extern dev_t nx769j_resident_device(unsigned);
++extern int32_t nx769j_hfs_shadow_budget(void);
++
++/* The transport publishes a lock-free snapshot in 4 KiB blocks. Leave
++ * the actual volume allocator and all pending journal work unchanged. */
++static bool
++nx769j_hfs_remaining(struct hfsmount *hfsmp, int32_t *blocks)
++{
++	if (hfsmp->hfs_raw_dev == NODEV || hfsmp->hfs_raw_dev != nx769j_resident_device(2))
++		return false;
++	int32_t budget = nx769j_hfs_shadow_budget();
++	uint64_t pending = (uint64_t)hfsmp->loanedBlocks + hfsmp->lockedBlocks;
++	if (hfsmp->blockSize != 4096 || budget < 0)
++		*blocks = -1;
++	else
++		*blocks = pending < (uint64_t)budget ? budget - (int32_t)pending : 0;
++	return true;
++}
++
++uint32_t
++nx769j_hfs_available(struct hfsmount *hfsmp)
++{
++	uint32_t avail = hfs_freeblks(hfsmp, 1);
++	int32_t blocks;
++	if (!nx769j_hfs_remaining(hfsmp, &blocks))
++		return avail;
++	return blocks <= 0 ? 0 : MIN(avail, (uint32_t)blocks);
++}
++
++/* Charge the full regular-file span, including an extension gap. Concurrent
++ * and delayed I/O can consume the budget after this advisory check. */
++int
++nx769j_hfs_check_write(struct hfsmount *hfsmp, off_t offset, off_t eof, ssize_t bytes)
++{
++	int32_t blocks;
++	if (!nx769j_hfs_remaining(hfsmp, &blocks))
++		return 0;
++	if (blocks < 0)
++		return EIO;
++	if (offset < 0 || eof < 0 || bytes <= 0)
++		return EINVAL;
++	if (bytes > INT64_MAX - offset)
++		return EFBIG;
++	uint64_t first = (uint64_t)MIN(offset, eof) / 4096;
++	uint64_t last = ((uint64_t)offset + bytes - 1) / 4096;
++	return last - first + 1 > (uint64_t)blocks ? ENOSPC : 0;
++}
++
+ /*
+  * Map HFS Common errors (negative) to BSD error codes (positive).
+  * Positive errors (ie BSD errors) are passed through unchanged.
+--- a/bsd/hfs/hfs_vfsops.c
++++ b/bsd/hfs/hfs_vfsops.c
+@@ -2249,7 +2249,7 @@
+ 	sbp->f_iosize = (size_t)cluster_max_io_size(mp, 0);
+ 	sbp->f_blocks = (u_int64_t)((u_int32_t)vcb->totalBlocks);
+ 	sbp->f_bfree = (u_int64_t)((u_int32_t )hfs_freeblks(hfsmp, 0));
+-	sbp->f_bavail = (u_int64_t)((u_int32_t )hfs_freeblks(hfsmp, 1));
++	sbp->f_bavail = (u_int64_t)((u_int32_t )nx769j_hfs_available(hfsmp));
+ 	sbp->f_files = (u_int64_t)HFS_MAX_FILES;
+ 	sbp->f_ffree = (u_int64_t)hfs_free_cnids(hfsmp);
+ 
+@@ -4119,7 +4119,7 @@
+ 		VFSATTR_RETURN(fsap, f_bfree, (u_int64_t)hfs_freeblks(hfsmp, 0));
+ 	}
+ 	if (VFSATTR_WANTED(fsap, f_bavail) || !diskimage) {
+-		VFSATTR_RETURN(fsap, f_bavail, (u_int64_t)hfs_freeblks(hfsmp, 1));
++		VFSATTR_RETURN(fsap, f_bavail, (u_int64_t)nx769j_hfs_available(hfsmp));
+ 	}
+ 	VFSATTR_RETURN(fsap, f_bsize, (u_int32_t)vcb->blockSize);
+ 	/* XXX needs clarification */
+--- a/bsd/hfs/hfs_readwrite.c
++++ b/bsd/hfs/hfs_readwrite.c
+@@ -466,6 +466,9 @@
+ 		eflags |= kEFReserveMask;
+ 
+ 	origFileSize = fp->ff_size;
++	retval = nx769j_hfs_check_write(hfsmp, offset, origFileSize, resid);
++	if (retval)
++		goto exit;
+ 	writelimit = offset + resid;
+ 
+ 	/*

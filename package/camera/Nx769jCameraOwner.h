@@ -70,8 +70,17 @@ struct CameraSupply {
 };
 
 struct CameraOwner {
+    static constexpr unsigned kRearResetPin = 5u;
+    static constexpr unsigned kFrontResetPin = 9u;
+    static constexpr unsigned kResetPins = (1u << kRearResetPin) | (1u << kFrontResetPin);
+
+    struct PinSample { uint32_t cfg = 0, io = 0; };
+    struct SavedReset { uint32_t cfg = 0, io = 0; bool saved = false; };
     unsigned gccBusy = 0, pinsBusy = 0, supplyMask = 0;
     unsigned mv[4]{};
+    uint32_t resetClaimable = 0, resetAuthorized = 0, resetHeld = 0;
+    PinSample pins[12]{};
+    SavedReset savedReset[12]{};
 
     template<class Read>
     void supplies(Read read) {
@@ -86,25 +95,109 @@ struct CameraOwner {
 
     bool ready(bool capture) const {
         const unsigned mask = capture ? 15u : 3u;
-        return !gccBusy && !pinsBusy && (supplyMask & mask) == mask;
+        return !gccBusy && !pinsBusy &&
+               (resetAuthorized & kResetPins) == kResetPins &&
+               (supplyMask & mask) == mask;
     }
 
-    // Allow the permanent GCC camera AHB and XO references. Reject an
-    // enabled or running AXI/QMIP branch before changing its HWCG setting.
+    // A board owner grants reset ownership only after cold inspection. Unsafe
+    // or changed pins remain busy, and the grant cannot cover an unobserved bit.
+    bool authorizeResets(unsigned mask = kResetPins) {
+        if ((mask & kResetPins) != mask || (resetClaimable & mask) != mask) return false;
+        resetAuthorized |= mask;
+        return true;
+    }
+
+    bool resetClaimed(unsigned idx) const {
+        return idx < 12 && (resetHeld & (1u << idx));
+    }
+
+    // NX789J saves reset state and takes APPS eGPIO ownership only for the
+    // duration of one sensor cycle. Taking it is limited to the two board reset
+    // pins, a GPIO-function pin and an unchanged post-inspection state.
+    template<class Read, class Write>
+    bool acquireReset(unsigned idx, Read read, Write write) {
+        if (idx != kRearResetPin && idx != kFrontResetPin) return false;
+        const uint32_t bit = 1u << idx;
+        if (!(resetAuthorized & bit) || !(resetClaimable & bit)) return false;
+        const uint32_t cfg = read(0), io = read(4);
+        if (cfg == UINT32_MAX || io == UINT32_MAX || (io & ~3u) ||
+            ((cfg >> 2) & 15u) != 0u || (cfg & 0x1800u) == 0x1000u)
+            return false;
+        if (resetHeld & bit) {
+            const auto &saved = savedReset[idx];
+            return saved.saved && (cfg & 0x1800u) == ((saved.cfg & 0x800u) ? 0x1800u : 0u);
+        }
+        // Bit zero is the sampled input. The output latch and the eGPIO
+        // owner must still match the authorized cold inspection.
+        if (cfg != pins[idx].cfg || ((io ^ pins[idx].io) & 2u)) return false;
+
+        savedReset[idx] = {cfg, io, true};
+        if ((cfg & (1u << 11)) && !(cfg & (1u << 12))) {
+            const uint32_t claimed = cfg | (1u << 12);
+            if (!write(0, claimed) || read(0) != claimed) {
+                // The failed claim may already have changed ownership. Restore
+                // immediately. If that also fails, retain savedReset/resetHeld so
+                // the caller's power-failure path can retry releaseReset().
+                const bool restored = write(0, cfg) && read(0) == cfg;
+                if (!restored) resetHeld |= bit;
+                else savedReset[idx] = {};
+                return false;
+            }
+        }
+        resetHeld |= bit;
+        return true;
+    }
+
+    template<class Read, class Write>
+    bool releaseReset(unsigned idx, Read read, Write write) {
+        if (idx != kRearResetPin && idx != kFrontResetPin) return false;
+        const uint32_t bit = 1u << idx;
+        if (!(resetHeld & bit)) return true;
+        const SavedReset saved = savedReset[idx];
+        if (!saved.saved) return false;
+        const uint32_t cfg = read(0), io = read(4);
+        if (cfg == UINT32_MAX || (io & ~3u) || ((cfg >> 2) & 15u)) return false;
+        if (cfg != saved.cfg || ((io ^ saved.io) & 2u)) {
+            if ((cfg & 0x1800u) != ((saved.cfg & 0x800u) ? 0x1800u : 0u)) return false;
+            // Restore and confirm the output latch before relinquishing
+            // APPS ownership. The input level can lag or change independently.
+            if (!write(4, saved.io & 2u)) return false;
+            const uint32_t restored = read(4);
+            if ((restored & ~3u) || ((restored ^ saved.io) & 2u) ||
+                !write(0, saved.cfg) || read(0) != saved.cfg) return false;
+        }
+        resetHeld &= ~bit;
+        savedReset[idx] = {};
+        return true;
+    }
+
+    // GCC and CCI pins must already be idle. GPIO3/GPIO7 are deferred because
+    // their high reset state is valid until this owner saves and drives them.
     template<class Gcc, class Pin>
     void cold(Gcc gcc, Pin pin) {
         gccBusy = pinsBusy = 0;
+        resetClaimable = resetAuthorized = 0;
         for (unsigned i = 0; i < 6; ++i) {
             const unsigned v = gcc(i);
             if (v == ~0u || (i >= 2 && (v & 0x80000001u) != 0x80000000u))
                 gccBusy |= 1u << i;
         }
         for (unsigned i = 0; i < 12; ++i) {
-            const unsigned cfg = pin(i, 0), io = pin(i, 4);
-            const unsigned fn = (cfg >> 2) & 15;
+            const uint32_t cfg = pin(i, 0), io = pin(i, 4);
+            pins[i] = {cfg, io};
+            const unsigned fn = (cfg >> 2) & 15u;
+            const bool valid = cfg != UINT32_MAX && io != UINT32_MAX && !(io & ~3u);
+            if (i == kRearResetPin || i == kFrontResetPin) {
+                if (!valid || fn != 0u || (cfg & 0x1800u) == 0x1000u)
+                    pinsBusy |= 1u << i;
+                else
+                    resetClaimable |= 1u << i;
+                continue;
+            }
             const bool clockOrBus = i <= 4 || i == 8;
-            if (cfg == ~0u || io == ~0u || ((cfg & 0x1800) == 0x0800) ||
-                fn > unsigned(clockOrBus) || ((cfg & 0x200) && (clockOrBus || (io & 2))))
+            if (!valid || ((cfg & 0x1800u) == 0x0800u) || fn > unsigned(clockOrBus) ||
+                ((cfg & 0x200u) && (clockOrBus || (io & 2u))))
                 pinsBusy |= 1u << i;
         }
     }

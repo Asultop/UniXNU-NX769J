@@ -1,0 +1,18 @@
+Follow the sealed OS symlinks when checking staged applications and launch jobs.
+The NX789J path resolves the read-only OS union before LaunchServices starts;
+NOFOLLOW_ANY made the equivalent NX769J checks report valid /usr/libexec and
+application entries as missing when the path ended in a system symlink.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9264,7 +9264,7 @@
+ static int
+ nx769j_app_check(const char *path, bool check_id, bool directory)
+ {
+ 	vfs_context_t ctx = vfs_context_current();
+ 	vnode_t vp = NULLVP, by_id = NULLVP;
+-	int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
++	int error = vnode_lookup(path, 0, &vp, ctx);
+ 	if (error) {
+ 		return error;
+ 	}

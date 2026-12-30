@@ -61,6 +61,48 @@ A stable but undecodable PM8550 LPG tuple reports `FAN unavailable` with
 A failed read, unsupported subtype or changing tuple returns no register data.
 Neither result measures fan speed. The probe never routes a pin or changes PWM.
 
+## Resident cooling
+
+Build the keys, CDC and driver archives with `NX769J_FAN_AUTO=1` and select
+`--fan-auto --local-power --hfs-mode shadow` in the resident packer.
+The loader must contain the matching CPU1 emergency stop. Omit the
+one-shot pulse. Normal operation requires a live supervised session,
+valid USB input and a fresh SID7 observation above 3600 mV.
+
+Two samples at or above 45 C start level 3. A sample at or below 42 C
+stops the fan. The controller records raw Hall periods in 500 ms windows.
+A gap of 500 us or more starts a new run. Each run contributes only the
+time between its first and last observed falling edges. Require 400 ms
+of complete periods, at most 50 ms skipped and no single gap over 10 ms.
+Divide the period count by three for revolutions. Verify the logged
+coverage, speed, cold register restoration and independent supply cutoff.
+The read-only `hw.nx769j_fan_rpm` value is zero after shutdown.
+
+The automatic controller and late ownership retry use the start of
+the SID7 observation, the same timestamp as the local power source.
+The periodic reading must be newer than the previous one and less
+than one second old. A stale or repeated reading withdraws the prior
+offer. A successful retry waits for the next measured sample. The
+controller rechecks age after mapping. The GPU supply limit still uses
+6.5 seconds from measurement. Logging cannot extend either deadline.
+
+With `NX769J_FAN_TOUCH=1` the existing key thread can take two extra
+power samples per 5.5 seconds. A pair of consecutive hot heartbeats
+creates a request valid for 150 ms. The sampler can wait for the 250 ms
+minimum sample spacing within that validity period. It consumes each
+request at most once. Extra readings use the start of their own
+100 ms PMIC window. They cannot trigger the periodic ownership retry.
+The normal report schedule stays unchanged.
+
+Only a valid extra sample taken during the 180 ms touch window can
+permit a second sample during animation. The exact reading and observer
+generation must still match. The [GPU worker](../gpu/README.md) must
+still report demand. The sampler rechecks the heartbeat after the PMIC
+read. The controller checks the sample identity, demand and the 650 ms
+deadline from the last movement before starting the fan. Delayed work
+cannot use the admission of a later periodic sample. Automatic cooling
+keeps its normal temperature, cooldown, supply and Hall requirements.
+
 ## Behaviour
 
 Each sample reads two bytes. An edge is forwarded as

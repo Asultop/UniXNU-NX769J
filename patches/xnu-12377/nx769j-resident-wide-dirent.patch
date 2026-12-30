@@ -1,0 +1,26 @@
+Enable native 64-bit directory records in both resident layers.
+
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -200,7 +200,11 @@
+ 		.vfc_next = NULL,
+ 		.vfc_reserved1 = 0,
+ 		.vfc_reserved2 = 0,
++#if defined(NX769J_RESIDENT_IO)
++		.vfc_vfsflags = VFC_VFS64BITREADY | VFC_VFSREADDIR_EXTENDED,
++#else
+ 		.vfc_vfsflags = VFC_VFS64BITREADY,
++#endif
+ 		.vfc_descptr = NULL,
+ 		.vfc_descsize = 0,
+ 		.vfc_sysctl = NULL
+@@ -230,7 +234,8 @@
+ 		.vfc_typenum = 0x61706673,
+ 		.vfc_flags = MNT_LOCAL | MNT_RDONLY,
+ 		.vfc_mountroot = apfs_mountroot,
+-		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR,
++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR |
++		    VFC_VFSREADDIR_EXTENDED,
+ 	},
+ #endif
+ #if MOCKFS

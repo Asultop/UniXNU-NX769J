@@ -1,0 +1,15 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6887,7 +6887,11 @@
+  * DYLD_INSERT_LIBRARIES in their environment. Houji's 24A446 path has no
+  * equivalent interface, so this remains a narrow NX769J compatibility hook.
+  */
+-static char exec_inject_conf[1024];
++/* NX769J stores the Preferences compatibility dylib on persistent Data.
++ * Seed the mapping before launchd so Preferences needs no earlier userland init.
++ * kern.exec_inject remains writable and replaces this default when needed. */
++static char exec_inject_conf[1024] =
++    "; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences";
+ SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED,
+     exec_inject_conf, sizeof(exec_inject_conf),
+     "kern.exec_inject: LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");

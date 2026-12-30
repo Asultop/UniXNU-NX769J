@@ -1,0 +1,229 @@
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1637,6 +1637,75 @@
+ 
+ #endif /* CONFIG_SCHED_EDGE */
+ 
++#if !SCHED_TEST_HARNESS && defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(SCHED_PSET_TLOCK)
++/* NX769J cursor begin */
++/* Protected by this pset's lock. The two removal sites advance pending
++ * endpoints before unlink. New members append beyond the saved tail.
++ * These maintenance cursors do not alter run queues or migration order. */
++struct nx_clutch_span {
++	queue_entry_t first, last;
++};
++struct nx_clutch_walk {
++	struct nx_clutch_span groups, threads;
++};
++static struct nx_clutch_walk nx_clutch_walks[MAX_PSETS];
++
++static inline struct nx_clutch_walk *
++nx_clutch_walk_for(sched_clutch_root_t root)
++{
++	const unsigned index = root->scr_pset->pset_id;
++	assert(index < MAX_PSETS);
++	return &nx_clutch_walks[index];
++}
++
++static inline void
++nx_clutch_capture(struct nx_clutch_span *span, queue_t head)
++{
++	assert(!span->first && !span->last);
++	if (head->next != head) {
++		span->first = head->next;
++		span->last = head->prev;
++	}
++}
++
++static inline void
++nx_clutch_skip(struct nx_clutch_span *span, queue_entry_t link)
++{
++	if (span->first == link) {
++		if (span->last == link) {
++			span->first = span->last = NULL;
++		} else {
++			span->first = link->next;
++		}
++	} else if (span->last == link) {
++		span->last = link->prev;
++	}
++}
++
++static inline void
++nx_clutch_unlink_thread(sched_clutch_root_t root, sched_clutch_bucket_t cb, thread_t thread)
++{
++	struct nx_clutch_walk *walk = nx_clutch_walk_for(root);
++	if (__improbable(walk->threads.first && walk->groups.first == &cb->scb_listlink)) {
++		nx_clutch_skip(&walk->threads, &thread->th_clutch_timeshare_link);
++		if (!walk->threads.first) {
++			nx_clutch_skip(&walk->groups, &cb->scb_listlink);
++		}
++	}
++}
++
++static inline void
++nx_clutch_unlink_group(sched_clutch_root_t root, sched_clutch_bucket_t cb)
++{
++	struct nx_clutch_walk *walk = nx_clutch_walk_for(root);
++	if (walk->groups.first == &cb->scb_listlink) {
++		/* The last thread was removed through nx_clutch_unlink_thread. */
++		assert(!walk->threads.first && !walk->threads.last);
++	}
++	nx_clutch_skip(&walk->groups, &cb->scb_listlink);
++}
++/* NX769J cursor end */
++#endif
+ /*
+  * sched_clutch_bucket_hierarchy_insert()
+  *
+@@ -1689,6 +1758,9 @@
+ 	sched_clutch_hierarchy_locked_assert(root_clutch);
+ 	if (sched_clutch_bucket_is_above_timeshare(bucket) == false) {
+ 		/* Remove the timeshare clutch bucket from the globally runnable clutch_bucket list */
++#if !SCHED_TEST_HARNESS && defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(SCHED_PSET_TLOCK)
++		nx_clutch_unlink_group(root_clutch, clutch_bucket);
++#endif
+ 		remqueue(&clutch_bucket->scb_listlink);
+ 	}
+ #if CONFIG_SCHED_EDGE
+@@ -3024,6 +3096,9 @@
+ 	sched_clutch_root_urgency_dec(root_clutch, thread);
+ 	/* Remove thread from the clutch_bucket */
+ 	priority_queue_remove(&clutch_bucket->scb_thread_runq, &thread->th_clutch_runq_link);
++#if !SCHED_TEST_HARNESS && defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(SCHED_PSET_TLOCK)
++	nx_clutch_unlink_thread(root_clutch, clutch_bucket, thread);
++#endif
+ 	remqueue(&thread->th_clutch_timeshare_link);
+ 
+ 	priority_queue_remove(&clutch_bucket->scb_clutchpri_prioq, &thread->th_clutch_pri_link);
+@@ -3809,13 +3884,16 @@
+ 	}
+ }
+ 
++extern boolean_t nx769j_clutch_scan_thread(thread_t, sched_update_scan_context_t, bool);
++
+ static void
+ nx769j_clutch_scan(processor_set_t pset, sched_update_scan_context_t scan_context)
+ {
+-	/* A bucket's QoS is fixed at initialization. Walk the current list
+-	 * under the lock for each QoS. No iterator survives an unlock. */
++	sched_clutch_root_t root = &pset->pset_clutch_root;
++	struct nx_clutch_walk *walk = nx_clutch_walk_for(root);
+ 	for (sched_bucket_t bucket = TH_BUCKET_SHARE_FG; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+-		boolean_t restart;
++		bool bound = true;
++		bool more;
+ 		do {
+ 			unsigned tries;
+ 			spl_t s = nx769j_scan_lock(pset, &tries);
+@@ -3823,20 +3901,52 @@
+ 			struct nx_clutch_measurement m = { .start = s ? current_thread()->machine.int_timeout.start_mt : 0,
+ 			                                  .held = ml_get_timebase() };
+ #endif
+-			restart = runq_scan(&pset->pset_clutch_root.scr_bound_buckets[bucket].scrb_bound_thread_runq, scan_context);
++			const bool resumed = !bound;
++			bool full = false;
++			unsigned work = 0;
++			if (bound) {
++				full = runq_scan(&root->scr_bound_buckets[bucket].scrb_bound_thread_runq, scan_context);
++				if (!full) {
++					bound = false;
++					nx_clutch_capture(&walk->groups, &root->scr_clutch_buckets);
++				}
++				++work;
++			}
+ #if NX_CLUTCH_TIMING
+ 			m.bound = ml_get_timebase();
+ #endif
+-			if (!restart && sched_clutch_root_count(&pset->pset_clutch_root) > 0) {
+-				queue_t list = &pset->pset_clutch_root.scr_clutch_buckets;
+-				sched_clutch_bucket_t cb;
+-				qe_foreach_element(cb, list, scb_listlink) {
+-					if (cb->scb_bucket != bucket) continue;
+-					sched_clutch_bucket_group_timeshare_update(cb->scb_group, cb, scan_context->sched_tick_last_abstime);
+-					restart = sched_clutch_timeshare_scan(&cb->scb_thread_timeshare_queue, cb->scb_thr_count, scan_context);
+-					if (restart) break;
++			/* Charge every inspected group, including a QoS miss, and
++			 * every visited thread, including fixed and current stamps.
++			 * Check time between items. 3072 ticks is 160 us at 19.2 MHz.
++			 * Never retry without progress solely because lock wait was long. */
++			while (!full && walk->groups.first && work < 32) {
++#if NX_CLUTCH_TIMING
++				if (work && ml_get_timebase() - (m.start ? m.start : m.held) >= 3072) {
++					break;
++				}
++#endif
++				++work;
++				queue_entry_t link = walk->groups.first;
++				if (!walk->threads.first) {
++					sched_clutch_bucket_t cb = qe_element(link, struct sched_clutch_bucket, scb_listlink);
++					if (cb->scb_bucket == bucket) {
++						sched_clutch_bucket_group_timeshare_update(cb->scb_group, cb, scan_context->sched_tick_last_abstime);
++						nx_clutch_capture(&walk->threads, &cb->scb_thread_timeshare_queue);
++					}
++				} else {
++					queue_entry_t item = walk->threads.first;
++					thread_t thread = qe_element(item, struct thread, th_clutch_timeshare_link);
++					if (nx769j_clutch_scan_thread(thread, scan_context, resumed)) {
++						full = true;
++						break;
++					}
++					nx_clutch_skip(&walk->threads, item);
++				}
++				if (!walk->threads.first) {
++					nx_clutch_skip(&walk->groups, link);
+ 				}
+ 			}
++			more = bound || walk->groups.first != NULL;
+ #if NX_CLUTCH_TIMING
+ 			m.scanned = ml_get_timebase();
+ #endif
+@@ -3848,12 +3958,14 @@
+ #endif
+ 			splx(s);
+ #if NX_CLUTCH_TIMING
+-			nx_clutch_record(&m, tries, bucket, restart);
++			nx_clutch_record(&m, tries, bucket, full);
+ #endif
+-			/* An overflowing bound queue must be drained, even when
+-			 * the first unbound queue would have returned FALSE. */
+-			thread_update_process_threads();
+-		} while (restart);
++			/* Time/work yields keep the reference array. Only a full
++			 * array or a completed QoS drains it, outside the pset lock. */
++			if (full || !more) {
++				thread_update_process_threads();
++			}
++		} while (more);
+ 	}
+ }
+ /* NX769J scan end */
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -7078,6 +7078,26 @@
+ 
+ #if CONFIG_SCHED_CLUTCH
+ 
++#if !SCHED_TEST_HARNESS && defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(SCHED_PSET_TLOCK)
++/* Preserve the native candidate filter, thread references and latency minima. */
++boolean_t nx769j_clutch_scan_thread(thread_t, sched_update_scan_context_t, bool);
++boolean_t
++nx769j_clutch_scan_thread(thread_t thread, sched_update_scan_context_t scan_context, bool resumed)
++{
++	/* A thread may have moved into a later group during an IRQ yield.
++	 * Preserve its first observation and the original retained reference.
++	 * Only the single maintenance thread accesses this bounded array. */
++	if (resumed && thread->sched_mode == TH_MODE_TIMESHARE &&
++	    thread->sched_stamp != os_atomic_load(&sched_tick, relaxed)) {
++		for (uint32_t i = 0; i < thread_update_count; i++) {
++			if (thread_update_array[i] == thread) {
++				return FALSE;
++			}
++		}
++	}
++	return runq_scan_thread(thread, scan_context);
++}
++#endif
+ boolean_t
+ sched_clutch_timeshare_scan(
+ 	queue_t thread_queue,

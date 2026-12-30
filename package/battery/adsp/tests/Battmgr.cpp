@@ -3,6 +3,7 @@
 #include "../../Nx769jBatteryTransport.h"
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 
 using nx769j_power::Battmgr;
 using Result = Battmgr::Result;
@@ -441,6 +442,77 @@ static void chargeDirection() {
     assert(!state.usb_current_ua && !state.usb_voltage_uv);
 }
 
+static void counterIntervals() {
+    Battmgr b;
+    Battmgr::ChargeInterval span{};
+    uint64_t gen = 1;
+    assert(b.connect(gen));
+    const uint8_t change[16] = {0x0a,0x80,0,0, 2,0,0,0, 7,0,0,0, 0x32,0,0,0};
+    enum Flag { Short, Full, Interrupted, Rejected, Suspended, Absent, NoUsb };
+    auto cycle = [&](uint64_t start, int ua, int uah, Flag flag = Short, bool sameTime = false) {
+        assert(b.begin(gen) && !b.chargeInterval(gen,start,span) && !span.deltaUah);
+        const bool all = flag == Full || flag == Suspended;
+        const unsigned count = all ? unsigned(Battmgr::Fields) : Battmgr::Charge+1u;
+        for (unsigned i=0; i<count; ++i) {
+            const uint64_t when = start + (sameTime ? 0u : i);
+            request(b,i,when,gen);
+            int value = readings[i].value;
+            if (i == Battmgr::Present) value = flag != Absent;
+            if (i == Battmgr::Status) value = ua < 0 ? 2 : 1;
+            if (i == Battmgr::UsbOnline) value = flag != NoUsb;
+            if (i == Battmgr::Current) value = ua;
+            if (i == Battmgr::Charge) value = uah;
+            if (i == Battmgr::UsbSuspend) value = flag == Suspended;
+            if (i == Battmgr::Voltage && flag == Interrupted)
+                assert(b.receive(gen,when,change,sizeof(change)) == Result::Notification);
+            const auto rc = answer(b,i,when,gen,value,flag == Rejected && i == Battmgr::Voltage);
+            assert(rc == (i+1 == Battmgr::Fields ? Result::Done : Result::Next));
+        }
+        if (!all) assert(b.finishOptional(gen,start+(sameTime ? 0u : count))==Result::Done);
+    };
+    cycle(100,4533000,866000,Full);
+    assert(!b.chargeInterval(gen,130,span));
+    cycle(2100,4500000,868000);
+    assert(b.chargeInterval(gen,2110,span));
+    assert(span.fromMs==107 && span.toMs==2107 && span.deltaUah==2000);
+    assert(span.fromUa==4533000 && span.toUa==4500000);
+    assert(!b.chargeInterval(gen+1,2111,span) && !span.deltaUah);
+    assert(!b.chargeInterval(gen,2100,span));
+    assert(b.chargeInterval(gen,100+Battmgr::FreshMs,span));
+    assert(!b.chargeInterval(gen,101+Battmgr::FreshMs,span) && !span.toMs);
+    cycle(16000,-411000,867000);
+    assert(!b.chargeInterval(gen,16009,span));
+    cycle(18000,-372000,866901,Full);
+    assert(b.chargeInterval(gen,18030,span) && span.deltaUah==-99);
+    assert(b.receive(gen,18031,change,sizeof(change))==Result::Notification);
+    assert(!b.chargeInterval(gen,18032,span));
+    cycle(19000,-372000,866802);
+    assert(!b.chargeInterval(gen,19009,span));
+    cycle(20000,-372000,866802); // a plateau gives no direction
+    assert(!b.chargeInterval(gen,20009,span));
+    cycle(21000,-372000,866900); // rising while discharging
+    assert(!b.chargeInterval(gen,21009,span));
+    cycle(22000,500,866901,Short,true);
+    cycle(22000,500,866902,Short,true); // no elapsed time
+    assert(!b.chargeInterval(gen,22000,span));
+    uint64_t t=23000;
+    for (auto bad : {Interrupted,Rejected,Suspended,Absent,NoUsb}) {
+        cycle(t,500,866910,bad);
+        assert(!b.chargeInterval(gen,t+50,span));
+        cycle(t+100,500,866920);
+        assert(!b.chargeInterval(gen,t+150,span));
+        cycle(t+200,500,866921);
+        assert(b.chargeInterval(gen,t+250,span) && span.deltaUah==1);
+        t+=1000;
+    }
+    b.disconnect(gen);
+    assert(!b.chargeInterval(gen,t,span) && !span.deltaUah);
+    ++gen;
+    assert(b.connect(gen));
+    cycle(t,500,866922);
+    assert(!b.chargeInterval(gen,t+10,span));
+}
+
 static void androidUnits() {
     Battmgr::Sample s{};
     s.sampledMs = 42;
@@ -475,6 +547,7 @@ int main() {
     chargerView();
     transportState();
     chargeDirection();
+    counterIntervals();
     androidUnits();
     completeCycle();
     slowCycle();

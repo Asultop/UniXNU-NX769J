@@ -45,6 +45,21 @@ struct Bus : Smp2pEdge {
         return result;
     }
 };
+static void coldPreflight() {
+    Bus cold;
+    Smp2pBoot<Bus> owner(cold, cold.mem);
+    const volatile uint32_t *readOnly = cold.mem;
+    assert(Smp2pBoot<Bus>::coldLayout(readOnly) && !Smp2pBoot<Bus>::coldLayout(nullptr));
+    assert(owner.coldReady() && !cold.writes && !cold.enters && !cold.bells);
+    Bus published;
+    Smp2pBoot<Bus> rejected(published, nullptr);
+    assert(!rejected.coldReady());
+    Smp2pBoot<Bus> noLayout(published, published.mem);
+    assert(noLayout.coldReady());
+    published.d[0] = 8;
+    assert(!noLayout.coldReady() && !Smp2pBoot<Bus>::coldLayout(published.mem));
+}
+
 static void publication() {
     Bus blocked;
     blocked.busyAp = true;
@@ -567,6 +582,7 @@ int main() {
     glinkLease();
     transfer();
     handoff();
+    coldPreflight();
     publication();
     grants();
     launch();

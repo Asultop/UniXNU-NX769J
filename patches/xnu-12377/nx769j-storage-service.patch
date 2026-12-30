@@ -222,7 +222,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +#undef NX_SA_DIR
 
  extern void nx769j_ram_class_d_enable(mount_t);
-@@ -9734,4 +9935,7 @@
+@@ -9734,4 +9933,7 @@
  	}
  	if (!error) native_gpu_addon_prepare(p, scratch);
 +	if (!error && desktop && nx769j_desktop_arg("nx-data", 1) && nx769j_desktop_arg("nx-sa", 1)) {

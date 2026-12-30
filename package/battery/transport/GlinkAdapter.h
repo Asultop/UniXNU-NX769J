@@ -4,6 +4,7 @@
 // See ../adsp/LICENSE and docs/official-glink-adapter.md.
 #pragma once
 #include "../adsp/Survey.h"
+#include "Smp2pLayout.h"
 #include "Transport.h"
 
 namespace nx769j_power {
@@ -31,7 +32,9 @@ public:
     // may appear later. Never reset cursors or drain an inherited queue.
     bool bind(uint64_t generation, const Owner &owner) {
         if (bound() || generation <= generation_ || !owner.owns || !owner.doorbell ||
-            !SmemWindow{owner.smem, owner.bytes}.valid() || !owner.owns(owner.context, generation))
+            !SmemWindow{owner.smem, owner.bytes}.valid() ||
+            reinterpret_cast<uintptr_t>(owner.smem) > UINTPTR_MAX - (SmemSize - 1) ||
+            !owner.owns(owner.context, generation))
             return false;
         Survey s{};
         if (!scan(owner, s) || !empty(s.cursors) ||
@@ -40,12 +43,13 @@ public:
         generation_ = generation;
         clock_ = 0;
         last_ = s;
-        client_.smp2p(s.incoming(), sizeof(s.inbound));
+        slot_ = client_.smp2p(s.incoming(), sizeof(s.inbound)).slot;
         return true;
     }
 
     bool bound() const { return owner_.smem != nullptr; }
     bool up() const { return bound() && client_.up(); }
+    bool queriesStarted() const { return up() && client_.queriesStarted(); }
 
     void disconnect(uint64_t generation) {
         if (!bound() || generation != generation_) return;
@@ -105,8 +109,10 @@ private:
     static bool scan(const Owner &owner, Survey &s) {
         SmemWindow window{owner.smem, owner.bytes};
         auto reader = window.reader();
-        if (s.scan(reader) || !s.hasSlave || !s.uncached(Survey::In) || !s.uncached(Survey::Out) ||
-            !s.txLayout()) return false;
+        Smp2pLayout layout{};
+        if (!layout.scanGlink(reader, s) || !s.hasSlave || !s.uncached(Survey::In) ||
+            !s.uncached(Survey::Out) || (s.inbound[4] & (Smp2p::RestartDone | Smp2p::RestartAck)))
+            return false;
         if (!(s.present & (1u << Survey::Rx))) return !s.cursors.rxHead && !s.cursors.rxTail;
         // Leave one empty slot beyond a complete unfragmented GET reply.
         return s.fifoLayout() && s.sizes[Survey::Rx] >= 16 + Battmgr::RequestBytes + 8;
@@ -129,11 +135,20 @@ private:
 
     bool observe() {
         Survey s{};
-        if (!owner_.owns(owner_.context, generation_) || !scan(owner_, s) ||
-            s.part.offset != last_.part.offset || s.part.size != last_.part.size ||
-            s.part.hosts != last_.part.hosts) return false;
+        if (!owner_.owns(owner_.context, generation_) || !scan(owner_, s)) return false;
+        // The named 443 entry may gain neighbors. It cannot move or
+        // change its negotiated header during this authenticated lifetime.
+        const auto &a = last_.part, &b = s.part;
+        if (b.offset != a.offset || b.size != a.size || b.hosts != a.hosts ||
+            b.cacheline != a.cacheline || b.uncached < a.uncached || b.cached > a.cached ||
+            s.inbound[1] != last_.inbound[1] || (s.inbound[3] & 0xffff) != (last_.inbound[3] & 0xffff) ||
+            (s.inbound[3] >> 16) < (last_.inbound[3] >> 16)) return false;
         for (unsigned i = 0; i < Survey::Count; ++i) {
-            if (i == Survey::Rx && !last_.sizes[i]) continue;
+            if (i == Survey::Rx && !last_.sizes[i]) {
+                // Late item 480 must have its own new allocation header.
+                if (s.sizes[i] && s.offsets[i] < a.offset + a.uncached + 16) return false;
+                continue;
+            }
             if (s.offsets[i] != last_.offsets[i] || s.sizes[i] != last_.sizes[i]) return false;
         }
         if (started_) {
@@ -142,7 +157,7 @@ private:
                    s.cursors.rxTail != last_.cursors.rxTail) return false;
 
         const auto e = client_.smp2p(s.incoming(), sizeof(s.inbound));
-        if (e.restart || (e.value & (Smp2p::Fatal | Smp2p::StopAck)) ||
+        if (e.slot != slot_ || e.restart || e.ackFlags || (e.value & (Smp2p::Fatal | Smp2p::StopAck)) ||
             (!e.ready && (ready_ || (e.value & Smp2p::Ready)))) return false;
         ready_ = e.ready;
         last_ = s;
@@ -200,6 +215,7 @@ private:
 
     Owner owner_{};
     uint64_t generation_ = 0, clock_ = 0;
+    unsigned slot_ = Smp2p::MaxEntries;
     bool ready_ = false, started_ = false;
     Survey last_{};
     BatteryTransport client_;

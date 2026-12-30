@@ -42,7 +42,7 @@ struct IODeviceMemory {
 };
 #define OSSafeReleaseNULL(object) do { if (object) { (object)->release(); (object) = nullptr; } } while (0)
 """,
-            "IOKit/IOLib.h": "#pragma once\nstruct IOLock {};\nIOLock *IOLockAlloc();\nvoid IOLockFree(IOLock *);\nvoid IOLockLock(IOLock *);\nvoid IOLockUnlock(IOLock *);\nvoid IODelay(unsigned);\n",
+            "IOKit/IOLib.h": "#pragma once\nstruct IOLock {};\nIOLock *IOLockAlloc();\nvoid IOLockFree(IOLock *);\nvoid IOLockLock(IOLock *);\nbool IOLockTryLock(IOLock *);\nvoid IOLockUnlock(IOLock *);\nvoid IODelay(unsigned);\n",
             "kern/task.h": "#pragma once\nextern void *kernel_task;\n",
             "pexpert/pexpert.h": "#pragma once\nextern \"C\" int PE_parse_boot_argn(const char *, void *, unsigned);\n",
             "libkern/libkern.h": "#pragma once\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n",
@@ -61,8 +61,28 @@ struct IODeviceMemory {
         ], check=True, timeout=120)
         for case in ("planner", "disabled", "short-map", "short-table", "shared", "refused-lock",
                      "install", "readback", "enable", "fault", "rollback", "map-timeout",
-                     "unmap-timeout", "context-lost", "sync-timeout"):
-            subprocess.run([str(binary), case], check=True, timeout=30)
+                     "unmap-timeout", "context-lost", "sync-timeout", "paired", "peer",
+                     "bad-cbar", "bad-cba2r", "bad-fsr", "bad-tlb", "route-change",
+                     "tbi", "no-hint", "both", "changed-tbi", "lost-sep", "lost-as",
+                     "lost-pasize", "lost-tcr", "lost-low", "lost-asid", "lost-high", "lost-mair"):
+            log = subprocess.run([str(binary), case], check=True, timeout=30,
+                                 stdout=subprocess.PIPE, text=True).stdout
+            print(log, end="")
+            if case in ("tbi", "no-hint", "both"):
+                assert "start=ok" in log and "fsr=0x400 us=50000" in log
+            if case.startswith("lost-"):
+                assert "readback=config" in log and "us=0 restored=1" in log
+                assert "12345000" not in log and "30002" not in log
+            detail = {
+                "changed-tbi": "readback=settled off=10",
+                "sync-timeout": "readback=sync off=7f4 busy=1",
+                "enable": "readback=enable off=0",
+                "lost-asid": "off=24 base_diff=0 asid_diff=1",
+                "lost-high": "off=24 base_diff=1 asid_diff=0",
+                "lost-low": "off=20 base_diff=1 asid_diff=0",
+            }.get(case)
+            if detail:
+                assert detail in log, log
 
         # The upstream GopFramebuffer patch and the SMMU owner must return the
         # same safe CPU mode when dpu-scanout is absent. Device R40 proved that

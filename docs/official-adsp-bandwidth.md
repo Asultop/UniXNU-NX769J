@@ -204,6 +204,47 @@ the Official and HyperOS4 ICBDxe extracts. The two `.text` ranges have
 SHA-256 `c4a3e73ae9a0206ed061dd57ba491d5b2bbe2018e9db86889d0b6a8f53e0c11a`.
 The route assignments come from the device trees and QNoC relocations.
 
+## R311 resident DRV2 observations
+
+The supervised 24A446 build with `NX769J_VOTE_SNAPSHOT=1` uses the
+[calibrated TCS0 control](official-adsp-rails.md#resident-pmic-controls)
+and the paired `--vote-snapshot` option. It resolves the independent ARC,
+BCM and Kiwi resource sets twice and keeps the Q6 reservation. Each raw
+observation pairs the first pending IRQ with the final response before
+retirement. The reader stores both passes. R311 observed these values at
+75.63 s in `r311-votes/handset-cdc/cdc.raw` with SHA-256
+`a775326fbd7d33f6cc006a98e7df7c63f6a554a0281fcb9c67af08d24ebb78d0`.
+
+| Requests | Raw response on both passes |
+| --- | --- |
+| lcx.lvl, lmx.lvl, xo.lvl | 0, 0, 3 |
+| LP0, CE0, SN3 | 0, 0, 0 |
+| SN0 | 0x20004001 |
+| SH1 | 0x20000001 |
+| SH0, MC0 | 0x2113e6ac each |
+| ACV | 0x20000008 |
+| Eight WCN voltage and enable pairs | All 16 words zero |
+
+The MC0 and SH0 payloads have X=1103 and Y=9900. NX789J revision
+`27f726f` also retains the ACV AP memory bit in `redwood_cpufreq.c`.
+R312 preserves bit 3 across both local paths and validates the separate
+Pineapple enable and performance bits. The host fixture covers all 256
+low-byte combinations and six exact withdrawal sequences. Keep the
+observations separate from the confirmed command ledger. The full shared
+BCM path still requires ownership through the last withdrawal.
+
+## R312 LP0 test
+
+The R312 option requires `NX769J_LPASS_CONTROL=1` and `--lpass-control`
+in addition to the paired survey and both earlier controls. It checks
+the confirmed R311 state during the same generation. The dedicated
+LPASS resource 0x50050 has no keepalive and uses VCD 10. TCS1 can
+request exactly one average and peak unit and withdraw that request.
+TCS0 reads back each change. Pending commands or an uncertain rollback
+retain the AP reservation. The two command payloads are 0x60004001
+and 0x40000000. R312 read 0x20004001 and zero respectively. The commit
+bit was absent on readback. This result applies only to LP0.
+
 ## RAM39 active bandwidth transactions
 
 **Production BCM writes remain disabled.** The saved RAM38 console at
@@ -262,15 +303,62 @@ unsupported masks and zero post-sync keepalives block the transaction.
 never reissues the request. A mismatch or lost grant blocks all further
 access, including rollback. `paths()` reports only confirmed references.
 
-No live owner supplies this history or a verified BCM batch transport yet.
-A production integration must coordinate rails and Goodix under the same
-reservation, retain supply and launch gates and propagate withdrawal errors.
+The board now implements the batch and readback adapters. A live owner
+still needs to transfer its confirmed HLOS history. A production integration
+must coordinate rails and Goodix under the same reservation, retain supply
+and launch gates and propagate withdrawal errors.
 `AdspBoot` now checks every `dropScm()` in launch, abort and stop. The
 [RAM38 read pairs](EARLY-CDC.md#d94ap-ram-run-38) were all zero and do
 not establish an owned active command history.
 The [host tests](../package/battery/adsp/tests/AdspBandwidthTest.h) exercise
 1,536 overlap and restoration cases plus invalid records, partial execution,
 late completions and ownership changes through the existing ADSP test runner.
+
+### Board transport and boot replay
+
+The 24A446 port uses the DRV2 v3 offsets and the write and response
+sequence in the [rail reference](official-adsp-rails.md#drv2-layout).
+The NX789J reference serializes raw RPMh submissions and rearms the
+active slot in `redwood_adsp.c`. The SM8650 board uses separate read and
+write slots and retains every shared AP request through shutdown.
+
+- [Nx769jBcmPort.h](../package/battery/adsp/Nx769jBcmPort.h) borrows an
+  existing ADSP reservation. The prior writer must provide an exclusive
+  generation, confirmed commands, batch approval and release callbacks.
+  The completed Goodix vote at 0x41600 is an additional prerequisite.
+  Missing authority stops the operation before the first register access.
+- [AdspBcmOwner.h](../package/battery/adsp/AdspBcmOwner.h) compares two
+  complete TCS0 passes with that history. It compares the pending IRQ
+  response and the final response for every command. The local history
+  advances only after a completed TCS1 batch. The next snapshot must
+  confirm the result before the launch can proceed.
+- [AdspBcmSlot.h](../package/battery/adsp/AdspBcmSlot.h) validates the
+  VCD order, masks and group boundaries. It saves and restores all used
+  TCS1 words and the original interrupt enable bit. An incomplete command
+  retains the original slot. A retry only retires the same batch under
+  the same generation. Lost ownership or a foreign command quarantines
+  the operation.
+- [AdspBusPlatform.h](../package/battery/adsp/AdspBusPlatform.h) ties the
+  crypto and LPASS references to the signed peripheral boot sequence.
+  It keeps crypto through authentication, withdraws LPASS after confirmed
+  handover and reacquires crypto for shutdown. An uncertain shutdown,
+  unacknowledged stop or failed restoration retains the reservation.
+
+The isolated arm64e compile used the R328 Q6 control port and 24A446
+compile record. It passed the 2 KiB stack-frame warning limit. The
+register model exercises 32 write boundaries, 16 response mismatches,
+late completion, conflicting generations and exact restoration. The
+private 402-block payload supplied all 56 segments to 18 simulated
+boot and stop scenarios. The firmware input, controller model and
+physical peripheral are separate evidence. No active shared DDR vote,
+PAS start or live battery reading is claimed. The resident image still
+performs passive staging and the supervised Q6 preparation.
+
+```sh
+PYTHONPATH=scripts python3 -B -m unittest scripts.test_nx769j_adsp.AdspTests.test_sparse_readers
+NX769J_ADSP_MEMBER="$RUN/inputs/adsp-pair" PYTHONPATH=scripts python3 -B -m unittest scripts.test_nx769j_adsp_payload.AdspPayload.test_kernel_format
+NX769J_ADSP_TREE="$TREE" PYTHONPATH=scripts python3 -B -m unittest scripts.test_nx769j_adsp.AdspTests.test_bcm_xnu_object
+```
 
 ## RAM40 DRV2 reads and vote ownership
 

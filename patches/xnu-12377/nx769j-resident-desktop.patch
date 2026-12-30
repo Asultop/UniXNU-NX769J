@@ -1,0 +1,178 @@
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -104,6 +104,8 @@
+ #endif /* MOCKFS */
+ 
+ #if defined(NX769J_RESIDENT_IO)
++extern struct vfsops ramfs_vfsops;
++extern const struct vnodeopv_desc ramfs_vnodeop_opv_desc;
+ extern struct vfsops apfs_vfsops;
+ extern int apfs_mountroot(mount_t, vnode_t, vfs_context_t);
+ extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
+@@ -200,5 +202,12 @@
+ #endif /* BINDFS */
+ 
+ #if defined(NX769J_RESIDENT_IO)
++	{
++		.vfc_vfsops = &ramfs_vfsops,
++		.vfc_name = "ramfs",
++		.vfc_typenum = 0x72616d66,
++		.vfc_flags = MNT_LOCAL,
++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR,
++	},
+ 	{
+ 		.vfc_vfsops = &apfs_vfsops,
+@@ -320,6 +329,7 @@
+ 	&dead_vnodeop_opv_desc,
+ #if defined(NX769J_RESIDENT_IO)
+ 	&apfs_vnodeop_opv_desc,
++	&ramfs_vnodeop_opv_desc,
+ #endif
+ #if FIFO && SOCKETS
+ 	&fifo_vnodeop_opv_desc,
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10064,36 +10064,25 @@
+ 
+ extern void nx769j_ram_class_d_enable(mount_t);
+ 
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+-	#if defined(NX769J_RESIDENT_IO)
+-	/* The resident RAM filesystem imports the reviewed packed seed at mount. */
++#if defined(NX769J_RESIDENT_IO)
++	/* Bind the sealed applications before the seed covers /private/var.
++	 * The same D94AP initialization follows both mount implementations. */
++	vnode_t data_root = NULLVP;
++	bool desktop = nx769j_desktop_arg("nx769j-ufs-ro", 1) &&
++	    nx769j_desktop_arg("nx769j-root", 1) && nx769j_desktop_arg("data-persist", 0) &&
++	    nx769j_desktop_arg("sheng-data-persist", 0);
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+ 	    .flags = 0, .data = USER_ADDR_NULL};
+ 	int32_t result = 0;
+-	int error = copyout("ramfs", request.type, 6);
+-	if (!error) error = copyout("/private/var", request.path, 13);
+-	if (!error) error = mount(p, &request, &result);
+-	if (error) return error;
+-	vnode_t data_root = NULLVP;
+-	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
+-	if (error) return error;
+-	mount_t data_mount = vnode_mount(data_root);
+-	if ((vfs_flags(data_mount) & MNT_RDONLY) || strcmp(vfs_statfs(data_mount)->f_fstypename, "ramfs")) {
+-		vnode_put(data_root);
+-		return EINVAL;
+-	}
+-	native_owner_data_stage = 4;
+-	native_owner_data_readonly = 0;
+-	native_gpu_addon_prepare(p, scratch);
+-	native_staged_apps_prepare(p, scratch, data_mount);
+-	vnode_put(data_root);
+-	native_owner_data_status = native_gpu_addon_failed ? EIO : 0;
+-	return native_owner_data_status;
++	int error = copyout("ramfs", request.type, sizeof("ramfs"));
++	if (!error) error = copyout("/private/var", request.path, sizeof("/private/var"));
++	if (error) goto done;
+ #else
+ 	uint64_t base = 0, size = 0;
+ 	dev_t device = NODEV;
+ 	int error = EINVAL;
+ 	vnode_t data_root = NULLVP;
+ 	char device_path[64] = "/dev/md0";
+@@ -10134,29 +10123,37 @@
+ 	    .flags = 0, .data = scratch + 0x200};
+ 	int32_t result = 0;
+ 	if ((error = copyout("apfs", request.type, 5)) ||
+ 	    (error = copyout("/private/var", request.path, 13)) ||
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
+ 	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
++#endif
+ 	if (desktop && nx769j_desktop_arg("owner-staged-apps", 1)) {
+ 		nx769j_apps_mount(p, scratch);
+ 	}
+ 	native_owner_data_stage = 2;
+ 	error = mount(p, &request, &result);
+ 	if (error) goto done;
+ 	native_owner_data_stage = 3;
+ 	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
+ 	if (error) goto done;
+ 	mount_t data_mount = vnode_mount(data_root);
++#if defined(NX769J_RESIDENT_IO)
++	native_owner_data_readonly = vfs_isrdonly(data_mount);
++	if (!vnode_isvroot(data_root) || native_owner_data_readonly ||
++	    strcmp(vfs_statfs(data_mount)->f_fstypename, "ramfs")) error = EINVAL;
++	printf("NX769J resident Data mount=%d desktop=%d\n", error, desktop);
++#else
+ 	vnode_t device_node = vfs_devvp(data_mount);
+ 	dev_t actual = device_node ? vnode_specrdev(device_node) : NODEV;
+ 	if (device_node) vnode_put(device_node);
+ 	native_owner_data_device = actual;
+ 	native_owner_data_readonly = (vfs_flags(data_mount) & MNT_RDONLY) != 0;
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
++#endif
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error && desktop) {
+ 		if (nx769j_desktop_arg("owner-dataprotect", 1) && !(vfs_flags(data_mount) & MNT_CPROTECT)) {
+ 			nx769j_ram_class_d_enable(data_mount);
+ 		}
+ 		if (nx769j_desktop_arg("owner-staged-apps", 1)) {
+@@ -10180,17 +10177,57 @@
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error && desktop && nx769j_desktop_arg("nx-data", 1) && nx769j_desktop_arg("nx-sa", 1)) {
+ 		nx769j_storage_service(p, scratch, data_mount);
+ 	}
+ 	if (!error && desktop) nx769j_interface_namer(p, scratch, data_mount);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) {
++		static const char disabled[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++		    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++		    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++		    "<plist version=\"1.0\"><dict>"
++		    "<key>com.apple.CommCenter</key><true/>"
++		    "<key>com.apple.CommCenterMobileHelper</key><true/>"
++		    "<key>com.apple.CommCenterRootHelper</key><true/>"
++		    "<key>com.apple.mediaserverd</key><true/>"
++		    "<key>com.apple.audio.coreaudiod</key><true/>"
++		    "<key>com.apple.bluetoothd</key><true/>"
++		    "<key>com.apple.accessoryd</key><true/>"
++		    "<key>com.apple.nearbyd</key><true/>"
++		    "<key>com.apple.dietapplecamerad</key><true/>"
++		    "<key>com.apple.dietappleh13camerad</key><true/>"
++		    "<key>com.apple.nfcd</key><true/>"
++		    "<key>com.apple.driverkitd</key><true/>"
++		    "<key>com.apple.locationd</key><true/>"
++		    "<key>com.apple.geod</key><true/>"
++		    "<key>com.apple.fileindexerd</key><true/>"
++		    "<key>com.apple.identityservicesd</key><true/>"
++		    "<key>com.apple.cameracaptured</key><true/>"
++		    "<key>com.apple.coreduetd</key><true/>"
++		    "<key>com.apple.duetexpertd</key><true/>"
++		    "<key>com.apple.photoanalysisd</key><true/>"
++		    "<key>com.apple.mediaanalysisd</key><true/>"
++		    "<key>com.apple.biomesyncd</key><true/>"
++		    "<key>com.apple.passd</key><true/>"
++		    "<key>com.apple.telephonyutilities.callservicesd</key><true/>"
++		    "</dict></plist>\n";
++		vfs_context_t ctx=vfs_context_current();
++		int disabled_error=native_gpu_addon_parents(p,scratch,
++		    "/private/var/db/com.apple.xpc.launchd/disabled.plist");
++		if (!disabled_error) disabled_error=native_gpu_addon_write(
++		    "/private/var/db/com.apple.xpc.launchd/disabled.plist",
++		    (const uint8_t *)disabled,sizeof(disabled)-1,0644,ctx);
++		printf("NX769J disabled.plist error=%d\n",disabled_error);
++	}
++#if defined(NX769J_RESIDENT_IO)
++	if (!error && native_gpu_addon_failed) error = EIO;
++#endif
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+ 	return error;
+-#endif
+ }
+ #endif
+ 
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+ {

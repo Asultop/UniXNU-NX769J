@@ -1,0 +1,58 @@
+Follow the NX789J generic SMP idle path for ordinary NX769J WFI.
+NX769J_RETAIN_WFI=1 selects this experiment on the Resident kernel.
+Keep the sleep paths, explicit I/O cache maintenance and DSB unchanged.
+The seen mask records which logical CPUs have skipped the idle sweep.
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -119,3 +119,23 @@
+ //  2 : overhead simulation (delay & flags)
+ TUNABLE(unsigned int, wfi, "wfi", 1);
++
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO == 1 && \
++    defined(NX769J_RETAIN_WFI) && NX769J_RETAIN_WFI == 1 && \
++    !defined(APPLE_ARM64_ARCH_FAMILY) && !HAS_RETENTION_STATE
++#define NX769J_PLAIN_WFI 1
++/* One writer per logical CPU. The periodic reader can miss a new bit once. */
++static uint8_t nx769j_wfi_seen[8];
++
++unsigned nx769j_wfi_seen_mask(void);
++unsigned
++nx769j_wfi_seen_mask(void)
++{
++	unsigned mask = 0;
++	for (unsigned i = 0; i < sizeof(nx769j_wfi_seen); i++) {
++		mask |= (unsigned)__atomic_load_n(&nx769j_wfi_seen[i], __ATOMIC_RELAXED) << i;
++	}
++	return mask;
++}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+@@ -591,4 +611,25 @@ cpu_idle(void)
+ 	if (wfi) {
+ #if !defined(APPLE_ARM64_ARCH_FAMILY)
+-		platform_cache_idle_enter();
++#ifdef NX769J_PLAIN_WFI
++		/*
++		 * Ordinary NX769J WFI leaves caches powered. Avoid the
++		 * set/way sweep only on the active SMP path without callbacks.
++		 */
++		const unsigned core = cpu_data_ptr->cpu_number;
++		const bool retain_cache = wfi == 1 && core < sizeof(nx769j_wfi_seen) &&
++		    os_atomic_load(&real_ncpus, relaxed) > 1 &&
++		    os_atomic_load(&processor_avail_count, relaxed) > 1 &&
++		    (os_atomic_load(&cpu_data_ptr->cpu_flags, relaxed) &
++		    (InitState | StartedState | SleepState)) == (InitState | StartedState) &&
++		    arm64_platform_sleep_hook == NULL && cpu_data_ptr->cpu_reset_assist == 0 &&
++		    cpu_data_ptr->cpu_idle_latency == 0 && cpu_data_ptr->cpu_cache_dispatch == NULL &&
++		    cpu_data_ptr->cpu_idle_notify == NULL && cpu_data_ptr->idle_timer_notify == NULL;
++		if (!retain_cache) {
++			platform_cache_idle_enter();
++		} else if (!__atomic_load_n(&nx769j_wfi_seen[core], __ATOMIC_RELAXED)) {
++			__atomic_store_n(&nx769j_wfi_seen[core], 1, __ATOMIC_RELAXED);
++		}
++#else
++		platform_cache_idle_enter();
++#endif
+ #endif

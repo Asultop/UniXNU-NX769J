@@ -19,12 +19,13 @@ public:
         unsigned polls, steps;
         uint32_t items;
         Smp2p::Event peer;
-        bool fifo, up;
+        bool fifo, up, queriesStarted;
     };
     static constexpr unsigned PollMs = 1, ReadyMs = 5000, QueryMs = Battmgr::TimeoutMs;
     static constexpr unsigned MaxPolls = (ReadyMs + QueryMs) / PollMs, Burst = 8;
 
     bool active() const { return result_ == Result::Waiting; }
+    bool bound() const { return link_.bound(); }
     Result result() const { return result_; }
     const Report &report() const { return report_; }
 
@@ -72,6 +73,7 @@ public:
             if (step == Step::Idle || step == Step::Blocked || step == Step::Partial) break;
             if (step != Step::Progress) return finish(Result::LinkLost);
             if (link_.up()) report_.up = true;
+            if (link_.queriesStarted()) report_.queriesStarted = true;
             if (event != Battmgr::Result::Done) continue;
             const auto *fresh = link_.fresh(when);
             if (!fresh) return finish(link_.bound() ? Result::InvalidSample : Result::LinkLost);

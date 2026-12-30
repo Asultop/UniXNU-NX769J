@@ -71,7 +71,9 @@ public:
     Step service(Stamp when, Battmgr::Result &event) {
         event = Battmgr::Result::Ignored;
         if (!current(when)) return Step::Stale;
-        if (!versionSent_) since_ = when.ms;
+        // A blocked CLOSE revokes the sample but still needs TX space.
+        // Start its wait at the last live observation, even on long sessions.
+        if (!versionSent_ || up()) since_ = when.ms;
         if ((!up() && when.ms - since_ >= Battmgr::FreshMs) || !transaction(Action::Service, nullptr))
             return retire(Step::Reconnect);
         BatteryTransport::Output out{};
@@ -104,12 +106,14 @@ public:
         } else {
             step = client_.poll(when, room, out);
         }
-        if (step == Step::Corrupt || step == Step::Reconnect || step == Step::Stale)
-            return retire(step);
+        if (step == Step::Corrupt || step == Step::Stale) return retire(step);
         if (((out.bytes | out.consumed) & 7) || out.bytes > room || out.bytes > sizeof(out.tx) ||
             out.consumed > available) return retire(Step::Corrupt);
         if ((out.bytes || out.consumed) && !transaction(Action::Service, &out))
             return retire(Step::Reconnect);
+        // A valid CLOSE returns CLOSE_ACK and CLOSE in one final batch.
+        // Retire after that transaction. Never replay a failed doorbell.
+        if (step == Step::Reconnect) return retire(step);
         event = out.event;
         return step;
     }
@@ -147,46 +151,12 @@ private:
         return true;
     }
 
-    // Smp2pLayout checks the partition and both SMP2P IDs. Also reject
-    // duplicate GLINK IDs and cached aliases before using any AP cursor.
-    static bool uniqueFifos(HoujiSmemReader &r, const Survey &s) {
-        const auto &p = s.part;
-        unsigned seen = 0;
-        const unsigned slot = p.cacheline < 16 ? 16 : p.cacheline;
-        for (unsigned cached = 0; cached < 2; ++cached) {
-            unsigned at = cached ? p.size : 32;
-            while (cached ? at > p.cached : at < p.uncached) {
-                if (cached && at - p.cached <= slot) return false;
-                const unsigned addr = p.offset + (cached ? at - slot : at);
-                uint32_t tag, bytes, pads;
-                if (!houji_smem_read(&r, addr, &tag) || (tag & 0xffff) != 0xa5a5 ||
-                    !houji_smem_read(&r, addr + 4, &bytes) ||
-                    !houji_smem_read(&r, addr + 8, &pads)) return false;
-                unsigned id = tag >> 16;
-                if (id >= 478 && id <= 480) {
-                    unsigned bit = 1u << (id - 478);
-                    if (cached || (seen & bit) || pads) return false;
-                    seen |= bit;
-                }
-                const uint64_t extent = uint64_t(bytes) + (cached ? slot : 16 + (pads >> 16));
-                if (extent > (cached ? at - p.cached : p.uncached - at)) return false;
-                at = cached ? at - extent : at + extent;
-            }
-        }
-        return seen == (s.sizes[Survey::Rx] ? 7u : 3u);
-    }
-
     bool observe(bool preparing) {
         SmemWindow window{owner_.smem, owner_.bytes};
         auto r = window.reader();
         Smp2pLayout layout;
         Survey s{};
-        if (!layout.scan(r) || s.scan(r) || !s.txLayout() || s.valid != s.present ||
-            layout.in != s.offsets[Survey::In] || layout.out != s.offsets[Survey::Out] ||
-            s.part.offset != layout.part.offset || s.part.size != layout.part.size ||
-            s.part.hosts != layout.part.hosts || s.part.cacheline != layout.part.cacheline ||
-            s.part.uncached != layout.part.uncached || s.part.cached != layout.part.cached ||
-            !uniqueFifos(r, s) || houji_smem_same_header(&r, &s.part)) return false;
+        if (!layout.scanGlink(r, s)) return false;
 
         if (measuredCold_ && (layout.part.offset != NX_EDGE_OFFSET || layout.part.size != NX_EDGE_SIZE ||
             layout.part.hosts != (2u << 16) || layout.part.cacheline != 32 ||

@@ -1,0 +1,85 @@
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -1,6 +1,8 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoVm.h"
+ #include "NativeAdrenoVmAlias.h"
++#include "FrameManifest.h"
++static_assert(NativeAdrenoAbiMaxManifestFlexAccesses == nx769j_frame::ManifestIndex::Max);
+ extern "C" volatile uint32_t native_adreno_trace_stage;
+ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_adreno_cached_read32)(uint64_t,uint32_t *);
+     int (*native_adreno_line_audit)(uint64_t,size_t,uint32_t *,uint32_t *);}
+@@ -1005,6 +1007,7 @@
+     if(!resolved || !resolved->complete || !maintainScoped())return publishMapped();
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     sync();
++    const nx769j_frame::ManifestIndex index(*resolved,care_count_);
+     native_adreno_maint_walk[0]=native_adreno_maint_walk[0]+1;
+     native_adreno_maint_walk[2]=native_adreno_maint_walk[2]+objects_;
+     native_adreno_maint_walk[1]=native_adreno_maint_walk[1]+care_count_;
+@@ -1032,7 +1035,7 @@
+         uint64_t min_lo=bo_bytes,max_hi=0;
+         uint8_t acc=0;
+         uint64_t cpu_tag=0;
+-        for(uint32_t ei=0;ei<resolved->count;++ei) {
++        for(uint32_t ei=index.first(m.handle);ei<index.count;ei=index.next(ei)) {
+             if(resolved->entries[ei].vm_handle!=m.handle)continue;
+             const uint8_t eacc=resolved->entries[ei].access&3u;
+             if(!eacc)continue;
+@@ -1109,6 +1112,7 @@
+     if(!manifest.complete || !maintainScoped())return acquireImported();
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     sync();
++    const nx769j_frame::ManifestIndex index(manifest,care_count_);
+     native_adreno_maint_walk[3]=native_adreno_maint_walk[3]+1;
+     native_adreno_maint_walk[4]=native_adreno_maint_walk[4]+care_count_;
+     uint64_t skipped=0;
+@@ -1118,7 +1122,7 @@
+         const uint64_t bo_bytes=m.memory->bytes();
+         bool matched=false;
+         uint64_t min_lo=bo_bytes,max_hi=0;
+-        for(uint32_t ei=0;ei<manifest.count;++ei) {
++        for(uint32_t ei=index.first(m.handle);ei<index.count;ei=index.next(ei)) {
+             if(manifest.entries[ei].vm_handle!=m.handle)continue;
+             if(!(manifest.entries[ei].access&2u))continue; /* GPU WRITE only */
+             const uint64_t lo=(uint64_t)manifest.entries[ei].offset_pages<<12;
+@@ -1169,11 +1173,12 @@
+         }
+         return false;
+     }
++    const nx769j_frame::ManifestIndex index(manifest,care_count_);
+     for(size_t i=0;i<care_count_;++i) {
+         const Mapping &m=mappings_[care_[i]];
+         if(!(m.work&WorkComplete) || !m.memory || !m.memory->needsAcquireDeviceWrites())continue;
+         const uint64_t bo_bytes=m.memory->bytes();
+-        for(uint32_t ei=0;ei<manifest.count;++ei) {
++        for(uint32_t ei=index.first(m.handle);ei<index.count;ei=index.next(ei)) {
+             if(manifest.entries[ei].vm_handle!=m.handle || !(manifest.entries[ei].access&2u))continue;
+             const uint64_t lo=(uint64_t)manifest.entries[ei].offset_pages<<12;
+             uint64_t hi=((uint64_t)manifest.entries[ei].offset_pages+(uint64_t)manifest.entries[ei].page_count)<<12;
+@@ -1245,6 +1250,7 @@
+     if(!attached_ || poisoned_)return AcquireCollect::Error;
+     if(!manifest.complete || !maintainScoped())return AcquireCollect::Error;
+     sync();
++    const nx769j_frame::ManifestIndex index(manifest,care_count_);
+     const size_t start=*count;
+     size_t local=0;
+     if(share_owned) {
+@@ -1258,7 +1264,7 @@
+         const uint64_t bo_bytes=m.memory->bytes();
+         bool matched=false;
+         uint64_t min_lo=bo_bytes,max_hi=0;
+-        for(uint32_t ei=0;ei<manifest.count;++ei) {
++        for(uint32_t ei=index.first(m.handle);ei<index.count;ei=index.next(ei)) {
+             if(manifest.entries[ei].vm_handle!=m.handle)continue;
+             if(!(manifest.entries[ei].access&2u))continue;
+             const uint64_t lo=(uint64_t)manifest.entries[ei].offset_pages<<12;
+@@ -1287,7 +1293,7 @@
+         Mapping &m=mappings_[care_[i]];
+         if(!(m.work&WorkComplete) || !m.memory || m.memory->needsAcquireDeviceWrites())continue;
+         const uint64_t bo_bytes=m.memory->bytes();
+-        for(uint32_t ei=0;ei<manifest.count;++ei) {
++        for(uint32_t ei=index.first(m.handle);ei<index.count;ei=index.next(ei)) {
+             if(manifest.entries[ei].vm_handle!=m.handle || !(manifest.entries[ei].access&2u))continue;
+             const uint64_t lo=(uint64_t)manifest.entries[ei].offset_pages<<12;
+             uint64_t hi=((uint64_t)manifest.entries[ei].offset_pages+(uint64_t)manifest.entries[ei].page_count)<<12;

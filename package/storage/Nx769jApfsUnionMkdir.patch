@@ -1,0 +1,68 @@
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -258,6 +258,53 @@
+ 
+ /* ------------------------------------------------------------------ lookup */
+ 
++#if defined(NX769J_APFS_UNION_MKDIR) && NX769J_APFS_UNION_MKDIR
++/* Both volumes are read-only. Let XNU look up the real directory in
++ * the covered root. mkdir1at returns EEXIST only if the name exists. */
++extern volatile int native_owner_cache_status, native_owner_cache_authorized;
++extern volatile int native_owner_cache_readonly, native_owner_cache_root_recheck;
++extern volatile int native_owner_cache_native_union;
++extern volatile uintptr_t native_owner_cache_original_root, native_owner_cache_current_root;
++extern volatile dev_t native_owner_cache_selected_device, native_owner_cache_mounted_device;
++extern dev_t nx769j_resident_device(unsigned);
++extern int native_verified_block_root_authorized(dev_t);
++
++static bool
++nx769j_union_mkdir_miss(vnode_t dvp, struct componentname *cnp)
++{
++	if (cnp->cn_nameiop != CREATE ||
++	    (cnp->cn_flags & (ISLASTCN | WILLBEDIR)) != (ISLASTCN | WILLBEDIR) ||
++	    !cnp->cn_ndp || &cnp->cn_ndp->ni_cnd != cnp || cnp->cn_ndp->ni_op != OP_MKDIR ||
++	    (cnp->cn_ndp->ni_flag & NAMEI_NOUNION) || cnp->cn_namelen != 7 ||
++	    !cnp->cn_nameptr || memcmp(cnp->cn_nameptr, "private", 7)) {
++		return false;
++	}
++	if (!dvp || dvp != rootvnode || !vnode_isvroot(dvp) ||
++	    native_owner_cache_current_root != (uintptr_t)dvp ||
++	    native_owner_cache_status || !native_owner_cache_authorized ||
++	    !native_owner_cache_readonly || !native_owner_cache_root_recheck ||
++	    !native_owner_cache_native_union) {
++		return false;
++	}
++	mount_t upper = vnode_mount(dvp);
++	if (!upper || !vfs_isrdonly(upper) || !(vfs_flags(upper) & MNT_UNION)) {
++		return false;
++	}
++	/* Use the covered vnode held by the live mount, never a saved
++	 * pointer as the source of an object reference. */
++	vnode_t lower = upper->mnt_vnodecovered;
++	if (!lower || lower == dvp || (uintptr_t)lower != native_owner_cache_original_root ||
++	    vnode_mountedhere(lower) != upper || !vnode_isvroot(lower)) {
++		return false;
++	}
++	mount_t base = vnode_mount(lower);
++	dev_t dev = native_owner_cache_mounted_device;
++	return base && base != upper && vfs_isrdonly(base) && !(vfs_flags(base) & MNT_UNION) &&
++	       dev != NODEV && dev == native_owner_cache_selected_device &&
++	       dev == nx769j_resident_device(1) && native_verified_block_root_authorized(dev);
++}
++#endif
++
+ static int
+ apfs_vnop_lookup(struct vnop_lookup_args *ap)
+ {
+@@ -333,6 +380,11 @@
+ 	 */
+ 	if (error == ENOENT && (cnp->cn_flags & ISLASTCN) &&
+ 	    (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
++#if defined(NX769J_APFS_UNION_MKDIR) && NX769J_APFS_UNION_MKDIR
++		if (nx769j_union_mkdir_miss(dvp, cnp)) {
++			return ENOENT;
++		}
++#endif
+ 		return EROFS;
+ 	}
+ 	/*

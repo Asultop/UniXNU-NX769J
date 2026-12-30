@@ -100,14 +100,28 @@ mu="$(cat out/r24-uefi/wsl-path.txt)/Mu_Basecore"
 mkdir -p out/r29-providers
 python3 -B firmware/charger/owner/ram_providers.py --uefi "$stock" --out out/r29-providers/prov.lzm
 python3 -B firmware/charger/build-ram-loader.py --core "$HOME/unixnu/UniXNU" \
-    --mu "$mu" --base out/r24-uefi/normal.fd --stock "$stock" \
-    --donor out/vectors-59dac3a/SILICIUM_UEFI.fd --out out/r29/loader4
+    --mu "$mu" --base out/r24-uefi/normal.fd \
+    --menu /mnt/d/Unixnu-build/out/r38-final/menu-base/power-on/Nx769jPowerOnMenu.efi \
+    --stock "$stock" --donor out/vectors-59dac3a/SILICIUM_UEFI.fd --out out/r29/loader4
 for t in test_providers test_runtime test_ram_submit; do
     python3 -B "firmware/charger/owner/tests/$t.py" || exit 1
 done
 ~~~
 
-Use a new output directory on a rebuild. Supply both archives to the
+Use a new output directory on a rebuild. --provider-fv with the pinned
+HyperOS4 uefi.img stages the original late provider files as FREEFORM
+records. --provider-load-only validates loading and unloads every image.
+--provider-start-limit N is a bounded handset diagnostic for N from 1
+through 16: it starts N modules, validates the Nth publication and requests
+EDL before PIL. The builder and C static assertion reject 17 and 18 before
+an image can be produced because entry 17 is PILDxe.
+Do not use it as a production path. An unqualified full FV start is
+rejected because PILDxe entry has produced ZTE MemoryDump Mode on the
+handset. The diagnostic runs 1, 9, 14, 15 and 16 reached EDL; 17 and 18
+did not, identifying PILDxe as the first unsafe entry. Completion still
+requires a replacement for that entry and independent charge evidence.
+
+Supply both archives to the
 normal image builder with --adsp-ram and --adsp-providers. R29b uses
 the same kernel and payload as R29 and checks the actual DarwinBoot GUID
 and unique image handles before accepting the provider list.
@@ -145,22 +159,25 @@ System and disconnects the RAM volume before allocating the XNU window.
 The Android, TWRP and EDL actions do not call this loader.
 
 Use Windows Python with pyfatfs for the first command. Use WSL, Mu
-BaseTools and LLVM for the next two commands. Supply a new output directory
-and an existing matching R24 normal FD. Keep all vendor inputs and output
-images outside Git.
+BaseTools and LLVM for the next two commands. Supply a new output directory,
+an accepted 3 MiB UEFI FD and the current `Nx769jPowerOnMenu.efi`. The builder
+checks the FD inventory, replaces the menu by GUID and then replaces
+DarwinBoot. An optional `--expected-base-sha256` pins a caller-selected input.
+Keep all vendor inputs and output images outside Git.
 
 ~~~powershell
 New-Item -ItemType Directory -Force out/r27/charger
 python -B scripts/nx769j_adsp_ram.py --modem D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/modem.img --out out/r27/charger/adsp.lzm
-wsl -e bash -lc 'python3 -B firmware/charger/build-ram-loader.py --core "$HOME/unixnu/UniXNU" --mu "$(cat out/r24-uefi/wsl-path.txt)/Mu_Basecore" --base out/r24-uefi/normal.fd --out out/r27/loader1'
+wsl -e bash -lc 'python3 -B firmware/charger/build-ram-loader.py --core "$HOME/unixnu/UniXNU" --mu "$(cat out/r24-uefi/wsl-path.txt)/Mu_Basecore" --base out/r24-uefi/normal.fd --menu /mnt/d/Unixnu-build/out/r38-final/menu-base/power-on/Nx769jPowerOnMenu.efi --out out/r27/loader1'
 wsl -e python3 -B firmware/charger/owner/test_ram_selector.py -v
 ~~~
 
 Pass the new normal.fd to scripts/build-power-on-image.py with
 --adsp-ram out/r27/charger/adsp.lzm and the normal 24A446 inputs. The
 loader builder uses the Mu decoder and a private streaming SHA-256
-implementation. R27 preserves 41 unrelated FFS records. Its inner FV
-occupies 0x405000 bytes. The normal hardware FD runs a media check only.
+implementation. It requires the accepted 2-root-file, 42-FFS layout and
+changes only the menu application and DarwinBoot. The output remains exactly
+3 MiB. The normal hardware FD runs a media check only.
 
 The pinned HyperOS4 PILDxe filter selects non-removable GPT media by type
 GUID. The simulated ARM64 mount and file-open paths at RVAs 0x7a9c and

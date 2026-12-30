@@ -1,0 +1,28 @@
+--- a/apfs_vfsops.c
++++ b/apfs_vfsops.c
+@@ -1596,6 +1596,7 @@
+ 		 */
+ 		cap->capabilities[VOL_CAPABILITIES_FORMAT] =
+ 		    VOL_CAP_FMT_PERSISTENTOBJECTIDS |
++		    VOL_CAP_FMT_64BIT_OBJECT_IDS |
+ 		    VOL_CAP_FMT_SYMBOLICLINKS |
+ 		    VOL_CAP_FMT_HARDLINKS |
+ 		    VOL_CAP_FMT_SPARSE_FILES |
+@@ -1610,6 +1611,7 @@
+ 		    VOL_CAP_INT_EXTENDED_ATTR;
+ 		cap->valid[VOL_CAPABILITIES_FORMAT] =
+ 		    VOL_CAP_FMT_PERSISTENTOBJECTIDS |
++		    VOL_CAP_FMT_64BIT_OBJECT_IDS |
+ 		    VOL_CAP_FMT_SYMBOLICLINKS |
+ 		    VOL_CAP_FMT_HARDLINKS |
+ 		    VOL_CAP_FMT_JOURNAL |
+--- a/apfs_vnops.c
++++ b/apfs_vnops.c
+@@ -373,6 +373,7 @@
+ 	VATTR_RETURN(vap, va_gid, ino.group);
+ 	VATTR_RETURN(vap, va_mode, ino.mode & 07777);
+ 	VATTR_RETURN(vap, va_flags, ino.bsd_flags);
++	vap->va_vaflags |= VA_64BITOBJIDS;
+ 	VATTR_RETURN(vap, va_fileid, an->an_id);
+ 	if (an->an_origins) {
+ 		struct apfs_origin origin;

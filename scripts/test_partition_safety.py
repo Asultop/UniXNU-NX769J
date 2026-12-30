@@ -13,7 +13,10 @@ BOARD_OK = """[userdata]
 first_lba = 115613440
 last_lba = 124002047
 lba_bytes = 4096
-data_bytes = 8589934592
+data_bytes = 12884901888
+hfs_first_lba = 119807744
+hfs_blocks = 786432
+hfs_grown_blocks = 4194304
 
 [[userdata.windows]]
 name = "OS"
@@ -26,7 +29,7 @@ name = "Data"
 writable = true
 """
 
-DOC_OK = "LBA 115613440 through 124002047 with backup LBA 124002303 data_bytes 8589934592\n"
+DOC_OK = "LBA 115613440 through 124002047 with backup LBA 124002303 data_bytes 12884901888\n"
 
 LOOP_OK = '''"""A loop.
 It never writes userdata.
@@ -75,6 +78,9 @@ class PartitionSafetyTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root, True)
         (root / 'scripts').mkdir()
         (root / 'docs').mkdir()
+        header = Path('package/storage/Nx769jHfsWindow.h')
+        (root / header).parent.mkdir(parents=True)
+        shutil.copyfile(REPO / header, root / header)
         (root / 'board.toml').write_text(board, encoding='utf-8')
         (root / 'docs' / 'IOS-ROOT-STORAGE.md').write_text(doc, encoding='utf-8')
         (root / 'scripts' / 'nx769j-9008-loop.py').write_text(loop, encoding='utf-8')
@@ -101,6 +107,28 @@ class PartitionSafetyTests(unittest.TestCase):
         done = run(checker, root)
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn('expected the 32 GiB unixnu partition', done.stdout)
+
+    def test_rejects_data_layout_drift(self):
+        for old, new in [('119807744', '119807743'), ('786432', '786433'),
+                         ('4194304', '4194305'), ('4194304', '786432'),
+                         ('12884901888', '8589934592')]:
+            with self.subTest(field=old):
+                root, checker = self.build(BOARD_OK.replace(old, new), DOC_OK.replace(old, new),
+                                           LOOP_OK, READ_ONLY)
+                done = run(checker, root)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertRegex(done.stdout, 'HFSX window|OwnerData')
+
+    def test_physical_header_and_exclusive_end(self):
+        root, checker = self.build(BOARD_OK, DOC_OK, LOOP_OK, READ_ONLY)
+        header = root / 'package/storage/Nx769jHfsWindow.h'
+        header.write_text(header.read_text().replace('4194304ULL', '4194303ULL'))
+        self.assertIn('HFSX window for hfs_grown_blocks', run(checker, root).stdout)
+        shifted = BOARD_OK.replace('115613440', '115613441').replace('124002047', '124002048')
+        root, checker = self.build(shifted, DOC_OK, LOOP_OK, READ_ONLY)
+        result = run(checker, root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('upper 16 GiB', result.stdout)
 
     def test_rejects_lost_promise(self):
         extra = "x = 1\n"

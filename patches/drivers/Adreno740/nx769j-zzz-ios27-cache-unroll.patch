@@ -1,0 +1,40 @@
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -152,16 +152,30 @@
+                 }
+                 if(!alias || (alias&4095) || alias>UINTPTR_MAX-chunk) {status=kIOReturnUnsupported;break;}
+                 const uintptr_t stop=alias+chunk;
+-                // Keep the operation choice outside the cache-line loop.
++                // Page-aligned chunks contain a whole number of 512-byte groups.
++                // Keep even short aperture runs inside the original CPU pin and DSB pair.
++                auto walk = [=](auto visitLine) __attribute__((always_inline)) {
++                    if(line==64) {
++                        for(uintptr_t base=alias;base<stop;base+=512) {
++                            visitLine(base);
++                            visitLine(base+64);
++                            visitLine(base+128);
++                            visitLine(base+192);
++                            visitLine(base+256);
++                            visitLine(base+320);
++                            visitLine(base+384);
++                            visitLine(base+448);
++                        }
++                    } else {
++                        for(uintptr_t address=alias;address<stop;address+=line)visitLine(address);
++                    }
++                };
+                 if(op==NativeAdrenoClean) {
+-                    for(uintptr_t address=alias;address<stop;address+=line)
+-                        __asm__ volatile("dc cvac, %0"::"r"(address):"memory");
++                    walk([](uintptr_t address){__asm__ volatile("dc cvac, %0"::"r"(address):"memory");});
+                 } else if(op==NativeAdrenoCleanInvalidate) {
+-                    for(uintptr_t address=alias;address<stop;address+=line)
+-                        __asm__ volatile("dc civac, %0"::"r"(address):"memory");
++                    walk([](uintptr_t address){__asm__ volatile("dc civac, %0"::"r"(address):"memory");});
+                 } else {
+-                    for(uintptr_t address=alias;address<stop;address+=line)
+-                        __asm__ volatile("dc ivac, %0"::"r"(address):"memory");
++                    walk([](uintptr_t address){__asm__ volatile("dc ivac, %0"::"r"(address):"memory");});
+                 }
+             }
+             cursor+=chunk;

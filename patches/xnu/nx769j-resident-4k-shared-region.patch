@@ -1,0 +1,24 @@
+Keep the resident NX769J user ABI at 4 KiB even though the public Apple
+headers define APPLE_ARM64_ARCH_FAMILY for this non-Apple build. Without this
+override the dyld shared-region submap and commpage advertise 16 KiB while
+mach_loader maps 4 KiB user objects; launchd then falls back to private dyld
+maps and every service triggers a shared-region unnest.
+
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -803,1 +803,1 @@
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -157,1 +157,1 @@
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -790,1 +790,1 @@
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+@@ -3590,1 +3590,1 @@
+-#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)

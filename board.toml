@@ -48,15 +48,21 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
+  "build-nx769j-resident-cpu.py",
   "build-libpthread-kernel.py",
+  "build-nx769j-driver-framework.py",
   "build-nx769j-cdc.py",
   "build-nx769j-fileset-reference.py",
   "build-nx769j-keys.py",
   "component:AppleKeyStoreState",
+  "build-nx769j-keystore.py",
   # Authenticated PMIC GLINK owner for the 24A446 Data payload.
   "build-nx769j-battery.py",
   "build-gop-legacy-display-27.py",
+  "build-nx769j-native-display.py",
+  "build-nx769j-display.py",
   "build-nx769j-sheng-ufs.py",
+  "build-nx769j-verified-root.py",
   "build-nx769j-gpu.py",
 ]
 
@@ -145,6 +151,7 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
+  "build-nx769j-resident-cpu.py",
   "build-nx769j-software-aes.py",
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
@@ -189,9 +196,14 @@ RamBlock = "build-nx769j-ram-block.py"
 first_lba = 115613440
 last_lba = 124002047
 lba_bytes = 4096
-# Reserve the last 12 GiB outside the signed OS and SystemOS windows.
-# nx-data=1 grants only the existing 4 GiB OwnerData at offset 20 GiB.
-# Keep the remaining 8 GiB untouched, including any legacy overlay.
+# Both HFSX layouts begin after the signed root and its 4 MiB guard.
+# hfs_blocks identifies the 3 GiB seed and pre-migration recovery inputs.
+# The persistent-16g transport exclusively owns the entire upper half.
+hfs_first_lba = 119807744
+hfs_blocks = 786432
+hfs_grown_blocks = 4194304
+# Historical APFS image builder geometry only. Do not publish OwnerData
+# or create a new Data image over the mounted physical HFSX generation.
 data_bytes = 12884901888
 windows = [
   { name = "OS", component = "OS" },
@@ -313,12 +325,12 @@ panic_screen = false
 tools = false
 timeout = 8
 kernel_args = [
-  "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+  "-v", "serial=3", "kt_fixed_zones=120", "use_contiguous_hint=0",
   # Use the measured high span. Keep the CPU1 observer and all EFI allocations out of low RAM adoption.
   "window-auto=0", "outside-bs=0", "outside-splash-tail=0", "payload-disk-outside=0",
   # Reserve 2 GiB for the compressor on this 4 KiB kernel. Leave VA for the KMEM ranges.
   "vm_compression_limit=524288",
-  "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1", "nx769j-cdc=1",
+  "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "nx769j-cdc=1",
   "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
   "nx769j-ufs-ro=1", "nx769j-root=1", "native-ufs-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
   "nx769j-fb=1", "nx769j-epss=1", "nx769j-adsp-stage=1", "nx769j-power-ro=1",
@@ -327,10 +339,10 @@ kernel_args = [
   "nx769j-smp2p=1", "nx769j-aop-link=1", "nx769j-batt=2",
   # The 16 GiB desktop keeps both authenticated hash tables in wired memory.
   "native-vroot-cache=0", "nx769j-kick=1", "nx769j-wallpaper=1", "nx-data=1", "nx-sa=1",
-  "nx769j-gpu=11", "sheng-gpu-addon=1",
+  "nx769j-gpu=11", "sheng-gpu-addon=1", "nx769j-gpu-heartbeat=0",
   "validation_disables=0x10040", "owner-staged-apps=1", "owner-dataprotect=1", "offline-key-events=1", "sheng-aks=1", "offline-mobile-graphics-load=1",
   "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
-  "offline-legacy-cpu-present=1", "vsync=120",
+  "offline-legacy-cpu-present=1", "dpu-scanout=0", "vsync=120",
 ]
 
 [payload.runtime]

@@ -90,8 +90,10 @@ class EdlHandshake:
     """Exchange a fresh challenge on a single, already identified CDC handle."""
     ready = re.compile(rb'(?:^|\n)NX769J EDL READY ([0-9a-f]{16})\r\n')
 
-    def __init__(self, link):
+    def __init__(self, link, *, orderly=False):
         self.link = link
+        self.orderly = orderly
+        self.token = None
         self.buffer = b''
         self.next_query = None
         self.go_attempt = self.sent = None
@@ -109,7 +111,9 @@ class EdlHandshake:
             offer = self.ready.search(self.buffer)
             if offer:
                 self.go_attempt = now
-                self._write(b'NX769J EDL GO ' + offer[1] + b'\n')
+                self.token = offer[1]
+                verb = b'ORDERLY' if self.orderly else b'GO'
+                self._write(b'NX769J EDL ' + verb + b' ' + self.token + b'\n')
                 self.sent = now
                 return True
         if self.next_query is None or now >= self.next_query:

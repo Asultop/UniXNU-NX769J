@@ -1,0 +1,237 @@
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -192,10 +192,33 @@
+     for(uint32_t i=0;i<count;++i)words[at+1+i]=payload[i];
+     return at+1+count;
+ }
++// The A750 exposes CP0 at dwords 0x300 and 0x301. Read the global
++// selector and enable without changing either. An uncertain read disables
++// this observation and leaves the normal framed submission intact.
++static bool nxClockSelected(const NativeAdrenoRingIo &io,nx769j_clock::Probe &p)
++{
++    p.select=p.control=UINT32_MAX;
++    if(io.read32(io.cookie,nx769j_clock::Control,&p.control) || p.control!=1)return false;
++    return !io.read32(io.cookie,nx769j_clock::Selector,&p.select) && !p.select;
++}
++static uint64_t nxClockWord(const volatile uint32_t *page,unsigned offset)
++{
++    return uint64_t(page[offset/4])|(uint64_t(page[offset/4+1])<<32);
++}
++static_assert(nx769j_clock::Offset>=RingStampOffset+64*16);
++static_assert(RingStampWords==4);
+ /* CP_REG_TO_MEM of the always-on counter into the timeline slot of this fence (second: the end half). */
+-static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end)
++static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end,bool cycles)
+ {
+     const uint64_t to=fence_iova+RingStampOffset+(uint64_t)(seqno&63)*16+(end?8:0);
++    if(cycles) {
++        // Same BR thread and order as Linux a7xx_submit. The counter read
++        // immediately precedes each existing XO packet on this exact fence.
++        const uint64_t addr=to+(nx769j_clock::Offset-RingStampOffset);
++        const uint32_t cp[3]={nx769j_clock::Counter|(2u<<18)|(1u<<30),(uint32_t)addr,(uint32_t)(addr>>32)};
++        at=packet(words,at,RingRegToMem,cp,3);
++        if(!at)return 0;
++    }
+     const uint32_t payload[3]={RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
+     return packet(words,at,RingRegToMem,payload,3);
+ }
+@@ -203,13 +226,13 @@
+  * requestContextReset() also carries the context entry a6xx_set_pagetable() emits when a new context first submits.
+  * Every prologue ends its BR-only part with the GPU cache flush and invalidate described at RingCacheFlush7. */
+ /* `number` is the fence this submission ends with: the start stamp goes to that fence's slot, which is not seqno_+1 once the two rings share one numbering. */
+-IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number)
++IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number,bool cycles)
+ {
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+-    uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+RingStampWords+RingPseudoWords]={0};
++    uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+2*RingStampWords+RingPseudoWords]={0};
+     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,marker=0x101;
+     if(table && !reset)return poison();
+-    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);
++    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(cycles?RingStampWords:0)+(preempt_?RingPseudoWords:0);
+     /* Disable IFPC BEFORE context reset / SMMU table switch / WFI (matching Linux a7xx_submit)
+      * so GMU cannot collapse GX mid-prologue and desynchronize CP/SMMU state. */
+     size_t n=packet(words,0,RingThreadControl,&both,1);
+@@ -244,7 +267,7 @@
+     if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
+     if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
+     if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
+-    if(n && stamps_)n=stamp(words,n,fence_iova_,number,false);
++    if(n && stamps_)n=stamp(words,n,fence_iova_,number,false,cycles);
+     if(n && preempt_) {
+         const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
+             RingPseudoNonPrivSave,0,0,RingPseudoCounter,0,0};
+@@ -279,11 +302,11 @@
+ {
+     return emitFramedFence(at,seqno,end,preempt_);
+ }
+-IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield)
++IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield,bool cycles)
+ {
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+-    uint32_t words[RingFramedFenceWords+RingStampWords+RingYieldWords]={0};
+-    const uint32_t total=RingFramedFenceWords+(stamps_?RingStampWords:0)+(yield?RingYieldWords:0);
++    uint32_t words[RingFramedFenceWords+2*RingStampWords+RingYieldWords]={0};
++    const uint32_t total=RingFramedFenceWords+(stamps_?RingStampWords:0)+(cycles?RingStampWords:0)+(yield?RingYieldWords:0);
+     if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success)return poison();
+     words[1]=seqno;
+     /* The timestamp goes to +4 (msm_rbmemptrs.fence), where wait() reads it; +0 is the CP's RPTR shadow. */
+@@ -294,7 +317,7 @@
+     const uint32_t bvWait[4]={0,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
+     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
+     size_t n=packet(words,2,RingThreadControl,&br,1);
+-    if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true);
++    if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true,cycles);
+     if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
+     if(n)n=packet(words,n,RingFenceOpcode,&color,1);
+     if(n)n=packet(words,n,RingThreadControl,&bvThread,1);
+@@ -672,7 +695,27 @@
+     if(!number || (int32_t)(number-seqno_)<=0)return kIOReturnBadArgument;
+     return submitWords(words,word_count,number,true,current_,issued);
+ }
+-IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *fence)
++IOReturn NativeAdrenoRing::submitClock(const uint32_t *words,size_t count,uint32_t *fence,nx769j_clock::Probe &probe)
++{
++    probe.fence=0;
++    if(!fence)return kIOReturnBadArgument;
++    return submitWords(words,count,seqno_+1,true,current_,fence,&probe);
++}
++uint64_t NativeAdrenoRing::clockDelta(nx769j_clock::Probe &p,uint32_t fence,uint64_t first,uint64_t last)
++{
++    // The caller just acquired the whole fence page through timeline().
++    // Reject reused slots, non-advancing words, and short or anomalous jobs.
++    if(!p.fence || p.fence!=fence || seqno_!=fence || !attached_ || poisoned_ ||
++       !stamps_ || preempt_ || secondary_ || !current_ || fence_bytes_ < nx769j_clock::Offset+nx769j_clock::Bytes ||
++       !first || last<=first || first==p.oldXoStart || last==p.oldXoEnd ||
++       last-first<9600 || last-first>960000 || !nxClockSelected(io_,p))return 0;
++    const unsigned slot=nx769j_clock::Offset+(fence&63)*16;
++    const uint64_t a=nxClockWord(fence_,slot),b=nxClockWord(fence_,slot+8);
++    if(!a || b<=a || a==p.oldStart || b==p.oldEnd || b-a>64*(last-first))return 0;
++    return b-a;
++}
++IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *fence,
++                                       nx769j_clock::Probe *probe)
+ {
+     if(!fence)return kIOReturnBadArgument;*fence=0;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+@@ -687,9 +730,25 @@
+     if(status)return status;
+     const uint32_t used=(next_-rptr)&mask;
+     if(word_count+extra+8>size_words-used)return kIOReturnNoResources;
++    // Keep the original two XO packets, ring guard and all context reset,
++    // TTBR, preemption and recovery paths. No extra words on a tight ring.
++    bool cycles=false;
++    if(probe && probe->epoch && number && framed && give_wptr && stamps_ &&
++       !reset && !table_pending_ && !preempt_ && !secondary_ && current_ &&
++       fence_bytes_>=nx769j_clock::Offset+nx769j_clock::Bytes &&
++       word_count+extra+8+2*RingStampWords<=size_words-used &&
++       nxClockSelected(io_,*probe) && !cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {
++        const unsigned slot=(number&63)*16;
++        probe->oldStart=nxClockWord(fence_,nx769j_clock::Offset+slot);
++        probe->oldEnd=nxClockWord(fence_,nx769j_clock::Offset+slot+8);
++        probe->oldXoStart=nxClockWord(fence_,RingStampOffset+slot);
++        probe->oldXoEnd=nxClockWord(fence_,RingStampOffset+slot+8);
++        probe->fence=number;
++        cycles=true;
++    }
+     uint32_t at=next_;
+     if(framed) {
+-        status=emitPrologue(at,reset,table,&at,number);
++        status=emitPrologue(at,reset,table,&at,number,cycles);
+         if(status)return status;
+     }
+     for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
+@@ -697,7 +756,7 @@
+     uint32_t end=0;
+     /* Every framed submission of a ring with a preemption record ends with the yield: the second ring's too, or the CP never
+      * leaves it (the switch back stays pending with STOP set). */
+-    status=framed?emitFramedFence(at,number,&end,preempt_):emitFence(at,number,&end);
++    status=framed?emitFramedFence(at,number,&end,preempt_,cycles):emitFence(at,number,&end);
+     if(status)return status;
+     /* Whole-ring publication is deliberate: a submission may wrap, and one
+      * clean of the owned pool is cheaper than a split range proof. */
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -4,6 +4,7 @@
+ #include <IOKit/IOTypes.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include "Nx769jGpuClock.h"
+ 
+ /* A7XX command processor ring and timestamp fence, not a scheduler.
+  * Register indices are dword offsets; the platform adds the MMIO base and
+@@ -79,12 +80,13 @@
+     IOReturn poison();
+     IOReturn writeWptr(uint32_t value);
+     IOReturn readRptr(uint32_t *);
+-    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number);
++    IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number,bool cycles);
+     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
+     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
+-    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield);
++    IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end,bool yield,bool cycles=false);
+     /* The one submission path: `number` is the fence this submission issues (the ring's next, or the caller's). */
+-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *issued);
++    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t number,bool framed,bool give_wptr,uint32_t *issued,
++                         nx769j_clock::Probe *probe=nullptr);
+     IOReturn program();
+ public:
+     NativeAdrenoRing()=default;
+@@ -158,6 +160,8 @@
+     void requestContextReset() {reset_pending_=true;}
+     /* Turns the timeline stamps on or off for the framed submissions after this call; off by default. */
+     void setTimeline(bool on) {stamps_=on;}
++    IOReturn submitClock(const uint32_t *words,size_t count,uint32_t *fence,nx769j_clock::Probe &probe);
++    uint64_t clockDelta(nx769j_clock::Probe &probe,uint32_t fence,uint64_t first,uint64_t last);
+     /* The always-on counter ticks the CP read before and after the user buffers of a fence's submission (a status word: 1 attached, 2 stamps on, 4 page big enough, 8 page acquired, 16 slot read). Invalidates the fence page first. */
+     uint32_t timeline(uint32_t fence,uint64_t *start,uint64_t *end);
+     /* The client whose submission comes next. A change of client is a context switch: as a6xx_set_pagetable() does whenever the
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -980,6 +980,15 @@
+         NativeAdrenoRing *r=ringOfFence(job.fence);
+         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
+         const bool executed=!job.nx_dropped && !job.replays && job.owner>0;
++#if defined(NX769J_GPU_CP_RATE)
++        if(job.nx_clock.epoch) {
++            const uint64_t cycles=executed && job.nx_presenter && !job.nx_output &&
++                job.owner==nx769j_presenter_pid() && !nx769j_producer_closed() &&
++                job.manifest.complete && r && stamped==31 ?
++                r->clockDelta(job.nx_clock,job.fence,start,end) : 0;
++            nx769j_clock::meter.record(job.nx_clock,cycles ? end-start : 0,cycles);
++        }
++#endif
+         if(native_adreno_diag && job.owner>0) {
+             using nx769j_gpu::GpuJobOwners;
+             nx769j_gpu::gJobOwners.note(job.nx_owner,
+@@ -1320,7 +1329,17 @@
+         return kIOReturnNotPermitted;
+     }
+     const uint32_t number=(value=base)+1;
+-    status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
++#if defined(NX769J_GPU_CP_RATE)
++    // Only an active compositor producer on the original idle ring may
++    // attach a paired read. Never modify a conversion or a replay.
++    job->nx_clock={};
++    if(presenter && !preemption() && ring_count_==1 && number &&
++       !scoped_imports && manifest && !manifest->nx_slot_pa && pending_manifest_.complete &&
++       nx769j_clock::meter.wanted() && !outstanding() && nx769j_clock::meter.reserve(job->nx_clock))
++        status=target->submitClock(words,word_count,&value,job->nx_clock);
++    else
++#endif
++        status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
+     if(status) {
+         if(!value)fence_issued_=base;
+         /* A poisoned ring may already have consumed the WPTR write, so the
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -141,6 +141,9 @@
+         bool writes_complete=false;   /* OPT-E1: true iff all GPU writes captured in writes[] */
+         uint8_t nx_owner=0;
+         bool nx_presenter=false, nx_dropped=false, nx_output=false;
++#if defined(NX769J_GPU_CP_RATE)
++        nx769j_clock::Probe nx_clock{};
++#endif
+         uint64_t nx_issue_us=0;
+         void reset() { memset(this,0,sizeof(*this)); priority=-1; }
+     };

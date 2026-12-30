@@ -11,10 +11,11 @@ from statistics import median
 import sys
 import time
 
+from nx769j_cdc_boot import ObserverText
 from nx769j_console_port import console_build, paired_ports
-from nx769j_display_rate import OBSERVER, PERF, TIMING, ACCESS, PRODUCER
+from nx769j_display_rate import PERF, TIMING, ACCESS, PRODUCER
 from nx769j_display_rate import panel_passes, pass_delta, pixel_proofs
-from nx769j_ui_fps import analyze
+from nx769j_ui_fps import analyze, timeline_console
 
 PRESETS = {"desktop": ("left", "right"), "applib": ("up", "down"),
            "cc": ("cc", "close"), "nc": ("nc", "close")}
@@ -104,6 +105,8 @@ class Capture:
         self.seq = secrets.randbelow(999990000) + 1
         self.commands = []
         self.prelude = 0
+        self.observer = ObserverText()
+        self.stop_tail = b""
 
     def send(self, key, preset):
         msg = f"NX769J SWIPE {key} {preset}\n".encode("ascii")
@@ -117,12 +120,19 @@ class Capture:
         start = max(self.prelude, len(self.data) - 192)
         self.data.extend(chunk)
         self.out.write(chunk)
-        for failure in STOP.finditer(self.data, start):
-            # Opening the port can report a ring overrun from an earlier
-            # attachment. Never ignore a loss after the first command.
-            if self.prelude < 0 and failure[0] == b"NX769J EARLY dropped":
-                continue
-            raise RuntimeError("test stopped at " + failure[0].decode())
+        # Reset and loss records belong to the raw stream. A console fault
+        # can itself be split by a complete observer record.
+        console = self.observer.console(chunk)
+        joined = self.stop_tail + console
+        for data, offset, previous in ((self.data, start, 0), (joined, 0, len(self.stop_tail))):
+            for failure in STOP.finditer(data, offset):
+                if failure.end() <= previous:
+                    continue
+                if self.prelude < 0 and failure[0] == b"NX769J EARLY dropped":
+                    continue
+                raise RuntimeError("test stopped at " + failure[0].decode())
+        self.stop_tail = joined[-192:]
+        return console
 
     def drain(self, seconds):
         end = time.monotonic() + seconds
@@ -132,13 +142,12 @@ class Capture:
     def command(self, name):
         self.seq += 1
         key = self.seq
-        offset = len(self.data)
+        tail = b""
         deadline = time.monotonic() + 4
         self.send(key, name)
         try:
             while time.monotonic() < deadline:
-                self.read()
-                tail = OBSERVER.sub(b"", bytes(self.data[max(offset, len(self.data)-8192):]))
+                tail += self.read()
                 for m in ACK.finditer(tail):
                     if int(m[1]) != key:
                         continue
@@ -147,6 +156,7 @@ class Capture:
                         raise RuntimeError(f"{name} stopped with {event}")
                     self.commands.append(dict(id=key, name=name, us=int(m[3]), samples=int(m[4])))
                     return self.commands[-1]
+                tail = tail[-192:]
             raise TimeoutError(f"missing {name} acknowledgement")
         except BaseException:
             if name != "ping":
@@ -173,7 +183,7 @@ class Capture:
         for i, preset in enumerate(measured):
             ids.append(self.command(preset)["id"])
             self.drain(2 if i == len(measured)-1 else .8 if scene in ("cc", "nc") else gap_ms/1000)
-        data = OBSERVER.sub(b"", bytes(self.data[begin:]))
+        data = timeline_console(bytes(self.data[begin:]))
         report = analyze(data, hz, since_us=start)
         recoveries = sorted({(int(fence), int(step)) for fence, step in
                              re.findall(rb"NX769J GPU recovery fence=(\d+) failed_step=(\d+)", data)})
@@ -275,7 +285,7 @@ def summarize_pairs(paths):
             if not last <= start < end <= len(raw):
                 raise ValueError("overlapping or invalid capture extent")
             last = end
-            data = OBSERVER.sub(b"", raw[start:end])
+            data = timeline_console(raw[start:end])
             checked = analyze(data, record["hz"], since_us=run["start_us"])
             rows = checked["gestures"]
             durations = [round((g["end_us"]-g["start_us"])/1000,3) for g in rows]

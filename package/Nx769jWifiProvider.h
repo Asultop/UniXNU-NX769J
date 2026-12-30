@@ -6,6 +6,8 @@
 #include "../firmware/charger/owner/NxRailReport.h"
 #include "Nx769jWcnPower.h"
 
+namespace nx_wifi::platform { struct Providers; }
+
 namespace nx_wifi::provider {
 enum class Source : unsigned { None, Report, ReadOnly };
 
@@ -17,7 +19,8 @@ struct Baseline {
 inline bool denied(const volatile NX_RAIL_REPORT *report) {
     if (!report || report->Tag != NX_RAIL_TAG || !report->Epoch ||
         report->Result != NX_RAIL_PROVIDER_DENIED ||
-        report->Status != NX_RAIL_EFI_ACCESS_DENIED || report->Count)
+        report->Status != NX_RAIL_EFI_ACCESS_DENIED ||
+        report->Count > NX_RAIL_PROVIDER_COUNT)
         return false;
     for (unsigned i = 0; i < NX_RAIL_WORDS; ++i) {
         const volatile NX_RAIL_SAMPLE &s = report->Samples[i];
@@ -30,9 +33,7 @@ inline bool denied(const volatile NX_RAIL_REPORT *report) {
 
 inline bool fromValues(const uint32_t *addresses, const uint32_t *values,
                        Source source, Baseline &out, const char **why) {
-    static constexpr unsigned low[] = {1800, 1200, 1776, 1224, 904, 1856, 500, 300};
-    static constexpr unsigned high[] = {1800, 1200, 1860, 1348, 1064, 2000, 1036, 1004};
-    if (!addresses || !values || source == Source::None) {
+    if (!addresses || !values || (source != Source::Report && source != Source::ReadOnly)) {
         if (why) *why = "wcn-baseline-argument";
         return false;
     }
@@ -41,7 +42,7 @@ inline bool fromValues(const uint32_t *addresses, const uint32_t *values,
     for (unsigned i = 0; i < 8; ++i) {
         const uint32_t address = addresses[2 * i];
         const uint32_t millivolts = values[2 * i], enabled = values[2 * i + 1];
-        if ((address & 0xffff000fU) != 0x40000U ||
+        if (!nx_radio::wcnVoltageAddress(address) ||
             addresses[2 * i + 1] != address + 4 || enabled > 1) {
             if (why) *why = "wcn-baseline-format";
             return false;
@@ -53,12 +54,11 @@ inline bool fromValues(const uint32_t *addresses, const uint32_t *values,
                 return false;
             }
         }
-        if (millivolts < low[i] || millivolts > high[i]) {
+        if (!nx_radio::wcnVoltageValid(i, millivolts)) {
             if (why) *why = "wcn-baseline-voltage";
             return false;
         }
-        if ((i == 0 || i == 1 || i == 3) &&
-            (!enabled || millivolts * 1000U != nx_radio::supplies[i].microvolts)) {
+        if (!nx_radio::wcnStateValid(i, millivolts, enabled)) {
             if (why) *why = "wcn-baseline-shared";
             return false;
         }
@@ -70,7 +70,7 @@ inline bool fromValues(const uint32_t *addresses, const uint32_t *values,
 
 inline bool fromReport(const volatile NX_RAIL_REPORT *report, const uint32_t *addresses,
                        Baseline &out, const char **why) {
-    if (!NxRailValid(report)) {
+    if (!addresses || !NxRailValid(report)) {
         if (why) *why = "wcn-baseline-report-invalid";
         return false;
     }
@@ -81,7 +81,9 @@ inline bool fromReport(const volatile NX_RAIL_REPORT *report, const uint32_t *ad
         if (high.Address != addresses[2 * i] || enable.Address != addresses[2 * i + 1] ||
             high.State != NxRailObserved || enable.State != NxRailObserved ||
             !high.ActivePresent || !enable.ActivePresent || high.InFlight || enable.InFlight ||
-            high.Dirty || enable.Dirty) {
+            high.Dirty || enable.Dirty ||
+            (high.CachedPresent && high.Cached != high.Active) ||
+            (enable.CachedPresent && enable.Cached != enable.Active)) {
             if (why) *why = "wcn-baseline-report-unstable";
             return false;
         }
@@ -91,9 +93,14 @@ inline bool fromReport(const volatile NX_RAIL_REPORT *report, const uint32_t *ad
     return fromValues(addresses, values, Source::Report, out, why);
 }
 
-// Kernel glue. It maps the command database, uses the verified report or a
-// two-pass DRV2 read command fallback, validates the complete baseline and
-// installs the polling/cold-CRM platform owner before the worker thread exists.
+// The independent AP owner calls this once before nx769j_wifi_late. The
+// epoch and prior requests must come from that same boot's active owner.
+// Its callback contexts remain live through the last release. This board
+// adapter only supports polling and a cold CRM reservation.
+bool bindOwner(uint64_t epoch, const platform::Providers &);
+
+// The worker checks the loader observation against that handoff. A report
+// or a pair of DRV2 reads alone cannot authorize PCIe or WCN.
 bool install(const volatile NX_RAIL_REPORT *, const char **why);
 const char *status();
 } // namespace nx_wifi::provider

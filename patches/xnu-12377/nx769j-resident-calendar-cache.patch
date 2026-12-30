@@ -1,0 +1,28 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10065,6 +10065,10 @@
+ #include "Nx769jLsArchive.inc"
+ #endif
+ 
++#if defined(NX769J_CALENDAR_CACHE) && NX769J_CALENDAR_CACHE == 1
++#include "Nx769jCalendarCache.inc"
++#endif
++
+ static void
+ nx769j_d94_runtime(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount)
+ {
+@@ -10114,6 +10118,14 @@
+ 		printf("NX769J LS archive ready=%d apps=%d status=%d\n", ready, error, status);
+ #endif
+ 	}
++#if defined(NX769J_CALENDAR_CACHE) && NX769J_CALENDAR_CACHE == 1
++	if (nx769j_desktop_arg("nx769j-calendar", 1)) {
++		unsigned moved = 0;
++		int status = !ready ? ENXIO : error;
++		if (!status) status = nx_cal_refresh(p, scratch, data_mount, &moved);
++		printf("NX769J CHRONO expired shadow moved=%u status=%d\n", moved, status);
++	}
++#endif
+ }
+ #endif /* NX769J_D94_RUNTIME */
+ 

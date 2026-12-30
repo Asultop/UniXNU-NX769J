@@ -16,6 +16,8 @@ import zlib
 HERE = Path(__file__).resolve().parent
 FIXTURE = 'b29e5892488cc0924bcdcd8a7e65d6e29f9d850edc4fa3303c66b02b2c3f998e'
 KERNEL = '/EFI/UniXNU/Payloads/kernel.macho'
+# R86 through R91 retain the signed native bundle and the extra Namer plist.
+NATIVE_ADDON = '4b735670a6acda92bcd454cf67281e56a6b2fc5180a5af39f671aa65bb7833e9'
 
 
 def require(ok, message):
@@ -58,7 +60,20 @@ def prepare(image, fat, fixture, report, diagnostic):
             pin = hashlib.sha256(kernel).digest()
             require(pin.hex() == report['payload_kernel_sha256'] and pin in drivers['DarwinBoot'],
                     'Wrong expanded kernel or loader digest')
-            posters = wifi.verify_addon(vol.readbytes(KERNEL + '.gpuaddon'))
+            addon = vol.readbytes(KERNEL + '.gpuaddon')
+            if hashlib.sha256(addon).hexdigest() == NATIVE_ADDON:
+                native = runpy.run_path(str(HERE / 'build-nx769j-native-image.py'))
+                files = native['entries'](addon)
+                require(len(files) == 17 and 'nx769j-namer-24A446/Info.plist' in files,
+                        'Wrong native addon layout')
+                for name, size in wifi.SIZES.items():
+                    mode, blob = files[wifi.PREFIX + name]
+                    require(mode == 0o644 and len(blob) == size and
+                            hashlib.sha256(blob).hexdigest() == wifi.PINS[name], 'Wrong ' + name)
+                clients = files['addons/NativeAdrenoMetal.clients'][1].splitlines()
+                posters = all(name in clients for name in wifi.POSTERS)
+            else:
+                posters = wifi.verify_addon(addon)
             require(bool(builder['mpss_record_tag'](kernel, drivers['DarwinBoot'])) == mpss,
                     'Mismatched MPSS record loader')
             require((b'NX9RAIL1' in kernel) ==
@@ -71,7 +86,7 @@ def prepare(image, fat, fixture, report, diagnostic):
                     'unpaired RAM media loader')
         if vol.exists(adsp_ram.PROVIDERS):
             require(vol.exists(adsp_ram.DEST), 'provider archive without ADSP firmware')
-            adsp_ram.verify_providers(vol.readbytes(adsp_ram.PROVIDERS), drivers)
+            adsp_ram.verify_providers(vol.readbytes(adsp_ram.PROVIDERS), drivers, fd)
         config = vol.readbytes(menu)
         spec = tomllib.loads(config.decode())
         default = 'edl' if diagnostic else 'xnu'

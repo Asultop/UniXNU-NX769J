@@ -8,24 +8,30 @@
          uint32_t level=0;
 --- a/NativeAdrenoSubmit.cpp
 +++ b/NativeAdrenoSubmit.cpp
-@@ -4,4 +4,6 @@
+@@ -4,4 +4,9 @@
  #include "NativeAdrenoSubmit.h"
  #include "AdrenoPM4.h"
 +#include "Nx769jProducerStats.h"
 +extern "C" int32_t nx769j_presenter_pid(void);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++extern "C" void nx769j_producer_record(uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);
++#endif
  #include "GpuJobOwners.h"
  #include <IOKit/IOLib.h>
-@@ -356,4 +358,5 @@
+@@ -356,4 +361,5 @@
  {
      IOReturn status=kIOReturnSuccess;
 +    const uint64_t nx_seen=clock_now_?clock_now_(clock_cookie_):0;
      NativeAdrenoVm *vm=job.vm?job.vm:vm_;
      // Acquire completion writes before dropping the final mapping holds.
-@@ -376,4 +379,16 @@
+@@ -376,4 +382,19 @@
          if(executed && !job.nx_suppressed && !job.replays && job.owner>0 && r && stamped==31)
              nx769j_cp_record(uint32_t(job.owner),job.fence,r->lastSubmitted(),stamped,start,end);
 +        if(executed && !job.replays && !job.nx_suppressed && r && clock_now_ &&
 +           job.owner>0 && job.owner==nx769j_presenter_pid() && !job.plan.owned) {
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++            nx769j_producer_record(job.fence,r->lastSubmitted(),stamped,start,end);
++#endif
 +            static nx769j_gpu::ProducerStats totals;
 +            const bool narrowed=job.plan.complete && job.plan.render.count;
 +            if(totals.add(narrowed,job.nx_issue_us,job.submit_us,nx_seen,clock_now_(clock_cookie_),
@@ -38,13 +44,13 @@
 +        }
          gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
          if(native_adreno_tl_cap) {
-@@ -483,4 +498,5 @@
+@@ -483,4 +504,5 @@
      }
      uint32_t value=0;
 +    const uint64_t nx_issue=clock && clock->now_us?clock->now_us(clock->cookie):0;
      /* int-070: the first IB word as the kernel's cacheable alias and DRAM see it before any maintenance, then DRAM after the CPU
       * caches over every mapped BO are cleaned and invalidated. The board shows the last submission's record on a stall. */
-@@ -599,4 +615,5 @@
+@@ -599,4 +621,5 @@
      job->loaded=uint8_t(preemption()?preempt_.loaded():0);job->flight=preemption() && preempt_.inFlight()?1:0;
      if(preemption()) {fence_issued_=value;noteFence(value,uint8_t(index));}
 +    job->nx_issue_us=nx_issue;

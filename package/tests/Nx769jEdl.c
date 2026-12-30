@@ -29,6 +29,12 @@ static void run(const struct step *sequence, size_t count, const char *expected)
     remaining = count;
     assert(strcmp(nx_edl_reset(monitor), expected) == 0 && !remaining);
 }
+static void run_clear(const struct step *sequence, size_t count, const char *expected)
+{
+    steps = sequence;
+    remaining = count;
+    assert(strcmp(nx_edl_clear_dload(monitor), expected) == 0 && !remaining);
+}
 #define RUN(s, reason) run(s, sizeof(s) / sizeof(s[0]), reason)
 
 int main(void)
@@ -58,6 +64,35 @@ int main(void)
         {0xc2000501,1,0x01fd9000,0,0,0x10}
     };
     RUN(stock, "STOCK RESET RETURNED");
+    static const struct step clear0[] = {
+        {0xc2000501,1,0x01fd9000,0,0,0},
+        {0x02000109,2,1,0,0,0},
+        {0xc2000501,1,0x01fd9000,0,0,0}
+    };
+    run_clear(clear0, 3, "DLOAD CLEAR");
+    static const struct step clear[] = {
+        {0xc2000501,1,0x01fd9000,0,0,0x10},
+        {0x02000109,2,1,0,0,0},
+        {0xc2000502,2,0x01fd9000,0,0,0},
+        {0xc2000501,1,0x01fd9000,0,0,0}
+    };
+    run_clear(clear, 4, "DLOAD CLEAR");
+    struct step badclear[4];
+    memcpy(badclear, clear, sizeof(clear));
+    badclear[0].status = -1;
+    run_clear(badclear, 1, "DLOAD READ");
+    memcpy(badclear, clear, sizeof(clear));
+    badclear[1].status = -2;
+    run_clear(badclear, 4, "DLOAD SDI");
+    memcpy(badclear, clear, sizeof(clear));
+    badclear[2].status = -2;
+    run_clear(badclear, 3, "DLOAD WRITE");
+    memcpy(badclear, clear, sizeof(clear));
+    badclear[3].value = 1;
+    run_clear(badclear, 4, "DLOAD READBACK");
+    memcpy(badclear, clear, sizeof(clear));
+    badclear[3].status = -3;
+    run_clear(badclear, 4, "DLOAD READBACK");
     struct step failed[sizeof(stock) / sizeof(stock[0])];
     memcpy(failed, stock, sizeof(stock));
     failed[0].status = -1;
@@ -82,6 +117,6 @@ int main(void)
     failed[6].status = 0;
     failed[7].value = 1;
     RUN(failed, "MODE RESTORE READBACK");
-    puts("EDL framing, stock reset sequence and cookie rollback passed");
+    puts("EDL framing, stock reset sequence, dload clear and cookie rollback passed");
     return 0;
 }

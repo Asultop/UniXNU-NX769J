@@ -37,14 +37,44 @@ def padded(data: bytes) -> bytes:
     return data + bytes(-len(data) % 4096)
 
 
-def unpack_boot(image: bytes) -> tuple[bytes, bytes, bytes]:
+def verify_dual_entry(dual_entry: bytes) -> None:
+    """Require a split-carrier entry shim that parses the vendor XNUP prefix.
+
+    An older non-dual-boot entry (such as R93b's 7957-byte entry) leaves
+    nx_boot_info.xnup zeroed and causes ResidentLoader.c to fail in UEFI at
+    stage 02 (EFI_COMPROMISED_DATA) before CPU1 CDC or CPU2 XNU starts.
+    """
+    require(bool(dual_entry) and len(dual_entry) <= 0xf000,
+            "Invalid dual-boot entry size")
+    require(b"linux,initrd-start\0" in dual_entry,
+            "Dual-boot entry misses linux,initrd-start handling")
+    words = struct.unpack_from(f"<{len(dual_entry) // 4}I", dual_entry, 0)
+
+    def has_u32(value: int) -> bool:
+        lo = value & 0xffff
+        hi = (value >> 16) & 0xffff
+        movz = any((w & 0xffe00000) == 0x52800000 and ((w >> 5) & 0xffff) == lo for w in words)
+        movk = any((w & 0xffe00000) == 0x72a00000 and ((w >> 5) & 0xffff) == hi for w in words)
+        return (movz and movk) or struct.pack("<I", value) in dual_entry
+
+    has_xnup_store = any(
+        ((w & 0xffc00000) == 0xf9000000 and ((w >> 10) & 0xfff) == 20) or
+        ((w & 0xffc00000) == 0xa9000000 and ((w >> 15) & 0x7f) == 20)
+        for w in words
+    )
+    require(has_u32(0x50554e58) and has_u32(0x315df825) and has_xnup_store,
+            "Dual-boot entry lacks vendor XNUP prefix support (nx_boot_info.xnup)")
+
+
+def unpack_boot(image: bytes, *, fat_bytes=LARGE_SIZE) -> tuple[bytes, bytes, bytes]:
     require(len(image) == PARTITION_SIZE and image[:8] == b"ANDROID!", "Expected a 96 MiB Android v4 boot image")
     compressed_size = struct.unpack_from("<I", image, 8)[0]
     require(4096 + compressed_size <= len(image), "Compressed bundle exceeds image")
     compressed = image[4096:4096 + compressed_size]
     stream = zlib.decompressobj(31)
     bundle = stream.decompress(compressed)
-    require(stream.eof and stream.unused_data and len(bundle) == FAT_OFFSET + LARGE_SIZE,
+    require(fat_bytes in (64 << 20, LARGE_SIZE) and stream.eof and stream.unused_data and
+            len(bundle) == FAT_OFFSET + fat_bytes,
             "Unexpected packed bundle layout")
     return image[:4096], bundle, stream.unused_data
 
@@ -81,7 +111,7 @@ def build(source: Path, output: Path, avbtool: Path, report_path: Path | None) -
 
 
 def repack(source: Path, output: Path, avbtool: Path, report_path: Path | None, edit,
-           *, firmware=None) -> dict:
+           *, firmware=None, menu_only=False, dual_entry=None) -> dict:
     """Rebuild the Android envelope after a verified edit of the embedded FAT."""
     require(source.is_file() and avbtool.is_file(), "Missing source image or avbtool")
     require(not output.exists(), "Output must be a new file")
@@ -93,8 +123,17 @@ def repack(source: Path, output: Path, avbtool: Path, report_path: Path | None, 
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp_name:
         work = Path(tmp_name)
         patched, details = edit(bundle, work)
-        require(len(patched) == len(bundle) and patched[:FAT_OFFSET] == bundle[:FAT_OFFSET],
+        size = (64 << 20) if menu_only else LARGE_SIZE
+        require(len(patched) == FAT_OFFSET + size and patched[:FAT_OFFSET] == bundle[:FAT_OFFSET],
                 "Entry, firmware or FAT size changed")
+        if menu_only:
+            require(firmware is not None and dual_entry and len(dual_entry)<=0xf000 and
+                    struct.unpack_from('<Q',bundle,16)[0] == len(bundle),
+                    "Expected large normal boot carrier and a matching split driver")
+            verify_dual_entry(dual_entry)
+            patched = patched[:16] + struct.pack('<Q',len(patched)) + patched[24:]
+            patched = patched[:0x2801000] + dual_entry.ljust(0xf000,b'\0') + patched[0x2810000:]
+            details["dual_entry_sha256"] = sha256(dual_entry)
         if firmware is not None:
             start = 0x2820000 + 192
             require(len(firmware) == 3 << 20, "Unexpected NX769J FD size")
@@ -118,7 +157,7 @@ def repack(source: Path, output: Path, avbtool: Path, report_path: Path | None, 
         subprocess.run([sys.executable, str(avbtool), "verify_image", "--image", str(staged)], check=True)
         result = staged.read_bytes()
     require(len(result) == PARTITION_SIZE, "Repacked image size changed")
-    out_header, out_bundle, out_tail = unpack_boot(result)
+    out_header, out_bundle, out_tail = unpack_boot(result, fat_bytes=size)
     require(out_header[:8] == header[:8] and out_header[12:] == header[12:] and out_tail == tail, "Header or transport DTB changed")
     require(out_bundle == patched, "Repacked bundle differs from the verified edit")
     output.write_bytes(result)

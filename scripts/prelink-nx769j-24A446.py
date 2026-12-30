@@ -66,6 +66,37 @@ def fit_wifi(layout):
         layout.occupied = occupied
 
 
+def fit_data(layout):
+    """Move native __DATA back when its page-aligned span meets retained kext data."""
+    page = 0x4000
+    root = layout.roots['__DATA']
+    old_start = root['va']
+    old_end = old_start + root['size']
+    needed = (layout.used('__DATA') + page - 1) & -page
+    blockers = sorted(begin for begin, finish in layout.occupied
+                      if old_start <= begin < old_end and begin < old_start + needed)
+    if not blockers:
+        return
+    first = blockers[0]
+    start = (first - needed) & -page
+    code_end = (layout.end('__KLD') + page - 1) & -page
+    if start < code_end:
+        raise ValueError(
+            f'No room for native __DATA before retained data: need {needed:#x}, '
+            f'code ends {code_end:#x}, first retained data {first:#x}')
+    if start >= old_start:
+        raise ValueError('Native __DATA needs a relocation but no earlier range is available')
+    if any(begin < first and finish > start for begin, finish in layout.occupied):
+        raise ValueError('Native __DATA relocation would overlap another retained segment')
+    delta = old_start - start
+    if root['fileoff'] < delta:
+        raise ValueError('Native __DATA relocation precedes the root __DATA file mapping')
+    root['va'] = start
+    root['size'] = old_end - start
+    root['fileoff'] -= delta
+    root['filesize'] += delta
+
+
 def stage_layout(kit):
     # Keep the upstream emitter and overlap checks. Both its byte copy and
     # Mach-O load command writer already use Layout.span for short mappings.
@@ -101,8 +132,8 @@ def stage_layout(kit):
     data = "        self.reserve('__DATA', self.roots['__DATA']['va'])"
     if source.count(data) != 1:
         raise ValueError('Unexpected XnuPrelink data placement')
-    source = source.replace(data, data + '\n        fit_wifi(self)')
-    path.write_text(source + '\n\n' + inspect.getsource(fit_last_const) + '\n\n' + inspect.getsource(fit_wifi))
+    source = source.replace(data, '        fit_data(self)\n' + data + '\n        fit_wifi(self)')
+    path.write_text(source + '\n\n' + inspect.getsource(fit_data) + '\n\n' + inspect.getsource(fit_last_const) + '\n\n' + inspect.getsource(fit_wifi))
 
 
 def create_seeded_map(local, kernel, fileset, reference, seed, output):

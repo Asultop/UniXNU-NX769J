@@ -28,9 +28,11 @@ def compile_driver(tree, out):
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise SystemExit(f'Run QcaBluetooth/tools/prepare-linux.py to stage {name}')
     out.mkdir(parents=True, exist_ok=True)
+    import runpy
+    gcc, uart14 = runpy.run_path(str(BOARD/'scripts/nx769j_bluetooth_gcc.py'))['stage'](BOARD, out)
     sources = [PACKAGE / 'BluetoothRuntime.cpp', PACKAGE / 'BluetoothFirmware.c',
                PACKAGE / 'Nx769jWcnPower.cpp', PACKAGE / 'QcomRpmh.c',
-               KIT / 'Sm8650GeniUart.c', KIT / 'Sm8650Gcc.c',
+               KIT / 'Sm8650GeniUart.c', gcc,
                QBT / 'src/qbt_core.c', QBT / 'src/qbt_linux.c',
                QBT / 'src/qbt_transport.c', QBT / 'out/linux/btqca.c']
     for src in sources:
@@ -89,6 +91,8 @@ def compile_driver(tree, out):
             '_qcom_cmd_db_find' not in symbols('Nx769jWcnPower', '--undefined-only') or
             '_qcom_cmd_db_find' not in symbols('QcomRpmh', '--defined-only')):
         raise SystemExit('Missing WCN power or command database symbol')
+    uart14['object_sha256'] = hashlib.sha256((out/'Sm8650Gcc.o').read_bytes()).hexdigest()
+    (out/'uart14.json').write_text(json.dumps(uart14, indent=2) + '\n')
     print('WCN power and command database object symbols PASS')
     print('Driver objects only. No hardware regulator provider, kernel link or device test.')
 

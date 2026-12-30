@@ -1,0 +1,81 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -23,6 +23,7 @@
+     uint32_t queries=0;
+     unsigned cleanBits=0;
+     bool batchCleaned=false;
++    uint8_t wirePath=0;
+ #endif
+ };
+ class IOMemoryDescriptor;
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -149,7 +149,12 @@
+ }
+ /* No task: the memory is mapped nowhere until a client view maps it. The cache mode is the memory entry's, so every mapping of it (the
+  * client views) and the pages themselves take it. */
+-static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr)
++#if !NX769J_BO_PHASES || !defined(NX769J_GPU_BO_PREFIX) || NX769J_GPU_BO_PREFIX != 1
++#error "BO prefix requires the 24A446 system BO span walker"
++#endif
++extern "C" IOReturn nx769j_bo_prepare_prefix_path(IOBufferMemoryDescriptor *,uint8_t *);
++extern "C" bool nx769j_is_current_presenter(void);
++static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr,uint8_t *path=nullptr)
+ {
+     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|
+         static_cast<IOOptionBits>(kIOMemoryPageable);
+@@ -179,7 +184,14 @@
+     }
+     IOBufferMemoryDescriptor *descriptor=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,4096);
+     if(made)*made=mach_absolute_time();
+-    if(descriptor && descriptor->prepare()!=kIOReturnSuccess) {descriptor->release();descriptor=nullptr;}
++    if(descriptor) {
++        // The fallback allocation under the device lock has no path output.
++        const bool fresh=made && wired && path && !write_combined && bytes==(size_t(82)<<20) &&
++            nx769j_bo_walk_mode()==1;
++        const bool prefix=fresh && nx769j_is_current_presenter();
++        const IOReturn rc=prefix?nx769j_bo_prepare_prefix_path(descriptor,path):descriptor->prepare();
++        if(rc!=kIOReturnSuccess) {descriptor->release();descriptor=nullptr;}
++    }
+     if(wired)*wired=mach_absolute_time();
+     return descriptor;
+ }
+@@ -191,7 +203,7 @@
+         return kIOReturnBadArgument;
+ #endif
+     uint64_t made=0,wired=0;
+-    IOBufferMemoryDescriptor *descriptor=systemDescriptor(bytes,write_combined,&made,&wired);
++    IOBufferMemoryDescriptor *descriptor=systemDescriptor(bytes,write_combined,&made,&wired,&out->wirePath);
+     if(!descriptor)return kIOReturnNoMemory;
+     if(!made)made=wired=mach_absolute_time();   /* a contiguous run: made and wired in one step */
+     if(descriptor->getLength()!=bytes) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -715,7 +715,8 @@
+ #endif
+             unlockTimed(lockWait);
+             limited=mach_absolute_time();
+-            if(!request.contiguous && request.bytes && !(request.bytes&4095) && request.bytes<=limit)
++            if(!request.contiguous && request.bytes && !(request.bytes&4095) && request.bytes<=limit &&
++               request.align_log2>=12 && request.align_log2<=24)
+                 (void)NativeAdrenoMemory::prepareSystem((size_t)request.bytes,NativeAdrenoUserClient::systemWriteCombined(),&pages);
+             offered=pages.descriptor!=nullptr;made=pages.made;wired=pages.wired;cleaned=pages.cleaned;
+             prepared=mach_absolute_time();
+@@ -725,6 +726,8 @@
+         const bool freeing=method==NativeAdrenoMethodBoFree;
+ #if NX769J_BO_PHASES
+         const uint32_t walkQueries=pages.queries;
++        // Preserve the path before dispatch takes ownership or discard clears it.
++        const uint32_t wirePath=offered?pages.wirePath:0;
+         const bool staged=pages.capacity!=0,exact=pages.count!=0,batch=pages.batchCleaned;
+ #endif
+         lockTimed(lockWait);
+@@ -766,7 +769,7 @@
+ #if NX769J_BO_PHASES
+                 if(sample)nx769j_methods::boTrace(trace,done,walkQueries,
+                     (staged?16u:0u)|(taken && exact && !status?(32u|(batch?128u:0u)):0u)|
+-                    (request.contiguous?64u:0u));
++                    (request.contiguous?64u:0u)|(wirePath<<9));
+ #endif
+                 if(hook)hook(&trace);
+             }

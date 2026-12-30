@@ -1,0 +1,55 @@
+Keep one current-thread assertion pending with an atomic CPU-local update.
+
+--- a/osfmk/kern/thread_act.c
++++ b/osfmk/kern/thread_act.c
+@@ -1626,6 +1626,38 @@
+ 	}
+ }
+ 
++#if defined(NX769J_AST_LOCAL) && NX769J_AST_LOCAL
++#if !defined(__arm64__) || !defined(__ARM_FEATURE_ATOMICS) || !NX769J_RESIDENT_IO || !MACH_ASSERT
++#error "Local debug AST needs the arm64 LSE Resident assertion build"
++#endif
++#include <arm64/proc_reg.h>
++#include <kern/cpu_data.h>
++
++/*
++ * A first shared-lock acquisition can arm the lazy user-return check
++ * with no other thread ASTs pending. Pin the thread while resolving the
++ * CPU word. The single LSE OR cannot lose a bit set by a local interrupt.
++ * Do not publish a saved pointer across a preemption boundary. Keep the
++ * ordinary splsched path for a masked caller or a mixed thread AST.
++ */
++__attribute__((noinline)) static bool
++nx769j_debug_ast_local(thread_t thread)
++{
++	if ((__builtin_arm_rsr64("DAIF") & DAIF_ALL) != DAIF_DEBUGF) {
++		return false;
++	}
++
++	disable_preemption();
++	bool handled = thread == current_thread() && thread->rwlock_count == 1 &&
++	    thread_ast_get(thread) == AST_DEBUG_ASSERT;
++	if (handled) {
++		(void)os_atomic_or(ast_pending(), AST_DEBUG_ASSERT, relaxed);
++	}
++	enable_preemption();
++	return handled;
++}
++#endif
++
+ void
+ act_set_debug_assert(void)
+ {
+@@ -1634,6 +1666,11 @@
+ 		thread_ast_set(thread, AST_DEBUG_ASSERT);
+ 	}
+ 	if (ast_peek(AST_DEBUG_ASSERT) != AST_DEBUG_ASSERT) {
++#if defined(NX769J_AST_LOCAL) && NX769J_AST_LOCAL
++		if (nx769j_debug_ast_local(thread)) {
++			return;
++		}
++#endif
+ 		spl_t s = splsched();
+ 		ast_propagate(thread);
+ 		splx(s);

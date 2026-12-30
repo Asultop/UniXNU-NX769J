@@ -131,3 +131,21 @@ timeout after two seconds retires the connection. An optional timeout
 suppresses that field until a new generation opens. No sample is usable after
 15 seconds. Readings remain in the wire units. The protocol is host tested.
 There is no live GLINK client or published power source in this build.
+
+## Provider load after the XNU handoff
+
+The provider archive stays outside the firmware volume. EDK2's
+`Defer3rdPartyImageLoad()` rejects a source-backed `LoadImage()` when it is
+passed a non-FV file path before EndOfDxe, returning `EFI_ACCESS_DENIED`.
+This matches the latched `PREPARING` mailbox and the absent FULL_ADSP
+endpoint. R90 proved that `FilePath = NULL` avoids the deferral but is still
+rejected by image-required Security2 handlers, leaving the same rail result.
+The loader therefore passes its own FV-backed `LoadedImage.FilePath` after
+auditing the packed archive, every PE hash and each provider dependency. The
+parent remains the UnixNU image handle and the source bytes remain pinned in
+memory.
+
+A successful launch requires the kernel to report `BATT PIL launch valid=1`,
+`started=1`, a bound generation, the channel and first-GET milestones, and a
+fresh charger state. Until then the refused loader path proves neither a
+running ADSP nor a charging battery.

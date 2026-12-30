@@ -171,7 +171,7 @@ Forward the XNU 12377 development console and panic path to the NX769J CDC owner
  	// Return to arm_init()
  	ret
  
-@@ -898,6 +931,31 @@
+@@ -898,6 +931,30 @@
  	/* Return to arm_init() */
  	ret
  
@@ -194,7 +194,6 @@ Forward the XNU 12377 development console and panic path to the NX769J CDC owner
 +	str x17, [x16, #32]
 +	str x30, [x16, #40]
 +	stp x0, x1, [x16, #48]
-+	dc cvac, x16
 +	dsb sy
 +	nx769j_mark 31
 +	b .

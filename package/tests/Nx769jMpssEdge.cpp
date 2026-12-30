@@ -174,6 +174,38 @@ void inherited() {
     assert(!edge.requestStop() && !edge.stopAcknowledged());
 }
 
+void brokenStop(unsigned test) {
+    reset();
+    Edge edge;
+    verifyCold(edge);
+    constexpr unsigned request=Part+48+36;
+    const unsigned s=remote(2);
+    assert(edge.requestStop() && at(request)==1);
+    // A healthy peer may need multiple polls before raising StopAck.
+    assert(!edge.stopAcknowledged() && edge.healthy());
+    at(s+36)=8;
+    if (test==5) assert(edge.stopAcknowledged());
+    switch (test) {
+    case 0: at(s+36)=9; break;
+    case 1: at(s+36)=128; break;
+    case 2: at(s+16)=1; break;
+    case 3: at(s)^=1; break;
+    case 4: gate.grant=false; break;
+    case 5: at(s+36)=0; break;
+    case 6: at(request)=0; break;
+    default: assert(false);
+    }
+    ipcc[3]=0;
+    assert(!edge.stopAcknowledged());
+    gate.grant=true;
+    at(s+16)=0;
+    at(s)=0x504d5324;
+    at(s+36)=8;
+    at(request)=1;
+    assert(!edge.stopAcknowledged() && !edge.clearStop());
+    assert(!edge.healthy() && !ipcc[3] && at(request)==1 && !gate.held);
+}
+
 void invalid(unsigned test) {
     reset();
     switch (test) {
@@ -263,6 +295,7 @@ int main() {
     for (unsigned i = 0; i < 21; ++i) invalid(i);
     for (unsigned i = 0; i < 5; ++i) denied(i);
     for (unsigned i = 0; i < 15; ++i) blockedWrite(i);
+    for (unsigned i = 0; i < 7; ++i) brokenStop(i);
     assert(!gate.held && gate.locks == gate.unlocks);
-    puts("PASS: MPSS edge 43 cases, cold GLINK to DMS, stop and grant checks");
+    puts("PASS: MPSS edge 50 cases, cold GLINK to DMS, stop and grant checks");
 }

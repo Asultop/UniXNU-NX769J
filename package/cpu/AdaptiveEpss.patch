@@ -1,0 +1,106 @@
+--- a/ObserverEpss.cpp
++++ b/ObserverEpss.cpp
+@@ -3,6 +3,8 @@
+ // The CDC core shares d0 with CPU0. Its entire window stays read-only.
+ #include "ObserverPolicy.h"
+ #include "Bcl.h"
++#include "AdaptiveEpss.h"
++extern "C" bool nx769j_gpu_admission_closed(void);
+ #ifndef NX769J_OPP_HOST_TEST
+ #include <IOKit/IOLib.h>
+ #include <mach/vm_prot.h>
+@@ -74,6 +76,19 @@
+ };
+ ScanHint scanHint[kDomains];
+ nx769j_bcl::Guard supply;
++nx769j_frame::Demand frameDemand;
++nx769j_frame::Level3 sharedL3;
++volatile uint32_t *l3Regs;
++void voteL3(unsigned khz) {
++    if (!l3Regs || sharedL3.failed) return;
++    if (!sharedL3.request(khz, [](unsigned off) { return readReg(l3Regs, off); },
++            [](unsigned off, uint32_t value) {
++                l3Regs[off / 4] = value;
++#ifndef NX769J_OPP_HOST_TEST
++                __asm__ volatile("dsb sy" ::: "memory");
++#endif
++            })) printf("NX769J L3 stop last=%u writes=%u\n",sharedL3.last,sharedL3.writes);
++}
+ 
+ void monitorSupply(bool report) {
+     if (!supply.enabled) return;
+@@ -264,10 +279,13 @@
+     // the R385 limit. Keep raw request indices separate from policy rows.
+     // Thermal hysteresis must run over the usable rows so that a warm
+     // sample can lower the cap even when it is below the original floor.
+-    const unsigned limit = lut.atMost(kPrelinkLimitKHz);
+-    if (lut.khz[limit] > kPrelinkLimitKHz || !lut.containsRequest(req) ||
++    const unsigned base = lut.atMost(kPrelinkLimitKHz);
++    const unsigned limit = lut.atMost(frameDemand.ceiling[id]);
++    if (lut.khz[base] > kPrelinkLimitKHz || lut.khz[limit] > frameDemand.ceiling[id] || !lut.containsRequest(req) ||
+         readReg(regs, ep::lutOffset(req)) != lut.words[req]) return stop(id, "inventory");
+-    if (updateTemp) p.thermal.update(limit + 1, temperature[id]);
++    // Run the original thermal hysteresis on the original rows. A
++    // revocation on any tick immediately removes the additional rows.
++    if (updateTemp) p.thermal.update(base + 1, temperature[id]);
+ #else
+     if (updateTemp) p.temperature(lut, temperature[id]);
+ #endif
+@@ -276,7 +294,7 @@
+     const unsigned power = lut.atMost(supply.cap(lut.highest));
+     p.ceiling = power < p.thermal.row ? power : p.thermal.row;
+ #ifdef NX769J_PRELINK_EPSS_CAP_KHZ
+-    if (p.ceiling > limit) p.ceiling = limit;
++    if (p.thermal.row == base) p.ceiling = power < limit ? power : limit;
+ #endif
+     auto &scan = scanHint[id];
+     // Keep current/last bound to the actual hardware for ownership and
+@@ -365,6 +383,7 @@
+ extern "C" void nx769j_opp_tick(unsigned ready) {
+     if (!performance) return;
+     if (!ready) {
++        voteL3(0);
+         __atomic_store_n(&adspClearance, 0, __ATOMIC_RELEASE);
+         __atomic_store_n(&gpuRenderSample, 0, __ATOMIC_RELEASE);
+         for (auto &l : fastLoads) l = {};
+@@ -433,7 +452,21 @@
+         int &peak = busy[kLogicalDomain[i]];
+         if (b > peak) peak = b;
+     }
++    const bool finger = nsSince(now,__atomic_load_n(&touchStart,__ATOMIC_ACQUIRE)) < 180000000;
++    bool healthy = !late && !thermalStop.active && nsSince(now,lastThermal) <= 150000000 &&
++                   !nx769j_gpu_admission_closed();
++    for (unsigned i = 1; i < kDomains; ++i)
++        healthy &= policies[i].started && !policies[i].conservative && !policies[i].failed &&
++                   tables[i].matches(i) && policies[i].thermal.row == tables[i].atMost(kPrelinkLimitKHz);
++    frameDemand.update(supply, temperature, healthy, busy, frames || finger, finger);
++    if (frameDemand.l3KHz) voteL3(frameDemand.l3KHz);
+     for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample);
++    if (!frameDemand.l3KHz || policies[1].failed || policies[2].failed || policies[3].failed)
++        voteL3(0);
++    if (report)
++        printf("NX769J frame cap=%u,%u,%u l3=%u armed=%u writes=%u failed=%u\n",
++               frameDemand.ceiling[1],frameDemand.ceiling[2],frameDemand.ceiling[3],sharedL3.last,
++               unsigned(sharedL3.armed),sharedL3.writes,unsigned(sharedL3.failed));
+     unsigned domains = 0, sensors = 0;
+     const bool clear = !late && !thermalStop.active && powerReady(domains, sensors);
+     __atomic_store_n(&adspClearance, clear ? lastThermal : 0, __ATOMIC_RELEASE);
+@@ -485,7 +518,7 @@
+         enabled = enabled || control;
+         if (!enabled) return;
+ #ifdef NX769J_PRELINK_EPSS_CAP_KHZ
+-        printf("NX769J OPP governor=%u ceiling=prelink cap_khz=1400000 touch_ms=1000 wake_ms=16\n",
++        printf("NX769J OPP governor=%u ceiling=adaptive base_khz=1400000 cap_khz=1800000 touch_ms=1000 wake_ms=16\n",
+                unsigned(control));
+ #else
+         printf("NX769J OPP governor=%u ceiling=%s touch_ms=1000 wake_ms=16\n",
+@@ -511,6 +544,9 @@
+         if (epss && control) {
+             performance = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
+                 kEpss + kWindow, (kDomains - 1) * kWindow, VM_PROT_READ | VM_PROT_WRITE));
++            if (performance && supply.enabled && !policies[1].conservative)
++                l3Regs = reinterpret_cast<volatile uint32_t *>(ml_io_map_with_prot(
++                    nx769j_l3vote::Base,kWindow,VM_PROT_READ | VM_PROT_WRITE));
+             if (!performance) {
+                 epss = nullptr;
+                 printf("NX769J DVFS stop d=0 reason=map\n");

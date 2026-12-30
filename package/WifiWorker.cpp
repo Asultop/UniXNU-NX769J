@@ -99,7 +99,6 @@ void waitRadio(unsigned ms) {
 }
 
 void worker(void *, wait_result_t) {
-    reportRails();
     Resources fw{};
     for (unsigned i = 0; i < 180 && native_gpu_addon_stage < 1; ++i) IOSleep(500);
     int error = native_gpu_addon_stage < 1 ? ETIMEDOUT : 0;
@@ -142,6 +141,8 @@ void worker(void *, wait_result_t) {
 
 extern "C" void nx769j_wifi_start() {
     if (__atomic_exchange_n(&launched, 1u, __ATOMIC_ACQ_REL)) return;
+    // A rejected baseline prevents worker creation. Report the loader result first.
+    reportRails();
     const char *why = nullptr;
     if (!provider::install(&railReport, &why)) {
         printf("NX769J WIFI provider fail=%s\n", why ? why : provider::status());

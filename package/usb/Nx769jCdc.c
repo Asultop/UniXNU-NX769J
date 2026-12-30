@@ -20,8 +20,20 @@
 #define nx_cdc_map ml_io_map
 #define nx_cdc_pa ml_static_vtop
 #define NX_USB_LOG printf
+#ifdef NX769J_OBSERVER_USB_STATUS
+#ifndef NX769J_CDC_EARLY
+#error "Observer-backed native CDC requires the early mailbox ABI"
+#endif
+static void barrier(void *cookie) { (void)cookie;__asm__ volatile("dsb sy" ::: "memory"); }
+static uint64_t counter_ticks(void) {
+    uint64_t value;__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value));return value;
+}
+volatile uint32_t nx769j_cdc_stage;
+#else
 #include "Nx769jCdcHardware.h"
+#endif
 
+#ifndef NX769J_OBSERVER_USB_STATUS
 static unsigned active, busy, panic_edl, edl_request;
 #if !defined(NX769J_CDC_EARLY) || defined(NX769J_CDC_LATE_FEATURES)
 static unsigned shot_enabled;
@@ -47,6 +59,7 @@ static struct nx_tx_watch tx_watch;
 #define GUARD_DROP_LOG_SECONDS 15
 static uint32_t cdc_rx_bytes, cdc_stalls, cdc_rearms;
 static uint64_t cdc_dropped, cdc_last_drop_log;
+#endif
 char nx769j_cdc_panic_text[2048];
 uint32_t nx769j_cdc_fw;
 /* Named executable storage for the optional out-of-tree panic screen.
@@ -66,7 +79,7 @@ extern void nx769j_panel_panic(void);
 struct nx_early_console nx769j_cdc_mailbox __attribute__((aligned(64))) = { .magic = NX_EARLY_MAGIC };
 static unsigned early_writer;
 static unsigned early_busy;
-#ifdef NX769J_BOOT_PANEL
+#if defined(NX769J_BOOT_PANEL) || defined(NX769J_OBSERVER_USB_STATUS)
 #include "Nx769jSwipe.h"
 static unsigned hot_profile;
 unsigned nx769j_hot_profile(void);
@@ -121,6 +134,51 @@ static inline void early_publish(const void *ptr)
     __asm__ volatile("dc cvac, %0" :: "r"(ptr) : "memory");
 }
 
+int nx769j_cdc_observer_probe(void)
+{
+#ifdef NX769J_OBSERVER_USB_STATUS
+    return nx769j_cdc_mailbox.magic==NX_EARLY_MAGIC && observer_active() &&
+        nx_observer_usb_requested(nx769j_cdc_mailbox.pad);
+#else
+    return 0;
+#endif
+}
+
+#ifdef NX769J_OBSERVER_USB_STATUS
+static void observer_invalidate(const void *line)
+{
+    __asm__ volatile("dc ivac, %0\n\tdsb sy" :: "r"(line) : "memory");
+}
+static enum nx_usb_snapshot observer_snapshot(struct nx_observer_usb_status *out)
+{
+    struct nx_observer_usb_status value;
+    uint64_t hz,now;
+    if (!out || !nx769j_cdc_observer_probe()) return NX_USB_INVALID;
+    enum nx_usb_snapshot result=nx_observer_usb_sample(&nx769j_cdc_mailbox.usb,&value,observer_invalidate);
+    if (result!=NX_USB_CURRENT) return result;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    now=counter_ticks();
+    if (!hz || hz>UINT32_MAX || !value.sample_ticks || value.sample_ticks>now ||
+        now-value.sample_ticks>hz) return NX_USB_INVALID;
+    *out=value;
+    return NX_USB_CURRENT;
+}
+#ifdef NX769J_FAN_AUTO
+enum nx_usb_snapshot nx769j_cdc_fan_sample(struct nx_observer_usb_status *out)
+{
+    return observer_snapshot(out);
+}
+#endif
+#endif
+int nx769j_cdc_observer_status(struct nx_observer_usb_status *out)
+{
+#ifdef NX769J_OBSERVER_USB_STATUS
+    return observer_snapshot(out)==NX_USB_CURRENT;
+#else
+    (void)out;return 0;
+#endif
+}
+
 /* Before thread_bootstrap the normal exception path may itself need a
  * current thread. Save VBAR only for an observed cold boot. No indirect
  * references are usable here until arm_slide_rebase_and_sign_image. */
@@ -146,10 +204,9 @@ void nx769j_early_stage(unsigned stage)
 
 /* The observer reads uncached. Publish whole chunks before advancing head.
  * A nested console call must never wait on an interrupted producer. */
-static int early_console(const char *src, unsigned size)
+static void early_publish_locked(const char *src, unsigned size)
 {
     struct nx_early_console *m = &nx769j_cdc_mailbox;
-    if (__atomic_exchange_n(&early_writer, 1, __ATOMIC_ACQUIRE)) return 0;
     while (size) {
         unsigned offset = m->head & (NX_EARLY_BYTES - 1);
         unsigned n = NX_EARLY_BYTES - offset;
@@ -163,18 +220,113 @@ static int early_console(const char *src, unsigned size)
         src += n;
         size -= n;
     }
+}
+
+static int early_console(const char *src, unsigned size)
+{
+    if (__atomic_exchange_n(&early_writer, 1, __ATOMIC_ACQUIRE)) return 0;
+    early_publish_locked(src, size);
     __atomic_store_n(&early_writer, 0, __ATOMIC_RELEASE);
     return 1;
 }
-#ifdef NX769J_BOOT_PANEL
+
+#if defined(NX769J_BOOT_PANEL) || defined(NX769J_OBSERVER_USB_STATUS)
+#ifdef NX769J_OBSERVER_USB_STATUS
+#if defined(NX769J_ORDERLY_EDL) && NX769J_ORDERLY_EDL
+static thread_t nx_stop_owner(void);
+#endif
+
+/* The request alone can still fail validation. Only the admitted reboot
+ * worker pauses previews. A returned reboot releases its ownership. */
+static int preview_stopping(void)
+{
+#if defined(NX769J_ORDERLY_EDL) && NX769J_ORDERLY_EDL
+    return nx_stop_owner() != THREAD_NULL;
+#else
+    return 0;
+#endif
+}
+
+/* CPU1 publishes console_tail every 50 ms in the existing status line.
+ * Only the preview worker calls this helper. Require two live publications
+ * after startup or a session change. A stale tail overestimates occupancy.
+ * A sample is usable for at most 100 ms. The worker may sleep 100 ms
+ * when idle, so allow up to 250 ms between validated observations.
+ * No invalidation, polling or waiting while the console writer is held. */
+static int preview_credit(uint32_t *tail, uint64_t *expires, int *idle)
+{
+    static uint64_t previous;
+    static uint32_t generation, sequence, last_tail;
+    static int active, stable;
+    const uint32_t required = NX_OBSERVER_USB_LIVE | NX_OBSERVER_USB_CONFIGURED |
+        NX_OBSERVER_USB_DTR | NX_OBSERVER_USB_XNU_WD | NX_OBSERVER_USB_EDL;
+    struct nx_observer_usb_status s;
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (!nx769j_cdc_observer_status(&s) || !s.sample_ticks ||
+        (s.state & required) != required || (s.state & NX_OBSERVER_USB_FAILED) || s.error) {
+        previous = 0;
+        return 0;
+    }
+    const uint64_t now = counter_ticks();
+    if (now < s.sample_ticks || now - s.sample_ticks > hz / 10) {
+        previous = 0;
+        return 0;
+    }
+    if (!previous || s.rx_generation != generation || s.sample_ticks < previous ||
+        s.sample_ticks - previous > hz / 4 || (uint32_t)(s.sequence - sequence) > UINT32_MAX / 2) {
+        active = stable = 0;
+    } else if (s.sample_ticks != previous || s.sequence != sequence || s.console_tail != last_tail) {
+        active = s.sample_ticks > previous && s.sequence != sequence;
+        stable = active && s.console_tail == last_tail && s.sample_ticks - previous >= hz / 20;
+    }
+    generation = s.rx_generation;
+    sequence = s.sequence;
+    previous = s.sample_ticks;
+    last_tail = s.console_tail;
+    *tail = s.console_tail;
+    *expires = s.sample_ticks + hz / 10;
+    *idle = stable;
+    return active;
+}
+#endif
+
 int nx769j_cdc_preview_row(const char *src, unsigned size);
 int nx769j_cdc_preview_row(const char *src, unsigned size)
 {
+#ifdef NX769J_OBSERVER_USB_STATUS
+    uint32_t tail;
+    uint64_t expires;
+    int idle;
+    const unsigned limit = NX_EARLY_BYTES / 2;
+    if (preview_stopping() || !src || size < 3 || size > limit || src[0] != '\n' || src[size - 1] != '\n' ||
+        !preview_credit(&tail, &expires, &idle)) return 0;
+    if (__atomic_exchange_n(&early_writer, 1, __ATOMIC_ACQUIRE)) return 0;
+    /* The head includes concurrent console output since the snapshot.
+     * Unsigned distance handles wrap and rejects a tail ahead of head. */
+    const uint32_t head = __atomic_load_n(&nx769j_cdc_mailbox.head, __ATOMIC_RELAXED);
+    /* XNU can publish a timestamped log one byte at a time. Defer the
+     * preview until LF. If LF was lost, the row's leading LF may close
+     * the fragment once CPU1 has drained it and stayed idle for 50 ms. */
+    const int boundary = nx769j_cdc_mailbox.text[(head - 1u) & (NX_EARLY_BYTES - 1)] == '\n' ||
+        (idle && head == tail);
+    /* Stop can begin during credit sampling. A row already admitted here
+     * may finish. Shutdown never waits on the writer or drains the ring. */
+    const int accept = boundary && observer_active() && counter_ticks() <= expires &&
+        head - tail <= limit - size && !preview_stopping();
+    if (accept) early_publish_locked(src, size);
+    __atomic_store_n(&early_writer, 0, __ATOMIC_RELEASE);
+    return accept;
+#else
     return observer_active() && early_console(src, size);
+#endif
 }
 #endif
 #endif
 
+#ifdef NX769J_OBSERVER_USB_STATUS
+#include "Nx769jObserverClient.inc"
+#else
 /* Producers can run before interrupts or USB, or while holding XNU console
  * locks. Reserve bytes first, then publish the contiguous chunk length. Only
  * the DWC3 poll owner releases them, after copying into the transport queue. */
@@ -830,3 +982,4 @@ void nx769j_cdc_start(void)
     }
     else { nx769j_cdc_stage = 0x700; __atomic_store_n(&active, 0, __ATOMIC_RELEASE); dwc3_stop(dev); }
 }
+#endif /* native observer client / legacy controller worker */

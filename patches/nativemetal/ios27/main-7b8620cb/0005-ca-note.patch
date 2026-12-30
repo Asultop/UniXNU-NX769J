@@ -1,0 +1,171 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1793,6 +1793,9 @@
+ }
+ 
+ #include "NxFrameCost.h"
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++#include "NxCaNote.h"
++#endif
+ 
+ static inline BOOL nm_v2_iosurface_coherency_cacheable(uint32_t mode) {
+     return (mode == NM_COHERENCY_OWNED_COHERENT ||
+@@ -2954,7 +2957,16 @@
+         }
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: CA_FORCE_TRIPLE_BUFFERED_LATENCY %{public}s (option %u)",
+                ok ? "set" : "not found", index);
+-    }
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++        nx_ca_note::remember(optionName, index, setOption != nullptr,
++                             gNmCaTripleBufCur.load(std::memory_order_relaxed));
++#endif
++    }
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++    else {
++        nx_ca_note::startup.store(nx_ca_note::Skipped, std::memory_order_release);
++    }
++#endif
+ 
+     // 2. Always hook CAWindowServerDisplay beginExternalUpdate / finishExternalUpdate so
+     // WindowServer RT commit offload (`_rtSubmitExecutor`) stays synchronized before frame handoff
+diff --git a/objc/NativeAdrenoMetalV2/NativeGopScanout.h b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -45,6 +45,9 @@
+ 
+ // WAIT_SWAP has its own connection, separate from normal command submissions.
+ struct Channel {
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++    std::weak_ptr<Channel> noteChannel;
++#endif
+     using Open = int (*)(unsigned, unsigned, uint32_t, unsigned *);
+     using Close = int (*)(unsigned);
+     using Call = int (*)(unsigned, uint32_t, const void *, size_t, void *, size_t *);
+@@ -401,6 +404,9 @@
+     unsigned frames = 0;
+     uint64_t directFrames = 0;
+     nx_frame_cost::Reporter frameCost;
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++    nx_ca_note::Once caNote;
++#endif
+     for (;;) @autoreleasepool {
+         const NGPWait wait = {500};
+         NGPSwap s = {};
+@@ -436,6 +442,19 @@
+         }
+         if (!result && !diagnostic) frameCost.sample(c, s.sequence, began);
+         status = c.complete(s.sequence, completionStatus(result, directSlot), timing);
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++        if (caNote.claim(s.sequence, ticket, result, diagnostic, status) && !c.noteChannel.expired()) {
++            const auto weak = c.noteChannel;
++            const uint64_t trigger = s.sequence;
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                const auto names = reinterpret_cast<nx_ca_note::Name>(
++                    dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
++                const auto get = reinterpret_cast<nx_ca_note::Get>(
++                    dlsym(RTLD_DEFAULT, "CAGetDebugOption"));
++                nx_ca_note::deliver(weak, trigger, names, get);
++            });
++        }
++#endif
+         ++frames;
+         if (status || result || frames == 1 || !(frames % 240))
+             NSLog(@"NX769J NATIVEPRESENT frames=%u seq=%llu slot=%u fmt=%u us=%llu pre_10us=%u commit_wait_10us=%u fence=%u stamp_kind=%u diag=%x stage=%u status=%x",
+@@ -452,7 +471,14 @@
+     dispatch_once(&once, ^{
+         NSThread *worker = [[NSThread alloc] initWithBlock:^{
+             @autoreleasepool {
++#if defined(NX769J_CA_NOTE) && NX769J_CA_NOTE
++                auto owner = nx_ca_note::optionalChannel<Channel>();
++                Channel fallback;
++                Channel &c = owner ? *owner : fallback;
++                c.noteChannel = owner;
++#else
+                 Channel c;
++#endif
+                 if (!c.connect(service)) {
+                     NSLog(@"NX769J NATIVEPRESENT connection unavailable");
+                     return;
+diff --git a/objc/NativeAdrenoMetalV2/NxCaNote.h b/objc/NativeAdrenoMetalV2/NxCaNote.h
+new file mode 100644
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/NxCaNote.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MIT
++// Optional board diagnostic. This code has no authority over CA, GPU or display state.
++#pragma once
++#include <atomic>
++#include <memory>
++#include <stdint.h>
++#include <string.h>
++
++namespace nx_ca_note {
++enum Startup : uint32_t {
++    Unobserved, Skipped, NoNames, NoOption, NoSetter, RequestedOff, RequestedOn
++};
++enum Lookup : uint32_t { Read, MissingNames, MissingOption, MissingGetter };
++constexpr uint32_t Unknown = UINT32_MAX;
++static std::atomic<uint32_t> startup{Unobserved};
++static_assert(std::atomic<uint32_t>::is_always_lock_free);
++
++using Name = const char *(*)(unsigned);
++using Get = bool (*)(unsigned);
++inline void remember(Name names, uint32_t index, bool setter, bool requested) {
++    const auto state = !names ? NoNames : index == Unknown ? NoOption : !setter ? NoSetter :
++                       requested ? RequestedOn : RequestedOff;
++    startup.store(state, std::memory_order_release);
++}
++
++// The existing Method 18 request is exactly 128 bytes plus the transport header.
++// Only the first eight pipeline words have meaning in this diagnostic.
++struct Packet {
++    uint32_t magic, method, kind, count, words[30];
++};
++static_assert(sizeof(Packet) == 136);
++
++inline Packet observe(uint64_t trigger, Name name, Get get) {
++    Packet p{0x4e544e4cu, 18u, 2u, 8u,
++             {0x4143584eu, 1u, startup.load(std::memory_order_acquire),
++              MissingNames, Unknown, Unknown, uint32_t(trigger), uint32_t(trigger >> 32)}};
++    if (!name) return p;
++    p.words[3] = MissingOption;
++    for (unsigned i = 0; i < 1024; ++i) {
++        const char *label = name(i);
++        if (!label) break;
++        if (strcmp(label, "CA_FORCE_TRIPLE_BUFFERED_LATENCY")) continue;
++        p.words[4] = i;
++        p.words[3] = get ? Read : MissingGetter;
++        if (get) p.words[5] = get(i) ? 1u : 0u;
++        break;
++    }
++    return p;
++}
++
++// The existing presenter has just one worker. Claim at most once, after COMPLETE.
++struct Once {
++    bool queued = false;
++    bool claim(uint64_t seq, uint32_t ticket, uint32_t result, uint32_t diag, uint32_t complete) {
++        if (queued || !seq || !ticket || result || diag || complete) return false;
++        queued = true;
++        return true;
++    }
++};
++
++template<class Channel>
++std::shared_ptr<Channel> optionalChannel() noexcept {
++    try { return std::make_shared<Channel>(); }
++    catch (...) { return {}; }
++}
++
++// Never capture a reference to the stack channel. Only an in-flight call can
++// extend the existing connection's lifetime. Lookup and IPC run off the worker.
++template<class Channel>
++void deliver(const std::weak_ptr<Channel> &weak, uint64_t trigger, Name name, Get get) {
++    if (!trigger || weak.expired()) return;
++    const Packet p = observe(trigger, name, get);
++    if (auto c = weak.lock()) {
++        (void)c->call(c->connection, c->selector, &p, sizeof(p), nullptr, nullptr);
++    }
++}
++} // namespace nx_ca_note

@@ -46,10 +46,18 @@ so they are extracted onto the build machine rather than committed.
 | `Resources/DTBs/nx769j.dtb` | `python3 scripts/extract-firmware-dtb.py --vendor-boot vendor_boot.img --tree 2 -o Resources/DTBs/nx769j.dtb`. Tree 2 is "Pineapple v2 SoC", which this board matches by `qcom,msm-id`; all four Pineapple trees carry the same reservation set, so the memory map does not depend on the choice. |
 | `Binaries/nx769j/QcomPkg/Drivers/…` | `python3 scripts/extract-uefi-drivers.py --image uefi.img --layout <this checkout>`. All 52 modules the platform includes name come out of `uefi.img`, each written with its EDK II INF wrapper and depex. [`proprietary-files.txt`](../proprietary-files.txt) pins the hash of every one. |
 
-`scripts/check-nx769j-firmware.py` reports exactly which of these are still
-missing and whether they are fatal, and is what `./unixnu build firmware` runs
-before EDK II. With both present it reports the tree as consistent with
-`board.toml` and `52/52` vendor drivers.
+The stock `Binaries/nx769j/RawFiles/QcomChargerCfg.cfg` remains a vendor input.
+Before an XNU-owned watchdog build, patch the staged copy without changing any
+other byte:
+
+```sh
+python3 ../UniXNU-NX769J/scripts/patch-nx769j-charger-watchdog.py \
+  --input Binaries/nx769j/RawFiles/QcomChargerCfg.cfg \
+  --output Binaries/nx769j/RawFiles/QcomChargerCfg.cfg --overwrite
+```
+
+The tool accepts only the pinned 8751-byte stock file and changes byte 5188
+from `EnableChargerWdog = 2` to `1`; the resulting file keeps the same size.
 
 ## The memory map
 

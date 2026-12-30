@@ -1,0 +1,149 @@
+The common series handles XML and team IDs. Preserve signed DER validation
+errors and allow XML conversion only when DER is absent. Early development
+logs report bounded self-query results without exposing entitlement contents.
+
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -80,6 +80,12 @@
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc_internal.h>
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
++#include <pexpert/pexpert.h>
++#define NX769J_CSOPS_TRACE 1
++#else
++#define NX769J_CSOPS_TRACE 0
++#endif
+ #include <sys/acct.h>
+ #include <sys/wait.h>
+ #include <sys/file_internal.h>
+@@ -3720,3 +3726,32 @@
+ 	return copyout(start, uaddr, length);
+ }
++
++#if NX769J_CSOPS_TRACE
++static void
++nx769j_trace_der(proc_t pt, const char *stage, size_t usize, size_t length, int error)
++{
++	static unsigned securityd_count, poster_count;
++	const char *name = proc_best_name(pt);
++	unsigned *count;
++	int early = 0;
++
++	if (!strcmp(name, "securityd")) {
++		count = &securityd_count;
++	} else if (!strcmp(name, "ClockPosterExtension")) {
++		count = &poster_count;
++	} else {
++		return;
++	}
++	if (os_atomic_load(count, relaxed) >= 4 ||
++	    !PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) || early != 1 ||
++	    os_atomic_inc_orig(count, relaxed) >= 4) {
++		return;
++	}
++	printf("NX769J CSOPS name=%s pid=%d op=16 stage=%s usize=%zu der=%zu err=%d\n",
++	    name, proc_getpid(pt), stage, usize, length, error);
++}
++#define NX769J_DER_STAGE(s, n) do { der_stage = (s); der_length = (n); } while (0)
++#else
++#define NX769J_DER_STAGE(s, n) do { } while (0)
++#endif
+
+@@ -3733,6 +3768,10 @@
+ 	audit_token_t token;
+ 	unsigned int upid = 0, uidversion = 0;
+ 	bool mark_invalid_allowed = false;
++#if NX769J_CSOPS_TRACE
++	const char *der_stage = "audit";
++	size_t der_length = 0;
++#endif
+ 
+ 	forself = error = 0;
+ 
+@@ -3784,6 +3823,7 @@
+ 	}
+ 
+ #if CONFIG_MACF
++	NX769J_DER_STAGE("policy", 0);
+ 	switch (ops) {
+ 	case CS_OPS_MARKINVALID:
+ 	case CS_OPS_MARKHARD:
+@@ -3966,8 +4006,9 @@
+ 	case CS_OPS_DER_ENTITLEMENTS_BLOB: {
+ 		const void *start;
+ 		size_t length;
+ 		struct cs_blob* blob;
+ 
++		NX769J_DER_STAGE("flags", 0);
+ 		proc_lock(pt);
+ 		if ((proc_getcsflags(pt) & (CS_VALID | CS_DEBUGGED)) == 0) {
+ 			proc_unlock(pt);
+@@ -3977,24 +4018,51 @@
+ 		blob = csproc_get_blob(pt);
+ 		proc_unlock(pt);
+ 
++		NX769J_DER_STAGE("blob", 0);
+ 		if (!blob) {
+ 			error = EBADEXEC;
+ 			goto out;
+ 		}
+ 
+ 		error = csblob_get_der_entitlements(blob, (const CS_GenericBlob **)&start, &length);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++		/* Only an absent DER slot permits conversion from another representation. */
++		if (error) {
++			NX769J_DER_STAGE("verify", 0);
++			goto out;
++		}
++#endif
++		NX769J_DER_STAGE("embedded", length);
+ 		if (error || start == NULL) {
+ 			if (amfi && csblob_os_entitlements_get(blob)) {
+ 				void* osent = csblob_os_entitlements_get(blob);
+ 
+ 				const CS_GenericBlob* transmuted = NULL;
++				NX769J_DER_STAGE("amfi", 0);
+ 				if (amfi->OSEntitlements_get_transmuted(osent, &transmuted)) {
+ 					start = transmuted;
+ 					length = (size_t)ntohl(transmuted->length);
++					NX769J_DER_STAGE("amfi", length);
+ 				} else {
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++					error = EINVAL;
++#endif
+ 					goto out;
+ 				}
+ 			} else {
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++				extern int miniamfi_copy_der_entitlements(struct proc *proc, void **out_start, size_t *out_length);
++				void *synth = NULL;
++				size_t synth_len = 0;
++				error = miniamfi_copy_der_entitlements(pt, &synth, &synth_len);
++				NX769J_DER_STAGE("xml", synth_len);
++				if (!error && synth != NULL) {
++					error = csops_copy_token(synth, synth_len, usize, uaddr);
++					kfree_data(synth, synth_len);
++				} else if (!error) {
++					error = EINVAL;
++				}
++#endif
+ 				goto out;
+ 			}
+ 		}
+@@ -4220,9 +4288,15 @@
+ 		break;
+ 	}
+ out:
++#if NX769J_CSOPS_TRACE
++	if (forself && ops == CS_OPS_DER_ENTITLEMENTS_BLOB) {
++		nx769j_trace_der(pt, der_stage, usize, der_length, error);
++	}
++#endif
+ 	proc_rele(pt);
+ 	return error;
+ }
++#undef NX769J_DER_STAGE
+ 
+ void
+ proc_iterate(

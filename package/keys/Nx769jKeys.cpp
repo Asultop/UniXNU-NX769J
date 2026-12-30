@@ -43,10 +43,48 @@ SYSCTL_UINT(_hw, OID_AUTO, nx769j_slider_event, CTLFLAG_RD | CTLFLAG_LOCKED,
 #endif
 #ifdef NX769J_KEY_MONITOR
 #include "PonHistory.h"
+#include "PmicBattery.h"
 #include "Qbg.h"
 #include "Scpq.h"
+#include "../battery/Nx769jBattery.h"
 #include "../cpu/Bcl.h"
 #include "../cpu/FanLpg.h"
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+#include <pexpert/device_tree.h>
+#include <kern/clock.h>
+#include <sys/errno.h>
+#include "../../firmware/xnup/Nx769jClock.h"
+#include "Nx769jRtc.h"
+#include "Nx769jFanRoute.h"
+#include <mach/vm_prot.h>
+extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
+#if defined(NX769J_LOCAL_POWER) && NX769J_LOCAL_POWER
+#include "../drivers/Nx769jLocalPower.h"
+#include "Nx769jRailSense.h"
+#if defined(NX769J_FAN_PULSE) || defined(NX769J_FAN_AUTO)
+#include <kern/thread_call.h>
+#include <IOKit/IOLocks.h>
+#include "Nx769jFanDrive.h"
+#include "Nx769jFanPolicy.h"
+#include "../drivers/Nx769jSupervisedData.h"
+#ifdef NX769J_FAN_AUTO
+#include "Nx769jCoolingOwner.h"
+#include "../gpu/Nx769jGpuVote.h"
+#endif
+extern "C" {
+#include "../usb/Nx769jObserverUsb.h"
+#ifdef NX769J_FAN_AUTO
+void nx769j_fan_arm_observer(unsigned);
+void nx769j_cooling_sample(unsigned, int);
+#ifdef NX769J_FAN_TOUCH
+uint64_t nx769j_last_touch_abs(void);
+#endif
+#endif
+}
+#endif
+#endif
+extern "C" void armdt_platform_clock_register(int (*)(uint64_t *), void (*)(uint64_t));
+#endif
 #endif
 
 #ifndef NX769J_KEY_MONITOR
@@ -152,6 +190,16 @@ findApid(uint32_t ppid)
 	return -1;
 }
 
+// Early calendar initialization and key startup run serially before polling.
+static bool mapObserver()
+{
+	if (!fBusLock) fBusLock = IOLockAlloc();
+	if (!fBusLock) return false;
+	if (!fCore) fCore = reinterpret_cast<volatile uint32_t *>(ml_io_map(kSpmiCore, 0x10000));
+	if (!fObs) fObs = reinterpret_cast<volatile uint32_t *>(ml_io_map(kSpmiObsrvr, 0x80000));
+	return fCore && fObs;
+}
+
 enum readStatus { READ_OK, READ_TIMEOUT, READ_ERROR };
 
 // The observer command encodes length minus one in the low bits. See
@@ -159,7 +207,7 @@ enum readStatus { READ_OK, READ_TIMEOUT, READ_ERROR };
 template<class Word> readStatus
 readObserver(int apid, uint32_t reg, Word *value)
 {
-	static_assert(sizeof(Word) == 1 || sizeof(Word) == 2, "SPMI read size");
+	static_assert(sizeof(Word) == 1 || sizeof(Word) == 2 || sizeof(Word) == 4, "SPMI read size");
 	if (apid < 0 || apid >= 1024 || reg > 0x100 - sizeof(Word) || !value || !fObs || !fBusLock) {
 		return READ_ERROR;
 	}
@@ -190,10 +238,95 @@ read8(int apid, uint32_t reg, uint8_t *value)
 }
 
 #ifdef NX769J_KEY_MONITOR
+#if !defined(NX769J_LOCAL_POWER) || !NX769J_LOCAL_POWER
+extern "C" void Nx769jBatteryReport(const void *, unsigned) __attribute__((weak));
+extern "C" bool nx769j_adsp_battery_active(void) __attribute__((weak));
+#endif
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+#include "Nx769jClock.inc"
+#if defined(NX769J_FAN_PULSE) || defined(NX769J_FAN_AUTO)
+#include "Nx769jFanPulse.inc"
+#endif
+#endif
 int fQbgApid = -1;
+int fCurrentSelectorApid = -1;
 unsigned fPowerSamples;
+bool fResidentPmicSurvey;
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+// BCL provides local voltage and comparator state, never pack capacity.
+// The compact reader has no power or EPSS ownership.
+static int fLocalAdc[2] = {-1, -1};
+static nx769j_bcl::Bank fLocalBank[2];
+
+static unsigned reportLocalVoltage(unsigned n, uint64_t &sampledNs)
+{
+	unsigned fresh = 0;
+	sampledNs = 0;
+	for (unsigned i = 0; i < 2; ++i) {
+		if (fLocalAdc[i] < 0) continue;
+		auto &bank = fLocalBank[i];
+		const unsigned sid = i ? 7u : 1u;
+		const bool skipped = bank.skip != 0;
+		const uint64_t started = sid == 7 && !skipped ? mach_absolute_time() : 0;
+		bank.poll(sid, [i](unsigned, unsigned offset, uint8_t *v) {
+			return read8(fLocalAdc[i], offset, v) == READ_OK;
+		});
+		if (skipped) continue;
+		if (sid == 7 && bank.state == nx769j_bcl::Valid) {
+			fresh = bank.mv;
+			absolutetime_to_nanoseconds(started, &sampledNs);
+		}
+		IOLog("NX769J LOCALVBAT n=%u sid=%u status=%s mv=%u code=%02x irq=%02x\n",
+		    n, sid, nx769j_bcl::name(bank.state), bank.mv, unsigned(bank.raw), unsigned(bank.irq));
+		if (bank.state == nx769j_bcl::Error || bank.state == nx769j_bcl::Unsupported)
+			fLocalAdc[i] = -1;
+	}
+	return fresh;
+}
+#endif
 int fScpqApid[nx769j_scpq::Count];
 bool fScpqEnabled;
+
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+static void inspectFanRoute()
+{
+	using namespace nx_fan_route;
+	auto *owner = reinterpret_cast<const volatile uint32_t *>(
+	    ml_io_map_with_prot(config, 0x4000, VM_PROT_READ));
+	auto *pins = reinterpret_cast<const volatile uint32_t *>(
+	    ml_io_map_with_prot(tlmm + enable * 0x1000, 0x2000, VM_PROT_READ));
+	if (!owner || !pins) {
+		IOLog("NX769J FAN route unavailable\n");
+		return;
+	}
+	auto identity = [owner](unsigned ppid, unsigned id, unsigned &ee) {
+		const auto mapping = readReg(fCore, kApidMapOffset + 4 * id);
+		const auto value = owner[id];
+		__asm__ volatile("dmb oshld" ::: "memory");
+		ee = value & 7;
+		return value != UINT32_MAX && ((mapping >> 8) & 0xfff) == ppid;
+	};
+	auto read = [](int id, unsigned reg, uint8_t &v) { return read8(id, reg, &v) == READ_OK; };
+	const unsigned ppids[] = {pwmGPIO, pwmLPG};
+	for (unsigned ppid : ppids) {
+		int id = findApid(ppid);
+		Peripheral value{};
+		if (!observe(ppid, id, identity, read, value)) {
+			IOLog("NX769J FAN route ppid=%x apid=%d unstable=1\n", ppid, id);
+			continue;
+		}
+		const auto &v = value.values;
+		IOLog("NX769J FAN route ppid=%x apid=%u owner=%u compat=%u type=%02x/%02x regs=%02x,%02x,%02x,%02x,%02x,%02x\n",
+		    ppid, value.id, value.owner, unsigned(value.compatible(ppid)), unsigned(v[0]), unsigned(v[1]),
+		    unsigned(v[2]), unsigned(v[3]), unsigned(v[4]), unsigned(v[5]), unsigned(v[6]), unsigned(v[7]));
+	}
+	const auto cfg = pins[0], level = pins[1], speed = pins[1024], sample = pins[1025];
+	__asm__ volatile("dmb oshld" ::: "memory");
+	const bool stable = cfg == pins[0] && level == pins[1] && speed == pins[1024];
+	IOLog("NX769J FAN tlmm gpio=%u cfg=%x io=%x tach=%u cfg=%x io=%x stable=%u writes=0\n",
+	    enable, cfg, level, tach, speed, sample, unsigned(stable));
+}
+#endif
 
 // One snapshot before starting the key worker. All accesses use the AP
 // observer. Do not request a tachometer reading or reconfigure the fan.
@@ -237,18 +370,45 @@ readScpq(nx769j_scpq::Field field, uint16_t &value)
 	return true;
 }
 
-// Cover late GOP startup with up to 40 samples. Neither reader controls
+// Cover late GOP startup and the PMIC battery fallback. Neither reader controls
 // charging, BCL or key delivery. A transport error parks the affected reader.
 void
 reportPower()
 {
 	namespace sc = nx769j_scpq;
 	namespace bg = nx769j_qbg;
-	if ((fQbgApid < 0 && !fScpqEnabled) || fPowerSamples >= 40 || fStreak || fParked) return;
+#if defined(NX769J_LOCAL_POWER) && NX769J_LOCAL_POWER
+	const bool batteryFallback = fResidentPmicSurvey;
+	if (batteryFallback && (fStreak || fParked || !fScpqEnabled)) {
+		nx769j_local_power_sample(0, nullptr, 0);
+#ifdef NX769J_FAN_AUTO
+		nx769j_cooling_sample(0, 0);
+		nx_pulse::offer(0, 0, nullptr);
+#endif
+		if (!fScpqEnabled) return;
+	}
+#else
+	unsigned batteryMode = 0;
+	PE_parse_boot_argn("nx769j-batt", &batteryMode, sizeof(batteryMode));
+	const bool adspActive = nx769j_adsp_battery_active && nx769j_adsp_battery_active();
+	const bool batteryFallback = !fResidentPmicSurvey && batteryMode == 2 && Nx769jBatteryReport && !adspActive;
+#endif
+	if ((fQbgApid < 0 && !fScpqEnabled) ||
+	    (fPowerSamples >= (fResidentPmicSurvey ? 128u : 40u) && !batteryFallback) || fStreak || fParked) return;
 	const unsigned n = ++fPowerSamples;
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+	if (fResidentPmicSurvey) reportRtc(n);
+#endif
 	bg::Sample value = {};
 	bg::Status result = bg::Transport;
+	sc::Snapshot power = {};
+	bool powerValid = false;
+	unsigned localMv __attribute__((unused)) = 0;
+	uint64_t localSampleNs __attribute__((unused)) = 0;
 	auto gauge = [&]() {
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+		if (fResidentPmicSurvey) localMv = reportLocalVoltage(n, localSampleNs);
+#endif
 		if (fQbgApid < 0) return;
 		result = bg::sample([](unsigned reg, uint16_t &out) {
 			return bg::allowed(reg) && readObserver(fQbgApid, reg, &out) == READ_OK;
@@ -257,9 +417,9 @@ reportPower()
 		}, value);
 	};
 	if (fScpqEnabled) {
-		sc::Snapshot power;
 		const auto status = sc::sample(readScpq, gauge, power);
 		if (status == sc::Ok) {
+			powerValid = true;
 			IOLog("NX769J SCPQ n=%u usb=%u dc=%u path=%s state=%s check=%u sel=%d raw=%02x,%02x,%02x,%04x"
 			    " plug=%d sts4=%d wcfg=%d cmd_en=%d s0f_b0=%d us=%u bt=%d ft=%d icl=%d ra=%d ts=%d\n",
 			    n, unsigned(power.usbValid()), unsigned(power.dcValid()), power.source(), power.phase(),
@@ -281,16 +441,39 @@ reportPower()
 	} else {
 		gauge();
 	}
+#if defined(NX769J_LOCAL_POWER) && NX769J_LOCAL_POWER
+	if (fResidentPmicSurvey) {
+		nx769j_local_power_sample(localMv, powerValid ? &power : nullptr, localSampleNs);
+#ifdef NX769J_FAN_AUTO
+		nx_pulse::periodic(n, localSampleNs, localMv, powerValid ? &power : nullptr);
+#elif defined(NX769J_FAN_PULSE)
+		nx_pulse::offer(n, localMv, powerValid ? &power : nullptr);
+#endif
+	}
+#endif
 	if (fQbgApid < 0) return;
 	if (result != bg::Ok) {
 		IOLog("NX769J QBG unavailable apid=%d status=%u\n", fQbgApid, unsigned(result));
-		fQbgApid = -1;
+		if (bg::park(result)) fQbgApid = -1;
 		return;
 	}
 	IOLog("NX769J QBG n=%u apid=%d ocv=%04x,%04x pon_mv=%d,%d ibat_raw=%04x ibat2=%04x present2=%u mode=%02x\n",
 	    n, fQbgApid, unsigned(value.ocv[0]), unsigned(value.ocv[1]),
 	    bg::millivolts(value.ocv[0]), bg::millivolts(value.ocv[1]), unsigned(value.ibat),
 	    unsigned(value.ibat2), unsigned(value.secondPresent()), unsigned(value.mode));
+
+#if !defined(NX769J_LOCAL_POWER) || !NX769J_LOCAL_POWER
+	if (batteryFallback && powerValid) {
+		uint8_t currentSelector = 0;
+		const int selector = fCurrentSelectorApid >= 0 &&
+		    read8(fCurrentSelectorApid, 0xbf, &currentSelector) == READ_OK
+		    ? int(currentSelector) : -1;
+		struct nx769j_battery_state batteryState = {};
+		if (nx769j_pmic_battery::fromPmic(power, value, selector, &batteryState)) {
+			Nx769jBatteryReport(&batteryState, sizeof(batteryState));
+		}
+	}
+#endif
 }
 #endif
 
@@ -425,6 +608,9 @@ void pollSlider()
 }
 #endif
 
+#ifdef NX769J_FAN_TOUCH
+static void sampleTouchCooling();
+#endif
 void
 loop(void *, wait_result_t)
 {
@@ -500,6 +686,11 @@ loop(void *, wait_result_t)
 #endif
 #endif
 		}
+#ifdef NX769J_FAN_TOUCH
+		else if (fResidentPmicSurvey && !fParked && !fStreak && fScpqEnabled) {
+			sampleTouchCooling();
+		}
+#endif
 	}
 }
 
@@ -544,6 +735,38 @@ reportPonHistory()
 
 }  /* namespace */
 
+#if defined(NX769J_KEY_MONITOR) && defined(NX769J_LOCAL_POWER) && NX769J_LOCAL_POWER && defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+// Called once by the Q6 worker while it owns DRV2. Use only the shared
+// observer and keep the existing pin, PWM and charger owners independent.
+extern "C" unsigned nx769j_pmic_rail_sense(void);
+extern "C" unsigned nx769j_pmic_rail_sense(void)
+{
+	using namespace nx_rail_sense;
+	if (!fResidentPmicSurvey || !fBusLock || !fCore || !fObs) return 0;
+	auto read = [](int apid, unsigned reg, uint16_t &v) {
+		return (reg == 4 || reg == 0x40 || reg == 0x45) && readObserver(apid, reg, &v) == READ_OK;
+	};
+	unsigned stable = 0, enabled = 0;
+	bool control = false;
+	for (unsigned i = 0; i < count; ++i) {
+		Sample value{};
+		const auto rc = sample(i, findApid, read, value);
+		if (rc == Result::Stable) {
+			stable |= 1u << i;
+			if (value.enabled()) enabled |= 1u << i;
+			if (!i) control = value.matchesTouch();
+		}
+		IOLog("NX769J VREG name=%s ppid=%x apid=%d rc=%u id=%04x vset=%04x ctl=%04x\n",
+		    routes[i].name, routes[i].ppid, value.apid, unsigned(rc), unsigned(value.identity),
+		    unsigned(value.setting), unsigned(value.control));
+		if (rc == Result::Transfer) break;
+	}
+	IOLog("NX769J VREG stable=%x touch_match=%u votes_owned=0 writes=0 enabled=%x\n",
+	    stable, unsigned(control), enabled);
+	return control ? stable : 0;
+}
+#endif
+
 #ifdef NX769J_KEY_MONITOR
 // Preserve the transaction status. The stock driver substitutes a cached
 // value on a successful zero. XNU leaves that observation unavailable.
@@ -571,6 +794,141 @@ nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *value)
 }
 #endif
 
+#ifdef NX769J_FAN_AUTO
+namespace {
+struct CoolingDevice {
+    bool touch(nx_rail_sense::Sample &s) const {
+        auto read = [](int id, unsigned reg, uint16_t &v) {
+            return (reg == 4 || reg == 0x40 || reg == 0x45) && readObserver(id,reg,&v) == READ_OK;
+        };
+        return fResidentPmicSurvey && nx_rail_sense::sample(0, findApid, read, s) ==
+            nx_rail_sense::Result::Stable;
+    }
+    bool supply(unsigned &mv, nx769j_scpq::Snapshot &input) const {
+        const int apid = findApid(0x747);
+        if (apid < 0) return false;
+        nx769j_bcl::Bank local{};
+        auto sample = [&] {
+            local.poll(7, [apid](unsigned, unsigned reg, uint8_t *v) {
+                return read8(apid,reg,v) == READ_OK;
+            });
+        };
+        if (nx769j_scpq::sample(readScpq,sample,input) != nx769j_scpq::Ok ||
+            local.state != nx769j_bcl::Valid || findApid(0x747) != apid) return false;
+        mv = local.mv;
+        return true;
+    }
+    bool owned() const {
+        return __atomic_load_n(&nx_pulse::admitted,__ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&nx_pulse::halted,__ATOMIC_ACQUIRE);
+    }
+    bool start(uint64_t deadline) const { return nx_pulse::claimCooling(deadline); }
+    bool stop(uint64_t deadline) const { return nx_pulse::releaseCooling(deadline); }
+};
+static CoolingDevice coolingDevice;
+#ifdef NX769J_FAN_TOUCH
+// This is the existing key thread. Never issue PMIC transactions from the
+// GPU thread, change the normal power cadence or reuse an old sample.
+static void sampleTouchCooling()
+{
+    using namespace nx_pulse;
+    using Display = nx769j_gpu::DisplayVote;
+    const uint64_t touch = nx769j_last_touch_abs();
+    if (!touch) return;
+    uint64_t when = 0;
+    absolutetime_to_nanoseconds(touch,&when);
+    const auto now = nowNs();
+    if (!when || now < when || now-when >= Display::AnimationNs) return;
+    const bool tail = now-when >= Display::TouchNs;
+    const uint64_t sample = __atomic_load_n(&observation,__ATOMIC_ACQUIRE);
+    uint32_t generation = 0;
+    if (!coolingDevice.owned() || policy.failed() ||
+        __atomic_load_n(&activeLevel,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&qualifying,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&device.expired,__ATOMIC_ACQUIRE) ||
+        (tail && now/1000000 - (sample >> 16) >= Display::AnimationNs/1000000) ||
+        !heat.take(now/1000000,sample,generation,tail)) return;
+    nx_observer_usb_status s{};
+    constexpr unsigned required = NX_OBSERVER_USB_LIVE | NX_OBSERVER_USB_CONFIGURED |
+        NX_OBSERVER_USB_DTR | NX_OBSERVER_USB_EDL | NX_OBSERVER_USB_XNU_WD;
+    if (nx769j_cdc_fan_sample(&s) != NX_USB_CURRENT || s.rx_generation != generation ||
+        s.state != required || s.error || s.thermal_flags || !s.kernel_heartbeat ||
+        s.kernel_heartbeat == UINT32_MAX || s.peak_dC < 450 || s.peak_dC >= 550) return;
+    const auto before = nowNs();
+    if (before < now || before-when >= Display::AnimationNs ||
+        !heat.current(before/1000000,generation)) return;
+    nx769j_scpq::Snapshot input{};
+    unsigned mv = 0;
+    const bool valid = coolingDevice.supply(mv,input) && !input.recheck() &&
+        !input.dcValid() && (input.path & 3) == 2 && input.batteryMissing() == 0;
+    const auto after = nowNs();
+    const bool fresh = valid && after >= before && after-before <= 100000000 &&
+        after-when < Display::AnimationNs && heat.current(after/1000000,generation);
+    offer(before,fresh ? mv : 0,fresh ? &input : nullptr,generation,when+Display::AnimationNs,tail);
+    IOLog("NX769J FAN demand hot=%d sample=%u mv=%u us=%llu\n",s.peak_dC,
+          unsigned(fresh),mv,(unsigned long long)((after-before)/1000));
+}
+#endif
+static nx_cooling::Owner<CoolingDevice> cooling(coolingDevice,nx769j_power::appsDrv2);
+static nx769j_power_state coolingState;
+}
+extern "C" int nx769j_cooling_bind(void);
+extern "C" int nx769j_cooling_bind(void)
+{
+    if (coolingState.retired && (coolingState.attempted || !cooling.beginRetry())) return 0;
+    const auto backend = cooling.backend();
+    return nx769j_power_adapter_initialize(&coolingState,&backend);
+}
+// Called on the startup thread after the manager has unwound the
+// rejected probe. A claim, including a partial one, is never retried.
+extern "C" int nx769j_cooling_input_pending(void);
+extern "C" int nx769j_cooling_input_pending(void)
+{
+    return coolingState.retired && !coolingState.attempted && cooling.awaitingInput() &&
+        !__atomic_load_n(&nx_pulse::halted, __ATOMIC_ACQUIRE);
+}
+extern "C" void nx769j_fan_cutoff(void);
+extern "C" void nx769j_fan_cutoff(void) { nx_pulse::emergencyStop(); }
+
+// Read the existing supervised SID7/SCPQ observation. No SPMI transaction,
+// PMIC write or additional thermal sampler runs on the GMU thread.
+extern "C" unsigned nx769j_gpu_supply_mv(int peak);
+extern "C" unsigned nx769j_gpu_supply_mv(int peak)
+{
+    using namespace nx_pulse;
+    const auto sample = __atomic_load_n(&observation,__ATOMIC_ACQUIRE);
+    const auto level = __atomic_load_n(&activeLevel,__ATOMIC_ACQUIRE);
+    const auto rpm = __atomic_load_n(&tachRpm,__ATOMIC_ACQUIRE);
+    bool limited = false;
+    const auto mv = nx769j_gpu::supplyMv(sample,nowNs()/1000000,peak,level,rpm,&limited);
+#ifdef NX769J_FAN_TOUCH
+    waitingForFan = false;
+#endif
+    if (!coolingDevice.owned() || policy.failed() ||
+        __atomic_load_n(&device.expired,__ATOMIC_ACQUIRE) ||
+        sample != __atomic_load_n(&observation,__ATOMIC_ACQUIRE) ||
+        level != __atomic_load_n(&activeLevel,__ATOMIC_ACQUIRE) ||
+        rpm != __atomic_load_n(&tachRpm,__ATOMIC_ACQUIRE)) return 0;
+#ifdef NX769J_FAN_TOUCH
+    // A fan starting its Hall window still reports zero level and RPM.
+    // A cooler poll in that window cannot count as a stopped fan.
+    if (__atomic_load_n(&qualifying,__ATOMIC_ACQUIRE)) return 0;
+    waitingForFan = limited;
+#endif
+    return mv;
+}
+#ifdef NX769J_FAN_TOUCH
+extern "C" unsigned nx769j_gpu_fan_demand(uint32_t, uint32_t, bool);
+extern "C" unsigned nx769j_gpu_fan_demand(uint32_t generation, uint32_t beat, bool eligible)
+{
+    using namespace nx_pulse;
+    const bool blocked = eligible && waitingForFan;
+    heat.observe(nowNs()/1000000,generation,beat,blocked);
+    return unsigned(blocked);
+}
+#endif
+#endif
+
 extern "C" void
 nx769j_keys_start(void)
 {
@@ -582,15 +940,8 @@ nx769j_keys_start(void)
 	if (fMode == 0) {
 		return;
 	}
-	if (!fBusLock) fBusLock = IOLockAlloc();
-	if (!fBusLock) {
-		IOLog("NX769J KEYS no observer lock\n");
-		return;
-	}
-	fCore = reinterpret_cast<volatile uint32_t *>(ml_io_map(kSpmiCore, 0x10000));
-	fObs = reinterpret_cast<volatile uint32_t *>(ml_io_map(kSpmiObsrvr, 0x80000));
-	if (!fCore || !fObs) {
-		IOLog("NX769J KEYS no arbiter mapping: core %d obs %d\n", fCore != nullptr, fObs != nullptr);
+	if (!mapObserver()) {
+		IOLog("NX769J KEYS no observer or arbiter mapping\n");
 		return;
 	}
 	fPonApid = findApid(kPpidPon);
@@ -615,17 +966,33 @@ nx769j_keys_start(void)
 #ifdef NX769J_KEY_MONITOR
 	const bool powerSurvey = bootArg("nx769j-power-ro") == 1 && bootArg("nx769j-kick") == 1 &&
 	    bootArg("nx769j-epss") == 1 && bootArg("native-ufs-root") == 1;
+	// Independent of BCL voting. The QBG voltages are historical.
+	fResidentPmicSurvey = bootArg("nx769j-pmic-ro") == 1 && bootArg("native-ufs-root") == 1 &&
+	    bootArg("nx769j-ufs-ro") == 1 && bootArg("nx769j-cdc-wd") == 1 &&
+	    bootArg("nx769j-cdc-early") == 1;
+#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
+	if (fResidentPmicSurvey) {
+		inspectFanRoute();
+		fLocalAdc[0] = findApid(0x147);
+		fLocalAdc[1] = findApid(0x747);
+		if (bootArg("nx769j-fan-ro") != 1) reportFan();
+	}
+#endif
 	if (bootArg("nx769j-bcl") == 1 || powerSurvey) {
 		fBclApid[0] = findApid(0x147);
 		fBclApid[1] = findApid(0x747);
 		__atomic_store_n(&fBclReady, true, __ATOMIC_RELEASE);
 		IOLog("NX769J BCL routes sid1=%d sid7=%d\n", fBclApid[0], fBclApid[1]);
-		if ((powerSurvey || bootArg("nx769j-qbg-ro") == 1) && bootArg("nx769j-cdc-wd") == 1 &&
+	}
+	if (fResidentPmicSurvey || bootArg("nx769j-bcl") == 1 || powerSurvey) {
+		if ((fResidentPmicSurvey || powerSurvey || bootArg("nx769j-qbg-ro") == 1) && bootArg("nx769j-cdc-wd") == 1 &&
 		    bootArg("nx769j-cdc-early") == 1 && bootArg("nx769j-ufs-ro") == 1) {
 			if (bootArg("nx769j-fan-ro") == 1) reportFan();
 			fQbgApid = findApid(nx769j_qbg::Ppid);
+			fCurrentSelectorApid = findApid(0x086);
 			if (fQbgApid < 0) IOLog("NX769J QBG unavailable no route\n");
-			if (powerSurvey || bootArg("nx769j-scpq-ro") == 1) {
+			if (fCurrentSelectorApid < 0) IOLog("NX769J QBG current selector unavailable\n");
+			if (fResidentPmicSurvey || powerSurvey || bootArg("nx769j-scpq-ro") == 1) {
 				for (unsigned i = 0; i < nx769j_scpq::Count; ++i) {
 					unsigned j = 0;
 					while (j < i && nx769j_scpq::Registers[j].ppid != nx769j_scpq::Registers[i].ppid) ++j;

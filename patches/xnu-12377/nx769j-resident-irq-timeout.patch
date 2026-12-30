@@ -1,0 +1,182 @@
+Measure outer identified wakeups on the Resident development kernel.
+Keep the original interrupt timeout policy and eight fatal callers.
+
+--- a/osfmk/kern/waitq.c
++++ b/osfmk/kern/waitq.c
+@@ -1632,6 +1632,94 @@
+ 	return THREAD_NULL;
+ }
+
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(__arm64__) && (DEVELOPMENT || DEBUG) && SCHED_HYGIENE_DEBUG
++#define NX_WQ_TIMING 1
++/* Resident only. The board timebase is 19.2 MHz. A slot has one
++ * writer, the local CPU with preemption disabled. Only the timeout
++ * path on that CPU looks at active, while interrupts are still off. */
++#define NX_WQ_CPUS 8u
++#define NX_WQ_SLOW_TICKS 1920u
++struct nx_wq_marks {
++	uint64_t start, locked, adjusted, ran, unlocked;
++};
++struct nx_wq_slot {
++	struct nx_wq_marks active;
++	uint64_t seq, peak, phase[4];
++} __attribute__((aligned(128)));
++static struct nx_wq_slot nx_wq_slots[NX_WQ_CPUS];
++
++static bool
++nx_wq_parts(const struct nx_wq_marks *m, uint64_t parts[4])
++{
++	if (!m->start || m->locked < m->start || m->adjusted < m->locked ||
++	    m->ran < m->adjusted || m->unlocked < m->ran) return false;
++	parts[0] = m->locked - m->start;
++	parts[1] = m->adjusted - m->locked;
++	parts[2] = m->ran - m->adjusted;
++	parts[3] = m->unlocked - m->ran;
++	return true;
++}
++
++bool nx769j_waitq_panic(const kern_timeout_t *, uint64_t, uint64_t, uint64_t *);
++bool
++nx769j_waitq_panic(const kern_timeout_t *to, uint64_t start, uint64_t end, uint64_t *parts)
++{
++	unsigned cpu = cpu_number();
++	if (cpu >= NX_WQ_CPUS || to != &current_thread()->machine.int_timeout) return false;
++	const struct nx_wq_marks *m = &nx_wq_slots[cpu].active;
++	return m->start == start && m->unlocked <= end && nx_wq_parts(m, parts);
++}
++
++/* Only publish slow samples, after splx. The peak and all four phases
++ * describe the same wake. The even sequence divided by two is the count. */
++static void
++nx_wq_accumulate(struct nx_wq_slot *slot, const struct nx_wq_marks *m)
++{
++	uint64_t parts[4];
++	if (m->unlocked < m->start || m->unlocked - m->start < NX_WQ_SLOW_TICKS ||
++	    !nx_wq_parts(m, parts)) return;
++	uint64_t elapsed = m->unlocked - m->start;
++	uint64_t seq = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
++	__atomic_store_n(&slot->seq, seq + 1, __ATOMIC_RELAXED);
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++	if (elapsed > __atomic_load_n(&slot->peak, __ATOMIC_RELAXED)) {
++		__atomic_store_n(&slot->peak, elapsed, __ATOMIC_RELAXED);
++		for (unsigned i = 0; i < 4; i++)
++			__atomic_store_n(&slot->phase[i], parts[i], __ATOMIC_RELAXED);
++	}
++	__atomic_store_n(&slot->seq, seq + 2, __ATOMIC_RELEASE);
++}
++#endif
++
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++/* Called only by the preview status worker. Defer a racing read until
++ * the next heartbeat instead of waiting for the scheduler. */
++void nx769j_waitq_report(void);
++void
++nx769j_waitq_report(void)
++{
++#if defined(__arm64__) && (DEVELOPMENT || DEBUG) && SCHED_HYGIENE_DEBUG
++	static uint64_t reported[NX_WQ_CPUS];
++	for (unsigned cpu = 0; cpu < NX_WQ_CPUS; cpu++) {
++		struct nx_wq_slot *slot = &nx_wq_slots[cpu];
++		uint64_t seq = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
++		if ((seq & 1) || seq == reported[cpu]) continue;
++		uint64_t peak = __atomic_load_n(&slot->peak, __ATOMIC_RELAXED);
++		uint64_t parts[4];
++		for (unsigned i = 0; i < 4; i++)
++			parts[i] = __atomic_load_n(&slot->phase[i], __ATOMIC_RELAXED);
++		__atomic_thread_fence(__ATOMIC_ACQUIRE);
++		if (__atomic_load_n(&slot->seq, __ATOMIC_RELAXED) != seq) continue;
++		reported[cpu] = seq;
++		printf("NX769J WAITQ cpu=%u slow=%llu peak_ticks=%llu lock=%llu pri=%llu go=%llu unlock=%llu\n",
++		    cpu, (unsigned long long)(seq >> 1), (unsigned long long)peak,
++		    (unsigned long long)parts[0], (unsigned long long)parts[1],
++		    (unsigned long long)parts[2], (unsigned long long)parts[3]);
++	}
++#endif
++}
++#endif
++
+ __mockable void
+ waitq_resume_identified_thread(
+ 	waitq_t                 waitq,
+@@ -1640,16 +1728,47 @@
+ 	waitq_wakeup_flags_t    flags)
+ {
+ 	spl_t spl = splsched();
++#ifdef NX_WQ_TIMING
++	struct nx_wq_marks marks = {};
++	struct nx_wq_slot *slot = NULL;
++	if (spl) {
++		marks.start = current_thread()->machine.int_timeout.start_mt;
++		unsigned cpu = cpu_number();
++		if (marks.start && cpu < NX_WQ_CPUS) slot = &nx_wq_slots[cpu];
++	}
++#endif
+
+ 	thread_lock(thread);
++#ifdef NX_WQ_TIMING
++	if (slot) marks.locked = ml_get_timebase();
++#endif
+
+ 	assert((thread->state & (TH_WAIT | TH_WAKING)) == (TH_WAIT | TH_WAKING));
+
+ 	maybe_adjust_thread_pri(thread, flags, waitq);
++#ifdef NX_WQ_TIMING
++	if (slot) marks.adjusted = ml_get_timebase();
++#endif
+ 	thread_go(thread, result, (flags & WAITQ_HANDOFF));
++#ifdef NX_WQ_TIMING
++	if (slot) marks.ran = ml_get_timebase();
++#endif
+
+ 	thread_unlock(thread);
++#ifdef NX_WQ_TIMING
++	if (slot) {
++		marks.unlocked = ml_get_timebase();
++		slot->active = marks;
++	}
++#endif
+ 	splx(spl);
++#ifdef NX_WQ_TIMING
++	/* The original threadq preemption hold still pins this CPU. */
++	if (slot) {
++		slot->active.start = 0;
++		nx_wq_accumulate(slot, &marks);
++	}
++#endif
+
+ 	enable_preemption(); // balance disable upon pulling thread
+ }
+--- a/osfmk/kern/timeout.c
++++ b/osfmk/kern/timeout.c
+@@ -305,5 +305,31 @@
+ 		}
+ 	}
+
++#if (DEVELOPMENT || DEBUG) && defined(__arm64__)
++	/* The resident observer only gets the first bounded panic string.
++	 * Collect callers after the fatal decision, never on the IRQ fast path. */
++	if (type == KERN_TIMEOUT_INTERRUPT) {
++		uintptr_t pc[8] = { 0 };
++		unsigned int n = backtrace(pc, 8, NULL, NULL);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(__arm64__) && (DEVELOPMENT || DEBUG) && SCHED_HYGIENE_DEBUG
++		extern bool nx769j_waitq_panic(const kern_timeout_t *, uint64_t, uint64_t, uint64_t *);
++		uint64_t parts[4];
++		if (nx769j_waitq_panic(to, start_mt, end_mt, parts)) {
++			panic_plain("%s %s nx_irq[%u]=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx nx_wq_ticks=%llu,%llu,%llu,%llu (start: %llu, end: %llu)%s",
++			    prefix, duration, n, (unsigned long long)pc[0], (unsigned long long)pc[1],
++			    (unsigned long long)pc[2], (unsigned long long)pc[3],
++			    (unsigned long long)pc[4], (unsigned long long)pc[5],
++			    (unsigned long long)pc[6], (unsigned long long)pc[7],
++			    (unsigned long long)parts[0], (unsigned long long)parts[1],
++			    (unsigned long long)parts[2], (unsigned long long)parts[3], start_mt, end_mt, cpi);
++		}
++#endif
++		panic_plain("%s %s nx_irq[%u]=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx (start: %llu, end: %llu)%s",
++		    prefix, duration, n, (unsigned long long)pc[0], (unsigned long long)pc[1],
++		    (unsigned long long)pc[2], (unsigned long long)pc[3],
++		    (unsigned long long)pc[4], (unsigned long long)pc[5],
++		    (unsigned long long)pc[6], (unsigned long long)pc[7], start_mt, end_mt, cpi);
++	}
++#endif
+ 	panic_plain("%s %s (start: %llu, end: %llu)%s", prefix, duration, start_mt, end_mt, cpi);
+ }

@@ -35,6 +35,9 @@ unsigned nx769j_hot_profile(void);
 static unsigned nx769j_hot_profile(void) { return 0; }
 #endif
 void nx769j_opp_touch(uint64_t now);
+#if defined(NX769J_TB_BRIDGE) && NX769J_TB_BRIDGE
+void tb710fu_interaction_started(uint64_t);
+#endif
 uint32_t nx769j_gop_copy_number(void);
 int nx769j_hid_touch(const uint8_t *report, unsigned size);
 uint32_t nx769j_ui_trace_active(void);
@@ -151,6 +154,9 @@ uint32_t read_touch_addr()
 DigitizerDelivery delivery;
 TouchRate rate{};
 uint64_t lastTouchAbs;
+// The Goodix worker publishes one word for readers on other CPUs. An
+// active contact has no deadline. A lift publishes its time in Mach ticks.
+uint64_t physicalContact;
 
 unsigned long long micros(uint64_t ticks)
 {
@@ -278,6 +284,9 @@ struct Replay {
 		if (!samples) {
 			traceUntil = began + path.duration() + 2050000;
 			__atomic_store_n(&trace, id, __ATOMIC_RELEASE);
+#if defined(NX769J_TB_BRIDGE) && NX769J_TB_BRIDGE
+			tb710fu_interaction_started(done);
+#endif
 		}
 		x = px;
 		y = py;
@@ -297,6 +306,10 @@ void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = f
 	static EdgeContact edges[kMaxContacts];
 	static unsigned logged;
 	const uint64_t now = mach_absolute_time();
+	if (!reset && frame.count)
+		__atomic_store_n(&physicalContact, UINT64_MAX, __ATOMIC_RELEASE);
+	else if (__atomic_load_n(&physicalContact, __ATOMIC_RELAXED) == UINT64_MAX)
+		__atomic_store_n(&physicalContact, now, __ATOMIC_RELEASE);
 	rate.sample(now, reset ? 0 : frame.mask);
 	DigitizerReport report;
 	contacts.update(frame, [&](const Contact &contact, bool down, bool first) {
@@ -313,8 +326,15 @@ void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = f
 	bool accepted = delivery.submit(frame, send_report);
 	if (accepted && !reset) {
 		const uint64_t done = mach_absolute_time();
-		if (rate.delivered(done, delivery.delivered))
+#if defined(NX769J_TB_BRIDGE) && NX769J_TB_BRIDGE
+		const bool first = !rate.hidMask;
+#endif
+		if (rate.delivered(done, delivery.delivered)) {
 			__atomic_store_n(&lastTouchAbs, done, __ATOMIC_RELEASE);
+#if defined(NX769J_TB_BRIDGE) && NX769J_TB_BRIDGE
+			if (first) tb710fu_interaction_started(done);
+#endif
+		}
 		if (delivery.delivered.count) nx769j_opp_touch(now);
 	}
 	for (unsigned i = 0; i < report.count(); ++i) {
@@ -507,6 +527,20 @@ extern "C" uint32_t nx769j_ui_trace_active(void)
 extern "C" uint64_t nx769j_last_touch_abs(void)
 {
 	return __atomic_load_n(&nx769j_touch::lastTouchAbs, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool nx769j_touch_busy(void)
+{
+	const uint64_t physical = __atomic_load_n(&nx769j_touch::physicalContact, __ATOMIC_ACQUIRE);
+	if (physical == UINT64_MAX) return true;
+	const uint64_t movement = nx769j_last_touch_abs();
+	const uint64_t last = physical > movement ? physical : movement;
+	if (!last) return false;
+	const uint64_t now = mach_absolute_time();
+	if (now < last) return true;
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(now - last, &ns);
+	return ns < 250000000ULL;
 }
 #endif
 

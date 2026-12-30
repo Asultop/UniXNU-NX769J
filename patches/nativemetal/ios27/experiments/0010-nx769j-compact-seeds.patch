@@ -1,0 +1,204 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3133,4 +3133,5 @@
+
+ extern "C" void nm_v2_batch_mark_nx_scanout(NmV2CommandBatch *);
++extern "C" int32_t nm_v2_nx_omit_surface_seeds(NmV2Device *, const NmV2CommandBatch *, uint64_t);
+
+ static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
+@@ -8554,5 +8555,32 @@
+         }
+     };
+-    if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
++    // Only the board's compact method 19 omits ordinary IOSurface tags.
++    // The Rust query validates this live device, batch and generation.
++    // Never hold the root condition across an FFI or the actual commit.
++    bool compact = false;
++    if (!cpuTagDisabled && outFence && _directCommitLock && _ioSurfaceRootCond &&
++        _liveIoSurfaceRoots && _liveNoCopyRoots && _backendBox && _backendBox->_dev == _dev &&
++        _devInfo.chip_id == NM_ADRENO750_CHIP_ID && nx_display_scheduler() &&
++        nm_v2_nx_omit_surface_seeds(_dev, batch, _devInfo.address_space_generation) == 1) {
++        [_ioSurfaceRootCond lock];
++        compact = !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted && !_liveUnverifiedNoCopyCount &&
++            _liveNoCopyTotalCount.load(std::memory_order_acquire) == _liveNoCopyRoots.count;
++        if (compact) {
++            // Managed markers affect Rust cache planning even on untagged
++            // kernels. Uncertain aliases and transitions retain the full path.
++            for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
++                if (!nc || nc->_backendBox != _backendBox || !nc->_vmVerified || nc->_countedUnverified ||
++                    nc->_allViewsManaged || nc->_allViewsManagedAtomic.load(std::memory_order_acquire) ||
++                    nc->_managedTagDraining || nc->_retiringForDealloc || nc->_state != NMV2NoCopyRootStateActive ||
++                    !nc->_res.token_id || nc->_res.token_generation != _devInfo.address_space_generation ||
++                    !nc->_refCount.load(std::memory_order_acquire)) {
++                    compact = false;
++                    break;
++                }
++            }
++        }
++        [_ioSurfaceRootCond unlock];
++    }
++    if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled || compact) {
+         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+         if (crc == NM_V2_OK) {
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2161,4 +2161,65 @@
+         };
+         nm_v2_wait_fence(dev, target, timeout_ns)
++    })
++}
++
++// NX769J compact Method 19 carries no ordinary IOSurface seed. The
++// caller separately checks managed NoCopy roots. This is a read-only
++// hint, never a substitute for batch_commit_impl's validation and pins.
++fn nx_compact_seed_gate(
++    d: &NmV2Device,
++    b: &NmV2CommandBatch,
++    generation: u64,
++    chip: u32,
++) -> bool {
++    use backend_xnu_adreno::abi::{NATIVE_ADRENO_ABI_VERSION, params_flags as f};
++    const BOARD: u32 = f::HOST_IMPORT | f::SUBMIT_MANIFEST | (1 << 24) | (1 << 25);
++    if generation == 0 || d.device_id == 0 || b.owner_device_id != d.device_id
++        || d.chip_id != chip || b.nx_scanout.load(Ordering::Acquire)
++    {
++        return false;
++    }
++    let Ok(g) = d.inner.lock() else { return false; };
++    let params = g.backend.params();
++    if params.abi_version != NATIVE_ADRENO_ABI_VERSION || params.abi_version != 2
++        || params.flags & !f::OWNED_COHERENT != BOARD
++        || !g.backend.manifest_submit_active() || g.backend.manifest_flex_active()
++        || g.backend.device_info().chip_id != chip || g.backend.queue_id() == 0
++        || g.backend.address_space_generation() != generation
++        || g.registry.address_space_generation() != generation
++    {
++        return false;
++    }
++    // Match commit's d.inner -> plan order. No reference survives this call.
++    let Ok(p) = b.plan.lock() else { return false; };
++    if p.active_pass_id() != 0 || p.op_count() == 0 { return false; }
++    let mut imported = 0;
++    for tok in p.lease_tokens() {
++        if g.registry.get_live(tok).is_err() { return false; }
++        let root = g.root_bo_token(tok);
++        if g.is_view_token(root.id) { return false; }
++        if g.backend.is_imported_id(root.id) {
++            if (root != tok && g.registry.get_live(root).is_err()) || g.backend.bo_descriptor(root).is_none() {
++                return false;
++            }
++            imported += 1;
++            if imported > backend_xnu_adreno::abi::NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES {
++                return false;
++            }
++        }
++    }
++    imported != 0
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_nx_omit_surface_seeds(
++    dev: *mut NmV2Device,
++    batch: *const NmV2CommandBatch,
++    generation: u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || batch.is_null() { return 0; }
++        let (d, b) = unsafe { (&*dev, &*batch) };
++        i32::from(nx_compact_seed_gate(d, b, generation, native_metal_schema::ADRENO750_CHIP_ID))
+     })
+ }
+@@ -17570,4 +17631,93 @@
+     }
+
++
++    #[test]
++    fn nx_compact_seed_gate_matches_legacy_wire_and_rejects_foreign_or_stale_plans() {
++        use backend_xnu_adreno::abi::params_flags as f;
++        const COMPACT: u32 = f::HOST_IMPORT | f::SUBMIT_MANIFEST | (1 << 24) | (1 << 25);
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.params_flags = COMPACT;
++        let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
++        let other = device_create_with_backend(XnuAdrenoBackend::new(
++            backend_xnu_adreno::transport::MockXnuTransport::default(), 1).unwrap());
++        let d = unsafe { &*dev };
++        let mut batch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        let allowed = || nx_compact_seed_gate(d, unsafe { &*batch }, 1, ADRENO740_CHIP_ID);
++        assert!(!allowed()); // empty plan
++        assert_eq!(nm_v2_nx_omit_surface_seeds(core::ptr::null_mut(), batch, 1), 0);
++        assert_eq!(nm_v2_nx_omit_surface_seeds(dev, core::ptr::null(), 1), 0);
++        let mut a = vec![0u8; 8192];
++        let mut b = vec![0u8; 8192];
++        let import = |v: &mut [u8]| {
++            let mut res = NmV2ResourceInfo::default();
++            let addr = ((v.as_mut_ptr() as usize + 4095) & !4095) as u64;
++            let mut mask = 0;
++            assert_eq!(nm_v2_resource_alloc_ex(dev, ResourceKind::Buffer as u16, 4096, 4096,
++                PixelFormat::None as u16, ImageLayout::Linear as u16, 0, 0, 0, addr,
++                ACCESS_READ | ACCESS_WRITE, &mut mask, &mut res), NM_V2_OK);
++            res
++        };
++        let src = import(&mut a);
++        let dst = import(&mut b);
++        let copy = || assert_eq!(nm_v2_batch_blit_copy_buffer(batch, src.token_id, src.token_generation,
++            src.token_kind, src.token_flags, 0, dst.token_id, dst.token_generation, dst.token_kind,
++            dst.token_flags, 0, 256), NM_V2_OK);
++        copy();
++        let plan = unsafe { &*batch };
++        assert!(allowed());
++        // The real entry point requires an A750. The host transport reports A740.
++        assert_eq!(nm_v2_nx_omit_surface_seeds(dev, batch, 1), 0);
++        assert!(!nx_compact_seed_gate(unsafe { &*other }, plan, 1, ADRENO740_CHIP_ID));
++        for epoch in [0,2,u64::MAX] {
++            assert!(!nx_compact_seed_gate(d, plan, epoch, ADRENO740_CHIP_ID));
++        }
++        plan.nx_scanout.store(true, Ordering::Release);
++        assert!(!allowed());
++        plan.nx_scanout.store(false, Ordering::Release);
++        for bit in [0,2,3,4,5,6,7,8,24,25,31] {
++            let mut g = d.inner.lock().unwrap();
++            g.backend.transport_mut().params_flags = COMPACT ^ (1u32 << bit);
++            g.backend.has_memory_pressure().unwrap();
++            drop(g);
++            assert!(!allowed(), "unexpected compact approval for changed bit {bit}");
++        }
++        let mut g = d.inner.lock().unwrap();
++        g.backend.transport_mut().params_flags = COMPACT | f::OWNED_COHERENT;
++        g.backend.has_memory_pressure().unwrap();
++        drop(g);
++        assert!(allowed());
++        let seed = NmV2ImportSeed { token_id: src.token_id, seed: 42, reserved: 0 };
++        let mut fence = 0;
++        assert_eq!(nm_v2_batch_commit_with_seeds(dev,batch,&seed,1,&mut fence), NM_V2_OK);
++        assert_eq!(fence,1);
++        assert_eq!(nm_v2_wait_fence(dev,fence,1_000_000_000),NM_V2_OK);
++        let wire = |dev: &NmV2Device| {
++            let g = dev.inner.lock().unwrap();
++            let t = g.backend.transport();
++            (t.last_manifest_flags,t.last_manifest_accesses.clone())
++        };
++        let first = wire(d);
++        assert_eq!(first.1.len(),2);
++        assert!(first.1.iter().all(|v| v.3==0));
++        assert!(!allowed()); // committed plan is now empty
++        copy();
++        assert!(allowed());
++        assert_eq!(nm_v2_batch_commit(dev,batch,&mut fence),NM_V2_OK);
++        assert_eq!(fence,2);
++        assert_eq!(nm_v2_wait_fence(dev,fence,1_000_000_000),NM_V2_OK);
++        let second = wire(d);
++        assert_eq!(first,second);
++        copy();
++        assert_eq!(nm_v2_resource_destroy(dev,src.token_id,src.token_generation,
++            src.token_kind,src.token_flags),NM_V2_OK);
++        assert!(!allowed());
++        assert_ne!(nm_v2_batch_commit(dev,batch,&mut fence),NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev,dst.token_id,dst.token_generation,
++            dst.token_kind,dst.token_flags),NM_V2_OK);
++        nm_v2_batch_destroy(batch);
++        nm_v2_device_destroy(dev);
++        nm_v2_device_destroy(other);
++    }
+     #[test]
+     fn ffi_method19_import_seeds_and_r21_status_page_and_pressure_trim() {

@@ -1,0 +1,50 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9305,9 +9305,12 @@
+         BOOL anyBusy = NO;
+         for (NMV2ShadowSyncEntry *e in merged) {
+             NMV2IoSurfaceShadowRoot *r = e->_root;
+-            const BOOL wantShared = canShareReadLocked(e);
+-            if (r->_reserved ||
+-                (!wantShared && r->_sharedReadCount > 0u) ||
++            // An IOSurface producer can change the seed independently of _shadowCond.
++            // Every retry rebuilds these private entries. Save the validated mode so
++            // an active shared reader can never be joined by an exclusive claim.
++            e->_isSharedRead = canShareReadLocked(e);
++            if (r->_reserved || r->_sharedReadCount == UINT32_MAX ||
++                (!e->_isSharedRead && r->_sharedReadCount > 0u) ||
+                 [self _hasInFlightDirectAccessOverlappingLocked:r->_physRange
+                                                      writesOnly:NO
+                                                gpuSubmittedOnly:NO
+@@ -9327,12 +9330,10 @@
+         // Atomically claim ALL reservations and register direct-access lease under the SAME lock!
+         for (NMV2ShadowSyncEntry *e in merged) {
+             NMV2IoSurfaceShadowRoot *r = e->_root;
+-            if (canShareReadLocked(e)) {
++            if (e->_isSharedRead) {
+                 r->_sharedReadCount += 1u;
+-                e->_isSharedRead = YES;
+             } else {
+                 r->_reserved = YES;
+-                e->_isSharedRead = NO;
+                 if ((e->_accessFlags & (kNMV2ShadowAccessShadowWrite | kNMV2ShadowAccessDirectWrite)) != 0u) {
+                     r->_pendingWriteback = YES;
+                 }
+@@ -9921,10 +9922,14 @@
+         [_shadowCond lock];
+         for (NMV2ShadowSyncEntry *e in entries) {
+             NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
+-            if (r && !e->_isSharedRead &&
++            if (r && !e->_isSharedRead && r->_reserved && r->_sharedReadCount == 0u &&
++                !r->_faulted && r->_state == NMV2IoSurfaceShadowRootStateActive &&
+                 e->_accessFlags == kNMV2ShadowAccessShadowRead &&
+                 r->_shadowHasValidData && !r->_shadowUploadHadDirectAlias &&
+-                !r->_pendingWriteback) {
++                !r->_directNeedsCpuClean && !r->_pendingWriteback &&
++                r->_pendingCommittedWriteCount == 0u && r->_iosurface &&
++                IOSurfaceGetSeed(r->_iosurface) == r->_lastSyncedSeed &&
++                ![self _hasCommittedDirectWriteOverlappingLocked:r->_physRange]) {
+                 r->_reserved = NO;
+                 r->_sharedReadCount += 1u;
+                 e->_isSharedRead = YES;

@@ -1,0 +1,119 @@
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -108,6 +108,10 @@
+     uint64_t byte_len;
+ };
+ class NativeAdrenoVm final {
++    class SubmitPair;
++    IOReturn publishResolved(const NativeAdrenoSubmitManifest *resolved,bool is_ws,SubmitPair *pair);
++    void resolveSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
++                       int32_t owner_pid,bool is_ws,SubmitPair *pair);
+     enum : uint8_t { AliasSelf = 1, AliasOwned = 2 };
+     struct AliasEdge { uint32_t a, b; }; /* symmetric live imported alias pair (a < b, mappings_[] indices) */
+     struct Mapping {
+@@ -287,6 +291,8 @@
+     IOReturn publishMappedScoped(const uint64_t *import_handles,size_t import_count,
+                                  const uint64_t *gpu_write_handles=nullptr,size_t gpu_write_count=0);
+     IOReturn acquireImportedScoped(const uint64_t *write_handles,size_t write_count);
++    IOReturn resolveAndPublish(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
++                               int32_t owner_pid,bool is_ws);
+     /* OBS-3 manifest resolution, same-VM physical-page alias closure, and audit counters. */
+     void obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
+                          int32_t owner_pid,bool is_ws);
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -937,7 +937,48 @@
+     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
+     return kIOReturnSuccess;
+ }
++// One exact comparison during one locked submission. The VM owns the
++// descriptors and their immutable prepared spans until the gate drops.
++// No proof is attached to a mapping, a job, a fence or an acquire batch.
++class NativeAdrenoVm::SubmitPair final {
++    struct View {
++        const NativeAdrenoMemory *memory;
++        const NativeAdrenoPhysicalSpan *spans;
++        const IOMemoryDescriptor *descriptor;
++        bool matches(const NativeAdrenoMemory *m) const {
++            return memory==m && spans==m->spans() && descriptor==m->importedDescriptor();
++        }
++    };
++    View x{},y{};
++    size_t bytes=0,count=0;
++public:
++    bool compare(const NativeAdrenoMemory *a,const NativeAdrenoMemory *b) {
++        if(bytes && ((x.matches(a) && y.matches(b)) || (x.matches(b) && y.matches(a))) &&
++           nx769j_alias::eligible(a) && nx769j_alias::eligible(b) &&
++           a->bytes()==bytes && b->bytes()==bytes && a->spanCount()==count && b->spanCount()==count)
++            return true;
++        if(!nx769j_alias::same(a,b))return false;
++        x={a,a->spans(),a->importedDescriptor()};
++        y={b,b->spans(),b->importedDescriptor()};
++        bytes=a->bytes();
++        count=a->spanCount();
++        return true;
++    }
++};
++
++IOReturn NativeAdrenoVm::resolveAndPublish(const NativeAdrenoSubmitManifest *in,
++    NativeAdrenoSubmitManifest *resolved,int32_t owner_pid,bool is_ws)
++{
++    SubmitPair pair;
++    resolveSubmit(in,resolved,owner_pid,is_ws,&pair);
++    return publishResolved(resolved,is_ws,&pair);
++}
++
+ IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws)
++{
++    return publishResolved(resolved,is_ws,nullptr);
++}
++IOReturn NativeAdrenoVm::publishResolved(const NativeAdrenoSubmitManifest *resolved,bool is_ws,SubmitPair *pair)
+ {
+     if(!resolved || !resolved->complete || !maintainScoped())return publishMapped();
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+@@ -1010,7 +1051,10 @@
+ #if defined(NX769J_GPU_IMPORT_ALIAS) && NX769J_GPU_IMPORT_ALIAS
+         // CPU-tag hits above did no work and cannot cover a peer.
+         const bool eligible=m.alias_peers && !m.alias_flags && !alias_degraded_ && !imported_aliases_owned_;
+-        if(eligible && published.prior(m.memory,min_lo,sub_bytes,gpu_writes)) {
++        auto compare=[pair](const NativeAdrenoMemory *a,const NativeAdrenoMemory *b) {
++            return pair ? pair->compare(a,b) : nx769j_alias::same(a,b);
++        };
++        if(eligible && published.priorChecked(m.memory,min_lo,sub_bytes,gpu_writes,compare)) {
+             static uint64_t hits,kib;
+             ++hits;kib+=sub_bytes>>10;
+             if(hits==1 || !(hits&1023))
+@@ -1526,6 +1570,11 @@
+ }
+ void NativeAdrenoVm::obs3AuditSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
+     int32_t owner_pid,bool is_ws)
++{
++    resolveSubmit(in,resolved,owner_pid,is_ws,nullptr);
++}
++void NativeAdrenoVm::resolveSubmit(const NativeAdrenoSubmitManifest *in,NativeAdrenoSubmitManifest *resolved,
++    int32_t owner_pid,bool is_ws,SubmitPair *pair)
+ {
+     if(!resolved)return;
+     memset(resolved,0,sizeof(*resolved));
+@@ -1612,7 +1661,8 @@
+                 // Identical, non-self-aliasing spans project to the same
+                 // offsets. Avoid sorting and probing thousands of pages.
+                 if(!src->alias_flags && !dst.alias_flags && decl_lo==0 &&
+-                   decl_hi==src->memory->bytes() && nx769j_alias::same(src->memory,dst.memory)) {
++                   decl_hi==src->memory->bytes() && (pair ? pair->compare(src->memory,dst.memory) :
++                       nx769j_alias::same(src->memory,dst.memory))) {
+                     const uint32_t pages=(uint32_t)(decl_hi>>12);
+                     if(!obs3MergeEntry(resolved,dst.handle,0,pages,e.access)) {
+                         resolved->complete=false;
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -1269,8 +1269,7 @@
+         memset(&pending_manifest_,0,sizeof(pending_manifest_));
+         status=vm_->publishMappedScoped(import_handles,import_handle_count,gpu_write_handles,gpu_write_handle_count);
+     } else {
+-        vm_->obs3AuditSubmit(manifest,&pending_manifest_,owner,is_ws);
+-        status=vm_->publishMappedScoped(&pending_manifest_,is_ws);
++        status=vm_->resolveAndPublish(manifest,&pending_manifest_,owner,is_ws);
+     }
+     if(!status && sample) {
+         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);

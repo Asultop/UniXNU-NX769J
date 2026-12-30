@@ -238,6 +238,10 @@ class UserlandReportTest(unittest.TestCase):
                 "unique": 34,
                 "bytes": 123456,
             },
+            "system_groups": {
+                "root": "/private/var/containers/Shared/SystemGroup",
+                "directories": list(ROOT["USERLAND_SYSTEM_GROUPS"]),
+            },
         }
 
     def test_accepts_the_complete_d94ap_userland(self):
@@ -275,6 +279,20 @@ class UserlandReportTest(unittest.TestCase):
         self.assertEqual(checked["settings"]["path"], ROOT["USERLAND_SETTINGS_PATH"])
         report["settings"]["path"] = "/redwood/lib/libnx769j_settings_compat.dylib"
         with self.assertRaisesRegex(ValueError, "writable Data root"):
+            ROOT["check_userland_report"](report)
+
+    def test_rejects_missing_or_incomplete_system_groups(self):
+        report = self.report()
+        del report["system_groups"]
+        with self.assertRaisesRegex(ValueError, "system-group report"):
+            ROOT["check_userland_report"](report)
+        report = self.report()
+        report["system_groups"]["directories"].pop()
+        with self.assertRaisesRegex(ValueError, "system-group parent"):
+            ROOT["check_userland_report"](report)
+        report = self.report()
+        report["system_groups"]["root"] = "/private/var"
+        with self.assertRaisesRegex(ValueError, "system-group root"):
             ROOT["check_userland_report"](report)
 
     def test_rejects_partial_or_wrong_wallpaper(self):

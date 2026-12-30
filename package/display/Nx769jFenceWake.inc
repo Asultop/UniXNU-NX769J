@@ -16,7 +16,25 @@ static uint32_t nxWakeTarget;
 static void (*nxWakeSignal)(void *);
 static void *nxWakeContext;
 
-void native_adreno_register_display_wake(void (*signal)(void *), void *context) {
+#ifdef NX769J_GOP_MAINLINE
+// Current Adreno740 owns the exported watch API. Its retired prefix is
+// an additional wake reason. A zero target remains a local unlock wait.
+void native_adreno_register_display_wake(void (*)(void *), void *);
+void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool);
+void native_adreno_disarm_display_watch(void);
+
+static void nxRetiredHint(void *context) {
+    auto *lock = static_cast<IOLock *>(context);
+    if (!lock || !IOLockTryLock(lock)) return;
+    if (nxWakeSignal && __atomic_load_n(&nxWakeState, __ATOMIC_RELAXED) == NxAwaitFence) {
+        __atomic_store_n(&nxWakeState, unsigned(NxFencePosted), __ATOMIC_RELEASE);
+        nxWakeSignal(nxWakeContext);
+    }
+    IOLockUnlock(lock);
+}
+#endif
+
+static void nxRegisterDisplayWake(void (*signal)(void *), void *context) {
     IOLock *lock = __atomic_load_n(&nxWakeLock, __ATOMIC_ACQUIRE);
     if (!lock && signal && context) {
         IOLock *fresh = IOLockAlloc();
@@ -27,15 +45,22 @@ void native_adreno_register_display_wake(void (*signal)(void *), void *context) 
     }
     if (!lock) return;
     IOLockLock(lock);
-    if ((signal && context) || (!signal && context == nxWakeContext)) {
+    const bool accepted = (signal && context) || (!signal && context == nxWakeContext);
+    if (accepted) {
         __atomic_store_n(&nxWakeState, unsigned(NxOff), __ATOMIC_RELEASE);
         nxWakeSignal = signal;
         nxWakeContext = signal ? context : nullptr;
     }
     IOLockUnlock(lock);
+#ifdef NX769J_GOP_MAINLINE
+    // Unregistration can wait for an in-flight callback. Never hold
+    // its gate while the GPU owner drains it.
+    if (accepted) native_adreno_register_display_wake(signal ? nxRetiredHint : nullptr,
+                                                     signal ? lock : nullptr);
+#endif
 }
 
-void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t target, bool) {
+static void nxArmDisplayWatch(uint32_t target) {
     IOLock *lock = __atomic_load_n(&nxWakeLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
@@ -44,15 +69,33 @@ void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t target, bool) 
         __atomic_store_n(&nxWakeState, unsigned(target ? NxAwaitFence : NxAwaitUnlock), __ATOMIC_RELEASE);
     }
     IOLockUnlock(lock);
+#ifdef NX769J_GOP_MAINLINE
+    // Arming can deliver synchronously. Publish our wait state first.
+    if (target) native_adreno_arm_display_watch(0, 0, target, false);
+    else native_adreno_disarm_display_watch();
+#endif
 }
 
-void native_adreno_disarm_display_watch(void) {
+static void nxDisarmDisplayWatch(void) {
+#ifdef NX769J_GOP_MAINLINE
+    native_adreno_disarm_display_watch();
+#endif
     IOLock *lock = __atomic_load_n(&nxWakeLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
     __atomic_store_n(&nxWakeState, unsigned(NxOff), __ATOMIC_RELEASE);
     IOLockUnlock(lock);
 }
+
+#ifndef NX769J_GOP_MAINLINE
+void native_adreno_register_display_wake(void (*signal)(void *), void *context) {
+    nxRegisterDisplayWake(signal, context);
+}
+void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t target, bool) {
+    nxArmDisplayWatch(target);
+}
+void native_adreno_disarm_display_watch(void) { nxDisarmDisplayWatch(); }
+#endif
 
 // A zero fence is a driver unlock hint for a previously busy query. A
 // successful wait on one ring does not establish the global retired prefix.

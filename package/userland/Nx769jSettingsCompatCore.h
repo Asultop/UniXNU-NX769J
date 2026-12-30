@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct {
   uint64_t total_bytes;
@@ -14,6 +15,10 @@ typedef struct {
   uint64_t system_used_bytes;
   uint64_t var_used_bytes;
 } Nx769jDiskStats;
+
+static inline bool Nx769jIsWritableDataFS(const char *Name) {
+  return Name != NULL && Name[0] != '\0' && strcmp(Name, "ramfs") != 0;
+}
 
 static inline uint64_t Nx769jSaturatingAddU64(uint64_t Left, uint64_t Right) {
   return UINT64_MAX - Left < Right ? UINT64_MAX : Left + Right;

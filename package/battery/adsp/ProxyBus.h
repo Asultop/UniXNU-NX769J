@@ -3,10 +3,10 @@
 #pragma once
 #include "AdspBoot.h"
 #include "AdspRails.h"
+#include "AdspScm.h"
 #include "Drv2.h"
 
 extern "C" unsigned nx769j_adsp_power_ready(void);
-namespace nx769j_power { Drv2 appsDrv2{}; }
 namespace {
 using namespace nx769j_power;
 struct RailBus {
@@ -38,27 +38,13 @@ struct RailBus {
 };
 
 // Query the firmware's supported operations, never infer ownership from a
-// support bit. See qcom-scm.ko __qcom_scm_is_call_available and pas_supported.
-struct ScmReply { int64_t status; uint64_t value; };
+// support bit. The transport is shared with the future XNU cold-launch path.
+using ScmReply = AdspScmReply;
 static ScmReply scmQuery(bool available, unsigned pas) {
-    const uint64_t fn = available ? 0x42000601 : 0x42000207;
-    // Availability takes an owner/service/command ID. The actual SMC
-    // remains INFO_IS_CALL_AVAIL for all five operations.
     if (available ? !AdspBoot::knownCommand(pas) : (pas != AdspBoot::Dtb && pas != AdspBoot::Dsp))
         return {-1, 0};
-    uint64_t first = fn, session = 0;
-    unsigned busy = 0;
-    for (unsigned resume = 0; resume < 128; ++resume) {
-        register uint64_t x0 asm("x0") = first, x1 asm("x1") = 1;
-        register uint64_t x2 asm("x2") = available ? (0x02000200u | pas) : pas, x3 asm("x3") = 0;
-        register uint64_t x4 asm("x4") = 0, x5 asm("x5") = 0, x6 asm("x6") = session, x7 asm("x7") = 0;
-        asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
-                     :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
-        if (x0 == 1) { first = 1; session = x6; continue; }
-        if (int64_t(x0) == -12 && busy++ < 3) { first = fn; session = 0; IOSleep(30); continue; }
-        return {int64_t(x0), x1};
-    }
-    return {-1000, 0};
+    AdspScm transport;
+    return AdspPas::query(transport, available, pas);
 }
 static bool probePas() {
     const auto api = scmQuery(true, AdspBoot::Supported);

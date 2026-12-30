@@ -1,0 +1,250 @@
+--- a/HoujiDpu10Backend.cpp
++++ b/HoujiDpu10Backend.cpp
+@@ -76,7 +76,10 @@
+ constexpr uint32_t kSsppOutSize          = 0x000cu;
+ constexpr uint32_t kSsppOutXy            = 0x0010u;
+ constexpr uint32_t kSsppSrc0Addr         = 0x0014u;
++constexpr uint32_t kSsppSrc1Addr         = 0x0018u;
+ constexpr uint32_t kSsppSrc2Addr         = 0x001cu;
++constexpr uint32_t kSsppSrc3Addr         = 0x0020u;
++constexpr uint32_t kSsppMultiRect        = 0x0170u;
+ constexpr uint32_t kSsppSrcYstride0      = 0x0024u;
+ constexpr uint32_t kSsppSrcYstride1      = 0x0028u;
+ constexpr uint32_t kSsppSrcFormat        = 0x0030u;
+@@ -129,6 +132,7 @@
+ 
+ struct PipeBaseline {
+     uint32_t bootCdp = 0;
++    uint32_t src1 = 0, src3 = 0;
+     uint32_t ext[9]{};
+     uint32_t off = 0;
+     uint32_t delta = 0;
+@@ -182,6 +186,9 @@
+     // Only the serialized display loop may complete decoder recovery.
+     bool recovering = false;
+     uint32_t faultSource = 0, faultFrame = UINT32_MAX, ackMask = 0;
++    uint32_t metaAck = 0, metaFrame = UINT32_MAX;
++    bool metaStuck = false;
++    bool refreshPipes = false;
+     uint32_t ackFrame = UINT32_MAX;
+     bool replacing = false;
+     bool recurrenceLogged = false;
+@@ -391,7 +398,9 @@
+     if (p.bootCdp != kCdpRtUbwc64)
+         wr32(base + kSsppCdpCntl, p.bootCdp);
+     wr32(base + kSsppSrcImgSize,      p.srcImgSize);
++    wr32(base + kSsppSrc1Addr,        p.src1);
+     wr32(base + kSsppSrc2Addr,        0u);
++    wr32(base + kSsppSrc3Addr,        p.src3);
+     wr32(base + kSsppSrcYstride1,     0u);
+     wr32(base + kSsppFetchConfig,     p.fetchCfg);
+     wr32(base + kSsppUbwcStaticCtrl,  p.ubwcCtrl);
+@@ -408,7 +417,10 @@
+     const uint32_t reqSize = p.srcSize;
+     wr32(base + kSsppSrcImgSize,      (gDpu.height << 16) | gDpu.width);
+     wr32(base + kSsppSrc0Addr,        iova + ubwc.pixelOffset);
++    // Mirror Fuxi's single-rectangle RGB layout for full reprogramming.
++    wr32(base + kSsppSrc1Addr,        0u);
+     wr32(base + kSsppSrc2Addr,        iova);
++    wr32(base + kSsppSrc3Addr,        0u);
+     wr32(base + kSsppSrcYstride0,     ubwc.pixelPitch);
+     wr32(base + kSsppSrcYstride1,     ubwc.flagPitch);
+     wr32(base + kSsppFetchConfig,     kSsppFetchCfgUbwc);
+@@ -506,13 +518,28 @@
+     return key.mapping && native_adreno_surface_fences(&key, 1, issued, retired, status);
+ }
+ 
+-bool dpu10ScanoutBusy(void *, uint64_t surfaceKey) {
+-    if (!surfaceKey || !gScanoutLock) return false;
+-    KeyGuard guard;
++static bool busyLocked(uint64_t surfaceKey) {
+     auto uses = [surfaceKey](const native_dpu::SurfaceKey &key) {
+         return key.first == surfaceKey || key.anchorPa == surfaceKey;
+     };
+     return uses(gStaged) || uses(gLive) || uses(gReserved) || uses(gPreview);
++}
++
++bool dpu10ScanoutBusy(void *, uint64_t surfaceKey) {
++    if (!surfaceKey || !gScanoutLock) return false;
++    KeyGuard guard;
++    return busyLocked(surfaceKey);
++}
++
++// Withdraw a declined post and test the other pins in one critical section.
++// The wakeup can enter the publisher and must run outside the pin lock.
++static void withdrawStaged(uint64_t first) {
++    {
++        KeyGuard guard;
++        gStaged = {};
++        if (first && busyLocked(first)) return;
++    }
++    native_adreno_scanout_released();
+ }
+ 
+ uint32_t dpu10ActiveScanoutKeys(void *, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
+@@ -587,7 +614,9 @@
+         gDpu.started && gDpu.pipeUbwcActive) {
+         gDpu.faultSource = 0;
+         gDpu.faultFrame = UINT32_MAX;
+-        gDpu.ackMask = 0;
++        gDpu.ackMask = gDpu.metaAck = 0;
++        gDpu.metaStuck = false;
++        gDpu.refreshPipes = true;
+         gDpu.ackFrame = UINT32_MAX;
+         gDpu.replacing = false;
+         gDpu.recurrenceLogged = false;
+@@ -604,7 +633,11 @@
+         const auto &p = gDpu.pipes[i];
+         const auto read = [&p](unsigned off) { return rd32(p.off + off); };
+         if (checkStatus && pipeError(p.off)) return false;
++        if (read(kSsppMultiRect)) return failedSample(Topology, p.off);
+         if (gDpu.checkExt) {
++            if (read(kSsppSrc1Addr) != (tile ? 0u : p.src1) ||
++                read(kSsppSrc3Addr) != (tile ? 0u : p.src3))
++                return failedSample(GeometryMismatch, p.off, kSsppSrc1Addr, read(kSsppSrc1Addr));
+             const uint32_t cdp = read(kSsppCdpCntl);
+             if (cdp != (tile ? kCdpRtUbwc64 : p.bootCdp))
+                 return failedSample(GeometryMismatch, p.off, kSsppCdpCntl, cdp);
+@@ -631,6 +664,15 @@
+ // SDE SSPP clear_ubwc_error writes BIT(31) to the affected RECT0 status.
+ // Only the presenter can do this, with the current scanout still pinned.
+ // Never use the status-excluded layout check for acceptance.
++// Under KeyGuard, compare the driver's immutable serial, not GOP's LRU.
++static bool samePin(const native_dpu::LayerDesc &layer, const native_dpu::SurfaceKey &pin) {
++    if (layer.iova == kBootPhys) return !pin.first && !pin.mappingSerial;
++    const auto key = withSerial(layer.surface);
++    return key.mappingSerial && pin.mappingSerial == key.mappingSerial &&
++           pin.iova == layer.iova && pin.first == key.first && pin.middle == key.middle &&
++           pin.last == key.last && pin.anchorPa == key.anchorPa && pin.pages == key.pages;
++}
++
+ static bool decoderRecovered(const native_dpu::LayerDesc &L, uint32_t source, uint32_t frame) {
+     const bool replacement = gDpu.replacing && gDpu.pending && &L == &gDpu.staged;
+     const bool boot = replacement && L.iova == kBootPhys && !L.ubwc.active;
+@@ -653,13 +695,36 @@
+             rd32(base+kSsppUbwcMetaStatus)!=meta[i]) return false;
+     }
+     if (counterSource()!=source || rd32(kCtlFlush) || rd32(source)!=frame) return false;
++    {
++        KeyGuard guard;
++        if (!samePin(gDpu.shown,gLive) || (gDpu.pending && !samePin(gDpu.staged,gStaged)))
++            return false;
++    }
+     if (!dirty && gDpu.faultSource==source && gDpu.faultFrame!=UINT32_MAX)
+         return int32_t(frame-gDpu.faultFrame)>0;
+     gDpu.faultSource=source;
+     gDpu.faultFrame=frame;
+     for (unsigned i=0; i<kMaxPipes; ++i) {
+         const uint32_t base=gDpu.pipes[i].off;
+-        if (!status[i] || (gDpu.ackMask & (1u<<i))) continue;
++        // RECT0 has independent status and metadata W1C registers.
++        // The separate handoff clear requires a pinned, distinct successor.
++        const uint32_t bit = 1u << i;
++        if (meta[i] && !(gDpu.metaAck & bit)) {
++            if (counterSource()!=source || rd32(kCtlFlush) || rd32(source)!=frame ||
++                rd32(base+kSsppUbwcErrorStatus)!=status[i] ||
++                rd32(base+kSsppUbwcMetaStatus)!=meta[i]) return false;
++            gDpu.metaAck |= bit;
++            gDpu.metaFrame = frame;
++            wr32(base+kSsppUbwcMetaStatus,1u<<31);
++            dsb();
++            const uint32_t after = rd32(base+kSsppUbwcMetaStatus);
++            IOLog("HOUJI-DPU10 meta pipe=%x status=%x fc=%u after=%x\n",
++                  base,meta[i],frame,after);
++            if (after) gDpu.metaStuck = true;
++            // Re-sample both pipes before a different clear.
++            return false;
++        }
++        if (!status[i] || (gDpu.ackMask & bit)) continue;
+         if (counterSource()!=source || rd32(kCtlFlush) || rd32(source)!=frame ||
+             rd32(base+kSsppUbwcErrorStatus)!=status[i] ||
+             rd32(base+kSsppUbwcMetaStatus)!=meta[i]) return false;
+@@ -767,6 +832,10 @@
+             p.outSize = rd32(off + kSsppOutSize);
+             p.outXy = rd32(off + kSsppOutXy);
+             p.src0Addr = src0;
++            // Only SOLO has two unused address words. RECT1 owns them otherwise.
++            if (rd32(off + kSsppMultiRect)) return false;
++            p.src1 = rd32(off + kSsppSrc1Addr);
++            p.src3 = rd32(off + kSsppSrc3Addr);
+             p.srcFormat = rd32(off + kSsppSrcFormat);
+             p.unpackPat = rd32(off + kSsppSrcUnpackPat);
+             p.opMode = rd32(off + kSsppSrcOpMode);
+@@ -898,9 +967,10 @@
+         !gDpu.latches || gDpu.presents!=gDpu.latches || !gDpu.confirmAbs ||
+         gDpu.pipeCount!=kMaxPipes || gDpu.flushMask!=3 || !source ||
+         source!=counterSource() || gDpu.ackFrame==UINT32_MAX ||
+-        gDpu.ackMask!=2u || rd32(kCtlFlush) || next.iova==old.iova) return false;
++        gDpu.metaStuck || gDpu.ackMask!=2u || rd32(kCtlFlush) || next.iova==old.iova) return false;
+     const uint32_t fc=rd32(source);
+-    if (fc==UINT32_MAX || int32_t(fc-gDpu.ackFrame)<2) return false;
++    if (fc==UINT32_MAX || int32_t(fc-gDpu.ackFrame)<2 ||
++        (gDpu.metaAck && int32_t(fc-gDpu.metaFrame)<=0)) return false;
+     const uint32_t vig=gDpu.pipes[1].off;
+     const uint32_t fault=rd32(vig+kSsppUbwcErrorStatus);
+     if (!gDpu.recurrenceLogged) {
+@@ -933,12 +1003,12 @@
+         return true;
+     };
+     if (!stable(fault) || !stable(fault)) return false;
+-    // R431 carried a known, latched VIG1 error across all 65 replacements.
++    // A stale VIG1 indication belongs to the confirmed surface.
+     // Isolate that recurrence while the old pair is still programmed. Both
+     // mappings stay pinned, with gUbwcLock protecting the two registrations.
+     const auto &prior=gDpu.writers[gDpu.latches & 1u];
+     uint64_t activeGeneration=0;
+-    if (!boot && next.ubwc.active && generation && gDpu.firstClearVerified &&
++    if (!boot && next.ubwc.active && generation && gDpu.firstClearVerified && !gDpu.metaAck &&
+         gDpu.clearedLatch!=gDpu.latches && prior.mapping==live.mappingSerial &&
+         prior.generation && registryMatches(old,activeGeneration) &&
+         prior.generation==activeGeneration) {
+@@ -960,7 +1030,7 @@
+     // The new generation must get its own post-flush, later clean edge.
+     // A lingering status gets one acknowledgement on that generation only.
+     gDpu.replacing=true;
+-    gDpu.ackMask=0;
++    gDpu.ackMask=gDpu.metaAck=0;
+     gDpu.ackFrame=UINT32_MAX;
+     gDpu.faultFrame=fc;
+     return true;
+@@ -989,8 +1059,7 @@
+         if (conflict) return decline(Reservation);
+         const bool ready=dpu10QuerySurfaceFences(nullptr, &L.surface, 1, &issued, &retired, &status);
+         if (!ready || int32_t(retired - issued) < 0) {
+-            { KeyGuard guard; gStaged = {}; }
+-            if (!dpu10ScanoutBusy(nullptr, key.first)) native_adreno_scanout_released();
++            withdrawStaged(key.first);
+             if (!ready && status == native_dpu::kFenceLockContended)
+                 gDpu.deferredFence = key;
+             return decline(ready ? Writer :
+@@ -1007,15 +1076,17 @@
+     if (!matching || (!observe(gDpu.shown, frame, true, 0, true) && !replaceFailedImage(L,generation,handoff))) {
+         IOLockUnlock(gUbwcLock);
+         if (key.first) {
+-            { KeyGuard guard; gStaged = {}; }
+-            if (!dpu10ScanoutBusy(nullptr, key.first)) native_adreno_scanout_released();
++            withdrawStaged(key.first);
+         }
+         handoff.report(false);
+         reportFaultWriter(false);
+         return decline(matching ? Pipes : Companion);
+     }
+ 
+-    gDpu.checkExt = L.ubwc.active != gDpu.pipeUbwcActive || gDpu.replacing;
++    // Reissue and verify geometry and CDP on both pipes after any fault.
++    if (gDpu.refreshPipes) fastFlip = false;
++    gDpu.checkExt = gDpu.refreshPipes || L.ubwc.active != gDpu.pipeUbwcActive || gDpu.replacing;
++    gDpu.refreshPipes = false;
+     if (L.ubwc.active) {
+         if (fastFlip && gDpu.pipeUbwcActive && !gDpu.replacing) {
+             for (unsigned p = 0; p < gDpu.pipeCount; ++p) {
+@@ -1108,6 +1179,9 @@
+     bool released;
+     {
+         KeyGuard guard;
++        // An eviction can preserve the sampled physical pages. Retain
++        // both pins until the same two generations reach the clean edge.
++        if (!samePin(gDpu.shown,gLive) || !samePin(gDpu.staged,gStaged)) return false;
+         released = gLive.first && gLive.mappingSerial != gStaged.mappingSerial &&
+                    gLive.mappingSerial != gPreview.mappingSerial;
+         gLive = gStaged;

@@ -13,7 +13,9 @@
 
 extern "C" vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
 
-unsigned nx769j_smem::localOwner;
+// Standalone PIL supplies the fallback. In a combined kernel Resident Q6
+// owns the single AP guard shared by all TCSR mutex 3 clients.
+unsigned nx769j_smem::localOwner __attribute__((weak)) = 0;
 
 namespace {
 using namespace nx769j_power;

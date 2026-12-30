@@ -1,0 +1,12 @@
+tb-0001-tb710fu-ios27-native-metal.patch
+tb-0002-tb710fu-ios27-ycbcr-gpu-conversion.patch
+0001-ios-probe.patch
+0002-linear-gmem-bounds.patch
+0003-board-presenter.patch
+0004-ios-frontend.patch
+0005-ca-note.patch
+0006-verified-scanout-writer.patch
+0007-linear-interior.patch
+0008-ubwc-qualified.patch
+0009-ios27-build-and-ca.patch
+0010-shadow-reservation-mode.patch

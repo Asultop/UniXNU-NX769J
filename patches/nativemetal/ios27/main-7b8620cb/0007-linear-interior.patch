@@ -1,0 +1,491 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -957,6 +957,16 @@
+                                 const NmA740GmemTilePlan &plan,
+                                 const NmRenderPassAttachmentDesc *resolve_color0 = nullptr,
+                                 const NmA740GmemClipRect *clip = nullptr);
++// Private to the board's PM4 and presenter translation units. No C or Rust ABI change.
++struct NxLinearStore {
++    uint32_t tx, ty, eligible, changed;
++    bool enable;
++};
++__attribute__((visibility("hidden"))) void nx_store_mode(unsigned mode);
++__attribute__((visibility("hidden"))) void nx_store_counts(uint32_t (&out)[6]);
++__attribute__((visibility("hidden"))) bool nx_store_target(
++    const NmRenderPassAttachmentDesc &a, const NmCommandBatchHeader &hdr,
++    const NmRelocEntry &rel, const NmResourceDescriptor *resources);
+ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                     const NmRenderPassBeginPayload &rp,
+                                     const NmA740GmemTilePlan &plan,
+@@ -967,7 +977,8 @@
+                                     bool disable_sample_counter = false,
+                                     const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+                                     bool has_fb_fetch = false,
+-                                    NmGmemTileCondSkip *partial_cond_skip = nullptr);
++                                    NmGmemTileCondSkip *partial_cond_skip = nullptr,
++                                    NxLinearStore *store = nullptr);
+ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
+ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
+ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -83,6 +83,10 @@
+ std::atomic<uint64_t> g_pm4_a740_high_tile_demoted{0};
+ std::atomic<uint64_t> g_pm4_msaa_gmem_emitted{0};
+ std::atomic<uint64_t> g_pm4_empty_pass_elided{0};
++
++// Modes 0, 1 and 2 select disabled, observe and qualified emission.
++static_assert(std::atomic<uint32_t>::is_always_lock_free);
++std::atomic<uint32_t> nx_mode{0}, nx_eligible{0}, nx_changed{0}, nx_draws{0}, nx_tiles{0};
+ 
+ void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
+     uint64_t cur = slot.load(std::memory_order_relaxed);
+@@ -1182,6 +1186,45 @@
+ }
+ 
+ } // namespace
++
++void nx_store_mode(unsigned mode) {
++    nx_mode.store(mode <= 2u ? mode : 0u, std::memory_order_release);
++}
++
++void nx_store_counts(uint32_t (&out)[6]) {
++    // Independent cumulative counters. Publish the changed count last so a
++    // reader always sees at least its contributing eligible passes and draws.
++    out[1] = nx_changed.load(std::memory_order_acquire);
++    out[0] = nx_eligible.load(std::memory_order_relaxed);
++    out[2] = nx_draws.load(std::memory_order_relaxed);
++    out[3] = nx_tiles.load(std::memory_order_relaxed);
++    out[4] = uint32_t(g_pm4_gmem_emitted.load(std::memory_order_relaxed));
++    out[5] = uint32_t(g_pm4_sysmem_emitted.load(std::memory_order_relaxed));
++}
++
++bool nx_store_target(const NmRenderPassAttachmentDesc &a, const NmCommandBatchHeader &hdr,
++                     const NmRelocEntry &rel, const NmResourceDescriptor *resources) {
++    // Rust BeginPass uses a zero-offset READ|WRITE relocation, not resource_start.
++    // A texture or shadow with the same geometry is not an imported IOSurface.
++    constexpr uint64_t size = 8960ull * 2480u;
++    constexpr uint32_t flags = NM_VIS_EXTERNAL_SHARED | NM_VIS_GMEM_APPROVED_BY_BACKEND;
++    if (hdr.backend_kind != NM_BACKEND_XNU_ADRENO || !resources ||
++        rel.resource_index >= hdr.resource_count || rel.offset_in_resource || rel.reserved ||
++        rel.access_flags != 3u || rel.expected_va != a.va || !hdr.address_space_generation ||
++        a.width != 1116u || a.height != 2480u || a.stride_bytes != 8960u ||
++        a.va < NM_ADRENO740_VA_START || a.va > NM_ADRENO740_VA_START + NM_ADRENO740_VA_SIZE - size ||
++        (a.va & 4095u) || a.size_bytes != size || a.array_pitch_bytes != size ||
++        a.sample_count != 1u || a.flags || a.layout != NM_LAYOUT_LINEAR ||
++        a.pixel_format != NM_FMT_RGBA16_FLOAT) return false;
++    const auto &r = resources[rel.resource_index];
++    return r.token.id && r.token.generation && r.token.kind == NM_RES_EXTERNAL_IOSURFACE &&
++           r.gpu_addr.va == a.va && r.gpu_addr.size_bytes == size &&
++           r.gpu_addr.address_space_generation == hdr.address_space_generation &&
++           r.layout == a.layout && r.pixel_format == a.pixel_format && r.width == a.width &&
++           r.height == a.height && r.stride_bytes == a.stride_bytes &&
++           (r.visibility.gpu_access_mask & 3u) == 3u &&
++           (r.visibility.capability_flags & (flags | NM_VIS_ALIASED_IN_HEAP)) == flags;
++}
+ 
+ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
+                                             uint64_t expected_as_generation, const IbLimits &limits,
+@@ -1808,6 +1851,7 @@
+     PassOqState cur_pass_oq{};
+     PassInnerState cur_pass_state{};
+     bool gmem_ccu_active = false;
++    uint32_t nxEligible = 0, nxChanged = 0, nxDraws = 0, nxTiles = 0;
+     uint64_t batch_gmem_emitted = 0ULL;
+     uint64_t batch_sysmem_emitted = 0ULL;
+     uint64_t batch_a740_high_tile_demoted = 0ULL;
+@@ -7132,6 +7176,19 @@
+                                     gmem_pass_uses_cp_blit = true;
+                                 }
+                             }
++                            // Leave the original CP_BLIT budget, tile-begin state and VSC skip
++                            // decisions intact. No conditional stores or concurrent BV/BR.
++                            const unsigned nxMode = gmem_pass_uses_cp_blit && writer.is_a750()
++                                ? nx_mode.load(std::memory_order_acquire) : 0u;
++                            const bool nxPanel = nxMode && !writer.concurrent_bin_active() &&
++                                !can_skip_empty_vsc_tiles && !gmem_any_uav_writes && fused_spans.size() == 1u &&
++                                !gmem_has_oq && !oq_vis_va && !tile_clip && !resolve_mask && !sep_stencil_ptr &&
++                                !has_general_midpass_barrier && !pass_has_indirect_draw && pass_draw_count &&
++                                rp.color_count == 1u && !rp.has_depth_stencil && rp.sample_count == 1u &&
++                                plan.tile_count_x == 3u && plan.tile_count_y == 3u && gmem_active_tiles == 9u &&
++                                plan.bin_w == 384u && plan.bin_h == 896u && cmd_relocs.size() == 1u &&
++                                nx_store_target(rp.colors[0], hdr, *cmd_relocs.begin(), resources);
++                            NxLinearStore nxStore{0, 0, 0, 0, nxMode == 2u};
+                             const bool can_partial_skip_empty_vsc_tiles =
+                                 !sDisableVscEmptyTileSkip &&
+                                 !sDisableVscPartialSkip &&
+@@ -7264,9 +7321,12 @@
+                                         st = emit_sub_ts(1u);
+                                         if (st != NM_EMIT_OK) return st;
+                                     }
++                                    nxStore.tx = tx;
++                                    nxStore.ty = ty;
+                                     st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
+                                                                 tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
+-                                                                gmem_fb_tex_count > 0u, partial_skip_ptr);
++                                                                gmem_fb_tex_count > 0u, partial_skip_ptr,
++                                                                nxPanel ? &nxStore : nullptr);
+                                     if (st != NM_EMIT_OK) return st;
+                                     st = emit_sub_ts(99u);
+                                     if (st != NM_EMIT_OK) return st;
+@@ -7391,6 +7451,12 @@
+                                 pe.fs_stats = gmem_pstate.prof_fs_stats;
+                                 t_prof.cur_barriers = 0u;
+                                 t_prof.entries.push_back(pe);
++                            }
++                            if (nxStore.eligible) ++nxEligible;
++                            if (nxStore.changed) {
++                                ++nxChanged;
++                                nxDraws += pass_draw_count;
++                                nxTiles += nxStore.changed;
+                             }
+                             batch_gmem_emitted += 1ULL;
+                             if (rp.sample_count > 1u) {
+@@ -10884,6 +10950,13 @@
+         if (batch_sysmem_emitted > 0ULL) {
+             g_pm4_sysmem_emitted.fetch_add(batch_sysmem_emitted, std::memory_order_relaxed);
+         }
++        // Count only complete emissions. These are not submission or retirement receipts.
++        if (nxEligible) nx_eligible.fetch_add(nxEligible, std::memory_order_relaxed);
++        if (nxChanged) {
++            nx_draws.fetch_add(nxDraws, std::memory_order_relaxed);
++            nx_tiles.fetch_add(nxTiles, std::memory_order_relaxed);
++            nx_changed.fetch_add(nxChanged, std::memory_order_release);
++        }
+         if (batch_a740_high_tile_demoted > 0ULL) {
+             g_pm4_a740_high_tile_demoted.fetch_add(batch_a740_high_tile_demoted, std::memory_order_relaxed);
+         }
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -3299,6 +3299,34 @@
+     return NM_EMIT_OK;
+ }
+ 
++// The linear exact-store rule protects row and allocation padding. A 1x half-float
++// tile can use the standard store when its entire resolve rectangle is aligned
++// and lies inside the visible image. The partial right or bottom block keeps A2D.
++static bool nx_linear_store_rect(const NmRenderPassBeginPayload &rp,
++                                 const NmA740GmemTilePlan &plan,
++                                 uint32_t tx, uint32_t ty, NmA740GmemClipRect &rect) {
++    if (rp.color_count != 1u || rp.has_depth_stencil || rp.sample_count != 1u ||
++        rp.reserved > 1u || tx >= plan.tile_count_x || ty >= plan.tile_count_y ||
++        !plan.bin_w || !plan.bin_h || plan.color_cpp[0] != 8u) return false;
++    const auto &a = rp.colors[0];
++    if (a.pixel_format != NM_FMT_RGBA16_FLOAT || a.layout != NM_LAYOUT_LINEAR ||
++        a.sample_count > 1u || a.flags || !a.va || (a.va & 63u) ||
++        a.store_action != NM_STORE_ACTION_STORE ||
++        (a.load_action != NM_LOAD_ACTION_CLEAR && a.load_action != NM_LOAD_ACTION_DONT_CARE) ||
++        a.width != rp.render_width || a.height != rp.render_height ||
++        a.width > 16384u || a.height > 16384u ||
++        (a.stride_bytes & 63u) || a.stride_bytes < a.width * 8u ||
++        a.size_bytes < uint64_t(a.stride_bytes) * a.height) return false;
++    const uint64_t x = uint64_t(tx) * plan.bin_w, y = uint64_t(ty) * plan.bin_h;
++    if (x >= a.width || y >= a.height) return false;
++    const uint32_t x1 = static_cast<uint32_t>(std::min<uint64_t>(x + plan.bin_w, a.width));
++    const uint32_t y1 = static_cast<uint32_t>(std::min<uint64_t>(y + plan.bin_h, a.height));
++    if (x % NM_A740_GMEM_ALIGN_W || x1 % NM_A740_GMEM_ALIGN_W ||
++        y % NM_A740_GMEM_ALIGN_H || y1 % NM_A740_GMEM_ALIGN_H) return false;
++    rect = {static_cast<uint32_t>(x), static_cast<uint32_t>(y), x1, y1};
++    return true;
++}
++
+ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                     const NmRenderPassBeginPayload &rp,
+                                     const NmA740GmemTilePlan &plan,
+@@ -3309,7 +3337,8 @@
+                                     bool disable_sample_counter,
+                                     const NmRenderPassAttachmentDesc *sep_stencil,
+                                     bool has_fb_fetch,
+-                                    NmGmemTileCondSkip *partial_cond_skip) {
++                                    NmGmemTileCondSkip *partial_cond_skip,
++                                    NxLinearStore *store) {
+     // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
+     // a clipped pass loaded only the clip, so it cannot resolve.
+     if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -3485,6 +3514,7 @@
+     bool need_group2_resolve = false;
+     uint32_t cp_blit_store_mask = 0u;
+     uint32_t cp_blit_resolve_mask = 0u;
++    bool mixed_store = false;
+ 
+     for (uint32_t i = 0; i < rp.color_count; ++i) {
+         const auto &ci = rp.colors[i];
+@@ -3498,7 +3528,24 @@
+ 
+         if (do_store) {
+             if (color_store_uses_cp_blit(ci, rp.sample_count, rp.render_width, rp.render_height)) {
+-                cp_blit_store_mask |= (1u << i);
++                NmA740GmemClipRect tile{};
++                const bool matched = store && writer.is_a750() && !clip && !resolve_mask &&
++                    !disable_sample_counter && !sep_stencil && !writer.has_dirty_uche() &&
++                    !writer.concurrent_bin_active() &&
++                    nx_linear_store_rect(rp, plan, store->tx, store->ty, tile);
++                if (matched) ++store->eligible;
++                if (matched && store->enable) {
++                    st = writer.emit_a740_safe_uche_invalidate();
++                    if (st != NM_EMIT_OK) return st;
++                    st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], 1u, 1u,
++                                               i, ResolveClearAspect::Color, BLIT_EVENT_STORE,
++                                               tile.x0, tile.y0, tile.x1 - 1u, tile.y1 - 1u);
++                    if (st != NM_EMIT_OK) return st;
++                    ++store->changed;
++                    mixed_store = emitted_group1 = true;
++                } else {
++                    cp_blit_store_mask |= (1u << i);
++                }
+             } else {
+                 st = emit_resolve_mem_blit(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
+                                            rp.sample_count, i, ResolveClearAspect::Color, BLIT_EVENT_STORE,
+@@ -3608,6 +3655,17 @@
+         }
+     }
+ 
++    // Drain the store before any following tile can use A2D. No TPL1 copy
++    // reads GMEM in this tile. Retain the end-of-tile idle and both cleans.
++    if (mixed_store) {
++        st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
++        if (st != NM_EMIT_OK) return st;
++        st = emit_event_write7(writer, CCU_CLEAN_COLOR);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++    }
++
+     // 3. RM6_BIN_RENDER_END (fd6_gmem.cc:1979): on Adreno 750 with CONCURRENT_RESOLVE_MODE_2 and
+     //    CONCURRENT_UNRESOLVE_MODE_FULL, omitting per-tile CP_WAIT_FOR_IDLE lets Tile T's
+     //    BLIT_EVENT_STORE overlap Tile T+1's BLIT_EVENT_LOAD/CLEAR and 3D shading (eliminating
+@@ -3619,7 +3677,7 @@
+         return atoi(e);
+     }();
+     const bool need_tile_end_wfi =
+-        !writer.is_a750() ||
++        mixed_store || !writer.is_a750() ||
+         cp_blit_store_mask != 0u ||
+         cp_blit_resolve_mask != 0u ||
+         disable_sample_counter ||
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -11183,6 +11183,160 @@
+     }
+ }
+ 
++void test_nx_store_import() {
++    using namespace nm::pm4;
++    NmCommandBatchHeader hdr{};
++    hdr.backend_kind = NM_BACKEND_XNU_ADRENO;
++    hdr.resource_count = 1;
++    hdr.address_space_generation = 5;
++    NmRenderPassAttachmentDesc a{};
++    a.width = 1116u;
++    a.height = 2480u;
++    a.sample_count = 1u;
++    a.va = NM_ADRENO740_VA_START + 0x20000000ULL;
++    a.stride_bytes = 8960u;
++    a.size_bytes = a.array_pitch_bytes = 8960u * 2480u;
++    a.layout = NM_LAYOUT_LINEAR;
++    a.pixel_format = NM_FMT_RGBA16_FLOAT;
++    NmRelocEntry rel{};
++    rel.expected_va = a.va;
++    rel.access_flags = 3u;
++    NmResourceDescriptor r{};
++    r.token = {1, 2, NM_RES_EXTERNAL_IOSURFACE, 0};
++    r.gpu_addr = {a.va, 5, a.size_bytes, 4096, 0};
++    r.visibility.gpu_access_mask = 3;
++    r.visibility.capability_flags = NM_VIS_EXTERNAL_SHARED | NM_VIS_GMEM_APPROVED_BY_BACKEND;
++    r.width = a.width;
++    r.height = a.height;
++    r.stride_bytes = a.stride_bytes;
++    r.pixel_format = a.pixel_format;
++    r.layout = a.layout;
++    assert(nx_store_target(a, hdr, rel, &r));
++    assert(!nx_store_target(a, hdr, rel, nullptr));
++    for (unsigned i = 0; i < 16; ++i) {
++        auto b = a;
++        auto h = hdr;
++        auto k = rel;
++        auto d = r;
++        switch (i) {
++            case 0: h.backend_kind = NM_BACKEND_LINUX_MSM; break;
++            case 1: k.resource_index = 1; break;
++            case 2: k.offset_in_resource = 1; break;
++            case 3: k.access_flags = 1; break;
++            case 4: d.token.kind = NM_RES_TEXTURE_2D; break;
++            case 5: d.visibility.gpu_access_mask = 1; break;
++            case 6: d.visibility.capability_flags |= NM_VIS_ALIASED_IN_HEAP; break;
++            case 7: --d.gpu_addr.address_space_generation; break;
++            case 8: d.visibility.capability_flags = NM_VIS_EXTERNAL_SHARED; break;
++            case 9: --d.gpu_addr.size_bytes; break;
++            case 10: --d.stride_bytes; break;
++            case 11: b.va = k.expected_va = d.gpu_addr.va = UINT64_MAX - 4095; break;
++            case 12: --b.array_pitch_bytes; break;
++            case 13: b.layout = d.layout = NM_LAYOUT_UBWC_4; break;
++            case 14: b.width = d.width = 1120; break;
++            case 15: b.sample_count = 2; break;
++        }
++        assert(!nx_store_target(b, h, k, &d));
++    }
++}
++
++void test_a750_linear_store_tiles() {
++    using namespace nm::pm4;
++    for (const auto load : {NM_LOAD_ACTION_CLEAR, NM_LOAD_ACTION_DONT_CARE}) {
++        for (uint32_t height : {2480u, 2479u}) {
++            NmRenderPassBeginPayload rp{};
++            rp.sample_count = rp.color_count = 1u;
++            rp.render_mode = NM_RENDER_MODE_GMEM;
++            auto &a = rp.colors[0];
++            a.va = NM_ADRENO740_VA_START + 0x20000000ULL;
++            a.width = rp.render_width = 1116u;
++            a.height = rp.render_height = height;
++            a.stride_bytes = 8960u;
++            a.size_bytes = uint64_t(a.stride_bytes) * a.height;
++            a.pixel_format = NM_FMT_RGBA16_FLOAT;
++            a.layout = NM_LAYOUT_LINEAR;
++            a.load_action = load;
++            a.store_action = NM_STORE_ACTION_STORE;
++            NmA740GmemTilePlan p{};
++            assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO750_CHIP_ID, &rp,
++                                                           nullptr, 0u, &p) == NM_EMIT_OK);
++            assert(p.tile_count_x == 3u && p.tile_count_y == 3u);
++            const NmA740GmemClipRect clip{0u, 0u, 384u, 896u};
++            auto check = [&](uint32_t x, uint32_t y, bool fast, uint32_t chip,
++                             const NmA740GmemClipRect *clipped = nullptr, bool query = false,
++                             bool dirty = false, bool observe = false) {
++                IbLimits limits{};
++                limits.chip_id = chip;
++                limits.emit_ib1_preamble = false;
++                IbWriter wr(limits);
++                assert(wr.ensure_budget(2048u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++                // A standalone writer starts dirty. Simulate the normal IB1
++                // invalidations except in the explicit dirty-domain guard case.
++                if (!dirty) wr.clear_dirty_domains();
++                NxLinearStore store{x, y, 0u, 0u, !observe};
++                assert(emit_gmem_tile_end_mrt(wr, rp, p, nullptr, 0, clipped, false, query,
++                                               nullptr, true, nullptr, &store) == NM_EMIT_OK);
++                assert(store.eligible == unsigned(fast || observe));
++                assert(store.changed == unsigned(fast));
++                // Fixed end-of-tile control plus the reserved CP_BLIT slot.
++                assert(wr.word_count() <= 12u + 64u);
++                SegmentedBatch result{};
++                assert(wr.finish(result) == NM_EMIT_OK);
++                const auto &v = result.words;
++                unsigned copies = 0, stores = 0;
++                std::vector<uint32_t> ops;
++                for (size_t i = 0; i < v.size();) {
++                    const uint32_t hdr = v[i], type = hdr >> 28u;
++                    const uint32_t count = type == 4u ? (hdr & 127u) : (hdr & 32767u);
++                    assert((type == 4u || type == 7u) && i + 1 + count <= v.size());
++                    if (type == 7u) {
++                        const uint32_t op = (hdr >> 16u) & 127u;
++                        if (op == CP_BLIT) ++copies;
++                        ops.push_back(op == CP_EVENT_WRITE7 ? 256u + (v[i+1] & 255u) : op);
++                    } else {
++                        const uint32_t base = (hdr >> 8u) & 0x3ffffu;
++                        for (uint32_t k = 0u; k < count; ++k)
++                            if (base + k == REG_A6XX_RB_RESOLVE_OPERATION &&
++                                (v[i + k + 1u] & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) == BLIT_EVENT_STORE)
++                                ++stores;
++                    }
++                    i += 1u + count;
++                }
++                assert(copies == unsigned(!fast) && stores == unsigned(fast));
++                uint32_t tl, br;
++                if (fast) {
++                    assert(::last_reg_value(v, REG_A6XX_RB_RESOLVE_CNTL_1, &tl));
++                    assert(::last_reg_value(v, REG_A6XX_RB_RESOLVE_CNTL_2, &br));
++                    const uint32_t x0 = x * p.bin_w, y0 = y * p.bin_h;
++                    const uint32_t end_x = std::min(x0 + p.bin_w, a.width);
++                    const uint32_t end_y = std::min(y0 + p.bin_h, a.height);
++                    assert(tl == (x0 | (y0 << 16)) && br == ((end_x - 1) | ((end_y - 1) << 16)));
++                    assert(!(end_x % 16u) && !(end_y % 4u));
++                    const std::vector<uint32_t> tail{
++                        256u + CCU_RESOLVE, 256u + CCU_END_RESOLVE_GROUP, 256u + CCU_RESOLVE_CLEAN,
++                        256u + CCU_CLEAN_COLOR, CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_SET_MARKER};
++                    assert(ops.size() >= tail.size() && std::equal(tail.rbegin(),tail.rend(),ops.rbegin()));
++                } else {
++                    assert(::last_reg_value(v, GRAS_A2D_DEST_BR(A7XX, .dword=0).reg, &br));
++                    assert(br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(
++                        A7XX, .x = a.width - 1u, .y = a.height - 1u).value));
++                }
++            };
++            for (uint32_t y = 0; y < p.tile_count_y; ++y)
++                for (uint32_t x = 0; x < p.tile_count_x; ++x)
++                    check(x, y, x < 2 && (height == 2480u || y < 2), NM_ADRENO750_CHIP_ID);
++            check(0u, 0u, false, NM_ADRENO750_CHIP_ID, nullptr, false, false, true);
++            check(0u, 0u, false, NM_ADRENO740_CHIP_ID);
++            check(0u, 0u, false, NM_ADRENO750_CHIP_ID, &clip);
++            check(0u, 0u, false, NM_ADRENO750_CHIP_ID, nullptr, true);
++            check(0u, 0u, false, NM_ADRENO750_CHIP_ID, nullptr, false, true);
++            check(UINT32_MAX, UINT32_MAX, false, NM_ADRENO750_CHIP_ID);
++            rp.reserved = 2u;
++            check(0u, 0u, false, NM_ADRENO750_CHIP_ID);
++        }
++    }
++}
++
+ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
+     auto decode_tail_ops = [](const uint32_t *words, uint32_t count) {
+         std::vector<std::pair<uint32_t, uint32_t>> ops;
+@@ -16119,6 +16273,8 @@
+     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
+     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
+     test_gmem_exact_rect_store_for_unaligned_1x_color();
++    test_nx_store_import();
++    test_a750_linear_store_tiles();
+     test_fb_fetch_fs_tex_load_follows_sp_update_cntl();
+     test_packed16_pixel_formats();
+     test_rgb9e5_and_snorm16_clear_packing();
+diff --git a/objc/NativeAdrenoMetalV2/NativeGopScanout.h b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -7,6 +7,10 @@
+ #include <unistd.h>
+ #include "NxNativeHalfCodes.h"
+ 
++namespace nm::pm4 {
++__attribute__((visibility("hidden"))) void nx_store_mode(unsigned mode);
++__attribute__((visibility("hidden"))) void nx_store_counts(uint32_t (&out)[6]);
++}
+ namespace nx_native_present {
+ #include "NxNativeScanoutMetallib.inc"
+ enum : uint32_t { NGP_VERSION = 1, NGP_BGRX8888 = 1, NGP_RGBA16F_LINEAR = 2, NGP_RGBA16F_ENCODED = 3 };
+@@ -432,6 +436,14 @@
+     status = presenter.warmup();
+     if (status) return c.fail(status, 0);
+     presenter.pair(c);
++    // start() selects backboardd. Arm only after a successful pixel report on
++    // this board. A failed sample latches the experiment off for the session.
++    struct StoreScope {
++        bool requested = nx_display_scheduler() && nm_v2_bootarg_set("nx-store=1") &&
++                         !nm_v2_bootarg_set("nx-store=0");
++        StoreScope() { nm::pm4::nx_store_mode(1); }
++        ~StoreScope() { nm::pm4::nx_store_mode(0); }
++    } store;
+     NSLog(@"NX769J NATIVEPRESENT ready selector=%u bytes=%llu warmup=ok", c.selector, out.bytes);
+     unsigned frames = 0;
+     uint64_t directFrames = 0;
+@@ -469,8 +481,18 @@
+         if (!result && directSlot < kSlots && proofDue(++directFrames) &&
+             ticket && !diagnostic && retiredLease.slot == directSlot) {
+             nx_proof proof{};
+-            if (presenter.prove(proof, s, retiredLease, retiredInput))
+-                (void)c.invoke(0x7001, &proof, sizeof(proof), nullptr, 0);
++            const bool accepted = presenter.prove(proof, s, retiredLease, retiredInput) &&
++                                  !c.invoke(0x7001, &proof, sizeof(proof), nullptr, 0);
++            if (!accepted || proof.mismatches || s.stride != 8960u || s.bytes != 8960ull * 2480u)
++                store.requested = false;
++            nm::pm4::nx_store_mode(store.requested ? 2u : 1u);
++            if (accepted && !proof.mismatches) {
++                struct Passes { uint64_t seq; uint32_t counts[6]; };
++                static_assert(sizeof(Passes) == 32);
++                Passes passes{s.sequence, {}};
++                nm::pm4::nx_store_counts(passes.counts);
++                (void)c.invoke(0x7001, &passes, sizeof(passes), nullptr, 0);
++            }
+         }
+         if (!result && !diagnostic) frameCost.sample(c, s.sequence, began);
+         status = c.complete(s.sequence, completionStatus(result, directSlot), timing);

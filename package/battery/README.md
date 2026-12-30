@@ -6,6 +6,15 @@ consumer into XNU. Its normal FD has no launch provider and cannot yet
 supply a live reading. The [stock UFS exit callback](../../firmware/charger/owner/README.md)
 can submit new commands during exit. Keep the experimental FD offline.
 
+The standalone voltage and typed diagnostic paths leave raw charge,
+full capacity and design capacity unknown. The publisher omits those
+fields from the battery dictionary and removes stale values from the
+power source and registry. A measured zero charge remains distinguishable
+from a missing counter. These changes leave charger controls untouched.
+The [resident supply cache](../../docs/NX769J-ADSP-RESIDENT.md#resident-supply-observations-after-r349)
+belongs to the existing local publisher. Keep the standalone battery
+object out of the resident kernel.
+
 ## R35 PMIC transport
 
 The AP advertises eight 1 KiB GLINK receive intents on the PMIC channel.
@@ -131,6 +140,24 @@ session because the wire format cannot distinguish a late reply. Charging
 requires a present battery, connected input, no reported suspension, a
 charging status and positive pack current. Android PPS readings can show
 zero USB current during charge. All property requests are GETs.
+
+## XNU ADSP cold-launch preparation
+
+`adsp/AdspPas.h` encodes the documented ADSP PAS 36/1 Init, Setup, Auth,
+Shutdown and availability calls. `adsp/AdspScm.h` supplies the shared
+SMCCC transport and conservative Unknown handling. `adsp/Nx769jAdspMemory.h`
+restricts placement to the two NX769J carveouts and verifies the written
+bytes. `adsp/Nx769jAdspOwnership.h` binds one generation to live,
+initial-HLOS and quiesced proofs. Host tests cover the exact call encoding,
+range and alignment checks, gap preservation, revocation and no rebinding.
+`Nx769jAdspPlatform.h` composes those helpers with a hardware-policy
+surface, and `Nx769jAdspPhysical.h` supplies the XNU IODeviceMemory sink.
+Survey's AOP bus exposes the mailbox operations required by `AdspLoadState`.
+No production cold-launch platform is wired yet: the hardware ownership
+proof, production bandwidth owner and AOP/SMP2P/GLINK composition still
+need to be implemented and verified before enabling a launch. The trusted
+UEFI handoff and `PilService` remain the current runtime path. Do not call
+the vendor `PILDxe` entry as a substitute.
 
 ## Validation
 

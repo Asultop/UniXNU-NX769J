@@ -11,6 +11,10 @@ adds bounded fallbacks for these existing classes:
 - `NSURL` rejects a nil path instead of passing it to `fileURLWithPath:`.
 - `SASupport` fills zero `getDiskCapacity` and `getDiskUsed` results from
   `statfs("/")` and `statfs("/private/var")`.
+- `SAVolumeSizer` and `SAAppSizer` prefer the native 24A446
+  `spaceattributiond` path. When that service is unavailable in `Preferences`,
+  they receive the same live capacity from the NX769J fallback. App-detail rows
+  remain a separate data-migration problem.
 - `STStorageDiskMonitor` fills a missing or inconsistent `STStorageSpace`.
 - `PSGAboutDataSource` returns `iPhone` only when the device name is empty.
 
@@ -35,12 +39,15 @@ The output install name and injection row are:
 ; /private/var/nx769j-settings/libnx769j_settings_compat.dylib Preferences
 ```
 
-The desktop builder stages a copy of the row under
-`/private/var/nx769j-settings/inject.conf`. It leaves `/etc/inject.conf`
-untouched. The
-current reference contract uses XNU `kern.exec_inject`. The NX769J kernel must
-expose that interface before this row has runtime effect. The builder reports
-`requires_kernel_exec_inject: true`; it does not claim the dylib is loaded.
+The desktop builder stages the same row under
+`/private/var/nx769j-settings/inject.conf`, while the dylib remains at the
+install name above. NX769J has no separate userland init before launchd, so the
+board kernel patch initializes `kern.exec_inject` with that persistent Data
+path. A write to the sysctl can still replace the default at runtime. Houji
+owns only the generic `containers/Shared/SystemGroup` parent; MCM creates
+concrete group containers and their metadata. The builder reports
+`requires_kernel_exec_inject: true` and does not claim that a device has loaded
+the dylib until runtime logs show it.
 
 ## Persistent Data gate
 
@@ -71,6 +78,14 @@ The following example omits the required `data_sha256` digest. Compute it on the
 
 `bytes` must be the measured nonzero payload size. The signed root image ends before Data.
 A staging report only describes offline inputs.
+
+## UI renderer compatibility
+
+NX789J records that `FORCE_SOFTWARE_RENDERER=1` for `SpringBoard` and
+`iconservicesagent` removed incomplete icon output and a large amount of GPU
+contention. NX769J now supplies the same variable from the board XNU exec path,
+scoped to those two exact executable names. The patched matcher has a host C
+test for exact-name, lookalike, unrelated-process and short-buffer cases.
 
 ## Host verification
 

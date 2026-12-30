@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 import json
 from pathlib import Path
-import runpy
+import sys
 import unittest
 
-analyze = runpy.run_path(str(Path(__file__).with_name("nx769j_ui_fps.py")))["analyze"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from nx769j_ui_fps import analyze
 
 
 def point(phase, us, x=0, y=0, finger=8):
@@ -24,6 +25,20 @@ def swipe(t):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_interleaved_observer_preserves_timing_but_never_bridges_loss(self):
+        data = swipe(100000) + latch(1, 10, 101000) + latch(2, 11, 111000) + latch(3, 12, 121000)
+        expected = analyze(data, 100)
+        self.assertEqual(expected["movement"]["wall_fps"], 100)
+        heartbeat = (b"\r\nNX769J WD CPU1 seen=0x0000000000000100 left_ms=0x0000000000003a41 "
+                     b"fault=0x0000000000000000 peak_dC=0x0000000000000211 thermal=0x0000000000000000\r\n")
+        for cut in (data.index(b"115000") + 2, data.index(b"111000") + 3, data.index(b"110999") + 4):
+            for record in (heartbeat, b"\r\nNX769J WD ACK abcdef01\r\n"):
+                self.assertEqual(analyze(data[:cut] + record + data[cut:], 100), expected)
+            for record in (b"\r\nNX769J EARLY dropped=0x10\r\n", heartbeat[:-4],
+                           b"\r\nNX769J WD RESET host seen=0x0000000000000000\r\n"):
+                with self.assertRaises(ValueError):
+                    analyze(data[:cut] + record + data[cut:], 100)
+
     def test_interrupted_echo_is_not_an_extra_latch(self):
         line = latch(7, 45, 20900)
         preview = b"\nNX769J FB V3 5 546 178666856 402 1 e880c63a 0500068b\n"

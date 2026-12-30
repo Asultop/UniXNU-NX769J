@@ -5,6 +5,23 @@ records first; treat the older files as provenance, not as current status.
 
 ## Current status and hardware evidence
 
+- [24A446 progress](NX769J-24A446-PROGRESS.md) tracks the installed R358
+  kernel, the R346 physical fallback and open hardware work.
+- [Resident handoff](NX769J-RESIDENT-SPRINGBOARD-HANDOFF.md) lists the
+  exact boot pair, CDC capture and incremental build inputs.
+- [Aligned HFSX transfers](NX769J-HFS-ALIGNED.md), [direct scanout](NX769J-DISPLAY-DIRECT-AUDIT.md)
+  and the [Spotlight updater](NX769J-SPOTLIGHT.md) cover recent handset results.
+- [Startup timing](NX769J-BOOT-PIPELINE.md) measures overlapping reads
+  and signature checks for the PID 1 cache.
+- [Processor set handoff](NX769J-PSET-HANDOFF.md) and [orderly shutdown](NX769J-ORDERLY-EDL.md)
+  describe scheduler and storage behavior across those boots.
+- [Display wakeups](../package/display/ProducerWake.md), [buffer allocation](NX769J-GPU-BO.md)
+  and the [writer trial](NX769J-METAL-WRITER.md) cover the motion measurements.
+- [Calendar refresh](NX769J-CALENDAR-REFRESH.md), [biomed](NX769J-BIOMED.md)
+  and [battery sources](nx769j-qbg-audit.md) explain remaining daily use issues.
+- [Cooling input checks](NX769J-COOLING-RECHECK.md) cover delayed local
+  power admission and the GPU request worker.
+
 - [NX769J-R25.md](NX769J-R25.md) records the signed storage overlay and Android charging evidence.
 - [NX769J-R24.md](NX769J-R24.md) separates the R24 build from the last installed image.
 
@@ -16,6 +33,11 @@ records first; treat the older files as provenance, not as current status.
 - [EARLY-CDC.md](EARLY-CDC.md) records CDC, watchdog and EDL evidence.
 - [IOS-ROOT-STORAGE.md](IOS-ROOT-STORAGE.md) records storage, RamBlock and root
   volume evidence.
+- [Resident Data](NX769J-DATA-PROVISION.md) and [migration sessions](NX769J-HFS-GROWTH-EDL.md)
+  describe the physical HFSX, bounded checks and archived recovery material.
+  Use [post-mount preservation](NX769J-HFS-POSTMOUNT.md) for the current volume.
+- [NX769J-PIPELINE.md](NX769J-PIPELINE.md) documents the release state machine,
+  fixed log queries, handoff contract and guarded device workflow.
 - [HOST-VERIFY.md](HOST-VERIFY.md) records host-side checks.
 
 ## Build, flashing and recovery
@@ -35,6 +57,12 @@ records first; treat the older files as provenance, not as current status.
 
 ## Graphics and Metal
 
+- [Frame 09 Prelink](NX769J-FRAME-09.md) compares two pairs of unattended Frame 07 and 09 handset boots.
+- [Fuxi reference](NX769J-FUXI-REFERENCE.md) maps driver differences and groups the four boot captures by time.
+- [Frame 08 Prelink](NX769J-FRAME-08.md) records the combined build, host timings and QEMU checks.
+- [NX769J performance plan](NX769J-PERFORMANCE-PLAN.md) links the
+  [code comparisons and proposed changes](NX769J-PERFORMANCE-CODE-DIFFERENCES.md)
+  to their source locations and validation steps.
 - [NATIVEMETAL-IOS27.md](NATIVEMETAL-IOS27.md) describes the selected pins,
   build path and NativeMetal client/kernel boundary.
 - [SM8650-METAL-REFERENCES.md](SM8650-METAL-REFERENCES.md) records external
@@ -42,13 +70,11 @@ records first; treat the older files as provenance, not as current status.
 - [GPU-NATIVE-METAL.md](GPU-NATIVE-METAL.md) and
   [METAL-FRONTEND-PLAN.md](METAL-FRONTEND-PLAN.md) are historical design
   records.
+- [NX769J-GOP-SWAP-CONSUMER.md](NX769J-GOP-SWAP-CONSUMER.md) records the NativeGOP WAIT/completion path and the remaining IOSurface kernel-use requirement.
 - [gpu-cx-eligibility.md](gpu-cx-eligibility.md) records GPU power prerequisites.
 
 ## Handoff and historical notes
 
-- [NX769J-RESIDENT-SPRINGBOARD-HANDOFF.md](NX769J-RESIDENT-SPRINGBOARD-HANDOFF.md)
-  is the current resident SpringBoard transfer note through r207. The handset
-  still stops at the lsd abort loop.
 - [NX769J-GPU-TOUCH-IOS27-HANDOFF.md](NX769J-GPU-TOUCH-IOS27-HANDOFF.md) is a
   transfer note from an earlier state. It is not the current status.
 - [NX769J-TOUCH-EDGE-IOS27.md](NX769J-TOUCH-EDGE-IOS27.md) records the touch

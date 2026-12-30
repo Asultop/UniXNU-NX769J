@@ -4,8 +4,54 @@ The audio DSP's graph manager (APM) commands for both the older TDM reference pa
 NX789J-compatible I2S speaker path, as GPR packets, plus a read-only AW88261 identity probe. The host
 fixtures do not touch a device: the packet builders turn a board configuration into the bytes one
 GLINK intent carries, and the probe is advanced by the caller through the existing `GeniI2c` state
-machine. Houji's iOS 27 24A446 `ShengAudioAbi.h` and HAL mount remain the primary userland contract;
-this module only supplies the board-facing DSP graph and read-only amplifier identity checks.
+machine. The resident driver plan defers audio. This package supplies
+the board-facing DSP graph, a packet session and read-only amplifier identity checks.
+
+## Speaker session
+
+[`Nx769jSpeakerSession.h`](Nx769jSpeakerSession.h) runs on one serialized
+worker. The live callback must cover the same GLINK generation, local
+port, DMA region and board resources throughout the session. Only a
+verified running ADSP and a negotiated `adsp_apps` channel can supply
+those inputs. The caller pins a page-aligned, page-sized multiple of
+contiguous memory and supplies a token sequence private to its port.
+
+1. Call `begin` once. Use one monotonic timebase for `now` and the
+   absolute answer deadlines. Poll during idle intervals. Each nonzero
+   result from `next` or `writePeriod` arms one outstanding request
+   before transport submission. Call `uncertain` if delivery is unknown.
+2. Feed one exact GPR frame and its observed channel generation to
+   `receive`. Require SPF state 1, a nonzero MEM_MAP_DONE handle and
+   nine matching graph replies. A basic ACK cannot replace a state,
+   mapping or DMA completion. After `NotReady`, the caller controls
+   probe spacing and the overall retry budget.
+3. Once ready, commit one 480-frame stereo S16LE period at 48 kHz
+   (1,920 bytes) inside the mapping. The owner must handle cache
+   maintenance and the real producer cursor. Only WRITE_DONE with
+   the same token, address and handle advances the completed count.
+4. Call `stop`, drain the pending reply and continue `next` and
+   `receive` through STOP, CLOSE and MEM_UNMAP. Only acknowledged
+   setup steps participate in teardown. On timeout, loss of ownership
+   or a rejected command, retain any possible DSP mapping for the
+   recovery owner. A closed session cannot restart.
+
+After SPF readiness, the session needs 16 unused tokens on this port.
+The budget covers MEM_MAP, nine setup commands, one period and five
+teardown commands. An insufficient budget returns `Fault::Exhausted`
+before MEM_MAP, with `mappingPinned()` false. After the last affordable
+WRITE_DONE, `ready()` becomes false. Continue driving `next` and `receive`
+to close both graphs and unmap. A successful `stop` alone never
+acknowledges a remote unmap.
+
+TB710FU `bf1f2570` uses a CoreAudio plug-in and a `Tb710fuAudioDevice`
+user client. Xiaomi 14 v46 `b359ecac` uses `HoujiAudio` with separate
+control, output and input mappings. Both use 480-frame playback periods.
+Their user-client layouts and amplifier configurations differ. The NX
+session only builds packets. It does not publish either service.
+The 24A446 prelink profile lists IOAudio2Family. R367 uses a native-only
+kernel with prelink skipped. Its seven-module pack omits audio. The board
+has no active PCM service, capture graph, HDMI route or USB audio host.
+The MI2S packet fixtures exercise playback only.
 
 ## What it is
 
@@ -76,6 +122,12 @@ This package keeps the only copy so the port is testable today; when the shared 
 
 ## AW88261 identity probe
 
+Zero-initialize the probe before first use. Keep a single owner through
+the transfer, cancellation and abort. A second begin returns Failed
+without replacing the original operation. Advance the original request
+until it leaves Pending before starting another. Both GENI register
+callbacks are required even for a read-only chip identification.
+
 `Nx769jAw88261.{c,h}` only reads the chip-ID register `0x00`. It accepts the factory addresses `0x35`
 (bottom/left) and `0x34` (top/right), recognizes PIDs `0x2113` and `0x2013`, and uses the existing
 `GeniI2c` read state machine. It never sends a soft reset, writes an ACF profile, changes volume or
@@ -83,12 +135,20 @@ touches a PMIC/SPMI register. The probe also refuses the NX789J `0x6a` address.
 
 ## Host check
 
+Run `python3 -B scripts/test_nx769j_audio.py` to include the startup,
+token budget, shutdown revocation and GENI ownership cases. The following
+commands run the individual packet and identity fixtures.
+
 ```sh
 mkdir -p out/AudioReachPack
 gcc -std=c11 -Wall -Wextra -Werror -c package/ShengGpr.c -o out/AudioReachPack/sheng-gpr.o
 c++ -std=c++17 -Wall -Wextra -Werror package/tests/AudioReachPack.cpp package/audio/PadAudioReach.c \
     out/AudioReachPack/sheng-gpr.o -o out/AudioReachPack/AudioReachPack
 out/AudioReachPack/AudioReachPack
+gcc -std=c11 -Wall -Wextra -Werror -c package/audio/PadAudioReach.c -o out/AudioReachPack/reach.o
+c++ -std=c++17 -Wall -Wextra -Werror package/audio/tests/SpeakerSession.cpp \
+    out/AudioReachPack/reach.o out/AudioReachPack/sheng-gpr.o -o out/AudioReachPack/SpeakerSession
+out/AudioReachPack/SpeakerSession
 c++ -std=c++17 -Wall -Wextra -Werror package/tests/Nx769jAw88261.cpp \
     package/audio/Nx769jAw88261.c package/usb/GeniI2c.c \
     -o out/AudioReachPack/Nx769jAw88261

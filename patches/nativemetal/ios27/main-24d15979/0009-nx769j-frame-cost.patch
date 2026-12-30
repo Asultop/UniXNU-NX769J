@@ -1,0 +1,335 @@
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/NxFrameCost.h
+@@ -0,0 +1,88 @@
++// NX769J NativeMetal V2. Metrics are observational and never authorize a swap.
++#pragma once
++#include <atomic>
++#include <stdint.h>
++#include <string.h>
++
++namespace nx_frame_cost {
++enum Metric : unsigned {
++    AirQueries, ColdCompiles, CompileNs, CompilerLockNs, QueueDrainNs,
++    ScheduledNs, ShadowNs, WriterDrainNs, WriterTimeouts, Count
++};
++static_assert(std::atomic<uint64_t>::is_always_lock_free, "frame counters must be lock-free");
++static std::atomic<uint64_t> totals[Count]{};
++
++static inline bool enabled() {
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++    const char *name = getprogname();
++    return name && !strcmp(name, "backboardd");
++#else
++    return false;
++#endif
++}
++
++// Count actual compiler calls, including errors. Cache-only misses and
++// compiler creation failures are queries, not calls to nm_air_compile.
++static inline void count(Metric key) {
++    if (enabled()) totals[key].fetch_add(1, std::memory_order_relaxed);
++}
++static inline void compiled(uint64_t begin, uint64_t end) {
++    if (!enabled()) return;
++    totals[ColdCompiles].fetch_add(1, std::memory_order_relaxed);
++    if (end > begin) totals[CompileNs].fetch_add(end - begin, std::memory_order_relaxed);
++}
++static inline uint64_t start() {
++    return enabled() ? nm_v2_uptime_ns() : 0;
++}
++static inline void finish(Metric key, uint64_t begin) {
++    if (!begin) return;
++    const uint64_t end = nm_v2_uptime_ns();
++    if (end > begin) totals[key].fetch_add(end - begin, std::memory_order_relaxed);
++}
++struct Scope {
++    const Metric key;
++    const uint64_t begin;
++    explicit Scope(Metric id) : key(id), begin(start()) {}
++    ~Scope() { finish(key, begin); }
++    Scope(const Scope &) = delete;
++    Scope &operator=(const Scope &) = delete;
++};
++
++// The counters are process-wide and independent. Durations may overlap.
++// Sum nanoseconds before converting to us. Every wire value wraps at 2^32.
++struct Report {
++    uint64_t sequence;
++    uint32_t magic;
++    uint32_t metrics[Count];
++};
++static_assert(Count == 9 && sizeof(Report) == 48, "NX769J frame cost ABI");
++static inline uint32_t value(Metric key) {
++    const uint64_t raw = totals[key].load(std::memory_order_relaxed);
++    return uint32_t(key >= CompileNs && key <= WriterDrainNs ? raw / 1000 : raw);
++}
++
++// Only the existing presenter worker owns this state. Never wait for a
++// reply to become ready or retry a rejected diagnostics packet.
++struct Reporter {
++    uint64_t previous = 0;
++    uint32_t frames = 0, cold = 0, timeouts = 0;
++
++    template<typename Channel>
++    void sample(Channel &channel, uint64_t sequence, uint64_t beganUs) {
++        if (!sequence || !enabled()) return;
++        const uint32_t compiledCount = value(ColdCompiles);
++        const uint32_t timedOut = value(WriterTimeouts);
++        const bool gap = previous && beganUs > previous && beganUs - previous > 32000;
++        previous = beganUs;
++        ++frames;
++        if (frames != 1 && frames % 32 && !gap && cold == compiledCount && timeouts == timedOut)
++            return;
++        Report report = {sequence, 0x4e584331u, {}};
++        for (unsigned i = 0; i < Count; ++i)
++            report.metrics[i] = value(static_cast<Metric>(i));
++        cold = report.metrics[ColdCompiles];
++        timeouts = report.metrics[WriterTimeouts];
++        (void)channel.invoke(0x7001, &report, sizeof(report), nullptr, 0);
++    }
++};
++} // namespace nx_frame_cost
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1780,6 +1780,8 @@
+ static inline uint64_t nm_v2_uptime_ns(void) {
+     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ }
++
++#include "NxFrameCost.h"
+ 
+ static inline BOOL nm_v2_iosurface_coherency_cacheable(uint32_t mode) {
+     return (mode == NM_COHERENCY_OWNED_COHERENT ||
+@@ -7701,7 +7703,10 @@
+                         NMV2CpuPrepHold{localScope.holdId, isCpuWrite, std::move(holdRanges)});
+                     break;
+                 }
+-                [_shadowCond wait];
++                {
++                    nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++                    [_shadowCond wait];
++                }
+             }
+             [_shadowCond unlock];
+         }
+@@ -7974,7 +7979,10 @@
+             break;
+         }
+         if (waitCreating) {
+-            [_shadowCond wait];
++            {
++                nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++                [_shadowCond wait];
++            }
+             continue;
+         }
+         if (matched) {
+@@ -8161,7 +8169,10 @@
+            (root->_pendingWriteback || root->_pendingCommittedWriteCount > 0u ||
+             [self _hasCommittedDirectWriteOverlappingLocked:root->_physRange] ||
+             [self _hasInFlightDirectAccessOverlappingLocked:root->_physRange writesOnly:YES skipLeaseId:0ULL])) {
+-        [_shadowCond wait];
++        {
++            nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++            [_shadowCond wait];
++        }
+     }
+     [_shadowCond unlock];
+ }
+@@ -8188,7 +8199,10 @@
+             anyPending = YES;
+         }
+         if (!anyPending) break;
+-        [_shadowCond wait];
++        {
++            nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++            [_shadowCond wait];
++        }
+     }
+     [_shadowCond unlock];
+ }
+@@ -8206,7 +8220,10 @@
+             }
+         }
+         if (!anyPending) break;
+-        [_shadowCond wait];
++        {
++            nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++            [_shadowCond wait];
++        }
+     }
+     [_shadowCond unlock];
+ }
+@@ -8250,7 +8267,10 @@
+             [_shadowCond unlock];
+             return YES;
+         }
+-        [_shadowCond wait];
++        {
++            nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++            [_shadowCond wait];
++        }
+     }
+ }
+ 
+@@ -8326,7 +8346,10 @@
+             }
+         }
+         if (waitCreating) {
+-            [_shadowCond wait];
++            {
++                nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++                [_shadowCond wait];
++            }
+             continue;
+         }
+ 
+@@ -8414,7 +8437,10 @@
+             }
+         }
+         if (anyBusy) {
+-            [_shadowCond wait];
++            {
++                nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++                [_shadowCond wait];
++            }
+             continue;
+         }
+ 
+@@ -8742,7 +8768,10 @@
+                         break;
+                     }
+                     if (stillBlocked) {
+-                        [_shadowCond wait];
++                        {
++                            nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++                            [_shadowCond wait];
++                        }
+                     }
+                 }
+                 [_shadowCond unlock];
+@@ -9055,7 +9084,10 @@
+                                                          skipLeaseId:0ULL]) {
+                     break;
+                 }
+-                [_shadowCond wait];
++                {
++                    nx_frame_cost::Scope nxShadowWait(nx_frame_cost::ShadowNs);
++                    [_shadowCond wait];
++                }
+             }
+             [_shadowCond unlock];
+             if (rangeFaulted) {
+@@ -19772,6 +19804,7 @@
+ 
+         NmAirCompiledShader compiled{};
+         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
++        nx_frame_cost::count(nx_frame_cost::AirQueries);
+ #if NM_V2_HAS_AIR_CACHE
+         const char *cacheDir = nm_v2_air_cache_dir();
+         const char *sysCacheDir = nm_v2_system_air_cache_dir();
+@@ -19860,16 +19893,20 @@
+                                 req.function_name ? req.function_name : "?");
+                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+             } else {
++                const uint64_t nxLockStart = nx_frame_cost::start();
+                 BOOL needArmTeardown = NO;
+                 NMV2_AIR_COMPILER_LOCK(st) {
++                    nx_frame_cost::finish(nx_frame_cost::CompilerLockNs, nxLockStart);
+                     if (!st->_airCompiler) {
+                         const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+                         (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+                     }
+                     if (st->_airCompiler) {
+                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++                        const uint64_t nxCompileStart = st->_airCompilerLastUseNs;
+                         ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++                        nx_frame_cost::compiled(nxCompileStart, st->_airCompilerLastUseNs);
+                         if (!st->_airCompilerTeardownPending) {
+                             st->_airCompilerTeardownPending = YES;
+                             needArmTeardown = YES;
+@@ -19899,16 +19936,20 @@
+                             req.function_name ? req.function_name : "?");
+             ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+         } else {
++            const uint64_t nxLockStart = nx_frame_cost::start();
+             BOOL needArmTeardown = NO;
+             NMV2_AIR_COMPILER_LOCK(st) {
++                nx_frame_cost::finish(nx_frame_cost::CompilerLockNs, nxLockStart);
+                 if (!st->_airCompiler) {
+                     const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+                     (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+                 }
+                 if (st->_airCompiler) {
+                     st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++                    const uint64_t nxCompileStart = st->_airCompilerLastUseNs;
+                     ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+                     st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++                    nx_frame_cost::compiled(nxCompileStart, st->_airCompilerLastUseNs);
+                     if (!st->_airCompilerTeardownPending) {
+                         st->_airCompilerTeardownPending = YES;
+                         needArmTeardown = YES;
+@@ -24073,6 +24114,7 @@
+     // queued writer, wait only for its submission sequence, never for a
+     // completed handler that may run on the caller's own serial queue.
+     if (nxDrain) {
++        nx_frame_cost::Scope nxWriterDrain(nx_frame_cost::WriterDrainNs);
+         // A blocked queue never fabricates a completion or releases a lease.
+         NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:0.100];
+         [_queueCond lock];
+@@ -24080,7 +24122,10 @@
+             ++_queueCondWaiters;
+             const BOOL woke = [_queueCond waitUntilDate:limit];
+             --_queueCondWaiters;
+-            if (!woke) break;
++            if (!woke) {
++                nx_frame_cost::count(nx_frame_cost::WriterTimeouts);
++                break;
++            }
+         }
+         [_queueCond unlock];
+     }
+@@ -24296,6 +24341,7 @@
+ }
+ - (void)_waitForPendingSubmissions {
+     if ([self _isOnSubmitQueue]) return;
++    nx_frame_cost::Scope nxQueueDrain(nx_frame_cost::QueueDrainNs);
+     [_queueCond lock];
+     while (_submitExecuting || _readyToSubmit.count > 0) {
+         _queueCondWaiters += 1u;
+@@ -27953,6 +27999,7 @@
+     }
+ }
+ - (void)waitUntilScheduled {
++    nx_frame_cost::Scope nxScheduled(nx_frame_cost::ScheduledNs);
+     NM_CPUPROF_SCOPE(kNmProfWaitSched);
+     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
+         pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
+--- a/objc/NativeAdrenoMetalV2/NativeGopScanout.h
++++ b/objc/NativeAdrenoMetalV2/NativeGopScanout.h
+@@ -58,7 +58,7 @@
+         if (io) dlclose(io);
+     }
+     uint32_t invoke(uint32_t method, const void *input, size_t size, void *out, size_t length) {
+-        struct Packet { uint32_t magic, method; uint64_t body[5]; };
++        struct Packet { uint32_t magic, method; uint64_t body[6]; };
+         Packet packet = {0x4e544e4c, method, {}};
+         if (size > sizeof(packet.body)) return 0xe00002c2;
+         if (size) memcpy(packet.body, input, size);
+@@ -400,6 +400,7 @@
+     NSLog(@"NX769J NATIVEPRESENT ready selector=%u bytes=%llu warmup=ok", c.selector, out.bytes);
+     unsigned frames = 0;
+     uint64_t directFrames = 0;
++    nx_frame_cost::Reporter frameCost;
+     for (;;) @autoreleasepool {
+         const NGPWait wait = {500};
+         NGPSwap s = {};
+@@ -433,6 +434,7 @@
+             if (presenter.prove(proof, s, retiredLease, retiredInput))
+                 (void)c.invoke(0x7001, &proof, sizeof(proof), nullptr, 0);
+         }
++        if (!result && !diagnostic) frameCost.sample(c, s.sequence, began);
+         status = c.complete(s.sequence, completionStatus(result, directSlot), timing);
+         ++frames;
+         if (status || result || frames == 1 || !(frames % 240))

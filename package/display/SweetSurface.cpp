@@ -22,11 +22,14 @@
  * into each task that creates or looks it up; mappings are counted per
  * client and dropped on release or close.
  *
- * Values, notifications, accelerators and shared events are accepted and
- * ignored (logged once per selector).
+ * Resident supports 24A446 surface values, bulk attachments and shared
+ * events. Event ports and their read-only pages are distinct from surfaces.
  */
 #include "SweetSurface.h"
 #include "SurfaceUseCount.h"
+#ifdef NX769J_RESIDENT_IO
+#include "Nx769jSurfaceUse.h"
+#endif
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -40,8 +43,23 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <sys/proc.h>
+#ifdef NX769J_RESIDENT_IO
+#include <libkern/OSSerializeBinary.h>
+#include <libkern/c++/OSSerialize.h>
+#include <libkern/c++/OSString.h>
+#include "Nx769jSurfaceValues.h"
+#endif
 
 enum {
+#ifdef NX769J_RESIDENT_IO
+	kSweetSurfaceSetYCbCrMatrix     = 5,
+	kSweetSurfaceSetValues          = 9,
+	kSweetSurfaceCopyValues         = 10,
+	kSweetSurfaceRemoveValue        = 11,
+	kSweetSurfaceSetBridgedKeys     = 54,
+	kSweetSurfaceSetBulk            = 27,
+	kSweetSurfaceSetDetachModeCode  = 43,
+#endif
 	kSweetSurfaceCreate             = 0,
 	kSweetSurfaceLookup             = 4,
 	kSweetSurfaceLimits             = 13,
@@ -56,6 +74,10 @@ enum {
 	kSweetSurfaceTrapUnlock         = 3,
 	kSweetSurfaceTrapRelease        = 4,
 	kSweetSurfaceTrapReleaseFailed  = 5,
+#ifdef NX769J_RESIDENT_IO
+	kSweetSurfaceTrapClearBridged   = 8,
+	kSweetSurfaceTrapClearBulk      = 9,
+#endif
 };
 
 #define SWEET_SURFACE_RESULT_SIZE       0xa68
@@ -82,6 +104,10 @@ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 void
 SweetSurface::free()
 {
+#ifdef NX769J_RESIDENT_IO
+	if (values) values->release();
+	if (valueLock) IOLockFree(valueLock);
+#endif
 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
 	}
@@ -206,8 +232,12 @@ sweet_surface_alloc(void)
 		OSSafeReleaseNULL(s);
 		return NULL;
 	}
+#ifdef NX769J_RESIDENT_IO
+	s->valueLock = IOLockAlloc();
+	if (!s->valueLock) { s->release(); return NULL; }
+#endif
 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
+            uint32_t(kIODirectionInOut) | uint32_t(kIOMemoryKernelUserShared), page_size, page_size);
 	if (s->state == NULL) {
 		s->release();
 		return NULL;
@@ -261,7 +291,7 @@ sweet_surface_create_buffer(uint32_t width,uint32_t height,uint32_t row,uint32_t
  s->allocSize=(uint32_t)round_page((uint64_t)row*height);
  const uint64_t old=(uint64_t)OSAddAtomic64(s->allocSize,(volatile SInt64 *)&sweet_surface_wired);
  if(old+s->allocSize>SWEET_SURFACE_WIRED_MAX){OSAddAtomic64(-(SInt64)s->allocSize,(volatile SInt64 *)&sweet_surface_wired);s->release();return nullptr;}
- auto *mem=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut|kIOMemoryKernelUserShared,s->allocSize,page_size);
+  auto *mem=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,uint32_t(kIODirectionInOut)|uint32_t(kIOMemoryKernelUserShared),s->allocSize,page_size);
  if(!mem){OSAddAtomic64(-(SInt64)s->allocSize,(volatile SInt64 *)&sweet_surface_wired);s->release();return nullptr;}
  s->memory=mem;s->mapCache=kIOMapDefaultCache;
  bzero(mem->getBytesNoCopy(),s->allocSize);houji_surface_clean_new_zeros(mem->getBytesNoCopy(),s->allocSize);
@@ -378,6 +408,9 @@ public:
 	IOMemoryMap  *data;
 	IOMemoryMap  *state;
 	uint32_t      count;
+#ifdef NX769J_RESIDENT_IO
+	nx769j_use::Client use;
+#endif
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
@@ -391,6 +424,9 @@ SweetSurfaceRef::free()
 	OSSafeReleaseNULL(data);
 	OSSafeReleaseNULL(state);
 	if (surface != NULL) {
+#ifdef NX769J_RESIDENT_IO
+		use.drop(surface->sharedUse());
+#endif
 		sweet_surface_put(surface);
 		surface->release();
 		surface = NULL;
@@ -414,11 +450,32 @@ IOCoreSurfaceRoot::start(IOService *provider)
 		return false;
 	}
 	sweet_surface_init_lock();
+	setName("IOCoreSurfaceRoot");
 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
 	registerService();
 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
 	return true;
 }
+
+#ifdef NX769J_RESIDENT_IO
+// Called once by the resident driver manager before the first display client.
+bool nx769j_sweet_surface_start(IOService *provider)
+{
+	IOCoreSurfaceRoot *root = OSTypeAlloc(IOCoreSurfaceRoot);
+	bool attached = root && root->init() && root->attach(provider);
+	bool started = attached && root->start(provider);
+	if (attached && !started) root->detach(provider);
+	OSSafeReleaseNULL(root);
+	return started;
+}
+#endif
+
+#ifdef NX769J_RESIDENT_IO
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <mach/mach_time.h>
+#include "Nx769jSurfaceEvents.inc"
+#endif
 
 class IOSurfaceRootUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
@@ -426,6 +483,26 @@ class IOSurfaceRootUserClient : public IOUserClient {
 	task_t   fTask;
 	IOLock  *fLock;
 	OSArray *fRefs;
+#ifdef NX769J_RESIDENT_IO
+	nx_values::Blob *fBridged = nullptr;
+	bool fValuesClosed = false;
+    nx_events::Client fEvents{};
+    static IOReturn sendEvent(OSAsyncReference64 ref, io_user_reference_t *args)
+    {
+        return sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 3,
+                                             kIOUserNotifyOptionCanDrop);
+    }
+public:
+    IOReturn trapEventWait(void *port, void *value, void *timeout, void *, void *, void *)
+    {
+        return nx_events::report(6, fEvents.wait(uintptr_t(port), uintptr_t(value), uintptr_t(timeout)));
+    }
+    IOReturn trapEventSignal(void *port, void *value, void *, void *, void *, void *)
+    {
+        return nx_events::report(7, fEvents.signal(uintptr_t(port), uintptr_t(value), sendEvent));
+    }
+private:
+#endif
 
 	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index);
 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
@@ -446,6 +523,10 @@ public:
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+#ifdef NX769J_RESIDENT_IO
+	IOReturn trapClearBridged(void *id, void *seedOut, void *, void *, void *, void *);
+	IOReturn trapClearBulk(void *id, void *mask, void *, void *, void *, void *);
+#endif
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
@@ -456,10 +537,9 @@ static void
 sweet_surf_log_once(const char *what, uint32_t n)
 {
 	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
-	if (bit >= 64 || (sweet_surf_logged & (1ULL << bit))) {
+	if (bit >= 64 || (__atomic_fetch_or(&sweet_surf_logged, 1ULL << bit, __ATOMIC_RELAXED) & (1ULL << bit))) {
 		return;
 	}
-	sweet_surf_logged |= 1ULL << bit;
 	char name[32];
 	proc_selfname(name, sizeof(name));
 	IOLog("SWEET SURF: %s %s %u\n", name, what, n);
@@ -474,12 +554,19 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
 	fTask = owningTask;
 	fLock = IOLockAlloc();
 	fRefs = OSArray::withCapacity(16);
+#ifdef NX769J_RESIDENT_IO
+	if (!fEvents.open(owningTask)) return false;
+#endif
 	return fLock != NULL && fRefs != NULL;
 }
 
 void
 IOSurfaceRootUserClient::free()
 {
+#ifdef NX769J_RESIDENT_IO
+	fEvents.close();
+	if (fBridged) fBridged->release();
+#endif
 	OSSafeReleaseNULL(fRefs);
 	if (fLock != NULL) {
 		IOLockFree(fLock);
@@ -491,9 +578,20 @@ IOSurfaceRootUserClient::free()
 IOReturn
 IOSurfaceRootUserClient::clientClose(void)
 {
+#ifdef NX769J_RESIDENT_IO
+	fEvents.close();
+#endif
 	IOLockLock(fLock);
+#ifdef NX769J_RESIDENT_IO
+	fValuesClosed = true;
+	auto *keys = fBridged;
+	fBridged = nullptr;
+#endif
 	fRefs->flushCollection();
 	IOLockUnlock(fLock);
+#ifdef NX769J_RESIDENT_IO
+	if (keys) keys->release();
+#endif
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -532,6 +630,7 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool 
 	IOLockLock(fLock);
 	SweetSurfaceRef *ref = findRef(s->id, NULL);
 	if (ref != NULL && ref->surface == s) {
+		ref->retain(); // Keep the mappings alive while formatting the reply.
 		IOLockUnlock(fLock);
 		sweet_surface_put(s);
 		*refOut = ref;
@@ -558,16 +657,20 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool 
 	IOLockLock(fLock);
 	SweetSurfaceRef *raced = findRef(s->id, NULL);
 	if (raced != NULL && raced->surface == s) {
-		/* Another thread mapped it meanwhile: count there, drop ours. */
-		raced->count++;
+		/* The winner already owns the mapping for this client. */
+		raced->retain();
 		IOLockUnlock(fLock);
 		ref->release();
 		*refOut = raced;
+		*existing = true;
 		return kIOReturnSuccess;
 	}
-	fRefs->setObject(ref);
+	bool inserted = fRefs->setObject(ref);
 	IOLockUnlock(fLock);
-	ref->release();         /* fRefs holds it */
+	if (!inserted) {
+		ref->release();
+		return kIOReturnNoMemory;
+	}
 	*refOut = ref;
 	return kIOReturnSuccess;
 }
@@ -622,14 +725,32 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
 	}
 }
 
+// IOUserClient provides pageable OOL buffers. A successful prepare always
+// owns one complete, even if copying stops before the end of the request.
+static IOReturn
+sweet_read_descriptor(IOMemoryDescriptor *descriptor, void *buf, uint32_t len)
+{
+	IOReturn status = descriptor->prepare(kIODirectionOut);
+	if (status != kIOReturnSuccess) return status;
+	const auto copied = descriptor->readBytes(0, buf, len);
+	status = descriptor->complete(kIODirectionOut);
+	return copied == len ? status : kIOReturnIOError;
+}
+
 static IOReturn
 sweet_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
 {
 	if (args->structureOutputDescriptor != NULL) {
-		if (len > args->structureOutputDescriptor->getLength()) {
-			return kIOReturnNoSpace;
+		auto *descriptor = args->structureOutputDescriptor;
+		if (len > descriptor->getLength()) return kIOReturnNoSpace;
+		if (len) {
+			IOReturn status = descriptor->prepare(kIODirectionIn);
+			if (status != kIOReturnSuccess) return status;
+			const auto copied = descriptor->writeBytes(0, buf, len);
+			status = descriptor->complete(kIODirectionIn);
+			if (copied != len) return kIOReturnIOError;
+			if (status != kIOReturnSuccess) return status;
 		}
-		args->structureOutputDescriptor->writeBytes(0, buf, len);
 		args->structureOutputDescriptorSize = len;
 		return kIOReturnSuccess;
 	}
@@ -651,21 +772,64 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
 	if (ret != kIOReturnSuccess) {
 		return ret;
 	}
-	uint8_t *out = (uint8_t *)IOMallocZeroData(SWEET_SURFACE_RESULT_SIZE);
+	uint32_t bytes = SWEET_SURFACE_RESULT_SIZE;
+#ifdef NX769J_RESIDENT_IO
+	// The wider NX789J client reserves 0xc68 bytes. Return only populated planes.
+	const uint64_t capacity = args->structureOutputDescriptor ?
+	    args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+	const bool wide = capacity >= 0xc68;
+	const uint32_t planes = s->planeCount ? s->planeCount : 1;
+	if (wide) bytes = 0x88 + 0x98 * planes;
+#endif
+	uint8_t *out = (uint8_t *)IOMallocZeroData(bytes);
 	if (out == NULL) {
 		ret = kIOReturnNoMemory;
 	} else {
+#ifdef NX769J_RESIDENT_IO
+		if (wide) {
+			put64(out, 0, ref->data->getAddress());
+			put64(out, 8, ref->state->getAddress());
+			put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
+			put32(out, 0x18, s->id);
+			put64(out, 0x20, s->allocSize);
+			put64(out, 0x28, s->width);
+			put64(out, 0x30, s->height);
+			put64(out, 0x38, s->bytesPerRow);
+			put64(out, 0x40, s->offset);
+			put32(out, 0x48, s->pixelFormat);
+			put32(out, 0x58, s->planeCount);
+			memcpy(out + 0x60, &s->bytesPerElement, 2);
+			out[0x62] = s->elementWidth;
+			out[0x63] = s->elementHeight;
+			put32(out, 0x64, s->cacheMode);
+			put32(out, 0x70, s->parentID);
+			put32(out, 0x74, 1);
+			for (unsigned i = 0; i < planes; ++i) {
+				uint8_t *p = out + 0x88 + 0x98 * i;
+				const auto &pl = s->planes[i];
+				put64(p, 0, s->planeCount ? pl.width : s->width);
+				put64(p, 8, s->planeCount ? pl.height : s->height);
+				put64(p, 0x18, s->planeCount ? pl.offset : s->offset);
+				put64(p, 0x20, s->planeCount ? pl.bytesPerRow : s->bytesPerRow);
+				put64(p, 0x28, s->planeCount ? pl.size : s->allocSize - s->offset);
+				memcpy(p + 0x30, s->planeCount ? &pl.bytesPerElement : &s->bytesPerElement, 2);
+				p[0x32] = s->planeCount ? pl.elementWidth : s->elementWidth;
+				p[0x33] = s->planeCount ? pl.elementHeight : s->elementHeight;
+			}
+		} else
+#endif
 		sweet_surface_fill_result(s, ref, out);
 		if (existing) {
 			put64(out, 0x00, ~0ULL);        /* "already yours": use the cached client */
 		}
-		ret = sweet_struct_out(args, out, SWEET_SURFACE_RESULT_SIZE);
-		IOFreeData(out, SWEET_SURFACE_RESULT_SIZE);
+		ret = sweet_struct_out(args, out, bytes);
+		IOFreeData(out, bytes);
 	}
 	if (ret != kIOReturnSuccess && !existing) {
 		/* The caller never learns the id: undo this create/lookup. */
 		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
 	}
+	ref->release();
 	return ret;
 }
 
@@ -678,15 +842,20 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	IOReturn ret;
 
 	if (args->structureInputDescriptor != NULL) {
-		len = (uint32_t)args->structureInputDescriptor->getLength();
-		if (len == 0 || len > SWEET_SURFACE_MAX_PROPS) {
+		const auto length = args->structureInputDescriptor->getLength();
+		if (len || length == 0 || length > SWEET_SURFACE_MAX_PROPS) {
 			return kIOReturnBadArgument;
 		}
+		len = (uint32_t)length;
 		copy = (char *)IOMallocData(len);
 		if (copy == NULL) {
 			return kIOReturnNoMemory;
 		}
-		args->structureInputDescriptor->readBytes(0, copy, len);
+		ret = sweet_read_descriptor(args->structureInputDescriptor, copy, len);
+		if (ret != kIOReturnSuccess) {
+			IOFreeData(copy, len);
+			return ret;
+		}
 		buf = copy;
 	}
 	OSObject *obj = (buf != NULL && len > 0) ? OSUnserializeXML(buf, len) : NULL;
@@ -712,7 +881,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+                            uint32_t(kIODirectionInOut) | uint32_t(kIOMemoryKernelUserShared), s->allocSize, page_size);
 		}
 		if (mem == NULL) {
 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
@@ -745,15 +914,364 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	return ret;
 }
 
+static SweetSurface *sweet_surface_held(IOLock *, OSArray *, uint32_t);
+static SweetSurface *sweet_surface_held_locked(OSArray *, uint32_t);
+
+#ifdef NX769J_RESIDENT_IO
+// 24A446 client+0x80 holds the timestamp region, not the state page.
+// Init supplies the 48-bit default and the unmodified Mach timestamp.
+// Set updates only masked bits and leaves the indexed timestamp intact.
+static IOReturn
+sweet_surface_set_detach(task_t owner, IOLock *lock, OSArray *refs, const bool &closed,
+    const IOExternalMethodArguments *args)
+{
+	if (!owner || current_task() != owner) return kIOReturnNotPermitted;
+	if (!lock || !refs || !args || !args->scalarInput || args->scalarInputCount != 4 ||
+	    args->scalarOutputCount || args->asyncWakePort || args->asyncReferenceCount ||
+	    args->structureInputDescriptor || args->structureInputSize ||
+	    args->structureOutputDescriptor || args->structureOutputDescriptorSize ||
+	    args->structureOutputSize || args->structureVariableOutputData) return kIOReturnBadArgument;
+	const uint64_t *in = args->scalarInput;
+	const uint64_t id = in[0], mask = in[1], bits = in[2], stamp = in[3];
+	if (!id || id > UINT32_MAX) return kIOReturnBadArgument;
+	if (stamp && (mask != UINT64_MAX || bits != 0x0000ffffffffffffull)) return kIOReturnUnsupported;
+
+	// Keep this exact surface, including its state page, across client close.
+	IOLockLock(lock);
+	SweetSurface *s = closed ? nullptr : sweet_surface_held_locked(refs, uint32_t(id));
+	IOLockUnlock(lock);
+	if (!s) return kIOReturnNotFound;
+	constexpr unsigned timeOffset = SWEET_SURFACE_TIMESTAMPS + 0x10;
+	constexpr unsigned codeOffset = SWEET_SURFACE_TIMESTAMPS + 0x28;
+	static_assert((timeOffset | codeOffset) % alignof(uint64_t) == 0);
+	IOReturn result = kIOReturnIOError;
+	auto *base = s->state ? static_cast<uint8_t *>(s->state->getBytesNoCopy()) : nullptr;
+	if (base && !(uintptr_t(base) % alignof(uint64_t)) &&
+	    s->state->getLength() >= codeOffset + sizeof(uint64_t)) {
+		auto *code = reinterpret_cast<uint64_t *>(base + codeOffset);
+		auto *time = reinterpret_cast<uint64_t *>(base + timeOffset);
+		// Serialize short updates from different clients. Never change the
+		// content seed, property seed, use counters or bulk attachments.
+		IOLockLock(sweet_surface_lock);
+		const uint64_t old = __atomic_load_n(code, __ATOMIC_RELAXED);
+		__atomic_store_n(code, (old & ~mask) | (bits & mask), __ATOMIC_RELEASE);
+		if (stamp) __atomic_store_n(time, stamp, __ATOMIC_RELEASE);
+		IOLockUnlock(sweet_surface_lock);
+		result = kIOReturnSuccess;
+	}
+	s->release();
+	return result;
+}
+
+// 24A446 IOSurfaceClientGetBulkAttachments reads up to 0x84 bytes at
+// shared+0x34. The bit order comes from _getDirtyMask. Byte 0x67 is padding.
+namespace nx_bulk {
+struct Field { uint8_t offset, length; };
+static constexpr Field fields[] = {
+	{0x00,32}, {0x20,16}, {0x30,8}, {0x38,1}, {0x39,1}, {0x3a,1},
+	{0x3b,1}, {0x3c,1}, {0x3d,1}, {0x3e,1}, {0x3f,1}, {0x40,24},
+	{0x58,4}, {0x5c,8}, {0x64,1}, {0x68,8}, {0x70,4}, {0x65,1},
+	{0x66,1}, {0x74,12}, {0x80,2}, {0x82,2}
+};
+static constexpr uint32_t count = sizeof(fields) / sizeof(fields[0]);
+static constexpr uint64_t all = (1ULL << count) - 1;
+static constexpr uint32_t bytes = 0x84;
+static_assert(count == 22 && 0x34 + bytes < SWEET_SURFACE_TIMESTAMPS, "24A446 shared page");
+
+static uint8_t *sharedPage(SweetSurface *s)
+{
+	if (!s->state || s->state->getLength() < 0x34 + bytes) return nullptr;
+	return static_cast<uint8_t *>(s->state->getBytesNoCopy());
+}
+
+using nx_values::Blob;
+
+// Record the first accepted and rejected operation of each kind. Never
+// export keys, values or client identifiers through the observer.
+static IOReturn report(unsigned op, IOReturn status)
+{
+	static uint32_t seen;
+	const unsigned index = op == 54 ? 4u : op - 8u;
+	const uint32_t bit = 1u << (index + (status == kIOReturnSuccess ? 0u : 8u));
+	if (!(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit))
+		IOLog("NX769J VALUES op=%u status=0x%x\n", op, unsigned(status));
+	return status;
+}
+
+// A surface can outlive its table slot. Hold the actual object across
+// mutation. Only value writers take the per-surface lock. The shared lock
+// protects publication together with the bulk fields and the reader seed.
+static void publishSize(SweetSurface *s, uint8_t *page)
+{
+	uint8_t any = 0;
+	for (unsigned i = 0; i < bytes; ++i) any |= page[0x34 + i];
+	const uint32_t size = s->values ? s->values->length - 12 : (any ? 8u : 0u);
+	__atomic_store_n(reinterpret_cast<uint32_t *>(page + 0x28), size, __ATOMIC_RELEASE);
+}
+
+static IOReturn change(SweetSurface *s, unsigned selector, const uint8_t *data, unsigned n,
+    uint32_t &seed)
+{
+	uint8_t *page = sharedPage(s);
+	if (!page || !s->valueLock) return kIOReturnIOError;
+	IOLockLock(s->valueLock);
+	Blob *old = s->values, *next = nullptr;
+	IOReturn status = nx_values::replace(old, selector, data, n, &next);
+	if (!status) {
+		IOLockLock(sweet_surface_lock);
+		memcpy(&seed, page + 0x20, sizeof(seed));
+		seed = (seed | 1u) + 2u;
+		if (next) memcpy(next->wire() + 4, &seed, sizeof(seed));
+		if (selector == 8) bzero(page + 0x34, bytes);
+		s->values = next;
+		publishSize(s, page);
+		__atomic_store_n(reinterpret_cast<uint32_t *>(page + 0x20), seed, __ATOMIC_RELEASE);
+		IOLockUnlock(sweet_surface_lock);
+	}
+	IOLockUnlock(s->valueLock);
+	if (!status && old) old->release();
+	return status;
+}
+
+// Selector 54 belongs to the calling client. A different connection must
+// not be able to redefine the keys removed by this client's trap 8.
+static IOReturn writeValues(IOLock *lock, OSArray *refs, Blob *&keys, bool &closed,
+    unsigned selector, IOExternalMethodArguments *args)
+{
+	if (!lock || !refs || args->scalarInputCount ||
+	    (args->structureInputDescriptor && args->structureInputSize)) return kIOReturnBadArgument;
+	const bool registration = selector == 54;
+	if (!registration && (args->structureOutputDescriptor || !args->structureOutput ||
+	    args->structureOutputSize < sizeof(uint32_t))) return kIOReturnNoSpace;
+	nx_values::Admission admission;
+	if (!admission.ok) return kIOReturnBusy;
+	auto *descriptor = args->structureInputDescriptor;
+	const uint64_t length = descriptor ? descriptor->getLength() : args->structureInputSize;
+	if (length <= 12 || length > nx_values::maxBytes ||
+	    (!descriptor && !args->structureInput)) return kIOReturnBadArgument;
+	// Snapshot an out-of-line request once. Never parse a mutable mapping.
+	auto *input = static_cast<uint8_t *>(IOMallocData(length));
+	if (!input) return kIOReturnNoMemory;
+	IOReturn status = kIOReturnSuccess;
+	if (descriptor) {
+		status = sweet_read_descriptor(descriptor, input, uint32_t(length));
+	} else {
+		memcpy(input, args->structureInput, length);
+	}
+	uint32_t seed = 0;
+	const unsigned n = unsigned(length) - 12;
+	if (!status && registration) {
+		status = nx_values::apply(nullptr, selector, input + 12, n);
+		if (!status) {
+			Blob *replacement = Blob::make(input + 12, n);
+			if (!replacement) status = kIOReturnNoMemory;
+			else {
+				IOLockLock(lock);
+				if (!closed) {
+					Blob *old = keys;
+					keys = replacement;
+					replacement = old;
+				} else status = kIOReturnNotFound;
+				IOLockUnlock(lock);
+				if (replacement) replacement->release();
+			}
+		}
+	} else if (!status) {
+		uint32_t id;
+		memcpy(&id, input, sizeof(id));
+		SweetSurface *s = sweet_surface_held(lock, refs, id);
+		if (!s) status = kIOReturnNotFound;
+		else {
+			status = change(s, selector, input + 12, n, seed);
+			s->release();
+		}
+	}
+	IOFreeData(input, length);
+	if (!status && !registration) return sweet_struct_out(args, &seed, sizeof(seed));
+	return status;
+}
+
+static IOReturn clearBridged(IOLock *lock, OSArray *refs, Blob *&keys, uint32_t id, uint32_t &seed)
+{
+	nx_values::Admission admission;
+	if (!admission.ok) return kIOReturnBusy;
+	if (!lock || !refs || !id) return kIOReturnNotFound;
+	// clientClose drops both references under this same lock.
+	IOLockLock(lock);
+	SweetSurface *s = sweet_surface_held_locked(refs, id);
+	Blob *snapshot = s ? keys : nullptr;
+	if (snapshot) snapshot->retain();
+	IOLockUnlock(lock);
+	if (!s) return kIOReturnNotFound;
+	IOReturn status = change(s, 8, snapshot ? snapshot->wire() + 12 : nullptr,
+	    snapshot ? snapshot->length - 12 : 0, seed);
+	if (snapshot) snapshot->release();
+	s->release();
+	return status;
+}
+
+// Only surfaces held by this client are eligible. Retain across the client
+// unlock and serialize shared-page writers across all clients. No user I/O
+// or reference release occurs under the table lock.
+static IOReturn
+update(IOLock *lock, OSArray *refs, uint32_t id, uint64_t mask,
+    const uint8_t *data, uint64_t size)
+{
+	if (size > bytes || (mask & ~all)) return kIOReturnBadArgument;
+	for (unsigned i = 0; i < count; ++i) {
+		if ((mask & (1ULL << i)) && fields[i].offset + fields[i].length > size)
+			return kIOReturnBadArgument;
+	}
+	SweetSurface *s = sweet_surface_held(lock, refs, id);
+	if (!s) return kIOReturnNotFound;
+	uint8_t *page = sharedPage(s);
+	if (!page) { s->release(); return kIOReturnIOError; }
+	uint8_t *bulk = page + 0x34;
+	IOLockLock(sweet_surface_lock);
+	for (unsigned i = 0; i < count; ++i) {
+		if (!(mask & (1ULL << i))) continue;
+		const Field f = fields[i];
+		if (data) memcpy(bulk + f.offset, data + f.offset, f.length);
+		else bzero(bulk + f.offset, f.length);
+	}
+	publishSize(s, page);
+	IOLockUnlock(sweet_surface_lock);
+	s->release();
+	// Bound output to the first write, straight-alpha write and removal.
+	static unsigned seen;
+	unsigned kind = !data ? 4 : ((mask & (1u << 14)) && data[0x64] == 1) ? 2 : 1;
+	if (!(__atomic_fetch_or(&seen, kind, __ATOMIC_RELAXED) & kind)) {
+		IOLog("NX769J bulk op=%s id=%u mask=0x%x\n",
+		    kind == 4 ? "clear" : kind == 2 ? "straight" : "set", id, (uint32_t)mask);
+	}
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+set(IOLock *lock, OSArray *refs, IOExternalMethodArguments *args)
+{
+	// IOConnectCallMethod sends this fixed-size request in band.
+	if (args->scalarInputCount || args->structureInputDescriptor ||
+	    !args->structureInput || args->structureInputSize != 0xa0)
+		return kIOReturnBadArgument;
+	const auto *input = static_cast<const uint8_t *>(args->structureInput);
+	uint64_t size, mask;
+	uint32_t id;
+	memcpy(&size, input + 0x88, sizeof(size));
+	memcpy(&mask, input + 0x90, sizeof(mask));
+	memcpy(&id, input + 0x98, sizeof(id));
+	return update(lock, refs, id, mask, input, size);
+}
+
+// IOSurfaceClientUpdateNonBulkValueCache requests a dictionary with an
+// empty key. The framework merges bulk fields itself after this reply.
+static IOReturn
+copyValues(IOLock *lock, OSArray *refs, IOExternalMethodArguments *args)
+{
+	if (args->scalarInputCount || args->structureInputDescriptor ||
+	    !args->structureInput || args->structureInputSize != 13)
+		return kIOReturnBadArgument;
+	const auto *input = static_cast<const uint8_t *>(args->structureInput);
+	if (input[12]) return kIOReturnBadArgument;
+	uint32_t id;
+	memcpy(&id, input, sizeof(id));
+	SweetSurface *s = sweet_surface_held(lock, refs, id);
+	if (!s) return kIOReturnNotFound;
+	uint32_t reply[5] = {0, 0, 0, 0, kOSSerializeDictionary | kOSSerializeEndCollecton};
+	static_assert(sizeof(kOSSerializeBinarySignature) == 4, "OSSerialize header");
+	memcpy(&reply[3], kOSSerializeBinarySignature, sizeof(kOSSerializeBinarySignature));
+	const auto *page = sharedPage(s);
+	if (!page) { s->release(); return kIOReturnIOError; }
+	IOLockLock(sweet_surface_lock);
+	Blob *snapshot = s->values;
+	if (snapshot) snapshot->retain();
+	memcpy(&reply[1], page + 0x20, sizeof(reply[1]));
+	uint32_t size;
+	memcpy(&size, page + 0x28, sizeof(size));
+	IOLockUnlock(sweet_surface_lock);
+	s->release();
+	if (!snapshot) return sweet_struct_out(args, reply, size ? sizeof(reply) : 0);
+	IOReturn result = sweet_struct_out(args, snapshot->wire(), snapshot->length);
+	snapshot->release();
+	return result;
+}
+} // namespace nx_bulk
+
+IOReturn
+IOSurfaceRootUserClient::trapClearBulk(void *id, void *mask, void *, void *, void *, void *)
+{
+	if ((uintptr_t)id > UINT32_MAX) return kIOReturnBadArgument;
+	return nx_bulk::update(fLock, fRefs, (uint32_t)(uintptr_t)id, (uintptr_t)mask,
+	    nullptr, nx_bulk::bytes);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapClearBridged(void *id, void *seedOut, void *, void *, void *, void *)
+{
+	if ((uintptr_t)id > UINT32_MAX) return kIOReturnBadArgument;
+	uint32_t seed = 0;
+	IOReturn ret = nx_bulk::clearBridged(fLock, fRefs, fBridged, (uint32_t)(uintptr_t)id, seed);
+	if (ret == kIOReturnSuccess && seedOut && copyout(&seed, (user_addr_t)seedOut, sizeof(seed)))
+		return nx_bulk::report(8, kIOReturnBadArgument);
+	return nx_bulk::report(8, ret);
+}
+#endif
+
 IOReturn
 IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
     __unused void *reference)
 {
+#ifdef NX769J_RESIDENT_IO
+    if (selector == kSweetSurfaceSetDetachModeCode) {
+        sweet_surf_log_once("sel", selector);
+        return sweet_surface_set_detach(fTask, fLock, fRefs, fValuesClosed, args);
+    }
+    if (selector >= 36 && selector <= 41) {
+        return nx_events::report(selector, fEvents.call(selector, args, sendEvent));
+    }
+#endif
 	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
 
 	switch (selector) {
+#ifdef NX769J_RESIDENT_IO
+	case kSweetSurfaceSetBulk:
+		sweet_surf_log_once("sel", selector);
+		return nx_bulk::set(fLock, fRefs, args);
+	case kSweetSurfaceSetValues:
+	case kSweetSurfaceRemoveValue:
+	case kSweetSurfaceSetBridgedKeys:
+		sweet_surf_log_once("sel", selector);
+		return nx_bulk::report(selector,
+		    nx_bulk::writeValues(fLock, fRefs, fBridged, fValuesClosed, selector, args));
+	case kSweetSurfaceCopyValues:
+		sweet_surf_log_once("sel", selector);
+		return nx_bulk::report(selector, nx_bulk::copyValues(fLock, fRefs, args));
+	case kSweetSurfaceSetYCbCrMatrix: {
+		if (args->scalarInputCount != 2 || arg0 > UINT32_MAX || args->scalarInput[1] > UINT8_MAX)
+			return kIOReturnBadArgument;
+		uint8_t data[nx_bulk::bytes] = {};
+		data[0x3a] = (uint8_t)args->scalarInput[1];
+		sweet_surf_log_once("sel", selector);
+		return nx_bulk::update(fLock, fRefs, (uint32_t)arg0, 1ULL << 5, data, sizeof(data));
+	}
+#endif
 	case kSweetSurfaceLimits: {
+#ifdef NX769J_RESIDENT_IO
+		uint64_t capacity = args->structureOutputDescriptor ?
+		    args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+		if (capacity >= 0x28) {
+			uint8_t wide[0x28] = {};
+			put32(wide, 0, page_size - 1);
+			put32(wide, 4, SWEET_SURFACE_ROW_ALIGN - 1);
+			put64(wide, 8, SWEET_SURFACE_MAX_DIM * 16);
+			put64(wide, 0x10, SWEET_SURFACE_MAX_DIM);
+			put64(wide, 0x18, SWEET_SURFACE_MAX_DIM);
+			wide[0x22] = 1;
+			sweet_surf_log_once("sel", selector);
+			return sweet_struct_out(args, wide, sizeof(wide));
+		}
+#endif
 		uint8_t limits[0x18] = { 0 };
 		put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
 		put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);
@@ -809,9 +1327,8 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 }
 
-// iOS16 IOSurfaceClientIsInUse reads the u64 at state+0x18. These traps
-// previously returned success without updating it, allowing an app to reuse
-// a backing buffer while CoreAnimation was still reading that buffer.
+// IOSurfaceClientIsInUse reads the shared word at state+0x18.
+// Resident tracks the two categories separately, as in NX789J T121.
 static uint64_t houji_surface_use_stats[6]; // up/down/underflow/missing/overflow/zero-cache-bytes
 static void houji_surface_clean_new_zeros(void *memory,uint64_t bytes)
 {
@@ -824,8 +1341,30 @@ static void houji_surface_clean_new_zeros(void *memory,uint64_t bytes)
     __asm__ volatile("dsb ish":::"memory");
     __atomic_fetch_add(&houji_surface_use_stats[5],bytes,__ATOMIC_RELAXED);
 }
-static SweetSurface *sweet_surface_held(IOLock *,OSArray *,uint32_t);
-static IOReturn houji_surface_use(IOLock *lock,OSArray *refs,void *id,bool up)
+
+#ifdef NX769J_RESIDENT_IO
+static IOReturn houji_surface_use(IOLock *lock,OSArray *refs,void *id,bool up,void *category)
+{
+    const unsigned group = uint32_t(uintptr_t(category));
+    if (group > 1) return kIOReturnBadArgument;
+    IOReturn status = kIOReturnNotFound;
+    unsigned stat = 3;
+    IOLockLock(lock);
+    for (unsigned i = 0; i < refs->getCount(); ++i) {
+        auto *ref = static_cast<SweetSurfaceRef *>(refs->getObject(i));
+        if (ref->surface->id != uint32_t(uintptr_t(id))) continue;
+        const bool redundant = !up && !ref->use.held[group];
+        const bool ok = ref->use.update(ref->surface->sharedUse(), group, up);
+        stat = !ok ? 4 : redundant ? 2 : up ? 0 : 1;
+        status = ok ? kIOReturnSuccess : kIOReturnNoResources;
+        break;
+    }
+    IOLockUnlock(lock);
+    __atomic_fetch_add(&houji_surface_use_stats[stat],1ull,__ATOMIC_RELAXED);
+    return status;
+}
+#else
+static IOReturn houji_surface_use(IOLock *lock,OSArray *refs,void *id,bool up,__unused void *category)
 {
     SweetSurface *surface=sweet_surface_held(lock,refs,uint32_t(uintptr_t(id)));
     if(!surface){__atomic_fetch_add(&houji_surface_use_stats[3],1ull,__ATOMIC_RELAXED);return kIOReturnNotFound;}
@@ -835,14 +1374,15 @@ static IOReturn houji_surface_use(IOLock *lock,OSArray *refs,void *id,bool up)
     __atomic_fetch_add(&houji_surface_use_stats[stat],1ull,__ATOMIC_RELAXED);
     surface->release();return result==HoujiSurfaceUseResult::Overflow?kIOReturnNoResources:kIOReturnSuccess;
 }
-IOReturn IOSurfaceRootUserClient::trapIncrementUse(void *id,__unused void *category,void *,void *,void *,void *)
-{return houji_surface_use(fLock,fRefs,id,true);}
-IOReturn IOSurfaceRootUserClient::trapDecrementUse(void *id,__unused void *category,void *,void *,void *,void *)
-{return houji_surface_use(fLock,fRefs,id,false);}
+#endif
+IOReturn IOSurfaceRootUserClient::trapIncrementUse(void *id,void *category,void *,void *,void *,void *)
+{return houji_surface_use(fLock,fRefs,id,true,category);}
+IOReturn IOSurfaceRootUserClient::trapDecrementUse(void *id,void *category,void *,void *,void *,void *)
+{return houji_surface_use(fLock,fRefs,id,false,category);}
 extern "C" void houji_surface_use_report(void)
 {
     uint64_t v[6];for(unsigned i=0;i<6;i++)v[i]=__atomic_load_n(&houji_surface_use_stats[i],__ATOMIC_RELAXED);
-    IOLog("HOUJI SURFACE USE: inc=%llu dec=%llu underflow=%llu missing=%llu overflow=%llu zero-clean-bytes=%llu; real iOS16 shared state+0x18\n",v[0],v[1],v[2],v[3],v[4],v[5]);
+    IOLog("HOUJI SURFACE USE: inc=%llu dec=%llu underflow=%llu missing=%llu overflow=%llu zero-clean-bytes=%llu shared=0x18\n",v[0],v[1],v[2],v[3],v[4],v[5]);
 }
 
 static IOReturn
@@ -858,18 +1398,24 @@ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
 
 /* Retained surface this client created or looked up, or NULL. */
 static SweetSurface *
-sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+sweet_surface_held_locked(OSArray *refs, uint32_t id)
 {
-	SweetSurface *s = NULL;
-	IOLockLock(lock);
 	for (unsigned int i = 0; i < refs->getCount(); i++) {
 		SweetSurfaceRef *ref = (SweetSurfaceRef *)refs->getObject(i);
-		if (ref->surface->id == id) {
-			s = ref->surface;
-			s->retain();
-			break;
+		if (ref && ref->surface && ref->surface->id == id) {
+			ref->surface->retain();
+			return ref->surface;
 		}
 	}
+	return NULL;
+}
+
+static SweetSurface *
+sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+{
+	if (!lock || !refs || !id) return NULL;
+	IOLockLock(lock);
+	SweetSurface *s = sweet_surface_held_locked(refs, id);
 	IOLockUnlock(lock);
 	return s;
 }
@@ -921,12 +1467,19 @@ static IOExternalTrap sweet_surface_traps[] = {
 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 	[kSweetSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+#ifdef NX769J_RESIDENT_IO
+    [6] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventWait },
+    [7] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapEventSignal },
+	[kSweetSurfaceTrapClearBridged]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapClearBridged },
+	[kSweetSurfaceTrapClearBulk]     = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapClearBulk },
+#endif
 };
 
 IOExternalTrap *
 IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
 {
-	if (index >= sizeof(sweet_surface_traps) / sizeof(sweet_surface_traps[0])) {
+	if (index >= sizeof(sweet_surface_traps) / sizeof(sweet_surface_traps[0]) ||
+	    !sweet_surface_traps[index].func) {
 		sweet_surf_log_once("trap", index);
 		return NULL;
 	}

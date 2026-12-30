@@ -15,15 +15,59 @@ Generated, as sheng's prepare-sheng-gmu.py and prepare-sheng-gmu-votes.py do for
 
 Compiled with the kernel's own compile records: Sm8650Platform (ShengGmu.c, ShengGmuCommandDb.c), package/gpu
 (ShengGmuVotes.c, GpuPower.cpp, GpuCommand.cpp, GpuPublish.cpp), AdrenoFirmware, ArmSmmu4K, AdrenoPM4 and the Adreno740 driver sources the
-bring-up uses. Adreno740 is copied to build/nx769j-gpu/adreno740 first and patches/drivers/Adreno740/*.patch applied there,
-so the catalog checkout stays unchanged.
+bring-up uses. The mainline profile checks the Adreno740 gitlink and applies
+the ordered board patches in scripts/data/nx769j-adreno-inputs.json to a
+private archive. NX769J_METAL_PROFILE=r272 selects the historical sources.
 
 Output: build/nx769j-gpu/libNX769JGpu.a, linked by CONFIG_XNU_EXTRA_LD_ARCHIVES.
+For a cached external tree, set UNIXNU_DEVICE and NX769J_GPU_TREE and use a fresh
+NX769J_GPU_OUT directory. The external tree and its archives stay unchanged.
+Mainline requires paired Resident DIRECT, close and orderly shutdown.
+NX769J_GPU_IRQ=1 adds a private masked CP route paired with the candidate
+irq-cpu archive. Only nx-irq=1 requests it at runtime.
+NX769J_GPU_PRIVATE_BO=1 omits repeat scoped publication for non-coherent
+system buffers with no CPU exposure. NX769J_GPU_PRIVATE_RETIRE=1 also defers
+the completion cache work of eligible buffers to their first CPU view.
+Every GPU job must still retire, and the unmap path stays unchanged.
+NX769J_GPU_CLEAN_GROUPS=1 schedules large CVAC tails in three XNU call groups.
+NX769J_GPU_CIVAC_GROUPS=1 selects experimental scheduling for imported writers.
+NX769J_GPU_CLEAN_TRACE=1 reports large physical reads. It does not select writer scheduling.
+NX769J_GPU_LINES8=1 groups eight 64-byte cache lines in the upstream batch.
+NX769J_GPU_CIVAC32=1 expands only CIVAC to 32 lines within that batch.
+NX769J_TB_UBWC=1 adds the paired TB710FU companion to the IRQ and writer build.
+NX769J_GPU_ALIAS_PROOF=1 reuses one exact span comparison inside a locked submission.
+NX769J_GPU_IMPORT_ALIAS=1 coalesces proven identical physical operations
+within a single scoped job. NX769J_CA_NOTE=1 records the presenter's first
+successful option query or its unavailable state. These options default off
+and require the 24A446 mainline arm64e profile.
+On the historical R272 build, NX769J_GPU_PREPARED_RUNS=1 selects the optional
+physical run walk for prepared system BOs. The default is one query per page.
+NX769J_GPU_CACHE_RANGES=1 enables the bounded XNU aperture walk with eight
+lines per iteration for 64-byte lines on 24A446 Resident IO. It also skips
+the WC attribute sweep until the VM maps non-system WC memory. NX769J_GPU_POLL_BACKOFF=1
+spaces out long pending method 6 polls. These switches default off.
+NX769J_ORDERLY_EDL=1 links the final reset gate and single-ring drain.
+NX769J_GPU_CLOCK_AUDIT=1 selects the historical R272 CP reader.
+NX769J_GPU_CP_RATE=1 enables paired CP/XO sampling for mainline only.
+NX769J_GPU_FREE_SPANS=1 defers detached BoFree span arrays until unlock.
+NX769J_GPU_FREE_TRACE=1 samples one non-presenter BoFree per scripted window.
+NX769J_GPU_FREE_PHASES=1 splits a successful mapped system free with both options enabled.
+NX769J_GPU_SYSTEM_SPANS=1 prepares both tables of large 4 KiB system BOs before locking.
+NX769J_GPU_RUNNABLE=1 accounts for blocked and runnable time of the Begin caller.
+NX769J_CA_CLOCK=1 adds critical timer timing to the paired CA windows.
+NX769J_GPU_WRITER=1 requires the paired mainline presenter.
+NX769J_CA_MESSAGES=1 pairs the reporting worker with the private mach_msg object.
+NX769J_GPU_JOB_PHASES=1 records individual producer timings, adds End to runnable
+reports and splits write phases when the cache trace is also enabled.
+NX769J_GPU_SMMU_SAME_LIST=1 removes redundant sibling searches in a private
+ArmSmmu4KLive.c copy when both lists have identical addresses and lengths.
+These options retain the existing clock vote policy and limits.
 """
 import ast
 import hashlib
 import io
 import tarfile
+import tempfile
 import tomllib
 import shutil
 import json
@@ -34,19 +78,21 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get('NX769J_GPU_TREE') or Path(__file__).resolve().parents[1]).resolve()
 sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import IOS_VERSION, TRIPLE, check_object  # noqa: E402
 
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT.parent / 'UniXNU-NX769J')
 UNIXNU = Path(os.path.realpath(ROOT / 'components.toml')).parent
-OUT = ROOT / 'build/nx769j-gpu'
+FRESH_OUT = os.environ.get('NX769J_GPU_OUT')
+OUT = Path(FRESH_OUT).resolve() if FRESH_OUT else ROOT / 'build/nx769j-gpu'
 GEN = OUT / 'gen'
 CACHE = DEVICE / '.cache/adreno-source'
 FIRMWARE = DEVICE / '.cache/gpu-firmware'
 PACKAGE = DEVICE / 'package/gpu'
 C_RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json'
 CXX_RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+THREAD_RECIPE = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/thread.o.json'
 
 CHIP_ID = 0x43051401          # sm8650.dtsi gpu compatible "qcom,adreno-43051401"; vendor qcom,chipid, Adreno750v2
 # Windows in ShengGmu order (core, rscc, pdc, gpu, cx_misc), from sm8650.dtsi gmu reg-names gmu/rscc/gmu_pdc and gpu
@@ -265,6 +311,9 @@ def firmware_source():
 
 def compile_command(record, source, destination, includes, cxx):
     arguments, command, index = record['arguments'], [], 0
+    if any(any(k in value for k in ('NX769J_CA_MESSAGES', 'NX769J_CA_CLOCK', 'NX769J_GPU_WRITER'))
+           for value in arguments):
+        raise ValueError('Unexpected CA message setting in the original recipe')
     while index < len(arguments):
         value = arguments[index]
         if value == record['file']:
@@ -282,6 +331,34 @@ def compile_command(record, source, destination, includes, cxx):
              '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-unused-but-set-variable',
              '-Wno-implicit-fallthrough', '-Wno-shadow', '-Wno-unused-private-field', '-Wno-vla-cxx-extension']
     flags = ['-Wall', '-Werror', *quiet, '-I', str(ROOT / '.cache/xnu-work/osfmk')]
+    if os.environ.get('XNU_RESIDENT_IO')=='1':
+        flags.append('-DNX769J_RESIDENT_IO=1')
+        if os.environ.get('NX769J_METAL_PROFILE', 'mainline') == 'mainline':
+            flags.append('-DNX769J_GPU_MAINLINE=1')
+            for name in ('NX769J_GPU_PRIVATE_BO', 'NX769J_GPU_LINES8', 'NX769J_GPU_IMPORT_ALIAS',
+                         'NX769J_CA_NOTE', 'NX769J_GPU_PRIVATE_RETIRE', 'NX769J_GPU_CP_RATE',
+                         'NX769J_GPU_FREE_SPANS', 'NX769J_GPU_FREE_TRACE', 'NX769J_GPU_FREE_PHASES',
+                         'NX769J_GPU_SYSTEM_SPANS', 'NX769J_GPU_CLEAN_GROUPS', 'NX769J_GPU_CLEAN_TRACE', 'NX769J_GPU_RUNNABLE',
+                         'NX769J_GPU_CIVAC_GROUPS', 'NX769J_GPU_JOB_PHASES', 'NX769J_GPU_ALIAS_PROOF', 'NX769J_GPU_IRQ'):
+                if resident_gpu_option(name):
+                    flags.append(f'-D{name}=1')
+        if source.name == 'NativeAdrenoMemory.cpp' and bo_prefix_enabled():
+            flags.append('-DNX769J_GPU_BO_PREFIX=1')
+        if os.environ.get('NX769J_ORDERLY_EDL') == '1' and source.name == 'NativeAdrenoPublish.cpp':
+            flags.append('-DNX769J_ORDERLY_EDL=1')
+            if resident_gpu_option('NX769J_CA_MESSAGES'):
+                flags.append('-DNX769J_CA_MESSAGES=1')
+                if resident_gpu_option('NX769J_CA_CLOCK'):
+                    flags.append('-DNX769J_CA_CLOCK=1')
+        if source.name == 'GpuPower.cpp' and (os.environ.get('NX769J_GPU_CLOCK_AUDIT') == '1'
+                                              or resident_gpu_option('NX769J_GPU_CP_RATE')):
+            flags.append('-DNX769J_GPU_CLOCK_AUDIT=1')
+        if (source.name == 'GpuPower.cpp' and IOS_VERSION == '27.0' and
+                os.environ.get('UNIXNU_IPSW_BUILD') == '24A446' and
+                os.environ.get('NX769J_FAN_AUTO') == '1'):
+            flags.append('-DNX769J_FAN_AUTO=1')
+            if os.environ.get('NX769J_FAN_TOUCH') == '1':
+                flags.append('-DNX769J_FAN_TOUCH=1')
     if IOS_VERSION == '27.0':
         flags += ['-DNX769J_GPU_WAIT_RESULTS=1', '-DNX769J_HOT_RECOVERY=1']
         # submit() can retire another job before the first frame returns.
@@ -290,6 +367,8 @@ def compile_command(record, source, destination, includes, cxx):
             flags += ['-Wframe-larger-than=2048']
     for include in includes:
         flags += ['-I', str(include)]
+    if source.name == 'Nx769jGpuRunnable.c':
+        flags.append('-mgeneral-regs-only')
     return command + flags
 
 
@@ -307,37 +386,76 @@ def local_soc_source():
     return None
 
 
-def main():
-    pins = check_inputs()
-    GEN.mkdir(parents=True, exist_ok=True)
-    fw_chip = gmu_source(pins)
-    records = votes_source()
-    firmware_source()
-    OUT.mkdir(parents=True, exist_ok=True)
-    feed_pin = tomllib.loads((DEVICE / 'unixnu.lock').read_text())['source']['sm8650']['commit']
-    soc = local_soc_source()
-    if soc is None:
-        feed_dirs = (ROOT.parents[3] / 'feeds', UNIXNU / 'out/feeds')
-        feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8650-common-*'))
-        soc = next((path for path in feeds if subprocess.check_output(
-            ['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip() == feed_pin), None)
-    found = None
-    if soc is not None:
-        found = subprocess.check_output(['git', '-C', soc, 'rev-parse', 'HEAD'], text=True).strip()
-    if found != feed_pin:
-        raise SystemExit(f'Missing UniXNU-sm8650-common source at {feed_pin}; found {found} in {soc}')
-    platform = soc / 'kits/Sm8650Platform'
-    kits = UNIXNU / 'kits'
-    adreno = OUT / 'adreno740'
-    shutil.rmtree(adreno, ignore_errors=True)
-    revision = pins['adreno740_revision']
-    repo = UNIXNU / 'drivers/Adreno740'
-    archived = subprocess.run(['git', '-C', repo, 'archive', '--format=tar', revision], capture_output=True)
-    if archived.returncode:
-        raise SystemExit(f'Missing Adreno740 revision {revision}. Fetch it in {repo} before building.')
-    with tarfile.open(fileobj=io.BytesIO(archived.stdout)) as archive:
-        archive.extractall(adreno, filter='data')
-    for patch in sorted((DEVICE / 'patches/drivers/Adreno740').glob('*.patch')):
+def resident_gpu_option(name):
+    value = os.environ.get(name, '0')
+    if value not in ('0', '1'):
+        raise ValueError(f'{name} must be 0 or 1')
+    if value == '0':
+        return False
+    if (IOS_VERSION != '27.0' or os.environ.get('UNIXNU_IPSW_BUILD') != '24A446'
+            or os.environ.get('XNU_RESIDENT_IO') != '1'):
+        raise ValueError(f'{name} requires 24A446 Resident IO')
+    return True
+
+
+def imported_writer_overlay():
+    # Keep the R370 read-only experiment independently selectable. Only
+    # writer scheduling or an explicit phase trace needs the 0016 hooks.
+    return resident_gpu_option('NX769J_GPU_CIVAC_GROUPS') or (
+        resident_gpu_option('NX769J_GPU_CLEAN_TRACE') and resident_gpu_option('NX769J_GPU_JOB_PHASES'))
+
+
+def prepared_runs_enabled():
+    return resident_gpu_option('NX769J_GPU_PREPARED_RUNS')
+
+
+def bo_prefix_enabled():
+    if not resident_gpu_option('NX769J_GPU_BO_PREFIX'):
+        return False
+    if (os.environ.get('NX769J_METAL_PROFILE') != 'r272' or prepared_runs_enabled() or
+            any(os.environ.get(k) != '1' for k in ('XNU_RESIDENT_DRIVERS', 'NX769J_GPU_CACHE_RANGES',
+                                                     'NX769J_RESIDENT_DIRECT', 'NX769J_ORDERLY_EDL'))):
+        raise ValueError('BO prefix requires the R272 Resident range walker and orderly shutdown')
+    return True
+
+
+def client_close_enabled():
+    if not resident_gpu_option('NX769J_GOP_CLIENT_CLOSE'):
+        return False
+    if (os.environ.get('XNU_RESIDENT_DRIVERS') != '1' or
+            os.environ.get('NX769J_RESIDENT_DIRECT') != '1' or
+            os.environ.get('NX769J_METAL_PROFILE', 'mainline') not in ('r272', 'mainline')):
+        raise ValueError('AGX handoff close requires 24A446 Resident DIRECT')
+    return True
+
+
+def patch_historical_adreno(adreno, prepared_runs, cache_ranges=False, poll_backoff=False, orderly=False,
+                            clock_audit=False):
+    """Reproduce the pre-mainline board series only on an explicitly selected historical archive."""
+    directory = DEVICE / 'patches/drivers/Adreno740'
+    close = client_close_enabled()
+    resident = (IOS_VERSION == '27.0' and os.environ.get('UNIXNU_IPSW_BUILD') == '24A446'
+                and os.environ.get('XNU_RESIDENT_IO') == '1')
+    cache_unroll = cache_ranges and resident
+    optional = {
+        directory / 'nx769j-zzzzzzzzzzzzzzzzzzzzzzz-ios27-bo-prefix.patch': bo_prefix_enabled(),
+        directory / 'nx769j-zzzzzzzzzzzzzzzzzzzzzzzz-ios27-presenter-task.patch': close,
+        directory / 'nx769j-zzzzzzzzzzzzzzzzzzzzzz-ios27-gop-close.patch': close,
+        directory / 'nx769j-zzzzzzzzzzzzzzz-ios27-prepared-runs.patch': prepared_runs,
+        directory / 'nx769j-zzz-ios27-cache-ranges.patch': cache_ranges,
+        directory / 'nx769j-zzz-ios27-cache-unroll.patch': cache_unroll,
+        directory / 'nx769j-zzz-ios27-wc-walk.patch': cache_ranges and resident,
+        directory / 'nx769j-zzzzzzzzzzzzzzzz-ios27-poll-backoff.patch': poll_backoff,
+        directory / 'nx769j-zzzzzzzzzzzzzzzzz-ios27-orderly-gpu.patch': orderly,
+        directory / 'nx769j-zzzzzzzzzzzzzzzzzz-ios27-clock-audit.patch': clock_audit,
+        directory / 'nx769j-zzzzzzzzzzzzzzzzzzzzz-ios27-client-open.patch': resident,
+    }
+    for path, selected in optional.items():
+        if selected and not path.is_file():
+            raise FileNotFoundError(path)
+    for patch in sorted(directory.glob('*.patch')):
+        if not optional.get(patch, True):
+            continue
         # XNU 12377 (iOS 27) already declares task_get_gpu_role and the PRIO_DARWIN_GPU_*
         # values. The 8796 fallback would then be a conflicting static declaration.
         if patch.name == 'ios16-no-gpu-role.patch' and IOS_VERSION == '27.0':
@@ -355,22 +473,288 @@ def main():
                          'nx769j-zzzzzzzzzz-ios27-cost.patch',
                          'nx769j-zzzzzzzzzzz-ios27-job-reset.patch',
                          'nx769j-zzzzzzzzzzzz-ios27-compositor.patch',
-                         'nx769j-zzzzzzzzzzzzz-ios27-stall-check.patch') and IOS_VERSION != '27.0':
+                         'nx769j-zzzzzzzzzzzzz-ios27-stall-check.patch',
+                         'nx769j-zzzzzzzzzzzzzz-ios27-method-time.patch',
+                         'nx769j-zzzzzzzzzzzzzzzzzzz-ios27-bo-phases.patch',
+                         'nx769j-zzzzzzzzzzzzzzzzzzzz-ios27-bo-clean.patch') and IOS_VERSION != '27.0':
             continue
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-d', str(adreno), '-i', str(patch)], check=True)
+    return cache_unroll
+
+
+def alias_proof_enabled():
+    active = resident_gpu_option('NX769J_GPU_ALIAS_PROOF')
+    if active and not resident_gpu_option('NX769J_GPU_IMPORT_ALIAS'):
+        raise ValueError('Submission proof requires import aliases')
+    return active
+
+
+def companion_options(profile):
+    civac32 = resident_gpu_option('NX769J_GPU_CIVAC32')
+    tb_ubwc = resident_gpu_option('NX769J_TB_UBWC')
+    if (civac32 or tb_ubwc) and (profile != 'mainline' or TRIPLE != 'arm64e-apple-ios27.0'):
+        raise ValueError('CIVAC32 and TB710FU require the 24A446 arm64e mainline driver')
+    if civac32 and not resident_gpu_option('NX769J_GPU_LINES8'):
+        raise ValueError('CIVAC32 requires NX769J_GPU_LINES8')
+    if tb_ubwc and not (resident_gpu_option('NX769J_GPU_WRITER') and resident_gpu_option('NX769J_GPU_IRQ')):
+        raise ValueError('TB710FU UBWC requires both GPU writer and IRQ support')
+    return civac32, tb_ubwc
+
+
+def driver_inputs(pins, catalog, profile):
+    companion_options(profile)
+    alias_proof_enabled()
+    if resident_gpu_option('NX769J_CA_CLOCK') and not resident_gpu_option('NX769J_CA_MESSAGES'):
+        raise ValueError('Critical timer timing requires CA messages')
+    if resident_gpu_option('NX769J_GPU_WRITER') and profile != 'mainline':
+        raise ValueError('Writer retirement requires mainline')
+    if resident_gpu_option('NX769J_CA_MESSAGES') and (
+            profile != 'mainline' or TRIPLE != 'arm64e-apple-ios27.0'
+            or not resident_gpu_option('NX769J_GPU_RUNNABLE')):
+        raise ValueError('CA message timing requires the mainline 24A446 runnable sampler')
+    if resident_gpu_option('NX769J_GPU_CIVAC_GROUPS') and not resident_gpu_option('NX769J_GPU_CLEAN_GROUPS'):
+        raise ValueError('Imported write groups require the read clean worker pool')
+    if resident_gpu_option('NX769J_GPU_PRIVATE_RETIRE') and not resident_gpu_option('NX769J_GPU_PRIVATE_BO'):
+        raise ValueError('Private retirement requires lifetime CPU exposure tracking')
+    if resident_gpu_option('NX769J_GPU_FREE_PHASES') and not (
+            resident_gpu_option('NX769J_GPU_FREE_SPANS') and resident_gpu_option('NX769J_GPU_FREE_TRACE')):
+        raise ValueError('BoFree phases require both deferred spans and the BoFree trace')
+    for name in ('NX769J_GPU_PRIVATE_BO', 'NX769J_GPU_LINES8', 'NX769J_GPU_IMPORT_ALIAS',
+                 'NX769J_CA_NOTE', 'NX769J_GPU_PRIVATE_RETIRE', 'NX769J_GPU_CP_RATE',
+                 'NX769J_GPU_FREE_SPANS', 'NX769J_GPU_FREE_TRACE', 'NX769J_GPU_FREE_PHASES',
+                 'NX769J_GPU_SMMU_SAME_LIST', 'NX769J_GPU_SYSTEM_SPANS', 'NX769J_GPU_CLEAN_GROUPS', 'NX769J_GPU_CLEAN_TRACE', 'NX769J_GPU_RUNNABLE',
+                 'NX769J_GPU_CIVAC_GROUPS', 'NX769J_GPU_JOB_PHASES', 'NX769J_GPU_ALIAS_PROOF', 'NX769J_GPU_IRQ'):
+        if resident_gpu_option(name) and (profile != 'mainline' or TRIPLE != 'arm64e-apple-ios27.0'):
+            raise ValueError(f'{name} requires the 24A446 arm64e mainline driver')
+    if profile == 'r272':
+        return pins['historical_r272']
+    if profile != 'mainline':
+        raise ValueError('Unknown NX769J Metal profile')
+    if not (resident_gpu_option('NX769J_ORDERLY_EDL') and client_close_enabled()):
+        raise ValueError('Mainline requires the Resident DIRECT close and orderly reset owners')
+    for key in ('NX769J_GPU_PREPARED_RUNS', 'NX769J_GPU_CACHE_RANGES', 'NX769J_GPU_POLL_BACKOFF',
+                'NX769J_GPU_BO_PREFIX', 'NX769J_GPU_CLOCK_AUDIT', 'NX769J_DISPLAY_TICKET_AUDIT'):
+        if resident_gpu_option(key):
+            raise ValueError(f'{key} is a historical driver option')
+    revision = pins['adreno740_revision']
+    link = subprocess.check_output(
+        ['git', '-C', catalog, 'ls-tree', 'HEAD', 'drivers/Adreno740'], text=True).strip()
+    head = subprocess.check_output(
+        ['git', '-C', catalog / 'drivers/Adreno740', 'rev-parse', 'HEAD'], text=True).strip()
+    if (not re.fullmatch('[0-9a-f]{40}', revision) or head != revision or
+            link != f'160000 commit {revision}\tdrivers/Adreno740'):
+        raise ValueError('Adreno740 checkout, catalog gitlink and board pin must match')
+    return pins
+
+
+def patch_adreno(adreno, pins):
+    """Use the pinned mainline series only. Never infer patches from historical filenames."""
+    directory = DEVICE / 'patches/drivers/Adreno740' / ('main-' + pins['adreno740_revision'][:8])
+    series = pins['adreno740_patches']
+    names = [row['file'] for row in series]
+    if (not names or names != sorted(p.name for p in directory.glob('*.patch')) or
+            any(not re.fullmatch(r'[0-9]{4}-[a-z0-9-]+\.patch', n) for n in names)):
+        raise ValueError('Unexpected or missing mainline Adreno740 patch')
+    patches = [(directory / name).read_bytes() for name in names]
+    if any(hashlib.sha256(data).hexdigest() != row['sha256'] for data, row in zip(patches, series)):
+        raise ValueError('Mainline Adreno740 patch digest mismatch')
+    cp_rate = resident_gpu_option('NX769J_GPU_CP_RATE')
+    free_patch = resident_gpu_option('NX769J_GPU_FREE_SPANS') or resident_gpu_option('NX769J_GPU_FREE_TRACE')
+    phases = resident_gpu_option('NX769J_GPU_FREE_PHASES')
+    system_spans = resident_gpu_option('NX769J_GPU_SYSTEM_SPANS')
+    clean = resident_gpu_option('NX769J_GPU_CLEAN_GROUPS') or resident_gpu_option('NX769J_GPU_CLEAN_TRACE')
+    writes = imported_writer_overlay()
+    proof = alias_proof_enabled()
+    civac32, tb_ubwc = companion_options('mainline')
+    applied = []
+    for row, data in zip(series, patches):
+        if row['file'] == '0010-cp-rate.patch' and not cp_rate:
+            continue
+        if row['file'] == '0012-free-spans.patch' and not free_patch:
+            continue
+        if row['file'] == '0013-free-phases.patch' and not phases:
+            continue
+        if row['file'] == '0014-system-spans.patch' and not system_spans:
+            continue
+        if row['file'] == '0015-clean-groups.patch' and not clean:
+            continue
+        if row['file'] == '0016-import-write-groups.patch' and not writes:
+            continue
+        if row['file'] == '0017-submit-pair.patch' and not proof:
+            continue
+        if row['file'] == '0018-cp-irq.patch' and not resident_gpu_option('NX769J_GPU_IRQ'):
+            continue
+        if row['file'] == '0019-civac32.patch' and not civac32:
+            continue
+        if row['file'] == '0020-tb710-companion.patch' and not tb_ubwc:
+            continue
+        applied.append(row)
+        subprocess.run(['patch', '-p1', '--batch', '--forward', '--fuzz=0', '--quiet', '-d', adreno],
+                       input=data, check=True)
+    if sha(adreno / 'NativeAdrenoABI.h') != pins['adreno740_abi_sha256']:
+        raise ValueError('Adreno740 wire ABI differs from the reviewed mainline revision')
+    if cp_rate != ('NativeAdrenoRing::submitClock(' in (adreno/'NativeAdrenoRing.cpp').read_text()):
+        raise ValueError('Mainline CP sampling patch selection mismatch')
+    if free_patch != ('NativeAdrenoDeferredFree::discard(' in (adreno/'NativeAdrenoMemory.cpp').read_text()):
+        raise ValueError('Mainline BoFree patch selection mismatch')
+    if phases != ('NativeAdrenoVm::unmapTimed(' in (adreno/'NativeAdrenoVm.cpp').read_text()):
+        raise ValueError('Mainline BoFree phase selection mismatch')
+    if system_spans != ('NativeAdrenoSpanOffer::~' in (adreno/'NativeAdrenoMemory.cpp').read_text()):
+        raise ValueError('Mainline BoAlloc span selection mismatch')
+    if clean != ('kReadCleanSlots=' in (adreno/'NativeAdrenoCpu.cpp').read_text()):
+        raise ValueError('Mainline read clean selection mismatch')
+    for unit in ('NativeAdrenoMemory.cpp', 'NativeAdrenoCpu.cpp'):
+        if writes != ('nx769j_gpu_import_write(' in (adreno/unit).read_text()):
+            raise ValueError('Imported write scheduling patch selection mismatch')
+    if proof != ('NativeAdrenoVm::resolveAndPublish(' in (adreno/'NativeAdrenoVm.cpp').read_text()):
+        raise ValueError('Submission proof patch selection mismatch')
+    if resident_gpu_option('NX769J_GPU_IRQ') != ('nx_irq::install();' in (adreno/'NativeAdrenoPublish.cpp').read_text()):
+        raise ValueError('Unexpected CP interrupt overlay')
+    if civac32 != ('group=Op==NativeAdrenoCleanInvalidate ? 32u : 8u' in (adreno/'NativeAdrenoCpu.cpp').read_text()):
+        raise ValueError('Unexpected CIVAC batch width')
+    for unit, marker in (('Publish.cpp', 'nx769j_tb710_seal('),
+                         ('Submit.cpp', 'tb710fu_dpu_ubwc_note_gpu_write('),
+                         ('Memory.cpp', 'nx769j_tb710_pages('),
+                         ('UserClient.cpp', 'nx769j_tb710_metadata('),
+                         ('Vm.h', 'uint64_t nx_companion_pa;')):
+        if tb_ubwc != (marker in (adreno/('NativeAdreno'+unit)).read_text()):
+            raise ValueError('Unexpected TB710FU overlay in NativeAdreno'+unit)
+    return applied
+
+
+def smmu_sources(catalog, out, pins):
+    """Select the unchanged kit or one checked translation unit private to this GPU archive."""
+    kit = catalog / 'kits/ArmSmmu4K'
+    live = kit / 'ArmSmmu4KLive.c'
+    sources = sorted(kit.glob('ArmSmmu4K*.c'))
+    if live not in sources:
+        raise ValueError('Missing ArmSmmu4KLive.c')
+    if not resident_gpu_option('NX769J_GPU_SMMU_SAME_LIST'):
+        return sources, None
+    pin = pins['smmu_same_list']
+    revision = pin['revision']
+    link = subprocess.check_output(['git', '-C', catalog, 'ls-tree', 'HEAD', 'kits/ArmSmmu4K'], text=True).strip()
+    head = subprocess.check_output(['git', '-C', kit, 'rev-parse', 'HEAD'], text=True).strip()
+    if (not re.fullmatch('[0-9a-f]{40}', revision) or revision != head or
+            link != f'160000 commit {revision}\tkits/ArmSmmu4K'):
+        raise ValueError('ArmSmmu4K gitlink or checkout differs from the GPU pin')
+    raw = live.read_bytes()
+    patch = (PACKAGE/'ArmSmmu4K-same-list.patch').read_bytes()
+    if (hashlib.sha256(raw).hexdigest() != pin['source_sha256'] or
+            hashlib.sha256(patch).hexdigest() != pin['patch_sha256']):
+        raise ValueError('ArmSmmu4K source or GPU patch digest mismatch')
+    local = out/'gpu-smmu'/live.name
+    local.parent.mkdir(exist_ok=True)
+    if (local.is_symlink() or local.parent.is_symlink() or local.parent.resolve().parent != out.resolve()
+            or any(p != local for p in local.parent.iterdir())):
+        raise ValueError('Expected a private ArmSmmu4K GPU output')
+    # Patch only the checked bytes in the GPU output, including on failure.
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        staged = Path(folder) / live.name
+        staged.write_bytes(raw)
+        subprocess.run(['patch', '-p1', '--batch', '--forward', '--fuzz=0', '--quiet'],
+                       input=patch, cwd=folder, check=True)
+        if sha(staged) != pin['output_sha256']:
+            raise ValueError('Unexpected ArmSmmu4K GPU output digest')
+        staged.replace(local)
+    sources[sources.index(live)] = local
+    return sources, dict(pin, path=str(local.relative_to(out)))
+
+
+def main():
+    if (os.environ.get('NX769J_FAN_TOUCH', '0') not in ('0', '1') or
+            (os.environ.get('NX769J_FAN_TOUCH') == '1' and
+             (IOS_VERSION != '27.0' or os.environ.get('UNIXNU_IPSW_BUILD') != '24A446'
+              or os.environ.get('XNU_RESIDENT_IO') != '1' or os.environ.get('NX769J_FAN_AUTO') != '1'))):
+        raise ValueError('Touch cooling requires 24A446 Resident automatic cooling')
+    prepared_runs = prepared_runs_enabled()
+    cache_ranges = resident_gpu_option('NX769J_GPU_CACHE_RANGES')
+    poll_backoff = resident_gpu_option('NX769J_GPU_POLL_BACKOFF')
+    orderly = resident_gpu_option('NX769J_ORDERLY_EDL')
+    clock_audit = resident_gpu_option('NX769J_GPU_CLOCK_AUDIT')
+    pins = check_inputs()
+    profile = os.environ.get('NX769J_METAL_PROFILE', 'mainline')
+    driver = driver_inputs(pins, UNIXNU, profile)
+    if os.environ.get('NX769J_GPU_TREE') and not FRESH_OUT:
+        raise ValueError('Set NX769J_GPU_OUT to a fresh directory for an external build tree')
+    if FRESH_OUT:
+        OUT.mkdir(parents=True, exist_ok=False)
+    GEN.mkdir(parents=True, exist_ok=True)
+    fw_chip = gmu_source(pins)
+    records = votes_source()
+    firmware_source()
+    OUT.mkdir(parents=True, exist_ok=True)
+    feed_pin = tomllib.loads((DEVICE / 'unixnu.lock').read_text())['source']['sm8650']['commit']
+    soc = local_soc_source()
+    if soc is None:
+        feed_dirs = (ROOT.parents[3] / 'feeds', UNIXNU / 'out/feeds')
+        feeds = (path for directory in feed_dirs for path in directory.glob('UniXNU-sm8650-common-*'))
+        soc = next((path for path in feeds if subprocess.check_output(
+            ['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip() == feed_pin), None)
+    found = None
+    if soc is not None:
+        found = subprocess.check_output(['git', '-C', soc, 'rev-parse', 'HEAD'], text=True).strip()
+    if found != feed_pin:
+        raise SystemExit(f'Missing UniXNU-sm8650-common source at {feed_pin}; found {found} in {soc}')
+    irq = resident_gpu_option('NX769J_GPU_IRQ')
+    if irq:
+        if not FRESH_OUT or OUT.is_relative_to(ROOT):
+            raise ValueError('The CP IRQ path requires its own external GPU output')
+        dtsi = (soc/'dts/sm8650.dtsi').read_text()
+        gpu = dtsi.split('gpu: gpu@3d00000 {', 1)[-1].split('};', 1)[0]
+        board = (DEVICE/'dts/nx769j.dts').read_text()
+        node = board.split('&gpu {', 1)[-1].split('};', 1)[0]
+        if (dtsi.count('gpu: gpu@3d00000 {') != 1 or 'interrupts = <0 300 4 0>;' not in gpu or
+                'qcom,adreno-43051401' not in gpu or board.count('&gpu {') != 1 or
+                'qcom,chipid = <0x43051401>;' not in node or 'interrupt' in node):
+            raise ValueError('Expected the dedicated A750 level SPI 300 on NX769J')
+    platform = soc / 'kits/Sm8650Platform'
+    kits = UNIXNU / 'kits'
+    adreno = OUT / 'adreno740'
+    if not FRESH_OUT:
+        shutil.rmtree(adreno, ignore_errors=True)
+    revision = driver['adreno740_revision']
+    repo = UNIXNU / 'drivers/Adreno740'
+    archived = subprocess.run(['git', '-C', repo, 'archive', '--format=tar', revision], capture_output=True)
+    if archived.returncode:
+        raise SystemExit(f'Missing Adreno740 revision {revision}. Fetch it in {repo} before building.')
+    with tarfile.open(fileobj=io.BytesIO(archived.stdout)) as archive:
+        archive.extractall(adreno, filter='data')
+    cache_unroll = False
+    applied = None
+    if profile == 'mainline':
+        applied = patch_adreno(adreno, driver)
+    else:
+        cache_unroll = patch_historical_adreno(adreno, prepared_runs, cache_ranges, poll_backoff, orderly, clock_audit)
+    vm_source = (adreno / 'NativeAdrenoVm.cpp').read_text()
+    wc_walk_gate = 'if(!may_reassert_wc_)return kIOReturnSuccess;' in vm_source
+    if (wc_walk_gate != cache_unroll or
+            vm_source.count('may_reassert_wc_=true;') != int(wc_walk_gate) or
+            vm_source.count('may_reassert_wc_=false;') != int(wc_walk_gate)):
+        raise ValueError('Unexpected VM cache walk selection')
     includes = [GEN, PACKAGE, platform, kits / 'AdrenoFirmware', kits / 'ArmSmmu4K', kits / 'AdrenoPM4', adreno]
     sources = [platform / 'ShengGmu.c', platform / 'ShengGmuCommandDb.c', PACKAGE / 'ShengGmuVotes.c', GEN / 'NX769JGpuFirmware.c']
     sources += [kits / 'AdrenoFirmware' / n for n in ('AdrenoHfi.c', 'AdrenoHfiStartup.c', 'AdrenoHfiVotes.c', 'AdrenoFirmware.c')]
-    sources += sorted((kits / 'ArmSmmu4K').glob('ArmSmmu4K*.c')) + [kits / 'AdrenoPM4/AdrenoPM4.c']
-    wanted = json.loads((DEVICE / 'scripts/data/nx769j-adreno-inputs.json').read_text())['adreno740_sources']
+    smmu, smmu_receipt = smmu_sources(UNIXNU, OUT, pins)
+    sources += smmu + [kits / 'AdrenoPM4/AdrenoPM4.c']
+    wanted = driver['adreno740_sources']
     sources += [adreno / n for n in wanted] + [PACKAGE / 'GpuPower.cpp', PACKAGE / 'GpuCommand.cpp', PACKAGE / 'GpuPublish.cpp', PACKAGE / 'GpuKernelStubs.cpp']
     c_record = json.loads(C_RECIPE.read_text().strip().rstrip(','))
     cxx_record = json.loads(CXX_RECIPE.read_text().strip().rstrip(','))
+    runnable = resident_gpu_option('NX769J_GPU_RUNNABLE')
+    if runnable:
+        thread_record = json.loads(THREAD_RECIPE.read_text().strip().rstrip(','))
+        if ('MACH_KERNEL_PRIVATE' not in thread_record['arguments'] or
+                Path(thread_record['file']).resolve() != (ROOT/'.cache/xnu-work/osfmk/kern/thread.c').resolve()):
+            raise ValueError('Expected matching private osfmk thread recipe for runnable accounting')
+        sources.append(PACKAGE/'Nx769jGpuRunnable.c')
     OUT.mkdir(parents=True, exist_ok=True)
     objects, failures = [], []
     for source in sources:
         cxx = source.suffix == '.cpp'
         record = cxx_record if cxx else c_record
+        if runnable and source.name == 'Nx769jGpuRunnable.c':
+            record = thread_record
         destination = OUT / (source.stem + ('.o' if cxx else '.c.o'))
         command = compile_command(record, source, destination, includes, cxx)
         result = subprocess.run(command, cwd=record['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -382,6 +766,10 @@ def main():
         objects.append(destination)
     if failures:
         raise SystemExit('\n'.join(failures))
+    if smmu_receipt:
+        if sha(OUT / smmu_receipt['path']) != smmu_receipt['output_sha256']:
+            raise ValueError('ArmSmmu4K GPU source changed during compilation')
+        smmu_receipt['object_sha256'] = sha(OUT/'ArmSmmu4KLive.c.o')
     parts = OUT / 'libNX769JGpu.parts.a'
     parts.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', parts, *objects], check=True)
@@ -398,10 +786,61 @@ def main():
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, str(combined)], check=True)
     (OUT / 'gpu-build.json').write_text(json.dumps({
+        'metal_profile': profile, 'adreno740_revision': revision,
+        'adreno740_abi_sha256': sha(adreno / 'NativeAdrenoABI.h'),
+        'adreno740_patches': applied,
+        **({'cp_irq': True, 'cp_irq_intid': 332, 'cp_irq_archive_sha256': sha(archive),
+            'cp_irq_source_sha256': sha(PACKAGE/'Nx769jCpIrq.inc'),
+            'tb_irq_source_sha256': sha(PACKAGE/'Nx769jTb710Irq.inc')} if irq else {}),
+        'civac32': resident_gpu_option('NX769J_GPU_CIVAC32'),
+        'tb_ubwc': resident_gpu_option('NX769J_TB_UBWC'),
+        'cp_rate': resident_gpu_option('NX769J_GPU_CP_RATE'),
+        'free_spans': resident_gpu_option('NX769J_GPU_FREE_SPANS'),
+        'free_trace': resident_gpu_option('NX769J_GPU_FREE_TRACE'),
+        'free_phases': resident_gpu_option('NX769J_GPU_FREE_PHASES'),
+        'system_spans': resident_gpu_option('NX769J_GPU_SYSTEM_SPANS'),
+        'runnable': runnable,
+        'ca_messages': resident_gpu_option('NX769J_CA_MESSAGES'),
+        **({'ca_format': 2} if resident_gpu_option('NX769J_CA_MESSAGES') else {}),
+        'ca_clock': resident_gpu_option('NX769J_CA_CLOCK'),
+        'writer_report': resident_gpu_option('NX769J_GPU_WRITER'),
+        'job_phases': resident_gpu_option('NX769J_GPU_JOB_PHASES'),
+        'smmu_same_list': smmu_receipt,
         'chip_id': hex(CHIP_ID), 'gmu_fw_chip_id': hex(fw_chip), 'gpu_opps': records['gpu'], 'gmu_opps': records['gmu'],
-        'objects': [o.name for o in objects], 'target': TRIPLE}, indent=2) + '\n')
+        'objects': [o.name for o in objects], 'target': TRIPLE, 'prepared_runs': prepared_runs,
+        'cache_ranges': cache_ranges, 'cache_unroll': cache_unroll,
+        'private_bo': resident_gpu_option('NX769J_GPU_PRIVATE_BO'),
+        'private_retire': resident_gpu_option('NX769J_GPU_PRIVATE_RETIRE'),
+        'clean_groups': resident_gpu_option('NX769J_GPU_CLEAN_GROUPS'),
+        'clean_trace': resident_gpu_option('NX769J_GPU_CLEAN_TRACE'),
+        'civac_groups': resident_gpu_option('NX769J_GPU_CIVAC_GROUPS'),
+        'civac_trace': resident_gpu_option('NX769J_GPU_CLEAN_TRACE') and imported_writer_overlay(),
+        'mainline_lines8': resident_gpu_option('NX769J_GPU_LINES8'),
+        'import_alias': resident_gpu_option('NX769J_GPU_IMPORT_ALIAS'),
+        'alias_proof': alias_proof_enabled(),
+        'ca_note': resident_gpu_option('NX769J_CA_NOTE'),
+        'wc_walk_gate': wc_walk_gate,
+        'poll_backoff': poll_backoff, 'orderly_edl': orderly,
+        'clock_audit': clock_audit, 'bo_prefix': bo_prefix_enabled(),
+        'presenter_task': client_close_enabled(),
+        'touch_cooling': os.environ.get('NX769J_FAN_TOUCH') == '1'}, indent=2) + '\n')
     print(f'NX769J GPU: {len(objects)} objects, {TRIPLE} object audit passed')
 
 
+def fileset_without_gpu(env):
+    """The base D94AP fileset links only the CDC, battery and UFS board archives."""
+    archives = env.get('XNU_EXTRA_LD_ARCHIVES', '')
+    return (env.get('UNIXNU_IPSW_BUILD') == '24A446' and
+            env.get('XNU_KERNEL_CHAINED_FIXUPS') == '1' and
+            env.get('XNU_NATIVE_ADRENO') == '0' and
+            env.get('XNU_RESIDENT_IO', '0') == '0' and
+            not any(env.get(k) for k in ('NX769J_GPU_TREE', 'NX769J_GPU_OUT', 'NX769J_METAL_PROFILE')) and
+            'libNX769JGpu.a' not in archives and
+            all(name in archives for name in ('libNX769JCdc.a', 'libNX769JBattery.a', 'libShengUfs.a')))
+
+
 if __name__ == '__main__':
-    main()
+    if fileset_without_gpu(os.environ):
+        print('NX769J base 24A446 fileset has no GPU archive in its link list')
+    else:
+        main()

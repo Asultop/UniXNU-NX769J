@@ -1,0 +1,27 @@
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9714,6 +9714,10 @@
+ 	return error;
+ }
+ 
++#if defined(NX769J_AIR_CAPTURE)
++#include "Nx769jAirCapture.inc"
++#endif
++
+ /*
+  * Rename files.  Source and destination must either both be directories,
+  * or both not be directories.  If target is a directory, it must be empty.
+@@ -10458,6 +10462,13 @@
+ 
+ 		vnode_update_identity(fvp, tdvp, tond->ni_cnd.cn_nameptr, tond->ni_cnd.cn_namelen, tond->ni_cnd.cn_hash, update_flags);
+ 	}
++#if defined(NX769J_AIR_CAPTURE)
++	/* The VFS rename succeeded, with no replacement and both iocounts
++	 * still held. Do not change the syscall result on observation failure. */
++	if (!flags && !tvp && fvp && fdvp == tdvp && !dirrename && !vn_authorize_skipped) {
++		nx_air_created(ctx, fvp, tdvp, &fromnd->ni_cnd, &tond->ni_cnd);
++	}
++#endif
+ out1:
+ 	/*
+ 	 * There are some cases (for e.g. 'fvp == tvp') when vn_authorize was

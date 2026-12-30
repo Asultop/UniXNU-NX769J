@@ -1,0 +1,120 @@
+--- a/bsd/hfs/hfs_journal.c
++++ b/bsd/hfs/hfs_journal.c
+@@ -503,0 +504,3 @@
++		/* Never publish the commit point after a failed data barrier. */
++		jnl->flags |= JOURNAL_INVALID;
++		return ret;
+@@ -539 +542,6 @@
+-		VNOP_IOCTL(jnl->jdev, DKIOCSYNCHRONIZE, (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
++		ret = VNOP_IOCTL(jnl->jdev, DKIOCSYNCHRONIZE, (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
++		if (ret) {
++			jnl->last_flush_err = ret;
++			jnl->flags |= JOURNAL_INVALID | JOURNAL_FLUSHCACHE_ERR;
++			return ret;
++		}
+@@ -4782 +4790 @@
+-	__unused errno_t error = 0;
++	errno_t error = 0;
+@@ -4790 +4798 @@
+-		return -1;
++		return jnl->last_flush_err ? jnl->last_flush_err : EIO;
+@@ -4819 +4827 @@
+-		end_transaction(tr, 1, NULL, NULL, drop_lock, TRUE);   // force it to get flushed
++		error = end_transaction(tr, 1, NULL, NULL, drop_lock, TRUE);
+@@ -4838,0 +4847,4 @@
++	/* A worker can abort while the caller waits for the pending flush. */
++	if (error < 0 || (!error && ((jnl->flags & JOURNAL_INVALID) || jnl->flush_aborted)))
++		error = jnl->last_flush_err ? jnl->last_flush_err : EIO;
++
+@@ -4846 +4858 @@
+-		if (flush_count == jnl->flush_counter)
++		if (!error && flush_count == jnl->flush_counter)
+@@ -4850,2 +4862,6 @@
+-		if (jnl->jdev != jnl->fsdev)
+-			error = VNOP_IOCTL(jnl->fsdev, DKIOCSYNCHRONIZE, (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
++		if (jnl->jdev != jnl->fsdev) {
++			errno_t fs_error = VNOP_IOCTL(jnl->fsdev, DKIOCSYNCHRONIZE,
++			    (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
++			if (!error)
++				error = fs_error;
++		}
+@@ -4857 +4873 @@
+-	return 0;
++	return error;
+--- a/bsd/hfs/hfs_vfsutils.c
++++ b/bsd/hfs/hfs_vfsutils.c
+@@ -3520,2 +3520,2 @@
+-			if (mode == HFS_FLUSH_JOURNAL_BARRIER)
+-				error = VNOP_IOCTL(hfsmp->hfs_devvp,
++			if (mode == HFS_FLUSH_JOURNAL_BARRIER) {
++				errno_t barrier_error = VNOP_IOCTL(hfsmp->hfs_devvp,
+@@ -3523,0 +3524,3 @@
++				if (!error)
++					error = barrier_error;
++			}
+--- a/bsd/hfs/hfs_readwrite.c
++++ b/bsd/hfs/hfs_readwrite.c
+@@ -6356 +6356 @@
+-			cluster_push(vp, 0);
++			(void) cluster_push_err(vp, 0, NULL, NULL, &ret);
+@@ -6358,0 +6359,2 @@
++			if (ret)
++				goto exit;
+--- a/bsd/hfs/hfs_vnops.c
++++ b/bsd/hfs/hfs_vnops.c
+@@ -3175 +3175,2 @@
+-		(void) cluster_push(vp, waitdata ? IO_SYNC : 0);
++		/* The return value counts clusters. The last argument reports I/O errors. */
++		(void) cluster_push_err(vp, waitdata ? IO_SYNC : 0, NULL, NULL, &retval);
+@@ -3208 +3209,3 @@
+-			hfs_flush_invalid_ranges(vp);
++			int data_error = hfs_flush_invalid_ranges(vp);
++			if (!retval)
++				retval = data_error;
+@@ -3210 +3213,3 @@
+-			(void) cluster_push(vp, waitdata ? IO_SYNC : 0);
++			(void) cluster_push_err(vp, waitdata ? IO_SYNC : 0, NULL, NULL, &data_error);
++			if (!retval)
++				retval = data_error;
+@@ -3241 +3246,3 @@
+-		retval = hfs_update(vp, HFS_UPDATE_FORCE);
++		int update_error = hfs_update(vp, HFS_UPDATE_FORCE);
++		if (!retval)
++			retval = update_error;
+@@ -3258,0 +3266 @@
++			errno_t sync_error;
+@@ -3260,4 +3268,2 @@
+-				if (fsyncmode == HFS_FSYNC_FULL)
+-					hfs_flush(hfsmp, HFS_FLUSH_FULL);
+-				else
+-					hfs_flush(hfsmp, HFS_FLUSH_JOURNAL_BARRIER);
++				sync_error = hfs_flush(hfsmp, fsyncmode == HFS_FSYNC_FULL ?
++				    HFS_FLUSH_FULL : HFS_FLUSH_JOURNAL_BARRIER);
+@@ -3265,3 +3271,4 @@
+-				retval = hfs_metasync_all(hfsmp);
+-				/* XXX need to pass context! */
+-				hfs_flush(hfsmp, HFS_FLUSH_CACHE);
++				errno_t meta_error = hfs_metasync_all(hfsmp);
++				if (!retval)
++					retval = meta_error;
++				sync_error = hfs_flush(hfsmp, HFS_FLUSH_CACHE);
+@@ -3268,0 +3276,2 @@
++			if (!retval)
++				retval = sync_error;
+@@ -3272 +3281 @@
+-	if (!hfs_is_dirty(cp) && !ISSET(cp->c_flag, C_DELETED))
++	if (!retval && !hfs_is_dirty(cp) && !ISSET(cp->c_flag, C_DELETED))
+--- a/bsd/hfs/hfs_vfsops.c
++++ b/bsd/hfs/hfs_vfsops.c
+@@ -2065 +2065,5 @@
+-		hfs_flush(hfsmp, HFS_FLUSH_FULL);
++		retval = hfs_flush(hfsmp, HFS_FLUSH_FULL);
++		if (retval && !force) {
++			HFSTOVCB(hfsmp)->vcbAtrb &= ~kHFSVolumeUnmountedMask;
++			goto err_exit;
++		}
+@@ -2511 +2515,3 @@
+-	    hfs_flush(hfsmp, HFS_FLUSH_JOURNAL);
++		error = hfs_flush(hfsmp, HFS_FLUSH_JOURNAL);
++		if (!allerror)
++			allerror = error;

@@ -1,0 +1,70 @@
+--- a/Nx769jResidentRoot.cpp
++++ b/Nx769jResidentRoot.cpp
+@@ -26,6 +26,9 @@
+ #endif
+
+ extern "C" int nx769j_resident_read(uint64_t,unsigned,void *);
++#if defined(NX769J_UFS_ROOT_PAIR) && NX769J_UFS_ROOT_PAIR == 1
++extern "C" int nx769j_resident_read_pair(uint64_t block,void *out0,void *out1);
++#endif
+ extern "C" int nx769j_publish_disks(const uint64_t *);
+ extern "C" dev_t nx769j_resident_device(unsigned);
+ static struct vr_view views[2];
+@@ -61,14 +64,46 @@
+         if (!data) goto fail;
+         envelopes[i]=data;
+         memcpy(data,verified_root_policies[i].manifest,header);
++#if defined(NX769J_UFS_ROOT_PAIR) && NX769J_UFS_ROOT_PAIR == 1
++        // Both 128 KiB commands must belong to this one table. The DMA
++        // slots remain private until both independent completions pass.
++        const uint64_t begin=mach_absolute_time();
++        unsigned pairs=0,singles=0;
++        bool serial=false;
++#endif
+         for (size_t at=0;at<table;) {
+             unsigned count=(unsigned)((table-at)/4096);
++#if defined(NX769J_UFS_ROOT_PAIR) && NX769J_UFS_ROOT_PAIR == 1
++            if (!serial && count>=64) {
++                auto *dst=data+header+at;
++                const int rc=nx769j_resident_read_pair((nxTableStart[i]+at)/4096,dst,dst+32*4096);
++                if (!rc) {
++                    ++pairs;
++                    at+=64*4096;
++                    continue;
++                }
++                // Only refusal before reserving either slot permits fallback.
++                if (rc!=-1) goto fail;
++                serial=true;
++            }
++            ++singles;
++#endif
+             if (count>32) count=32;
+             if (!count || nx769j_resident_read((nxTableStart[i]+at)/4096,count,data+header+at)) goto fail;
+             at+=count*4096;
+         }
++#if defined(NX769J_UFS_ROOT_PAIR) && NX769J_UFS_ROOT_PAIR == 1
++        const uint64_t loaded=mach_absolute_time();
++#endif
+         if (vr_open(data,size,verified_root_key,1,&vr_xnu_crypto,&views[i])!=VR_OK ||
+             views[i].image_bytes!=nxRootBytes[i] || memcmp(views[i].volume_uuid,nxRootUuid[i],16)) goto fail;
++#if defined(NX769J_UFS_ROOT_PAIR) && NX769J_UFS_ROOT_PAIR == 1
++        uint64_t readNs,verifyNs;
++        absolutetime_to_nanoseconds(mach_absolute_time()-loaded,&verifyNs);
++        absolutetime_to_nanoseconds(loaded-begin,&readNs);
++        IOLog("NX769J ROOTTABLE volume=%u pairs=%u singles=%u serial=%u read_us=%llu verify_us=%llu\n",
++            i,pairs,singles,unsigned(serial),(unsigned long long)(readNs/1000),(unsigned long long)(verifyNs/1000));
++#endif
+     }
+     if (!nx769j_publish_disks(nxRootBytes)) goto fail;
+     __atomic_store_n(&online,true,__ATOMIC_RELEASE);
+@@ -233,10 +268,6 @@
+     return true;
+ }
+
+-#if defined(NX769J_UFS_ROOT_PAIR) && NX769J_UFS_ROOT_PAIR == 1
+-extern "C" int nx769j_resident_read_pair(uint64_t block,void *out0,void *out1);
+-#endif
+-
+ #if defined(NX769J_ROOT_VERIFY_PAIR) && NX769J_ROOT_VERIFY_PAIR
+ extern "C" int nx769j_boot_parallel(uint32_t,int (*)(void *,uint32_t,uint32_t),void *);
+ namespace {

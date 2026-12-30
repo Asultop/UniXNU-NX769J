@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5508,7 +5508,15 @@
+ {
+ 	IOService * parent;
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	// Resident BSD root can reach IOKit daemon rematch before setRootMedia.
++	// An unset parent means this client is not the hidden root-media driver.
++	if (kIOServiceRootMediaParentInvalid == gIOServiceRootMediaParent) {
++		return false;
++	}
++#else
+ 	assert(kIOServiceRootMediaParentInvalid != gIOServiceRootMediaParent);
++#endif
+ 
+ 	if (!gIOServiceHideIOMedia) {
+ 		return false;

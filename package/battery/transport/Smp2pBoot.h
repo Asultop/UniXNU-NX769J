@@ -53,7 +53,7 @@ private:
 
     // Item 429 must be the first allocation after the two inherited GLINK items.
     // Restrict preparation to the exact NX769J pre-start state observed on RAM35.
-    bool layout(bool published) const {
+    static bool inspectLayout(const volatile uint32_t *memory, bool published) {
         SmemWindow window{memory, SmemSize};
         auto r = window.reader(512);
         Smp2pLayout edge{};
@@ -76,6 +76,7 @@ private:
         }
         return !houji_smem_same_header(&r, &edge.part);
     }
+    bool layout(bool published) const { return inspectLayout(memory, published); }
     static Smp2pBoot &self(void *ctx) { return *static_cast<Smp2pBoot *>(ctx); }
     static bool allowed(void *ctx, uint64_t gen, Action action) {
         auto &s = self(ctx);
@@ -195,6 +196,15 @@ public:
         memory = ram;
         return true;
     }
+    // Write-free cold-layout check. It does not claim mutex 3, publish an AP
+    // item, ring a doorbell or bind the endpoint. A launch owner must still
+    // acquire and recheck its hardware grant before prepare().
+    static bool coldLayout(const volatile uint32_t *ram) {
+        return ram && inspectLayout(ram, false);
+    }
+    bool coldReady() {
+        return !generation && memory && bus.open() && coldLayout(memory);
+    }
     // Revalidate the complete published object and inherited idle endpoints
     // after the UFS worker wakes. Never adopt an existing remote processor.
     static bool published(Bus &bus, volatile uint32_t *ram) {
@@ -290,6 +300,22 @@ public:
         if (binding) return !(report_.event.value & (Smp2p::Ready | Smp2p::Handover));
         if (lifecycle().ready) stage = Stage::Online;
         return true;
+    }
+
+    // A cold GLINK client needs the low 443 sample before ready() can
+    // advance this endpoint to Online. Keep the PAS deadline and the
+    // original SMEM mapping. Never wait through a first high sample.
+    template<class Live>
+    bool waitGlink(uint64_t gen, volatile uint32_t *view, Live live) {
+        if (gen != generation || stage != Stage::Starting || view != memory) return false;
+        while (live() && healthy(true)) {
+            if (report_.last == Result::Ok)
+                return lifecycle().baseline && !lifecycle().fault() &&
+                       !(report_.event.value & (Smp2p::Ready | Smp2p::Handover));
+            if (report_.last != Result::Waiting && report_.last != Result::Busy) break;
+            if (!delay() || !live() || !sample(true)) break;
+        }
+        return false;
     }
 
     // First service waits for Ready. Later calls poll once for Handover or

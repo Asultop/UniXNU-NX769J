@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from struct import pack
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -30,19 +31,30 @@ class WcnPowerTests(unittest.TestCase):
             for args in ([], ['bt-only'], ['drv2'], ['drv2-bt'], ['inherited'],
                          ['timeout'], ['lost'], ['drop-timeout'], ['bad-irq'], ['stuck-irq'],
                          ['session'], ['session-busy'], ['session-timeout'], ['session-lost'],
-                         ['session-release']):
+                         ['session-release'], ['owner-checks'], ['owner-stale'],
+                         ['owner-ready-loss'], ['owner-issued-loss'], ['owner-report-loss'],
+                         ['owner-quiet-loss']):
                 with self.subTest(scenario=args):
                     subprocess.run([exe, *args], check=True, timeout=30)
 
     def test_stock_routes(self):
         paths = [ROOT / 'out/android-facts-20261217/nx769j-facts/vendor-fdt.dtb',
                  ROOT / 'out/menu-hardware-20261211-175320/android-abl.dtb']
-        if not any(path.is_file() for path in paths):
+        trees = {path: path.read_bytes() for path in paths if path.is_file()}
+        archive = ROOT / 'out/android-facts-20261217.tar.gz'
+        if paths[0] not in trees and archive.is_file():
+            # Read the saved FDT directly. Leave all other captured files in place.
+            with tarfile.open(archive, 'r:gz') as stored:
+                member = stored.getmember('nx769j-facts/vendor-fdt.dtb')
+                self.assertTrue(member.isfile())
+                with stored.extractfile(member) as stream:
+                    trees[paths[0]] = stream.read()
+        if not trees:
             self.skipTest('No saved NX769J trees')
         for path in paths:
-            if path.is_file():
+            if path in trees:
                 with self.subTest(tree=path.name):
-                    nodes = nx769j_stock_fdt.tree(path.read_bytes())
+                    nodes = nx769j_stock_fdt.tree(trees[path])
                     nx769j_wifi.check_radio(nodes)
                     handles = nx769j_stock_fdt.handles(nodes)
                     drv = nx769j_wifi.DRV

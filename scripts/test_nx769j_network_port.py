@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host qualification tests for the staged NX769J network port."""
 from pathlib import Path
+import hashlib
 import json
+import os
 import shutil
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import nx769j_network_port as port
@@ -133,17 +137,80 @@ class NetworkPortTests(unittest.TestCase):
 
     def test_source_inventory_shape(self):
         source = port.source_inventory()
-        self.assertEqual(set(source), {'ath12k', 'qca_bluetooth', 'qcom_dwc3'})
-        for row in source.values():
-            self.assertIn('present', row)
-            self.assertEqual(row['files'], len([p for p in (ROOT / row['path']).rglob('*') if p.is_file()])
-                             if row['present'] else 0)
-            if row['present']:
+        expected = {'ath12k': (265, 868498), 'qca_bluetooth': (46, 292850), 'qcom_dwc3': (10, 95045)}
+        self.assertEqual(set(source), set(expected))
+        for name, row in source.items():
+            with self.subTest(driver=name):
+                self.assertTrue(row['present'])
+                self.assertEqual((row['files'], row['bytes']), expected[name])
                 self.assertTrue(row['identity_ok'], row['path'])
                 self.assertEqual(len(row['commit']), 40)
-                expected = next(pin['tree_sha256'] for pin in port.SOURCE_PINS.values()
-                                if pin['path'] == row['path'])
-                self.assertEqual(row['tree_sha256'], expected)
+                self.assertEqual(row['tree_sha256'], port.SOURCE_PINS[name]['tree_sha256'])
+
+    def test_bluetooth_git_manifest(self):
+        # Independent of the inventory's traversal, ordering and digest format.
+        names = subprocess.check_output(
+            ['git', 'ls-tree', '-rz', '--name-only', 'HEAD:drivers/QcaBluetooth'], cwd=ROOT)
+        paths = sorted(names.rstrip(b'\0').split(b'\0'))
+        self.assertEqual(len(paths), 46)
+        manifest = hashlib.sha256()
+        for path in paths:
+            raw = (ROOT / 'drivers/QcaBluetooth' / path.decode()).read_bytes()
+            self.assertNotIn(b'\r', raw, path)
+            manifest.update(path + b'\0' + hashlib.sha256(raw).digest())
+        self.assertEqual(manifest.hexdigest(),
+                         'fa077e8fedd575ff9536b81a01d9b4a7c90b1d3b9ed2ad0abc9dc22319107664')
+
+    def test_inventory_excludes_generated_files_and_links(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'Ath12kWifi'
+            source.mkdir()
+            # Deliberately different from ASCII and flattened path order.
+            entries = [('a/z.h', b'\x00\xff'), ('a.c', b'a\n'), ('Z.c', b'z\n')]
+            digest = hashlib.sha256()
+            for name, data in entries:
+                (source / name).parent.mkdir(exist_ok=True)
+                (source / name).write_bytes(data)
+                digest.update(struct.pack('>I', len(name)) + name.encode() +
+                              struct.pack('>Q', len(data)) + data)
+            for subdir in ('out', 'build', 'deps', '.git', '.cache', 'a/__pycache__', 'a/.pytest_cache'):
+                (source / subdir).mkdir()
+                (source / subdir / 'generated.c').write_bytes(b'ignored')
+            (source / 'legacy.pyc').write_bytes(b'ignored')
+            (source / 'other.c').symlink_to(source / 'a.c')
+            (source / 'linked').symlink_to(source / 'a', target_is_directory=True)
+            (source / 'broken').symlink_to(root / 'missing')
+            alias = root / 'alias'
+            alias.symlink_to(source, target_is_directory=True)
+            pins = {name: {'path': name, 'commit': '0' * 40, 'tree_sha256': digest.hexdigest()}
+                    for name in ('Ath12kWifi', 'alias', 'absent')}
+            with patch.object(port, 'ROOT', root), patch.object(port, 'SOURCE_PINS', pins):
+                report = port.source_inventory()
+            row = report['Ath12kWifi']
+            self.assertTrue(row['identity_ok'])
+            self.assertEqual((row['files'], row['bytes']), (3, 6))
+            for name in ('alias', 'absent'):
+                self.assertFalse(report[name]['present'])
+                self.assertFalse(report[name]['identity_ok'])
+                self.assertIsNone(report[name]['tree_sha256'])
+
+    def test_tree_identity_refreshes_without_timestamp_change(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            item = root / 'board.c'
+            item.write_bytes(b'a\n')
+            original = port.tree_identity(root)
+            info = item.stat()
+            item.write_bytes(b'b\n')
+            os.utime(item, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertNotEqual(port.tree_identity(root), original)
+            item.write_bytes(b'a\r\n')
+            self.assertNotEqual(port.tree_identity(root), original)
+            item.write_bytes(b'a\n')
+            self.assertEqual(port.tree_identity(root), original)
+            item.rename(root / 'renamed.c')
+            self.assertNotEqual(port.tree_identity(root), original)
 
 
 if __name__ == '__main__':

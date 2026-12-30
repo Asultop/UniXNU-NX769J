@@ -1,3 +1,6 @@
+#if defined(NX_PROVIDER_FV) && !defined(NX_PROVIDER_LOAD_ONLY) && !defined(NX_PROVIDER_START_LIMIT)
+#error "Unqualified late FV full start is blocked: PILDxe entry triggers ZMDM"
+#endif
   // Only commit once the XNU entry has passed every normal validation.
   // This call is outside the retry loop for a stale EFI memory map key.
 #ifdef NX_MPSS_BOOT
@@ -73,10 +76,11 @@
     }
     Status = NxAdspCommit (&AdspRun, Request->Volume, AdspVolume, Box, READ_SYSREG (cntvct_el0));
 #ifdef NX_RAIL_DIAGNOSTIC
-    // On this board the first vendor image can be refused by LoadImage.
-    // Respect the refusal. Only an empty image set may relinquish the RAM
-    // volume. Keep PREPARING so XNU cannot claim a second ADSP launch.
-    if (Status == EFI_ACCESS_DENIED && AdspRun.Committed && !AdspRun.Sealed &&
+    // Only an inert, fully unloaded prefix may relinquish the RAM volume.
+    // Keep PREPARING so XNU cannot claim a second ADSP launch.
+    EFI_STATUS LoadStatus = Status;
+    UINTN StartedProviders = NxAdspProvidersStarted ();
+    if (Status != EFI_SUCCESS && StartedProviders == 0 && AdspRun.Committed && !AdspRun.Sealed &&
         AdspRun.Box == Box && Box->State == NX_CHARGE_PREPARING && !Box->Endpoint &&
         NxAdspDiscardDenied ()) {
       AdspLoaded = FALSE;
@@ -89,16 +93,35 @@
       }
       AdspRun.Committed = FALSE;
       RailBox->Epoch = Box->Epoch;
-      RailBox->Result = NX_RAIL_PROVIDER_DENIED;
-      RailBox->Status = NX_RAIL_EFI_ACCESS_DENIED;
+      RailBox->Result = LoadStatus == EFI_ACCESS_DENIED ? NX_RAIL_PROVIDER_DENIED :
+                        LoadStatus == EFI_NOT_STARTED ? NX_RAIL_PROVIDER_LOADED_ONLY :
+                        NX_RAIL_PROVIDER_FV_ERROR;
+      RailBox->Status = LoadStatus;
+      RailBox->Count = (UINT32)MIN (NxAdspProvidersDeniedAt (), NX_RAIL_WORDS);
       DarwinFlush ((UINTN)RailBox, sizeof (*RailBox));
       DarwinFlush ((UINTN)Box, sizeof (*Box));
-      Print (L"NX769J ADSP load refused before entry, kernel rail readback required\n");
+      Print (L"NX769J ADSP unloaded before entry count=%u %r\n", RailBox->Count, LoadStatus);
     } else
 #endif
     {
     if (Status != EFI_SUCCESS) {
       Print (L"NX769J ADSP handoff failed committed=%u %r\n", (UINT32)AdspRun.Committed, Status);
+#if defined(NX_PROVIDER_FV) && !defined(NX_PROVIDER_LOAD_ONLY)
+      // Only before the first exit attempt, on the validated normal handset.
+      // A partially started provider set cannot safely return to the menu.
+      if (StartedProviders != 0 && AdspRun.Committed && !AdspRun.Sealed &&
+          EfiGetCurrentTpl () == TPL_APPLICATION && NxAdspNormalTarget (Request->Volume)) {
+        Print (L"NX769J ADSP EDL started=%u reason=%r\n", (UINT32)StartedProviders, Status);
+        // Never dispatch queued provider callbacks during the reset attempt.
+        gBS->RaiseTPL (TPL_HIGH_LEVEL);
+        gBS->Stall (2000000);
+        CONST CHAR8 *Failure = nx_edl_reset (edl_smc_quiet);
+        Print (L"NX769J ADSP EDL failed: %a\n", Failure);
+      } else if (StartedProviders != 0) {
+        Print (L"NX769J ADSP EDL refused started=%u tpl=%u\n",
+               (UINT32)StartedProviders, (UINT32)EfiGetCurrentTpl ());
+      }
+#endif
       goto Fail;
     }
     AdspVolume = NULL;

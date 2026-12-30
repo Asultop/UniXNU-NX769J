@@ -1,0 +1,151 @@
+Recover a validated single-link component on cold VGET and serialize vnode publication.
+
+--- a/apfs_lib.c
++++ b/apfs_lib.c
+@@ -1617,7 +1617,8 @@
+ 	/* Copy before another tree lookup can recycle the inode record. */
+ 	if (name && capacity) {
+ 		name[0] = '\0';
+-		if ((ino->mode & APFS_S_IFMT) == APFS_S_IFDIR &&
++		uint16_t kind = ino->mode & APFS_S_IFMT;
++		if ((kind == APFS_S_IFDIR || (kind == APFS_S_IFREG && ino->nchildren == 1)) &&
+ 		    xfields_find(rec.val + 92, rec.val_len - 92,
+ 		    APFS_INO_EXT_TYPE_NAME, &xf, &xf_len) == 0 &&
+ 		    xf_len > 1 && xf_len <= capacity && xf[xf_len - 1] == 0 &&
+--- a/apfs_vfsops.c
++++ b/apfs_vfsops.c
+@@ -560,6 +560,7 @@
+ 	struct apfs_inode ino;
+ 	char component_name[256] = {};
+ 	struct componentname component;
++	struct componentname *lookup = cnp;
+ 	uint32_t b = apfs_hash_index(obj_id);
+ 	uint64_t size = 0;
+ 	enum vtype vtype;
+@@ -568,8 +569,11 @@
+ 	struct apfs_origin fallback;
+ 	unsigned attempts = 0;
+ retry:
+-	/* Only competing hard-link creators and reclaim enter the retry path. */
++	/* A retry must not reuse the previous candidate's borrowed component. */
+ 	if (attempts++ >= 4) return EAGAIN;
++	cnp = lookup;
++	component_name[0] = '\0';
++	size = 0;
+ 	bzero(&fallback, sizeof(fallback));
+ 	/* already have one? */
+ 	apfs_lock(am);
+@@ -577,7 +581,6 @@
+ 		if (an->an_id == obj_id && an->an_attached) {
+ 			vnode_t vp = an->an_vp;
+ 			uint32_t vid = vnode_vid(vp);
+-			bool linked = an->an_origins != NULL;
+
+ 			apfs_unlock(am);
+ 			if (vnode_getwithvid(vp, vid) == 0) {
+@@ -597,11 +600,8 @@
+ 				*vpp = vp;
+ 				return 0;
+ 			}
+-			/* Reclaim may have freed an. Only use the locked snapshot.
+-			 * Ordinary vnodes still proceed to inode lookup as before. */
+-			if (linked) goto retry;
+-			apfs_lock(am);
+-			break;
++			/* Reclaim may have freed an and installed a new vnode. */
++			goto retry;
+ 		}
+ 	}
+
+@@ -652,19 +652,30 @@
+ 		if (error == ENOENT) error = 0;
+ 	}
+ 	/*
+-	 * A cold directory VGET has no lookup component. XNU needs v_name
+-	 * before walking va_parentid. Validate the on-disk name against
+-	 * its parent and let vnode_create copy it with VNFS_NOCACHE.
++	 * A cold VGET needs v_name before XNU can walk va_parentid. Only
++	 * publish a component after checking the reverse directory entry.
++	 * Aliases and hard links retain their own identity handling.
+ 	 */
+-	if (!error && component_name[0] && ino.obj_id != am->am_root_id &&
+-	    ino.parent_id >= APFS_ROOT_DIR_INO_NUM && ino.parent_id < APFS_SYNTH_BASE &&
+-	    ino.parent_id != ino.obj_id) {
++	if (!error && component_name[0] && ino.obj_id != am->am_root_id) {
+ 		uint64_t child;
+ 		uint8_t type;
++		uint16_t kind = ino.mode & APFS_S_IFMT;
+ 		size_t len = strlen(component_name);
+
+-		if (apfs_lookup(&am->am_vol, ino.parent_id, component_name, len, &child, &type) == 0 &&
+-		    child == ino.obj_id && type == APFS_DT_DIR) {
++		if (ino.parent_id < APFS_ROOT_DIR_INO_NUM || ino.parent_id >= APFS_SYNTH_BASE ||
++		    ino.parent_id == obj_id) {
++			error = EIO;
++		} else {
++			error = apfs_lookup(&am->am_vol, ino.parent_id, component_name, len, &child, &type);
++			/* An inode exists. Do not retry a bad drec as a sibling ID. */
++			if (error == ENOENT) error = EIO;
++			if (!error && (child != obj_id ||
++			    !((kind == APFS_S_IFDIR && type == APFS_DT_DIR) ||
++			    (kind == APFS_S_IFREG && ino.nchildren == 1 && type == APFS_DT_REG)))) {
++				error = EIO;
++			}
++		}
++		if (!error) {
+ 			bzero(&component, sizeof(component));
+ 			component.cn_nameptr = component_name;
+ 			component.cn_namelen = (int)len;
+@@ -711,8 +722,8 @@
+ 	vfsp.vnfs_rdev = (vtype == VCHR || vtype == VBLK) ? (dev_t)ino.rdev : 0;
+ 	vfsp.vnfs_filesize = size;
+ 	vfsp.vnfs_cnp = cnp;
+-	/* let VFS cache the name only when it came from a lookup that has one */
+-	vfsp.vnfs_flags = (dvp != NULL && cnp != NULL) ? 0 : VNFS_NOCACHE;
++	/* A lookup racing a cold VGET must not publish a losing vnode. */
++	vfsp.vnfs_flags = VNFS_NOCACHE;
+
+ 	if (fallback.link) {
+ 		an->an_origins = kalloc_type(struct apfs_origins, Z_WAITOK | Z_ZERO);
+@@ -721,8 +732,6 @@
+ 			return ENOMEM;
+ 		}
+ 		an->an_origins->fallback = fallback;
+-		/* Do not publish a candidate before checking the shared hash. */
+-		vfsp.vnfs_flags |= VNFS_NOCACHE;
+ 	}
+ 	error = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vfsp, &an->an_vp);
+ 	if (error) {
+@@ -734,21 +743,23 @@
+ 	if (an->an_origins) vnode_setmultipath(an->an_vp);
+
+ 	apfs_lock(am);
+-	if (an->an_origins) {
+-		for (struct apfs_node *other = am->am_hash[b]; other; other = other->an_next) {
+-			if (other->an_id != obj_id || !other->an_attached) continue;
+-			vnode_t loser = an->an_vp;
+-			apfs_unlock(am);
+-			vnode_recycle(loser);
+-			vnode_put(loser);
+-			goto retry;
+-		}
++	for (struct apfs_node *other = am->am_hash[b]; other; other = other->an_next) {
++		if (other->an_id != obj_id || !other->an_attached) continue;
++		vnode_t loser = an->an_vp;
++		apfs_unlock(am);
++		vnode_recycle(loser);
++		vnode_put(loser);
++		goto retry;
+ 	}
+ 	an->an_next = am->am_hash[b];
+ 	am->am_hash[b] = an;
+ 	an->an_attached = true;
+ 	apfs_unlock(am);
+ 	os_atomic_inc(&am->am_node_made, relaxed);
++	if (!an->an_origins && dvp != NULLVP && lookup && (lookup->cn_flags & MAKEENTRY)) {
++		cache_enter(dvp, an->an_vp, lookup);
++		os_atomic_inc(&am->am_node_named, relaxed);
++	}
+
+ 	*vpp = an->an_vp;
+ 	return 0;

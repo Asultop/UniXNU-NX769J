@@ -463,3 +463,29 @@ The previous r224 image validated OwnerData, then reserved DIRECT splash
 slots. The handset mapped slot 0, GPU submit returned `kIOReturnNotPermitted`,
 and GC stage 14 stopped later composition. r225 keeps the OwnerData UUID
 split and restores the GC-target conversion plus CPU copy to GOP.
+
+## Resident AKS identity and lock screen, r243, 2026-12-24
+
+Host: `python -B -m unittest scripts.test_nx769j_keystore scripts.test_nx769j_kernel_abi scripts.test_nx769j_nativemetal`
+passed, with the kernel ABI apply test skipped because `UNIXNU_TREE` was unset.
+Pair check and QEMU `cpu-contract` / `native-xnu` passed before the A-slot write.
+
+Device, 24A446 resident kernel
+`d2be5f8dd8a5294cc2c9856ee8f9c669cd3950d065aeb945cc41c7247770760c`:
+only LUN4 `boot_a`
+`45277e3e8a5a73f821ab522acbb1142750d238ef67d90a273a998d39b37aa880` and
+`vendor_boot_a`
+`c575ea15e6d0cdab4a575cd03bdf3494343610a94e16bc802647fd49569efd3c` were written.
+Readback matched. `recovery_a` and GPT hashes were unchanged. The live CDC
+capture is
+`D:\Unixnu-build\out\r243-r89-corpses\handset-cdc-live\cdc.raw`, 1,481,400 bytes.
+SpringBoard pid 29 started at 251.147 s. Seven cores stayed ready. DIRECT
+mapped slot 0 and latched `confirmed=1` at 337.658 s. PRESENT reached
+`offers=4022 fps_milli=120531 panel_hz=120`. Wallpaper seed files were 100 and
+layers `0x3ff`; one PNG and one CAML open occurred. GOP frames show the Apple
+logo, then a black lock screen with the date, clock and swipe-to-open.
+`driverkitd`, `locationd` and `fileindexerd` did not start. `securityd` still
+filled the five-corpse budget, and ClockPosterExtension died with "Too many
+corpses being created." AKS logged unsupported selectors 107, 31, 8, 32 and
+57. The handset returned to 9008 at COM33 on USB 1-2.1. Host and QEMU results
+do not establish wallpaper pixels or liquid glass.

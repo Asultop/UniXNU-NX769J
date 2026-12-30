@@ -2543,7 +2543,7 @@ case kIOHIDEventTypeDigitizer:\
             ((IOHIDDigitizerEventData*)event)->auxPressure = (typeof(((IOHIDDigitizerEventData*)event)->auxPressure)) CAST_INTEGER_TO_FIXED(value); \
             break; \
         case kIOHIDEventFieldDigitizerTwist: \
-            ((IOHIDDigitizerEventData*)event)->twist = (typeof(((IOHIDDigitizerEventData*)event)->twist)) CAST_INTEGER_TO_FIXED(value); \
+            ((IOHIDDigitizerEventData*)event)->angle.twist = (typeof(((IOHIDDigitizerEventData*)event)->angle.twist)) CAST_INTEGER_TO_FIXED(value); \
             break; \
         case kIOHIDEventFieldDigitizerGenerationCount: \
             ((IOHIDDigitizerEventData*)event)->generationCount = (typeof(((IOHIDDigitizerEventData*)event)->generationCount)) CAST_INTEGER_TO_INTEGER(value); \
@@ -2681,7 +2681,7 @@ case kIOHIDEventTypeDigitizer:\
             value = (typeof(value))CAST_FIXED_TO_INTEGER(((IOHIDDigitizerEventData*)event)->auxPressure); \
             break; \
         case kIOHIDEventFieldDigitizerTwist: \
-            value = (typeof(value))CAST_FIXED_TO_INTEGER(((IOHIDDigitizerEventData*)event)->twist); \
+            value = (typeof(value))CAST_FIXED_TO_INTEGER(((IOHIDDigitizerEventData*)event)->angle.twist); \
             break; \
         case kIOHIDEventFieldDigitizerOrientationType: \
             value = (typeof(value))CAST_INTEGER_TO_INTEGER(((IOHIDDigitizerEventData*)event)->orientationType); \
@@ -2822,7 +2822,7 @@ case kIOHIDEventTypeDigitizer:\
             ((IOHIDDigitizerEventData*)event)->auxPressure = (typeof(((IOHIDDigitizerEventData*)event)->auxPressure)) CAST_DOUBLE_TO_FIXED(value); \
             break; \
         case kIOHIDEventFieldDigitizerTwist: \
-            ((IOHIDDigitizerEventData*)event)->twist = (typeof(((IOHIDDigitizerEventData*)event)->twist)) CAST_DOUBLE_TO_FIXED(value); \
+            ((IOHIDDigitizerEventData*)event)->angle.twist = (typeof(((IOHIDDigitizerEventData*)event)->angle.twist)) CAST_DOUBLE_TO_FIXED(value); \
             break; \
         case kIOHIDEventFieldDigitizerGenerationCount: \
             ((IOHIDDigitizerEventData*)event)->generationCount = (typeof(((IOHIDDigitizerEventData*)event)->generationCount)) CAST_DOUBLE_TO_INTEGER(value); \
@@ -2960,7 +2960,7 @@ case kIOHIDEventTypeDigitizer:\
             value = (typeof(value))CAST_FIXED_TO_DOUBLE(((IOHIDDigitizerEventData*)event)->auxPressure); \
             break; \
         case kIOHIDEventFieldDigitizerTwist: \
-            value = (typeof(value))CAST_FIXED_TO_DOUBLE(((IOHIDDigitizerEventData*)event)->twist); \
+            value = (typeof(value))CAST_FIXED_TO_DOUBLE(((IOHIDDigitizerEventData*)event)->angle.twist); \
             break; \
         case kIOHIDEventFieldDigitizerOrientationType: \
             value = (typeof(value))CAST_INTEGER_TO_DOUBLE(((IOHIDDigitizerEventData*)event)->orientationType); \
@@ -3101,7 +3101,7 @@ case kIOHIDEventTypeDigitizer:\
             ((IOHIDDigitizerEventData*)event)->auxPressure = (typeof(((IOHIDDigitizerEventData*)event)->auxPressure)) CAST_FIXED_TO_FIXED(value); \
             break; \
         case kIOHIDEventFieldDigitizerTwist: \
-            ((IOHIDDigitizerEventData*)event)->twist = (typeof(((IOHIDDigitizerEventData*)event)->twist)) CAST_FIXED_TO_FIXED(value); \
+            ((IOHIDDigitizerEventData*)event)->angle.twist = (typeof(((IOHIDDigitizerEventData*)event)->angle.twist)) CAST_FIXED_TO_FIXED(value); \
             break; \
         case kIOHIDEventFieldDigitizerGenerationCount: \
             ((IOHIDDigitizerEventData*)event)->generationCount = (typeof(((IOHIDDigitizerEventData*)event)->generationCount)) CAST_FIXED_TO_INTEGER(value); \
@@ -3239,7 +3239,7 @@ case kIOHIDEventTypeDigitizer:\
             value = (typeof(value))CAST_FIXED_TO_FIXED(((IOHIDDigitizerEventData*)event)->auxPressure); \
             break; \
         case kIOHIDEventFieldDigitizerTwist: \
-            value = (typeof(value))CAST_FIXED_TO_FIXED(((IOHIDDigitizerEventData*)event)->twist); \
+            value = (typeof(value))CAST_FIXED_TO_FIXED(((IOHIDDigitizerEventData*)event)->angle.twist); \
             break; \
         case kIOHIDEventFieldDigitizerOrientationType: \
             value = (typeof(value))CAST_INTEGER_TO_FIXED(((IOHIDDigitizerEventData*)event)->orientationType); \
@@ -8346,6 +8346,12 @@ case kIOHIDEventTypePointer:\
       case kIOHIDEventTypeGenericGesture:\
           size = sizeof (IOHIDGenericGestureEventData);\
           break;\
+      case kIOHIDEventTypeHeartRate:\
+          size = sizeof (IOHIDHeartRateEventData);\
+          break;\
+      case kIOHIDEventTypeHingeAngle:\
+          size = sizeof (IOHIDHingeAngleEventData);\
+          break;\
       case kIOHIDEventTypeNULL:\
           size = sizeof (IOHIDNULLEventData);\
           break;\
@@ -8469,6 +8475,12 @@ case kIOHIDEventTypePointer:\
           break; \
       case kIOHIDEventTypeGenericGesture:\
           size = sizeof (__IOHIDGenericGestureEventData);\
+          break; \
+      case kIOHIDEventTypeHeartRate:\
+          size = sizeof (__IOHIDHeartRateEventData);\
+          break; \
+      case kIOHIDEventTypeHingeAngle:\
+          size = sizeof (__IOHIDHingeAngleEventData);\
           break; \
       case kIOHIDEventTypeNULL:\
           size = sizeof (__IOHIDNULLEventData);\

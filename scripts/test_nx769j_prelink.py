@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import unittest
 
 
-fit = runpy.run_path(str(Path(__file__).with_name('prelink-nx769j-24A446.py')))['fit_last_const']
+PRELink = runpy.run_path(str(Path(__file__).with_name('prelink-nx769j-24A446.py')))
+fit = PRELink['fit_last_const']
+fit_data = PRELink['fit_data']
 LAST = '__LASTDATA_CONST'
 BASE = 0x100000
 
@@ -65,6 +67,46 @@ class WifiLayoutTests(unittest.TestCase):
         self.layout.native.segments.clear()
         self.place(self.layout)
         self.assertEqual(len(self.layout.placements), 2)
+
+
+class DataLayoutTest(unittest.TestCase):
+    def setUp(self):
+        self.code_end = 0x900000
+        self.root = dict(va=0x940000, size=0x200000, fileoff=0x200000, filesize=0x200000)
+        self.layout = SimpleNamespace(
+            roots={'__DATA': self.root},
+            used=lambda name: 0x17800 if name == '__DATA' else 0,
+            occupied=[(0x950000, 0x950100)],
+            end=lambda name: self.code_end if name == '__KLD' else 0)
+
+    def test_moves_data_to_the_page_before_retained_data(self):
+        fit_data(self.layout)
+        self.assertEqual(self.root['va'], 0x938000)
+        self.assertEqual(self.root['size'], 0x208000)
+        self.assertEqual(self.root['fileoff'], 0x1f8000)
+        self.assertEqual(self.root['filesize'], 0x208000)
+        self.assertEqual(self.root['fileoff'] + self.root['filesize'], 0x400000)
+
+    def test_existing_room_is_unchanged(self):
+        self.layout.occupied = [(0x958000, 0x958100)]
+        before = dict(self.root)
+        fit_data(self.layout)
+        self.assertEqual(self.root, before)
+
+    def test_refuses_code_overlap_and_another_retained_segment(self):
+        self.code_end = 0x939000
+        with self.assertRaisesRegex(ValueError, 'No room for native __DATA'):
+            fit_data(self.layout)
+        self.code_end = 0x900000
+        self.layout.occupied.append((0x939000, 0x939100))
+        with self.assertRaisesRegex(ValueError, 'overlap another retained segment'):
+            fit_data(self.layout)
+
+    def test_wrong_root_file_mapping(self):
+        self.root['fileoff'] = 0x4000
+        with self.assertRaisesRegex(ValueError, 'precedes the root __DATA file mapping'):
+            fit_data(self.layout)
+        self.root['fileoff'] = 0x200000
 
 
 class LastConstTest(unittest.TestCase):

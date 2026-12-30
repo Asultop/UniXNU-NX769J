@@ -10,7 +10,7 @@ NxObserverCpuArgs (CONST CHAR8 *Line)
 {
   STATIC CONST CHAR8 *CONST Args[] = {
     "nx769j-cdc=1", "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "cpus=1",
-    "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "armcpu-diagnostics=1",
+    "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1",
     "nx769j-kick=1"
   };
   UINTN Seen = 0;
@@ -31,7 +31,7 @@ NxObserverCpuArgs (CONST CHAR8 *Line)
     }
   }
   // The first three switches are mandatory. Select exactly one topology.
-  return (Seen == 0x0f) || (Seen == 0x1f7) || (Seen == 0x3f7);
+  return (Seen == 0x0f) || (Seen == 0x0f7) || (Seen == 0x1f7);
 }
 
 STATIC CONST UINT8 NxObserverCode[] = {

@@ -133,7 +133,7 @@ nx769j_battery_should_notify(struct nx769j_battery_notify_state *state,
 }
 
 static inline int
-nx769j_battery_percent_from_voltage(int32_t uv)
+nx769j_battery_voltage_curve(int32_t uv, bool interpolate)
 {
 	static const int32_t table[][2] = {
 		{ 4350000, 100 }, { 4150000, 95 }, { 4050000, 85 },
@@ -144,10 +144,21 @@ nx769j_battery_percent_from_voltage(int32_t uv)
 
 	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
 		if (uv >= table[i][0]) {
+			if (interpolate && i != 0) {
+				const int32_t span = table[i - 1][0] - table[i][0];
+				const int32_t rise = table[i - 1][1] - table[i][1];
+				return table[i][1] + ((uv - table[i][0]) * rise + span / 2) / span;
+			}
 			return (int) table[i][1];
 		}
 	}
 	return 0;
+}
+
+static inline int
+nx769j_battery_percent_from_voltage(int32_t uv)
+{
+	return nx769j_battery_voltage_curve(uv, false);
 }
 
 static inline enum nx769j_battery_gauge_result

@@ -1,0 +1,30 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10180,6 +10180,9 @@
+ #endif
+ #include "Nx769jCalendarCache.inc"
+ #endif
++#if defined(NX769J_AIR_SEED)
++#include "Nx769jAirSeed.inc"
++#endif
+ 
+ static int
+ nx769j_d94_runtime(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount)
+@@ -10260,6 +10263,17 @@
+ 			if ((refresh && expired) || (!refresh && expired != 2)) return EIO;
+ 		}
+ #endif
++	}
++#endif
++#if defined(NX769J_AIR_SEED)
++	if (nx769j_desktop_arg("nx-air", 2)) {
++		unsigned added = 0;
++		int status = !ready ? ENXIO : error;
++		if (!status) status = nx_air_install(p, scratch, data_root, data_mount, &added);
++		/* This is an optional cache. A refused item never suppresses the
++		 * plugin's own reads, compiler, validation or replacement. */
++		printf("NX769J AIR seed added=%u count=%u status=%d\n",
++		    added, (unsigned)NX_AIR_SEED_COUNT, status);
+ 	}
+ #endif
+ 	return 0;
