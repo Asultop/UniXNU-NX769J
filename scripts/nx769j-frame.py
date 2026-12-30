@@ -52,7 +52,9 @@ def digest(path):
 
 def absolute(key):
     group, rel = key.split("/", 1)
-    check(rel and not Path(rel).is_absolute() and ".." not in Path(rel).parts, key)
+    # Use the same relative slash-separated paths on Linux and Windows.
+    check(group in ROOTS and ":" not in rel and "\\" not in rel
+          and all(piece not in ("", ".", "..") for piece in rel.split("/")), key)
     return ROOTS[group] / rel
 
 
@@ -91,6 +93,7 @@ def prepare(kit, spec):
 def verify(kit, spec):
     errors = []
     for key, expected in spec["inputs"].items():
+        absolute(key)
         src = kit / key
         if not src.is_file() or digest(src) != expected:
             errors.append(key)

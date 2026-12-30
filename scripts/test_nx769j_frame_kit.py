@@ -36,16 +36,18 @@ class FrameKit(unittest.TestCase):
                          ["data/r136-r103-ufs/candidate/boot.img"])
 
     def test_path_escape(self):
-        for key in ("base/../../other", "data//tmp/other", "out/"):
-            with self.assertRaises(ValueError):
+        for key in ("base/../../other", "data//tmp/other", "out/", "out/./file",
+                    "tree/C:/elsewhere", "tree/C:relative", r"data/\other", "unknown/name"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
                 KIT["absolute"](key)
 
     def test_changed_and_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            src = folder / "header"
+            src = folder / "tree/header"
+            src.parent.mkdir()
             src.write_bytes(b"expected")
-            spec = {"inputs": {"header": KIT["digest"](src)}, "core": {}}
+            spec = {"inputs": {"tree/header": KIT["digest"](src)}, "core": {}}
             KIT["verify"](folder, spec)
             src.write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "header"):

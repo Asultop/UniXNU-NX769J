@@ -95,8 +95,7 @@ digest in the report before considering a device operation.
 
 ## Verified host builds
 
-The test used board base `ac7a2c3` plus the Frame source changes in this
-revision and SM8650 `c85bc243c472`. The two variants ran in separate
+The test used board `d7a71fe` and SM8650 `c85bc243c472`. The two variants ran in separate
 namespaces with empty outputs, the same extracted kit and eight jobs each.
 The build, menu and dependency manifests in the export matched the Git
 blobs used for the build. These SHA-256 values identify this run.
