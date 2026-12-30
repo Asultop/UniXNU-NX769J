@@ -4,7 +4,7 @@
 [[source]]
 name = "sm8650"
 kind = "soc"
-git = "https://github.com/AsulTop/UniXNU-sm8650-common.git"
+git = "https://github.com/Asultop/UniXNU-sm8650-common.git"
 # Use the checked submodule rather than an unrelated local 3rds/ copy. The
 # commit field remains the upstream pin for reproducible fetches.
 local = "drivers/Unixnu-sm8650-common"

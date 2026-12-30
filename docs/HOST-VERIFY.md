@@ -8,6 +8,10 @@ The active target is 24A446. Older profile-specific entries are historical
 records, not current build instructions. A boot milestone or host test does not
 establish unrelated hardware behavior.
 
+## Frame 09 and Frame 10
+
+Use the [24A446 Frame build guide](NX769J-FRAME-BUILD.md) for the Linux input kit, isolated XNU build, image checks and candidate-specific QEMU test.
+
 ## Trust-cache handoff on QEMU virt
 
 On 2026-12-10 a Windows AArch64 QEMU `virt` run used EDK II, `cortex-a72`,

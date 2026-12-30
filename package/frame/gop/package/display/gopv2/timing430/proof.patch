@@ -1,0 +1,21 @@
+--- a/adreno740/NativeAdrenoPublish.cpp
++++ b/adreno740/NativeAdrenoPublish.cpp
+@@ -1213,9 +1213,15 @@
+         uint32_t latest=0;
+         for(unsigned i=0;i<count;++i) {
+             const auto &k=keys[i];
+-            if(!k.first || !k.middle || !k.last) {*status=6u;break;}
+-            const uint64_t *ptes=native_adreno_scanout_leaves(k.iova);
+-            if(ptes) {
++            if(!k.first || !k.middle || !k.last || !k.mapping || !k.iova ||
++               !k.pages || k.pages>native_adreno_scanout::kMaxSlotPages) {*status=6u;break;}
++            // The DPU work loop just verified the live domain and replaced
++            // the slot LRU with its immutable mapping serial. As on the GPU
++            // writer path, consult the import proof before reading the SMMU
++            // again under the submit mutex. Never cache fence progress.
++            if(!g.submit->scanoutProofCached(k.mapping)) {
++                const uint64_t *ptes=native_adreno_scanout_leaves(k.iova);
++                // A failed second live-domain check has no alias proof.
+                 const auto overlap=g.submit->auditScanoutPages(k,ptes);
+                 if(overlap!=NativeAdrenoScanoutDisjoint && overlap!=NativeAdrenoScanoutCached) {
+                     const unsigned reason=overlap==NativeAdrenoScanoutMixed?4u:(overlap==NativeAdrenoScanoutDifferentExtent?9u:10u);

@@ -1,0 +1,201 @@
+--- a/HoujiDpu10Backend.cpp
++++ b/HoujiDpu10Backend.cpp
+@@ -23,6 +23,22 @@
+ #endif
+ 
+ #include "preview419/Preview.h"
++
++// Adreno740 NativeAdrenoSubmit.h, OPT-E1 ABI also used by NativeLegacyDisplay.
++// A strong reference keeps the selected producer and backend paired.
++#ifndef NATIVE_ADRENO_SUBMIT_H
++struct NativeAdrenoSurfaceFenceInfo {
++    uint32_t global_submitted;
++    uint32_t global_retired;
++    uint32_t ring_done[2];
++    uint32_t surf_target[2];
++    uint32_t recovery_epoch;
++    uint32_t detail_state;
++    uint32_t flags;
++};
++#endif
++static_assert(sizeof(NativeAdrenoSurfaceFenceInfo) == 9 * sizeof(uint32_t), "OPT-E1 layout");
++extern "C" bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *);
+ 
+ extern "C" const uint64_t *nx769j_display_dpu_leaves(uint32_t iova);
+ extern "C" const uint64_t *nx769j_display_dpu_checked_leaves(uint32_t iova, unsigned expectedPages);
+@@ -142,6 +158,13 @@
+     uint64_t generation = 0;
+     uint64_t compPa = 0;
+     bool pending = false;
++};
++
++// The work loop can have at most one posted image ahead of the last
++// confirmation. Index these by presents/latches, never by the reusable IOVA.
++struct WriterReceipt {
++    uint64_t mapping, generation;
++    uint32_t issued, retired, status;
+ };
+ 
+ struct Dpu10State {
+@@ -177,6 +200,8 @@
+     uint32_t lastIntfFc = UINT32_MAX;
+     uint64_t confirmAbs = 0;
+     uint64_t presents = 0, fastFlips = 0, ubwcFlips = 0, latches = 0;
++    WriterReceipt writers[2]{};
++    uint32_t writerMask = 0, writerFrame = 0;
+     uint32_t lastUbwcErr = 0, ubwcErrors = 0;
+ };
+ 
+@@ -360,7 +385,8 @@
+     const uint32_t base = p.off;
+     // Linear scanout returns every changed extension word to its inherited value.
+     for (unsigned c=0; c<9; ++c) wr32(base+kPixelExt[c], p.ext[c]);
+-    wr32(base + kSsppCdpCntl,         p.bootCdp);
++    if (p.bootCdp != kCdpRtUbwc64)
++        wr32(base + kSsppCdpCntl, p.bootCdp);
+     wr32(base + kSsppSrcImgSize,      p.srcImgSize);
+     wr32(base + kSsppSrc2Addr,        0u);
+     wr32(base + kSsppSrcYstride1,     0u);
+@@ -383,7 +409,8 @@
+     wr32(base + kSsppSrcYstride0,     ubwc.pixelPitch);
+     wr32(base + kSsppSrcYstride1,     ubwc.flagPitch);
+     wr32(base + kSsppFetchConfig,     kSsppFetchCfgUbwc);
+-    wr32(base + kSsppCdpCntl,         kCdpRtUbwc64);
++    if (!gDpu.pipeUbwcActive && p.bootCdp != kCdpRtUbwc64)
++        wr32(base + kSsppCdpCntl, kCdpRtUbwc64);
+     wr32(base + kSsppUbwcStaticCtrl,  kUbwcStaticCtrlRgb40);
+     wr32(base + kSsppSrcFormat,       (p.srcFormat & ~(3u << 30)) | kUbwcFetchMode);
+     wr32(base + kSsppSrcUnpackPat,    kUbwcBgraUnpackWzyx);
+@@ -635,11 +662,47 @@
+         wr32(base+kSsppUbwcErrorStatus, 1u<<31);
+         dsb();
+         const uint32_t after = rd32(base+kSsppUbwcErrorStatus);
++        gDpu.writerMask |= 1u << i;
++        gDpu.writerFrame = frame;
+         IOLog("HOUJI-DPU10 ack pipe=%x status=%x meta=%x fc=%u after=%x iova=%x pending=%u\n",
+               base,status[i],meta[i],frame,after,L.iova,unsigned(gDpu.pending));
+         (void)after;
+     }
+     return false;
++}
++
++// Drain one W1C sample on the same work loop, outside both board locks.
++// The matching scanout stays pinned until a later confirmed latch. Avoid
++// validKey() here because the recovering path already verified the SMMU.
++// OPT-E1 samples the CP writeback page. A busy or unknown writer query
++// has no targets to report and must never be interpreted as a clean fence.
++static void reportFaultWriter(bool pending) {
++    const uint32_t mask = gDpu.writerMask;
++    if (!mask) return;
++    gDpu.writerMask = 0;
++    const auto seq = pending ? gDpu.presents : gDpu.latches;
++    const auto &r = gDpu.writers[seq & 1u];
++    const auto &L = pending ? gDpu.staged : gDpu.shown;
++    const auto &k = L.surface;
++    const bool mapped = r.mapping && r.mapping == withSerial(k).mappingSerial;
++    bool held = false;
++    if (mapped) {
++        KeyGuard guard;
++        const auto &p = pending ? gStaged : gLive;
++        held = p.mappingSerial == r.mapping && p.iova == k.iova && p.pages == k.pages &&
++               p.first == k.first && p.middle == k.middle && p.last == k.last &&
++               p.anchorPa == k.anchorPa;
++    }
++    NativeAdrenoSurfaceFenceInfo now{};
++    const bool known = held && native_adreno_surface_fence(k.first,k.middle,k.last,&now);
++    IOLog("HOUJI-DPU10 writer fc=%u mask=%x post=%llu pending=%u tile=%u map=%llu gen=%llu held=%u start=%u/%u/%x state=%u\n",
++          gDpu.writerFrame,mask,(unsigned long long)seq,unsigned(pending),unsigned(L.ubwc.active),
++          (unsigned long long)r.mapping,(unsigned long long)r.generation,unsigned(held),
++          r.issued,r.retired,r.status,now.detail_state);
++    if (known)
++        IOLog("HOUJI-DPU10 fence fc=%u post=%llu global=%u/%u done=%u/%u target=%u/%u flags=%x epoch=%u\n",
++              gDpu.writerFrame,(unsigned long long)seq,now.global_submitted,now.global_retired,
++              now.ring_done[0],now.ring_done[1],now.surf_target[0],now.surf_target[1],now.flags,now.recovery_epoch);
+ }
+ 
+ // The frame counter brackets both pipes. Admission can cross one boundary,
+@@ -748,6 +811,8 @@
+ #endif
+     gDpu.started = true;
+     __atomic_store_n(&gDpu.ubwcReady, capable, __ATOMIC_RELEASE);
++    IOLog("HOUJI-DPU10 cdp boot=%x/%x known=%u\n",gDpu.pipes[0].bootCdp,
++          gDpu.pipes[1].bootCdp,unsigned(gDpu.knownCdp));
+     IOLog("HOUJI-DPU10-INIT: NX769J fc=%u dec=%x reg=%x/%x/%x ubwc=%u pipes=%u mask=%x\n",
+           frame, gDpu.ubwcDecVer, gDpu.bootUbwcStatic, gDpu.bootUbwcCtrl2,
+           gDpu.bootUbwcPred, unsigned(capable), gDpu.pipeCount, gDpu.flushMask);
+@@ -783,7 +848,7 @@
+            L.stride <= 0xffffu && !(L.stride & 3u) && uint64_t(L.stride) * gDpu.height <= size;
+ }
+ 
+-bool registryMatches(const native_dpu::LayerDesc &L);
++bool registryMatches(const native_dpu::LayerDesc &L, uint64_t &generation);
+ 
+ // The primary work loop is the only presenter. Keep the final admission
+ // reason separate from an actual CTL_FLUSH or a confirmed latch.
+@@ -869,6 +934,7 @@
+     if (rd32(kIntfAutoRef) != 0x80000001u) return decline(Timing);
+     const auto &L = *layers;
+     const auto key = withSerial(L.surface);
++    uint32_t issued = 0, retired = 0, status = 0;
+     if (L.iova != kBootPhys) {
+         // Close the writer race between the first fence sample in GOP and
+         // CTL_FLUSH. The producer gate becomes visible before the final check.
+@@ -879,7 +945,6 @@
+             if (!conflict) gStaged = key;
+         }
+         if (conflict) return decline(Reservation);
+-        uint32_t issued = 0, retired = 0, status = 0;
+         const bool ready=dpu10QuerySurfaceFences(nullptr, &L.surface, 1, &issued, &retired, &status);
+         if (!ready || int32_t(retired - issued) < 0) {
+             { KeyGuard guard; gStaged = {}; }
+@@ -894,13 +959,15 @@
+ 
+     uint32_t frame = 0;
+     IOLockLock(gUbwcLock);
+-    const bool matching=!key.first || registryMatches(L);
++    uint64_t generation = 0;
++    const bool matching=!key.first || registryMatches(L,generation);
+     if (!matching || (!observe(gDpu.shown, frame, true, 0, true) && !replaceFailedImage(L))) {
+         IOLockUnlock(gUbwcLock);
+         if (key.first) {
+             { KeyGuard guard; gStaged = {}; }
+             if (!dpu10ScanoutBusy(nullptr, key.first)) native_adreno_scanout_released();
+         }
++        reportFaultWriter(false);
+         return decline(matching ? Pipes : Companion);
+     }
+ 
+@@ -949,9 +1016,12 @@
+     { KeyGuard guard; gReserved = {}; }
+     IOLockUnlock(gUbwcLock);
+     ++gDpu.presents;
+-    if (gDpu.replacing)
++    gDpu.writers[gDpu.presents & 1u] = {key.mappingSerial,generation,issued,retired,status};
++    if (gDpu.replacing) {
++        reportFaultWriter(false);
+         IOLog("HOUJI-DPU10 replace old=%x new=%x tiled=%u fc=%u\n",
+               gDpu.shown.iova,L.iova,unsigned(L.ubwc.active),gDpu.flipFc);
++    }
+     if (outLatchHint) *outLatchHint = gDpu.flipStartAbs;
+     return true;
+ }
+@@ -978,6 +1048,7 @@
+         if (rd32(source) == gDpu.flipFc) return false;
+     }
+     if (!source || !observe(gDpu.staged, frame, false, source, true) || counterSource() != source) {
++        reportFaultWriter(true);
+         if (!source || source != gDpu.flipSource || counterSource() != source)
+             gDpu.flipSource = 0;
+         return false;
+@@ -1049,9 +1120,10 @@
+     ~RegistryGuard() { IOLockUnlock(gUbwcLock); }
+ };
+ 
+-bool registryMatches(const native_dpu::LayerDesc &L) {
++bool registryMatches(const native_dpu::LayerDesc &L, uint64_t &generation) {
+     for (const auto &e : gUbwcEntries) {
+         if (e.physical != L.surface.anchorPa) continue;
++        generation = e.generation;
+         return !e.pending && L.ubwc.active &&
+                (e.compDesc ? e.compPa : e.physical) == L.surface.first &&
+                e.totalBytes == L.ubwc.totalBytes && e.pixelOffset == L.ubwc.pixelOffset &&

@@ -1,0 +1,96 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10755,45 +10755,29 @@
+     };
+     NmV2ImportSeed stackSeeds[128];
+     uint32_t stackCount = 0u;
+     std::vector<NmV2ImportSeed> heapSeeds;
+-    [_ioSurfaceRootCond lock];
+-    for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+-        if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
+-        if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
+-            continue;
+-        }
+-        if (!used(r->_res.token_id) || r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
+-            continue;
+-        }
+-        NmV2ImportSeed entry{};
+-        entry.token_id = r->_res.token_id;
+-        entry.seed = IOSurfaceGetSeed(r->_iosurface);
+-        entry.reserved = 0u;
+-        if (heapSeeds.empty() && stackCount < 128u) {
+-            stackSeeds[stackCount++] = entry;
+-        } else {
+-            if (heapSeeds.empty()) {
+-                heapSeeds.reserve((size_t)stackCount + 16u);
+-                heapSeeds.insert(heapSeeds.end(), stackSeeds, stackSeeds + stackCount);
+-            }
+-            heapSeeds.push_back(entry);
+-        }
+-    }
+     static const bool sDisableManagedNoCopyTag = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_MANAGED_NOCOPY_CPU_TAG");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    if (!sDisableManagedNoCopyTag && _liveNoCopyRoots) {
+-        for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
+-            if (!nc || !nc->_allViewsManaged || nc->_retiringForDealloc ||
+-                nc->_state != NMV2NoCopyRootStateActive || nc->_res.token_id == 0ULL || !used(nc->_res.token_id)) {
++    // The sealed batch enumerator returns zero only for an empty import set.
++    // Preserve the all-roots path on overflow or uncertainty (UINT32_MAX).
++    // Empty batches still submit through the same direct lease and epoch.
++    if (nRoots != 0u) {
++        [_ioSurfaceRootCond lock];
++        for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
++            if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
++            if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
+                 continue;
+             }
++            if (!used(r->_res.token_id) || r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
++                continue;
++            }
+             NmV2ImportSeed entry{};
+-            entry.token_id = nc->_res.token_id;
+-            entry.seed = 1u;
+-            entry.reserved = 1u; /* NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY */
++            entry.token_id = r->_res.token_id;
++            entry.seed = IOSurfaceGetSeed(r->_iosurface);
++            entry.reserved = 0u;
+             if (heapSeeds.empty() && stackCount < 128u) {
+                 stackSeeds[stackCount++] = entry;
+             } else {
+                 if (heapSeeds.empty()) {
+@@ -10802,10 +10786,31 @@
+                 }
+                 heapSeeds.push_back(entry);
+             }
+         }
+-    }
+-    [_ioSurfaceRootCond unlock];
++        if (!sDisableManagedNoCopyTag && _liveNoCopyRoots) {
++            for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
++                if (!nc || !nc->_allViewsManaged || nc->_retiringForDealloc ||
++                    nc->_state != NMV2NoCopyRootStateActive || nc->_res.token_id == 0ULL || !used(nc->_res.token_id)) {
++                    continue;
++                }
++                NmV2ImportSeed entry{};
++                entry.token_id = nc->_res.token_id;
++                entry.seed = 1u;
++                entry.reserved = 1u; /* NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY */
++                if (heapSeeds.empty() && stackCount < 128u) {
++                    stackSeeds[stackCount++] = entry;
++                } else {
++                    if (heapSeeds.empty()) {
++                        heapSeeds.reserve((size_t)stackCount + 16u);
++                        heapSeeds.insert(heapSeeds.end(), stackSeeds, stackSeeds + stackCount);
++                    }
++                    heapSeeds.push_back(entry);
++                }
++            }
++        }
++        [_ioSurfaceRootCond unlock];
++    }
+     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
+     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
+     const uint64_t tFfi0 = profCommitSub ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+     if (profCommitSub) {

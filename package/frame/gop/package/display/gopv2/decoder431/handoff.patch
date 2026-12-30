@@ -1,0 +1,130 @@
+--- a/HoujiDpu10Backend.cpp
++++ b/HoujiDpu10Backend.cpp
+@@ -185,6 +185,9 @@
+     uint32_t ackFrame = UINT32_MAX;
+     bool replacing = false;
+     bool recurrenceLogged = false;
++    bool firstClearVerified = false;
++    // A failed handoff must not grant another W1C on the same confirmed image.
++    uint64_t clearedLatch = 0;
+     bool checkExt = false;
+     bool pending = false;
+     uint32_t pipeCount = 0, flushMask = 0;
+@@ -588,6 +591,7 @@
+         gDpu.ackFrame = UINT32_MAX;
+         gDpu.replacing = false;
+         gDpu.recurrenceLogged = false;
++        gDpu.firstClearVerified = false;
+         __atomic_store_n(&gDpu.recovering, true, __ATOMIC_RELEASE);
+     }
+     return true;
+@@ -621,6 +625,8 @@
+     }
+     return true;
+ }
++
++static bool observedVig1Fault(uint32_t status);
+ 
+ // SDE SSPP clear_ubwc_error writes BIT(31) to the affected RECT0 status.
+ // Only the presenter can do this, with the current scanout still pinned.
+@@ -666,7 +672,8 @@
+         gDpu.writerFrame = frame;
+         IOLog("HOUJI-DPU10 ack pipe=%x status=%x meta=%x fc=%u after=%x iova=%x pending=%u\n",
+               base,status[i],meta[i],frame,after,L.iova,unsigned(gDpu.pending));
+-        (void)after;
++        if (!gDpu.pending && base==0x7000u && !after && !meta[i] && observedVig1Fault(status[i]))
++            gDpu.firstClearVerified=true;
+     }
+     return false;
+ }
+@@ -870,11 +877,20 @@
+     return (status & 0xff00ffffu) == 1u && (status & 0x00ff0000u);
+ }
+ 
++struct HandoffAck {
++    uint32_t frame, before, after;
++    void report(bool posted) const {
++        if (before) IOLog("HOUJI-DPU10 handoff fc=%u before=%x after=%x posted=%u\n",
++                          frame,before,after,unsigned(posted));
++    }
++};
++
+ // An already confirmed compressed image may fault again on each fetch.
+ // It cannot acquire a second receipt. Permit a full replacement only after
+ // two later edges on the same source, with a pinned old image and distinct,
+ // fence-checked new storage. No permit on pending, metadata or layout faults.
+-static bool replaceFailedImage(const native_dpu::LayerDesc &next) {
++static bool replaceFailedImage(const native_dpu::LayerDesc &next,
++                               uint64_t generation, HandoffAck &ack) {
+     const auto &old=gDpu.shown;
+     const auto source=gDpu.faultSource;
+     if (!__atomic_load_n(&gDpu.recovering,__ATOMIC_ACQUIRE) || gDpu.replacing ||
+@@ -905,15 +921,41 @@
+                     (!incoming.mappingSerial || incoming.mappingSerial!=gStaged.mappingSerial ||
+                      incoming.mappingSerial==live.mappingSerial || incoming.first!=gStaged.first))) return false;
+     }
+-    for (unsigned pass=0;pass<2;++pass) {
++    const auto stable = [&](uint32_t expected) {
+         if (!validKey(old.surface) || withSerial(old.surface).mappingSerial!=live.mappingSerial ||
+             (!boot && (!validKey(next.surface) ||
+                        withSerial(next.surface).mappingSerial!=incoming.mappingSerial)) ||
+             !matchesPipes(old,false) || rd32(kIntfAutoRef)!=0x80000001u ||
+             rd32(gDpu.pipes[0].off+kSsppUbwcErrorStatus) ||
+             rd32(gDpu.pipes[0].off+kSsppUbwcMetaStatus) || rd32(vig+kSsppUbwcMetaStatus) ||
+-            rd32(vig+kSsppUbwcErrorStatus)!=fault || rd32(kCtlFlush) ||
++            rd32(vig+kSsppUbwcErrorStatus)!=expected || rd32(kCtlFlush) ||
+             counterSource()!=source || rd32(source)!=fc) return false;
++        return true;
++    };
++    if (!stable(fault) || !stable(fault)) return false;
++    // R431 carried a known, latched VIG1 error across all 65 replacements.
++    // Isolate that recurrence while the old pair is still programmed. Both
++    // mappings stay pinned, with gUbwcLock protecting the two registrations.
++    const auto &prior=gDpu.writers[gDpu.latches & 1u];
++    uint64_t activeGeneration=0;
++    if (!boot && next.ubwc.active && generation && gDpu.firstClearVerified &&
++        gDpu.clearedLatch!=gDpu.latches && prior.mapping==live.mappingSerial &&
++        prior.generation && registryMatches(old,activeGeneration) &&
++        prior.generation==activeGeneration) {
++        if (rd32(vig+kSsppUbwcErrorStatus)!=fault || rd32(kCtlFlush) ||
++            counterSource()!=source || rd32(source)!=fc) return false;
++        gDpu.clearedLatch=gDpu.latches;
++        wr32(vig+kSsppUbwcErrorStatus,1u<<31);
++        dsb();
++        const uint32_t after=rd32(vig+kSsppUbwcErrorStatus);
++        ack={fc,fault,after};
++        if ((after && !observedVig1Fault(after)) || !stable(after) || !stable(after)) {
++            // No post, no release and no second clear. Re-establish the
++            // counter baseline even if the old status cleared on this edge.
++            gDpu.faultSource=0;
++            gDpu.faultFrame=UINT32_MAX;
++            return false;
++        }
+     }
+     // The new generation must get its own post-flush, later clean edge.
+     // A lingering status gets one acknowledgement on that generation only.
+@@ -960,13 +1002,15 @@
+     uint32_t frame = 0;
+     IOLockLock(gUbwcLock);
+     uint64_t generation = 0;
++    HandoffAck handoff{};
+     const bool matching=!key.first || registryMatches(L,generation);
+-    if (!matching || (!observe(gDpu.shown, frame, true, 0, true) && !replaceFailedImage(L))) {
++    if (!matching || (!observe(gDpu.shown, frame, true, 0, true) && !replaceFailedImage(L,generation,handoff))) {
+         IOLockUnlock(gUbwcLock);
+         if (key.first) {
+             { KeyGuard guard; gStaged = {}; }
+             if (!dpu10ScanoutBusy(nullptr, key.first)) native_adreno_scanout_released();
+         }
++        handoff.report(false);
+         reportFaultWriter(false);
+         return decline(matching ? Pipes : Companion);
+     }
+@@ -1018,6 +1062,7 @@
+     ++gDpu.presents;
+     gDpu.writers[gDpu.presents & 1u] = {key.mappingSerial,generation,issued,retired,status};
+     if (gDpu.replacing) {
++        handoff.report(true);
+         reportFaultWriter(false);
+         IOLog("HOUJI-DPU10 replace old=%x new=%x tiled=%u fc=%u\n",
+               gDpu.shown.iova,L.iova,unsigned(L.ubwc.active),gDpu.flipFc);

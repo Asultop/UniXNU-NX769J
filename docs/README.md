@@ -42,6 +42,7 @@ records first; treat the older files as provenance, not as current status.
 
 ## Build, flashing and recovery
 
+- [Build Frame 09 and 10 from a clean checkout](NX769J-FRAME-BUILD.md) with the private 24A446 input kit and test the resulting menu in QEMU.
 - [UEFI-FIRMWARE.md](UEFI-FIRMWARE.md)
 - [FLASHING.md](FLASHING.md)
 - [CDC-SCREENSHOT.md](CDC-SCREENSHOT.md)

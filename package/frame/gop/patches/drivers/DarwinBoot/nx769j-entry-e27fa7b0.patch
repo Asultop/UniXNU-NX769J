@@ -1,0 +1,30 @@
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -29,6 +29,16 @@
+ ASM_FUNC(DarwinEnter)
+ .Ldarwin_enter_start:
+   msr daifset, #15
++  // The new handoff uses x15 as a scratch pointer while flushing GOP.
++  // Preserve the observer mailbox in x16 until the branch to XNU.
++  mov x16, x6
++  cbz x16, 8f
++  mov w14, #1
++  str w14, [x16, #68]
++  add x14, x16, #68
++  dc cvac, x14
++  dsb sy
++8:
+   mrs x6, ctr_el0
+   ubfx x6, x6, #16, #4
+   mov x7, #4
+@@ -101,5 +111,10 @@
+   tlbi vmalle1
+   dsb sy
+   isb
++  cbz x16, 9f
++  mov w14, #1
++  str w14, [x16, #72]
++  dsb sy
++9:
+   br x1
+ .Ldarwin_enter_end:

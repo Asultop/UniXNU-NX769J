@@ -3,6 +3,10 @@
 /build/
 /out/
 
+# Local 24A446 SDK and transport archive.
+/nx769j-frame-24A446/
+nx769j-frame-24A446.tar.zst*
+
 # Proprietary firmware inputs are staged here, never committed.
 /.cache/
 

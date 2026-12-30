@@ -1,0 +1,60 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -27542,9 +27542,12 @@
+         // A committed CB behind an uncommitted predecessor is not ready.
+         if (_wsDrainSlot) gNmWsSubmitMask.finish(_wsDrainSlot, _submitExecuting, _pendingSubmitCount, _readyToSubmit.count != 0);
+     }
+-    [_queueCond unlock];
+-
+-    if (newlyCommitted && cb->_fpTracked) {
++    // Keep the token and condition through the first dequeue when no
++    // frame-pacing callback needs to run between claim and dequeue.
++    const BOOL reportCommit = newlyCommitted && cb->_fpTracked;
++    if (!runInline || reportCommit) [_queueCond unlock];
++
++    if (reportCommit) {
+         if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+             fpApi->cbCommitted(fpApi->svc, fpApi->selCommitted, (__bridge void *)cb, nm_v2_uptime_sec());
+         }
+@@ -27556,9 +27559,9 @@
+         // Drop the last local reference only outside _queueCond. Each
+         // break below now holds the lock through release of the token.
+         __attribute__((objc_precise_lifetime)) NMV2CommandBuffer *item = nil;
+-        for (;;) {
++        for (BOOL needLock = reportCommit; ; needLock = YES) {
+             item = nil;
+-            [_queueCond lock];
++            if (needLock) [_queueCond lock];
+             if (_readyToSubmit.count > 0) {
+                 item = _readyToSubmit[0];
+                 [_readyToSubmit removeObjectAtIndex:0];
+@@ -27617,6 +27620,13 @@
+         NSMutableArray<NMV2CommandBuffer *> *candidates = nil;
+         [_queueCond lock];
+         while (_submitExecuting) {
++            // An inline submit or takeover already owns the last item.
++            // Its token release schedules any suffix or shadow requeue.
++            if (_readyToSubmit.count == 0) {
++                _submitWorkerDispatched = NO;
++                [_queueCond unlock];
++                return;
++            }
+             _queueCondWaiters += 1u;
+             [_queueCond wait];
+             _queueCondWaiters -= 1u;
+@@ -27759,9 +27769,14 @@
+                 _finishedSubmitSeq = f->_submitSeq;
+             }
+         }
+-        if (_wsDrainSlot) gNmWsSubmitMask.finish(_wsDrainSlot, _submitExecuting, _pendingSubmitCount, _readyToSubmit.count != 0);
++        // Publish an idle worker with the completed prefix. A later
++        // enqueue will schedule its own drain under this same condition.
++        const BOOL hasReady = _readyToSubmit.count != 0;
++        if (!hasReady) _submitWorkerDispatched = NO;
++        if (_wsDrainSlot) gNmWsSubmitMask.finish(_wsDrainSlot, _submitExecuting, _pendingSubmitCount, hasReady);
+         if (_queueCondWaiters > 0u) [_queueCond broadcast];
+         [_queueCond unlock];
++        if (!hasReady) return;
+     }
+ }
+ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};

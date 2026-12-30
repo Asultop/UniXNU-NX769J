@@ -1,0 +1,43 @@
+version = 1
+[boot]
+default = "xnu"
+timeout = 8
+fallback_timeout = 8
+[ui]
+theme = "oc-like"
+[kits]
+autoload = false
+[[entry]]
+id = "xnu"
+title = "iOS 27.0.1"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "-v serial=3 kt_fixed_zones=120 use_contiguous_hint=0 window-auto=0 outside-bs=0 outside-splash-tail=0 payload-disk-outside=0 vm_compression_limit=524288 cpumask=0xfd smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 armcpu-diagnostics=1 nx769j-cdc=1 nx769j-cdc-wd=1 nx769j-cdc-early=1 nx769j-panic-edl=1 data-persist=0 sheng-data-persist=0 nx769j-ufs-ro=1 nx769j-root=1 native-ufs-root=1 nx769j-keys=1 nx769j-hid=1 nx769j-touch=1 nx769j-fb=1 nx769j-epss=1 nx769j-adsp-stage=1 nx769j-power-ro=1 nx769j-smp2p=1 nx769j-aop-link=1 nx769j-batt=2 native-vroot-cache=0 nx769j-kick=1 nx769j-wallpaper=1 nx-data=1 nx-sa=1 nx769j-gpu=11 sheng-gpu-addon=1 validation_disables=0x10040 owner-staged-apps=1 owner-dataprotect=1 offline-key-events=1 sheng-aks=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 offline-legacy-gop=1 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 vsync=120 dpu-scanout=2 fb-gpu=1 nx769j-shot=1 nx769j-wifi-ro=1"
+[[entry]]
+id = "android"
+title = "Android / HyperOS"
+type = "action"
+action = "boot-android"
+[[entry]]
+id = "twrp"
+title = "TWRP (Recovery)"
+type = "action"
+action = "boot-recovery"
+[[entry]]
+id = "edl"
+title = "EDL (9008)"
+type = "action"
+action = "edl"
+
+[[entry]]
+id = "fastboot"
+title = "Fastboot"
+type = "action"
+action = "fastboot"
+
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

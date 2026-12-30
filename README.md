@@ -6,6 +6,8 @@ UniXNU-NX769J 是面向 **努比亚红魔 9 系列** 的 iOS 移植项目。项�
 
 本仓库负责 NX769J 的硬件适配，包括系统引导、设备树、驱动、图形渲染和存储管理。项目保留 Android，用户可在开机菜单中选择进入 iOS 或 Android。
 
+[Frame 09 / 10 build and private input kit](docs/NX769J-FRAME-BUILD.md)
+
 ## 设备信息
 
 | 项目 | 规格 |

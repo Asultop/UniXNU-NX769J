@@ -1,0 +1,2 @@
+# Preserve the single space on blank context lines in checked unified diffs.
+**/*.patch whitespace=-blank-at-eol,-space-before-tab

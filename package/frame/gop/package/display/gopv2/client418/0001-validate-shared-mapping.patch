@@ -1,0 +1,78 @@
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -714,7 +714,7 @@
+         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
+             (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
+ 
+-        Ok(Self {
++        let mut backend = Self {
+             transport,
+             params,
+             dev_info,
+@@ -770,7 +770,38 @@
+             submit_placed_ib2: Vec::new(),
+             submit_patch_entries: Vec::new(),
+             submit_prepared_segs: Vec::new(),
+-        })
++        };
++        // A missing optional status page still permits GET_STATUS. Before exposing
++        // a device in that degraded mode, verify a mandatory shared allocation.
++        // Exercise the normal lifetime, including rollback and queue cleanup.
++        if backend.status_page.is_none() && (backend.params.flags & params_flags::STATUS_PAGE) != 0 {
++            use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind};
++            let page = ADRENO740_PAGE_BYTES;
++            let mode = if backend.owned_is_coherent() {
++                CoherencyMode::OwnedCoherent
++            } else {
++                CoherencyMode::NonCoherent
++            };
++            let bo = backend.allocate_or_import(&ResourceAllocRequest {
++                kind: ResourceKind::Buffer as u16,
++                size_bytes: u64::from(page),
++                align_bytes: page,
++                layout: ImageLayout::Linear as u16,
++                pixel_format: PixelFormat::None as u16,
++                width: page,
++                height: 1,
++                stride_bytes: page,
++                visibility: NmVisibilityContract {
++                    coherency_mode: mode as u32,
++                    cpu_access_mask: 3,
++                    gpu_access_mask: 3,
++                    capability_flags: 0,
++                },
++                external_handle: None,
++            })?;
++            backend.free_bo(bo.token)?;
++        }
++        Ok(backend)
+     }
+ 
+     pub fn status_page_active(&self) -> bool {
+@@ -2829,18 +2860,21 @@
+         };
+         if let Some(tok) = cpu_token {
+             if let Some(ptr) = cpu_ptr {
+-                let _ = self.transport.unmap_cpu_view(tok, ptr);
++                // Commit each teardown step only once. A failed unmap leaves
++                // ownership with the backend for retry or connection close.
++                self.transport.unmap_cpu_view(tok, ptr)?;
++                if let Some(bo) = self.bos.get_mut(&token.id) {
++                    bo.cpu_ptr = None;
++                }
+             }
+             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+                 handle,
+                 token: tok,
+                 reserved: 0,
+             };
+-            let _ = self
+-                .transport
+-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
++            self.transport
++                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])?;
+             if let Some(bo) = self.bos.get_mut(&token.id) {
+-                bo.cpu_ptr = None;
+                 bo.cpu_token = None;
+             }
+         }

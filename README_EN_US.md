@@ -6,6 +6,8 @@ UniXNU-NX769J is an iOS port for the **nubia REDMAGIC 9 series**. Built on UniXN
 
 This repository covers boot support, the device tree, drivers, graphics, and storage for the NX769J. The port keeps Android installed and lets users choose between iOS and Android at startup.
 
+[Frame 09 / 10 build and private input kit](docs/NX769J-FRAME-BUILD.md)
+
 ## Device information
 
 | Item | Specification |
