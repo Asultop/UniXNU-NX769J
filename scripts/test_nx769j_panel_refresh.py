@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile and run the NX769J Magic9 refresh switching regression."""
+from nx769j_soc import soc_root
 from pathlib import Path
 import shutil
 import subprocess
@@ -70,6 +71,7 @@ int main() {
 """
 
 TIMING = r"""
+#include "../display/Nx769jBacklight.h"
 #define main panel_fixture
 #include "Nx769jPanelRefresh.cpp"
 #undef main
@@ -102,6 +104,32 @@ static void check(unsigned lateWindow, uint32_t lateUs, Result expected, unsigne
 }
 
 int main() {
+    assert(normalDbv(-1)==0 && normalDbv(0)==0 && normalDbv(65537)==0);
+    assert(normalDbv(1)==15 && normalDbv(65536)==3515);
+    using Tx=DbvTransaction;
+    uint32_t regs[1024]={};
+    auto read=[](uint64_t a){ return (a-kDsiBase)/4; };
+    auto rd=[&](uint64_t a){return regs[read(a)];};
+    unsigned triggers=0;
+    auto wr=[&](uint64_t a,uint32_t v){
+        if(a==kDsiBase+kDsiCmdTrigger) ++triggers;
+        if(a==Tx::irq)regs[read(a)] &= ~v;
+        else regs[read(a)]=v;
+    };
+    auto wait=[](unsigned){};
+    wr(Tx::ctrl,0x1f5);wr(kDsiBase+kDsiTriggerControl,0x80000004);
+    Tx tx{};
+    wr(Tx::status,6);
+    assert(tx.begin(65536,rd,wr,wait,clockUs)==Transfer::Busy && !triggers);
+    wr(Tx::status,0);
+    assert(tx.begin(65536,rd,wr,wait,clockUs)==Transfer::Pending && triggers==1);
+    regs[read(Tx::irq)]=Tx::done;
+    assert(tx.poll(65536,rd,wr,wait,clockUs)==Transfer::Complete && triggers==1);
+    assert(!rd(Tx::dma) && !rd(Tx::len) && !rd(Tx::fifo));
+    assert(tx.begin(32768,rd,wr,wait,clockUs)==Transfer::Pending);
+    now+=Tx::maxUs+1;
+    assert(tx.poll(32768,rd,wr,wait,clockUs)==Transfer::Uncertain && triggers==2);
+    std::puts("PASS NX769J DBV bounds, busy, ack, restore and timeout");
     // A delayed read of an unchanged 60 Hz display can look like 120 Hz.
     check(1, 240000, Result::Busy, 0);
     check(1, 119999, Result::Busy, 0);
@@ -135,14 +163,14 @@ def main() -> None:
         subprocess.run([str(timed)], check=True, timeout=30)
     builder = (ROOT / "scripts/build-gop-legacy-display-27.py").read_text(encoding="utf-8")
     assert "Nx769jPanelRefresh.o" in builder
-    assert "nx769j_panel_refresh_start" in (ROOT / "package/display/LegacyDisplayProbe.cpp").read_text(encoding="utf-8")
+    assert "nx769j_paired_refresh_start" in (ROOT / "package/display/LegacyDisplayProbe.cpp").read_text(encoding="utf-8")
 
     stubs = {
         "IOKit/IODeviceMemory.h": r"""
 #pragma once
 #include <stdint.h>
 enum { kIOMapAnywhere = 1u, kIOMapInhibitCache = 2u };
-struct IOMemoryMap { void *getVirtualAddress(); uint64_t getLength(); void release(); };
+struct IOMemoryMap { void *getVirtualAddress(); uint64_t getLength(); uint64_t getPhysicalAddress(); void release(); };
 struct IODeviceMemory {
     static IODeviceMemory *withRange(uint64_t, uint64_t);
     IOMemoryMap *map(uint32_t);
@@ -150,7 +178,8 @@ struct IODeviceMemory {
 };
 #define OSSafeReleaseNULL(object) do { if (object) { (object)->release(); (object) = nullptr; } } while (0)
 """,
-        "IOKit/IOLib.h": "#pragma once\nvoid IODelay(unsigned);\nvoid IOSleep(unsigned);\n",
+        "IOKit/IOLocks.h": "struct IOLock; IOLock *IOLockAlloc(); void IOLockLock(IOLock*); void IOLockUnlock(IOLock*);",
+        "IOKit/IOLib.h": "using IOReturn=int; enum { kIOReturnNotReady, kIOReturnSuccess, kIOReturnBusy, kIOReturnIOError, kIOReturnOffline, kIOReturnBadArgument };\n" + "#pragma once\nvoid IODelay(unsigned);\nvoid IOSleep(unsigned);\n",
         "mach/mach_time.h": "#pragma once\n#include <stdint.h>\nuint64_t mach_absolute_time();\n"
                             "void absolutetime_to_nanoseconds(uint64_t, uint64_t *);\n",
         "pexpert/pexpert.h": "#pragma once\nbool PE_parse_boot_argn(const char *, void *, unsigned);\n",
@@ -172,7 +201,7 @@ struct IODeviceMemory {
         subprocess.run([
             compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             "-I", str(root), "-I", str(ROOT / "package/tests"),
-            "-I", str(ROOT / "drivers/Unixnu-sm8650-common/kits/Sm8650Platform"),
+            "-I", str(soc_root(ROOT) / "kits/Sm8650Platform"),
             str(root / "probe.cpp"), "-o", str(root / "probe"),
         ], check=True, timeout=120)
         subprocess.run([str(root / "probe")], check=True, timeout=30)

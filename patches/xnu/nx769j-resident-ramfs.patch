@@ -1,0 +1,54 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10064,12 +10064,37 @@
+ 
+ extern void nx769j_ram_class_d_enable(mount_t);
+ 
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
++	#if defined(NX769J_RESIDENT_IO)
++	/* The resident RAM filesystem imports the reviewed packed seed at mount. */
++	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
++	    .flags = 0, .data = USER_ADDR_NULL};
++	int32_t result = 0;
++	int error = copyout("ramfs", request.type, 6);
++	if (!error) error = copyout("/private/var", request.path, 13);
++	if (!error) error = mount(p, &request, &result);
++	if (error) return error;
++	vnode_t data_root = NULLVP;
++	error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
++	if (error) return error;
++	mount_t data_mount = vnode_mount(data_root);
++	if ((vfs_flags(data_mount) & MNT_RDONLY) || strcmp(vfs_statfs(data_mount)->f_fstypename, "ramfs")) {
++		vnode_put(data_root);
++		return EINVAL;
++	}
++	native_owner_data_stage = 4;
++	native_owner_data_readonly = 0;
++	native_gpu_addon_prepare(p, scratch);
++	native_staged_apps_prepare(p, scratch, data_mount);
++	vnode_put(data_root);
++	native_owner_data_status = native_gpu_addon_failed ? EIO : 0;
++	return native_owner_data_status;
++#else
+ 	uint64_t base = 0, size = 0;
+ 	dev_t device = NODEV;
+ 	int error = EINVAL;
+ 	vnode_t data_root = NULLVP;
+ 	char device_path[64] = "/dev/md0";
+ 	bool desktop = false;
+@@ -10159,12 +10184,13 @@
+ 	if (!error && desktop) nx769j_interface_namer(p, scratch, data_mount);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+ 	return error;
++#endif
+ }
+ #endif
+ 
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+ {

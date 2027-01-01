@@ -6,6 +6,7 @@ The ABI generator and fixture follow hannana-26/UniXNU-houji-ios27 7f433e5
 and UniXNU-sheng. Keep the original IOSurface and IOMobileGraphicsFamily.
 Only the owned GOP, state and HID classes run late constructors.
 """
+from nx769j_soc import soc_root
 import hashlib
 import json
 import os
@@ -17,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
-from nx769j_legacy_direct import patch as patch_direct_scanout
 
 if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') != '1':
     print('Skipping the D94AP GOP provider for the non-display configuration')
@@ -25,7 +25,8 @@ if os.environ.get('XNU_NATIVE_LEGACY_DISPLAY') != '1':
 if (ARCH != 'arm64e' or IOS_VERSION != '27.0' or os.environ.get('UNIXNU_IPSW_BUILD') != '24A446'
         or os.environ.get('UNIXNU_XNU_TARGET') != 'ios' or os.environ.get('XNU_KERNEL_CHAINED_FIXUPS') != '1'
         or os.environ.get('UNIXNU_ROOT_OS_UUID', '').upper() != 'E3F4AED0-4454-4D5B-833C-E27E99C4F67B'
-        or os.environ.get('XNU_NATIVE_ADRENO') != '0'):
+        or os.environ.get('XNU_NATIVE_ADRENO') != '1'
+        or os.environ.get('XNU_ARM64_16K_PAGES') != '1'):
     raise SystemExit('Expected the board-owned arm64e D94AP 24A446 fileset')
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/native-legacy-display'
@@ -37,7 +38,7 @@ abi = json.loads(ABI_PATH.read_text())
 # prelinker's --slide option is not the collection slide for MH_FILESET.
 if (abi['kernelcache_sha256'] != 'fa07057bf34f33af1ec26681ad0c87c13e5aaa548a300740eddb0e92876e5f95'
         or abi['collection_slide'] != '0x0'
-        or hashlib.sha256(ABI_PATH.read_text().encode()).hexdigest() != '6045173deec02c82f38e77be17376d860b3260440e5ce365a1b1dbace154303d'):
+        or hashlib.sha256(ABI_PATH.read_text().encode()).hexdigest() != 'ef2e92ab56c276757e4e3291c525447c194d6cb693a9a6f6dea3a2f19ded07b6'):
     raise SystemExit('Wrong or unreviewed D94AP display fixture')
 slide = int(abi['collection_slide'], 16)
 # Original targets are fixed collection addresses. XnuPrelink recomputes the
@@ -56,23 +57,11 @@ def require(v, why):
 
 
 def sha(p):
-    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
-
-
-def replace_function(text, signature, replacement):
-    """Replace one complete C++ function body using balanced braces."""
-    require(text.count(signature) == 1, f'Expected one function: {signature}')
-    start = text.index(signature)
-    brace = text.index('{', start)
-    depth = 0
-    for index in range(brace, len(text)):
-        if text[index] == '{':
-            depth += 1
-        elif text[index] == '}':
-            depth -= 1
-            if depth == 0:
-                return text[:start] + replacement + text[index + 1:]
-    raise SystemExit(f'Unterminated function: {signature}')
+    p = Path(p)
+    data = p.read_bytes()
+    if p.suffix in {'.h', '.cpp', '.c', '.inc', '.py'}:
+        data = data.replace(b'\r\n', b'\n')
+    return hashlib.sha256(data).hexdigest()
 
 
 def discriminator(name):
@@ -267,51 +256,19 @@ gop = ROOT / 'drivers/GopFramebuffer'
 original = gop / 'NativeLegacyDisplay.cpp'
 presenter = gop / 'NativeGOPPresenter.cpp'
 native_gop_wire = gop / 'NativeGOPWire.h'
-require(sha(original) == '59b4473102808d2ccf8e946d35e813e251f94c0de42fba6de97859c4b9641643',
+require(sha(original) == '23be317148d81819889a8608345862c33f0e6d800e6e3a8ff1cfef0ada41e5b0',
         'Review the D94AP source map lifetime before changing the GOP revision')
 require(sha(presenter) == '6260912583decf8c4374085c5021cffa2f59898fd5c2873d75871196839dab66',
         'Review the NativeGOPPresenter handoff revision')
 require(sha(native_gop_wire) == '6e28d74dbf9c4a3df7fcf497e308830b45a7e7fa5d316be13e8af35324d3d3ec',
         'Review the NativeGOPWire ABI revision')
-declaration = 'extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);'
-callback = 'native_legacy_copy_timing_observed(copyEnd-copyStart,stored);'
-half_callback = 'native_legacy_copy_timing_observed(copyEnd-copyStart,length);'
-text = original.read_text()
-require(text.count(declaration) == 1 and text.count(callback) == 1 and text.count(half_callback) == 1,
-        'Expected one complete BGRA copy and one completed half-float copy')
-half_signature = '''static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
-                            uint32_t width,uint32_t height)'''
-half_replacement = half_signature + ''' {
-    const uint8_t *table=halfTable();
-    if(!table)return false;
-    return nx769j_half_copy_convert(dst,dstLength,dstStride,src,srcLength,srcStride,width,height,table);
-}'''
-text = replace_function(text, half_signature, half_replacement)
-text = text.replace(declaration, declaration + '\nextern "C" bool nx769j_half_copy_convert('
-                    'volatile void *,uint64_t,uint64_t,const void *,uint64_t,uint64_t,uint32_t,uint32_t,const uint8_t *);'
-                    '\nextern "C" void nx769j_half_copy_observed(uint64_t,uint64_t);')
-text = text.replace(half_callback, 'nx769j_half_copy_observed(copyEnd-copyStart,length);')
-text = patch_direct_scanout(text)
-include = '#include <IOKit/IOLib.h>'
-require(text.count(include) == 1, 'Expected one IOLib include')
-declarations = ('\n#include "../../kits/nx769j/usb/Nx769jScreenshot.h"'
-                '\nextern "C" void nx769j_shot_arm(void *);'
-                '\nextern "C" bool nx769j_scanout_capture(void *, uint8_t *);')
-text = text.replace(include, include + declarations, 1)
-text += """
-extern "C" bool nx769j_scanout_capture(void *panel, uint8_t *out) {
-    return panel && out && static_cast<NativeLegacyDisplay *>(panel)->nxCaptureRGB(out);
-}
-"""
-staged = OUT / original.name
-text = text.replace(declaration, declaration + '\nextern "C" void nx769j_bgra_copy_observed('
-                    'uint64_t,uint64_t,const uint32_t *,uint64_t,uint64_t,uint64_t,uint64_t,uint32_t,uint32_t);')
-text = text.replace(callback, 'nx769j_bgra_copy_observed(copyEnd-copyStart,stored,'
-                    'reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),source->getLength(),'
-                    'sourceStride,width,height,format,planes);')
-staged.write_text(text)
-compile_cpp(staged, OUT / 'NativeLegacyDisplay.o', extra=('-I', str(gop)))
-
+# Build both stock GopFramebuffer objects as in the Fuxi recipe. The
+# generated D94AP header and vtable audit below remain device-specific.
+gop_patch = source.with_name('Nx769jGop.patch')
+staged_gop = OUT / original.name
+staged_gop.write_bytes(original.read_bytes())
+run(['git', 'apply', '--no-index', '--whitespace=error', gop_patch], cwd=OUT)
+compile_cpp(staged_gop, OUT / 'NativeLegacyDisplay.o', extra=('-I',str(gop),'-I',str(source.parent)))
 
 
 def macho(data):
@@ -415,6 +372,27 @@ def original_objects(prefix, bindings, data_symbols):
 
 adapters = original_objects('original', bindings, {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'})
 object_editor = ROOT / 'scripts/macho-object-edit.py'
+# D94AP IOGPUFamily IOAcceleratorES, verified against the collection
+# pinned above. vtable 0xfffffff0082984a0, getMetaClass 0xfffffff00a04e6f0.
+# Only destructor and metadata slots differ from the IOService layout.
+accel = ROOT / 'drivers/Adreno740/NativeAdrenoAccelerator.cpp'
+base_header = (ROOT / 'components.toml').resolve().parent / 'drivers/AdrenoMetal/OriginalAcceleratorABI.h'
+anchor = OUT / 'include-anchor'
+anchor.mkdir(exist_ok=True)
+metal = OUT / 'AdrenoMetal'
+metal.mkdir(exist_ok=True)
+shutil.copyfile(base_header, metal / base_header.name)
+accelerator_obj = OUT / 'NativeAdrenoAccelerator.o'
+compile_cpp(accel, accelerator_obj, extra=('-I', str(anchor), '-Wno-overloaded-virtual'))
+accelerator_late = OUT / 'NativeAdrenoAccelerator.late.o'
+run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', accelerator_obj, accelerator_late])
+accel_bindings = {
+    '__ZN15IOAcceleratorESC2EPK11OSMetaClass': 0xfffffff00a04e610,
+    '__ZN15IOAcceleratorESD2Ev': 0xfffffff00a04e680,
+    '__ZN15IOAcceleratorES10gMetaClassE': 0xfffffff00b952818,
+}
+adapters += [accelerator_late, *original_objects('accelerator', accel_bindings, {'__ZN15IOAcceleratorES10gMetaClassE'})]
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
@@ -423,11 +401,8 @@ run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
 # exactly once from native_legacy_display_probe.
 presenter_build = ROOT / 'build/native-gop-presenter'
 presenter_build.mkdir(exist_ok=True)
-wrapper = source.with_name('Nx769jGpuPresenter.inc')
-converted_presenter = presenter_build / 'NativeGOPPresenter.cpp'
-converted_presenter.write_bytes(wrapper.read_bytes())
+run([sys.executable, ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'])
 presenter_obj = presenter_build / 'NativeGOPPresenter.o'
-compile_cpp(converted_presenter, presenter_obj, extra=('-I', str(gop), '-I', str(source.parent)))
 check_object(presenter_obj.read_bytes(), 'NativeGOPPresenter')
 presenter_late = OUT / 'NativeGOPPresenter.late.o'
 run([sys.executable, object_editor, '--empty-section=__DATA,__mod_init_func',
@@ -450,9 +425,11 @@ panel_refresh = source.with_name('Nx769jPanelRefresh.cpp')
 dpu_smmu = ROOT / 'kits/nx769j/display/Nx769jDpuSmmu.cpp'
 compile_cpp(scanout_mode, OUT / 'Nx769jScanoutMode.o')
 compile_cpp(panel_refresh, OUT / 'Nx769jPanelRefresh.o')
+backend = source.with_name('Nx769jDpu10.cpp')
+compile_cpp(backend, OUT / 'Nx769jDpu10.o', extra=('-I', str(gop), '-I', str(ROOT / 'drivers/Adreno740')))
 compile_cpp(dpu_smmu, OUT / 'Nx769jDpuSmmu.o')
 dpu = source.parent / 'dpu/DpuQualifyProbe.cpp'
-platform_headers = Path(os.environ['UNIXNU_DEVICE']) / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'
+platform_headers = soc_root(Path(os.environ['UNIXNU_DEVICE'])) / 'kits/Sm8650Platform'
 compile_c(platform_headers / 'Sm8650Gcc.c', OUT / 'Sm8650Gcc.o')
 compile_cpp(dpu, OUT / 'DpuQualifyProbe.o', extra=('-I', str(platform_headers)))
 # The support source is generated, not checked in (UniXNU-sheng 639d6a0
@@ -473,7 +450,7 @@ extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surfa
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
     if(!root || !width || !height || width>16384 || height>16384)return nullptr;
     const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
-    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    const uint64_t bytes=(stride*height+16383)&~uint64_t(16383);
     OSDictionary *properties=OSDictionary::withCapacity(6);
     if(!properties)return nullptr;
     const char *keys[]={"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
@@ -621,32 +598,33 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, hid_late, events_late, OUT / 'KeyStoreBoard.o', *adapters,
      presenter_late, OUT / 'LegacyDisplayProbe.o', OUT / 'Nx769jScanoutMode.o',
-     OUT / 'Nx769jPanelRefresh.o', OUT / 'Nx769jDpuSmmu.o',
+     OUT / 'Nx769jPanelRefresh.o', OUT / 'Nx769jDpu10.o', OUT / 'Nx769jDpuSmmu.o',
      OUT / 'DpuQualifyProbe.o', OUT / 'Sm8650Gcc.o',
      OUT / 'LegacyDisplaySupport27.o', OUT / 'GopPreview.o',
      OUT / 'ObserverEpss.o', OUT / 'PeerService.o', OUT / 'GpuSurvey.o', OUT / 'WifiProbe.o',
      OUT / 'QcomRpmh.o', OUT / 'GoodixBus.o', OUT / 'GoodixTouch.o'])
 
-sources = [wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
+sources = [gop_patch, *sorted((dpu.parent / 'z60u').glob('*.h')),
+           panel_refresh.with_name("Nx769jBacklight.h"), accel, backend, wifi, wifi.with_name('WifiPcie.h'), wifi.with_name('WifiRadio.h'),
            wifi.with_name('Nx769jWifiBoard.h'), wifi.with_name('QcomRpmh.h'), wifi.with_name('QcomRpmh.c'),
            wifi.with_name('WcnPower.h'), wifi.with_name('BootResetCore.h'), wifi.with_name('SmmuBypass.h'),
            gpu / 'Survey.cpp', *sorted(gpu.glob('*.h')), Path(__file__).with_name('nx769j_gpu_firmware.py'),
            adsp / 'Survey.cpp', peer, *sorted(adsp.glob('*.h')), *sorted((adsp.parent / 'transport').glob('*.h')),
-           original, staged, presenter, *sorted(gop.glob('Native*.h')), source,
-           source.with_name('Nx769jHalfCopy.h'),
+           original, presenter, *sorted(gop.glob('Native*.h')), source,
+           source.with_name('Nx769jHalfCopy.h'), source.with_name('Nx769jCanvas.h'),
            source.with_name('Nx769jScanoutMode.cpp'), source.with_name('Nx769jScanoutMode.h'),
            source.with_name('Nx769jVmReport.h'), source.with_name('Nx769jScanout.inc'),
            source.parent.parent / 'usb/AppsSmmuLock.h', panel_refresh,
            panel_refresh.with_name('Nx769jPanelRefresh.h'),
            panel_refresh.with_name('Nx769jPanelModes.h'), dpu_smmu,
-           dpu_smmu.with_name('Nx769jDpuSmmu.h'), support, preview, ABI_PATH,
+           dpu_smmu.with_name('Nx769jDpuSmmu.h'), backend.with_name('Nx769jDpuTiming.h'), support, preview, ABI_PATH,
            dpu, dpu.with_name('DpuQualify.h'), platform_headers / 'Sm8650Mdss.h',
            platform_headers / 'Sm8650Gcc.c', platform_headers / 'Sm8650GeniUart.h',
            platform_headers / 'Sm8650QupDma.h',
-           opp, opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           opp, opp.parent / 'z60u/ZornEpssCap443.h',
+           opp.with_name('Bcl.h'), opp.with_name('Tsens.h'), opp.with_name('ObserverPolicy.h'), state, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            hid_source, hid_path, *touch_sources, *sorted(touch.glob('Goodix*.h')),
            touch / 'Nx769jTouchRate.h', touch.parent / 'usb/Nx769jSwipe.h',
-           wrapper, source.with_name('Nx769jCpTiming.h'), source.with_name('Nx769jFenceWake.inc'),
            source.with_name('Nx769jPixelProof.h'),
            Path(__file__).resolve()]
 
@@ -662,6 +640,7 @@ def source_name(path):
     gmu_image_sha256=gmu_digest, source_sha256={source_name(p): sha(p) for p in sources},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
+    accelerator_header_sha256=sha(base_header), accelerator_bindings={n: hex(v) for n,v in accel_bindings.items()},
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
     hid_revision=hid_revision, hid_virtual_entries=len(hid_slots), hid_bindings={n: hex(v) for n, v in hid_bindings.items()},
     inherited_native_entries=native, original_bindings='fixed-collection-addresses', original_instructions_modified=False), indent=2) + '\n')

@@ -76,25 +76,25 @@
    if (Image != NULL) { FreePool (Image); }
 --- a/DarwinBootPkg/Driver/Entry.S
 +++ b/DarwinBootPkg/Driver/Entry.S
-@@ -29,4 +29,12 @@
- ASM_FUNC(DarwinEnter)
+@@ -30,4 +30,12 @@
+ .Ldarwin_enter_start:
    msr daifset, #15
-+  mov x15, x6
-+  cbz x15, 8f
++  mov x16, x6
++  cbz x16, 8f
 +  mov w14, #1
-+  str w14, [x15, #68]
-+  add x14, x15, #68
++  str w14, [x16, #68]
++  add x14, x16, #68
 +  dc cvac, x14
 +  dsb sy
 +8:
-   // Paint a 24x24 green square (BGRA 0xFF00FF00) in the bottom-right corner
-   // (slot 0 of 3: x=width-120, y=height-48; 12px gap, 24px edge margin)
+   mrs x6, ctr_el0
+   ubfx x6, x6, #16, #4
 @@ -83,3 +91,8 @@
    dsb sy
    isb
-+  cbz x15, 9f
++  cbz x16, 9f
 +  mov w14, #1
-+  str w14, [x15, #72]
++  str w14, [x16, #72]
 +  dsb sy
 +9:
    br x1

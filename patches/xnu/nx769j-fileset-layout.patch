@@ -1,0 +1,17 @@
+diff --git a/bsd/dev/dtrace/sdt.c b/bsd/dev/dtrace/sdt.c
+--- a/bsd/dev/dtrace/sdt.c
++++ b/bsd/dev/dtrace/sdt.c
+@@ -598,7 +598,12 @@
+ 	}
+ 
+ 	/* Locate DTrace SDT section in the object. */
+-	if ((sec_sdt = getsectbynamefromheader(mh, "__DATA_CONST", "__sdt")) == NULL) {
++	/* Native D94AP probe descriptors are read-only. Retained images keep their original section. */
++	sec_sdt = getsectbynamefromheader(mh, "__DATA_CONST", "__sdt");
++	if (sec_sdt == NULL) {
++		sec_sdt = getsectbynamefromheader(mh, "__TEXT", "__sdt");
++	}
++	if (sec_sdt == NULL) {
+ 		return;
+ 	}
+ 

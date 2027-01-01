@@ -1,14 +1,15 @@
-# Source pins for this device. `unixnu fetch` resolves these and writes the
-# effective revisions to unixnu.lock.
-
+# Shared platform source. Use local.toml only for development.
 [[source]]
-name = "sm8650"
 kind = "soc"
-git = "https://github.com/Asultop/UniXNU-sm8650-common.git"
-# Use the checked submodule rather than an unrelated local 3rds/ copy. The
-# commit field remains the upstream pin for reproducible fetches.
-local = "drivers/Unixnu-sm8650-common"
-# Pins the sm8650 SoC tree and its XNU 12377 SoC patch series. The xnu-12377
-# order is sm8650-platform-power then native-smp-secondary. The 8796 target
-# uses only device patches.
-commit = "c85bc243c4725e6ec8ff3cf5affd04c53879a8b1"
+name = "sm8650"
+git = "https://github.com/AsulTop/UniXNU-sm8650-common.git"
+commit = "bfc5a5ae3953a4ceca7231da186f12f83805606e"
+
+# Adreno740's catalog dependency is named Sm8550Platform. Resolve that
+# interface to the actual SM8650 kit in the very same pinned SoC checkout.
+[[source]]
+kind = "kit"
+name = "Sm8550Platform"
+git = "https://github.com/AsulTop/UniXNU-sm8650-common.git"
+commit = "bfc5a5ae3953a4ceca7231da186f12f83805606e"
+path = "kits/Sm8650Platform"

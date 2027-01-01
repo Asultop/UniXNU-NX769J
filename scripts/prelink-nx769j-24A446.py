@@ -15,125 +15,31 @@ TREE = Path(__file__).resolve().parents[1]
 FIXTURE = 'fileset-d94ap-24A446-symbols.json'
 
 
-def fit_last_const(layout):
-    """Map only whole 4 KiB pages before the first retained D94AP constant."""
-    name = '__LASTDATA_CONST'
-    segment = layout.segment(name)
-    room = layout.room('__DATA_CONST', layout.placements[name]) & ~4095
-    if room >= segment['size']:
-        return
-    native = layout.native
-    sections = [(s['name'], s['va'] - segment['va'], s['size'])
-                for s in native.sections if s['segment'] == name]
-    start, end = segment['va'], segment['va'] + segment['size']
-    offset = segment['fileoff']
-    if (room < 4096 or segment['size'] != 16384 or segment['filesize'] != 16384 or
-            sections != [('__mod_init_func', 0, 8)] or offset + 16384 > len(native.data) or
-            any(native.data[offset + 8:offset + 16384]) or
-            [site for site in native.fixups() if start <= site < end] != [start] or
-            any(start + room <= target < end for target, *_ in native.fixups().values()) or
-            any(start + room <= symbol < end for symbol in native.symbols())):
-        raise ValueError('D94AP __LASTDATA_CONST does not fit without discarding live bytes')
-    layout.mapped[name] = room
-
-
-def fit_wifi(layout):
-    """Use separate permanent holes for WCN tables and mutable state."""
-    names = {s['name'] for s in layout.native.segments}
-    regions = {'__NXWIFI_RO': ('__PRELINK_TEXT', 1), '__NXWIFI_RW': ('__DATA', 3)}
-    if not names.intersection(regions):
-        return
-    if not names.issuperset(regions):
-        raise ValueError('Incomplete NX769J wireless layout')
-    occupied = layout.occupied
-    try:
-        # hole() normally runs before the kernel is placed. Avoid its
-        # existing mappings too, then let Layout.validate check all spans.
-        layout.occupied = occupied + [(at, layout.end(name)) for name, at in layout.placements.items()
-                                      if name in ('__TEXT', '__DATA')]
-        for name, (container, prot) in regions.items():
-            seg = layout.segment(name)
-            root = layout.roots[container]
-            for im, s in ((layout.native, seg), (layout.cache, root)):
-                if struct.unpack_from('<II', im.data, s['command_offset'] + 56) != (prot, prot):
-                    raise ValueError(f'Unexpected wireless permissions in {s["name"]}')
-            if not 0 < seg['size'] <= 0x40000 or seg['filesize'] > seg['size']:
-                raise ValueError(f'Unexpected wireless span in {name}')
-            at = layout.hole(container, seg['size'])
-            layout.reserve(name, at)
-            layout.occupied.append((at, at + seg['size']))
-    finally:
-        layout.occupied = occupied
-
-
-def fit_data(layout):
-    """Move native __DATA back when its page-aligned span meets retained kext data."""
-    page = 0x4000
-    root = layout.roots['__DATA']
-    old_start = root['va']
-    old_end = old_start + root['size']
-    needed = (layout.used('__DATA') + page - 1) & -page
-    blockers = sorted(begin for begin, finish in layout.occupied
-                      if old_start <= begin < old_end and begin < old_start + needed)
-    if not blockers:
-        return
-    first = blockers[0]
-    start = (first - needed) & -page
-    code_end = (layout.end('__KLD') + page - 1) & -page
-    if start < code_end:
-        raise ValueError(
-            f'No room for native __DATA before retained data: need {needed:#x}, '
-            f'code ends {code_end:#x}, first retained data {first:#x}')
-    if start >= old_start:
-        raise ValueError('Native __DATA needs a relocation but no earlier range is available')
-    if any(begin < first and finish > start for begin, finish in layout.occupied):
-        raise ValueError('Native __DATA relocation would overlap another retained segment')
-    delta = old_start - start
-    if root['fileoff'] < delta:
-        raise ValueError('Native __DATA relocation precedes the root __DATA file mapping')
-    root['va'] = start
-    root['size'] = old_end - start
-    root['fileoff'] -= delta
-    root['filesize'] += delta
-
-
 def stage_layout(kit):
-    # Keep the upstream emitter and overlap checks. Both its byte copy and
-    # Mach-O load command writer already use Layout.span for short mappings.
-    path = kit / 'fileset_layout.py'
-    if not path.is_file():
-        return  # A packaging fixture can omit the emitter implementation.
-    image = kit / 'kc_image.py'
-    image_source = image.read_text()
-    import_guard = "        if imports:\n            raise ValueError('Chained fixup imports are not supported')\n"
-    if image_source.count(import_guard) != 1:
-        raise ValueError('Unexpected chained-fixup import guard')
-    image_source = image_source.replace(import_guard,
-        '        # Imports belong to bind fixups; the chain walk below skips them.\n')
-    bind_guard = "                        if (value >> 62) & 1:\n                            raise ValueError('Chained binds are not supported')\n"
-    if image_source.count(bind_guard) != 1:
-        raise ValueError('Unexpected chained-fixup bind guard')
-    image.write_text(image_source.replace(bind_guard,
-        '                        if (value >> 62) & 1:\n'
-        '                            if not step:\n'
-        '                                break\n'
-        '                            site += step * 4\n'
-        '                            continue\n'))
-    for file, pin in ((path, '85e23971aab0342896ead15069ae309272f5a08bcfa21a68e599ff3b5e672151'),
-                      (kit / 'fileset_segmented.py', 'bbefc290f5b5c02bbd740aaf8de6d940ea1101c3c62add75926267888beb1794')):
-        if hashlib.sha256(file.read_text().encode()).hexdigest() != pin:
-            raise ValueError('Review changed XnuPrelink mapping code before adapting D94AP')
-    import inspect
-    marker = "        self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))"
-    source = path.read_text()
-    if source.count(marker) != 1:
-        raise ValueError('Unexpected XnuPrelink constant placement')
-    source = source.replace(marker, marker + '\n        fit_last_const(self)')
-    data = "        self.reserve('__DATA', self.roots['__DATA']['va'])"
-    if source.count(data) != 1:
-        raise ValueError('Unexpected XnuPrelink data placement')
-    source = source.replace(data, '        fit_data(self)\n' + data + '\n        fit_wifi(self)')
-    path.write_text(source + '\n\n' + inspect.getsource(fit_data) + '\n\n' + inspect.getsource(fit_last_const) + '\n\n' + inspect.getsource(fit_wifi))
+    # XnuPrelink 0ac4483 places __DATA and split __TEXT itself. Keep its
+    # segment overlap checks and reject all unsupported imports and binds.
+    for name, pin in (
+        ('fileset_layout.py', '3cb3a835d28fd2a345d5f5e1e1a60feb6c8cdddf63206690eeb2999b40d41de1'),
+        ('fileset_segmented.py', 'ee4558109dacd75202a439329514c5aedaacad6dafe25952133a780def34e8c7'),
+    ):
+        if hashlib.sha256((kit / name).read_text().encode()).hexdigest() != pin:
+            raise ValueError(f'Unreviewed layout dependency {name}')
+
+
+def assemble_seed(seed):
+    """Build the D94AP name table from reviewed, non-overlapping inputs."""
+    record = json.loads(seed.read_bytes())
+    delta = json.loads(seed.with_name('nx769j-24A446-prelink-delta.json').read_bytes())
+    if set(delta) != {'functions', 'data'}:
+        raise ValueError('Unexpected D94AP delta fields')
+    for group, count in [('functions', 52), ('data', 1)]:
+        if len(delta[group]) != count or record[group].keys() & delta[group].keys():
+            raise ValueError(f'Invalid or overlapping D94AP {group} delta')
+        record[group].update(delta[group])
+    encoded = (json.dumps(record, indent=1, sort_keys=True) + '\n').encode()
+    if hashlib.sha256(encoded).hexdigest() != '38fadfe91816e9e72e1d13316032e30875719ec46cde645b8750b9676a57110d':
+        raise ValueError('Unexpected assembled D94AP seed digest')
+    return encoded
 
 
 def create_seeded_map(local, kernel, fileset, reference, seed, output):
@@ -147,7 +53,7 @@ def create_seeded_map(local, kernel, fileset, reference, seed, output):
     original_data = fileset.read_bytes()
     native_data = kernel.read_bytes()
     reference_data = reference.read_bytes()
-    seed_data = seed.read_bytes()
+    seed_data = assemble_seed(seed)
     seed_record = json.loads(seed_data)
     provenance = seed_record.get('provenance', {})
     if provenance.get('kernelcache_sha256') != hashlib.sha256(original_data).hexdigest():
@@ -263,6 +169,26 @@ def create_seeded_map(local, kernel, fileset, reference, seed, output):
     return payload
 
 
+def verify_candidate(path, native, cache_sha):
+    """Reject a reduced or mismatched Fileset before the core promotes the output."""
+    report = json.loads(path.with_suffix('.json').read_bytes())
+    closure = json.dumps(sorted(report['closure'])).encode()
+    if hashlib.sha256(closure).hexdigest() != '0da97b14ca2480a6a6286f9f8eb36cb8b893c10ab872e44449f052b714d1b1c5':
+        raise ValueError('Unexpected D94AP dependency closure')
+    if (report['format'] != 'MH_FILESET' or report['page_size'] != 16384 or
+            report['mapping_complete'] is not True or report['candidate_written'] is not True or
+            report['missing'] != {} or report['stubbed'] != {} or report['allow_missing'] is not False):
+        raise ValueError('Incomplete D94AP candidate')
+    with native.open('rb') as stream:
+        native_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+    with path.open('rb') as stream:
+        candidate_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if (report['inputs']['kernelcache_sha256'] != cache_sha or
+            report['inputs']['native_sha256'] != native_sha or
+            report['candidate_bytes'] != path.stat().st_size or report['candidate_sha256'] != candidate_sha):
+        raise ValueError('D94AP candidate digest mismatch')
+
+
 def run(tree, args):
     kit = tree / 'kits/XnuPrelink'
     fixture = tree / 'patches/xnuprelink' / FIXTURE
@@ -270,6 +196,7 @@ def run(tree, args):
     parser = argparse.ArgumentParser(allow_abbrev=False, add_help=False)
     for name in ('kernel', 'prelinked', 'fileset-reference', 'output'):
         parser.add_argument('--' + name, required=True, type=Path, action='append')
+    parser.add_argument('--page-size', type=int, choices=(16384,), required=True)
     parser.add_argument('--slide')
     parser.add_argument('--root', action='append')
     parser.add_argument('--early-security-init', action='append')
@@ -318,7 +245,10 @@ def run(tree, args):
                 continue
             filtered.append(forwarded[index])
             index += 1
-        return subprocess.call([sys.executable, str(local / 'emit_prelink.py'), *filtered], cwd=tree)
+        status = subprocess.call([sys.executable, str(local / 'emit_prelink.py'), *filtered], cwd=tree)
+        if status == 0:
+            verify_candidate(source(options.output), source(options.kernel), digest)
+        return status
 
 
 if __name__ == '__main__':

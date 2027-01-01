@@ -1,0 +1,39 @@
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -186,6 +186,12 @@
+ reboot_kernel(int howto, char *message)
+ {
+ 	int hostboot_option = 0;
++#if defined(NX769J_ORDERLY_EDL) && NX769J_ORDERLY_EDL == 1
++#if !defined(XNU_NX769J_DRIVER_FRAMEWORK) || !XNU_NX769J_DRIVER_FRAMEWORK || !defined(NX769J_RESIDENT_IO) || !NX769J_RESIDENT_IO
++#error "Orderly EDL requires the native resident drivers"
++#endif
++	unsigned nx_busy = 1;
++#endif
+ 	uint64_t startTime;
+
+ #if DEVELOPMENT || DEBUG
+@@ -321,6 +327,9 @@
+ 			printf("%d ", nbusy);
+ 			delay_for_interval( 1 * nbusy, 1000 * 1000);
+ 		}
++#if defined(NX769J_ORDERLY_EDL) && NX769J_ORDERLY_EDL == 1
++		nx_busy = nbusy != 0;
++#endif
+ 		if (nbusy) {
+ 			printf("giving up\n");
+ 		} else {
+@@ -356,6 +365,12 @@
+ 	if (!nx769j_native_driver_quiesce()) {
+ 		panic("NX769J native driver quiescence failed; ownership retained");
+ 	}
++#if defined(NX769J_ORDERLY_EDL) && NX769J_ORDERLY_EDL == 1
++	if (howto == 0) {
++		extern void nx769j_cdc_orderly_finish(unsigned);
++		nx769j_cdc_orderly_finish(nx_busy);
++	}
++#endif
+ #endif
+
+ 	if (howto & RB_HALT) {

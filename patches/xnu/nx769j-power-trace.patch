@@ -1,0 +1,30 @@
+Trace supervised shutdown requests without changing the caller or reset policy.
+
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -188,6 +188,13 @@
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+ 
++#if DEVELOPMENT || DEBUG
++	proc_t caller = current_proc();
++	if (caller) {
++		printf("NX769J reboot pid=%d name=%.31s flags=0x%x\n",
++		    proc_getpid(caller), caller->p_name, (unsigned)howto);
++	}
++#endif
+ 	if ((howto & (RB_PANIC | RB_QUICK)) == (RB_PANIC | RB_QUICK)) {
+ 		panic_kernel(howto, message);
+ 	}
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1013,6 +1013,9 @@
+ 			goto skip_to_haltRestart;
+ 		}
+ 
++#if DEVELOPMENT || DEBUG
++		printf("NX769J halt type=%u\n", type);
++#endif
+ 		pmRootDomain = IOService::getPMRootDomain();
+ 		/* Notify IOKit PM clients of shutdown/restart
+ 		 *  Clients subscribe to this message with a call to

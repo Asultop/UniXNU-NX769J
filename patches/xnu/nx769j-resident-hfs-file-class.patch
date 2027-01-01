@@ -1,0 +1,124 @@
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3945,6 +3945,59 @@
+ }
+ #endif
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++/* A directory can have the unencrypted OwnerData policy. That policy
++ * is not per-file metadata. HFSX without CONFIG_PROTECT supplies no
++ * default class for regular files. Preserve its native support mask. */
++static bool
++nx769j_native_file_class(vnode_t vp, mount_t mp)
++{
++	return mp && vnode_isreg(vp) && !strcmp(vfs_statfs(mp)->f_fstypename, "hfs");
++}
++
++/* The poster store validates its unencrypted assets by path as well
++ * as by fd. Supply the same effective D result as the fd API for the
++ * two store clients, only on a successful lookup with no file class.
++ * No vnode, permissions, key state or caller-supplied attributes change. */
++static bool
++nx769j_poster_class(vfs_context_t ctx)
++{
++	proc_t p = ctx ? vfs_context_proc(ctx) : NULL;
++	if (!p || (strcmp(p->p_name, "PosterBoard") && strcmp(p->p_name, "SpringBoard"))) {
++		return false;
++	}
++	static unsigned reports[2];
++	unsigned slot = p->p_name[0] == 'S';
++	if (__atomic_fetch_add(&reports[slot], 1u, __ATOMIC_RELAXED) < 3) {
++		printf("NX769J CLASS poster client=%u pid=%d effective=4\n", slot, proc_pid(p));
++	}
++	return true;
++}
++
++static void
++nx769j_class_observation(vnode_t vp, struct vnode_attr *vap, int error, bool setting)
++{
++	if (!VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		return;
++	}
++	proc_t p = current_proc();
++	if (!p || strcmp(p->p_name, "spotlightknowledged.updater")) {
++		return;
++	}
++	mount_t mp = vnode_mount(vp);
++	if (!mp || vfs_mount_id(mp) != __atomic_load_n(&nx769j_ram_mount_id, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	static unsigned count;
++	if (__atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED) < 24) {
++		bool supported = !error && VATTR_IS_SUPPORTED(vap, va_dataprotect_class);
++		printf("NX769J CLASS updater pid=%d set=%u regular=%u supported=%u value=%u error=%d\n",
++		    proc_pid(p), (unsigned)setting, (unsigned)vnode_isreg(vp), (unsigned)supported,
++		    supported ? (unsigned)vap->va_dataprotect_class : 0u, error);
++	}
++}
++#endif
++
+ static bool
+ nx769j_ram_class_d(vnode_t vp)
+ {
+@@ -3959,6 +4012,18 @@
+ 	return id && mp && vfs_mount_id(mp) == id && !(vfs_flags(mp) & (MNT_CPROTECT | MNT_RDONLY)) &&
+ 	       (vnode_isdir(vp) || vnode_isreg(vp));
+ }
++
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++/* An fd query needs the effective class for an open file. The lack of
++ * per-file metadata does not make this volume protected. Match only
++ * the live unencrypted HFSX mount, after a successful native query. */
++bool nx769j_fd_class_d(vnode_t);
++bool
++nx769j_fd_class_d(vnode_t vp)
++{
++	return nx769j_ram_class_d(vp) && nx769j_native_file_class(vp, vnode_mount(vp));
++}
++#endif
+ 
+ #if 0
+ /*
+@@ -3986,8 +4051,16 @@
+ 
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	nx769j_class_observation(vp, vap, _err, false);
++#endif
+ 	if (!_err && VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
+-	    (!VATTR_IS_SUPPORTED(vap, va_dataprotect_class) || !vap->va_dataprotect_class) && nx769j_ram_class_d(vp)) {
++	    (!VATTR_IS_SUPPORTED(vap, va_dataprotect_class) || !vap->va_dataprotect_class) &&
++	    nx769j_ram_class_d(vp)
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	    && (!nx769j_native_file_class(vp, vnode_mount(vp)) || nx769j_poster_class(ctx))
++#endif
++	    ) {
+ 		VATTR_RETURN(vap, va_dataprotect_class, 4);
+ 	}
+ 
+@@ -4027,6 +4100,9 @@
+ 	}
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	nx769j_class_observation(vp, vap, _err, true);
++#endif
+ 
+ #if CONFIG_APPLEDOUBLE
+ 	/*
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -4520,6 +4520,12 @@
+ 		VATTR_INIT(&va);
+ 		VATTR_WANTED(&va, va_dataprotect_class);
+ 		error = VNOP_GETATTR(vp, &va, &context);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++		extern bool nx769j_fd_class_d(vnode_t);
++		if (!error && !VATTR_IS_SUPPORTED(&va, va_dataprotect_class) && nx769j_fd_class_d(vp)) {
++			VATTR_RETURN(&va, va_dataprotect_class, 4);
++		}
++#endif
+ 		if (!error && VATTR_IS_SUPPORTED(&va, va_dataprotect_class) &&
+ 		    va.va_dataprotect_class != 0) {
+ 			*retval = va.va_dataprotect_class;

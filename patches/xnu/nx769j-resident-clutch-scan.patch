@@ -1,0 +1,243 @@
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -38,6 +38,8 @@
+ #include <kern/sched.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <kern/clock.h>
++#include <kern/timeout.h>
+ 
+ #include <mach/mach_types.h>
+ #include <mach/machine.h>
+@@ -3708,6 +3710,155 @@
+ 
+ #if !SCHED_TEST_HARNESS
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(SCHED_PSET_TLOCK)
++#if defined(__arm64__) && (DEVELOPMENT || DEBUG) && SCHED_HYGIENE_DEBUG
++#define NX_CLUTCH_TIMING 1
++/* The single maintenance thread publishes after releasing the pset.
++ * The preview worker reads totals without blocking the scheduler. */
++struct nx_clutch_measurement {
++	uint64_t start, held, bound, scanned, unlocked;
++};
++static struct nx_clutch_measurement nx_clutch_active[8];
++static uint64_t nx_clutch_calls, nx_clutch_retries, nx_clutch_fair, nx_clutch_restarts;
++static uint64_t nx_clutch_longest, nx_clutch_phase[4], nx_clutch_peak_seq;
++static unsigned nx_clutch_peak_bucket;
++
++bool nx769j_clutch_panic(const kern_timeout_t *, uint64_t, uint64_t, uint64_t *);
++bool
++nx769j_clutch_panic(const kern_timeout_t *to, uint64_t start, uint64_t end, uint64_t *parts)
++{
++	unsigned int cpu = cpu_number();
++	if (cpu >= 8 || !start || to != &current_thread()->machine.int_timeout) {
++		return false;
++	}
++	const struct nx_clutch_measurement *m = &nx_clutch_active[cpu];
++	if (m->start != start || m->held < start || m->bound < m->held ||
++	    m->scanned < m->bound || m->unlocked < m->scanned || m->unlocked > end) {
++		return false;
++	}
++	parts[0] = m->held - start;
++	parts[1] = m->bound - m->held;
++	parts[2] = m->scanned - m->bound;
++	parts[3] = m->unlocked - m->scanned;
++	return true;
++}
++
++static void
++nx_clutch_record(const struct nx_clutch_measurement *m, unsigned tries, unsigned bucket, bool restart)
++{
++	__atomic_fetch_add(&nx_clutch_calls, 1, __ATOMIC_RELAXED);
++	if (tries) __atomic_fetch_add(&nx_clutch_retries, tries, __ATOMIC_RELAXED);
++	if (tries == 32) __atomic_fetch_add(&nx_clutch_fair, 1, __ATOMIC_RELAXED);
++	if (restart) __atomic_fetch_add(&nx_clutch_restarts, 1, __ATOMIC_RELAXED);
++	if (!m->start || m->held < m->start || m->bound < m->held ||
++	    m->scanned < m->bound || m->unlocked < m->scanned) return;
++	uint64_t ticks = m->unlocked - m->start;
++	if (ticks <= __atomic_load_n(&nx_clutch_longest, __ATOMIC_RELAXED)) return;
++	__atomic_fetch_add(&nx_clutch_peak_seq, 1, __ATOMIC_ACQ_REL);
++	__atomic_store_n(&nx_clutch_longest, ticks, __ATOMIC_RELAXED);
++	__atomic_store_n(&nx_clutch_peak_bucket, bucket, __ATOMIC_RELAXED);
++	__atomic_store_n(&nx_clutch_phase[0], m->held - m->start, __ATOMIC_RELAXED);
++	__atomic_store_n(&nx_clutch_phase[1], m->bound - m->held, __ATOMIC_RELAXED);
++	__atomic_store_n(&nx_clutch_phase[2], m->scanned - m->bound, __ATOMIC_RELAXED);
++	__atomic_store_n(&nx_clutch_phase[3], m->unlocked - m->scanned, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&nx_clutch_peak_seq, 1, __ATOMIC_RELEASE);
++}
++
++void nx769j_clutch_report(void);
++void
++nx769j_clutch_report(void)
++{
++	uint64_t seq = __atomic_load_n(&nx_clutch_peak_seq, __ATOMIC_ACQUIRE);
++	if (!seq || (seq & 1)) return;
++	uint64_t peak = __atomic_load_n(&nx_clutch_longest, __ATOMIC_RELAXED);
++	unsigned bucket = __atomic_load_n(&nx_clutch_peak_bucket, __ATOMIC_RELAXED);
++	unsigned long long phases[4];
++	for (unsigned i = 0; i < 4; i++) phases[i] = __atomic_load_n(&nx_clutch_phase[i], __ATOMIC_RELAXED);
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++	if (__atomic_load_n(&nx_clutch_peak_seq, __ATOMIC_RELAXED) != seq) return;
++	printf("NX769J CLUTCH slices=%llu retries=%llu fair=%llu restart=%llu bucket=%u peak=%llu lock=%llu bound=%llu scan=%llu unlock=%llu\n",
++	    (unsigned long long)__atomic_load_n(&nx_clutch_calls, __ATOMIC_RELAXED),
++	    (unsigned long long)__atomic_load_n(&nx_clutch_retries, __ATOMIC_RELAXED),
++	    (unsigned long long)__atomic_load_n(&nx_clutch_fair, __ATOMIC_RELAXED),
++	    (unsigned long long)__atomic_load_n(&nx_clutch_restarts, __ATOMIC_RELAXED),
++	    bucket, (unsigned long long)peak, phases[0], phases[1], phases[2], phases[3]);
++}
++#else
++#define NX_CLUTCH_TIMING 0
++#endif
++
++/* NX769J scan begin */
++static spl_t
++nx769j_scan_lock(processor_set_t pset, unsigned *tries)
++{
++	/* Never drop an outer interrupt mask. If the lock stays busy,
++	 * rejoin the original ticket queue instead of starving maintenance. */
++	*tries = 0;
++	for (;;) {
++		spl_t s = splsched();
++		if (!s || *tries == 32) {
++			pset_lock(pset);
++			return s;
++		}
++		if (lck_ticket_lock_try(&pset->sched_lock, &pset_lck_grp)) {
++			return s;
++		}
++		splx(s);
++		++*tries;
++		delay(1);
++	}
++}
++
++static void
++nx769j_clutch_scan(processor_set_t pset, sched_update_scan_context_t scan_context)
++{
++	/* A bucket's QoS is fixed at initialization. Walk the current list
++	 * under the lock for each QoS. No iterator survives an unlock. */
++	for (sched_bucket_t bucket = TH_BUCKET_SHARE_FG; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++		boolean_t restart;
++		do {
++			unsigned tries;
++			spl_t s = nx769j_scan_lock(pset, &tries);
++#if NX_CLUTCH_TIMING
++			struct nx_clutch_measurement m = { .start = s ? current_thread()->machine.int_timeout.start_mt : 0,
++			                                  .held = ml_get_timebase() };
++#endif
++			restart = runq_scan(&pset->pset_clutch_root.scr_bound_buckets[bucket].scrb_bound_thread_runq, scan_context);
++#if NX_CLUTCH_TIMING
++			m.bound = ml_get_timebase();
++#endif
++			if (!restart && sched_clutch_root_count(&pset->pset_clutch_root) > 0) {
++				queue_t list = &pset->pset_clutch_root.scr_clutch_buckets;
++				sched_clutch_bucket_t cb;
++				qe_foreach_element(cb, list, scb_listlink) {
++					if (cb->scb_bucket != bucket) continue;
++					sched_clutch_bucket_group_timeshare_update(cb->scb_group, cb, scan_context->sched_tick_last_abstime);
++					restart = sched_clutch_timeshare_scan(&cb->scb_thread_timeshare_queue, cb->scb_thr_count, scan_context);
++					if (restart) break;
++				}
++			}
++#if NX_CLUTCH_TIMING
++			m.scanned = ml_get_timebase();
++#endif
++			pset_unlock(pset);
++#if NX_CLUTCH_TIMING
++			m.unlocked = ml_get_timebase();
++			unsigned cpu = cpu_number();
++			if (m.start && cpu < 8) nx_clutch_active[cpu] = m;
++#endif
++			splx(s);
++#if NX_CLUTCH_TIMING
++			nx_clutch_record(&m, tries, bucket, restart);
++#endif
++			/* An overflowing bound queue must be drained, even when
++			 * the first unbound queue would have returned FALSE. */
++			thread_update_process_threads();
++		} while (restart);
++	}
++}
++/* NX769J scan end */
++#endif
++
+ static void
+ sched_clutch_thread_update_scan(sched_update_scan_context_t scan_context)
+ {
+@@ -3751,6 +3902,13 @@
+ 		thread_update_process_threads();
+ 	} while (restart_needed);
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(SCHED_PSET_TLOCK)
++	for (pset_node_t node = sched_boot_pset_node; node != NULL; node = node->node_list) {
++		for (pset = node->psets; pset != NULL; pset = pset->pset_list) {
++			nx769j_clutch_scan(pset, scan_context);
++		}
++	}
++#else
+ 	pset_node_t node = sched_boot_pset_node;
+ 	pset = node->psets;
+ 
+@@ -3796,6 +3954,7 @@
+ 		/* Ok, we now have a collection of candidates -- fix them. */
+ 		thread_update_process_threads();
+ 	} while (restart_needed);
++#endif
+ }
+ 
+ /*
+--- a/osfmk/kern/waitq.c
++++ b/osfmk/kern/waitq.c
+@@ -54,6 +54,9 @@
+  * the rights to redistribute these changes.
+  */
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++#include <kern/processor.h>
++#endif
+ #include <kern/ast.h>
+ #include <kern/backtrace.h>
+ #include <kern/kern_types.h>
+@@ -1699,6 +1702,10 @@
+ nx769j_waitq_report(void)
+ {
+ #if defined(__arm64__) && (DEVELOPMENT || DEBUG) && SCHED_HYGIENE_DEBUG
++#if CONFIG_SCHED_CLUTCH && defined(SCHED_PSET_TLOCK)
++	extern void nx769j_clutch_report(void);
++	nx769j_clutch_report();
++#endif
+ 	static uint64_t reported[NX_WQ_CPUS];
+ 	for (unsigned cpu = 0; cpu < NX_WQ_CPUS; cpu++) {
+ 		struct nx_wq_slot *slot = &nx_wq_slots[cpu];
+--- a/osfmk/kern/timeout.c
++++ b/osfmk/kern/timeout.c
+@@ -26,6 +26,9 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++#include <kern/processor.h>
++#endif
+ #include <kern/timeout.h>
+ #include <kern/clock.h>
+ #include <kern/monotonic.h>
+@@ -314,6 +317,18 @@
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(__arm64__) && (DEVELOPMENT || DEBUG) && SCHED_HYGIENE_DEBUG
+ 		extern bool nx769j_waitq_panic(const kern_timeout_t *, uint64_t, uint64_t, uint64_t *);
+ 		uint64_t parts[4];
++#if CONFIG_SCHED_CLUTCH && defined(SCHED_PSET_TLOCK)
++		extern bool nx769j_clutch_panic(const kern_timeout_t *, uint64_t, uint64_t, uint64_t *);
++		if (nx769j_clutch_panic(to, start_mt, end_mt, parts)) {
++			panic_plain("%s %s nx_irq[%u]=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx nx_clutch_ticks=%llu,%llu,%llu,%llu (start: %llu, end: %llu)%s",
++			    prefix, duration, n, (unsigned long long)pc[0], (unsigned long long)pc[1],
++			    (unsigned long long)pc[2], (unsigned long long)pc[3],
++			    (unsigned long long)pc[4], (unsigned long long)pc[5],
++			    (unsigned long long)pc[6], (unsigned long long)pc[7],
++			    (unsigned long long)parts[0], (unsigned long long)parts[1],
++			    (unsigned long long)parts[2], (unsigned long long)parts[3], start_mt, end_mt, cpi);
++		}
++#endif
+ 		if (nx769j_waitq_panic(to, start_mt, end_mt, parts)) {
+ 			panic_plain("%s %s nx_irq[%u]=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx nx_wq_ticks=%llu,%llu,%llu,%llu (start: %llu, end: %llu)%s",
+ 			    prefix, duration, n, (unsigned long long)pc[0], (unsigned long long)pc[1],

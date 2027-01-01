@@ -41,6 +41,7 @@ slide = "-0x1000000"
 early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff00921000c"
 extra_args = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf", "--seed-map", "scripts/data/nx769j-24A446-prelink-name-seed.json"]
 roots = [
+  "com.apple.iokit.IOUSBHostFamily",
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
   "com.apple.driver.AppleARMPlatform",
   "com.apple.driver.AppleARMWatchdogTimer",

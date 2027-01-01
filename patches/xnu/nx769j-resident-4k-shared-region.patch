@@ -1,24 +1,42 @@
-Keep the resident NX769J user ABI at 4 KiB even though the public Apple
-headers define APPLE_ARM64_ARCH_FAMILY for this non-Apple build. Without this
-override the dyld shared-region submap and commpage advertise 16 KiB while
-mach_loader maps 4 KiB user objects; launchd then falls back to private dyld
-maps and every service triggers a shared-region unnest.
-
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
-@@ -803,1 +803,1 @@
+@@ -800,7 +800,7 @@
+ 	int vm_map_pageshift = PAGE_SHIFT;
+ #if defined(__arm64__)
+ 	if (result->is_64bit_addr) {
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+ 		vm_map_pageshift = FOURK_PAGE_SHIFT;
+ #else
+ 		/* enforce 16KB alignment of VM map entries */
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
-@@ -157,1 +157,1 @@
+@@ -154,7 +154,7 @@
+ #if __arm64__
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
+ #else
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -790,1 +790,1 @@
+@@ -787,7 +787,7 @@
+ 			csm_setup_nested_address_space(nested_pmap, base_address, size);
+ #endif /* CODE_SIGNING_MONITOR */
+ 			int vm_map_pageshift = PAGE_SHIFT;
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
-@@ -3590,1 +3590,1 @@
+ 			vm_map_pageshift = FOURK_PAGE_SHIFT;
+ #else
+ 			if (is_64bit ||
+@@ -3587,7 +3587,7 @@
+ 
+ 
+ 
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+ /*
+  * A 4 KiB kernel pages a 16 KiB v5 slide page in four parts, each on its own. vaddr holds part `part` of the page and uservaddr is
+  * its user address; start is the offset (in the 16 KiB page) of the first rebase in this part. *next receives the offset of the

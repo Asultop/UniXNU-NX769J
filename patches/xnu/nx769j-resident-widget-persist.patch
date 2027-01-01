@@ -1,0 +1,29 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10190,6 +10190,9 @@
+ #if defined(NX769J_AIR_SEED)
+ #include "Nx769jAirSeed.inc"
+ #endif
++#if defined(NX769J_WIDGET_LS_PERSIST)
++#include "Nx769jWidgetLsPersist.inc"
++#endif
+ 
+ static int
+ nx769j_d94_runtime(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount)
+@@ -10283,6 +10286,16 @@
+ 		    added, (unsigned)NX_AIR_SEED_COUNT, status);
+ 	}
+ #endif
++#if defined(NX769J_WIDGET_LS_PERSIST)
++	if (nx769j_desktop_arg("nx-widget-repair", 1)) {
++		unsigned moved = 0;
++		int status = !ready ? ENXIO : error;
++		if (!status) status = nx769j_widget_ls_persist(p, scratch, data_root, data_mount, &moved);
++		printf("NX769J WIDGET repair moved=%u status=%d\n", moved, status);
++		/* A verified refusal leaves the existing namespace available. */
++		if ((status && moved) || (!status && moved != 2)) return EIO;
++	}
++#endif
+ 	return 0;
+ }
+ #endif /* NX769J_D94_RUNTIME */

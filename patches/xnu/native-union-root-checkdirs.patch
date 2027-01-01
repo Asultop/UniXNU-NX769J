@@ -1,0 +1,54 @@
+Keep the kernel process directory borrowed through checkdirs. The common
+mount path compensates for the stock second release. This board does not
+perform that release, so it must omit the compensating reference as well.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8418,20 +8418,8 @@
+ 	/* The source APFS driver expects a pathname, already copied to spec. */
+ 	request.data = spec;
+ #endif
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-	/* vfs_mountroot() took one vnode_ref(rootvnode) shared by rootvnode and
+-	 * kernproc->p_fd.fd_cdir; checkdirs() during mount("/") releases both. */
+-	int root_ref_balanced = 0;
+-	if (original_os_root && vnode_getwithref(original_os_root) == 0) {
+-		root_ref_balanced = (vnode_ref(original_os_root) == 0);
+-		vnode_put(original_os_root);
+-	}
+-#endif
+ 	error = mount(p, &request, &result);
+ 	native_owner_cache_mount_status = error;
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-	if (error && root_ref_balanced) vnode_rele(original_os_root);
+-#endif
+ 	if (error) goto done;
+ 	native_owner_cache_stage = 4;
+ 	error = vnode_lookup(mountpoint, 0, &mounted_root, vfs_context_current());
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -2711,6 +2711,24 @@
+ 		return PROC_RETURNED;
+ 	}
+ 	proc_fdunlock(p);
++
++	/*
++	 * kernproc's current directory is rootvnode and has no usecount of its own
++	 * (set_rootvnode takes none for it). checkdirs() moves rootvnode with its
++	 * usecount, so kernproc's directory follows without taking or dropping one.
++	 * Dropping one here released the old root twice for a mount over the root
++	 * vnode (a union over /), and its last release panicked at unmount.
++	 */
++	if (p == kernproc) {
++		proc_dirs_lock_exclusive(p);
++		proc_fdlock(p);
++		if (fdp->fd_cdir == olddp && rootvnode == olddp) {
++			fdp->fd_cdir = newdp;
++		}
++		proc_fdunlock(p);
++		proc_dirs_unlock_exclusive(p);
++		return PROC_RETURNED;
++	}
+ 
+ 	/*
+ 	 * Ok, we will have to do some work.  Always take two refs

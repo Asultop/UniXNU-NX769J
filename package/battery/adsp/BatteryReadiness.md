@@ -214,7 +214,7 @@ For a private R351 checkout in WSL, run the optional firmware replay
 with the Linux host compiler, OpenSSL headers and liblz4.
 
 ```sh
-NX769J_ADSP_MEMBER=/mnt/d/Unixnu-build/out/r351-service/inputs/adsp-pair \
+NX769J_ADSP_MEMBER=out/r351-service/inputs/adsp-pair \
     PYTHONPATH=scripts python3 -B -m unittest \
     test_nx769j_adsp_payload.AdspPayload.test_kernel_format
 ```

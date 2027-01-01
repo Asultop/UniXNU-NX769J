@@ -1,0 +1,71 @@
+Preserve a validated spawn persona and bind fallback identities once.
+
+Run the board fallback before task_bank_init on both spawn and execve.
+Changing the process again at the spawn NOTE_EXEC hook would leave the
+bank pointing at the old identity. The weak stub supports bootstrap links.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1000,6 +1000,12 @@
+ 	}
+ }
+ #endif
++
++__attribute__((weak)) void
++nx769j_persona_ensure(proc_t p)
++{
++	(void)p;
++}
+ 
+ #if __has_feature(ptrauth_calls)
+ /**
+@@ -4528,7 +4534,7 @@
+ 	__spawn_data = kalloc_type(typeof(*__spawn_data), Z_WAITOK | Z_ZERO);
+ 	if (__spawn_data == NULL) {
+-		error = ENOMEM;
+-		goto bad;
++		/* No child or port actions exist. Common cleanup needs imgp. */
++		return ENOMEM;
+ 	}
+ 	imgp = &__spawn_data->imgp;
+ 	vap = &__spawn_data->va;
+@@ -5562,6 +5568,29 @@
+ 		 * exec_activate_image because task_bank_init checks entitlements that
+ 		 * aren't loaded until subsequent calls (including exec_resettextvp).
+ 		 */
++#if defined(NX769J_RESIDENT_IO)
++		uid_t prior = proc_persona_id(p);
++#endif
++		/* Respect the explicit persona already validated and adopted by
++		 * spawn. A fallback must run before the bank snapshots the child. */
++		bool explicit_persona = imgp && imgp->ip_px_persona != NULL;
++		if (!explicit_persona) {
++			nx769j_persona_ensure(p);
++		}
++#if defined(NX769J_RESIDENT_IO)
++		unsigned role = !strcmp(p->p_name, "usermanagerd") ? 1 :
++		    !strcmp(p->p_name, "lsd") ? 2 :
++		    !strcmp(p->p_name, "containermanagerd") ? 3 :
++		    !strcmp(p->p_name, "containermanagerd_system") ? 4 : 0;
++		if (role) {
++			static unsigned int spawns[4];
++			if (__atomic_fetch_add(&spawns[role - 1], 1, __ATOMIC_RELAXED) < 4) {
++				printf("NX769J PSPAWN role=%u pid=%d uid=%u explicit=%d prior=%u proc=%u\n",
++				    role, proc_getpid(p), proc_getuid(p), explicit_persona,
++				    prior, proc_persona_id(p));
++			}
++		}
++#endif
+ 		error = proc_transstart(p, 0, 0);
+ 
+ 		if (error == 0) {
+@@ -6359,6 +6388,9 @@
+ #if DEVELOPMENT || DEBUG
+ 		if (!error) nx769j_storage_exec(p);
+ #endif
++		if (!error) {
++			nx769j_persona_ensure(p);
++		}
+ 		proc_knote(p, NOTE_EXEC);
+ 	}
+ 

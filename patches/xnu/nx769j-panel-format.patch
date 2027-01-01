@@ -1,0 +1,40 @@
+Select the physical display path for the NX769J render server only.
+
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -26,6 +26,9 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
+@@ -147,6 +150,25 @@
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++#if defined(__arm64__)
++	/* Fuxi display compatibility. This port has a real DSI panel but its
++	 * shared ADT describes a virtual display. QuartzCore selects a half
++	 * float framebuffer on that route. Limit physical display discovery
++	 * to the render server on the NX769J direct BGRA configuration. */
++	if (vmm_present && req && req->p) {
++		const char *name = proc_best_name(req->p);
++		uint32_t scanout = 0, bgra = 0;
++		if (name && strcmp(name, "backboardd") == 0 &&
++		    PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) && scanout == 2 &&
++		    PE_parse_boot_argn("fb-bgra", &bgra, sizeof(bgra)) && bgra == 1) {
++			static unsigned int logged;
++			vmm_present = 0;
++			if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) {
++				printf("NX769J physical panel client=backboardd scanout=2 bgra=1\n");
++			}
++		}
++	}
++#endif
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

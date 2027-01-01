@@ -1558,6 +1558,12 @@
   "_native_legacy_vsync_notify": "0xfffffff00a193754",
   "_native_legacy_set_refresh_properties": "0xfffffff00a197928",
   "_native_legacy_surface_create": "0xfffffff00a346e88",
+  "_native_legacy_surface_plane_offset": "0xfffffff00a335748",
+  "_native_legacy_surface_plane_size": "0xfffffff00a335814",
+  "_native_legacy_surface_plane_width": "0xfffffff00a3358e0",
+  "_native_legacy_surface_plane_height": "0xfffffff00a3359ac",
+  "_native_legacy_surface_plane_stride": "0xfffffff00a335c10",
+  "_native_legacy_surface_plane_element": "0xfffffff00a335cdc",
   "_native_legacy_surface_allocate": "0xfffffff00a331884"
  },
  "checks": [

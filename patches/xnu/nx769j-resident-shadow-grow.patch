@@ -1,0 +1,24 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10422,6 +10422,10 @@
+ }
+ 
++#if defined(NX769J_HFS_SHADOW_GROW)
++#include "Nx769jHfsShadowGrow.inc"
++#endif
++
+ static int
+ nx769j_hfs_validate(mount_t mp)
+ {
+ 	static const char stamp[] = "NX769J 24A446 R255\n"
+@@ -10605,6 +10609,9 @@
+ 	if (!vnode_isvroot(data_root) || native_owner_data_readonly ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, hfs ? "hfs" : "ramfs")) error = EINVAL;
+ 	if (!error && hfs) error = nx769j_hfs_validate(data_mount);
++#if defined(NX769J_HFS_SHADOW_GROW)
++	if (!error && hfs) error = nx769j_hfs_grow_shadow(data_mount);
++#endif
+ #if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
+ #if defined(NX769J_HFS_EXPLICIT_D) || defined(NX769J_HFS_SESSION_TRIAL) || defined(NX769J_HFS_LS_REBUILD) || defined(NX769J_HFS_LS_ARCHIVE) || defined(NX769J_HFS_PERSONA_ARCHIVE)
+ #error "The bv41 reader requires an ordinary HFSX mount"

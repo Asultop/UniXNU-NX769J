@@ -1,0 +1,44 @@
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3921,14 +3921,41 @@
+ 		return;
+ 	}
+ 	__atomic_store_n(&nx769j_ram_mount_id, id, __ATOMIC_RELEASE);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(NX769J_HFS_EXPLICIT_D) && NX769J_HFS_EXPLICIT_D
++#if !defined(NX769J_HFS_SHADOW) || NX769J_HFS_SHADOW != 1
++#error "The explicit D experiment requires an isolated HFSX overlay"
++#endif
++	if (!strcmp(vfs_statfs(mp)->f_fstypename, "hfs")) {
++		printf("NX769J OwnerData HFSX explicit D only, unencrypted\n");
++		return;
++	}
++#endif
+ 	printf("NX769J OwnerData class D fs=%s\n", vfs_statfs(mp)->f_fstypename);
+ }
++
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(NX769J_HFS_EXPLICIT_D) && NX769J_HFS_EXPLICIT_D
++bool nx769j_hfs_d_mount(mount_t mp);
++bool
++nx769j_hfs_d_mount(mount_t mp)
++{
++	uint64_t id = __atomic_load_n(&nx769j_ram_mount_id, __ATOMIC_ACQUIRE);
++	return id && mp && vfs_mount_id(mp) == id &&
++	       !(vfs_flags(mp) & (MNT_CPROTECT | MNT_RDONLY)) &&
++	       !strcmp(vfs_statfs(mp)->f_fstypename, "hfs");
++}
++#endif
+ 
+ static bool
+ nx769j_ram_class_d(vnode_t vp)
+ {
+ 	uint64_t id = __atomic_load_n(&nx769j_ram_mount_id, __ATOMIC_ACQUIRE);
+ 	mount_t mp = vnode_mount(vp);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(NX769J_HFS_EXPLICIT_D) && NX769J_HFS_EXPLICIT_D
++	/* HFSX reports only persisted, explicit class D requests. */
++	if (mp && !strcmp(vfs_statfs(mp)->f_fstypename, "hfs")) {
++		return false;
++	}
++#endif
+ 	return id && mp && vfs_mount_id(mp) == id && !(vfs_flags(mp) & (MNT_CPROTECT | MNT_RDONLY)) &&
+ 	       (vnode_isdir(vp) || vnode_isreg(vp));
+ }

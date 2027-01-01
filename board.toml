@@ -26,22 +26,27 @@ os_profile = "ios-27.0.1-24A446"
 description = "nubia RedMagic 9 Pro / 9 Pro+ / 9S Pro / 9S Pro+ (NX769J)"
 kit = "nx769j"
 
+[arch]
+page_size = 16384
+
+[package]
+unixnu = "../UniXNU"
+
 [package.defconfig]
-"ios-27.0.1-24A446" = "nx769j_ios27_defconfig"
-"ios-16.5-20F66" = "nx769j_defconfig"
+"ios-27.0.1-24A446" = "nx769j_defconfig"
 
 # ARM64e uses one read-only ShengUfs transport. Media builds require local owner policies.
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "Adreno740", "NativeMetal", "AppleKeyStoreState"]
 
 [kernel]
-defconfig = "nx769j_ios27_defconfig"
-config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/ios.config", "device:configs/nx769j_ios27.config"]
+defconfig = "nx769j_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/ios.config"]
 patch_series = [
   "arch:patches/xnu/series",
   "soc:patches/xnu-12377/series",
   "os:patches/xnu/series",
-  "device:patches/xnu-12377/series",
+  "device:patches/xnu/series",
 ]
 archives = [
   "build-corecrypto-14.py",
@@ -58,12 +63,13 @@ archives = [
   "build-nx769j-keystore.py",
   # Authenticated PMIC GLINK owner for the 24A446 Data payload.
   "build-nx769j-battery.py",
+  "device:scripts/prepare-nx769j-adreno.py",
+  "component:Adreno740",
+  "device:scripts/build-nx769j-adreno740-kits.py",
   "build-gop-legacy-display-27.py",
-  "build-nx769j-native-display.py",
-  "build-nx769j-display.py",
   "build-nx769j-sheng-ufs.py",
-  "build-nx769j-verified-root.py",
-  "build-nx769j-gpu.py",
+  "build-verified-root.py",
+
 ]
 
 [kernel.embedded_components]
@@ -94,100 +100,8 @@ sleep-disabled = 1
 vmm-present = 1
 # Size vnodes from the upper span, as checked by the image builder.
 "kern.maxvnodes" = 230400
-# Private, non-executable IPA, modem DTB and MPSS staging after Data startup.
-# A PAS launch still requires an independent platform owner.
-"nx769j-mpss-stage" = 1
-
-# Keep the old static prelink and its board-owned archives together.
-[os_overrides."ios-16.5-20F66".components]
-# Arrays replace the inherited arrays from the ARM64, SoC and OS profiles, so
-# this list is the complete selection. Deliberately omitted:
-#   Adreno740, Sm8650Platform, AdrenoFirmware, AdrenoPM4, ArmSmmu4K - selecting
-#                them asks for the A740 component archives. The Adreno 750
-#                ("qcom,adreno-43051401", gen7_9_1) bring-up compiles the sources
-#                it needs straight from the catalog in scripts/build-nx769j-gpu.py.
-#   AdrenoMetal  - the Metal frontend targets the iPadOS 17 GPU ABI; this board
-#                runs iOS 16.5.
-#   ShengHidInput, ShengNovatekTouch, QcomGeniSpi - the touch driver is for the
-#                Novatek NT36532E. NX769J uses a Goodix 9916R.
-#   Ath12kWifi   - declares os_abi "nw_abi platform interface", which matches
-#                no ABI in the selected ios-16.5-20F66 profile.
-include = [
-  "ArmDTPlatform",
-  "ArmCpu",
-  "SoftwareAES",
-  "XnuPrelink",
-  "DarwinBoot",
-  "ShengUfs",
-  "RamBlock",
-  "VirtioMmioBlock",
-  "VerifiedRoot",
-  "GopFramebuffer",
-  # Board stand-in for the missing SEP-backed AppleKeyStore implementation.
-  "AppleKeyStoreState",
-]
-
-[os_overrides."ios-16.5-20F66".kernel]
-defconfig = "nx769j_defconfig"
-# Archive builders run in order before the kernel link. component:<ID> runs the
-# component's own build entry from the catalog.
-#
-# build-mockfs-fixture.py is deliberately absent. It compiles an offline test
-# fixture, and the kernel only force-loads it when MOCKFS_MODE is 1
-# (build-xnu-4k-baseline.sh reads MOCKFS_MODE from XNU_SOURCE_MOCKFS). This
-# board leaves CONFIG_XNU_SOURCE_MOCKFS unset, so the archive is never a link
-# input and building it only adds a stage that can fail. Add it back, and turn
-# CONFIG_XNU_SOURCE_MOCKFS on, together.
-#
-# build-virtio-mmio-bindings.py is replaced by build-storage-bindings.py. The
-# former binds the block driver through build/storage-abi/interface-audit.json,
-# which audit-storage-interface.py derives from the iPadOS 17.7.11 kernelcache
-# and cross-checks against a live gdb observation of the IOBlockStorageDevice
-# metaclass -- neither of which an iOS 16.5 port has. The latter binds the same
-# 190 slots from scripts/prelink-storage-bindings.json, measured statically out
-# of the kernelcache by scripts/scan-prelink-storage.py, so it needs no device.
-archives = [
-  "build-corecrypto-14.py",
-  "build-corecrypto-14.py --namespace",
-  "component:ArmDTPlatform",
-  "component:ArmCpu",
-  "build-nx769j-resident-cpu.py",
-  "build-nx769j-software-aes.py",
-  "build-software-aes-bindings.py",
-  "build-libpthread-kernel.py",
-  "build-nx769j-sheng-ufs.py",
-  "build-nx769j-ram-block.py",
-  "build-verified-root.py",
-  "component:VirtioMmioBlock",
-  "build-arm-driver.py VirtioMmioBlock --verified-root --verified-root-bundle",
-  "component:AppleKeyStoreState",
-  "build-nx769j-keystore.py",
-  "build-nx769j-display.py",
-  "build-nx769j-input.py",
-  "build-nx769j-probes.py",
-  # Side keys: TLMM volume keys and the PMIC PON side button. Runtime-gated by
-  # nx769j-keys=<mode>, so the archive links without changing the default boot.
-  "build-nx769j-keys.py",
-  # Battery: an IOPMPowerSource published for powerd. Runtime-gated by
-  # nx769j-batt=2 or the "NX769J BATT pub" console request, so linking it changes
-  # no default boot.
-  "build-nx769j-battery.py",
-  "build-nx769j-cdc.py",
-  # Adreno 750 bring-up. The archive is gated at runtime by nx769j-gpu=<mode>
-  # and requires the pinned Linux and stock firmware inputs in .cache.
-  "build-nx769j-gpu.py",
-  "build-storage-bindings.py",
-]
-config_fragments = ["arch:configs/common.config", "soc:configs/sm8650.config", "os:configs/ios.config"]
-# XNU 8796 uses only the board rebases.
-patch_series = ["device:patches/xnu/series"]
-
-# The board builder adapts the older lock revision on a copy. It delegates to
-# the catalog recipe when the selected source handles the nonce selector itself.
-[os_overrides."ios-16.5-20F66".kernel.embedded_components]
-SoftwareAES = "build-nx769j-software-aes.py"
-ShengUfs = "build-nx769j-sheng-ufs.py"
-RamBlock = "build-nx769j-ram-block.py"
+# No modem handoff in the volatile NativeMetal profile.
+"nx769j-mpss-stage" = 0
 
 [userdata]
 # The image builder uses this table for capacity. These are the dedicated
@@ -232,7 +146,7 @@ fd = "Build/nx769jPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 # The vendor inputs are checked first, then the early console is embedded into
 # the staged DarwinBoot component. The component carries no board code, so the
 # console that publishes the handoff arguments exists only after this step;
-# scripts/build-power-on-image.py refuses an image whose DarwinBoot lacks it.
+# the final image must preserve this early console.
 preflight = ["scripts/check-nx769j-firmware.py", "scripts/stage-nx769j-darwinboot.py"]
 # Mu-Silicium submodules this board needs. Mu_Basecore is not listed: it is the
 # separate {edk2} checkout that ./unixnu fetch resolves, and firmware.py points
@@ -272,7 +186,7 @@ DEVICE_MODEL = "nx769j"
 # SiliciumPkg/Library/SecureBootHandlerLib as an empty token and fails the
 # preprocessor. Same set, same values as the sibling RedMagic port.
 ENABLE_SECUREBOOT = "1"
-# The volume scripts/build-power-on-image.py packs: it must carry
+# The power-on firmware volume must carry
 # Nx769jPowerOnFatDxe instead of the recovery one, hand the kernel to DarwinBoot,
 # and expose the CDC console. The recovery menu image is a separate build.
 NX769J_POWER_ON_MENU = "1"
@@ -282,28 +196,21 @@ MEMORY_PROTECTION = "TRUE"
 SHIP_MODE = "FALSE"
 BUILDID_STRING = "nx769j-research"
 
-# The NX769J board configuration records BOARD_BOOTIMG_HEADER_VERSION := 4, but
-# that is the Android build system's setting for building a stock boot.img, not
-# what unixnu can pack and verify. scripts/unixnu/bootimg.py verify() unpacks
-# ten u32 words from offset 8 and compares header_version and pagesize at the
-# v0/v1/v2 offsets; a v4 header has those fields elsewhere, so the round-trip
-# check fails with "boot image header does not match the requested parameters".
-# The tool's own DEFAULTS use header_version 0.
-#
-# The sibling RedMagic port UniXNU-nx729j hit exactly this and fixed it the same
-# way, then fastboot-booted the image on hardware. If the NX769J ABL turns out
-# to reject a v0 image, the answer is to extend verify() for v4 rather than to
-# set the value here.
-[bootimg.image]
-base = 0x0
-pagesize = 4096
-header_version = 0
+# The official intermediate still needs the verified InPlace return path.
+# The NX769J finalizer reserves room for the Android return Image and AVB.
+[bootimg]
+max_image_bytes = 100663296
 
-# The stock bootloader keeps the contiguous-splash region and expects it in the
-# boot image's device tree. Measured on the device from
-# /proc/device-tree/reserved-memory/splash_region; see device-inputs.md. The
-# node name and the cont_splash_region label follow the same convention as
-# UniXNU-sheng, and the region size 0x2b00000 matches sheng and shennong.
+[bootimg.image]
+pagesize = 4096
+header_version = 4
+embed_ramdisk_in_kernel = true
+ramdisk_compression = "uefi-chunks"
+ramdisk_max_bytes = 58720256
+kernel_compression = "none"
+append_dtb = false
+
+# The live ABL tree reserves this display range. The map verifier consumes it.
 [[bootimg.dtb_node]]
 path = "/reserved-memory/splash_region"
 props = [
@@ -313,7 +220,7 @@ props = [
 
 [payload]
 volume = "NX769JESP"
-# ABL decompresses this volume into RAM. The complete v4 boot image,
+# UniXNURamDiskDxe decodes the payload. The complete v4 boot image,
 # including the Android kernel and footer, still has a 96 MiB limit.
 size_mib = 128
 loader = "firmware"
@@ -328,35 +235,41 @@ kernel_args = [
   "-v", "serial=3", "kt_fixed_zones=120", "use_contiguous_hint=0",
   # Use the measured high span. Keep the CPU1 observer and all EFI allocations out of low RAM adoption.
   "window-auto=0", "outside-bs=0", "outside-splash-tail=0", "payload-disk-outside=0",
-  # Reserve 2 GiB for the compressor on this 4 KiB kernel. Leave VA for the KMEM ranges.
-  "vm_compression_limit=524288",
+  # Reserve 2 GiB for the compressor on this 16 KiB kernel. Leave VA for the KMEM ranges.
+  "vm_compression_limit=131072",
   "cpumask=0xfd", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "nx769j-cdc=1",
-  "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "nx769j-panic-edl=1", "nx769j-edl-request=1", "data-persist=0", "sheng-data-persist=0",
+  "nx769j-kick=1", "nx769j-fb=1", "offline-legacy-cpu-present=1",
+  "nx769j-cdc-wd=1", "nx769j-cdc-early=1", "nx769j-panic-edl=1", "memory-outside=0", "data-persist=0", "sheng-data-persist=0",
   "nx769j-ufs-ro=1", "nx769j-root=1", "native-ufs-root=1", "nx769j-keys=1", "nx769j-hid=1", "nx769j-touch=1",
-  "nx769j-fb=1", "nx769j-epss=1", "nx769j-adsp-stage=1", "nx769j-power-ro=1",
-  # Publish the authenticated PMIC GLINK battery sample and create the AP
-  # endpoint that carries it. The legacy 0060:a0 voltage window is diagnostic-only.
-  "nx769j-smp2p=1", "nx769j-aop-link=1", "nx769j-batt=2",
+  # The legacy client probe uses a five-argument ABI incompatible with IOUserClient2022.
+  "nx769j-epss=1",
   # The 16 GiB desktop keeps both authenticated hash tables in wired memory.
-  "native-vroot-cache=0", "nx769j-kick=1", "nx769j-wallpaper=1", "nx-data=1", "nx-sa=1",
-  "nx769j-gpu=11", "sheng-gpu-addon=1", "nx769j-gpu-heartbeat=0",
+  "native-vroot-cache=0", "nx-data=0", "nx-sa=1", "nx-clock=0",
+  # Fuxi-aligned 120 Hz native UBWC scanout with dynamic A750 DCVS and EPSS scaling.
+  "gpu-power=9", "gpu-metal=1", "gpu-dcvs=1", "gpu-addon=1",
   "validation_disables=0x10040", "owner-staged-apps=1", "owner-dataprotect=1", "offline-key-events=1", "sheng-aks=1", "offline-mobile-graphics-load=1",
   "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1",
-  "offline-legacy-cpu-present=1", "dpu-scanout=0", "vsync=120",
+  "dpu-scanout=2", "nx769j-shot=1", "vsync=120",
+  "ca-triple-buffer=1", "fb-gpu=1", "fb-bgra=1", "fb-half=2", "backlight=1", "armcpu-diagnostics=1",
 ]
 
 [payload.runtime]
-# The board-owned addon carries the signed SpaceAttribution cache.
-# Keep the generic runtime off for this archive build.
-enabled = false
-# SpaceAttribution is stock-gated by filesystems:e-apfs. Remove only that job
-# gate in the merged launchd cache; do not publish the APFS Enhanced APFS flag.
-launchd_job_device_tree = ["com.apple.spaceattributiond"]
+# No AppleAuthStore component in this profile.
+apple_auth_compat = false
+target = "ios27"
+build = "24A446"
+gpu_backend = "native"
+data_gib = 16
+skip_setup = true
+tool = "scripts/build-nx769j-runtime.py"
+enabled = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [payload.adt]
 chip_id = "0x8140"
 owned_memory_size = "0x380000000"
 owned_memory_excluded_ranges = 64
+# Retain loader metadata. XNU must not adopt the lower bank.
 owned_memory_outside_ranges = 64
 cpu_regs = "0"
 psci_method = "smc"
@@ -364,20 +277,6 @@ packed_data_ramdisk = true
 data_no_sep = true
 ipad_identity = false
 unique_chip_id = "required"
-
-[os_overrides."ios-16.5-20F66".payload]
-size_mib = 208
-tools = true
-timeout = 3
-title = "UniXNU"
-panic_screen = true
-kernel_args = ["-v", "serial=3"]
-
-[os_overrides."ios-16.5-20F66".payload.adt]
-chip_id = "207"
-owned_memory_size = "0xC0000000"
-root_match_volume_uuid = "97A3EB1A-5218-4936-BC85-9574EC2C8CC9"
-packed_data_ramdisk = true
 
 [device_tree]
 source = "device:dts/nx769j.dts"

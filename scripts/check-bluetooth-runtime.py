@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run NX769J Bluetooth FIFO tests and optionally compile isolated iOS 27 driver objects."""
+from nx769j_soc import soc_root
 import argparse
 import hashlib
 import json
@@ -12,7 +13,7 @@ import tempfile
 BOARD = Path(__file__).resolve().parents[1]
 PACKAGE = BOARD / 'package'
 QBT = BOARD / 'drivers/QcaBluetooth'
-KIT = BOARD / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'
+KIT = soc_root(BOARD) / 'kits/Sm8650Platform'
 
 
 def compile_driver(tree, out):

@@ -1,0 +1,53 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7102,6 +7102,50 @@
+ 	/* Note where the args ends and env begins. */
+ 	imgp->ip_endargv = imgp->ip_strendp;
+ 	imgp->ip_envc = 0;
++
++	/* Set SDR preferences before QuartzCore first reads the environment.
++	 * The firmware GOP also needs a linear, composited surface when the
++	 * single-plane BGRA copy path is selected. Keep format validation.
++	 */
++	if (imgp->ip_strings != NULL &&
++	    strcmp(imgp->ip_strings, EXECUTABLE_KEY "/usr/libexec/backboardd") == 0) {
++		uint32_t mode = 0, bgra = 0;
++
++		if (PE_parse_boot_argn("dpu-scanout", &mode, sizeof(mode)) &&
++		    (mode == 2 || (mode == 0 &&
++		    PE_parse_boot_argn("fb-bgra", &bgra, sizeof(bgra)) && bgra == 1))) {
++			/* DPSK leaves asynchronous compositing to QuartzCore. Keep
++			 * the 23G90 compatibility option for explicit comparisons. */
++			uint32_t sync = 0;
++			(void)PE_parse_boot_argn("nx-ca-sync", &sync, sizeof(sync));
++			static const char *const options[] = {
++				"CA_DISABLE_ASYNCHRONOUS=1",
++				"CA_DISABLE_FRAMEBUFFER_COMPRESSION=1",
++				"CA_DISPLAY_EDR_HEADROOM=1",
++				"CA_FRAMEBUFFER_EDR_HEADROOM=1",
++				"CA_FP16_MIN_HEADROOM=1e30",
++				"CA_ALLOW_EDR_MIRRORING=0",
++				"CA_USE_IOMFB_EDRFACTOR=0",
++				"CA_FORCE_FP16_FRAMEBUFFER=0",
++			};
++
++			const size_t first = (sync == 1) ? 0 : 1;
++			for (size_t i = first; i < sizeof(options) / sizeof(options[0]); i++) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(options[i]), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++			}
++			printf("NX769J backboardd sync=%u SDR environment requested for dpu-scanout=%u\n",
++			    (unsigned)(sync == 1), mode);
++		}
++	}
+
+ 	/* Now, get the environment */
+ 	while (envv != 0LL) {

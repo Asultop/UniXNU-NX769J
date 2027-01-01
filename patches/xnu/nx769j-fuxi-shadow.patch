@@ -1,0 +1,178 @@
+Bind the D94AP whole RamBlock shadow to HFSX without changing the verified APFS root.
+
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -103,13 +103,15 @@
+ extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+ #endif /* MOCKFS */
+ 
+-#if defined(NX769J_RESIDENT_IO)
++#if defined(NX769J_RESIDENT_IO) || defined(NX769J_FUXI_SHADOW)
+ extern const struct vfsops hfs_vfsops;
+ extern const struct vnodeopv_desc hfs_vnodeop_opv_desc;
+ extern const struct vnodeopv_desc hfs_specop_opv_desc;
+ #if FIFO && SOCKETS
+ extern const struct vnodeopv_desc hfs_fifoop_opv_desc;
+ #endif
++#endif
++#if defined(NX769J_RESIDENT_IO)
+ extern struct vfsops ramfs_vfsops;
+ extern const struct vnodeopv_desc ramfs_vnodeop_opv_desc;
+ extern struct vfsops apfs_vfsops;
+@@ -211,7 +213,7 @@
+ 	},
+ #endif /* BINDFS */
+ 
+-#if defined(NX769J_RESIDENT_IO)
++#if defined(NX769J_RESIDENT_IO) || defined(NX769J_FUXI_SHADOW)
+ 	{
+ 		.vfc_vfsops = &hfs_vfsops,
+ 		.vfc_name = "hfs",
+@@ -221,6 +223,8 @@
+ 		    VFC_VFSREADDIR_EXTENDED | VFC_VFSVNOP_PAGEINV2 | VFC_VFSVNOP_PAGEOUTV2 |
+ 		    VFC_VFSVNOP_SECLUDE_RENAME,
+ 	},
++#endif
++#if defined(NX769J_RESIDENT_IO)
+ 	{
+ 		.vfc_vfsops = &ramfs_vfsops,
+ 		.vfc_name = "ramfs",
+@@ -350,6 +354,8 @@
+ #if defined(NX769J_RESIDENT_IO)
+ 	&apfs_vnodeop_opv_desc,
+ 	&ramfs_vnodeop_opv_desc,
++#endif
++#if defined(NX769J_RESIDENT_IO) || defined(NX769J_FUXI_SHADOW)
+ 	&hfs_vnodeop_opv_desc,
+ 	&hfs_specop_opv_desc,
+ #if FIFO && SOCKETS
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -169,11 +169,15 @@
+ 
+ #define offsetof_func(func) ((uintptr_t)offsetof(decmpfs_registration, func))
+ 
++#ifdef NX769J_FUXI_SHADOW
++static bool nx_bv4_target(vnode_t, uint32_t);
++static decmpfs_registration nx_bv4_ops;
++#endif
++
+ static void *
+-_func_from_offset(uint32_t type, uintptr_t offset, uint32_t discriminator)
++_func_from_offset(const decmpfs_registration *reg, uintptr_t offset, uint32_t discriminator)
+ {
+ 	/* get the function at the given offset in the registration for the given type */
+-	const decmpfs_registration *reg = decompressors[type];
+ 
+ 	switch (reg->decmpfs_registration) {
+ 	case DECMPFS_REGISTRATION_VERSION_V1:
+@@ -214,9 +218,14 @@
+ 		return NULL;
+ 	}
+ 
++#ifdef NX769J_FUXI_SHADOW
++    if (nx_bv4_target(vp, type)) {
++        return _func_from_offset(&nx_bv4_ops, offset, discriminator);
++    }
++#endif
+ 	if (decompressors[type] != NULL) {
+ 		// the compressor has already registered but the function might be null
+-		return _func_from_offset(type, offset, discriminator);
++		return _func_from_offset(decompressors[type], offset, discriminator);
+ 	}
+ 
+ 	// does IOKit know about a kext that is supposed to provide this type?
+@@ -250,7 +259,7 @@
+ 			return NULL;
+ 		}
+ 		// it's now registered, so let's return the function
+-		return _func_from_offset(type, offset, discriminator);
++		return _func_from_offset(decompressors[type], offset, discriminator);
+ 	}
+ 
+ 	// the compressor hasn't registered, so it never will unless someone manually kextloads it
+@@ -1149,10 +1149,19 @@
+ 	return ret;
+ }
+ 
++#ifdef NX769J_FUXI_SHADOW
++#define NX769J_HFS_BV4 1
++#define NX769J_HFS_SHADOW 1
++#define NX769J_HFS_16G 1
++#endif
+ #if defined(NX769J_HFS_BV4) && NX769J_HFS_BV4 == 1
+ #include <vm/lz4.h>
+ #include <sys/proc.h>
++#ifdef NX769J_FUXI_SHADOW
++#include "../../../../kits/nx769j/storage/Nx769jHfsCompression.inc"
++#else
+ #include "Nx769jHfsCompression.inc"
++#endif
+ #endif
+ 
+ static int
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10702,7 +10702,11 @@
+ #undef NX_SA_VIEW
+ #undef NX_SA_DIR
+ 
+-#if defined(NX769J_RESIDENT_IO)
++#ifdef NX769J_FUXI_SHADOW
++extern dev_t nx769j_resident_device(unsigned);
++extern int nx769j_hfs_bv4_start(mount_t);
++extern int32_t nx769j_hfs_shadow_budget(void);
++#elif defined(NX769J_RESIDENT_IO)
+ extern dev_t nx769j_resident_device(unsigned);
+ static const char nx769j_var_device[] = "/dev/nxvar";
+ 
+@@ -10751,6 +10755,8 @@
+ #include "Nx769jHfsShadowGrow.inc"
+ #endif
+ 
++#endif
++#if defined(NX769J_RESIDENT_IO) || defined(NX769J_FUXI_SHADOW)
+ static int
+ nx769j_hfs_validate(mount_t mp)
+ {
+@@ -10909,10 +10915,25 @@
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+ 	    .flags = 0, .data = scratch + 0x200};
+ 	int32_t result = 0;
++#ifdef NX769J_FUXI_SHADOW
++    if (!desktop || device == NODEV || device != nx769j_resident_device(2) ||
++        nx769j_hfs_shadow_budget() <= 0) { error = EAUTH; goto done; }
++    hfs = 1;
++    request.flags = MNT_NOATIME;
++    memset(payload, 0, sizeof(payload));
++    memcpy(payload, &spec, sizeof(spec));
++    uint16_t mask = 0755;
++    memcpy(payload + 16, &mask, sizeof(mask));
++    if ((error = copyout("hfs", request.type, 4)) ||
++        (error = copyout("/private/var", request.path, 13)) ||
++        (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
++        (error = copyout(payload, request.data, 48))) goto done;
++#else
+ 	if ((error = copyout("apfs", request.type, 5)) ||
+ 	    (error = copyout("/private/var", request.path, 13)) ||
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
+ 	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
++#endif
+ #endif
+ #if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
+ 	if (!desktop || !nx769j_desktop_arg("owner-staged-apps", 1) ||
+@@ -10975,8 +10996,14 @@
+ 	if (device_node) vnode_put(device_node);
+ 	native_owner_data_device = actual;
+ 	native_owner_data_readonly = (vfs_flags(data_mount) & MNT_RDONLY) != 0;
++#ifdef NX769J_FUXI_SHADOW
++    error = nx769j_hfs_validate(data_mount);
++    if (!error) error = nx769j_hfs_bv4_start(data_mount);
++    printf("NX769J HFSX shadow mount=%d budget=%d\n", error, nx769j_hfs_shadow_budget());
++#else
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
++#endif
+ #endif
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error && desktop) {

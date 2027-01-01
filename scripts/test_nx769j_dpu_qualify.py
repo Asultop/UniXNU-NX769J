@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile the NX769J DPU gate fixture and check its boot-path wiring."""
+from nx769j_soc import soc_root
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ class DpuQualifyTests(unittest.TestCase):
             program = Path(tmp) / 'DpuQualify.exe'
             subprocess.run([
                 CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                '-I', str(ROOT / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'),
+                '-I', str(soc_root(ROOT) / 'kits/Sm8650Platform'),
                 str(ROOT / 'package/tests/DpuQualify.cpp'), '-o', str(program),
             ], check=True, timeout=120)
             result = subprocess.run([str(program)], check=True, capture_output=True,
@@ -37,7 +38,13 @@ class DpuQualifyTests(unittest.TestCase):
         self.assertIn('PE_parse_boot_argn("nx769j-dpu"', probe)
         gate = display.index('if (directMode == 2 && nx769j_dpu_qualify_probe())')
         self.assertLess(gate, display.index('if (nx769j_dpu_pipe_mask() == 3)'))
-        self.assertIn('else if (nx769j_panel_refresh_start())', display)
+        paired = display.index('if(!nx769j_paired_refresh_start())return false;')
+        start = display.index('nx769j_display_dpu_start();')
+        backend = display.index('nx769j_dpu10_backend_probe();')
+        self.assertLess(paired, start)
+        self.assertIn('native_legacy_refresh_hz()==120', display[paired:start])
+        self.assertIn('nx769j_display_dpu_state', display[start:backend])
+        self.assertNotIn('else if (nx769j_panel_refresh_start())', display)
         self.assertLess(display.index('if (ok && !checked)'), gate)
         self.assertLess(gate, display.index('    nx769j_display_dpu_start();'))
         self.assertIn("DpuQualifyProbe.o", builder)
@@ -73,7 +80,7 @@ struct IODeviceMemory {
             subprocess.run([
                 CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-c',
                 '-I', str(root), '-I', str(ROOT / 'package/display/dpu'),
-                '-I', str(ROOT / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'),
+                '-I', str(soc_root(ROOT) / 'kits/Sm8650Platform'),
                 str(ROOT / 'package/display/dpu/DpuQualifyProbe.cpp'),
                 '-o', str(root / 'DpuQualifyProbe.o'),
             ], check=True, timeout=120)

@@ -15,6 +15,7 @@ extern "C" {
 extern volatile uint32_t nx769j_display_dpu_state;
 uint32_t nx769j_display_dpu_map(unsigned, const uint64_t *, unsigned);
 bool nx769j_display_dpu_live(unsigned);
+const uint64_t *nx769j_display_dpu_checked_leaves(uint32_t,unsigned);
 void nx769j_display_dpu_start();
 }
 
@@ -379,15 +380,26 @@ int main(int argc, char **argv)
         assert(walk(kWindow + kSlotBytes + 8192) == 0x200000f43ull);
         assert(!nx769j_display_dpu_map(1, pages + 1, 1));
         assert(walk(kWindow + kSlotBytes) == 0x10002f43u);
-        if (test("context-lost")) word(cb + 0x24) = 1;
+        const uint32_t slotOne=kWindow+kSlotBytes;
+        const auto *leaves=nx769j_display_dpu_checked_leaves(slotOne,3);
+        assert(leaves && leaves[0]==walk(slotOne) && leaves[2]==walk(slotOne+8192));
+        assert(!nx769j_display_dpu_checked_leaves(slotOne,2));
+        assert(!nx769j_display_dpu_checked_leaves(slotOne+4096,3));
+        assert(!nx769j_display_dpu_checked_leaves(kWindow-1,3));
+        assert(!nx769j_display_dpu_checked_leaves(kWindow+kSlots*kSlotBytes,3));
+        if (test("context-lost")) {
+            word(cb + 0x24) = 1;
+            assert(!nx769j_display_dpu_checked_leaves(slotOne,3));
+        }
         if (test("map-timeout") || test("unmap-timeout")) word(cb + 0x7f4) = 1;
         if (installed()) {
             assert(nx769j_display_dpu_map(1, nullptr, 0) == kWindow + kSlotBytes);
             assert(!walk(kWindow + kSlotBytes));
+            assert(!nx769j_display_dpu_checked_leaves(slotOne,3));
             assert(nx769j_display_dpu_map(1, pages + 1, 1) == kWindow + kSlotBytes);
             assert(walk(kWindow + kSlotBytes) == 0x10003f43u);
             assert(!walk(kWindow + kSlotBytes + 4096));
-            assert(lockCalls == 5);
+            assert(lockCalls == 5 + 3); // Five map operations and three aligned leaf checks.
             assert(!nx769j_display_dpu_live(1));
             assert(!nx769j_display_dpu_live(4));
             assert(nx769j_display_dpu_map(4,pages,3)==kWindow+4*kSlotBytes);

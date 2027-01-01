@@ -3,6 +3,7 @@
 // The CDC core shares d0 with CPU0. Its entire window stays read-only.
 #include "ObserverPolicy.h"
 #include "Bcl.h"
+#include "z60u/ZornEpssCap443.h"
 #ifndef NX769J_OPP_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <mach/vm_prot.h>
@@ -18,7 +19,7 @@ extern "C" void processor_cpu_load_info(struct processor *, unsigned int [4]);
 extern "C" nx769j_bcl::Current nx769j_bcl_current(uint8_t *out);
 extern "C" bool nx769j_bcl_read(unsigned sid, unsigned offset, uint8_t *out);
 extern "C" uint32_t nx769j_gop_copy_number(void);
-extern "C" uint32_t nx769j_compositor_submits(void);
+extern "C" uint32_t native_adreno_submit_count(void);
 extern "C" unsigned nx769j_opp_cx_ready(void);
 extern "C" unsigned nx769j_adsp_power_ready(void);
 extern "C" void nx769j_opp_touch(uint64_t now);
@@ -91,6 +92,9 @@ void monitorSupply(bool report) {
     }
 }
 Table tables[kDomains];
+static_assert(kDomains == ZornEpssCap443::DomainCount, "SM8650 EPSS domains");
+bool z60LowerOnly;
+bool z60Admitted;
 
 Table scan(Regs regs) {
     return Table::scan([regs](unsigned i) { return readReg(regs, ep::lutOffset(i)); });
@@ -201,7 +205,10 @@ void stop(unsigned id, const char *why) {
     printf("NX769J DVFS stop d=%u reason=%s\n", id, why);
 }
 
-void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
+struct FrameRows {
+    bool valid;
+};
+void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp, FrameRows rows) {
     auto &p = policies[id];
     if (p.failed) return;
     auto &lut = tables[id];
@@ -210,17 +217,42 @@ void govern(unsigned id, int busy, bool touch, bool frames, bool updateTemp) {
     // Do not guess how another firmware assigns per-core requests.
     uint32_t enable = readReg(regs, 0), ctrl = readReg(regs, ep::ControlOffset);
     uint32_t req = readReg(regs, ep::requestOffset());
-    if (!lut.matches(id)) return stop(id, "inventory");
+    if (!rows.valid) return stop(id, "inventory");
     if (enable == UINT32_MAX || !(enable & 1) || (ctrl & 1) || req >= kRows ||
         readReg(regs, ep::StateOffset) == UINT32_MAX) return stop(id, "layout");
     if (!p.started && !p.start(lut, req)) return stop(id, "request");
     if (req != p.last) return stop(id, "external-request");
+#ifdef NX769J_PRELINK_EPSS_CAP_KHZ
+    // DPSK Frame boot ceiling. Keep domain 0 read-only and never round up.
+    const unsigned cap = z60LowerOnly ? ZornEpssCap443::Domains[id].capL * ep::XoKHz :
+                                        NX769J_PRELINK_EPSS_CAP_KHZ;
+    const unsigned base = lut.atMost(cap);
+    if (lut.khz[base] > cap || !lut.containsRequest(req) ||
+        readReg(regs, ep::lutOffset(req)) != lut.words[req])
+        return stop(id, "inventory");
+    if (updateTemp) p.thermal.update(base + 1, temperature[id]);
+#else
     if (updateTemp) p.temperature(lut, temperature[id]);
+#endif
     // A supply cap is immediate, not subject to load hysteresis. Never
     // overwrite the TSENS controller's state when applying a second limit.
     const unsigned power = lut.atMost(supply.cap(lut.highest));
     p.ceiling = power < p.thermal.row ? power : p.thermal.row;
-    unsigned target = p.choose(lut, busy, touch, frames);
+#ifdef NX769J_PRELINK_EPSS_CAP_KHZ
+    if (p.ceiling > base) p.ceiling = base;
+#endif
+    // NX721JEPSS14 only trims inherited requests above the cap. Never
+    // reissue a turbo request or raise a low vote in response to touch.
+    unsigned target;
+    if (z60LowerOnly) {
+        target = p.current < p.ceiling ? p.current : p.ceiling;
+    } else if (touch) {
+        target = p.ceiling;
+        p.low = 0;
+        ++p.hints;
+    } else {
+        target = p.choose(lut, busy, false, frames);
+    }
     if (thermalStop.active && target > p.current) target = p.current;
     unsigned raw = lut.index[target];
     if (req == raw) return;
@@ -316,6 +348,11 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
             valid &= t != ts::Missing;
             if (t > peak) peak = t;
         }
+        if (z60LowerOnly) {
+            const int extra = ts::hottestGroup(ts::Cpuss, [](unsigned off) { return readReg(tm, off); }, retries);
+            valid &= extra != ts::Missing;
+            if (extra > peak) peak = extra;
+        }
         const bool stop = thermalStop.update(peak, valid, late, elapsedNs);
         const bool wasCool=__atomic_load_n(&gpuRenderSample,__ATOMIC_RELAXED)!=0;
         bool cool=valid && !stop && !late && !thermalStop.active &&
@@ -327,6 +364,13 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
             (unsigned(!valid) << 2) | (unsigned(late) << 3));
         if (stop || supply.tripped()) nx769j_kernel_heartbeat(1);
         else if (valid && !late) nx769j_kernel_heartbeat(0);
+        if (z60LowerOnly && !z60Admitted && cool) {
+            // Compare all four actual tables, including the two additional
+            // X4 turbo entries on NX769J. Domain 0 stays read-only for CDC.
+            for (unsigned d = 0; d < kDomains; ++d) if (!tables[d].matches(d)) return;
+            z60Admitted = true;
+            printf("NX769J Z60U EPSS lower-only d0=ro cpu=19 gpu=8 peak=%d\n", peak);
+        }
         // An incomplete sample can hide a hot spot anywhere on the die.
         if (!valid || stop || late) {
             for (auto &v : temperature) v = ts::Missing;
@@ -335,13 +379,14 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
             for (auto &v : temperature) if (v < peak) v = peak;
         }
     }
+    if (z60LowerOnly && !z60Admitted) return;
     const auto copy = nx769j_gop_copy_number();
     frameHistory = late ? 0 : ((frameHistory << 1) | unsigned(copy != lastCopy)) & 15;
     lastCopy = copy;
     if (frameHistory & (frameHistory - 1)) lastFrame = now;
-    // Follow caihong's 300 ms GPU window. Backboardd can submit before
+    // Use all Adreno submissions for the 300 ms window. A client can submit before
     // GOP finishes its first copy. Keep the existing per-domain limits.
-    const unsigned submits = nx769j_compositor_submits();
+    const unsigned submits = native_adreno_submit_count();
     if (late) lastSubmitAt = 0;
     else if (submits != lastSubmits) lastSubmitAt = now;
     lastSubmits = submits;
@@ -355,7 +400,10 @@ extern "C" void nx769j_opp_tick(unsigned ready) {
         int &peak = busy[kLogicalDomain[i]];
         if (b > peak) peak = b;
     }
-    for (unsigned i = 1; i < kDomains; ++i) govern(i, busy[i], touch, frames, sample);
+    for (unsigned i = 1; i < kDomains; ++i) {
+        FrameRows rows{!policies[i].failed && tables[i].matches(i)};
+        govern(i, busy[i], touch, frames, sample, rows);
+    }
     unsigned domains = 0, sensors = 0;
     const bool clear = !late && powerReady(domains, sensors);
     __atomic_store_n(&adspClearance, clear ? lastThermal : 0, __ATOMIC_RELEASE);
@@ -383,6 +431,11 @@ extern "C" void nx769j_opp_report(unsigned ready, unsigned active) {
         supply.enabled = control && PE_parse_boot_argn("nx769j-bcl", &opt, sizeof(opt)) && opt == 1;
         enabled = enabled || control;
         if (!enabled) return;
+#ifdef NX769J_PRELINK_EPSS_CAP_KHZ
+        z60LowerOnly = control && PE_parse_boot_argn("nx-z60", &opt, sizeof(opt)) && opt == 1;
+        if (!z60LowerOnly) printf("NX769J Frame EPSS cap_khz=%u\n", unsigned(NX769J_PRELINK_EPSS_CAP_KHZ));
+        full = false;
+#endif
         printf("NX769J OPP governor=%u ceiling=%s touch_ms=1000 wake_ms=16\n",
                unsigned(control), full ? "full" : "conservative");
         tm = reinterpret_cast<Regs>(ml_io_map_with_prot(ts::Base, ts::Banks * ts::Stride, VM_PROT_READ));

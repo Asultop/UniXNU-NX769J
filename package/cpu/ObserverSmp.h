@@ -3,6 +3,8 @@
 #pragma once
 #include <stdint.h>
 
+/* Indexed by physical Aff1, including the reserved observer slot. */
+__attribute__((aligned(64), used)) volatile uint32_t nx769j_secondary_progress[8][16] = {{1}};
 extern void nx769j_adsp_survey(void);
 extern unsigned nx769j_gpu_preflight(void);
 extern void nx769j_gpu_release_private(void);
@@ -135,9 +137,9 @@ static inline void nx_observer_smp_sample(unsigned lost, unsigned report, unsign
         if (!reported || last_state != ready || ready != 0x7f) {
             printf("NX769J SMP cpu=0 boot=0x%x observer=0x100\n", armcpu_boot_mpidr);
             for (unsigned i = 1; i < 7; ++i)
-                printf("NX769J SMP cpu=%u target=0x%x seen=0x%x step=%u psci=%d fail=%u\n", i,
+                printf("NX769J SMP cpu=%u target=0x%x seen=0x%x step=%u psci=%d fail=%u reset=%u\n", i,
                        armcpu_smp_mpidr[i], armcpu_smp_seen_mpidr[i], armcpu_smp_step[i],
-                       armcpu_smp_psci_rc[i], armcpu_smp_fail[i]);
+                       armcpu_smp_psci_rc[i], armcpu_smp_fail[i], nx769j_secondary_progress[i + 1][0]);
             last_state = ready;
             reported = 1;
         }

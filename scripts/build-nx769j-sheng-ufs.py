@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build ShengUfs for the NX769J 24A446 verified source runtime."""
+import shutil
 import argparse
 import hashlib
 import json
@@ -354,6 +355,21 @@ def rewrite_spin_budget(commands):
     return commands.replace(budget, 'static uint32_t gSpinUs = 40;')
 
 
+def reserve_display_bank(text):
+    # NX769J owns the paired display bank in Nx769jDpuSmmu.cpp. The
+    # catalog's optional scanout setup runs first during media discovery
+    # and would install a second set of translations for the same SIDs.
+    parse = '  PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));'
+    initial = '  uint32_t dpu = 0, scanout = 0;'
+    if (text.count(parse) != 1 or text.count(initial) != 1 or
+            text.count('dpuEnable (') != 2 or text.count('if (scanout && found !=') != 1):
+        raise ValueError('Review ShengUfs display ownership')
+    # Leave the dpu=2 read-only survey available. A const zero also rules
+    # out future assignments to the scanout control in this staged unit.
+    text = text.replace(initial, '  uint32_t dpu = 0;\n  constexpr uint32_t scanout = 0;')
+    return text.replace(parse, '  // Display translation belongs to the NX769J display driver.')
+
+
 def stage_source(source, work):
     inputs = {name: (source / name).read_text(encoding='utf-8') for name in SHENGUFS_INPUTS}
     for name, digest in SHENGUFS_INPUTS.items():
@@ -364,6 +380,7 @@ def stage_source(source, work):
     inputs['RootLayout.h'] = rewrite_scratch_layout(rewrite_layout(inputs['RootLayout.h']))
     inputs['RootCommands.h'] = rewrite_spin_budget(inputs['RootCommands.h'])
     inputs['NativeUfs.cpp'] = rewrite_completion_wait(rewrite_scratch_native(inputs['NativeUfs.cpp']))
+    inputs['NativeUfs.cpp'] = reserve_display_bank(inputs['NativeUfs.cpp'])
     for name in STAGED:
         (work / name).write_text(inputs[name], encoding='utf-8')
     return work / 'NativeUfs.cpp'
@@ -373,12 +390,13 @@ def stage_source(source, work):
 # them even when the runtime persistence flags are off. Stage just the sparse
 # path, leaving the catalog checkout and the 20F66 adapter unchanged.
 RAM_INPUTS = {
+    'SeedDisk.h': 'd8a654529b5d56703bcf491c3834b407590995eebcb7a26004448990c200e4a0',
     'NativeRamBlock.cpp': 'ff0d0beb7d01d66326e68b4f32603de5982b4f1f74d2ae3d00e6d92976424280',
     'SparseDisk.h': '5ab6516488b7daaef88e788fffef17195e7d2f74746da2206c6d9ed3a63c8c74',
 }
 
 
-def stage_ram(source, work):
+def stage_ram(source, work, shadow=False):
     inputs = {name: (source / name).read_text(encoding='utf-8') for name in RAM_INPUTS}
     for name, digest in RAM_INPUTS.items():
         if hashlib.sha256(inputs[name].encode()).hexdigest() != digest:
@@ -394,7 +412,7 @@ def stage_ram(source, work):
         last = text.index(end, first + len(start))
         text = text[:first] + replacement + text[last:]
 
-    replace_between('#include "PersistOverlay.h"', 'extern "C" {')
+    replace_between('#include "PersistOverlay.h"', 'extern "C" {', '#include "SeedDisk.h"\n#include "Nx769jSparseData.h"\n')
     replace_between("// The kernel's release of loader memory", 'int native_ram_block_volume_device(')
     replace_between('volatile uint32_t native_ram_block_seed_released', 'uint8_t native_ram_block_seed_sha256')
     replace_between('// Optional persistence', 'volatile uint64_t native_data_io_reads')
@@ -418,29 +436,44 @@ def stage_ram(source, work):
     replace_between('  if (!memory || !(gate', '  memcpy(native_ram_block_seed_sha256', """  if (!memory || !(gate = IOLockAlloc())) return false;
   uint64_t logical = 0;
   if (!ramPackedLayout(memory, bytes, &logical) ||
-      (logical > (2ULL << 30) && logical != (4ULL << 30))) return false;
+      !nx_sparse_data::accepts(logical)) return false;
   struct ImportOps { uint8_t *allocate() { return static_cast<uint8_t *>(IOMallocZero(4096)); } } ops;
   sparse.bytes = logical;
   sparse.pages = static_cast<uint8_t **>(IOMallocZero((logical / 4096) * sizeof(uint8_t *)));
-  if (!ramSparseImport(sparse, memory, bytes, ops)) return false;
+  if (!sparse.pages) return false;
+  // Use the upstream SHNGSEED2 identity for large images. Transfer ownership
+  // of imported pages to the volatile map, never to a direct UFS overlay.
+  SeedDisk seed = {};
+  seed.bytes = logical;
+  if (!seedCountNonzero(memory, bytes, &seed.capacity) || !seed.capacity) return false;
+  const size_t indexes = seed.capacity * sizeof(uint64_t);
+  const size_t pointers = seed.capacity * sizeof(uint8_t *);
+  seed.index = static_cast<uint64_t *>(IOMallocZero(indexes));
+  seed.page = static_cast<uint8_t **>(IOMallocZero(pointers));
+  const bool imported = seedImportSparse(seed, memory, bytes, ops) && seed.count == seed.capacity;
+  for (uint64_t i = 0; i < seed.count; ++i) sparse.pages[seed.index[i]] = seed.page[i];
+  sparse.resident = seed.resident;
+  if (imported) {
+    SHA256_CTX context;
+    seedIdentity(seed, context, [](SHA256_CTX &c){ SHA256_Init(&c); },
+                 [](SHA256_CTX &c, const void *p, size_t n){ SHA256_Update(&c, p, n); },
+                 [](SHA256_CTX &c, uint8_t *out){ SHA256_Final(out, &c); }, seedHash);
+  }
+  if (seed.index) IOFree(seed.index, indexes);
+  if (seed.page) IOFree(seed.page, pointers);
+  if (!imported) return false;
   memory = nullptr;
   capacity = logical / 512;
-  static const uint8_t zero[4096] = {};
-  SHA256_CTX context;
-  SHA256_Init(&context);
-  for (uint64_t i = 0; i < logical / 4096; ++i)
-    SHA256_Update(&context, sparse.pages[i] ? sparse.pages[i] : zero, 4096);
-  SHA256_Final(seedHash, &context);
 """)
     replace_between('  native_ram_block_sparse=', '  OSDictionary *characteristics', """
   native_ram_block_sparse = 1;
   native_ram_block_resident_bytes = sparse.resident;
   uint32_t ownerMode = 0;
   PE_parse_boot_argn("nx-data", &ownerMode, sizeof(ownerMode));
-  if (ownerMode > 1 || (ownerMode && logical != nx_owner::Page * nx_owner::Blocks)) return false;
+  if (ownerMode != 0) return false;
   OSDictionary *protocol = OSDictionary::withCapacity(2);
   OSString *location = OSString::withCString(kIOPropertyInternalKey);
-  OSString *kind = OSString::withCString(ownerMode ? "UFS" : kIOPropertyPhysicalInterconnectTypeVirtual);
+  OSString *kind = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
   bool identified = protocol && location && kind &&
       protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location) &&
       protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, kind) &&
@@ -451,6 +484,18 @@ def stage_ram(source, work):
   if (!identified) return false;
 """)
     replace_between('  if (direct) {', '    struct Operations {', '  uint64_t actual; bool noMemory = false;\n  {\n')
+    # The gate serializes allocation. A larger advertised filesystem must
+    # never increase the maximum writable RAM footprint beyond 4 GiB.
+    replace_between('      uint8_t *allocate()', '      uint64_t read(', """
+      const RamSparseDisk *disk;
+      uint8_t *allocate() {
+        if (disk->resident >= nx_sparse_data::residentLimit) return nullptr;
+        return static_cast<uint8_t *>(IOMallocZero(4096));
+      }
+""")
+    text = text.replace('} ops={buffer};', '} ops={buffer, &sparse};')
+    if text.count('} ops={buffer, &sparse};') != 1:
+        raise ValueError('Missing sparse residency limit')
     replace_between('    if(!direct && write', '    if(write)__atomic_fetch_add')
     replace_between('    native_ram_block_resident_bytes=isBig', '  IOReturn status = actual',
                     '    native_ram_block_resident_bytes = sparse.resident;\n  }\n')
@@ -459,52 +504,47 @@ def stage_ram(source, work):
                     '  if (gate) { IOLockLock(gate); online = false; IOLockUnlock(gate); }\n')
     replace_between('  if (flushCall)', '  if(sparse.pages){', '  if (gate) IOLockFree(gate);\n')
     text = text.replace('      ram->attachStore();\n', '')
-    text = text.replace('#include "SparseDisk.h"', '''#include "SparseDisk.h"
-#include "Nx769jOwnerDisk.h"
-extern "C" bool nx_owner_open(uint8_t *, const uint8_t *);
-extern "C" bool nx_owner_io(uint64_t, uint32_t, void *, bool);
-struct NxOwnerTransfer {
-    bool read(uint64_t block, uint32_t n, void *dst) { return nx_owner_io(block, n, dst, false); }
-    bool write(uint64_t block, uint32_t n, void *src) { return nx_owner_io(block, n, src, true); }
-};''')
-    text = text.replace('  RamSparseDisk sparse = {};', '''  RamSparseDisk sparse = {};
-  uint8_t *ownerStage = nullptr;
-  bool ownerFailed = false;''')
-    text = text.replace('  online = true;', '''  if (ownerMode) {
-    ownerStage = static_cast<uint8_t *>(IOMallocData(nx_owner::Chunk * nx_owner::Page));
-    if (!ownerStage || !nx_owner_open(ownerStage, sparse.pages[0])) return false;
-  }
-  online = true;''')
-    text = text.replace('    actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);', '''
-    if (ownerStage) {
-      NxOwnerTransfer disk;
-      actual = (write && ownerFailed) ? 0 :
-          nx_owner::transfer(disk, ops, write, block * 512, bytes, ownerStage);
-      if (actual != bytes && !ownerFailed) {
-        ownerFailed = true;
-        printf("NX769J OwnerData I/O failed write=%u block=%llu count=%llu\\n",
-               unsigned(write), (unsigned long long)block, (unsigned long long)count);
-      }
-      if (write && !native_ram_block_writes && actual == bytes)
-        printf("NX769J OwnerData first durable write bytes=%llu\\n", (unsigned long long)actual);
-    } else {
-      actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
-    }''')
-    text = text.replace('    if (!online) return kIOReturnNotReady;', '''    if (!gate) return kIOReturnNotReady;
-    IOLockLock(gate);
-    bool ready = online && !ownerFailed;
-    IOLockUnlock(gate);
-    if (!ready) return kIOReturnNotReady;''')
-    text = text.replace('  if (gate) IOLockFree(gate);', '''  if (ownerStage) IOFreeData(ownerStage, nx_owner::Page * nx_owner::Chunk);
-  if (gate) IOLockFree(gate);''')
-    text = text.replace('const_cast<char *>("Owned RAM block storage")',
-                        'const_cast<char *>(ownerStage ? "NX769J UFS Data" : "Owned RAM block storage")')
-    text = text.replace('const_cast<char *>("volatile storage; no persistent trust claim")',
-                        'const_cast<char *>(ownerStage ? "unixnu OwnerData" : "volatile storage")')
-    for token in ('!nx_owner_open(', 'nx_owner::transfer(', 'if (ownerStage) IOFreeData(', 'online && !ownerFailed'):
-        if text.count(token) != 1:
-            raise ValueError('Missing direct Data hook ' + token)
+    # The installed 16 GiB HFSX range covers the former APFS window.
+    # Publish only the memory-backed transport, even with stale boot arguments.
+    if text.count('actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);') != 1:
+        raise ValueError('Missing volatile sparse transfer')
+    if any(name in text for name in ('nx_owner_', 'ownerStage', 'native_ufs_store_')):
+        raise ValueError('Physical storage detected in volatile Data adapter')
+    if shadow:
+        text = text.replace('#include "SeedDisk.h"','')
+        # This build publishes only the validated, whole shadow provider.
+        # The packed input remains part of the loader ABI, never its Data.
+        text = text.replace('#include "Nx769jSparseData.h"',
+                            '#include "Nx769jSparseData.h"\n#include "Nx769jHfsRam.inc"')
+        replace_between('  struct ImportOps', '  memory = nullptr;', """
+  if (logical != NX_HFS_BYTES || !nxStartShadow(seedHash)) return false;
+""")
+        text = text.replace('online && sparse.pages && capacity', 'online && nxBounce && capacity')
+        replace_between('    actual=ramSparseIO(', '    if(write)__atomic_fetch_add', """
+    actual = nx_hfs_ram::transfer(nxShadow, native_ufs_part_read, ops, nxBounce,
+                                 write, block*512, bytes);
+    nxPublishBudget();
+    }
+""")
+        text = text.replace('= sparse.resident;', '= nxShadow.allocated_bytes;')
+        replace_between('  OSDictionary *properties =', '  OSIterator *iterator =',
+                        '  bool ready = matching != nullptr;\n  if (!ready) return 0;\n')
+        replace_between('    if (++matches', '    OSString *name =', """
+    if (media->getProperty("Whole") != kOSBooleanTrue) continue;
+    OSNumber *sizeBytes = OSDynamicCast(OSNumber, media->getProperty("Size"));
+    if (!sizeBytes || sizeBytes->unsigned64BitValue() != NX_HFS_BYTES) continue;
+""")
+        text = text.replace('!identity || strcmp(identity->getCStringNoCopy(), uuid) || ', '')
+        text = text.replace('      selected = true;', '      ++matches; selected = true;')
+        text = text.replace('  *device = candidate;', """
+  dev_t expected = NODEV;
+  if (!__atomic_compare_exchange_n(&nxShadowDevice,&expected,candidate,false,
+        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) && expected != candidate) return 0;
+  *device = candidate;""")
+        if 'ramSparseIO(' in text or text.count('++matches') != 1:
+            raise ValueError('Unexpected whole HFSX disk selector')
     (work / 'SparseDisk.h').write_text(inputs['SparseDisk.h'])
+    (work / 'SeedDisk.h').write_text(inputs['SeedDisk.h'])
     cpp = work / 'NativeRamBlock.cpp'
     cpp.write_text(text)
     return cpp
@@ -513,7 +553,7 @@ struct NxOwnerTransfer {
 def check_ram_symbols(exports, imports):
     required = {'_native_ram_block_volume_seed', '_native_ram_block_volume_device',
                 '_native_ram_block_bytes', '_native_ram_block_sparse', '_native_ram_block_gpu_addon'}
-    forbidden = {sym for sym in exports | imports if sym.startswith(('_native_ufs_store_',
+    forbidden = {sym for sym in exports | imports if sym.startswith(('_nx_owner_', '_native_ufs_store_',
                  '_ml_static_mfree', '_IODTFreeLoaderInfo'))}
     if forbidden or required - exports:
         raise ValueError(f'Invalid volatile RamBlock ABI: forbidden={forbidden}, missing={required - exports}')
@@ -574,6 +614,13 @@ def root_inputs(directory, env):
 
 
 def build_media(tree, source, work, cpp, recipe, policies):
+    shutil.copyfile(tree / "kits/Sm8550Platform/Sm8650Ufs.h", work / "Sm8650Ufs.h")
+    native = cpp.read_text()
+    if native.count('"qcom,sm8550-ufshc"') != 2 or native.count('smmuBypassStream (0x60,') != 2:
+        raise ValueError('Review ShengUfs matching and stream selection')
+    cpp.write_text('#include "Sm8650Ufs.h"\n' +
+        native.replace('"qcom,sm8550-ufshc"', 'SM8650_UFS_COMPATIBLE')
+              .replace('smmuBypassStream (0x60,', 'smmuBypassStream (SM8650_UFS_SID,'))
     from kernel_target import check_object
     headers = runpy.run_path(str(tree / 'scripts/prepare-storage-headers.py'))
     build = runpy.run_path(str(tree / 'scripts/build-sheng-source-drivers.py'))
@@ -613,13 +660,25 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     objects = []
     if os.environ.get('XNU_NATIVE_RAM_BLOCK') == '1':
         includes.extend(['-iquote', str(adapter.parent)])
-        with cpp.open('a') as out:
-            out.write('\n#include "Nx769jOwnerUfs.inc"\n')
         if os.environ.get('XNU_OWNER_DATA_MOUNT') != '1':
             raise ValueError('The D94AP RAM disk requires owner Data mounting')
         # The catalog adapter uses the same public IOBlockStorageDevice base.
         # Defer its class until the original family loads. No store provider is linked.
-        late_sources.append(stage_ram(tree / 'drivers/RamBlock', work))
+        (work / 'Nx769jSparseData.h').write_bytes((adapter.parent / 'Nx769jSparseData.h').read_bytes())
+        shadow = '-DNX769J_FUXI_SHADOW=1' in os.environ.get('XNU_EXTRA_CFLAGS', '').split()
+        if shadow:
+            command_header = work / 'RootCommands.h'
+            body = command_header.read_text()
+            hook = '  *ocs = 15;\n  if (prds > kMaxPrds'
+            if body.count(hook) != 1:
+                raise ValueError('Review the final UFS submission point')
+            body = body.replace(hook, '  *ocs = 15;\n  if (!nxShadowCommand(slot.ucd, direction, dataBytes)) return kIOReturnNotPermitted;\n  if (prds > kMaxPrds')
+            command_header.write_text('#include "Nx769jShadowCommand.h"\n' + body)
+            flags.extend(['-DNX769J_HFS_SHADOW=1','-DNX769J_HFS_16G=1'])
+            device = Path(os.environ['UNIXNU_DEVICE'])
+            hfs = runpy.run_path(str(device / 'scripts/build-nx769j-resident-hfs.py'))
+            hfs['build'](tree, device, tree / 'build/resident-hfs', fuxi_shadow=True)
+        late_sources.append(stage_ram(tree / 'drivers/RamBlock', work, shadow))
         flags.append('-DNX769J_RAM_DATA=1')
         firmware.append(tree / 'kits/nx769j/battery/adsp/FatVolume.c')
         firmware.append(adapter.parent / 'Nx769jMpssWorker.cpp')

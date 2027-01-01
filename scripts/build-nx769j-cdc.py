@@ -15,8 +15,8 @@ RECORD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/s
 
 def build(record, sources, out):
     out.mkdir(parents=True, exist_ok=True)
-    build_id = os.environ.get('UNIXNU_IPSW_BUILD', '20F66')
-    if build_id not in ('20F66', '24A446'):
+    build_id = os.environ.get('UNIXNU_IPSW_BUILD', '24A446')
+    if build_id != '24A446':
         raise ValueError(f'Unsupported CDC target: {build_id}')
     objects = []
     native_observer=build_id=='24A446' and os.environ.get('XNU_RESIDENT_DRIVERS')=='1'

@@ -1,0 +1,116 @@
+Record bounded MCM reply categories and mounted HFSX capacity on Resident.
+
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -4641,4 +4641,88 @@
+ }
+ 
++#if defined(NX769J_RESIDENT_IO)
++/* Observe only delivered MCM request types and result categories. Never
++ * copy a user address, print payload strings or examine out-of-line data.
++ * The receiver may be a proxy, so these are counts, not paired calls. */
++extern void proc_selfname(char *, int);
++static bool
++nx_mcm_field(const char *p, size_t n, const char *field, size_t len, int *out)
++{
++	if (len > n) {
++		return false;
++	}
++	for (size_t off = 0; off <= n - len; off += 4) {
++		if (p[off] != field[0] || memcmp(p + off, field, len)) {
++			continue;
++		}
++		size_t k = (off + len + 3) & ~(size_t)3;
++		if (out && k <= n && n - k >= 12) {
++			uint32_t kind;
++			int64_t v;
++			memcpy(&kind, p + k, 4);
++			memcpy(&v, p + k + 4, 8);
++			if ((kind == 0x3000 || kind == 0x4000) && v >= -4096 && v <= 65535) {
++				*out = (int)v;
++			}
++		}
++		return true;
++	}
++	return false;
++}
++
++static void
++nx_mcm_result(const ikm_deflate_context_t *d)
++{
++	static unsigned int counts[3];
++	if (d->dctx_uhdr_size < 24 || d->dctx_uhdr_size > 16384 ||
++	    d->dctx_udata_size > 16384) {
++		return;
++	}
++	uint32_t mid;
++	memcpy(&mid, d->dctx_uhdr + 20, 4);
++	if (mid != 0x40000000 && mid != 0x20000000) {
++		return;
++	}
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	bool ls = !strcmp(name, "lsd");
++	if (ls ? mid != 0x20000000 : (mid != 0x40000000 ||
++	    strncmp(name, "containermanagerd", 17))) {
++		return;
++	}
++	unsigned slot = ls ? 0 : name[17] == 0 ? 1 : 2;
++	if (__atomic_load_n(&counts[slot], __ATOMIC_RELAXED) >= 40) {
++		return;
++	}
++	const char *p = d->dctx_udata ? d->dctx_udata : d->dctx_uhdr + 24;
++	size_t n = d->dctx_udata ? d->dctx_udata_size : d->dctx_uhdr_size - 24;
++	int cmd = -1, cls = -1, status = -1, reason = -1, posix = -1;
++#define NX_MCM_FIELD(k, dst) nx_mcm_field(p, n, k, sizeof(k), dst)
++	bool request = NX_MCM_FIELD("Command", &cmd) && NX_MCM_FIELD("ContainerClass", &cls);
++	bool set = NX_MCM_FIELD("ReplyContainerSet", NULL);
++	bool error = NX_MCM_FIELD("ReplyError", &status);
++	bool nested = NX_MCM_FIELD("ErrorType", &reason);
++	bool code = NX_MCM_FIELD("ErrorCode", &posix);
++	if (ls && !set && !error && !nested && !code) {
++		return;
++	}
++	if (!ls && (!request || (cmd != 39 && cls != 10))) {
++		return;
++	}
++	if (__atomic_fetch_add(&counts[slot], 1, __ATOMIC_RELAXED) < 40) {
++		int identity = -1, flags = -1;
++		if (request && cls == 10) {
++			NX_MCM_FIELD("PersonaKernelID", &identity);
++			NX_MCM_FIELD("Explicit", &flags);
++		}
++		printf("NX769J MCM rx=%u n=%u cmd=%d cls=%d set=%d err=%d status=%d type=%d code=%d session=%d explicit=%d primary=%d\n",
++		    slot, (unsigned)n, cmd, cls, set, error, status, reason, posix, identity, flags,
++		    request && cls == 10 && NX_MCM_FIELD("com.apple.containermanager.primary-persona", NULL));
++	}
++#undef NX_MCM_FIELD
++}
++#endif
++
++
+ static ikm_deflate_context_t
+ ipc_kmsg_deflate(
+@@ -4856,4 +4940,9 @@
+ 		goto out;
+ 	}
++#if defined(NX769J_RESIDENT_IO)
++	if (mr == MACH_MSG_SUCCESS && msgr->msgr_recv_name != MSGR_PSEUDO_RECEIVE) {
++		nx_mcm_result(&dctx);
++	}
++#endif
+ 
+ out:
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10162,4 +10162,10 @@
+ 	}
+ 	vnode_put(vp);
++	if (!error) {
++		const struct vfsstatfs *fs = vfs_statfs(mp);
++		printf("NX769J HFSX statfs bsize=%u blocks=%llu free=%llu avail=%llu\n",
++		    (unsigned)fs->f_bsize, (unsigned long long)fs->f_blocks,
++		    (unsigned long long)fs->f_bfree, (unsigned long long)fs->f_bavail);
++	}
+ 	return error;
+ }

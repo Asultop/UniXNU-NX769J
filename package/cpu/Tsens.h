@@ -48,10 +48,8 @@ inline int decode(uint32_t status)
 // A partial set cannot exclude a hot spot. Retry just the invalid channel,
 // without holding up the governor for the duration of a conversion.
 template <class Read>
-int hottest(unsigned id, Read read, unsigned &retries)
+int hottestGroup(Group group, Read read, unsigned &retries)
 {
-    if (id >= Groups) return Missing;
-    const auto group = GroupsByDomain[id];
     int peak = Missing;
     for (unsigned channel = 0; channel < 16; ++channel) {
         if (!(group.mask & (1u << channel))) continue;
@@ -67,6 +65,19 @@ int hottest(unsigned id, Read read, unsigned &retries)
     }
     return peak;
 }
+
+template <class Read>
+int hottest(unsigned id, Read read, unsigned &retries)
+{
+    return id < Groups ? hottestGroup(GroupsByDomain[id], read, retries) : Missing;
+}
+
+// ZornTsens441 / NX721JRuntime12 includes the four CPUSS channels
+// outside of the per-core groups. Include these in the global peak only.
+constexpr Group Cpuss{0, 0x001e};
+static_assert((GroupsByDomain[1].mask | GroupsByDomain[3].mask | Cpuss.mask) == 0x7ffe &&
+              (GroupsByDomain[0].mask | GroupsByDomain[2].mask) == 0x003e &&
+              GroupsByDomain[4].mask == 0x01fe, "Z60U channel mask");
 
 // The governor passes a count of usable non-boost rows. The cap is a zero-based
 // index into that filtered list, never an EPSS hardware index. Sample at 100 ms.

@@ -1,0 +1,76 @@
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -587,6 +587,13 @@
+ 	allow_legacy_caches = true;
+ #endif
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	/* Static-only runtime. No Image4 objects or runtime additions are accepted. */
++	extern void nx769j_static_register(void);
++	nx769j_static_register();
++	trustCacheInitializeRuntime(trust_cache_rt, trust_cache_mut_rt,
++	    allow_second_static_cache, allow_engineering_caches, allow_legacy_caches, NULL);
++#else
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+ 		panic("image4 interface not available");
+@@ -607,6 +614,7 @@
+ 		allow_legacy_caches,
+ 		IMG4_RUNTIME_DEFAULT);
+ 
++#endif
+ 	/* Initialize the read-write lock */
+ 	lck_rw_init(&trust_cache_rt_lock, &trust_cache_lck_grp, 0);
+ }
+@@ -914,6 +922,9 @@
+ 	const uint8_t *img4_manifest = NULL;
+ 	size_t img4_manifest_len = 0;
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	return KERN_NOT_SUPPORTED;
++#endif
+ 	/* img4_object is required */
+ 	if (!img4_object || (img4_object_len == 0)) {
+ 		printf("unable to load trust cache (type: %u): no img4_object provided\n", type);
+@@ -1233,6 +1244,10 @@
+ 		tc_segment_length = tc_range->length;
+ 	}
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	extern void nx769j_static_verify(const void *, size_t);
++	nx769j_static_verify(tc_offsets, tc_segment_length);
++#endif
+ 	/* x86_64 devices aren't expected to have trust caches */
+ 	if (tc_segment_length == 0) {
+ 		if (tc_offsets && tc_offsets->num_caches != 0) {
+@@ -1335,6 +1350,10 @@
+ 		}
+ 	}
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	extern void nx769j_static_seal(void);
++	nx769j_static_seal();
++#endif
+ 	printf("completed loading external trust cache modules\n");
+ }
+ 
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4860,6 +4860,17 @@
+ 
+ #endif /* CODE_SIGNING_MONITOR */
+ 
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	/* Only a CodeDirectory from the pinned boot caches may enter UBC. */
++	extern bool nx769j_static_admit(const uint8_t *, uint8_t);
++	if (platform != 2 && (!tmp_blob.csb_hashtype ||
++	    !nx769j_static_admit(tmp_blob.csb_cdhash, cs_hash_type(tmp_blob.csb_hashtype)))) {
++		printf("NX769J rejected unlisted CodeDirectory platform=%u\n", platform);
++		error = EAUTH;
++		goto out;
++	}
++#endif
++
+ 	/*
+ 	 * Ensure that we're honoring the main binary policy check on platforms which
+ 	 * require it. We perform this check at this stage to ensure the blob we're

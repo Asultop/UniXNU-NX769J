@@ -15,6 +15,7 @@ extern "C" uint64_t nx769j_mini_pending(void);
 extern "C" bool nx769j_mini_read(uint64_t, uint32_t *, unsigned, void (*)(unsigned, const uint32_t *));
 #else
 extern "C" uint64_t nx769j_last_touch_abs(void);
+extern "C" unsigned nx769j_console_cdc_only;
 #endif
 
 namespace {
@@ -35,6 +36,7 @@ Queue *queue;
 uint32_t enabled, produced, consumed, sampling;
 uint64_t last, lastLogo, nextAttempt;
 bool handedOff;
+bool bootOnly;
 
 // The bar moves: its top row was 1202 in ram13 but 1203 and 1220 on
 // different ram14 copies. Scan a bounded strip on the odd GOP pixel grid.
@@ -389,7 +391,12 @@ bool requested(const char *arg) {
 extern "C" void nx769j_preview_start(void) {
     if (!requested("nx769j-fb") || !requested("nx769j-cdc-early") || !requested("nx769j-cdc-wd")) return;
     thread_t thread = THREAD_NULL;
-    if (!requested("nx769j-fb-timing")) queue = static_cast<Queue *>(IOMallocZeroData(sizeof(Queue)));
+#ifndef NX769J_RESIDENT_IO
+    // Normal RAM boots need logo classification and CDC status only.
+    // Full-screen readback runs synchronously on the display work loop.
+    bootOnly = !requested("nx769j-fb-preview");
+#endif
+    if (!bootOnly && !requested("nx769j-fb-timing")) queue = static_cast<Queue *>(IOMallocZeroData(sizeof(Queue)));
 #ifdef NX769J_RESIDENT_IO
     if (queue) mini = static_cast<Mini *>(IOMallocZeroData(sizeof(Mini)));
 #endif
@@ -408,7 +415,7 @@ extern "C" void nx769j_preview_start(void) {
     if (queue) printf("NX769J GOP preview=3 %ux%u RGB565 max=%u\n", width, height, limit);
     else {
         produced = limit;
-        printf("NX769J GOP preview=0 timing only\n");
+        printf("NX769J GOP preview=0 timing only boot_only=%u\n", (unsigned)bootOnly);
     }
     __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
 }
@@ -437,6 +444,9 @@ extern "C" void nx769j_preview_blank(uint32_t blanks, uint32_t copy) {
 // An unknown frame stops drawing permanently. It does not establish UI state.
 extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w, uint32_t h, uint32_t copy,
                                     uint32_t pitch = width) {
+#ifndef NX769J_RESIDENT_IO
+    if (bootOnly && __atomic_load_n(&nx769j_console_cdc_only, __ATOMIC_ACQUIRE)) return false;
+#endif
     if (!pixels || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || w != width || h != height ||
         pitch < width || pitch > UINT32_MAX / height ||
         !copy || __atomic_exchange_n(&sampling, 1, __ATOMIC_ACQUIRE)) return false;
@@ -444,12 +454,12 @@ extern "C" bool nx769j_preview_copy(const volatile uint32_t *pixels, uint32_t w,
     // frame must not touch GOP memory, even in timing-only mode. Pattern
     // observations resume with a gap in the copy numbers.
     const bool busy = interactionBusy();
-    if (busy && handedOff) {
+    if ((bootOnly || busy) && handedOff) {
         __atomic_store_n(&sampling, 0, __ATOMIC_RELEASE);
         return false;
     }
     const uint64_t us = deviceUs();
-    if (!busy) {
+    if (!bootOnly && !busy) {
         if (bar.events < 16 || bar.first) bar.observe("bar", brightBar(pixels, pitch), copy, us);
         if (band.events < 48 || band.first) band.observe("band", brightBand(pixels, pitch), copy, us);
     }

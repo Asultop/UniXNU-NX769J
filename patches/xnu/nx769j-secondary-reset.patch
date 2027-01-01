@@ -1,0 +1,128 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -126,6 +126,23 @@
+ 
+ 	.align	7
+ 	.globl EXT(reset_vector)
++/* One cache line per physical Aff1. No stack or virtual pointers at reset. */
++.macro nx_secondary
++#if DEVELOPMENT || DEBUG
++	mrs x17, MPIDR_EL1
++	ubfx x17, x17, #8, #3
++	cbz x17, 99f
++	adrp x16, EXT(nx769j_secondary_progress)@page
++	add x16, x16, EXT(nx769j_secondary_progress)@pageoff
++	add x16, x16, x17, lsl #6
++	mov w17, #$0
++	str w17, [x16]
++	dc cvac, x16
++	dsb sy
++99:
++#endif
++.endmacro
++
+ LEXT(reset_vector)
+ 	// Preserve x0 for start_first_cpu, if called
+ 	// Unlock the core for debugging
+@@ -142,6 +159,7 @@
+ 
+ 
+ 	// Process reset handlers
++	nx_secondary 1
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+@@ -151,9 +169,6 @@
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+ #endif
+ 	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
+-#if defined(BCM2837)
+-	and		x0, x15, #0xFFFFFF					// Generic ARMv8 targets may place core/cluster IDs in Aff0..Aff2
+-#endif
+ 	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)
+ Lcheck_cpu_data_entry:
+ 	ldr		x21, [x1, CPU_DATA_PADDR]			// Load physical CPU data address
+@@ -167,6 +182,7 @@
+ 	b.eq	Lskip_cpu_reset_handler				// Not found
+ 	b		Lcheck_cpu_data_entry	// loop
+ Lfound_cpu_data_entry:
++	nx_secondary 2
+ 
+ #ifdef APPLEEVEREST
+ 	/*
+@@ -318,6 +334,7 @@
+ 	.align 2
+ 	.globl EXT(start_cpu)
+ LEXT(start_cpu)
++	nx_secondary 3
+ 	adrp	lr, EXT(arm_init_cpu)@page
+ 	add		lr, lr, EXT(arm_init_cpu)@pageoff
+ 	b		start_cpu
+@@ -708,6 +725,7 @@
+  *	TPIDRRO_EL0 - CPU number
+  */
+ common_start:
++	nx_secondary 4
+ 
+ #if HAS_NEX_PG
+ 	mov x19, lr
+@@ -738,6 +756,7 @@
+ 	and		x0, x0, #(TTBR_BADDR_MASK)
+ 	MSR_TTBR1_EL1_X0
+ 	nx769j_mark 8
++	nx_secondary 5
+ 
+ 	// Set up MAIR attr0 for normal memory, attr1 for device memory
+ 	mov		x0, xzr
+@@ -815,11 +834,13 @@
+ #endif /* HAS_APPLE_PAC */
+ 
+ 	nx769j_mark 9
++	nx_secondary 6
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 	nx769j_mark 10
++	nx_secondary 7
+ 
+ #if !VMAPPLE
+ 	MOV64	x1, SCTLR_EL1_DEFAULT
+@@ -907,6 +928,7 @@
+ 	.align 2
+ arm_init_tramp:
+ 	ARM64_JUMP_TARGET
++	nx_secondary 8
+ 	/* On a warm boot, the full kernel translation table is initialized in
+ 	 * addition to the bootstrap tables. The layout is as follows:
+ 	 *
+@@ -950,6 +972,7 @@
+ 	// Convert CPU data PA to VA and set as first argument
+ 	mov		x0, x21
+ 	bl		EXT(phystokv)
++	nx_secondary 9
+ 
+ 	mov		lr, x19
+ 
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1414,7 +1414,7 @@
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
+-	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
++	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+ 		if (topology_info.cpus[i].phys_id == phys_id) {
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -308,7 +308,7 @@
+ #include <pexpert/arm64/BCM2837.h>
+ 
+ #define MAX_L2_CLINE                   6
+-#define MAX_CPUS                       16
++#define MAX_CPUS                       8
+ #define MAX_CPU_CLUSTERS               2
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */

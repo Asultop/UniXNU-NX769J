@@ -1,0 +1,77 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9381,6 +9381,14 @@
+ 	return error;
+ }
+ 
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++#if !defined(NX769J_HFS_PREBOOT) || NX769J_HFS_PREBOOT != 1 || !defined(NX769J_APP_DIRECTORY) || NX769J_APP_DIRECTORY != 1 || \
++    !defined(NX769J_COLD_SAFARI_INFO_ID) || (defined(NX769J_HFS_LS_ARCHIVE) && !defined(NX769J_LS_R281_SLOT))
++#error "The alias view requires D94, COLDAPP, APPDIR and a separate slot for physical recovery"
++#endif
++extern int nx769j_apfs_app_view(vnode_t);
++extern int nx769j_apfs_app_member(vnode_t, const char *, size_t, uint64_t);
++#endif
+ #if defined(NX769J_COLD_SAFARI_INFO_ID)
+ /* The 24A446 root DREC carries a 60-bit ID. The 7z listing only shows
+  * the low 32 bits. Never resolve the leaf by name before testing VGET. */
+@@ -9395,8 +9403,12 @@
+ 	uint64_t actual = 0;
+ 	int error = vnode_lookup("/Applications", VNODE_LOOKUP_NOFOLLOW_ANY, &apps, ctx);
+ 	int lookup = -1, attr = -1;
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	if (!error && !nx769j_apfs_app_view(apps)) error = EXDEV;
++#else
+ 	if (!error && (!vnode_isvroot(apps) || !vfs_isrdonly(vnode_mount(apps)) ||
+ 	    strcmp(vfs_statfs(vnode_mount(apps))->f_fstypename, "bindfs"))) error = EXDEV;
++#endif
+ 	if (!error) {
+ 		error = VFS_VGET(vnode_mount(apps), expected, &by_id, ctx);
+ 		if (!error && (!by_id || !vnode_isreg(by_id))) error = EINVAL;
+@@ -9420,6 +9432,7 @@
+ }
+ #endif
+ 
++#if !defined(NX769J_APFS_APP_ALIAS) || NX769J_APFS_APP_ALIAS != 1
+ static void
+ nx769j_apps_mount(proc_t p, user_addr_t scratch)
+ {
+@@ -9430,6 +9443,7 @@
+ 	printf("NX769J apps union=%d status=%d\n", stage, status);
+ }
+ 
++#endif
+ /* Keep collection, variant metadata and directory IDs on sealed APFS. Like
+  * sheng's 24A446 mounts, only shadow the two animation folders per size.
+  * Each path fits the helper's 0xe0-byte gap before its source argument. */
+@@ -9994,8 +10008,12 @@
+ 	vnode_t apps = NULLVP;
+ 	int error = vnode_lookup("/Applications", VNODE_LOOKUP_NOFOLLOW_ANY, &apps, vfs_context_current());
+ 	if (!error) {
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++		if (!nx769j_apfs_app_view(apps)) error = EXDEV;
++#else
+ 		if (!vnode_isvroot(apps) || !nx769j_readonly_bind(vnode_mount(apps),
+ 		    "/private/var/staged_system_apps", "/Applications", true)) error = EXDEV;
++#endif
+ #if defined(NX769J_APP_DIRECTORY) && NX769J_APP_DIRECTORY == 1
+ 		if (!error) error = nx769j_app_directory(apps);
+ #endif
+@@ -10457,9 +10475,17 @@
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
+ 	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
+ #endif
++#if defined(NX769J_APFS_APP_ALIAS) && NX769J_APFS_APP_ALIAS == 1
++	if (!desktop || !nx769j_desktop_arg("owner-staged-apps", 1) ||
++	    nx769j_desktop_arg("staged-apps", 1)) {
++		error = EINVAL;
++		goto done;
++	}
++#else
+ 	if (desktop && nx769j_desktop_arg("owner-staged-apps", 1)) {
+ 		nx769j_apps_mount(p, scratch);
+ 	}
++#endif
+ 	native_owner_data_stage = 2;
+ 	error = mount(p, &request, &result);
+ 	if (error) goto done;

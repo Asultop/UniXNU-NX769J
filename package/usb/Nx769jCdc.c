@@ -12,6 +12,10 @@
 #include "Dwc3Regs.h"
 #include "QcomUsbDmaDomain.h"
 
+/* Set once by the boot panel after the first non-logo surface copy.
+ * Profiles without that producer leave the normal console enabled. */
+unsigned nx769j_console_cdc_only;
+
 #ifndef NX769J_CDC_BUILD
 #define NX769J_CDC_BUILD "20F66"
 #endif

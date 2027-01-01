@@ -1,0 +1,60 @@
+Compare a sealed application identifier with a later relative lookup.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9373,6 +9373,45 @@
+ 	return error;
+ }
+ 
++#if defined(NX769J_COLD_SAFARI_INFO_ID)
++/* The 24A446 root DREC carries a 60-bit ID. The 7z listing only shows
++ * the low 32 bits. Never resolve the leaf by name before testing VGET. */
++_Static_assert(NX769J_COLD_SAFARI_INFO_ID == 0x0fffffff000874fdULL,
++    "24A446 Safari probe requires the complete APFS file ID");
++static void
++nx769j_cold_app_probe(void)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t apps = NULLVP, by_id = NULLVP, named = NULLVP;
++	const uint64_t expected = NX769J_COLD_SAFARI_INFO_ID;
++	uint64_t actual = 0;
++	int error = vnode_lookup("/Applications", VNODE_LOOKUP_NOFOLLOW_ANY, &apps, ctx);
++	int lookup = -1, attr = -1;
++	if (!error && (!vnode_isvroot(apps) || !vfs_isrdonly(vnode_mount(apps)) ||
++	    strcmp(vfs_statfs(vnode_mount(apps))->f_fstypename, "bindfs"))) error = EXDEV;
++	if (!error) {
++		error = VFS_VGET(vnode_mount(apps), expected, &by_id, ctx);
++		if (!error && (!by_id || !vnode_isreg(by_id))) error = EINVAL;
++		lookup = vnode_lookupat("MobileSafari.app/Info.plist",
++		    VNODE_LOOKUP_NOFOLLOW_ANY | VNODE_LOOKUP_NOCROSSMOUNT, &named, ctx, apps);
++		if (!lookup && named) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_WANTED(&va, va_fileid);
++			attr = vnode_getattr(named, &va, ctx);
++			if (!attr && !VATTR_IS_SUPPORTED(&va, va_fileid)) attr = ENOTSUP;
++			if (!attr) actual = va.va_fileid;
++		}
++	}
++	printf("NX769J COLDAPP vget=%d lookup=%d same=%d attr=%d expected=0x%016llx actual=0x%016llx\n",
++	    error, lookup, !error && !lookup && !attr && named == by_id && actual == expected,
++	    attr, (unsigned long long)expected, (unsigned long long)actual);
++	if (named) vnode_put(named);
++	if (by_id) vnode_put(by_id);
++	if (apps) vnode_put(apps);
++}
++#endif
++
+ static void
+ nx769j_apps_mount(proc_t p, user_addr_t scratch)
+ {
+@@ -10396,6 +10435,9 @@
+ 			nx769j_ram_class_d_enable(data_mount);
+ 		}
+ 		if (nx769j_desktop_arg("owner-staged-apps", 1)) {
++#if defined(NX769J_COLD_SAFARI_INFO_ID)
++			nx769j_cold_app_probe();
++#endif
+ 			printf("NX769J apps root_id=%d bundle_id=%d\n",
+ 			    nx769j_app_check("/Applications", true, true),
+ 			    nx769j_app_check("/Applications/Weather.app", true, true));

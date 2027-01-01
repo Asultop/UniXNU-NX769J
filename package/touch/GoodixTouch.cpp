@@ -15,6 +15,7 @@
 #include "GoodixContacts.h"
 #ifdef NX769J_HID_27
 #include "GoodixDigitizer.h"
+#include "../display/Nx769jCanvas.h"
 #include "GoodixSwipe.h"
 #include "Nx769jTouchRate.h"
 #include <mach/mach_time.h>
@@ -31,6 +32,7 @@ void thread_deallocate(thread_t thread);
 #ifdef NX769J_HID_27
 #if defined(KERNEL)
 unsigned nx769j_hot_profile(void);
+void nx769j_motion_snapshot(uint32_t *);
 #else
 static unsigned nx769j_hot_profile(void) { return 0; }
 #endif
@@ -187,12 +189,50 @@ void report_rate()
 
 bool send_report(const DigitizerReport &report)
 {
+	if (nx769j_logical_canvas()) {
+		auto logical = report;
+		if (logical.count() > kMaxContacts) return false;
+		for (unsigned i = 0; i < logical.count(); ++i) {
+			auto *p = logical.bytes + 3 + 6 * i;
+			const auto x = NxCanvas::hidX(uint16_t(p[0] | (uint16_t(p[1]) << 8)));
+			p[0] = uint8_t(x);
+			p[1] = uint8_t(x >> 8);
+		}
+		return nx769j_hid_touch(logical.bytes, sizeof(logical.bytes));
+	}
 	return nx769j_hid_touch(report.bytes, sizeof(report.bytes));
 }
 
 // Only the Goodix poll thread sends HID reports, including synthetic ones.
 // Preserve the existing delivery queue so a rejected lift is retried before
 // the corresponding ID can be used for either kind of input.
+// Like the DPSK motion windows, measure from accepted down to accepted
+// lift. Do not log each physical move or count a blank as a visible frame.
+struct MotionWindow {
+	uint32_t start[4], logged;
+	uint64_t began;
+	bool live;
+	void update(bool active, bool valid, uint64_t now, unsigned token) {
+#if defined(KERNEL)
+		if (!valid) { live = false; return; }
+		if (active == live || logged >= 64) return;
+		live = active;
+		if (active) {
+			began = now;
+			nx769j_motion_snapshot(start);
+			return;
+		}
+		uint32_t end[4];
+		nx769j_motion_snapshot(end);
+		printf("NX769J motion n=%u replay=%u start_us=%llu end_us=%llu accepted=%u retired=%u copies=%u blanks=%u\n",
+		    ++logged, token, micros(began), micros(now), end[0]-start[0], end[1]-start[1],
+		    end[2]-start[2], end[3]-start[3]);
+#else
+		(void)active; (void)valid; (void)now; (void)token;
+#endif
+	}
+};
+MotionWindow motion{};
 struct Replay {
 	SwipePath path;
 	uint64_t armedUntil, began;
@@ -216,7 +256,9 @@ struct Replay {
 		}
 		if (!id) return;
 		bool lifted = delivery.submit(ContactFrame{}, send_report);
-		auto done = micros(mach_absolute_time());
+		const auto stamp = mach_absolute_time();
+		auto done = micros(stamp);
+		motion.update(false, lifted && !cancel, stamp, id);
 		if (!lifted) {
 			armedUntil = 0;
 			__atomic_store_n(&trace, 0, __ATOMIC_RELEASE);
@@ -282,6 +324,7 @@ struct Replay {
 		const auto done = mach_absolute_time();
 		__atomic_store_n(&lastTouchAbs, done, __ATOMIC_RELEASE);
 		if (!samples) {
+			motion.update(true, true, done, id);
 			traceUntil = began + path.duration() + 2050000;
 			__atomic_store_n(&trace, id, __ATOMIC_RELEASE);
 #if defined(NX769J_TB_BRIDGE) && NX769J_TB_BRIDGE
@@ -324,6 +367,7 @@ void publish(ContactTracker &contacts, const ContactFrame &frame, bool reset = f
 	});
 	if (!report.count()) return;
 	bool accepted = delivery.submit(frame, send_report);
+	motion.update(frame.count != 0, accepted && !reset, mach_absolute_time(), 0);
 	if (accepted && !reset) {
 		const uint64_t done = mach_absolute_time();
 #if defined(NX769J_TB_BRIDGE) && NX769J_TB_BRIDGE

@@ -10,6 +10,7 @@
 #include <pexpert/pexpert.h>
 #include "Nx769jEarlyConsole.h"
 #include "Nx769jCdcWatchdog.h"
+#define NX_FILESET_FULLSCREEN 1
 #include "Nx769jBootLog.h"
 #include "../cpu/ObserverSmp.h"
 
@@ -22,34 +23,58 @@ extern struct nx_early_console nx769j_cdc_mailbox;
 #define NX_PANEL_PA 0xe3940000ULL
 #define NX_PANEL_W 1116u
 #define NX_PANEL_H 2480u
-_Static_assert(NX_LOG_X + NX_LOG_WIDTH <= NX_PANEL_W && NX_LOG_Y + NX_LOG_HEIGHT < NX_PANEL_H / 3,
-    "Keep the boot log clear of the logo");
+#define NX_LOGO_ROWS 10u
+_Static_assert(NX_LOG_X + NX_LOG_WIDTH <= NX_PANEL_W && NX_LOG_Y + (NX_LOGO_ROWS + 1u) * 32u < NX_PANEL_H / 3,
+    "Keep the overlay clear of the verified logo");
+_Static_assert(NX_BOOT_WIDTH == NX_PANEL_W && NX_BOOT_HEIGHT == NX_PANEL_H,
+    "Full-screen file set log needs the measured portrait GOP");
 
 /* The scanout producer increments the generation BEFORE overwriting a
  * frame. Odd tickets block rendering. Only a verified logo reopens it. */
-static unsigned generation, released;
+static unsigned generation;
+extern unsigned nx769j_console_cdc_only;
+
+static int handed_off(void)
+{
+    return __atomic_load_n(&nx769j_console_cdc_only, __ATOMIC_ACQUIRE) != 0;
+}
 static IOSimpleLock *row_lock;
 static struct nx_boot_log logbook;
 static unsigned cursor;
 
 void nx769j_panel_prepare(void)
 {
+    if (handed_off()) return;
     __atomic_fetch_or(&generation, 1u, __ATOMIC_ACQ_REL);
     // Drain a scanline begun on another XNU core. The odd ticket prevents
     // new writers until the entire frame has been copied and classified.
-    if (row_lock && !__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
+    if (row_lock && !handed_off()) {
         IOSimpleLockLock(row_lock);
         IOSimpleLockUnlock(row_lock);
     }
 }
 
+static int release_panel(void)
+{
+    if (handed_off()) return 0;
+    nx769j_panel_prepare();
+    return !__atomic_exchange_n(&nx769j_console_cdc_only, 1u, __ATOMIC_ACQ_REL);
+}
+
+/* A confirmed scanout owns a different surface. No CPU copy number or
+ * readable GOP view exists for that page. Never invoke this at submission. */
+void nx769j_direct_content_latched(void)
+{
+    if (release_panel())
+        printf("NX769J panel handoff direct=latched console=cdc-only\n");
+}
+
 void nx769j_panel_complete(int logo, unsigned copy)
 {
-    if (__atomic_load_n(&released, __ATOMIC_ACQUIRE)) return;
+    if (handed_off()) return;
     if (!logo) {
-        nx769j_panel_prepare();
-        __atomic_store_n(&released, 1, __ATOMIC_RELEASE);
-        printf("NX769J panel handoff copy=%u\n", copy);
+        if (release_panel())
+            printf("NX769J panel handoff copy=%u console=cdc-only\n", copy);
         return;
     }
     __atomic_add_fetch(&generation, 1u, __ATOMIC_RELEASE);
@@ -87,28 +112,36 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
 {
     const char *title = fault ? "NX769J   XNU PANIC   |   USB CDC" :
         (ticket ? "NX769J   iOS 27   |   XNU + GOP   |   USB CDC" : "NX769J   iOS 27   |   XNU   |   USB CDC");
+    // Before the first producer the whole GOP belongs to the boot log.
+    // A verified logo grants only the original strip at the top. A real
+    // content frame closes all rendering, including the panic path.
+    const unsigned visible = log->serial < NX_LOG_ROWS ? log->serial : NX_LOG_ROWS;
+    const unsigned height = ticket ? (NX_LOGO_ROWS + 1u) * 32u : NX_PANEL_H;
     unsigned checked = 0, body = 0;
-    for (unsigned y = 0; y < NX_LOG_HEIGHT; y++) {
-        unsigned row = y / 32;
-        const char *text = row ? log->lines[(log->next + row - 1) % NX_LOG_ROWS] : title;
-        unsigned ink = !row ? (fault ? 0xffff7050u : 0xff53e0f0u) :
-            (row == NX_LOG_ROWS ? 0xffffffffu : 0xffc5d4e0u);
-        // Never wait for a possibly parked CPU in panic context.
+    for (unsigned y = 0; y < height; y++) {
+        const unsigned row = y / 32;
+        const unsigned last = (log->next + NX_LOG_ROWS - 1) % NX_LOG_ROWS;
+        const char *text = row ? log->lines[(log->next + NX_LOG_ROWS - NX_LOGO_ROWS + row - 1) % NX_LOG_ROWS] : title;
+        const unsigned ink = !row ? (fault ? 0xffff7050u : 0xff53e0f0u) :
+            (row == NX_LOGO_ROWS ? 0xffffffffu : 0xffc5d4e0u);
         if (!IOSimpleLockTryLock(row_lock)) return 0;
-        int ok = __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == ticket && mapping_valid();
+        int ok = !handed_off() && __atomic_load_n(&generation, __ATOMIC_ACQUIRE) == ticket && mapping_valid();
         if (ok) {
-            volatile uint32_t *line = (volatile uint32_t *)vinfo.v_baseaddr + (NX_LOG_Y + y) * NX_PANEL_W + NX_LOG_X;
-            nx_log_scanline(line, iso_font, text, y % 32, ink);
-            if (!row && !(y & 1)) {
-                unsigned bits = iso_font['N' * 16 + y / 2];
+            volatile uint32_t *line = (volatile uint32_t *)vinfo.v_baseaddr +
+                (ticket ? NX_LOG_Y + y : y) * NX_PANEL_W;
+            if (ticket) nx_log_scanline(line + NX_LOG_X, iso_font, text, y % 32, ink);
+            else nx_boot_row(line, iso_font, log, y, title, 20, fault);
+            line += NX_LOG_X;
+            if (y / 32 == (ticket ? 0u : 1u) && !(y & 1)) {
+                unsigned bits = iso_font['N' * 16 + y % 32 / 2];
                 for (unsigned bit = 0; bit < 8; bit++)
-                    if ((bits & (1u << bit)) && line[2 * bit] == ink) checked++;
-            } else if (row == NX_LOG_ROWS && !(y & 1)) {
-                // Verify that the newest line has actual glyphs in the GOP
-                // mapping. Never echo its potentially sensitive text to USB.
-                for (unsigned x = 0; x < NX_LOG_COLUMNS && text[x]; x++) {
-                    unsigned bits = iso_font[(unsigned char)text[x] * 16 + (y % 32) / 2];
-                    if (bits && line[x * 16 + 2 * __builtin_ctz(bits)] == ink) body++;
+                    if ((bits & (1u << bit)) && line[2 * bit] == (ticket ? ink : 0xff69d9f5u)) checked++;
+            } else if (visible && row == (ticket ? NX_LOGO_ROWS : NX_LOG_Y / 32 + visible - 1) && !(y & 1)) {
+                const char *newest = log->lines[last];
+                for (unsigned x = 0; x < NX_LOG_COLUMNS && newest[x]; x++) {
+                    unsigned bits = iso_font[(unsigned char)newest[x] * 16 + (y % 32) / 2];
+                    if (bits && line[x * 16 + 2 * __builtin_ctz(bits)] ==
+                        (ticket ? ink : 0xffffffffu)) body++;
                 }
             }
         }
@@ -122,7 +155,7 @@ static int paint(const struct nx_boot_log *log, unsigned ticket, int fault)
 static void panel_worker(void *unused, wait_result_t result)
 {
     unsigned last_ticket = ~0u, last_serial = 0;
-    while (!__atomic_load_n(&released, __ATOMIC_ACQUIRE)) {
+    while (!handed_off()) {
         unsigned ticket = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
         if (!(ticket & 1)) {
             consume(&logbook, &cursor);
@@ -263,7 +296,7 @@ void nx769j_panel_panic(void)
     static struct nx_boot_log fault;
     unsigned ticket = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || (ticket & 1) ||
-        __atomic_load_n(&released, __ATOMIC_ACQUIRE) || !mapping_valid()) return;
+        handed_off() || !mapping_valid()) return;
     unsigned pos = 0;
     consume(&fault, &pos);
     if (fault.length) nx_log_byte(&fault, '\n');

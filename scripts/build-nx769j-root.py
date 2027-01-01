@@ -2,6 +2,7 @@
 """Build and verify the 24A446 read-only unixnu image on the host. No device access."""
 import argparse
 import hashlib
+import os
 import json
 from pathlib import Path
 import runpy
@@ -255,6 +256,41 @@ def manifest(total, rows):
     return data
 
 
+def fresh_read(stream):
+    """Request a new read of this regular file on Linux, leaving other files alone."""
+    if sys.platform == 'linux':
+        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def stream_root(header, inputs, rows, total, output=None):
+    """Hash the exact manifest stream, including zero padding, with optional materialization."""
+    whole = hashlib.sha256()
+    def emit(block):
+        whole.update(block)
+        if output is not None:
+            require(output.write(block) == len(block), 'short root image write')
+    emit(header)
+    cursor = len(header)
+    for row in rows:
+        gap = row['offset'] - cursor
+        require(0 <= gap < MIB, 'invalid root window offset')
+        emit(bytes(gap))
+        digest = hashlib.sha256()
+        size = 0
+        with inputs[row['name']].open('rb') as source:
+            fresh_read(source)
+            while block := source.read(4 * MIB):
+                digest.update(block)
+                size += len(block)
+                emit(block)
+        require(size == row['size'] and digest.hexdigest() == row['sha256'],
+                'root source changed: ' + row['name'])
+        cursor = row['offset'] + size
+    require(0 <= total - cursor < MIB, 'invalid root trailer')
+    emit(bytes(total - cursor))
+    return whole.hexdigest()
+
+
 def verify_image(path, total, rows, image_bytes=0):
     require(path.stat().st_size == (image_bytes or total), 'wrong image size')
     whole = hashlib.sha256()
@@ -311,8 +347,10 @@ def sign(name, raw, pins, cache, kit, library, work, policies):
     expected = pins[name.lower() + '_image_sha256']
     require(raw.is_file() and raw.stat().st_size % 4096 == 0, 'expected a raw APFS disk')
     with raw.open('rb') as f:
+        fresh_read(f)
         require(hashlib.file_digest(f, 'sha256').hexdigest() == expected, name + ' does not match the profile')
         f.seek(0)
+        fresh_read(f)
         record = signer['make'](f, raw.stat().st_size, cache / 'owner.pem', cache / 'owner-public.pem',
                                 uuid.UUID(identity), 1, work)
     require(record['image_sha256'] == expected, name + ' changed while signing')
@@ -323,6 +361,8 @@ def sign(name, raw, pins, cache, kit, library, work, policies):
     else:
         shutil.copyfile(anchor, key)
     report = policies / (name + '.verification.json')
+    with raw.open('rb') as source:
+        fresh_read(source)
     subprocess.run([sys.executable, str(kit / 'tools/verify_image.py'), '--library', str(library),
                     '--manifest', str(work / 'manifest.bin'), '--trusted-key', str(key), '--image', str(raw),
                     '--volume-uuid', identity, '--minimum-generation', '1', '--output', str(report)], check=True)
@@ -356,6 +396,12 @@ def build(args):
             args.data, json.loads(args.userland_report.read_text(encoding='utf-8')))
     inputs = {'OS': args.os, 'SystemOS': args.systemos}
     target.parent.mkdir(parents=True, exist_ok=True)
+    if args.new_owner:
+        # A new trust anchor belongs only to a new test installation.
+        cache.mkdir(mode=0o700, parents=True, exist_ok=False)
+        runpy.run_path(str(DEVICE / 'scripts/make-root-policies.py'))['owner_key'](cache)
+    require(all((cache / name).is_file() for name in ('owner.pem', 'owner-public.pem')),
+            'provide the matching owner key pair or use --new-owner in an isolated fresh checkout')
     policies.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp, tempfile.TemporaryDirectory(dir=policies.parent) as staging:
         work, bundle = Path(tmp), Path(staging)
@@ -370,25 +416,24 @@ def build(args):
         total, rows = layout(volumes, capacity, capacity - limit + ROOT_GUARD)
         image = result / 'unixnu.img'
         header = manifest(total, rows)
-        with image.open('xb') as out:
-            out.write(header)
-            for row in rows:
-                out.seek(row['offset'])
-                with inputs[row['name']].open('rb') as source:
-                    shutil.copyfileobj(source, out, 4 * MIB)
-                require(out.tell() == row['offset'] + row['size'], 'input size changed')
-            out.truncate(total)
-        # Root updates must never include the live Data container or the historical overlay.
-        digest = verify_image(image, total, rows)
+        if args.policies_only:
+            (result / 'manifest.bin').write_bytes(header)
+            digest = stream_root(header, inputs, rows, total)
+        else:
+            with image.open('xb') as out:
+                digest = stream_root(header, inputs, rows, total, out)
+            require(verify_image(image, total, rows) == digest, 'root readback differs from input stream')
         report = dict(profile=PROFILE, target_partition='unixnu', partition_bytes=capacity,
                       image_bytes=total, manifest_bytes=total, data=data,
+                      image_written=not args.policies_only,
                       image_sha256=digest, manifest_sha256=hashlib.sha256(header).hexdigest(),
                       windows=rows[:2], objects=rows[2:], volumes=volumes, hardware_tested=False)
         (result / 'unixnu.json').write_text(json.dumps(report, indent=2) + '\n')
         (bundle / 'unixnu.json').write_bytes((result / 'unixnu.json').read_bytes())
         result.rename(target)
         Path(staging).rename(policies)
-        print(f'PASS unixnu {total} bytes SHA-256 {digest}')
+        mode = 'verified stream only' if args.policies_only else 'image and readback'
+        print(f'PASS unixnu ({mode}) {total} bytes SHA-256 {digest}')
 
 
 if __name__ == '__main__':
@@ -398,4 +443,8 @@ if __name__ == '__main__':
     parser.add_argument('--data', type=Path, help='validate a separate 4 GiB raw Data staging copy only')
     parser.add_argument('--userland-report', type=Path,
                         help='JSON emitted with the Data container wallpaper/preferences checks')
+    parser.add_argument('--new-owner', action='store_true',
+                        help='Create an isolated test owner only if the entire verified-root directory is absent')
+    parser.add_argument('--policies-only', action='store_true',
+                        help='Verify all input bytes and emit signed policies, block tables and manifest without writing unixnu.img')
     build(parser.parse_args())

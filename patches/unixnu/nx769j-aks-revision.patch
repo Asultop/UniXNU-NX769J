@@ -1,0 +1,7 @@
+diff --git a/drivers/AppleKeyStoreState b/drivers/AppleKeyStoreState
+index 25b0619f..2051df32 160000
+--- a/drivers/AppleKeyStoreState
++++ b/drivers/AppleKeyStoreState
+@@ -1 +1 @@
+-Subproject commit 25b0619fcd700be9e3d0289c7a6b7404a6f69df5
++Subproject commit 2051df32d057e101848fee7ed94020df1ddce129

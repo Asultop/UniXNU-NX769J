@@ -1,0 +1,41 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -968,14 +968,31 @@
+ 	isb		sy
+ #endif /* T0SZ_USER != T0SZ_BOOT */
+ 
+-	mov		x19, lr
+-	// Convert CPU data PA to VA and set as first argument
+-	mov		x0, x21
+-	bl		EXT(phystokv)
++	// Publish CPACR_EL1 before the first compiler-generated SIMD instruction.
++	isb sy
++	// cpu_data_register publishes a PA/VA pair and cpu_start cleans it
++	// before CPU_ON. Recover that exact kernel alias without entering C
++	// with TPIDR_EL1 still clear. x21 is the validated physical CPU data.
++	adrp x9, EXT(CpuDataEntries)@page
++	add x9, x9, EXT(CpuDataEntries)@pageoff
++	add x10, x9, #(MAX_CPUS * 16)
++Lnx_pair_next:
++	ldr x11, [x9, CPU_DATA_PADDR]
++	cmp x11, x21
++	b.eq Lnx_pair_found
++	add x9, x9, #16
++	cmp x9, x10
++	b.lo Lnx_pair_next
++	b Lnx_pair_invalid
++Lnx_pair_found:
++	ldr x0, [x9, CPU_DATA_VADDR]
++	cbz x0, Lnx_pair_invalid
+ 	nx_secondary 9
+-
+-	mov		lr, x19
+-
++	b Lnx_pair_ready
++Lnx_pair_invalid:
++	nx_secondary 10
++	b .
++Lnx_pair_ready:
+ 	/* Return to arm_init() */
+ 	ret
+ 

@@ -115,7 +115,7 @@ The output directory must be new.
 export PATH="/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/llvm/bin:/usr/bin:$PATH"
 export UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0
 tree="$HOME/unixnu-out/upstream-fed8ee0a/resident/nx769j/ios-27.0.1-24A446/nx769j_ios27_resident/tree"
-android=/mnt/d/Unixnu-build/out/ios27/android-live-20261215
+android=out/ios27/android-live-20261215
 work=$(mktemp -d)
 python3 -B scripts/build-nx769j-sensors.py --tree "$tree" --android "$android" --out "$work/ssc"
 llvm-ar t "$work/ssc/libNX769JSsc.a"

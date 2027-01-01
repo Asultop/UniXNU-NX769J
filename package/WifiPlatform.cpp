@@ -6,7 +6,7 @@
 #include <IOKit/IOLib.h>
 #include "WifiPlatformDma.h"
 #include "battery/adsp/ProxyPower.h"
-#include "../drivers/Unixnu-sm8650-common/kits/Sm8650Platform/Sm8650GeniUart.h"
+#include "Sm8650GeniUart.h"
 
 extern "C" bool sm8650_apps_smmu_lock(void);
 extern "C" void sm8650_apps_smmu_unlock(void);

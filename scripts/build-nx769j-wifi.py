@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cross-compile the pinned Ath12kWifi core and NX769J board objects under WSL."""
+from nx769j_soc import soc_root
 import argparse
 from collections import Counter
 import hashlib
@@ -91,14 +92,14 @@ def compile_board(tree, work, module):
     for name in ('Nx769jWcnPower', 'Nx769jWifiProvider', 'WifiRuntime', 'WifiPcieLink', 'WifiPlatform', 'WifiNet', 'WifiWorker'):
         source = ROOT / 'package' / (name + '.cpp')
         obj = work / (name + '.o')
-        args = command(record, obj, source, tree) + ['-I', module / 'include', '-I', work,
+        args = command(record, obj, source, tree) + ['-I', module / 'include', '-I', work, '-I', soc_root(ROOT) / 'kits/Sm8650Platform',
                                                    f'-fdebug-prefix-map={work}=NX769J-WCN',
                                                    f'-fmacro-prefix-map={work}=NX769J-WCN']
         subprocess.run(args, check=True, cwd=record['directory'])
         objects.append(obj)
     c = runpy.run_path(str(ROOT / 'scripts/build-nx769j-camera.py'))
     record = json.loads((tree / c['RECIPES'] / 'bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
-    source = ROOT / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform/Sm8650AppsSmmu.c'
+    source = soc_root(ROOT) / 'kits/Sm8650Platform/Sm8650AppsSmmu.c'
     obj = work / 'Sm8650AppsSmmu.o'
     subprocess.run(c['compile_command'](record, source, obj, []), check=True, cwd=record['directory'])
     objects.append(obj)

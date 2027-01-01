@@ -1,0 +1,251 @@
+Observe 24A446 ReportCrash and ReportCrashService image lifetimes on the
+Resident development kernel. Match the saved exec path before execargs_free,
+then confirm the same process generation at NOTE_EXEC and proc_prepareexit.
+This diagnostic adds no file lookups, process references or exit actions.
+Track the first 32 separate coresymbolicationd activations and summarize
+cache setup return codes on exit. Never log an argument, address or name.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1933,4 +1933,147 @@
+
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
++/* Only exact 24A446 images can claim one of these write-once slots.
++ * PID version changes on exec, while unique ID changes on PID reuse.
++ * The activation may still fail, so publish an exec only at NOTE_EXEC. */
++struct nx769j_report_slot {
++	uint64_t unique;
++	int pid, version;
++	unsigned route, phase;
++	unsigned operations[5], lost;
++};
++static struct nx769j_report_slot nx769j_reports[16];
++static struct nx769j_report_slot nx769j_symbols[32];
++static unsigned nx769j_report_count, nx769j_symbol_count;
++
++static unsigned
++nx769j_report_image(proc_t p)
++{
++	static const uint8_t agent[16] = {
++		0xca, 0xbd, 0xd6, 0xc4, 0x21, 0xe4, 0x35, 0x9e,
++		0x9d, 0x38, 0x1c, 0x35, 0x41, 0xfa, 0x43, 0xbd
++	};
++	static const uint8_t service[16] = {
++		0x27, 0x6c, 0x15, 0xe9, 0x78, 0xb9, 0x3b, 0xe9,
++		0x91, 0xcf, 0x34, 0xfc, 0xcc, 0xb6, 0xc1, 0xf7
++	};
++	static const uint8_t symbol[16] = {
++		0x12, 0xbc, 0x3d, 0xbd, 0x20, 0xaa, 0x32, 0xf1,
++		0xa3, 0xc6, 0xef, 0xf8, 0x1f, 0x61, 0xf2, 0xb9
++	};
++	if (p->p_uuid[0] == agent[0] && !memcmp(p->p_uuid, agent, sizeof(agent))) return 1;
++	if (p->p_uuid[0] == service[0] && !memcmp(p->p_uuid, service, sizeof(service))) return 2;
++	if (p->p_uuid[0] == symbol[0] && !memcmp(p->p_uuid, symbol, sizeof(symbol))) return 3;
++	return 0;
++}
++
++/* Per-operation octets from low to high: successes, failures, first
++ * errno, expected mkdir EEXIST. Never spin on a concurrent return.
++ * Ignore unrelated startup opens before the first directory attempt. */
++void nx769j_symbol_return(proc_t, unsigned, int);
++void
++nx769j_symbol_return(proc_t p, unsigned op, int error)
++{
++	if (op >= 5 || error < 0 || nx769j_report_image(p) != 3 || proc_is_shadow(p)) return;
++	const unsigned count = __atomic_load_n(&nx769j_symbol_count, __ATOMIC_RELAXED);
++	for (unsigned i = 0; i < count && i < 32; i++) {
++		struct nx769j_report_slot *slot = &nx769j_symbols[i];
++		if (__atomic_load_n(&slot->phase, __ATOMIC_ACQUIRE) != 2 ||
++		    slot->pid != proc_getpid(p) || slot->version != proc_pidversion(p) ||
++		    slot->unique != proc_uniqueid(p)) continue;
++		if (op && !__atomic_load_n(&slot->operations[0], __ATOMIC_RELAXED)) return;
++		unsigned *word = &slot->operations[op];
++		unsigned old = __atomic_load_n(word, __ATOMIC_RELAXED);
++		const unsigned shift = !error ? 0 : !op && error == EEXIST ? 24 : 8;
++		unsigned value = old + (1u << shift);
++		if (shift == 8 && !(old & 0xff0000u)) value |= (unsigned)error << 16;
++		if (error > 255 || ((old >> shift) & 255u) == 255u ||
++		    !__atomic_compare_exchange_n(word, &old, value, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++			__atomic_store_n(&slot->lost, 1u, __ATOMIC_RELAXED);
++		return;
++	}
++}
++
++static void
++nx769j_report_capture(proc_t p, const struct image_params *imgp)
++{
++	const unsigned image = nx769j_report_image(p);
++	if (!image || !imgp->ip_strings || !imgp->ip_startargv ||
++	    imgp->ip_startargv <= imgp->ip_strings) return;
++	const char *path = imgp->ip_strings;
++	const size_t bytes = (size_t)(imgp->ip_startargv - path);
++	/* Include the terminator. Never truncate into a fixed basename buffer. */
++#define NX_REPORT_PATH(s) (bytes >= sizeof(EXECUTABLE_KEY s) && \
++	!memcmp(path, EXECUTABLE_KEY s, sizeof(EXECUTABLE_KEY s)))
++#define NX_REPORT_XPC "/XPCServices/ReportCrashService.xpc/ReportCrashService"
++	unsigned route = 0;
++	if (image == 3) {
++		if (NX_REPORT_PATH("/System/Library/PrivateFrameworks/CoreSymbolication.framework/coresymbolicationd")) route = 5;
++	} else if (image == 1) {
++		if (NX_REPORT_PATH("/System/Library/CoreServices/ReportCrash")) route = 1;
++	} else if (NX_REPORT_PATH("/System/Library/CoreServices" NX_REPORT_XPC)) {
++		route = 2;
++	} else if (NX_REPORT_PATH("/System/Library/Frameworks/OSAnalytics.framework" NX_REPORT_XPC)) {
++		route = 3;
++	} else if (NX_REPORT_PATH("/System/Library/PrivateFrameworks/OSAnalyticsPrivate.framework" NX_REPORT_XPC)) {
++		route = 4;
++	}
++#undef NX_REPORT_XPC
++#undef NX_REPORT_PATH
++	int early = 0;
++	unsigned *counter = image == 3 ? &nx769j_symbol_count : &nx769j_report_count;
++	const unsigned limit = image == 3 ? 32 : 16;
++	if (!route || proc_getpid(p) <= 1 || !proc_uniqueid(p) ||
++	    !PE_parse_boot_argn("nx769j-cdc-early", &early, sizeof(early)) || early != 1 ||
++	    __atomic_load_n(counter, __ATOMIC_RELAXED) >= limit) return;
++	const unsigned i = __atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED);
++	if (i >= limit) return;
++	struct nx769j_report_slot *slot = image == 3 ? &nx769j_symbols[i] : &nx769j_reports[i];
++	slot->unique = proc_uniqueid(p);
++	slot->pid = proc_getpid(p);
++	slot->version = proc_pidversion(p);
++	slot->route = route;
++	__atomic_store_n(&slot->phase, 1u, __ATOMIC_RELEASE);
++}
++
++void nx769j_report_process_event(proc_t, bool, int);
++void
++nx769j_report_process_event(proc_t p, bool exiting, int status)
++{
++	const unsigned image = nx769j_report_image(p);
++	if (!image || proc_is_shadow(p)) return;
++	unsigned *counter = image == 3 ? &nx769j_symbol_count : &nx769j_report_count;
++	const unsigned count = __atomic_load_n(counter, __ATOMIC_RELAXED);
++	const unsigned phase = exiting ? 2u : 1u;
++	for (unsigned i = 0; i < count && i < (image == 3 ? 32u : 16u); i++) {
++		struct nx769j_report_slot *slot = image == 3 ? &nx769j_symbols[i] : &nx769j_reports[i];
++		if (__atomic_load_n(&slot->phase, __ATOMIC_ACQUIRE) != phase ||
++		    slot->pid != proc_getpid(p) || slot->version != proc_pidversion(p) ||
++		    slot->unique != proc_uniqueid(p) ||
++		    (slot->route == 5 ? 3u : slot->route == 1 ? 1u : 2u) != image) continue;
++		unsigned expected = phase;
++		const unsigned long long sample_tick = mach_absolute_time();
++		if (!__atomic_compare_exchange_n(&slot->phase, &expected, phase + 1u, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
++		if (image == 3) {
++			printf("NX769J CSYM %s n=%u pid=%d gen=%u status=0x%x ticks=%llu\n",
++			    exiting ? "exit" : "exec", i + 1, slot->pid, (unsigned)slot->version,
++			    (unsigned)status, sample_tick);
++			if (exiting) {
++#define NX_SYM_RESULT(op) __atomic_load_n(&slot->operations[op], __ATOMIC_RELAXED)
++				printf("NX769J CSYM io n=%u pid=%d gen=%u d=%x o=%x c=%x t=%x m=%x lost=%u\n",
++				    i + 1, slot->pid, (unsigned)slot->version, NX_SYM_RESULT(0), NX_SYM_RESULT(1),
++				    NX_SYM_RESULT(2), NX_SYM_RESULT(3), NX_SYM_RESULT(4),
++				    __atomic_load_n(&slot->lost, __ATOMIC_RELAXED));
++#undef NX_SYM_RESULT
++			}
++			return;
++		}
++		printf("NX769J REPORT %s n=%u route=%u pid=%d gen=%u status=0x%x ticks=%llu\n",
++		    exiting ? "exit" : "exec", i + 1, slot->route, slot->pid,
++		    (unsigned)slot->version, (unsigned)status, sample_tick);
++		return;
++	}
++}
++
+ /* The two ClockPoster executables are hard links on 24A446. Record the
+  * saved exec spelling independently of the inode's reported parent.
+@@ -2943,4 +3086,5 @@
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
+ 	if (!error) nx769j_poster_exec(p, imgp);
++	if (!error) nx769j_report_capture(p, imgp);
+ #endif
+ 	goto done;
+@@ -5790,4 +5934,7 @@
+ #if DEVELOPMENT || DEBUG
+ 		if (!error) nx769j_storage_exec(p);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++		if (!error) nx769j_report_process_event(p, false, 0);
++#endif
+ #endif
+ 		proc_knote(p, NOTE_EXEC);
+@@ -6434,4 +6581,7 @@
+ #if DEVELOPMENT || DEBUG
+ 		if (!error) nx769j_storage_exec(p);
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++		if (!error) nx769j_report_process_event(p, false, 0);
++#endif
+ #endif
+ 		if (!error) {
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2179,4 +2179,8 @@
+
+ #if DEVELOPMENT || DEBUG
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO
++	extern void nx769j_report_process_event(proc_t, bool, int);
++	nx769j_report_process_event(p, true, rv);
++#endif
+ 	nx769j_boot_exit(p, rv);
+ #endif
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -27,4 +27,39 @@
+ #if defined(NX769J_RESIDENT_IO)
+ #include <sys/fcntl.h>
++#if NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
++#include <sys/mman.h>
++extern void nx769j_symbol_return(proc_t, unsigned, int);
++/* Only the scalar shapes used by 24A446 cache setup. Never inspect
++ * a pathname, buffer, file descriptor, mapping address or return value. */
++static inline void
++nx769j_symbol_observe(proc_t p, uthread_t ut, unsigned code, int error)
++{
++	unsigned op;
++	switch (code) {
++	case SYS_mkdir:
++	case SYS_mkdirat:
++		if (((unsigned)ut->uu_arg[code == SYS_mkdir ? 1 : 2] & 0777u) != 0700u) return;
++		op = 0;
++		break;
++	case SYS_open:
++	case SYS_open_nocancel:
++	case SYS_openat:
++	case SYS_openat_nocancel: {
++		const unsigned flags = (unsigned)ut->uu_arg[code == SYS_open || code == SYS_open_nocancel ? 1 : 2];
++		if ((flags & O_ACCMODE) != O_RDWR) return;
++		op = flags & O_CREAT ? 2 : 1;
++		break;
++	}
++	case SYS_ftruncate: op = 3; break;
++	case SYS_mmap:
++		if ((unsigned)ut->uu_arg[2] != (PROT_READ | PROT_WRITE) ||
++		    ((unsigned)ut->uu_arg[3] & (MAP_SHARED | MAP_PRIVATE | MAP_ANON)) != MAP_SHARED) return;
++		op = 4;
++		break;
++	default: return;
++	}
++	if (p && error >= 0 && p->p_uuid[0] == 0x12) nx769j_symbol_return(p, op, error);
++}
++#endif
+ #endif
+ #include <sys/kdebug.h>
+@@ -237,5 +272,8 @@
+ 		}
+ 	}
++#if NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
++	nx769j_symbol_observe(proc, uthread, code, error);
++#endif
+ #endif
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+
+@@ -318,6 +356,9 @@
+ #endif /* DEBUG || DEVELOPMENT */
+
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && (DEVELOPMENT || DEBUG)
++	nx769j_symbol_observe(proc, uthread, code, error);
++#endif
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+
+ 	/*
+ 	 * Get index into sysent table

@@ -9,6 +9,8 @@
 
 #include "Nx769jDpuSmmu.h"
 #include "Nx769jScanoutMode.h"
+#include "dpu/z60u/NX721JDpuRoute26.h"
+#include "dpu/z60u/ZornDpuPages26.h"
 #include "../usb/AppsSmmuLock.h"
 
 extern "C" {
@@ -38,6 +40,13 @@ Probe gProbe;
 Context gInstalled;
 bool gStarted;
 bool gOccupied[kSlots];
+unsigned gPageCount[kSlots];
+// K80 ZornDpuSmmu26::tryPresent cold binding audit. The display lock
+// serializes the scratch space. Keep its 64 KiB off the kernel stack.
+ZornDpuPages26 gPageAudit{};
+uint64_t gTablePhysical;
+constexpr unsigned kGopSlots = 4;
+static_assert(kSlotBytes == ZornDpuPages26::MaxPages * 4096u && kGopSlots <= kSlots);
 
 // All callers supply a physical register address, including context-bank reads.
 volatile uint32_t *reg(uint64_t address)
@@ -148,6 +157,23 @@ bool ready()
     return (__atomic_load_n(&nx769j_display_dpu_state, __ATOMIC_ACQUIRE) & kReady) != 0;
 }
 
+// Read only. A new overlapping stream or peer in our context bank is
+// invisible to a check of the selected SMR/S2CR pair alone.
+bool routeUnchanged()
+{
+    NxDpuRoute26::Route r{};
+    const auto read = [](uint32_t off) { return read32(kSmmuBase + off); };
+    const auto result = NxDpuRoute26::sample(read, r, gProbe.smr);
+    if (result == NxDpuRoute26::Result::Confirmed && r.slot == gProbe.slot &&
+        r.bank == gProbe.bank && r.s2cr == gProbe.s2cr && r.attributes == gProbe.cba2r &&
+        read(0x1000u + 4 * r.bank) == gProbe.cbar) return true;
+    static unsigned rejects;
+    const auto n = ++rejects;
+    if (!(n & (n - 1)))
+        printf("NX769J Z60U DPU route=refused census=%u count=%u\n", unsigned(result), n);
+    return false;
+}
+
 void reportInspection(const char *stage, const Inspection &d)
 {
     printf("NX769J DISPLAY SMMU inspect=%s why=%s cr0=%x id=%x/%x/%x valid_seen=%u "
@@ -164,11 +190,25 @@ bool mapSlot(unsigned slot, const uint64_t *pages, unsigned count)
     // The display work loop releases an idle slot before completing its old
     // descriptor. A failed release must keep that descriptor pinned.
     if (!ready() || gOccupied[slot] == (count != 0)) return false;
-    if (read32(gCb) != kActive || !matches(gInstalled) || (read32(gCb + 0x58) & kFaults) ||
+    if (!routeUnchanged() || read32(gCb) != kActive || !matches(gInstalled) ||
+        (read32(gCb + 0x58) & kFaults) || (read32(gCb + 0x7f4) & 1u) ||
         read32(kSmmuBase + 0x800 + 4 * gProbe.slot) != gProbe.smr ||
         read32(kSmmuBase + 0xc00 + 4 * gProbe.slot) != gProbe.s2cr) {
         __atomic_store_n(&nx769j_display_dpu_state, 0, __ATOMIC_RELEASE);
         printf("NX769J DISPLAY SMMU slot=%u context-lost\n", slot);
+        return false;
+    }
+    // The GOP owns slots 0..3. Companion apertures 4..7 are independent
+    // aliases by design. Compare every incoming GOP page to all GOP slots,
+    // the complete splash and every page of the contiguous table allocation.
+    if (count && slot < kGopSlots &&
+        !gPageAudit.disjoint(pages, count, kSplash, kSplashEnd, kTableBytes / 4096u,
+            [](unsigned i) { return gTablePhysical + uint64_t(i) * 4096u; },
+            slotTable(gTables, 0), kGopSlots, gLeafAttrs | 3u)) {
+        static unsigned rejects;
+        const auto n = ++rejects;
+        if (!(n & (n - 1)))
+            printf("NX769J Z60U DPU pages=refused slot=%u count=%u\n", slot, n);
         return false;
     }
     if (!fillSlot(gTables, slot, pages, count, gLeafAttrs, gProbe.inputBits)) return false;
@@ -186,10 +226,26 @@ bool mapSlot(unsigned slot, const uint64_t *pages, unsigned count)
         printf("NX769J DISPLAY SMMU slot=%u count=%u sync-failed\n", slot, count);
         return false;
     }
+    gPageCount[slot] = count;
     gOccupied[slot] = count != 0;
     return true;
 }
 } // namespace
+
+// The presenter calls this at admission and before retiring an old slot.
+// Neither a busy mapping writer nor a changed route grants a receipt.
+extern "C" bool nx769j_display_dpu_route(void)
+{
+    if (!ready() || !gLock || !IOLockTryLock(gLock)) return false;
+    const bool valid = ready() && routeUnchanged() && read32(gCb) == kActive &&
+        matches(gInstalled) && !(read32(gCb + 0x58) & kFaults) && !(read32(gCb + 0x7f4) & 1u);
+    // A conclusive loss of the display domain cannot be repaired by a
+    // later matching read. Existing mappings stay pinned. Lock contention
+    // above is a transient refusal and never revokes the domain.
+    if (!valid) __atomic_store_n(&nx769j_display_dpu_state, 0, __ATOMIC_RELEASE);
+    IOLockUnlock(gLock);
+    return valid;
+}
 
 extern "C" uint32_t nx769j_display_dpu_map(unsigned slot, const uint64_t *pages, unsigned count)
 {
@@ -290,7 +346,8 @@ extern "C" void nx769j_display_dpu_start(void)
         current.slot != gProbe.slot || current.bank != gProbe.bank ||
         current.smr != gProbe.smr || current.s2cr != gProbe.s2cr ||
         current.pages != gProbe.pages || current.asid != gProbe.asid || current.sctlr != gProbe.sctlr ||
-        current.cbar != gProbe.cbar || current.cba2r != gProbe.cba2r || !matches(old)) {
+        current.cbar != gProbe.cbar || current.cba2r != gProbe.cba2r ||
+        !routeUnchanged() || !matches(old)) {
         reportInspection("recheck", second);
         releaseResources();
         printf("NX769J DISPLAY SMMU start=context-changed\n");
@@ -321,6 +378,7 @@ extern "C" void nx769j_display_dpu_start(void)
         return;
     }
 
+    gTablePhysical = tablePhysical;
     __atomic_store_n(&nx769j_display_dpu_state, kReady | gProbe.bank, __ATOMIC_RELEASE);
     printf("NX769J DISPLAY SMMU start=ok stream=%04x slot=%u bank=%u window=0x%x "
            "table=0x%llx groups=%u valid=%u bits=%u asid=%u fsr=0x%x us=%u\n",
@@ -334,4 +392,23 @@ extern "C" void nx769j_display_dpu_retire(void)
     // the lifecycle publication; a future carrier must restore the saved
     // context before freeing tables or handing the window back.
     __atomic_store_n(&nx769j_display_dpu_state, 0, __ATOMIC_RELEASE);
+}
+
+// Only a published slot in the current display domain may be used as a fence key.
+extern "C" const uint64_t *nx769j_display_dpu_checked_leaves(uint32_t iova, unsigned pages)
+{
+    using namespace nx769j_dpu_smmu;
+    unsigned slot = (iova - kWindow) / kSlotBytes;
+    if (iova < kWindow || slot >= kSlots || iova != kWindow + slot*kSlotBytes ||
+        !ready() || !gLock || !IOLockTryLock(gLock)) return nullptr;
+    const bool valid = ready() && gOccupied[slot] && (!pages || pages == gPageCount[slot]) &&
+        read32(gCb)==kActive && matches(gInstalled) && !(read32(gCb+0x58)&kFaults) &&
+        read32(kSmmuBase+0x800+4*gProbe.slot)==gProbe.smr &&
+        read32(kSmmuBase+0xc00+4*gProbe.slot)==gProbe.s2cr;
+    auto result = valid ? slotTable(gTables,slot) : nullptr;
+    IOLockUnlock(gLock);
+    return result;
+}
+extern "C" const uint64_t *nx769j_display_dpu_leaves(uint32_t iova) {
+    return nx769j_display_dpu_checked_leaves(iova,0);
 }

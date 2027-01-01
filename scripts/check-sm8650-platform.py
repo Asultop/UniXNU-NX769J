@@ -9,6 +9,7 @@ sibling UniXNU checkout, or from the archived reference copy in this workspace.
 """
 from __future__ import annotations
 
+from nx769j_soc import soc_root
 import os
 import shlex
 import shutil
@@ -18,12 +19,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# The submodule is authoritative; 3rds/ is the reference snapshot kept beside
-# it for audit. Prefer the submodule so the check validates what ships.
-SOC = ROOT / 'drivers/Unixnu-sm8650-common'
-if not (SOC / 'kits/Sm8650Platform').is_dir():
-    SOC = ROOT / '3rds/UniXNU-sm8650-common'
-NX769J = Path(__file__).resolve().parents[1]
+# Resolve the pinned SM8650 feed used by the firmware and kernel builds.
+SOC = soc_root(ROOT)
 KITS = SOC / 'kits/Sm8650Platform'
 TESTS = ROOT / 'package/tests'
 
@@ -122,7 +119,7 @@ def main() -> int:
         build_and_run(
             cc, 'sm8650-boot-reset-tests',
             [str(TESTS / 'Sm8650BootResetTests.c')],
-            [TESTS], room, link_flags=['-pthread'],
+            [TESTS], room, link_flags=['-pthread', '-D_DEFAULT_SOURCE'],
         )
         build_and_run(
             cc, 'sm8650-smmu-bypass-tests',
@@ -161,7 +158,7 @@ def main() -> int:
         # The DPU qualifier consumes Sm8650Mdss.h, so it proves the catalogue maps
         # into a real layout and that the gate refuses every deviation it names.
         build_and_run(cxx, 'nx769j-dpu-qualify-tests',
-                      [str(NX769J / 'package/tests/DpuQualify.cpp')], [KITS], room, standard='c++17')
+                      [str(ROOT / 'package/tests/DpuQualify.cpp')], [KITS], room, standard='c++17')
     print('PASS: sm8650 shared platform host checks')
     return 0
 

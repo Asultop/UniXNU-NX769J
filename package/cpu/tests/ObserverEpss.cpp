@@ -20,7 +20,7 @@ extern "C" void nx769j_kernel_heartbeat(unsigned trip) {
 }
 extern "C" uint32_t nx769j_gop_copy_number(void) { return copies; }
 static unsigned gpuSubmits;
-extern "C" uint32_t nx769j_compositor_submits(void) { return gpuSubmits; }
+extern "C" uint32_t native_adreno_submit_count(void) { return gpuSubmits; }
 static bool control, bcl, full = true, fullSpecified;
 static unsigned badSid, polls[8], wakes;
 extern "C" void nx769j_smp_wake(void) { ++wakes; }

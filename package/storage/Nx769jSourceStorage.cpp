@@ -5,10 +5,17 @@
 // SourceStorage.cpp start-up order with the board policy checks.
 #include "Nx769jRootMedia.h"
 
-// NativeUfs.cpp calls boot_progress_poll unconditionally in
-// NATIVE_UFS_SOURCE_API mode. The minimal kernel has no board diagnostic, so
-// a weak no-op keeps the archive linkable, as in sheng's SourceStorage.cpp.
-extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
+// NativeUfs calls this from the verification path. Keep it safe before IOKit starts.
+static uint64_t verifiedRootPolls;
+extern "C" void boot_progress_poll(void)
+{
+    __atomic_fetch_add(&verifiedRootPolls, 1, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t nx769j_verified_root_polls(void)
+{
+    return __atomic_load_n(&verifiedRootPolls, __ATOMIC_RELAXED);
+}
 
 static bool attempted;
 

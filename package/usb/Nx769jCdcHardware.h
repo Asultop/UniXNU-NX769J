@@ -246,7 +246,7 @@ static void trace_usb(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t 
         nx769j_cdc_smmu[1] = *usb2_reset_reg();
         nx769j_cdc_smmu[2] = *usb2_refclk;
         nx769j_cdc_smmu[3] = b;
-        nx769j_cdc_smmu[4] = read_core(NULL, DWC3_GUSB2PHYCFG(0));
+        nx769j_cdc_smmu[4] = 0; /* Reserved in the diagnostic record. */
         nx769j_cdc_smmu[5] = read_core(NULL, DWC3_GUSB3PIPECTL(0));
     } else if (event == DWC3_TRACE_DEVICE_EVENT)
         nx769j_cdc_stage = 0x800 | (a & 0xff);

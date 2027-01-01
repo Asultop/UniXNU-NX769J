@@ -1,0 +1,89 @@
+Validate the persistent preboot mount skeleton. Keep registry recovery in a separate volatile trial.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9019,7 +9019,15 @@
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/assets/J120.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
++#if defined(NX769J_HFS_PREBOOT) && NX769J_HFS_PREBOOT == 1
++	/* The D94 runtime owns the HFSX view. Never stack another set of
++	 * binds or override a failed mount with the older installer. */
++	if (!persistent) {
++		native_cryptex_os_view(p, scratch);
++	}
++#else
+ 	native_cryptex_os_view(p, scratch);
++#endif
+ 	if (!persistent) {
+ 		native_gestalt_cache_drop(p, scratch);
+ 		native_ls_store_drop(p, scratch);
+@@ -9531,6 +9539,10 @@
+ 	return error ? error : nx769j_ram_child(parent, name, true, child);
+ }
+ 
++#if defined(NX769J_HFS_PREBOOT) && NX769J_HFS_PREBOOT == 1
++#include "Nx769jPrebootReuse.inc"
++#endif
++
+ static int
+ nx769j_preboot_tree(vnode_t data_root)
+ {
+@@ -9540,6 +9552,19 @@
+ 	if (error == ENOENT) {
+ 		error = nx769j_ram_mkdir(data_root, names[0], &dirs[1]);
+ 	}
++#if defined(NX769J_HFS_PREBOOT) && NX769J_HFS_PREBOOT == 1
++	if (!error && !strcmp(vfs_statfs(vnode_mount(data_root))->f_fstypename, "hfs")) {
++		vnode_t existing = NULLVP;
++		int status = nx769j_ram_child(dirs[1], "preboot", true, &existing);
++		if (status != ENOENT) {
++			if (existing) vnode_put(existing);
++			vnode_put(dirs[1]);
++			if (!status) status = nx769j_hfs_preboot_tree(data_root);
++			printf("NX769J HFSX preboot reuse status=%d\n", status);
++			return status;
++		}
++	}
++#endif
+ 	/* System and usr are siblings, both below OS. */
+ 	for (unsigned i = 1; !error && i < 6; ++i) {
+ 		error = nx769j_ram_mkdir(dirs[i == 5 ? 4 : i], names[i], &dirs[i + 1]);
+@@ -9929,6 +9954,14 @@
+ 	kfree_data(scan, sizeof(*scan));
+ }
+ 
++#if defined(NX769J_HFS_LS_REBUILD)
++#if !defined(NX769J_HFS_PREBOOT) || NX769J_HFS_PREBOOT != 1
++#error "LaunchServices trial requires the validated preboot view"
++#endif
++extern int nx769j_hfs_shadow_active(void);
++#include "Nx769jLsShadow.inc"
++#endif
++
+ static void
+ nx769j_d94_runtime(proc_t p, user_addr_t scratch, vnode_t data_root, mount_t data_mount)
+ {
+@@ -9959,6 +9992,12 @@
+ 	if (error) printf("NX769J LS apps status=%d\n", error);
+ 	if (strcmp(vfs_statfs(data_mount)->f_fstypename, "hfs")) {
+ 		nx769j_ls_prepare(p, scratch, data_root, ready && !error);
++#if defined(NX769J_HFS_LS_REBUILD)
++	} else {
++		int status = !ready ? ENXIO : error;
++		if (!status) status = nx769j_ls_shadow_rebuild(p, scratch, data_root);
++		printf("NX769J LS shadow ready=%d apps=%d status=%d\n", ready, error, status);
++#endif
+ 	}
+ }
+ #endif /* NX769J_D94_RUNTIME */
+@@ -10451,6 +10490,9 @@
+ 		if (nx769j_desktop_arg("nx769j-wallpaper", 1)) {
+ 			nx769j_wallpaper_mount(p, scratch);
+ 		}
++#if defined(NX769J_HFS_PREBOOT) && NX769J_HFS_PREBOOT == 1 && !defined(NX769J_D94_RUNTIME)
++#error "HFSX preboot requires the D94 runtime"
++#endif
+ #if defined(NX769J_D94_RUNTIME)
+ 		nx769j_d94_runtime(p, scratch, data_root, data_mount);
+ #endif

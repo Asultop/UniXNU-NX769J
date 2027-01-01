@@ -211,7 +211,7 @@ does not prove a physical contact or UI response.
 Eight framework tests pass, including the real C++ touch adapter contract. The
 Goodix contact and shared-rail tests pass, and the real arm64e GoodixBus,
 GoodixTouch and adapter objects archive as
-`D:/Unixnu-build/out/r117-touch/provider3/libNX769JTouch.a` with SHA-256
+`out/r117-touch/provider3/libNX769JTouch.a` with SHA-256
 `7631b8297d8b4d6b4919be13e5d9c2319287ec2a5c6c9015bf21a7534a4d3f1b`. The
 native framework archive is SHA-256
 `d6583ced50ee1f798fc7d2ae32f88e033b7613d104a8e0ece33b1db109cc925d`.
@@ -239,7 +239,7 @@ set `NX769J_DRIVER_SANITIZERS=1` to run the same production C fixtures with
 ASan/UBSan. Nine boot cases cover profiles, default selection, failure,
 timeouts, reentry and dirty shutdown. The artifact report hashes adapters,
 coordinator, manifest and builder sources. Results for R115 are in
-`D:/Unixnu-build/out/r115-cdc/record.json`.
+`out/r115-cdc/record.json`.
 
 ## R115 CDC service
 
@@ -269,4 +269,4 @@ Native runtime integration still needs the actual native loader observer
 handoff, independent XNU heartbeat/thermal guard, HOT consumer migration and a
 complete native carrier before handset acceptance. The old panel worker is not
 started by native CDC. Evidence is in
-`D:/Unixnu-build/out/r115-cdc/record.json`; no flash occurred.
+`out/r115-cdc/record.json`; no flash occurred.

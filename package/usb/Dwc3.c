@@ -204,13 +204,7 @@ static int ep_command(struct dwc3 *d, unsigned ep, uint32_t cmd,
                       uint32_t p0, uint32_t p1, uint32_t p2)
 {
     uint32_t result;
-    uint32_t phy = rd(d, DWC3_GUSB2PHYCFG(0));
-    uint32_t suspend = DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8); /* ENBLSLPM */
-    int ret = 0;
     d->commands++;
-    /* DWC_usb31 1.90a guide 3.2.2, also Linux dwc3_send_gadget_ep_cmd:
-     * HS/FS endpoint commands require both PHY suspend controls disabled. */
-    if (phy & suspend) wr(d, DWC3_GUSB2PHYCFG(0), phy & ~suspend);
     wr(d, DWC3_DEPCMDPAR0(ep), p0);
     wr(d, DWC3_DEPCMDPAR1(ep), p1);
     wr(d, DWC3_DEPCMDPAR2(ep), p2);
@@ -219,20 +213,18 @@ static int ep_command(struct dwc3 *d, unsigned ep, uint32_t cmd,
      * The documented no-IOC sequence waits 1ms before buffer reuse. */
     if (d->usb31 && (cmd & 15u) == DWC3_DEPCMD_ENDTRANSFER) {
         d->io.delay_us(d->io.cookie, 1000);
-        goto out;
+        return 0;
     }
-    if (wait_mask(d, DWC3_DEPCMD(ep), DWC3_DEPCMD_CMDACT, 0)) { ret = -3; goto out; }
+    if (wait_mask(d, DWC3_DEPCMD(ep), DWC3_DEPCMD_CMDACT, 0)) return -3;
     result = rd(d, DWC3_DEPCMD(ep));
     /* Command status is a four-bit field, unlike the old m1n1 header. */
     if ((result >> 12) & 15u) {
         trace(d, DWC3_TRACE_COMMAND, (ep << 16) | cmd, result);
-        ret = -4; goto out;
+        return -4;
     }
     if ((cmd & 15u) == DWC3_DEPCMD_STARTTRANSFER)
         d->resource[ep] = DWC3_DEPCMD_GET_RSC_IDX(result);
-out:
-    if (phy & suspend) wr(d, DWC3_GUSB2PHYCFG(0), phy);
-    return ret;
+    return 0;
 }
 static int end_transfer(struct dwc3 *d, unsigned ep)
 {
@@ -686,18 +678,13 @@ static int controller_init(struct dwc3 *d)
     }
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
-    /* Wake both UTMI and PIPE PHY interfaces before CSFTRST so reset syncs
-     * complete even when a bootloader left suspend/ENBLSLPM asserted. */
-    wr(d, DWC3_GUSB2PHYCFG(0),
-       rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
+    /* Retain the board's USB2 power policy through reset and endpoint setup. */
     wr(d, DWC3_GUSB3PIPECTL(0),
        rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
     d->io.delay_us(d->io.cookie, 1000);
     wr(d, DWC3_DCTL, (rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | (0xfu << 5))) |
                      DWC3_DCTL_CSFTRST);
     if (wait_mask_limit(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0, 200000u)) return -3;
-    wr(d, DWC3_GUSB2PHYCFG(0),
-       rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
     if (d->usb31)
         wr(d, DWC3_GUCTL1, ((rd(d, DWC3_GUCTL1) | 0x81000000u) & ~0xe00000u) | 0x600000u);
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
@@ -713,8 +700,8 @@ static int controller_init(struct dwc3 *d)
     sync(d, dma_cpu, DWC3_DMA_BYTES, DWC3_TO_DEVICE);
     wr(d, DWC3_GCTL, (rd(d, DWC3_GCTL) & ~(DWC3_GCTL_PRTCAPDIR(3) |
          DWC3_GCTL_GBLHIBERNATIONEN)) | DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_DEVICE));
-    wr(d, DWC3_DCFG, (rd(d, DWC3_DCFG) & ~(DWC3_DCFG_SPEED_MASK | DWC3_DCFG_DEVADDR_MASK |
-         DWC3_DCFG_LPM_CAP)) | DWC3_DCFG_HIGHSPEED);
+    wr(d, DWC3_DCFG, (rd(d, DWC3_DCFG) & ~(DWC3_DCFG_SPEED_MASK |
+         DWC3_DCFG_DEVADDR_MASK)) | DWC3_DCFG_HIGHSPEED);
     wr(d, DWC3_GEVNTADRLO(0), (uint32_t)dma_device);
     wr(d, DWC3_GEVNTADRHI(0), (uint32_t)(dma_device >> 32));
     /* Mask the event IRQ; status still accumulates for polling. */

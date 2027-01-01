@@ -1,0 +1,16 @@
+SM8650 has 19.2 counter ticks per microsecond. Scale the subsecond
+remainder before division so the decimal field cannot cross a second.
+
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -475,5 +475,5 @@ absolutetime_to_microtime(uint64_t       abstime,
+-	*secs = t64 = abstime / rtclock_sec_divisor;
+-	abstime -= (t64 * rtclock_sec_divisor);
+-
+-	*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);
++	*secs = t64 = abstime / rtclock_sec_divisor;
++	abstime -= (t64 * rtclock_sec_divisor);
++	/* Divide after scaling the remainder for fractional ticks per usec. */
++	*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);
+ }

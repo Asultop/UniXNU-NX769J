@@ -1,0 +1,23 @@
+Expose the existing state for the 24A446 userspace ABI. See UniXNU-sheng
+639d6a0, zzzz-sheng-ipados27-bringup.patch. Keep the original name and policy.
+
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -100,6 +100,17 @@
+ 	return lockdown_mode_state;
+ }
+ 
++/* Darwin 26 libsystem_darwin queries this read-only name during launchd startup. */
++static int
++nx769j_lockdown_mode_state_public SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int state = get_lockdown_mode_state();
++	return SYSCTL_OUT(req, &state, sizeof(state));
++}
++SYSCTL_PROC(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, nx769j_lockdown_mode_state_public, "I", "Lockdown Mode state");
++
+ void
+ enable_lockdown_mode(void)
+ {

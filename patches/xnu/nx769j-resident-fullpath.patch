@@ -1,0 +1,18 @@
+Advertise ATTR_CMN_FULLPATH in the volume default common attributes.
+24A446 LaunchServices drops URL attributes that the root volume does not
+list, so SpringBoard then aborts with Got nil for _systemAppInfo.
+getattrlist already packs FULLPATH when a client requests it. The volume
+query ORs VFS_DFLT_ATTR_CMN into the advertised common attributes.
+
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -678,7 +678,8 @@
+ 	                         ATTR_CMN_USERACCESS | ATTR_CMN_FILEID | \
+ 	                         ATTR_CMN_PARENTID | ATTR_CMN_RETURNED_ATTRS | \
+ 	                         ATTR_CMN_DOCUMENT_ID | ATTR_CMN_GEN_COUNT | \
+-	                         ATTR_CMN_DATA_PROTECT_FLAGS)
++	                         ATTR_CMN_DATA_PROTECT_FLAGS | \
++	                         ATTR_CMN_FULLPATH)
+ 
+ #define VFS_DFLT_ATTR_CMN_EXT   (ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |  \
+ 	                         ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID |  \

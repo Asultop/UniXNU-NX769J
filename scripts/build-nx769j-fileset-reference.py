@@ -35,15 +35,13 @@ def stable_platform_archive(tree):
 
 
 if __name__ == '__main__':
-    # A resident-kernel iteration may already have a verified same-profile
-    # RELEASE layout reference.  Allow the caller to reuse that immutable
-    # artifact instead of rebuilding the comparison kernel on Linux.
-    if os.environ.get('XNU_REUSE_FILESET_REFERENCE') == '1':
-        reference = Path.cwd() / 'build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf'
-        if reference.is_file():
-            print(f'Reusing fileset reference: {reference}')
-            raise SystemExit(0)
     if os.environ['XNU_KERNEL_CHAINED_FIXUPS'] == '1':
+        if platform.system() == 'Linux':
+            # A device profile can change while compile records still exist.
+            # Prepare the correct compiler-rt slice before hashing the SDK.
+            if os.environ.get('DARWIN_TRIPLE') != 'arm64e-apple-ios27.0':
+                raise SystemExit('Expected the D94AP arm64e iOS 27.0 kernel target')
+            subprocess.run([sys.executable, 'scripts/linux/prepare-xnu.py', 'libs'], check=True)
         stable_platform_archive(Path.cwd())
         reference = Path(__file__).with_name('build-fileset-release-reference.py')
         command = [sys.executable, reference, '--tree', '.']

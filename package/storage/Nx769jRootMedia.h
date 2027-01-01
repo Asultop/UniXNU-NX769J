@@ -5,6 +5,7 @@
 // policies, the unixnu GPT geometry check, the RAM Data disk and the LUN 4
 // modem/ADSP survey. It follows sheng's SourceStorage.cpp start-up order.
 #pragma once
+#include "Nx769jSparseData.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -378,24 +379,22 @@ static void nxStartRootMedia()
     OSSafeReleaseNULL(map);
     uint32_t direct = 0;
     PE_parse_boot_argn("nx-data", &direct, sizeof(direct));
-    if (direct && (direct != 1 || !packed))
-        panic("SourceStorage: direct Data requires its packed identity seed");
+    if (direct || !packed)
+        panic("SourceStorage: volatile Data requires PackedRAMDisk and nx-data=0");
     if (seed) {
         IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
         if (!disk) panic("SourceStorage: cannot allocate the Data disk");
         const char *ramStep = !disk->init() ? "init" : !disk->attach(provider) ? "attach" :
                               !disk->start(provider) ? "start" : nullptr;
         if (ramStep) panic("SourceStorage: Data disk %s failed", ramStep);
-        if (!native_ram_block_sparse || !native_ram_block_bytes ||
-            (native_ram_block_bytes > (2ULL << 30) && native_ram_block_bytes != (4ULL << 30)))
+        if (!native_ram_block_sparse || !nx_sparse_data::accepts(native_ram_block_bytes))
             panic("SourceStorage: invalid sparse Data size");
-        if (direct) {
-            printf("NX769J UFS Data started bytes=%llu internal=1 fua=1\n",
-                   (unsigned long long)native_ram_block_bytes);
-        } else {
-            printf("NX769J RAM Data max_gib=4 internal=1 virtual=1\n");
-            printf("NX769J RAM Data started bytes=%llu\n", (unsigned long long)native_ram_block_bytes);
-        }
+#ifdef NX769J_HFS_SHADOW
+        printf("NX769J RAM Data resident_max_gib=1 internal=1 virtual=1\n");
+#else
+        printf("NX769J RAM Data resident_max_gib=4 internal=1 virtual=1\n");
+#endif
+        printf("NX769J RAM Data started bytes=%llu\n", (unsigned long long)native_ram_block_bytes);
     }
     if (nxModemSurveyEnabled() || nx_mpss::requested()) {
         thread_t survey = nullptr;

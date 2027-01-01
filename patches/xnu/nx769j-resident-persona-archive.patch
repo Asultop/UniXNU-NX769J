@@ -1,0 +1,49 @@
+Archive only a verified original on the selected physical HFSX volume.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9745,7 +9745,7 @@
+ /* Anchor both sides of the exclusive rename to the same checked directory.
+  * Only the two leaf names are copied to the init process's scratch page. */
+ static int
+-nx769j_ls_move(proc_t p, user_addr_t scratch, vnode_t cache, const char *name, struct nx769j_ls_scan *scan)
++nx769j_move_exclusive(proc_t p, user_addr_t scratch, vnode_t cache, const char *name, int *close_error)
+ {
+ 	vfs_context_t ctx = vfs_context_current();
+ 	char saved[80];
+@@ -9776,7 +9776,15 @@
+ 		}
+ 		file_drop(fd);
+ 	}
+-	int closed = close_nocancel(p, vfs_context_ucred(ctx), fd);
++	*close_error = close_nocancel(p, vfs_context_ucred(ctx), fd);
++	return error;
++}
++
++static int
++nx769j_ls_move(proc_t p, user_addr_t scratch, vnode_t cache, const char *name, struct nx769j_ls_scan *scan)
++{
++	int closed = 0;
++	int error = nx769j_move_exclusive(p, scratch, cache, name, &closed);
+ 	if (closed && !scan && !error) error = closed;
+ 	if (closed && scan) nx769j_ls_error(scan, closed);
+ 	return error;
+@@ -10233,6 +10241,9 @@
+ 
+ extern void nx769j_ram_class_d_enable(mount_t);
+ 
++#if defined(NX769J_HFS_PERSONA_ARCHIVE)
++#include "Nx769jPersonaMigration.inc"
++#endif
+ #if defined(NX769J_HFS_SESSION_TRIAL)
+ #if !defined(NX769J_HFS_SHADOW) || NX769J_HFS_SHADOW != 1 || NX769J_HFS_SESSION_TRIAL != 1
+ #error "The native session trial requires an isolated HFSX transport"
+@@ -10366,6 +10377,8 @@
+ 	if (!error && hfs) error = nx769j_hfs_validate(data_mount);
+ #if defined(NX769J_HFS_SESSION_TRIAL)
+ 	if (!error && hfs) error = nx769j_shadow_trial(p, scratch, data_root);
++#elif defined(NX769J_HFS_PERSONA_ARCHIVE)
++	if (!error && hfs) error = nx769j_archive_session(p, scratch, data_root);
+ #endif
+ 	printf("NX769J resident Data mount=%d desktop=%d\n", error, desktop);
+ #else

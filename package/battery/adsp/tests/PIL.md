@@ -7,7 +7,7 @@ stdout. Keep the vendor inputs, captures and experimental FD out of Git and
 out of boot packaging.
 
 ~~~powershell
-$stock = 'D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware'
+$stock = $env:NX769J_STOCK_DIR
 python -B package/battery/adsp/tests/prepare_pil.py $stock
 python -B package/battery/adsp/tests/prepare_pil.py $stock --base out/r24-uefi/normal.fd --fd out/r25-pil/offline-only.fd --android out/r25/android-charge
 python -B package/battery/adsp/tests/test_prepare_pil.py -v
@@ -65,9 +65,9 @@ in the same output directory. Keep the FD offline. Its extra drivers can
 touch hardware during dispatch.
 
 ~~~powershell
-$stock = 'D:/FastBOOT/NX769J/HyperOS4/Firmware/Firmware'
+$stock = $env:NX769J_STOCK_DIR
 python -B scripts/prepare-nx769j-pil-firmware.py $stock --android out/r25/android-charge
-wsl -e bash -c 'clang -std=c11 -Wall -Wextra -Werror -fshort-wchar package/battery/adsp/tests/TestApprovedModem.c -o out/r25-pil-v2/test-selector && out/r25-pil-v2/test-selector /mnt/d/FastBOOT/NX769J/HyperOS4/Firmware/Firmware/gpt_main4.bin'
+wsl -e bash -c 'clang -std=c11 -Wall -Wextra -Werror -fshort-wchar package/battery/adsp/tests/TestApprovedModem.c -o out/r25-pil-v2/test-selector && out/r25-pil-v2/test-selector "$NX769J_STOCK_DIR/gpt_main4.bin"'
 ~~~
 
 The v2 selector accepts only the sixth GPT entry on a disk matching the

@@ -1,0 +1,140 @@
+Expand the Resident development probe to linkd. Match the first resource
+delivery per observed crossing by PID and PID version. Time the existing
+triage call and preserve its result, interrupt level and send-right release.
+Apply after nx769j-resident-service-accounting.patch.
+
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -2373,4 +2373,35 @@
+ }
+
++#if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(MACH_BSD) && defined(__arm64__) && (DEVELOPMENT || DEBUG)
++#define NX769J_RESOURCE_PROBES 1
++/* A forked corpse inherits the original PID and PID version. Keep one
++ * pending observation per service. Never retain a task or look up a proc. */
++static uint64_t nx769j_biomed_pending, nx769j_linkd_pending;
++
++static uint64_t
++nx769j_report_key(task_t task)
++{
++	const int pid = task_pid(task);
++	const uint32_t version = os_atomic_load(&task->task_tokens->tc_pidversion, relaxed);
++	return pid > 0 ? ((uint64_t)version << 32) | (uint32_t)pid : 0;
++}
++
++static const char *
++nx769j_report_take(task_t corpse)
++{
++	if (!task_is_a_corpse_fork(corpse)) {
++		return NULL;
++	}
++	const uint64_t key = nx769j_report_key(corpse);
++	if (key && os_atomic_cmpxchg(&nx769j_biomed_pending, key, 0, acquire)) {
++		return "biomed";
++	}
++	if (key && os_atomic_cmpxchg(&nx769j_linkd_pending, key, 0, acquire)) {
++		return "linkd";
++	}
++	return NULL;
++}
++#endif
++
+ /*
+  * task_deliver_crash_notification:
+@@ -2419,6 +2450,19 @@
+ 	corpse_port = convert_corpse_to_port_and_nsrequest(corpse);
+
++#ifdef NX769J_RESOURCE_PROBES
++	const char *nx_name = etype == EXC_RESOURCE ? nx769j_report_take(corpse) : NULL;
++	const int nx_pid = nx_name ? task_pid(corpse) : 0;
++	if (nx_name) {
++		printf("NX769J DELIVERY begin name=%s pid=%d\n", nx_name, nx_pid);
++	}
++#endif
+ 	wsave = thread_interrupt_level(THREAD_UNINT);
++#ifdef NX769J_RESOURCE_PROBES
++	const uint64_t nx_start = nx_name ? mach_absolute_time() : 0;
++#endif
+ 	kr = exception_triage_thread(EXC_CORPSE_NOTIFY, code, EXCEPTION_CODE_MAX, thread);
++#ifdef NX769J_RESOURCE_PROBES
++	const uint64_t nx_end = nx_name ? mach_absolute_time() : 0;
++#endif
+ 	if (kr != KERN_SUCCESS) {
+ 		printf("Failed to send exception EXC_CORPSE_NOTIFY. error code: %d for pid %d\n", kr, task_pid(corpse));
+@@ -2432,4 +2476,10 @@
+ 	 */
+ 	ipc_port_release_send(corpse_port);
++#ifdef NX769J_RESOURCE_PROBES
++	if (nx_name) {
++		printf("NX769J DELIVERY end name=%s pid=%d kr=%d ticks=%llu\n", nx_name, nx_pid, kr,
++		    (unsigned long long)(nx_end >= nx_start ? nx_end - nx_start : 0));
++	}
++#endif
+ 	return kr;
+ }
+@@ -7402,5 +7452,5 @@
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(MACH_BSD) && defined(__arm64__)
+ /*
+- * Observe the first active soft warning and crossing for biomed. Read the
++ * Observe the first active soft warning and crossing per service. Read the
+  * same ledger as the callback without settling remote CPU tabs, taking a VM
+  * lock or changing the watermark. The two balances bracket a non-atomic read.
+@@ -7421,12 +7471,23 @@
+ 	struct proc *p = get_bsdtask_info(task);
+ 	const char *name = p ? proc_name_address(p) : NULL;
+-	if (!name || strncmp(name, "biomed", sizeof("biomed"))) {
++#ifdef NX769J_RESOURCE_PROBES
++	const bool linkd = name && !strncmp(name, "linkd", sizeof("linkd"));
++#else
++	const bool linkd = false;
++#endif
++	if (!linkd && (!name || strncmp(name, "biomed", sizeof("biomed")))) {
+ 		return;
+ 	}
+ 	static unsigned seen;
+-	const unsigned bit = crossed ? 2u : 1u;
++	const unsigned bit = (crossed ? 2u : 1u) << (linkd ? 2 : 0);
+ 	if (os_atomic_or_orig(&seen, bit, relaxed) & bit) {
+ 		return;
+ 	}
++#ifdef NX769J_RESOURCE_PROBES
++	if (crossed) {
++		uint64_t *slot = linkd ? &nx769j_linkd_pending : &nx769j_biomed_pending;
++		os_atomic_store(slot, nx769j_report_key(task), release);
++	}
++#endif
+
+ 	unsigned missing = 0;
+@@ -7470,23 +7531,25 @@
+ #undef NX_BIO_READ
+ 	const int pid = proc_selfpid();
+-	printf("NX769J BIOME HWM pid=%d crossed=%u limit=%lld before=%lld after=%lld peak=%lld missing=%u\n",
++#define NX_BIO_FORMAT(row) (linkd ? "NX769J LINKD " row : "NX769J BIOME " row)
++	printf(NX_BIO_FORMAT("HWM pid=%d crossed=%u limit=%lld before=%lld after=%lld peak=%lld missing=%u\n"),
+ 	    pid, (unsigned)crossed, (long long)limit, before, after, (long long)peak, missing);
+-	printf("NX769J BIOME VM pid=%d crossed=%u kernel=%u map=%u hw=%u ratio=%u resident=%lld tables=%lld wired=%lld\n",
++	printf(NX_BIO_FORMAT("VM pid=%d crossed=%u kernel=%u map=%u hw=%u ratio=%u resident=%lld tables=%lld wired=%lld\n"),
+ 	    pid, (unsigned)crossed, (unsigned)PAGE_SIZE, (unsigned)vm_map_page_size(task->map),
+ 	    1u << ARM_PGSHIFT, (unsigned)PAGE_RATIO, resident, tables, wired);
+-	printf("NX769J BIOME INT pid=%d crossed=%u internal=%lld compressed=%lld alt=%lld alt_c=%lld\n",
++	printf(NX_BIO_FORMAT("INT pid=%d crossed=%u internal=%lld compressed=%lld alt=%lld alt_c=%lld\n"),
+ 	    pid, (unsigned)crossed, internal, compressed, alt, alt_c);
+-	printf("NX769J BIOME IO pid=%d crossed=%u io=%lld purge=%lld purge_c=%lld tagged=%lld tagged_c=%lld\n",
++	printf(NX_BIO_FORMAT("IO pid=%d crossed=%u io=%lld purge=%lld purge_c=%lld tagged=%lld tagged_c=%lld\n"),
+ 	    pid, (unsigned)crossed, io, purge, purge_c, tagged, tagged_c);
+-	printf("NX769J BIOME TAG pid=%d crossed=%u media=%lld media_c=%lld graphics=%lld graphics_c=%lld neural=%lld neural_c=%lld\n",
++	printf(NX_BIO_FORMAT("TAG pid=%d crossed=%u media=%lld media_c=%lld graphics=%lld graphics_c=%lld neural=%lld neural_c=%lld\n"),
+ 	    pid, (unsigned)crossed, media, media_c, graphics, graphics_c, neural, neural_c);
+ #if DEVELOPMENT || DEBUG
+-	printf("NX769J BIOME FLOW pid=%d crossed=%u fp_in=%lld fp_out=%lld int_in=%lld int_out=%lld failed=%u\n",
++	printf(NX_BIO_FORMAT("FLOW pid=%d crossed=%u fp_in=%lld fp_out=%lld int_in=%lld int_out=%lld failed=%u\n"),
+ 	    pid, (unsigned)crossed, (long long)fp_in, (long long)fp_out, (long long)int_in,
+ 	    (long long)int_out, (unsigned)(fp_bad || int_bad));
+-	printf("NX769J BIOME FAULTS pid=%d crossed=%u faults=%llu pageins=%llu cow=%llu\n",
++	printf(NX_BIO_FORMAT("FAULTS pid=%d crossed=%u faults=%llu pageins=%llu cow=%llu\n"),
+ 	    pid, (unsigned)crossed, (unsigned long long)faults, (unsigned long long)pageins,
+ 	    (unsigned long long)cow);
+ #endif
++#undef NX_BIO_FORMAT
+ }
+ #endif

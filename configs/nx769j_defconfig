@@ -1,79 +1,28 @@
-# NX769J kernel configuration.
-# CONFIG_XNU_<NAME> becomes XNU_<NAME> for the kernel build script: y and n are 1
-# and 0, a quoted string or a number is passed through, {tree} is the build tree.
-#
-# Configuration fragments apply first in this order:
-#   arch:configs/common.config  soc:configs/sm8650.config  os:configs/ios.config
-# and this file is applied last, so a value set here replaces the inherited one.
-
-# Supplied by arch:configs/common.config and repeated for readability:
-#   CONFIG_XNU_BUILD_ARCHIVES=y
-#   CONFIG_XNU_SOURCE_CORECRYPTO14=y
-#   CONFIG_XNU_SOURCE_PTHREAD=y
-#   CONFIG_XNU_ARM_DT_PLATFORM=y
-#   CONFIG_XNU_ARMCPU=y
-#   CONFIG_XNU_NATIVE_AES=y
-#   CONFIG_XNU_NATIVE_ARCH_TIMER=y
-#   CONFIG_XNU_NATIVE_PAN=y
-
-# The kernel link consumes the prelinked native drivers and the original kexts.
-CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
-
-# DT handoff and diagnostics.
+# D94AP 24A446, 16 KiB host pages and 4 KiB GPU pages.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_ARM64_16K_PAGES=y
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=n
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 CONFIG_XNU_DT_PANIC_REGION=y
-CONFIG_XNU_TRUST_CACHE_RUNTIME=y
-CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
-
-# Storage. ShengUfs drives the SM8650 UFS controller and VirtioMmioBlock
-# publishes its request transport; VerifiedRoot authenticates block reads.
-CONFIG_XNU_NATIVE_UFS=y
-CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
-
-# Board archives the link needs but no config flag pulls in on its own.
-# ShengUfs subclasses IOBlockStorageDevice, which lives in the prelinked
-# IOStorageFamily kext: compiling the class in as well registers it twice and
-# panics, so libStorageBindings.a resolves the inherited slots to the original
-# prelinked code with absolute symbols. libVerifiedRoot.a carries the real
-# VerifiedRoot crypto together with this board's policy table, which is empty
-# until a signed bundle exists.
-#
-# [kernel] archives builds both before the link; this puts them on the link line
-# so ld64 pulls the members in against the driver's unresolved references.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/io-storage-family/libStorageBindings.a -Wl,-force_load,{tree}/build/verified-root/libVerifiedRoot.a -Wl,-force_load,{tree}/build/nx769j-keystore/libNX769JKeyStore.a -Wl,-force_load,{tree}/build/ram-block/libRamBlock.a {tree}/build/apple-key-store-state/libAppleKeyStoreState.a -Wl,-force_load,{tree}/build/nx769j-display/libNX769JDisplay.a -Wl,-force_load,{tree}/build/nx769j-input/libNX769JInput.a -Wl,-force_load,{tree}/build/nx769j-probes/libNX769JProbes.a -Wl,-force_load,{tree}/build/nx769j-cdc/libNX769JCdc.a -Wl,-force_load,{tree}/build/nx769j-gpu/libNX769JGpu.a -Wl,-force_load,{tree}/build/nx769j-keys/libNX769JKeys.a -Wl,-force_load,{tree}/build/nx769j-battery/libNX769JBattery.a"
-
-# Display. The board IOSurface/IOMobileFramebuffer implementation consumes the
-# firmware GOP framebuffer. The generic native display flags remain off because
-# their probe/provider ABI is separate from this board archive.
-# CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set
-# CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
-
-# soc:configs/sm8650.config sets CONFIG_XNU_NATIVE_ADRENO=y. NX769J has Adreno
-# 750 (qcom,adreno-43051401 with qcom,adreno-gmu-750.1) and no qualified driver
-# is selected yet, so the device defconfig, applied last, turns the native GPU
-# path off.
-# CONFIG_XNU_NATIVE_ADRENO is not set
-
-# Not a QEMU board. The ArmVirtPlatform expert would claim the platform.
-# CONFIG_XNU_ARMVIRT_PLATFORM is not set
-
-# The 20F66 OwnerData seed is matched by its APFS volume UUID.
-CONFIG_XNU_NATIVE_RAM_BLOCK=y
-CONFIG_XNU_OWNER_BOOT_MANIFEST=y
-CONFIG_XNU_OWNER_DATA_MOUNT=y
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="69971F45-B35F-4712-9051-376F36B9DDBC"
-
-# No board PMGR driver is selected yet. The SM8650 has no Apple PMGR block, and
-# the caihong SM8650 port reports "AMFI: No PMGR?" panics from the AMFI early
-# security init path on this SoC family.
-# CONFIG_XNU_SHENG_PMGR is not set
-
-# Authenticate the mounted OS and SystemOS against their signed UFS media.
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
 CONFIG_XNU_SOURCE_STORAGE=y
-CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_EXTRA_CFLAGS="-Os -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+# Keep assertion descriptors in read-only __TEXT to fit D94AP retained constants.
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-rename_section,__DATA_CONST,__assert,__TEXT,__assert -Wl,-rename_section,__DATA_CONST,__sdt,__TEXT,__sdt -Wl,-rename_section,__DATA_CONST,__sdt_cstring,__TEXT,__sdt_cstring -Wl,-force_load,{tree}/build/nx769j-cdc/libNX769JCdc.a -Wl,-force_load,{tree}/build/sheng-ufs/libShengUfs.a -Wl,-force_load,{tree}/build/nx769j-keys/libNX769JKeys.a -Wl,-force_load,{tree}/build/nx769j-battery/libNX769JBattery.a"
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
 CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
-CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="556915A0-5005-4DE5-B3E4-6B489DBB4C1A"
-CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="97A3EB1A-5218-4936-BC85-9574EC2C8CC9"
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_ADRENO=y

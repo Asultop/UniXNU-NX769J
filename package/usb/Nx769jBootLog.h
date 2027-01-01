@@ -5,7 +5,7 @@
 
 /* Keep all writes inside the upper part of the measured portrait GOP. */
 #define NX_LOG_COLUMNS 64u
-#ifdef NX_RESIDENT_FULLSCREEN
+#if defined(NX_RESIDENT_FULLSCREEN) || defined(NX_FILESET_FULLSCREEN)
 #define NX_LOG_ROWS 68u
 #else
 #define NX_LOG_ROWS 10u
@@ -59,7 +59,7 @@ static inline void nx_log_scanline(volatile uint32_t *dst, const unsigned char *
     }
 }
 
-#ifdef NX_RESIDENT_FULLSCREEN
+#if defined(NX_RESIDENT_FULLSCREEN) || defined(NX_FILESET_FULLSCREEN)
 /* Portrait GOP only. The legacy panel keeps its small logo-safe region. */
 #define NX_BOOT_WIDTH 1116u
 #define NX_BOOT_HEIGHT 2480u
@@ -103,7 +103,11 @@ static inline void nx_boot_row(volatile uint32_t *dst, const unsigned char *font
             for (unsigned j = 0; j < 45; ++j) dst[51 + 51 * i + j] = color;
         }
     } else if (y >= 2420 && y < 2452) {
+#ifdef NX_FILESET_FULLSCREEN
+        nx_log_scanline(dst + NX_LOG_X, font, "EFI / FILESET   MEMORY          DRIVERS         XNU / UI",
+#else
         nx_log_scanline(dst + NX_LOG_X, font, "EFI / XNUP      MEMORY          DRIVERS         XNU / UI",
+#endif
                         y - 2420, 0xff91a8bcu);
     }
 }

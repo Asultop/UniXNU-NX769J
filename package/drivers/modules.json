@@ -139,7 +139,7 @@
       "scope": "Observer-backed CDC service; observer keeps controller/DMA/EDL ownership. No host transfer acceptance is implied.",
       "reference_evidence": {
         "status": "legacy_device_verified",
-        "record": "D:/Unixnu-build/out/r112-native/r93b-reboot/record.json",
+        "record": "out/r112-native/r93b-reboot/record.json",
         "image_sha256": "2c907cca7f3280ea22015241096ca90567e7557393f2dd037bd9a9ee6f419bff",
         "scope": "R93b observer CDC transport only. New native bindings and USB telemetry are host-only."
       }
@@ -239,7 +239,7 @@
         "GopFramebuffer"
       ],
       "sources": [
-        "package/display/Nx769jResidentPresenter.cpp",
+        "package/display/LegacyDisplayProbe.cpp",
         "package/display/Nx769jPanelRefresh.cpp",
         "package/display/Nx769jDpuSmmu.cpp",
         "package/display/dpu/DpuQualifyProbe.cpp",
@@ -256,7 +256,7 @@
       "deferred": false,
       "reference_evidence": {
         "status": "device_evidence_exists_but_native_service_is_new",
-        "reference": "docs/NATIVEMETAL-IOS27-HARDWARE.md",
+        "reference": "https://github.com/AsulTop/UniXNU-NX769J/blob/337deb6948b9231e977168650c39c05d1d4daef3/docs/NATIVEMETAL-IOS27-HARDWARE.md",
         "result": "CRC-checked GOP captures and DPU register qualification exist in legacy/fileset captures; native display ownership and visible UI response remain unverified"
       },
       "applicable_stages": ["probe", "controller", "protocol", "service", "ready"],
@@ -298,7 +298,7 @@
       "deferred": false,
       "reference_evidence": {
         "status": "device_evidence_exists_but_native_service_is_new",
-        "reference": "docs/NATIVEMETAL-IOS27-HARDWARE.md",
+        "reference": "https://github.com/AsulTop/UniXNU-NX769J/blob/337deb6948b9231e977168650c39c05d1d4daef3/docs/NATIVEMETAL-IOS27-HARDWARE.md",
         "result": "GT9916R identified, HID registered and active in a legacy/fileset capture; physical contact acceptance remains unverified"
       },
       "applicable_stages": ["probe", "controller", "protocol", "service", "ready"],
@@ -322,26 +322,22 @@
         "memory",
         "storage"
       ],
-      "components": [],
+      "components": ["Adreno740", "NativeMetal"],
       "sources": [
-        "package/gpu/GpuPower.cpp",
-        "package/gpu/GpuCommand.cpp",
-        "package/gpu/GpuPublish.cpp",
+        "package/gpu/ShengGmuVotes.c",
         "package/gpu/Nx769jGpuAdapter.h",
         "package/drivers/Nx769jGpuAdapter.cpp"
       ],
       "area": "gpu",
-      "legacy_builder": "scripts/build-nx769j-gpu.py",
-      "legacy_archives": [
-        "build/nx769j-gpu/libNX769JGpu.a"
-      ],
+      "legacy_builder": "scripts/build-nx769j-adreno740-kits.py",
+      "legacy_archives": ["build/adreno740/libAdreno740.a"],
       "native_binding": "implemented",
       "required_for_daily_use": true,
       "migration": "priority_migration",
       "deferred": false,
       "reference_evidence": {
-        "status": "source-linked-adreno750",
-        "result": "Resident mode selects synchronous GPUCC, SMMU, GMU, CP and publication callbacks. Hardware acceptance remains open."
+        "status": "archive-built",
+        "result": "The Fuxi kernel archive builds. SM8650 power and D94AP service publication remain open."
       },
       "applicable_stages": ["probe", "power", "controller", "firmware", "protocol", "service", "ready"],
       "native_adapter": {

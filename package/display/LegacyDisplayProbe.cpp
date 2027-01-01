@@ -11,6 +11,8 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <kern/task.h>
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
@@ -33,16 +35,28 @@ void nx769j_keys_start(void);
 // The camera archive provides the callback only in the USB-capable link.
 __attribute__((weak)) void (*nx769j_camera_late)(void) = nullptr;
 __attribute__((weak)) void (*nx769j_wifi_late)(void) = nullptr;
-void nx769j_wifi_survey(void) __attribute__((weak));
+void nx769j_wifi_survey(void);
 bool nx769j_dpu_qualify_probe(void);
-void nx769j_display_client_opened(void);
+void sheng_gpu_power_probe(void);
+extern volatile uint32_t native_gpu_probe_done, native_gpu_metal_stage;
+extern unsigned nx769j_console_cdc_only;
+bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *);
+uint32_t native_adreno_submit_count(void);
+extern volatile uint64_t native_legacy_swap_timeouts;
+extern volatile uint32_t native_adreno_scanout_waits[7];
+extern volatile uint32_t native_adreno_wptr_fence[4], native_adreno_submit_rejection_count;
+extern volatile uint64_t native_gop_wait_stats[7], native_gop_gpu_offers, native_gop_gpu_completions;
+extern volatile uint64_t native_gop_gpu_failures, native_gop_gpu_abandoned;
 unsigned nx769j_dpu_pipe_mask(void);
 bool nx769j_panel_refresh_start(void);
 bool nx769j_paired_refresh_start(void);
+bool nx769j_manual_refresh_ready(void);
 void nx769j_display_dpu_start(void);
+unsigned native_legacy_refresh_hz(void);
+void nx769j_dpu10_backend_probe(void);
+extern volatile uint32_t nx769j_display_dpu_state;
 void nx769j_preview_start(void);
 bool nx769j_scanout_capture(void *, uint8_t *);
-void nx769j_gc_status(void);
 void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 IOService *native_gop_presenter_create(void);
 void native_gop_presenter_set_source(IOService *, IOService *);
@@ -94,6 +108,22 @@ extern "C" void nx769j_shot_arm(void *panel) {
     unsigned enabled = 0;
     if (panel && PE_parse_boot_argn("nx769j-shot", &enabled, sizeof(enabled)) && enabled == 1)
         __atomic_store_n(&capturePanel, panel, __ATOMIC_RELEASE);
+}
+
+// Read from an independent mapping of the validated splash allocation.
+extern "C" bool nx769j_scanout_capture(void *panel, uint8_t *out) {
+    if (!out || !panel || panel != owner || nx769j_scanout_mode() || !pixels) return false;
+    auto mem = IODeviceMemory::withRange(kBase, kBytes);
+    if (!mem) return false;
+    auto mapping = mem->map();
+    mem->release();
+    if (!mapping) return false;
+    auto src = reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress());
+    bool valid = src && mapping->getLength() == kBytes && mapping->getPhysicalAddress() == kBase;
+    if (valid) for (unsigned y=0; y<kHeight; ++y)
+        nx_shot_rgb_row(out + y*kWidth*3, src + y*kWidth, kWidth);
+    mapping->release();
+    return valid;
 }
 
 extern "C" int nx769j_shot_request(void) {
@@ -199,12 +229,18 @@ bool startDisplay(IOService *display, IOService *nub) {
     bool match = display->probe(nub, &score) == display;
     bool attached = match && display->attach(nub);
     if (attached) owner = display;
-    // NX789J keeps this capability set behind active hardware scanout. The
-    // compositor then hands one full-screen layer to the display instead of
-    // detaching YUV or multi-plane work onto a CPU-only fallback.
-    if (attached && nx769j_scanout_mode() == 2) {
+    // The single GOP copy surface has no hardware scaler or detached planes.
+    // Advertise its limits before IOMobileFramebuffer publishes the service.
+    unsigned bgra = 0;
+    const unsigned mode = nx769j_scanout_mode();
+    if (attached && (mode == 2 || (mode == 0 &&
+            PE_parse_boot_argn("fb-bgra", &bgra, sizeof(bgra)) && bgra == 1))) {
         display->setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
         display->setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse);
+        if (!mode) {
+            display->setProperty("IOMFBCompressionSupport", 0ULL, 32);
+            display->setProperty("IOMFBAsyncRGBCompressionSupport", 0ULL, 32);
+        }
     }
     bool started = attached && display->start(nub);
     printf("NX769J GOP disp0 match=%u attach=%u start=%u\n", match, attached, started);
@@ -231,17 +267,14 @@ extern "C" {
 void native_legacy_display_probe(void) {
     if (attempted) return;
     attempted = true;
-    unsigned phase = 0, gpuHandoff = 0, gpuOffer = 0;
+    unsigned phase = 0, gpuOffer = 0;
     const unsigned direct = nx769j_scanout_mode();
     PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
-    PE_parse_boot_argn("sheng-fb-gpu", &gpuHandoff, sizeof(gpuHandoff));
     PE_parse_boot_argn("fb-gpu", &gpuOffer, sizeof(gpuOffer));
-    // Houji's primary layout separates presenter ownership
-    // (sheng-fb-gpu) from the component's GPU-copy mode (fb-gpu).
-    gpuRequested = gpuHandoff == 1 || (direct == 2 && gpuOffer == 1);
-    if (phase != 4 || (direct && direct != 2) || gpuHandoff > 1 || gpuOffer > 1 || !geometry()) {
-        printf("NX769J GOP refused phase=%u direct=%u gpu=%u/%u geometry=%d\n",
-               phase, direct, gpuHandoff, gpuOffer, geometry());
+    gpuRequested = gpuOffer == 1;
+    if (phase != 4 || (direct && direct != 2) || gpuOffer > 1 || !geometry()) {
+        printf("NX769J GOP refused phase=%u direct=%u gpu=%u geometry=%d\n",
+               phase, direct, gpuOffer, geometry());
         return;
     }
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -261,7 +294,7 @@ void native_legacy_display_late_probe(void) {
     nx769j_preview_start();
     nx769j_keys_start();
     if (nx769j_camera_late) nx769j_camera_late();
-    if (nx769j_wifi_survey) nx769j_wifi_survey();
+    nx769j_wifi_survey();
     if (nx769j_wifi_late) nx769j_wifi_late();
     printf("NX769J GOP graphics=0x%x pending=%d\n", (unsigned)native_mobile_graphics_load_status, pending != nullptr);
     if (!pending) return;
@@ -293,6 +326,12 @@ void native_legacy_display_late_probe(void) {
                presenter != nullptr, initialized, attached, presenterStarted);
         if (presenterStarted) {
             gpuPresenter = presenter;
+            // Follow Fuxi's pre-userspace publication window. The SM8650
+            // implementation must provide the probe and the actual stage data.
+            sheng_gpu_power_probe();
+            for (unsigned tick = 0; tick < 32 && !native_gpu_probe_done && native_gpu_metal_stage < 5; ++tick)
+                IOSleep(250);
+            printf("NX769J Metal stage=%u done=%u\n", native_gpu_metal_stage, native_gpu_probe_done);
         } else {
             if (attached) presenter->detach(home);
             OSSafeReleaseNULL(presenter);
@@ -318,22 +357,32 @@ bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *map, ui
     static bool checked;
     if (ok && !checked) {
         checked = true;
+        if (!directMode) nx769j_shot_arm(display);
         if (directMode == 2 && nx769j_dpu_qualify_probe()) {
             // The paired Magic9 command-mode path already owns a contiguous
             // splash reservation. Keep its firmware mapping across mode changes.
             if (nx769j_dpu_pipe_mask() == 3) {
                 if(!nx769j_paired_refresh_start())return false;
-                printf("NX769J DPU paired splash, retaining SMMU\n");
+                if (native_legacy_refresh_hz()==120 || nx769j_manual_refresh_ready()) {
+                    nx769j_display_dpu_start();
+                    if (__atomic_load_n(&nx769j_display_dpu_state,__ATOMIC_ACQUIRE)>>31)
+                        nx769j_dpu10_backend_probe();
+                }
             }
-            else if (nx769j_panel_refresh_start())
-                nx769j_display_dpu_start();
+            else printf("NX769J DPU: dual VIG required for direct scanout\n");
         }
     }
     printf("NX769J GOP mapping=%u %ux%u row=%u bytes=%llu scale=%u\n", ok, width, height, kStride, kBytes, scale);
     return ok;
 }
 void native_legacy_registration_observed(IOService *display) {
-    printf("NX769J GOP registered=%u\n", display == owner);
+    auto layers = OSDynamicCast(OSDictionary, display->getProperty("IOMFBNumLayers"));
+    auto max = layers ? OSDynamicCast(OSNumber, layers->getObject("MaxNumLayers")) : nullptr;
+    printf("NX769J GOP registered=%u layers=%u disableFlip=%u yuv=%u multiRGB=%u\n",
+           display == owner, max ? max->unsigned32BitValue() : 0u,
+           display->getProperty("IOMFBDisableFlip") == kOSBooleanTrue,
+           display->getProperty("IOMFBYUVSupportKey") == kOSBooleanTrue,
+           display->getProperty("IOMFBRGBMultiPlaneSupportKey") == kOSBooleanTrue);
 }
 void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
     printf("NX769J GOP pm=%u status=0x%x state=%lu\n", stage, status, ordinal);
@@ -342,7 +391,6 @@ void native_legacy_client_enter(task_t, uint32_t) {
     if (__atomic_add_fetch(&clientEntries, 1, __ATOMIC_RELAXED) == 1) stamp(firstOpen, mach_absolute_time());
 }
 void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
-    if(gpuRequested && client && !status)nx769j_display_client_opened();
     if (client && !status && !__atomic_load_n(&firstClient, __ATOMIC_RELAXED)) stamp(firstClient, mach_absolute_time());
     if (sample(clients, 64)) printf("NX769J GOP client pid=%d status=0x%x open=%u\n", proc_selfpid(), status, client != nullptr);
 }
@@ -358,10 +406,34 @@ void native_legacy_swap_validation_observed(bool ok, unsigned reason, const void
     }
 }
 uint32_t nx769j_gop_copy_number(void) { return count(copies); }
+// Sample from the touch worker without waiting on the compositor or DPU.
+// Each field is an independent cumulative counter, not a surface identity.
+void nx769j_motion_snapshot(uint32_t *values) {
+    values[0] = count(accepted);
+    values[1] = count(retired);
+    values[2] = count(copies);
+    values[3] = count(blanks);
+}
+extern "C" void nx769j_compositor_status(void);
 void nx769j_preview_status(void) {
-    nx769j_gc_status();
+    nx769j_compositor_status();
+    // The worker samples the Adreno timeline and the presenter independently.
+    // A busy submit lock is an unknown sample. Never poll or wait on the display loop.
+    uint32_t issued = 0, done = 0, detail[3] = {};
+    bool known = native_adreno_fences_detail(&issued, &done, detail);
+    printf("NX769J Adreno known=%u state=%u issued=%u retired=%u rb0=%u rb1=%u calls=%u rejects=%u wptr=%u retry=%u dropped=%u\n",
+           (unsigned)known, detail[2], issued, done, detail[0], detail[1],
+           native_adreno_submit_count(), native_adreno_submit_rejection_count,
+           native_adreno_wptr_fence[0], native_adreno_wptr_fence[2], native_adreno_wptr_fence[3]);
+    printf("NX769J presenter waits=%llu offers=%llu completions=%llu failures=%llu abandoned=%llu\n",
+           native_gop_wait_stats[0], native_gop_gpu_offers, native_gop_gpu_completions,
+           native_gop_gpu_failures, native_gop_gpu_abandoned);
     printf("NX769J QUEUE stage=%u accepted=%u retired=%u prepares=%u\n",
            __atomic_load_n(&swapStage,__ATOMIC_RELAXED),count(accepted),count(retired),count(prepares));
+    auto waitStat = [](unsigned i) { return __atomic_load_n(&native_adreno_scanout_waits[i], __ATOMIC_RELAXED); };
+    printf("NX769J pacing swap_timeout=%llu fence_wait=%u wake=%u timeout=%u max_us=%u pending=%u\n",
+           (unsigned long long)__atomic_load_n(&native_legacy_swap_timeouts, __ATOMIC_RELAXED),
+           waitStat(0), waitStat(1), waitStat(2), waitStat(3), waitStat(4));
     printf("NX769J GOP totals swaps=%u refused=%u copies=%u retired=%u blanks=%u errors=%u\n",
         count(accepted), count(rejected), count(copies), count(retired), count(blanks), count(errors));
     printf("NX769J GOP cadence armed=%u sent=%u idle=%u late=%u start=%u attrs=%u opens=%u prepares=%u\n",
@@ -405,7 +477,7 @@ bool native_legacy_prepare_scanout(void) {
     nx769j_panel_prepare();
     return true;
 }
-// The checked BGRA path borrows the component's read-only map until return.
+// Full BGRA uses a private row copy after releasing the GPU issuer.
 // Unknown layouts still use the finished GOP image.
 bool nx769j_half_copy_convert(volatile void *dst, uint64_t dstLength, uint64_t dstStride,
                               const void *src, uint64_t srcLength, uint64_t srcStride,
@@ -432,7 +504,7 @@ void nx769j_bgra_copy_observed(uint64_t delta, uint64_t bytes, const uint32_t *s
     if (cached) ++sourceCopies;
     bool logo = owner && pixels && bytes && nx769j_preview_copy(cached ? src : pixels, kWidth, kHeight,
                                                                copy, cached ? uint32_t(stride / 4) : kWidth);
-    nx769j_panel_complete(logo, copy);
+    if (owner && pixels && bytes) nx769j_panel_complete(logo, copy);
     probeTime.add(elapsedUs(mach_absolute_time() - now));
     if (lastCopy) gapTime.add(elapsedUs(now - lastCopy));
     lastCopy = now;
@@ -455,7 +527,7 @@ void nx769j_half_staged(uint64_t delta, uint64_t bytes, const uint32_t *staged) 
     const uint32_t copy = count(copies);
     const volatile uint32_t *frame = staged ? staged : pixels;
     const bool logo = owner && frame && bytes && nx769j_preview_copy(frame, kWidth, kHeight, copy, kWidth);
-    nx769j_panel_complete(logo, copy);
+    if (owner && frame && bytes) nx769j_panel_complete(logo, copy);
     probeTime.add(elapsedUs(mach_absolute_time() - now));
     if (lastCopy) gapTime.add(elapsedUs(now - lastCopy));
     lastCopy = now;
@@ -480,7 +552,8 @@ void native_legacy_copy_timing_observed(uint64_t delta, uint64_t bytes) {
     nx769j_bgra_copy_observed(delta, bytes, nullptr, 0, 0, 0, 0, 0, 0);
 }
 void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t bytes) {
-    if (status) nx769j_panel_complete(false, count(copies));
+    // A failed transfer does not transfer console ownership. Leave painting
+    // suspended until a completed copy identifies the visible surface.
     if (status && sample(errors, 100)) printf("NX769J GOP transfer failure=0x%x bytes=%llu\n", status, bytes);
 }
 void native_legacy_retirement_observed(IOService *display) {
@@ -492,10 +565,14 @@ void native_legacy_frame_observed(unsigned kind, uint64_t, uint64_t, uint64_t, u
     if (kind == 1) {
         const uint32_t copy = count(copies);
         nx769j_preview_blank(__atomic_add_fetch(&blanks, 1, __ATOMIC_RELAXED), copy);
-        nx769j_panel_complete(false, copy);
+        // A blank is not a content frame. Wait for a completed surface.
     }
 }
-void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
+volatile uint32_t nx769j_black_frames;
+void native_legacy_frame_colors_observed(const uint32_t *colors, const uint64_t *counts, uint64_t other) {
+    if (colors && counts && !other && colors[0]==0xff000000u && counts[0]==uint64_t(kWidth)*kHeight)
+        __atomic_fetch_add(&nx769j_black_frames,1u,__ATOMIC_RELAXED);
+}
 void native_legacy_swap_stage(unsigned stage) {
     __atomic_store_n(&swapStage,stage,__ATOMIC_RELAXED);
 }
@@ -511,31 +588,16 @@ __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot, void *
 // weak imports. Report unavailable, never a completed fence or a mapped page.
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                              uint32_t width, uint32_t height, uint32_t format) {
-    return gpuPresenter &&
+    // Keep boot copies on the classified path. A completed asynchronous
+    // GPU offer releases its map before finishGpuSwap and provides no
+    // pixels to the boot classifier. An early retirement is not a frame.
+    return gpuPresenter && __atomic_load_n(&nx769j_console_cdc_only, __ATOMIC_ACQUIRE) &&
         native_gop_gpu_offer(gpuPresenter, display, memory, stride, width, height, format);
 }
-void native_legacy_gpu_fallback_observed(int) {}
-// Optional WiFi archive supplies the strong survey; keep the display archive linkable without it.
-__attribute__((weak)) void nx769j_wifi_survey(void) {}
-
-// The 24A446 CPU-only display object still calls the optional UFS/GPU direct
-// scanout hooks. Provide local no-op definitions so the native kernel has no
-// chained imports; GPU-enabled configurations link their real providers.
-// Weak as well: the ShengUfs archive defines both for real, and a strong
-// fallback here collided with it at link time on the 24A446 RAM build.
-__attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
-__attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
-// Weak so the GPU archive's strong definitions win when both are linked.
-__attribute__((weak)) int native_gpu_trace_enabled(void) { return 0; }
-__attribute__((weak)) uint32_t nx769j_compositor_submits(void) { return 0; }
-__attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
-__attribute__((weak)) bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
-__attribute__((weak)) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *detail) {
-    if (detail) detail[0] = detail[1] = detail[2] = 0; // No GPU published.
-    return false;
+volatile uint32_t nx769j_gpu_fallback_count;
+void native_legacy_gpu_fallback_observed(int) {
+    __atomic_fetch_add(&nx769j_gpu_fallback_count,1u,__ATOMIC_RELAXED);
 }
-struct NativeAdrenoSurfaceFenceInfo;
-bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
-#include "Nx769jFenceWake.inc"
+
 
 }

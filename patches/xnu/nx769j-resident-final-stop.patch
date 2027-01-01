@@ -1,0 +1,20 @@
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -362,7 +362,16 @@
+
+ #if defined(XNU_NX769J_DRIVER_FRAMEWORK) && XNU_NX769J_DRIVER_FRAMEWORK
+ 	extern int nx769j_native_driver_quiesce(void);
++#if defined(NX769J_ORDERLY_EDL) && NX769J_ORDERLY_EDL == 1
++	extern int nx769j_native_driver_final_stop(void);
++	/* Hardware mappings can remain pinned across a final reset only.
++	 * Quick, panic and no-sync callers keep their previous teardown. */
++	int nx_stopped = (howto & (RB_QUICK | RB_PANIC | RB_NOSYNC)) ?
++	    nx769j_native_driver_quiesce() : nx769j_native_driver_final_stop();
++	if (!nx_stopped) {
++#else
+ 	if (!nx769j_native_driver_quiesce()) {
++#endif
+ 		panic("NX769J native driver quiescence failed; ownership retained");
+ 	}
+ #if defined(NX769J_ORDERLY_EDL) && NX769J_ORDERLY_EDL == 1

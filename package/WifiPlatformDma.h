@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "WifiPlatformPort.h"
-#include "../drivers/Unixnu-sm8650-common/kits/Sm8650Platform/Sm8650AppsSmmu.h"
+#include "Sm8650AppsSmmu.h"
 
 namespace nx_wifi::platform {
 // The entire IOVA pool belongs to this SID. Use the lower half for packets

@@ -3,7 +3,7 @@
 #if (!defined(NX769J_HFS_SHADOW) && !defined(NX769J_HFS_16G)) || \
     (defined(NX769J_HFS_SHADOW) && NX769J_HFS_SHADOW != 1) || \
     (defined(NX769J_HFS_16G) && (NX769J_HFS_16G != 1 || defined(NX769J_HFS_BV4_PROBE))) || \
-    !defined(NX769J_RESIDENT_IO) || NX769J_RESIDENT_IO != 1 || \
+    (!defined(NX769J_FUXI_SHADOW) && (!defined(NX769J_RESIDENT_IO) || NX769J_RESIDENT_IO != 1)) || \
     defined(NX769J_HFS_EXPLICIT_D) || defined(NX769J_HFS_SESSION_TRIAL) || \
     defined(NX769J_HFS_LS_REBUILD) || defined(NX769J_HFS_LS_ARCHIVE) || defined(NX769J_HFS_PERSONA_ARCHIVE)
 #error "The bv41 reader requires ordinary shadow or 16 GiB HFSX"
@@ -160,6 +160,11 @@ nx769j_hfs_bv4_start(mount_t mp)
     uint64_t id = vfs_mount_id(mp);
     if (!id) return EINVAL;
     if (__atomic_exchange_n(&nx_bv4_started, 1u, __ATOMIC_ACQ_REL)) return EALREADY;
+#ifdef NX769J_FUXI_SHADOW
+    // Fuxi already loads AppleFSCompression. Bind this reader only to
+    // the validated Data mount. Never replace a system-wide provider.
+    if (!registration_valid(&nx_bv4_ops) || !nx_bv4_ops.fetch) return EINVAL;
+#else
     int error = register_decmpfs_decompressor(15, &nx_bv4_ops);
     if (!error) {
         error = register_decmpfs_decompressor(16, &nx_bv4_ops);
@@ -170,6 +175,7 @@ nx769j_hfs_bv4_start(mount_t mp)
         __atomic_store_n(&nx_bv4_started, 0u, __ATOMIC_RELEASE);
         return error;
     }
+#endif
     __atomic_store_n(&nx_bv4_mount, id, __ATOMIC_RELEASE);
 #if defined(NX769J_HFS_BV4_PROBE) && NX769J_HFS_BV4_PROBE == 1
     nx_bv4_probe(mp);

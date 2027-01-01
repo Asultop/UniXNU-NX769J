@@ -34,9 +34,9 @@ def main() -> None:
     if not args.path.is_file():
         parser.error('path must be an existing file')
     data = args.path.read_bytes()
-    if struct.unpack_from('<I', data, 8)[0] == CPU_SUBTYPE_ARM64E_KERNEL:
-        return
     patched = patch(data)
+    if patched == data:
+        return
     with tempfile.NamedTemporaryFile(dir=args.path.parent, prefix='.' + args.path.name + '.', delete=False) as stream:
         temporary = Path(stream.name)
         stream.write(patched)

@@ -1,3 +1,14 @@
+# NX769J gpu integration
+
+The active build uses the Fuxi driver submodules with the D94AP adapter
+and SM8650 board providers. See [native link](../../evidence/DEPENDENCY-AUDIT.md)
+and [current validation](../../evidence/HDOF.md) for the source list and tests.
+
+## Historical implementation notes
+
+The experiments below describe the previous device implementation.
+Their boot arguments and performance results do not qualify this build.
+
 # GPU
 
 The current 24A446 renderer is [NativeMetal V2](../../docs/NATIVEMETAL-IOS27.md).
@@ -937,8 +948,10 @@ and Metal presentation each need separate tests.
   `.cache/adreno-source` (Linux v6.16) and `.cache/gpu-firmware` (stock vendor/firmware). Both are pinned in
   `scripts/data/nx769j-adreno-inputs.json` and not committed.
 - Compiles the needed Adreno740, AdrenoFirmware, ArmSmmu4K, AdrenoPM4 and Sm8650Platform sources from the UniXNU-sm8650-common SoC feed and the UniXNU catalog.
-  Adreno740 is copied to `build/nx769j-gpu/adreno740` first and `patches/drivers/Adreno740/*.patch` applied to the copy.
-  `gen70900-sqe-size.patch` raises `GpuSqeBytes` to 0x16000: the A750 SQE is 85360 bytes and A740's buffer holds 77824.
+  The NX769J kit builder stages Adreno740 in `build/adreno740/nx769j-src`.
+  It maps 21 GPU pages (0x15000 bytes) for the 85,360-byte Gen70900 SQE
+  payload after stripping the four-byte header. The 77,824-byte A740
+  allocation fails the size check before CP initialization.
 
 - `GpuCommand.cpp` mode 10 loads the signed zap shader through the SCM PAS calls and leaves CP secure mode off.
 - `GpuPublish.cpp` mode 11 publishes UniXNU's `NativeAdrenoPublish` service and a self-defined `IOAcceleratorES`/`AGXAccelerator`

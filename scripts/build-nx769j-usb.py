@@ -8,6 +8,7 @@ device or writes firmware.
 """
 from __future__ import annotations
 
+from nx769j_soc import soc_root
 import argparse
 import hashlib
 import json
@@ -170,7 +171,7 @@ def compile_record(record_path: Path, source: Path, output: Path, language: str)
             rebuilt.append(item)
         index += 1
     rebuilt += ['-I', str(ROOT / 'package/usb'), '-I', str(ROOT / 'package'),
-                '-I', str(ROOT / 'drivers/Unixnu-sm8650-common/kits/Sm8650Platform')]
+                '-I', str(soc_root(ROOT) / 'kits/Sm8650Platform')]
     result = subprocess.run(rebuilt, cwd=record.get('directory', ROOT), text=True, capture_output=True)
     output.with_suffix('.log').write_text(result.stdout + result.stderr, encoding='utf8')
     require(result.returncode == 0, f'compile failed: {source}')

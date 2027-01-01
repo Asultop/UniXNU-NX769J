@@ -1,29 +1,67 @@
-Enable the shared-region v5 16 KiB slide splitter for the resident 4 KiB
-user ABI. The common native-4k-shared-region-slide patch is guarded by
-APPLE_ARM64_ARCH_FAMILY and is otherwise compiled out on this board.
-
 --- a/osfmk/vm/vm_shared_region_internal.h
 +++ b/osfmk/vm/vm_shared_region_internal.h
-@@ -44,1 +44,1 @@
+@@ -41,7 +41,7 @@
+ 	mach_vm_offset_t              uservaddr,
+ 	uint32_t                      pageIndex,
+ 	uint64_t                      jop_key);
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+ /* One 4 KiB part of a 16 KiB v5 slide page; offsets count from the start of the 16 KiB page. */
+ #define VM_SR_PART_NONE 0xFFFFu
+ extern kern_return_t vm_shared_region_slide_part_v5(
 --- a/osfmk/vm/vm_shared_region_pager.c
 +++ b/osfmk/vm/vm_shared_region_pager.c
-@@ -323,1 +323,1 @@
+@@ -320,7 +320,7 @@
+ #if __has_feature(ptrauth_calls)
+ 	uint64_t                srp_jop_key;        /* zero if used for arm64 */
+ #endif /* __has_feature(ptrauth_calls) */
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
-@@ -481,1 +481,1 @@
+ 	uint16_t                *srp_part_starts;   /* 16 KiB slide pages: first rebase of each 4 KiB part, see shared_region_pager_slide_part() */
+ 	vm_size_t               srp_part_bytes;
+ #endif
+@@ -478,7 +478,7 @@
+ 	return KERN_FAILURE;
+ }
+ 
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
-@@ -904,1 +904,1 @@
+ #define SRP_PART_UNKNOWN 0xFFFEu
+ 
+ /* One source page of the shared cache, copied out (a part of a 16 KiB slide page that comes before the one being paged in). */
+@@ -901,7 +901,7 @@
+ 		 * Process the original contents of the source page
+ 		 * into the destination page.
+ 		 */
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
-@@ -1029,1 +1029,1 @@
+ 		if (slide_info_page_size > PAGE_SIZE) {
+ 			vm_object_offset_t offset_in_backing_object = offset + cur_offset + pager->srp_backing_offset;
+ 			bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
+@@ -1026,7 +1026,7 @@
+ 			shared_region_pager_slid++;
+ 		}
+ 
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
-@@ -1232,1 +1232,1 @@
+ part_done:
+ #endif
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
+@@ -1229,7 +1229,7 @@
+ 			pager->srp_slide_info = NULL;
+ 		}
+ 
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
-@@ -1429,1 +1429,1 @@
+ 		if (pager->srp_part_starts != NULL) {
+ 			kfree_data(pager->srp_part_starts, pager->srp_part_bytes);
+ 			pager->srp_part_starts = NULL;
+@@ -1426,7 +1426,7 @@
+ 	pager->srp_header.mo_control = MEMORY_OBJECT_CONTROL_NULL;
+ 	pager->srp_header.mo_last_unmap_ctid = 0;
+ 
 -#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
 +#if defined(NX769J_RESIDENT_IO) || (!defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__)
+ 	pager->srp_part_starts = NULL;
+ 	pager->srp_part_bytes = 0;
+ #endif

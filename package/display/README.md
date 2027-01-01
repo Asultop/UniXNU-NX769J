@@ -1,3 +1,14 @@
+# NX769J display integration
+
+The active build uses the Fuxi driver submodules with the D94AP adapter
+and SM8650 board providers. See [native link](../../evidence/DEPENDENCY-AUDIT.md)
+and [current validation](../../evidence/HDOF.md) for the source list and tests.
+
+## Historical implementation notes
+
+The experiments below describe the previous device implementation.
+Their boot arguments and performance results do not qualify this build.
+
 # Board display
 
 ## iOS 27.0.1 (24A446)
@@ -530,11 +541,20 @@ swap validation, CPU copies and retirement separately. None of these counters
 alone identifies visible content. Verify the panel before claiming a lock
 screen. See [early CDC](../../docs/EARLY-CDC.md).
 
-With `nx769j-fb=1`, add `nx769j-fb-timing=1` to skip the RGB565 queue
-and conversion. The status worker still reports cadence and first timestamps
-in device microseconds. Zero means the callback has not run. A client entry
-can fail, and one swap can prepare twice. Logo detection and panel handoff
-remain active. Omit the timing flag for screenshot evidence.
+For a supervised RAM boot, `nx769j-fb=1` keeps the boot log and CDC status
+worker. UEFI output is unchanged. Logo frames allow the boot log strip.
+The first completed non-logo surface closes the strip and sends XNU console
+text only to CDC. A blank, a rejected transfer and a process exec do not
+transfer ownership. Cached full-size BGRA mappings are borrowed before
+release. A CPU copy can prepare twice.
+
+The normal RAM profile avoids automatic RGB565 capture and stops sampling
+GOP pixels after handoff. For an explicit preview session, also set
+`nx769j-fb-preview=1` and omit `nx769j-fb-timing=1`. Timing mode suppresses
+the capture queue. Resident capture profiles keep their existing policy.
+The status worker reports cadence and first timestamps in device
+microseconds. Zero means the callback has not run. Probe time and copy time
+are separate and neither represents application FPS.
 
 ## iOS 16.5 (20F66)
 

@@ -107,7 +107,7 @@ def validate_target(record):
         raise ValueError('Expected 24A446 arm64e iOS 27.0 BSD build environment')
 
 
-def build(tree, device, out):
+def build(tree, device, out, *, fuxi_shadow=False):
     tree, device, out = tree.resolve(), device.resolve(), out.resolve()
     repo = Path(os.environ.get('NX769J_REFERENCE', device / '3rds/nx789j-hakios-ios26'))
     recipe = tree / RECIPE
@@ -122,6 +122,11 @@ def build(tree, device, out):
         explicit_d = explicit_d_enabled(os.environ)
         bv4 = bv4_enabled(os.environ)
         shadow = os.environ.get('NX769J_HFS_SHADOW') == '1'
+        if fuxi_shadow:
+            if explicit_d or os.environ.get('XNU_RESIDENT_IO') == '1' or any(
+                    os.environ.get(k, '0') != '0' for k in ('NX769J_HFS_SHADOW_GROW','NX769J_HFS_SHADOW_PACK')):
+                raise ValueError('Incompatible Fuxi shadow profile')
+            bv4 = shadow = True
         sources = stage(repo, device, work, explicit_d=explicit_d, bv4=bv4, shadow=shadow)
 
         def compile_one(src):
@@ -162,7 +167,7 @@ def build(tree, device, out):
             report['bv4_sha256'] = digest(device / BV4)
         if shadow:
             report['shadow_budget_sha256'] = digest(device / SHADOW_BUDGET)
-        if os.environ.get('NX769J_HFS_16G') == '1':
+        if fuxi_shadow or os.environ.get('NX769J_HFS_16G') == '1':
             report['hfs_blocks'] = 4194304
         if os.environ.get('NX769J_HFS_SHADOW_GROW') == '1':
             if '_hfs_extendfs' not in exports:

@@ -1,0 +1,23 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4850,7 +4850,8 @@
+ 	}
+ 
+ #if HAS_APPLE_PAC
+-	signed_monitor_obj = ptrauth_sign_unauthenticated(
++	signed_monitor_obj = (tmp_blob.csb_csm_obj == NULL) ? NULL :
++	    ptrauth_sign_unauthenticated(
+ 		tmp_blob.csb_csm_obj,
+ 		ptrauth_key_process_independent_data,
+ 		ptrauth_blend_discriminator(&blob_ro->csb_csm_obj,
+@@ -4890,7 +4891,8 @@
+ 	}
+ 
+ #if HAS_APPLE_PAC
+-	signed_entitlements = ptrauth_sign_unauthenticated(
++	signed_entitlements = (tmp_blob.csb_entitlements == NULL) ? NULL :
++	    ptrauth_sign_unauthenticated(
+ 		tmp_blob.csb_entitlements,
+ 		ptrauth_key_process_independent_data,
+ 		ptrauth_blend_discriminator(&blob_ro->csb_entitlements,

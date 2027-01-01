@@ -49,6 +49,7 @@ HIGH_RAM = {
 # The UEFI's own DDR layout, in the order the map declares it. Anything else
 # inside the DRAM window has to be explained by a reservation.
 UEFI_REGIONS = (
+    'Payload Mailbox', 'Entry Scratch', 'BootShim',
     'FD Reserved', 'UEFI FD', 'UEFI FD Reserved', 'CPU_Vectors', 'Info Blk', 'MMU PageTables',
     'Log Buffer', 'UEFI Stack', 'SEC Heap', 'Sched Heap', 'FV Region',
     'UEFI RESV', 'Kernel', 'DXE Heap', *HIGH_RAM,

@@ -1,0 +1,22 @@
+Record the main-branch UI overlay and launch-job prerequisites on the resident
+path. The NativeMetal bundle and the LaunchDaemons union must be visible
+before launchd starts; a GPU addon file count alone is not sufficient.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10181,2 +10181,15 @@
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++	{
++		extern volatile int native_gpu_addon_stage, native_gpu_addon_status;
++		extern volatile int native_gpu_addon2_stage, native_gpu_addon2_status;
++		printf("NX769J Metal view plist=%d executable=%d\n",
++		    nx769j_app_check("/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", false, false),
++		    nx769j_app_check("/System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", false, false));
++		printf("NX769J UI addon extensions=%d/%d daemons=%d/%d jobs spring=%d backboard=%d lsd=%d\n",
++		    native_gpu_addon_stage, native_gpu_addon_status,
++		    native_gpu_addon2_stage, native_gpu_addon2_status,
++		    nx769j_app_check("/System/Library/LaunchDaemons/com.apple.SpringBoard.plist", false, false),
++		    nx769j_app_check("/System/Library/LaunchDaemons/com.apple.backboardd.plist", false, false),
++		    nx769j_app_check("/System/Library/LaunchDaemons/com.apple.lsd.plist", false, false));
++	}
+ 	if (!error && desktop && nx769j_desktop_arg("nx-data", 1) && nx769j_desktop_arg("nx-sa", 1)) {

@@ -1,0 +1,63 @@
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -4439,6 +4439,10 @@
+ 	return (page >= pageCount) ? kIOReturnSuccess : kIOReturnVMError;
+ }
+ 
++#if defined(NX769J_GPU_BO_PREFIX)
++#include "Nx769jBoWire.inc"
++#endif
++
+ IOReturn
+ IOGeneralMemoryDescriptor::wireVirtual(IODirection forDirection)
+ {
+@@ -4654,6 +4658,16 @@
+ 					if (ioplSize > (memRefEntry->size - entryOffset)) {
+ 						ioplSize =  ((typeof(ioplSize))(memRefEntry->size - entryOffset));
+ 					}
++#if defined(NX769J_GPU_BO_PREFIX)
++					const bool nx_prefix = _task == kernel_task && _memRef->count == 1 &&
++					    (_flags & kIOMemoryBufferPageable) && !(_flags & kIOMemoryBufferPurgeable) &&
++					    !_wireCount && !mapper && !range && !pageIndex && !entryOffset &&
++					    !_memRef->entries[0].offset && !iopl.fPageOffset &&
++					    _length == (82ULL << 20) && numBytes == _length && memRefEntry->size == _length &&
++					    ioplSize == (64UL << 20) && numPageInfo == 16384 &&
++					    ioplFlags == (UPL_SET_IO_WIRE | UPL_SET_LITE) &&
++					    nxBoWire.arm(this, &iopl.fIOPL, baseInfo, &numPageInfo);
++#endif
+ 					error = memory_object_iopl_request(memRefEntry->entry,
+ 					    entryOffset,
+ 					    &ioplSize,
+@@ -4662,6 +4676,9 @@
+ 					    &numPageInfo,
+ 					    &ioplFlags,
+ 					    tag);
++#if defined(NX769J_GPU_BO_PREFIX)
++					if (nx_prefix) nxBoWire.disarm();
++#endif
+ 				} else if ((theMap == kernel_map)
+ 				    && (kernelStart >= io_kernel_static_start)
+ 				    && (kernelStart < io_kernel_static_end)) {
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -8614,6 +8614,10 @@
+ }
+ 
+ 
++#if defined(NX769J_GPU_BO_PREFIX)
++extern bool nx769j_bo_claim_prefix(const void *, const void *, const void *);
++#endif
++
+ kern_return_t
+ vm_object_iopl_request(
+ 	vm_object_t             object,
+@@ -8909,6 +8913,9 @@
+ 			set_cache_attr_needed = TRUE;
+ 		}
+ 	}
++#if defined(NX769J_GPU_BO_PREFIX)
++#include "Nx769jBoPrefix.inc"
++#endif
+ 
+ 	if (cntrl_flags & UPL_SET_INTERRUPTIBLE) {
+ 		interruptible = THREAD_ABORTSAFE;

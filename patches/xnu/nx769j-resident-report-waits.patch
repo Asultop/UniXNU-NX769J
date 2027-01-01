@@ -1,0 +1,338 @@
+Observe a matched 24A446 ReportCrashService exit 75 once before teardown.
+Classify the two return offsets and sample sibling wait hints without waiting
+for locks. Keep the original lifecycle records and exception delivery.
+The final s field reports off-CPU ticks for one unambiguous synchronous
+receiver. Bit 0 means receive timeout requested and bit 1 means timer armed.
+Zero ticks mean no usable sample. For a watchdog, p records the special
+reply link, candidate PID and the PID's current generation and image code.
+RDEST separates destination lock failure from an unresolved receiver.
+Only an in-transit right permits one additional nonblocking lookup.
+The optional x suffix classifies both locked labels and the transfer.
+Never block on a port lock, inspect a message or retain an IPC object.
+Apply after nx769j-resident-report-lifecycle.patch.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1997,5 +1997,57 @@
+ 	__atomic_store_n(&slot->phase, 1u, __ATOMIC_RELEASE);
+ }
+ 
++#if defined(__arm64__) && defined(MACH_BSD)
++#include <kern/smr.h>
++#include <sys/eventvar.h>
++
++/* The caller holds the special reply port lock that protects this
++ * workloop linkage. Do not retain either the knote or its process. */
++int nx769j_report_knote_pid(struct knote *);
++int
++nx769j_report_knote_pid(struct knote *kn)
++{
++	struct kqueue *kq = kn ? knote_get_kq(kn) : NULL;
++	return kq && kq->kq_p ? proc_getpid(kq->kq_p) : 0;
++}
++
++/* LC_UUID of fixed 24A446 executables. No process strings leave the kernel. */
++static unsigned
++nx769j_report_peer_code(const uint8_t id[16])
++{
++	if (!memcmp(id, "\xca\x54\x23\x0d\x40\x05\x31\x31\x8d\xc3\xcc\xb7\xe7\xef\x18\xe6", 16)) return 1; /* launchd */
++	if (!memcmp(id, "\x9c\xef\xfc\x3a\x43\x2b\x37\x35\x85\x64\x8f\xeb\x45\x50\xac\x95", 16)) return 2; /* cfprefsd */
++	if (!memcmp(id, "\x24\xfe\x02\x4c\xd1\x81\x36\xc8\x99\x2f\xe6\x4e\x9a\x61\xd0\x40", 16)) return 3; /* osanalyticshelper */
++	if (!memcmp(id, "\xca\xbd\xd6\xc4\x21\xe4\x35\x9e\x9d\x38\x1c\x35\x41\xfa\x43\xbd", 16)) return 4; /* ReportCrash */
++	if (!memcmp(id, "\xaa\xb3\x2d\x11\xfa\xfc\x33\x9b\xa5\xee\x6e\xc4\x88\x07\xe5\x90", 16)) return 5; /* ReportMemoryException */
++	if (!memcmp(id, "\xd1\x17\x41\xb1\x81\xfa\x33\x39\x82\x64\x03\xd0\xe7\x02\x7d\x41", 16)) return 6; /* analyticsd */
++	if (!memcmp(id, "\x7d\xee\x00\x0f\x7b\x4c\x37\xb0\xbf\x17\xca\xae\x61\xe3\x94\xa4", 16)) return 7; /* diagnosticd */
++	if (!memcmp(id, "\xef\xaf\x0e\xb5\x58\xe3\x3d\x75\x98\xcb\xa9\x3a\x06\x4a\xf5\x11", 16)) return 8; /* logd */
++	if (!memcmp(id, "\xff\xa4\xe6\x0b\x3a\xb6\x3b\x9a\xa3\x58\x83\xd2\x6f\xd3\x19\x6c", 16)) return 9; /* containermanagerd */
++	if (!memcmp(id, "\x49\xd3\x28\xc8\x65\x18\x30\x70\x95\x82\x30\x04\x24\x64\x7b\xb0", 16)) return 10; /* lsd */
++	if (!memcmp(id, "\xf3\xeb\xce\xc9\x4a\x66\x35\xd4\x82\x6f\x86\x9f\xde\xec\xb4\x82", 16)) return 11; /* runningboardd */
++	if (!memcmp(id, "\x1e\xe6\xd3\xf9\x00\x29\x38\x82\x84\x89\x67\x05\x5f\x28\xd4\x13", 16)) return 12; /* securityd */
++	if (!memcmp(id, "\x60\x2e\x44\x59\xf1\xc2\x34\xac\x9f\xc1\x46\x52\x7c\xcd\xdc\x79", 16)) return 13; /* notifyd */
++	return 0;
++}
++
++/* The caller has released every lock. A stashed PID can be stale. */
++unsigned nx769j_report_peer_image(int, unsigned *);
++unsigned
++nx769j_report_peer_image(int pid, unsigned *generation)
++{
++	unsigned image = 0;
++	*generation = 0;
++	smr_proc_task_enter();
++	proc_t p = proc_find_noref_smr(pid);
++	if (p && !proc_is_shadow(p) && proc_getpid(p) == pid) {
++		*generation = (unsigned)proc_pidversion(p);
++		image = nx769j_report_peer_code(p->p_uuid);
++	}
++	smr_proc_task_leave();
++	return image;
++}
++#endif
++
+ void nx769j_report_process_event(proc_t, bool, int);
+ void
+@@ -2018,4 +2070,10 @@
+ 		    exiting ? "exit" : "exec", i + 1, slot->route, slot->pid,
+ 		    (unsigned)slot->version, (unsigned)status, sample_tick);
++#if defined(__arm64__) && defined(MACH_BSD)
++		if (exiting && image == 2 && status == 0x4b00 && proc_task(p) == current_task()) {
++			extern void nx769j_report_waits(unsigned, int, unsigned);
++			nx769j_report_waits(i + 1, slot->pid, (unsigned)slot->version);
++		}
++#endif
+ 		return;
+ 	}
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -2375,4 +2375,251 @@
+ #if defined(NX769J_RESIDENT_IO) && NX769J_RESIDENT_IO && defined(MACH_BSD) && defined(__arm64__) && (DEVELOPMENT || DEBUG)
+ #define NX769J_RESOURCE_PROBES 1
++#include <arm/thread.h>
++#include <ipc/ipc_port.h>
++#include <ipc/ipc_service_port.h>
++
++struct nx769j_report_destination {
++	unsigned state, queued, service, flags;
++};
++struct nx769j_report_route {
++	struct nx769j_report_destination direct, via;
++	int via_pid;
++};
++
++/* Only constant, exact service categories may leave the locked port.
++ * Do not follow sandbox, connection or bootstrap labels. */
++static unsigned
++nx769j_report_service(ipc_port_t port, unsigned *flags)
++{
++	unsigned code = 0;
++	ipc_object_label_t label = ip_label_get(port);
++	const bool service = ip_is_any_service_port_type(label.io_type);
++	/* Kind 0 is unavailable. Only the service arm has a throttle bit.
++	 * A PD notification returns a right to its registered backup. */
++	*flags = service ? 3u : ip_is_bootstrap_port_type(label.io_type) ? 2u : 1u;
++	if (label.io_state == IO_STATE_IN_TRANSIT_PD) *flags |= 4u;
++	if (service && label.iol_service) {
++		*flags |= 8u;
++		if (label.iol_service->ispl_throttled) *flags |= 16u;
++#if CONFIG_SERVICE_PORT_INFO
++		const char *s = label.iol_service->ispl_service_name;
++		if (s) {
++#define NX_REPORT_SERVICE(name) (!strncmp(s, "com.apple." name, sizeof("com.apple." name)))
++			code = NX_REPORT_SERVICE("osanalytics.osanalyticshelper") ? 1 :
++			    NX_REPORT_SERVICE("osanalytics.diagnosticmonitor") ? 2 :
++			    NX_REPORT_SERVICE("corereporting.report-services") ? 3 :
++			    NX_REPORT_SERVICE("ReportCrash") ? 4 :
++			    NX_REPORT_SERVICE("ReportMemoryException") ? 5 :
++			    NX_REPORT_SERVICE("cfprefsd.daemon") ? 6 :
++			    NX_REPORT_SERVICE("cfprefsd.daemon.system") ? 7 :
++			    NX_REPORT_SERVICE("analyticsd") ? 8 :
++			    NX_REPORT_SERVICE("diagnosticd") ? 9 :
++			    NX_REPORT_SERVICE("tailspind") ? 10 :
++			    NX_REPORT_SERVICE("PowerManagement.control") ? 11 :
++			    NX_REPORT_SERVICE("iokit.powerdxpc") ? 12 :
++			    NX_REPORT_SERVICE("usernotifications.listener") ? 13 :
++			    NX_REPORT_SERVICE("coresymbolicationd") ? 14 :
++			    NX_REPORT_SERVICE("ReportSystemMemory") ? 15 :
++			    NX_REPORT_SERVICE("diagnosticservicesd") ? 16 :
++			    NX_REPORT_SERVICE("metrickit.xpc") ? 17 :
++			    NX_REPORT_SERVICE("metrickitsource.xpc") ? 18 :
++			    NX_REPORT_SERVICE("crash_mover") ? 19 :
++			    NX_REPORT_SERVICE("OTATaskingAgent") ? 20 :
++			    NX_REPORT_SERVICE("photos.ImageConversionService") ? 21 :
++			    NX_REPORT_SERVICE("photos.VideoConversionService") ? 22 : 0;
++#undef NX_REPORT_SERVICE
++		}
++#endif
++	}
++	ip_label_put(port, &label);
++	return code;
++}
++
++/* State 0 means no hop. Return true only with the port lock held.
++ * The caller holds the predecessor lock throughout this observation. */
++static bool
++nx769j_report_destination_try(ipc_port_t port, ipc_port_t reply, ipc_port_t previous,
++    struct nx769j_report_destination *out, int *owner)
++{
++	if (!IP_VALID(port) || port == reply || port == previous) {
++		out->state = 1;
++		return false;
++	}
++	if (!ip_mq_lock_try(port)) {
++		out->state = 2;
++		return false;
++	}
++	if (!ip_active(port)) {
++		out->state = 3;
++		return true;
++	}
++	out->queued = port->ip_messages.imq_msgcount;
++	out->service = nx769j_report_service(port, &out->flags);
++	if (ip_in_limbo(port)) out->state = 4;
++	else if (ip_in_transit(port)) out->state = 5;
++	else {
++		ipc_space_t space = ip_get_receiver(port);
++		if (!space || !is_active(space)) out->state = 6;
++		else {
++			const int pid = task_pid(space->is_task);
++			out->state = pid > 0 ? 8 : 7;
++			if (pid > 0) *owner = pid;
++		}
++	}
++	return true;
++}
++
++/* A sleeping receiver holds its ith_object reference until receive
++ * results. Keep its scheduler lock, try each queue lock only once
++ * and never carry a pointer out of the locked region. */
++static int
++nx769j_report_reply_pid(thread_t th, unsigned *link, struct nx769j_report_route *route)
++{
++	extern int nx769j_report_knote_pid(struct knote *);
++	ipc_port_t reply = th->ith_special_reply_port;
++	int pid = 0;
++	if (!IP_VALID(reply) || th->ith_object != ip_to_object(reply) ||
++	    !ip_mq_lock_try(reply)) return 0;
++	if (ip_active(reply) && ip_is_special_reply_port(reply) &&
++	    reply->ip_messages.imq_srp_owner_thread == th && th->ith_state == MACH_RCV_IN_PROGRESS) {
++		switch (reply->ip_sync_link_state) {
++		case PORT_SYNC_LINK_PORT: {
++			ipc_port_t dest = reply->ip_sync_inheritor_port;
++			*link = PORT_SYNC_LINK_PORT;
++			if (nx769j_report_destination_try(dest, reply, IP_NULL, &route->direct, &pid)) {
++				if (route->direct.state == 5) {
++					ipc_port_t via = ip_get_destination(dest);
++					if (nx769j_report_destination_try(via, reply, dest, &route->via, &route->via_pid))
++						ip_mq_unlock(via);
++				}
++				ip_mq_unlock(dest);
++			}
++			break;
++		}
++		case PORT_SYNC_LINK_WORKLOOP_KNOTE:
++			*link = PORT_SYNC_LINK_WORKLOOP_KNOTE;
++			pid = nx769j_report_knote_pid(reply->ip_sync_inheritor_knote);
++			break;
++		case PORT_SYNC_LINK_NO_LINKAGE:
++			*link = PORT_SYNC_LINK_NO_LINKAGE;
++			pid = ipc_special_reply_get_pid_locked(reply);
++			break;
++		case PORT_SYNC_LINK_WORKLOOP_STASH:
++		case PORT_SYNC_LINK_ANY:
++			*link = reply->ip_sync_link_state;
++			break;
++		}
++	}
++	ip_mq_unlock(reply);
++	return pid > 0 ? pid : 0;
++}
++
++/* Match only the two call sites in ReportCrashService 276c15e9.
++ * Never walk a user stack or print addresses. A different wrapper
++ * or missing saved state leaves the source unknown. */
++static unsigned
++nx769j_report_source(uint64_t header, uint64_t lr)
++{
++	if (!header || lr <= header) return 0;
++	switch (lr - header) {
++	case 0x2c10: return 1; /* client cancellation */
++	case 0x3b50: return 2; /* 120 s watchdog */
++	default: return 0;
++	}
++}
++
++void nx769j_report_waits(unsigned, int, unsigned);
++void
++nx769j_report_waits(unsigned slot, int pid, unsigned version)
++{
++	task_t task = current_task();
++	thread_t self = current_thread(), th;
++	if (task_pid(task) != pid ||
++	    os_atomic_load(&task->task_tokens->tc_pidversion, relaxed) != version) return;
++	struct arm_saved_state *state = get_user_regs(self);
++	const uint64_t lr = state && is_saved_state64(state) ? get_saved_state_lr(state) : 0;
++	const uint64_t now = mach_absolute_time();
++	uint64_t longest = 0;
++	uint64_t sync_age = 0;
++	unsigned sync_flags = 0;
++	unsigned link = 6, peer_version = 0, peer_image = 0;
++	int peer = 0;
++	struct nx769j_report_route route = {0};
++	unsigned source = 0, examined = 0, missed = 0, more = 0, oldest = 0;
++	unsigned recv = 0, sync = 0, send = 0, sem = 0, user = 0, park = 0, vm = 0, other = 0;
++	const bool locked = task_lock_try(task);
++	if (locked) {
++		source = nx769j_report_source(task->mach_header_vm_address, lr);
++		queue_iterate(&task->threads, th, thread_t, task_threads) {
++			if (th == self) continue;
++			if (examined == 16) {
++				more = 1;
++				break;
++			}
++			examined++;
++			spl_t s = splsched();
++			if (!simple_lock_try(&th->sched_lock, &thread_lck_grp)) {
++				splx(s);
++				missed++;
++				continue;
++			}
++			const bool waiting = (th->state & (TH_WAIT | TH_RUN | TH_TERMINATE | TH_TERMINATE2)) == TH_WAIT;
++			const unsigned hint = waiting ? (unsigned)th->block_hint : 0;
++			const uint64_t last = waiting ? th->last_run_time : 0;
++			const bool reply = hint == kThreadWaitPortReceive && (th->ith_option & MACH_RCV_SYNC_WAIT);
++			/* Read all three values from the same locked sibling. */
++			if (reply && !(th->state & TH_WAKING) && last && last < now) {
++				sync_age = now - last;
++				sync_flags = (th->ith_option & MACH_RCV_TIMEOUT ? 1u : 0u) |
++				    (th->wait_timer_armed ? 2u : 0u);
++				if (source == 2 && !sync && !missed) peer = nx769j_report_reply_pid(th, &link, &route);
++			}
++			thread_unlock(th);
++			splx(s);
++			if (!waiting) continue;
++			/* Parked workqueue threads should not dominate off-CPU age. */
++			if (hint == kThreadWaitParkedWorkQueue || hint == kThreadWaitParkedBoundWorkQueue) {
++				park++;
++				continue;
++			}
++			if (last && last < now && now - last > longest) {
++				longest = now - last;
++				oldest = hint;
++			}
++			if (reply) sync++;
++			else if (hint == kThreadWaitPortReceive || hint == kThreadWaitPortSetReceive) recv++;
++			else if (hint == kThreadWaitPortSend || hint == kThreadWaitPortSendInTransit) send++;
++			else if (hint == kThreadWaitSemaphore) sem++;
++			else if (hint >= kThreadWaitUserLock && hint <= kThreadWaitPThreadCondVar) user++;
++			else if (hint == kThreadWaitCompressor ||
++			    (hint >= kThreadWaitPageBusy && hint <= kThreadWaitPageInThrottle) ||
++			    (hint >= kThreadWaitVMEntryExclEvent && hint <= kThreadWaitVMEntryKUnwireEvent)) vm++;
++			else other++;
++		}
++		task_unlock(task);
++	}
++	if (sync != 1 || missed || more) {
++		sync_age = sync_flags = 0;
++		peer = 0;
++		link = 6;
++	}
++	extern unsigned nx769j_report_peer_image(int, unsigned *);
++	if (peer) {
++		peer_image = nx769j_report_peer_image(peer, &peer_version);
++	}
++	printf("NX769J RWAIT n=%u pid=%d gen=%u src=%u ok=%u seen=%u miss=%u more=%u wait=%u/%u/%u/%u/%u/%u/%u/%u oldest=%u/%llu s=%llu/%u p=%u/%d/%u/%u\n",
++	    slot, pid, version, source, (unsigned)locked, examined, missed, more,
++	    recv, sync, send, sem, user, park, vm, other, oldest, (unsigned long long)longest,
++	    (unsigned long long)sync_age, sync_flags, link, peer, peer_version, peer_image);
++	if (link == PORT_SYNC_LINK_PORT) {
++		unsigned gen = 0;
++		const unsigned image = route.via_pid ? nx769j_report_peer_image(route.via_pid, &gen) : 0;
++		printf("NX769J RDEST n=%u pid=%d gen=%u d=%u/%u/%u h=%u/%u/%u r=%d/%u/%u x=%u/%u\n",
++		    slot, pid, version, route.direct.state, route.direct.queued, route.direct.service,
++		    route.via.state, route.via.queued, route.via.service, route.via_pid, gen, image,
++		    route.direct.flags, route.via.flags);
++	}
++}
++
+ /* A forked corpse inherits the original PID and PID version. Keep one
+  * pending observation per service. Never retain a task or look up a proc. */

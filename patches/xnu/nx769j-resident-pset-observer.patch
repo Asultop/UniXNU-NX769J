@@ -1,0 +1,112 @@
+diff --git a/osfmk/kern/lock_ticket.c b/osfmk/kern/lock_ticket.c
+--- a/osfmk/kern/lock_ticket.c
++++ b/osfmk/kern/lock_ticket.c
+@@ -35,6 +35,18 @@
+ #include <machine/machine_cpu.h>
+ #include <vm/pmap.h>
+ #include <san/kasan.h>
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1
++#include <kern/processor.h>
++#if !NX769J_RESIDENT_IO || !defined(__arm64__) || !(DEVELOPMENT || DEBUG) || !defined(SCHED_PSET_TLOCK)
++#error "Expected the resident arm64 development pset lock"
++#endif
++#include "Nx769jPset.inc"
++#define NX_PSET_ACQUIRED(lck) nx_pset_enter((lck), (uintptr_t)__builtin_return_address(0))
++#define NX_PSET_RELEASE(lck) nx_pset_leave(lck)
++#else
++#define NX_PSET_ACQUIRED(lck) ((void)0)
++#define NX_PSET_RELEASE(lck) ((void)0)
++#endif
+
+ /*
+  * "Ticket": A FIFO spinlock with constant backoff
+@@ -382,7 +394,13 @@
+ 	lsti = lck_spinlock_timeout_hit(&lck->tu, lck->lck_ticket_owner);
+ 	tmp.tcurnext = os_atomic_load(&lck->tu.tcurnext, relaxed);
+
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1
++	const uint64_t nx_hold = nx_pset_timeout(lck, lsti, st.hwss_now);
++#endif
+ 	panic("Ticket spinlock[%p] " HW_SPIN_TIMEOUT_FMT "; "
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1
++	    "pset_ticks=%u site=%x, "
++#endif
+ 	    "cticket: 0x%x, nticket: 0x%x, waiting for 0x%x, "
+ 	    "current owner: %p (on CPU %d), "
+ #if DEBUG || DEVELOPMENT
+@@ -390,6 +408,9 @@
+ #endif /* DEBUG || DEVELOPMENT */
+ 	    HW_SPIN_TIMEOUT_DETAILS_FMT,
+ 	    lck, HW_SPIN_TIMEOUT_ARG(to, st),
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1
++	    (unsigned)(nx_hold >> 32), (unsigned)nx_hold,
++#endif
+ 	    tmp.cticket, tmp.nticket, lsti->extra,
+ 	    (void *)lsti->owner_thread_cur, lsti->owner_cpu,
+ #if DEBUG || DEVELOPMENT
+@@ -712,6 +733,7 @@
+
+ 	lock_disable_preemption_for_thread(cthread);
+ 	lck_ticket_lock_internal(tlock, cthread, grp);
++	NX_PSET_ACQUIRED(tlock);
+ }
+
+ void
+@@ -720,6 +742,7 @@
+ 	thread_t cthread = current_thread();
+
+ 	lck_ticket_lock_internal(tlock, cthread, grp);
++	NX_PSET_ACQUIRED(tlock);
+ }
+
+ __header_always_inline bool
+@@ -796,13 +819,17 @@
+ bool
+ lck_ticket_lock_try(lck_ticket_t *tlock, __unused lck_grp_t *grp)
+ {
+-	return lck_ticket_lock_try_internal(tlock, grp, false);
++	bool held = lck_ticket_lock_try_internal(tlock, grp, false);
++	if (held) NX_PSET_ACQUIRED(tlock);
++	return held;
+ }
+
+ bool
+ lck_ticket_lock_try_nopreempt(lck_ticket_t *tlock, __unused lck_grp_t *grp)
+ {
+-	return lck_ticket_lock_try_internal(tlock, grp, true);
++	bool held = lck_ticket_lock_try_internal(tlock, grp, true);
++	if (held) NX_PSET_ACQUIRED(tlock);
++	return held;
+ }
+
+ /*
+@@ -968,6 +995,7 @@
+ {
+ 	LCK_TICKET_VERIFY(tlock);
+ 	LCK_TICKET_UNLOCK_VERIFY(tlock);
++	NX_PSET_RELEASE(tlock);
+ 	os_atomic_store(&tlock->lck_ticket_owner, 0, relaxed);
+ 	hw_lck_ticket_unlock_internal_nopreempt(&tlock->tu, memory_order_release);
+ }
+@@ -977,6 +1005,7 @@
+ {
+ 	LCK_TICKET_VERIFY(tlock);
+ 	LCK_TICKET_UNLOCK_VERIFY(tlock);
++	NX_PSET_RELEASE(tlock);
+ 	os_atomic_store(&tlock->lck_ticket_owner, 0, relaxed);
+ 	hw_lck_ticket_unlock_internal(&tlock->tu);
+ }
+diff --git a/osfmk/kern/waitq.c b/osfmk/kern/waitq.c
+--- a/osfmk/kern/waitq.c
++++ b/osfmk/kern/waitq.c
+@@ -1705,6 +1705,10 @@
+ #if CONFIG_SCHED_CLUTCH && defined(SCHED_PSET_TLOCK)
+ 	extern void nx769j_clutch_report(void);
+ 	nx769j_clutch_report();
++#if defined(NX769J_PSET_TRACE) && NX769J_PSET_TRACE == 1
++	extern void nx769j_pset_report(void);
++	nx769j_pset_report();
++#endif
+ #endif
+ 	static uint64_t reported[NX_WQ_CPUS];
+ 	for (unsigned cpu = 0; cpu < NX_WQ_CPUS; cpu++) {

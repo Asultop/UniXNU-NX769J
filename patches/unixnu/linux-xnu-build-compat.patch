@@ -1,32 +1,33 @@
 diff --git a/scripts/build-fileset-release-reference.py b/scripts/build-fileset-release-reference.py
-index 2e87000..8d16648 100644
+index a33ee77f..75b9400c 100644
 --- a/scripts/build-fileset-release-reference.py
 +++ b/scripts/build-fileset-release-reference.py
-@@ -7,8 +7,10 @@ import shutil
+@@ -7,9 +7,10 @@ import shutil
  import hashlib
  import argparse
  import fnmatch
+-import sys
 +import platform
  from pathlib import Path
  import subprocess
 +import sys
-
-
+ 
+ 
  def file_hash(path):
-@@ -124,8 +126,20 @@ def main():
-         (output/'source-sha256.json').write_text(json.dumps(manifest,indent=2)+'\n')
-     env = dict(os.environ, KERNEL_SDKROOT=str(sdk),
-                XNU_AVAILABILITY_PL=str(sdk/'usr/local/libexec/availability.pl'))
--    flags = '-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
+@@ -128,7 +129,21 @@ def main():
+     flags = '-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
+     if os.environ.get('XNU_ARM64_16K_PAGES') == '1':
+         flags += ' -DXNU_ARM64_16K_PAGES=1'
 -    args = ['make','-C',str(source),'build','SDKROOT=iphoneos',
-+    flags = '-UPGO -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
 +    host_args = []
 +    if platform.system() == 'Linux':
++        flags = '-UPGO ' + flags
 +        cpus = os.cpu_count() or 1
 +        memory = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
 +        clt = Path(os.environ.get('CLT_PREFIX', '/opt/unixnu-linux/CommandLineTools/usr'))
 +        xct = Path(os.environ.get('XCTOOLCHAIN_PREFIX', '/opt/unixnu-linux/XcodeDefault.xctoolchain/usr'))
-+        host_args = ['PLATFORM=iPhoneOS', f'MEMORY_SIZE={memory}',
++        host_args = [f'LD_KERNEL_LIBS={sdk}/usr/local/lib/kernel/libcc_kext.a',
++                     'PLATFORM=iPhoneOS', f'MEMORY_SIZE={memory}',
 +                     f'SYSCTL_HW_PHYSICALCPU={cpus}', f'SYSCTL_HW_LOGICALCPU={cpus}',
 +                     f'HOST_CC={clt / "bin/xnu-host-cc"}', f'MIG={clt / "bin/mig"}',
 +                     f'MIGCOM={clt / "libexec/migcom"}', f'IIG={xct / "bin/iig"}',
@@ -36,26 +37,7 @@ index 2e87000..8d16648 100644
          'ARCH_CONFIGS=ARM64','MACHINE_CONFIGS=BCM2837','KERNEL_CONFIGS=RELEASE',
          'ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e','LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY',
          'ARM64_LINK_ADDR=0xfffffff007004000','ARM64_PLKSEG_ADDR=0xfffffff004004000',
-@@ -159,14 +173,28 @@ def main():
-                         '-o', str(output / 'native-stubs.o'), str(output / 'native-stubs.c')], check=True)
-         at = next(i for i, a in enumerate(args) if a.startswith('LD_KERNEL_ARCHIVES='))
-         args[at] += f' -Wl,-force_load,{output}/native-stubs.o'
-+    profile_names = sorted(set(re.findall(r'^\s+"(_+llvm_profile_[a-z0-9_]+)"', build_log, re.M)))
-+    if profile_names:
-+        definitions = []
-+        for name in profile_names:
-+            cname = name[1:]
-+            result_type = 'unsigned long long' if 'get_size' in cname else 'int'
-+            definitions.append(f'__attribute__((visibility("hidden"))) {result_type} {cname}(void) {{ return 0; }}')
-+        (output / 'profile-stubs.c').write_text('\n'.join(definitions) + '\n')
-+        iphoneos = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-+        subprocess.run(['xcrun', 'clang', '-arch', 'arm64e', '-mkernel', '-isysroot', iphoneos, '-c',
-+                        '-o', str(output / 'profile-stubs.o'), str(output / 'profile-stubs.c')], check=True)
-+        at = next(i for i, a in enumerate(args) if a.startswith('LD_KERNEL_ARCHIVES='))
-+        args[at] += f' -Wl,-force_load,{output}/profile-stubs.o'
-     # Forced exports the built objects cannot provide: remove them from this private copy and link again
-     # (the symbols are absent from the comparison kernel either way; the first link can stop exactly there,
-     # and its file list is what names the objects that were built).
+@@ -170,8 +185,9 @@ def main():
      objects = linked_objects(output / f'{mode}-obj/RELEASE_ARM64_BCM2837', options.lto)
      objects += list(map(str, archives + forced))
      names = set()
@@ -66,7 +48,7 @@ index 2e87000..8d16648 100644
          names.update(symbol for symbol in listed.stdout.splitlines() if symbol.startswith('_') and ' ' not in symbol)
      removed = []
      for filename in ('Private.exports', 'Private.arm64.exports'):
-@@ -190,6 +218,7 @@ def main():
+@@ -200,6 +216,7 @@ def main():
      temporary = final.with_suffix('.tmp')
      shutil.copyfile(built, temporary)
      os.replace(temporary, final)
@@ -75,40 +57,19 @@ index 2e87000..8d16648 100644
                                    'build': str(output)}, indent=2) + '\n')
      print('reference', final)
 diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
-index 394299b..430659a 100755
+index e183de2e..3f098176 100755
 --- a/scripts/build-xnu-4k-baseline.sh
 +++ b/scripts/build-xnu-4k-baseline.sh
-@@ -71,10 +71,27 @@ XNU_HOST_MAKE_ARGS=()
+@@ -71,6 +71,7 @@ XNU_HOST_MAKE_ARGS=()
  if [ "$(uname -s)" = Linux ]; then
    python3 scripts/linux/prepare-xnu.py source
    export PLATFORM=iPhoneOS HOST_CC="$CLT_PREFIX/bin/xnu-host-cc" MIGCOM="$CLT_PREFIX/libexec/migcom"
 +  mkdir -p "$ROOT/build/xnu"
-+  PROFILE_STUBS_SOURCE="$ROOT/build/xnu/linux-profile-stubs.c"
-+  PROFILE_STUBS_OBJECT="$ROOT/build/xnu/linux-profile-stubs.o"
-+  cat > "$PROFILE_STUBS_SOURCE" <<'EOF_PROFILE_STUBS'
-+typedef unsigned long long uint64_t;
-+__attribute__((visibility("hidden"))) uint64_t
-+__llvm_profile_get_size_for_buffer_internal(void)
-+{
-+	return 0;
-+}
-+__attribute__((visibility("hidden"))) int
-+__llvm_profile_write_buffer_internal(void)
-+{
-+	return 0;
-+}
-+EOF_PROFILE_STUBS
-+  "$CROSS_CLANG" -target "$DARWIN_TRIPLE" -mkernel -ffreestanding -fno-builtin     -c "$PROFILE_STUBS_SOURCE" -o "$PROFILE_STUBS_OBJECT"
    XNU_HOST_MAKE_ARGS=(TIGHTBEAMC=tightbeamc-not-supported BUILD_DSYM=0
      MEMORY_SIZE="$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))"
      SYSCTL_HW_PHYSICALCPU="$(nproc)" SYSCTL_HW_LOGICALCPU="$(nproc)"
--    LD_KERNEL_LIBS="$ROOT/.cache/fakeroot/usr/local/lib/kernel/libcc_kext.a")
-+    LD_KERNEL_LIBS="$ROOT/.cache/fakeroot/usr/local/lib/kernel/libcc_kext.a $PROFILE_STUBS_OBJECT")
- fi
- # The first pass of a new tree (XNU_BOOTSTRAP=1, set by the unixnu driver) only has to leave the compile records and
- # link.filelist for the archive builders that run after it, so it links without their archives.
-@@ -842,6 +859,10 @@ make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iph
-   BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
+@@ -864,6 +865,10 @@ make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iph
+   BUILD_LTO=0 BOUND_CHECKS=0 ${XNU_UBSAN_MINIMAL_RUNTIME:+UBSAN_MINIMAL_RUNTIME="$XNU_UBSAN_MINIMAL_RUNTIME"} BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
    CFLAGS_EXTRA="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
    OBJROOT="$ROOT/build/xnu/ios-obj" SYMROOT="$ROOT/build/xnu/ios-sym" DSTROOT="$ROOT/build/xnu/ios-dst"
 +if [ "$(uname -s)" = Linux ]; then
@@ -118,14 +79,58 @@ index 394299b..430659a 100755
  if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ]; then
    python3 scripts/seal-source-crypto-kernel.py \
      build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped
+diff --git a/scripts/linux/prepare-xnu.py b/scripts/linux/prepare-xnu.py
+index efef7a6d..0382157c 100755
+--- a/scripts/linux/prepare-xnu.py
++++ b/scripts/linux/prepare-xnu.py
+@@ -9,6 +9,7 @@
+ Each rewrite checks whether it is still needed, so both modes can run on every build.
+ """
+ from pathlib import Path
++import os
+ import shutil
+ import subprocess
+ import sys
+@@ -109,7 +110,12 @@ def build_cc_kext():
+     # kernel headers (Kernel.framework); inttypes.h, stdio.h and gethostuuid.h come from Libc and Libsyscall, as they
+     # do from an SDK's usr/include.
+     out = FAKEROOT / 'usr/local/lib/kernel/libcc_kext.a'
+-    if out.is_file():
++    target = os.environ.get('DARWIN_TRIPLE', 'arm64-apple-ios17.0')
++    arch = target.partition('-')[0]
++    if arch not in ('arm64', 'arm64e'):
++        raise ValueError(f'Unsupported kernel architecture: {arch}')
++    stamp = out.with_suffix('.target')
++    if out.is_file() and stamp.is_file() and stamp.read_text() == target:
+         return
+     src = ROOT / '.cache/linux'
+     fetch(src / 'llvm-project', 'https://github.com/llvm/llvm-project', LLVM_COMMIT,
+@@ -120,14 +126,15 @@ def build_cc_kext():
+     objects.mkdir(parents=True, exist_ok=True)
+     out.parent.mkdir(parents=True, exist_ok=True)
+     for name in PROFILE_SOURCES:
+-        subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-arch', 'arm64', '-isysroot', FAKEROOT,
++        subprocess.run(['xcrun', 'clang', '-target', target, '-arch', arch, '-isysroot', FAKEROOT,
+                         '-mkernel', '-DKERNEL_USE', '-O3', '-fPIC', '-w',
+                         '-I', rt / 'include', '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',
+                         '-idirafter', src / 'Libc/include', '-idirafter', XNU / 'libsyscall/wrappers',
+                         '-c', rt / f'lib/profile/{name}.c', '-o', objects / f'{name}.o'], check=True)
+     subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in PROFILE_SOURCES)],
+                    check=True)
+-    info(f'libcc_kext.a: {out}')
++    stamp.write_text(target)
++    info(f'libcc_kext.a: {out} ({target})')
+ 
+ 
+ if __name__ == '__main__':
 diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
-index 8c74739..9c1871f 100644
+index 43e7a3dc..aef018ed 100644
 --- a/scripts/unixnu/kernel.py
 +++ b/scripts/unixnu/kernel.py
-@@ -26,6 +26,16 @@ def xnu_env(ctx):
+@@ -39,6 +39,16 @@ def xnu_env(ctx):
      return env
-
-
+ 
+ 
 +def os_profile(ctx):
 +    """The selected OS profile, independent of the resolved board view used by older callers."""
 +    root = ctx.profile_roots.get('os')
@@ -139,7 +144,7 @@ index 8c74739..9c1871f 100644
  def version_env(modules, ctx=None):
      """Source versions of the Apple references, from feeds.toml, for the kernel scripts."""
      env = {}
-@@ -42,7 +52,7 @@ def version_env(modules, ctx=None):
+@@ -55,7 +65,7 @@ def version_env(modules, ctx=None):
          if xnu.get(key):
              env[variable] = xnu[key]
      if ctx and ctx.schema_version == 2:
@@ -148,10 +153,10 @@ index 8c74739..9c1871f 100644
          env['UNIXNU_OS_PROFILE'] = str(ctx.profile_roots['os'] / 'profile.toml')
          for key, variable in (('xnu_revision', 'UNIXNU_XNU_COMMIT'), ('xnu_version', 'UNIXNU_XNU_VERSION'),
                                ('darwin', 'UNIXNU_XNU_DARWIN'), ('driverkit_tag', 'UNIXNU_DRIVERKIT_TAG'),
-@@ -86,8 +96,9 @@ def toolchain_path(path=None):
+@@ -99,8 +109,9 @@ def toolchain_path(path=None):
  def linux_env(ctx):
      """Environment of the kernel step on a Linux host, with the toolchain of scripts/linux/setup-toolchain.py.
-
+ 
 -    The xcrun shim answers every --sdk query with the fakeroot this build makes. The target is plain arm64 for
 -    iOS 17, so the clang wrapper adds only the flag that keeps C++ static destructors in __mod_term_func.
 +    The xcrun shim answers every --sdk query with the fakeroot this build makes. The arm64e kernel needs typed
@@ -160,7 +165,7 @@ index 8c74739..9c1871f 100644
      CCC_OVERRIDE_OPTIONS (read by the clang driver itself, so also by the archive builders that replay xnu's
      compile records) turns off two warnings that upstream clang has and Apple clang does not; the builders compile
      with -Werror.
-@@ -99,16 +110,68 @@ def linux_env(ctx):
+@@ -112,16 +123,68 @@ def linux_env(ctx):
          if not path.exists():
              raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
      fakeroot = ctx.tree / '.cache/fakeroot'
@@ -182,8 +187,8 @@ index 8c74739..9c1871f 100644
 +            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': target,
 +            'CROSS_EXTRA_FLAGS': flags,
              'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
-
-
+ 
+ 
 +def normalize_linux_compile_records(tree, ios_version):
 +    """Retarget replayed Apple compile records to the Linux kernel deployment version."""
 +    expected = ios_version.split('.')
@@ -232,7 +237,7 @@ index 8c74739..9c1871f 100644
  def archive_plan(ctx):
      """Expand selected component recipes at their ordered archive positions."""
      entries = ctx.board.get('kernel', {}).get('archives', [])
-@@ -254,12 +317,30 @@ def build(ctx, modules):
+@@ -283,6 +346,12 @@ def build(ctx, modules):
          tool('xcodebuild', 'the kernel step builds with the Xcode iphoneos SDK')
      env.update(xnu_env(ctx))
      env.update(version_env(modules, ctx))
@@ -245,10 +250,10 @@ index 8c74739..9c1871f 100644
      if ctx.schema_version == 2:
          env['UNIXNU_PATCH_LIST'] = str(patches.prepare(ctx, modules, env=env))
          generated = ctx.tree / 'build/generated'
-         generated.mkdir(parents=True, exist_ok=True)
-         env['UNIXNU_GENERATED_DIR'] = str(generated)
-     env['JOBS'] = str(ctx.jobs)
-+    profile = os_profile(ctx)
+@@ -298,6 +367,17 @@ def build(ctx, modules):
+             log(f'kernel: page size mode changed ({previous_mode} -> {page_mode}); cleaning {obj_dir}')
+             shutil.rmtree(obj_dir)
+     record = obj_dir / 'osfmk/DEVELOPMENT/startup.o.json'
 +    ios_version = profile.get('ios_version')
 +    # A restored device series replaces .cache/xnu-work even when the
 +    # compile records still exist. Prepare it before the RELEASE snapshot.
@@ -260,12 +265,12 @@ index 8c74739..9c1871f 100644
 +        normalized = normalize_linux_compile_records(ctx.tree / 'build/xnu/ios-obj', ios_version)
 +        if normalized:
 +            log(f'kernel: normalized {normalized} replayed compile record(s) for iOS {ios_version}')
-     record = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
      framework = ctx.tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
      headers_ready = any((framework / directory / 'kern/clock.h').is_file()
-@@ -277,6 +358,10 @@ def build(ctx, modules):
-             if not record.is_file() or not any((framework / directory / 'kern/clock.h').is_file()
-                                               for directory in ('Headers', 'PrivateHeaders')):
+                         for directory in ('Headers', 'PrivateHeaders'))
+@@ -316,6 +396,10 @@ def build(ctx, modules):
+                 for directory in ('Headers', 'PrivateHeaders')
+             ):
                  raise
 +    if platform.system() == 'Linux' and ios_version:
 +        normalized = normalize_linux_compile_records(ctx.tree / 'build/xnu/ios-obj', ios_version)

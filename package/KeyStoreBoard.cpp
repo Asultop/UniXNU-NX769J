@@ -29,14 +29,13 @@ volatile int nx769j_keystore_status = -1;
 
 void native_keyevents_open_refused(void) { native_keyevents_refused_opens = native_keyevents_refused_opens + 1; }
 
-#if defined(NX769J_AKS_CATALOG_HOOKS)
-// The static arm64e kernel must resolve even weak imports. A negative
-// policy response defers both decisions to AppleKeyStoreState. Leave
-// detailed call telemetry disabled and retain no scalar input.
-__attribute__((weak)) int native_aks_per_user_not_found(void) { return -1; }
-__attribute__((weak)) int native_aks_soft_screen_lock(void) { return -1; }
-__attribute__((weak)) void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
-#endif
+// Leave policy decisions to AppleKeyStoreState. Never record scalar arguments.
+int native_aks_per_user_not_found(void) { return -1; }
+int native_aks_soft_screen_lock(void) { return -1; }
+volatile uint32_t nx769j_aks_results[2];
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t result) {
+    __atomic_fetch_add(&nx769j_aks_results[result != 0], 1u, __ATOMIC_RELAXED);
+}
 
 #ifdef NX769J_D94AP_RAM_EVENTS
 static bool flag(const char *key, unsigned expected) {

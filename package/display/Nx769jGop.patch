@@ -1,0 +1,777 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -56,6 +56,13 @@
+ extern "C" bool native_legacy_prepare_scanout(void);
+ extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
+ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
++#include "Nx769jCanvas.h"
++extern "C" bool houji_dpu10_restore_boot(void);
++extern "C" void nx769j_direct_content_latched(void);
++extern "C" int nx769j_gpu_begin_copy(uint32_t producer);
++extern "C" void nx769j_gpu_end_copy(void);
++extern "C" void nx769j_bgra_copy_observed(uint64_t ticks,uint64_t bytes,const uint32_t *src,uint64_t length,
++                                           uint64_t stride,uint64_t width,uint64_t height,uint32_t format,uint32_t planes);
+ extern "C" void native_legacy_retirement_observed(IOService *);
+ // GPU hand-off (boot-arg fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
+ // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
+@@ -71,7 +78,7 @@
+ // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
+ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
+ // Direct scanout (dpu-scanout=2): the display's two pipes fetch the compositor's surface through the display bank's window
+-// (NativeUfs native_ufs_dpu_map). [0] flips, [1] surfaces mapped, [2] map failures, [3] latches that took over 50 ms, [4] longest latch (us),
++// (NativeUfs nx769j_display_dpu_map). [0] flips, [1] surfaces mapped, [2] map failures, [3] latches that took over 50 ms, [4] longest latch (us),
+ // [5] latch total (us, for the mean), [6] surfaces let go, [7] swaps that fell back to the copy, [8] flips back to the boot memory,
+ // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
+ // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
+@@ -335,11 +342,9 @@
+ extern "C" uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) __attribute__((weak_import));
+ extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) __attribute__((weak_import));
+ extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) __attribute__((weak_import));
+-extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) __attribute__((weak_import));
++
+ // Optional weak backlight hooks for IOMFBBrightnessLevel setProperties() forwarding.
+ extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
+-extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) __attribute__((weak_import));
+-extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t nits_q16) __attribute__((weak_import));
+ // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
+ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
+ static bool gPanelBlanked=false;
+@@ -366,8 +371,8 @@
+ // cannot fetch: every such frame costs one more full-screen pass.
+ extern "C" {volatile uint32_t native_legacy_formats[10];}
+ static inline void countFormat(unsigned index) {native_legacy_formats[index]=native_legacy_formats[index]+1;}
+-extern "C" uint32_t native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));
+-extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
++extern "C" uint32_t nx769j_display_dpu_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));
++extern "C" volatile uint32_t nx769j_display_dpu_state __attribute__((weak_import));
+ static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
+ {
+     static OSObject *seen[4];
+@@ -419,8 +424,7 @@
+ static inline bool nativeYuvPlaneBindingsPresent() {
+     return &native_legacy_surface_plane_offset && &native_legacy_surface_plane_stride &&
+            &native_legacy_surface_plane_width && &native_legacy_surface_plane_height &&
+-           &native_legacy_surface_plane_element && &native_legacy_surface_plane_size &&
+-           &native_legacy_surface_copy_value;
++           &native_legacy_surface_plane_element && &native_legacy_surface_plane_size;
+ }
+ static inline bool nativeDirectRgbFormat(uint32_t format,uint32_t planes,bool allow10Bit,bool allowFp16) {
+     return nativeBgra(format,planes) ||
+@@ -441,18 +445,7 @@
+ static inline uint8_t nativeReadSurfaceTransfer(OSObject *surface,uint32_t format,uint32_t halfMode) {
+     if(!surface || format==native_dpu::kFmtBgra8 || format==0x26424741u)return 0u;
+     uint8_t tr=(format==native_dpu::kFmtRgba16f && halfMode!=NGP_RGBA16F_ENCODED)?1u:0u;
+-    if(&native_legacy_surface_copy_value) {
+-        uint32_t seed=0u;
+-        if(OSObject *attr=native_legacy_surface_copy_value(surface,"TransferFunction",&seed)) {
+-            if(auto *s=OSDynamicCast(OSString,attr)) {
+-                if(s->isEqualTo("Linear"))tr=1u;
+-                else if(s->isEqualTo("SMPTE_ST_2084_PQ"))tr=2u;
+-                else if(s->isEqualTo("ITU_R_2100_HLG"))tr=3u;
+-                else if(s->isEqualTo("sRGB") || s->isEqualTo("ITU_R_709_2") || s->isEqualTo("ITU_R_2020"))tr=0u;
+-            }
+-            attr->release();
+-        }
+-    }
++    // D94AP uses the declared pixel encoding. No V57AP metadata calls.
+     return tr;
+ }
+ static bool nativeReadSurfaceVideo(OSObject *surface,uint32_t format,const native_dpu::Geometry &geom,native_dpu::VideoInfo &video) {
+@@ -473,35 +466,8 @@
+         };
+     }
+     unsigned matrix=planes[0].height<=576u?601u:709u;
+-    uint32_t matrixSeed=0u,transferSeed=0u;
+-    // Matches caihong PadDpuVideo.inc: IOSurface::copyValue always writes *seed even if key is absent.
+-    if(OSObject *attr=native_legacy_surface_copy_value(surface,"YCbCrMatrix",&matrixSeed)) {
+-        auto *s=OSDynamicCast(OSString,attr);
+-        if(s && s->isEqualTo("ITU_R_601_4"))matrix=601u;
+-        else if(s && s->isEqualTo("ITU_R_709_2"))matrix=709u;
+-        else if(s && s->isEqualTo("ITU_R_2020"))matrix=2020u;
+-        else matrix=0u;
+-        attr->release();
+-    }
+-    uint8_t transfer=0u;
+-    if(OSObject *attr=native_legacy_surface_copy_value(surface,"TransferFunction",&transferSeed)) {
+-        auto *s=OSDynamicCast(OSString,attr);
+-        bool known=false;
+-        if(s) {
+-            if(s->isEqualTo("ITU_R_709_2") || s->isEqualTo("sRGB") || s->isEqualTo("ITU_R_2020") || s->isEqualTo("SMPTE_240M_1995")) {
+-                transfer=0u;known=true;
+-            } else if(s->isEqualTo("Linear")) {
+-                transfer=1u;known=true;
+-            } else if(s->isEqualTo("SMPTE_ST_2084_PQ")) {
+-                transfer=2u;known=true;
+-            } else if(s->isEqualTo("ITU_R_2100_HLG")) {
+-                transfer=3u;known=true;
+-            }
+-        }
+-        attr->release();
+-        if(!known)return false;
+-    }
+-    if(matrixSeed!=transferSeed)return false;
++    // Fuxi SDR matrix selection. DPU10 advertises no YUV layers.
++    const uint8_t transfer=0;
+     if(!native_dpu::validateVideo(format,geom,planes,bytes,matrix,video))return false;
+     video.transfer=transfer;
+     return true;
+@@ -574,6 +540,41 @@
+ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
+     IOMemoryMap *bootMapping=nullptr;
++    // Z60U RAM25: keep the submit lock only for the source -> private image
++    // copy. No allocation, IOKit, panel access or notification in that window.
++    void *nxImage=nullptr;
++    uint64_t nxImageBytes=0;
++    unsigned nxCopyTries=0;
++    bool nxCopyQueued=false;
++    IOTimerEventSource *nxCopyTimer=nullptr;
++    static int copyPrivate(void *image,uint64_t bytes,const void *src,uint64_t length,
++                           uint64_t stride,uint32_t width,uint32_t height) {
++        const uint64_t row=uint64_t(width)*4;
++        if(!height || !row || stride>UINT32_MAX/height ||
++           !native_legacy_copy_layout(image,bytes,row,src,length,stride,width,height))return -1;
++        const int lease=nx769j_gpu_begin_copy(0);
++        if(lease!=1 && lease!=2)return lease==0?0:-1;
++        flush_dcache64((addr64_t)src,unsigned((height-1)*stride+row),false);
++        for(unsigned y=0;y<height;++y)
++            memcpy(static_cast<uint8_t *>(image)+y*row,static_cast<const uint8_t *>(src)+y*stride,row);
++        if(lease==2)nx769j_gpu_end_copy();
++        return lease;
++    }
++    static void copyFired(OSObject *owner,IOTimerEventSource *) {
++        auto *d=static_cast<NativeLegacyDisplay *>(owner);
++        if(!d->nxCopyQueued)return;
++        d->nxCopyQueued=false;
++        // Revalidate the live family head. Never save a borrowed request or map.
++        if(!d->transferred && d->pendingSwapRequest()) {
++            d->gpuBypass=true;
++            d->kickSwapQueue();
++        }
++    }
++    void cancelCopy() {
++        if(nxCopyTimer)nxCopyTimer->cancelTimeout();
++        nxCopyQueued=false;
++        nxCopyTries=0;
++    }
+     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
+     bool primary=false;
+     bool logicalPM=false;
+@@ -1070,6 +1071,11 @@
+     }
+     int shownSlot=-1,pendingSlot=-1,stagedSlot=-1;
+     uint32_t shownStride=0,stagedStride=0;
++    // Zero-filled by IOKit. The previous page and pitch remain live until confirmation.
++    uint32_t pendingStride;
++    bool nxRestoring;
++    unsigned nxRetries;
++    static constexpr unsigned kNxRetryLimit=8;
+     // M4.8 Component A: 3-stage direct-scanout pipeline (Stage 1 shownSlot, Stage 2 pendingSlot/latchRequest,
+     // Stage 3 stagedSlot/stagedRequest pre-mapped, pre-fenced, and pre-digested in parallel with Stage 2 latch wait).
+     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
+@@ -1250,7 +1256,7 @@
+     uint32_t desiredDirectLayers(const NativeDpuBackendOps **outOps=nullptr) const {
+         if(outOps)*outOps=nullptr;
+         unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return 1u;
++        if(mode<2 || !&nx769j_display_dpu_map || !&nx769j_display_dpu_state || !(nx769j_display_dpu_state>>31) || !primary)return 1u;
+         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+         if(!ops || !(ops->capabilities & native_dpu::kCapMultiLayer))return 1u;
+         unsigned dpuLayers=0;
+@@ -1288,7 +1294,7 @@
+     }
+     void startDirect() {
+         unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {
++        if(mode<2 || !&nx769j_display_dpu_map || !&nx769j_display_dpu_state || !(nx769j_display_dpu_state>>31) || !primary) {
+             publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+         }
+         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+@@ -1312,6 +1318,14 @@
+             if(ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+                 backendActive=true;
+             }
++        }
++        // The in-tree fallback programs DPU9. Only a qualified DPU10 may flip.
++        if(!backendActive) {
++            loop->removeEventSource(latchTimer);
++            loop->removeEventSource(fenceTimer);
++            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
++            mdp=nullptr;
++            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+         }
+         // Multi-layer gating: requires active backend with kCapMultiLayer and effective dpu-layers > 1.
+         // Backends without kCapDefaultMultiLayer (e.g. UniXNU-sheng v1) default to 1 layer when dpu-layers is unset;
+@@ -1377,6 +1391,7 @@
+             }
+         }
+         scanReturn.reset();
++        nxRestoring=false;pendingStride=0;nxRetries=0;
+         snapshotPin={};
+         if(!__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE)) {
+             IOLock *fresh=IOLockAlloc();
+@@ -1409,7 +1424,7 @@
+         auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+             auto *a=static_cast<BeginArgs *>(a0);
+             NativeLegacyDisplay *d=a->display;
+-            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
++            if(!d->directOn || d->directBoot || d->nxRestoring || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
+             PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
+             IOMemoryDescriptor *source=nullptr;
+             if(d->ml) {
+@@ -1471,13 +1486,12 @@
+         args.source->release();
+         args.bootMap->release();
+     }
+-    void flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr) {
++    bool flip(uint32_t iova,uint32_t stride,const DirectSlot *slot) {
+         const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};
+         const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;
+-        shownStride=effStride;
+-        if(backendActive) {
++        if(backendActive && slot && !nxRestoring) {
+             if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+-                if(ops->present) {
++                if(ops->canScanout && ops->present && ops->pollLatched) {
+                     uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+                     native_dpu::LayerDesc layer={};
+                     layer.active=true;
+@@ -1490,28 +1504,44 @@
+                     if(slot)layer.surface={slot->physical,slot->midPhysical,slot->lastPhysical,slot->iova,slot->pages,slot->used,slot->anchorPhysical};
+                     const auto fl=native_dpu::FetchLayout::fromLayers(&layer,1u,0u);
+                     const bool fastFlip=hasBackendLayout && fl.matches(lastBackendLayout);
+-                    if((!ops->canScanout || ops->canScanout(ops->context,&layer,1u)) &&
++                    if(ops->canScanout(ops->context,&layer,1u) &&
+                        ((nativeDpuBackendHasV2(ops) && ops->presentWithBackground)
+                             ? ops->presentWithBackground(ops->context,&layer,1u,0u,fastFlip,nullptr)
+                             : ops->present(ops->context,&layer,1u,fastFlip,nullptr))) {
++                        nxRetries=0;
++                        pendingStride=effStride;
+                         lastBackendLayout=fl;
+                         hasBackendLayout=true;
+                         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+-                        return;
++                        return true;
+                     }
+-                    hasBackendLayout=false;
+-                }
+-            }
+-        }
+-        if(ubwc.active) {
+-            // Never scan out compressed UBWC pixels on the linear fallback register path.
++                }
++            }
++        }
++        // A rejected DPU10 post cannot authorize a raw VIG write.
++        return false;
++    }
++    void retryDirect(IOTimerEventSource *timer,const OriginalLegacySwapRequest *request,const char *reason) {
++        // At most eight checks (1, 2, 4, then five at 8 ms). On exhaustion the
++        // original D94AP swap wait owns cancellation. Never return a live page.
++        if(nxRetries>kNxRetryLimit)return;
++        if(timer && nxRetries<kNxRetryLimit) {
++            if(!nxRetries)IOLog("NX769J DPU10 retry=%s shown=%d pending=%d staged=%d\n",
++                                reason,shownSlot,pendingSlot,stagedSlot);
++            const unsigned delay=1000u<<(nxRetries<3?nxRetries:3);
++            ++nxRetries;
++            timer->setTimeoutUS(delay);
+             return;
+         }
+-        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
+-        __asm__ volatile("dsb sy" ::: "memory");
+-        mdp[kCtlFlush/4]=0x3;
+-        __asm__ volatile("dsb sy" ::: "memory");
+-        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
++        nxRetries=kNxRetryLimit+1;
++        if(timer)timer->cancelTimeout();
++        IOLog("NX769J DPU10 timeout=%s held=%d/%d/%d awaiting family cancellation\n",
++              reason,shownSlot,pendingSlot,stagedSlot);
++        native_legacy_transfer_observed(kIOReturnTimeout,request,0);
++    }
++    void deferDirect() {
++        transferred=true;
++        retryDirect(fenceTimer,pendingSwapRequest(),nxRestoring?"restore":"rejected");
+     }
+     // Multi-layer DPU backend flip: never falls back to linear 2-pipe kVig[2] when count > 1 or non-linear/scaled/sub-rect.
+     bool flipLayers(const native_dpu::LayerDesc *layers,uint32_t count,uint32_t background) {
+@@ -1598,6 +1628,7 @@
+         if(pick<0)return -1;
+         DirectSlot &slot=pool[pick];
+         if(slot.surface) {
++            if(!nx769j_display_dpu_map(unsigned(pick),nullptr,0))return -1;
+             if(ml)mlClearSlotAnchor(unsigned(pick));
+             if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),0u);
+             if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}
+@@ -1645,7 +1676,7 @@
+             }
+             offset+=length;
+         }
+-        const uint32_t iova=ok?native_ufs_dpu_map(unsigned(pick),directPages,count):0;
++        const uint32_t iova=ok?nx769j_display_dpu_map(unsigned(pick),directPages,count):0;
+         if(!iova) {
+             if(compMem){compMem->complete();compMem->release();}
+             else memory->complete();
+@@ -2050,6 +2081,7 @@
+     }
+     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick(false);}
+     void fenceTick(bool fromIrq=false) {
++        if(directOn && nxRetries>kNxRetryLimit)return;
+         if(!fenceFor && !stagedRequest && !transferred)return;
+         if(fromIrq) {
+             if(fenceTimer)fenceTimer->cancelTimeout();
+@@ -2088,10 +2120,16 @@
+             pendingFlipSubmitUs=nowUs();
+             pendingFenceWaitUs=stagedFenceWaitUs;
+         }
++        if(!flip(directSlots[slot].iova,stride,&directSlots[slot])) {
++            // Keep the slot pinned. The timer rechecks the producer before retrying.
++            stagedReady=false;
++            deferDirect();
++            return;
++        }
+         pendingE1=stagedE1;
+         clearStaged();
+         native_legacy_swap_stage(1);
+-        flip(directSlots[slot].iova,stride,&directSlots[slot]);directBoot=false;
++        directBoot=false;
+         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+         if(phase1) {
+             Phase1Write update;
+@@ -2125,7 +2163,7 @@
+         if(!latchRequest && !snapshotPin.hasDeferredRetire())flipStagedNow();
+     }
+     void tryStageNext() {
+-        if(ml)return;
++        if(ml || (directOn && nxRetries>kNxRetryLimit))return;
+         if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
+         if(!logicalPM || !bootMapping || !primary)return;
+         const OriginalLegacySwapRequest *next=firstUntaken();
+@@ -2193,7 +2231,7 @@
+     }
+     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+     void latchTick() {
+-        if(!latchRequest)return;
++        if(!latchRequest || (directOn && nxRetries>kNxRetryLimit))return;
+         const uint64_t latchNow=mach_absolute_time();
+         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
+         const bool late=ns>=50000000ull;
+@@ -2218,11 +2256,17 @@
+                 uint64_t backendConfirm=0;
+                 pending=!ops->pollLatched(ops->context,&backendConfirm) || counterPending;
+             } else if(!counterPending) {
+-                pending=(flush&0x3)!=0;
++                // A cleared flush cannot substitute for DPU10's dual-pipe proof.
++                pending=!ml || (flush&0x3)!=0;
+             }
+         }
+         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+         if(pending && !late){armLatchTimer(false);return;}
++        if(pending && !ml) {
++            // Never promote or retire an unconfirmed page at the 50 ms threshold.
++            retryDirect(latchTimer,latchRequest,"latch");
++            return;
++        }
+         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
+             ++latchCoarseOvershoots;
+             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
+@@ -2347,6 +2391,8 @@
+             pendingSlot=-1;
+         } else {
+             shownSlot=pendingSlot;pendingSlot=-1;
++            shownStride=pendingStride;pendingStride=0;nxRetries=0;
++            if(!pending && shownSlot>=0)nx769j_direct_content_latched();
+         }
+         if(ops && ops->scanoutReleased)ops->scanoutReleased(ops->context);
+         stat(10);note(5,shownSlot,latchRequest);
+@@ -2382,23 +2428,18 @@
+         kickSwapQueue();
+     }
+     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
+-    void directToBoot() {
++    bool directToBoot() {
++        if(!directOn || directBoot)return true;
++        // The board drains any outstanding post and confirms both pipes on GOP.
++        // Keep all old and pending slots pinned across rejection and latch waits.
++        nxRestoring=true;
++        if(!backendActive || snapshotPin.active() || !houji_dpu10_restore_boot())return false;
++        nxRestoring=false;nxRetries=0;
++        pendingSlot=-1;pendingStride=0;shownStride=0;
+         latchCoarseWake=false;
+-        if(!directOn || directBoot)return;
+         if(latchTimer)latchTimer->cancelTimeout();
+         vsyncPllAnchor=0;
+         if(phase1)lastConfirmedLatchUs=0;
+-        uint32_t bootIova=kBootIova;
+-        uint32_t bootStride=kBootStride;
+-        if(bootMapping) {
+-            const uint64_t bootPa=bootMapping->getPhysicalAddress();
+-            if(bootPa && bootPa<=0xffffffffull)bootIova=uint32_t(bootPa);
+-            PE_Video video={};
+-            if(!PE_current_console(&video) && video.v_rowBytes && video.v_rowBytes<=0xffffull) {
+-                bootStride=uint32_t(video.v_rowBytes);
+-            }
+-        }
+-        flip(bootIova,bootStride);
+         hasBackendLayout=false;
+         shownSlot=-1;
+         if(ml) {
+@@ -2422,6 +2463,7 @@
+             directBoot=true;
+         }
+         native_legacy_direct[8]=native_legacy_direct[8]+1;
++        return true;
+     }
+     bool vsyncWanted() const {
+         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
+@@ -2476,6 +2518,8 @@
+         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
+         IOWorkLoop *loop=getWorkLoop();
+         if(!loop)return;
++        nxCopyTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::copyFired);
++        if(nxCopyTimer && loop->addEventSource(nxCopyTimer)!=kIOReturnSuccess)OSSafeReleaseNULL(nxCopyTimer);
+         IOTimerEventSource *timer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::vsyncFired);
+         if(!timer)return;
+         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
+@@ -2506,6 +2550,11 @@
+         },this);
+     }
+     void stopVsync() {
++        cancelCopy();
++        if(nxCopyTimer) {
++            if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(nxCopyTimer);
++            OSSafeReleaseNULL(nxCopyTimer);
++        }
+         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
+         if(latchTimer)latchTimer->cancelTimeout();
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+@@ -2526,6 +2575,7 @@
+     }
+     void free() override {
+         stopVsync();
++        if(nxImage){IOFreeAligned(nxImage,vm_size_t(nxImageBytes));nxImage=nullptr;nxImageBytes=0;}
+         if(directPages){IOFreeData(directPages,size_t(directPagesCap?directPagesCap:8192u)*sizeof(uint64_t));directPages=nullptr;directPagesCap=0;}
+         if(ml) {
+             if(ml->planLock){IOSimpleLockFree(ml->planLock);ml->planLock=nullptr;}
+@@ -2543,13 +2593,20 @@
+         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             auto *d=static_cast<NativeLegacyDisplay *>(owner);
+             d->disarmFenceWatch();
+-            d->directToBoot();
++            // No worker remains after stop. Give the board one bounded restore
++            // window. On failure retain all mappings that the display may fetch.
++            bool parked=d->directToBoot();
++            for(unsigned i=0;!parked && i<50;++i) {
++                IOSleep(1);
++                parked=d->directToBoot();
++            }
+             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
+-            d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
++            d->latchRequest=nullptr;d->pendingE1={};
++            if(parked)d->pendingSlot=-1;
+             d->vsyncPllAnchor=0;d->latchCoarseWake=false;
+             d->clearStaged();
+             for(auto &tk:d->takenSwaps)tk={};
+-            if(d->ml) {
++            if(parked && d->ml) {
+                 d->resetMultiLayerOnCancel();
+                 d->mlClearAllSlotAnchors();
+                 for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
+@@ -2572,7 +2629,7 @@
+                 }
+                 d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;
+                 d->mlUnlock(st);
+-            } else {
++            } else if(parked) {
+                 for(unsigned k=0;k<kDirectSlots;++k) {
+                     if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
+                 }
+@@ -2580,7 +2637,7 @@
+             d->scanReturn.reset();
+             d->snapshotPin.cancelPendingWork();
+             d->directOn=false;
+-            if(d->backendActive) {
++            if(parked && d->backendActive) {
+                 if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+                     if(ops->stop)ops->stop(ops->context);
+                 }
+@@ -2707,9 +2764,7 @@
+             if(OSNumber *lvl=OSDynamicCast(OSNumber,dict->getObject("IOMFBBrightnessLevel"))) {
+                 const int32_t raw=static_cast<int32_t>(lvl->unsigned32BitValue());
+                 setProperty("IOMFBBrightnessLevel",lvl);
+-                if(&qcom_dsi_backlight_set_level)(void)qcom_dsi_backlight_set_level(raw);
+-                else if(&sheng_backlight_set_level)(void)sheng_backlight_set_level(raw);
+-                else if(&qcom_dsi_backlight_set_nits)(void)qcom_dsi_backlight_set_nits(raw);
++                (void)qcom_dsi_backlight_set_level(raw);
+                 if(dict->getCount()==1)return kIOReturnSuccess;
+             }
+         }
+@@ -2840,6 +2895,7 @@
+             if((plan.background & 0x00ffffffu)==0u) {
+                 PE_Video blank={};
+                 uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
++                if(nx769j_logical_canvas()){bw=NxCanvas::PanelW;bh=NxCanvas::PanelH;}
+                 const uint64_t blankLength=uint64_t(bw)*bh*4;
+                 if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+                    blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
+@@ -2882,7 +2938,7 @@
+                     }
+                     if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
+                 } else {
+-                    directToBoot();
++                    if(!directToBoot()){deferDirect();return true;}
+                 }
+                 hasBackendLayout=false;
+                 noteScanTaken(request,&scanBlank);
+@@ -3102,6 +3158,7 @@
+         return true;
+     }
+     void kickOnce() {
++        if(nxCopyQueued)return;
+         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+         stat(1);
+         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
+@@ -3115,6 +3172,7 @@
+         const OriginalLegacySwapRequest *request=pendingSwapRequest();
+         if(!request || !isValidated(request)){stat(4);return;}
+         if(presentNotDue(request))return;
++        if(directOn && nxRestoring && !directToBoot()){deferDirect();return;}
+         if(ml && kickOnceMultiLayer(request))return;
+         // This bounded first-frame transfer preserves the original queue's
+         // resource ownership. Separately gated retirement follows the copy;
+@@ -3129,6 +3187,7 @@
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
++            if(nx769j_logical_canvas()){bw=NxCanvas::PanelW;bh=NxCanvas::PanelH;}
+             uint64_t blankLength=(uint64_t)bw*bh*4;
+             if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+                blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
+@@ -3142,7 +3201,7 @@
+                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
+-            directToBoot();
++            if(!directToBoot()){deferDirect();return;}
+             noteScanTaken(request,&scanBlank);
+             shadowValid=false;
+             transferred=true;
+@@ -3165,6 +3224,9 @@
+         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+         const bool half=nativeHalf(format,planes);
+         const uint32_t bpp=half?8u:4u;
++        const bool logical=nx769j_logical_canvas() && width==NxCanvas::W && height==NxCanvas::H;
++        const uint32_t panelW=logical?NxCanvas::PanelW:width;
++        const uint32_t panelH=logical?NxCanvas::PanelH:height;
+         uint64_t length=(uint64_t)width*height*4;
+         uint64_t sourceStride=native_legacy_surface_stride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
+@@ -3174,8 +3236,8 @@
+            !native_legacy_rect_in_bounds(dstRect,width,height) ||
+            !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
+            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+-           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
++           video.v_width!=panelW || video.v_height!=panelH || video.v_depth!=32 || video.v_rotate ||
++           !native_legacy_surface_bounds(panelW,panelH,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+         const bool nativeFull=native_legacy_is_full_rect(srcRect,width,height) &&
+@@ -3224,9 +3286,16 @@
+                     pendingFenceWaitUs = lastFenceWaitUs;
+                 }
+                 noteScanTaken(request,directSlots[slot].memory);
++                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
++                if(!flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot])) {
++                    // Reuse the staged fence path without taking the same swap twice.
++                    stagedRequest=request;stagedSlot=slot;stagedStride=uint32_t(sourceStride);
++                    stagedReady=false;stagedE1={};pendingE1={};
++                    deferDirect();
++                    return;
++                }
+                 native_legacy_swap_stage(1);
+-                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+-                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;
++                directBoot=false;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 if(phase1) {
+                     Phase1Write update;
+@@ -3247,10 +3316,10 @@
+         }
+         if(snapshotPin.deferFallbackKickIfActive())return;
+         if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+-        directToBoot();
++        if(!directToBoot()){deferDirect();return;}
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+-        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!logical && nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+@@ -3271,13 +3340,17 @@
+         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
+         }
+-        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+-        if(!nativeFull) {
++        if(!nativeFull || half)
++            flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
++        if(!nativeFull || (logical && half)) {
++            if(logical && !NxCanvas::project(srcRect,dstRect)) {
++                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++            }
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+             const int blitted=native_legacy_blit_scaled(
+                 reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),video.v_rowBytes,width,height,
++                bootMapping->getLength(),video.v_rowBytes,panelW,panelH,
+                 reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
+                 srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);
+             if(!blitted) {
+@@ -3307,15 +3380,55 @@
+         }
+         if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+-            source->getLength(),sourceStride,width,height)) {
++            source->getLength(),sourceStride,panelW,panelH)) {
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+         }
+         if(!native_legacy_prepare_scanout()) {
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
++        if(!nxImage && length && length<=(64ull<<20)) {
++            nxImage=IOMallocAligned(vm_size_t(length),16384);
++            if(nxImage)nxImageBytes=length;
++        }
++        if(!nxImage || length>nxImageBytes) {
++            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
++        }
++        const int lease=copyPrivate(nxImage,nxImageBytes,
++            reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height);
++        OSSafeReleaseNULL(source);
++        if(lease<=0) {
++            if(!lease && nxCopyTimer && nxCopyTries<32) {
++                const unsigned delay=500u<<(nxCopyTries<3?nxCopyTries:3);
++                ++nxCopyTries;
++                nxCopyQueued=true;
++                if(nxCopyTimer->setTimeoutUS(delay)==kIOReturnSuccess)return;
++                nxCopyQueued=false;
++            }
++            IOLog("NX769J BGRA lease=%d retries=%u awaiting cancellation\n",lease,nxCopyTries);
++            native_legacy_transfer_observed(lease?kIOReturnNotReady:kIOReturnTimeout,request,0);
++            return;
++        }
++        static unsigned nxLeaseLogged;
++        if(!(nxLeaseLogged & (1u<<lease))) {
++            nxLeaseLogged|=1u<<lease;
++            IOLog("NX769J BGRA lease=%d retries=%u image=%llu\n",lease,nxCopyTries,length);
++        }
++        nxCopyTries=0;
++        const uint64_t imageStride=uint64_t(width)*4;
+         uint64_t stored=UINT64_MAX;
+-        {
++        if(logical) {
++            // Copy only from the private, fenced linear image. Its pitch and
++            // dimensions never become those of the boot allocation.
++            if(!NxCanvas::project(srcRect,dstRect) || !native_legacy_blit_scaled(
++                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++                bootMapping->getLength(),video.v_rowBytes,panelW,panelH,
++                nxImage,length,imageStride,srcRect,dstRect,0,nullptr,0xff000000U)) {
++                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++            }
++            stored=uint64_t(panelW)*panelH*4;
++            shadowValid=false;
++        } else {
+             // Store only what changed since the previous frame (the scanout memory is slow device memory).
+             uint64_t need=(uint64_t)width*height*4;
+             // Differential copy is opt-in (fb-diff=1): on hardware it reads the whole source every frame and was not faster
+@@ -3326,22 +3439,28 @@
+             if(!diffOff && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
+             if(!diffOff && shadow && shadowBytes>=need)
+                 stored=native_legacy_copy_diff(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                    bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+-                    source->getLength(),sourceStride,width,height,shadow,shadowValid);
++                    bootMapping->getLength(),video.v_rowBytes,nxImage,
++                    length,imageStride,width,height,shadow,shadowValid);
+             if(stored!=UINT64_MAX)shadowValid=true;
+         }
+         if(stored==UINT64_MAX) {
+             shadowValid=false;
+             if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+-                source->getLength(),sourceStride,width,height)) {
+-                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++                bootMapping->getLength(),video.v_rowBytes,nxImage,
++                length,imageStride,width,height)) {
++                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             stored=length;
+         }
+         __asm__ volatile("dsb sy" ::: "memory");
+-        {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
+-        OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
++        uint64_t copyEnd;
++        __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));
++        // Observe only the private image before this work loop reuses it.
++        const bool exact=surfW==width && surfH==height && format==0x42475241u && !planes;
++        nx769j_bgra_copy_observed(copyEnd-copyStart,stored,
++            exact?static_cast<const uint32_t *>(nxImage):nullptr,
++            length,imageStride,width,height,format,planes);
++        transferred=true;countFormat(8);obsPath(4);
+         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+         finishTransfer(request,false,mach_absolute_time());
+     }
+@@ -3428,12 +3547,17 @@
+     // request (finishGpuSwap), a request the family cancelled is no longer its queue's head, so nothing completes twice and the next
+     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
+     bool cancelSwapsAfterTimeout() override {
++        cancelCopy();
+         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+         disarmFenceWatch();
+         if(fenceTimer)fenceTimer->cancelTimeout();
+         if(latchTimer)latchTimer->cancelTimeout();
+         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+-        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
++        // Cancellation drops the family request, not a pending hardware read.
++        if(latchRequest && !ml)nxRestoring=true;
++        latchRequest=nullptr;pendingE1={};
++        if(!nxRestoring)pendingSlot=-1;
++        nxRetries=0;
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         clearStaged();
+         for(auto &tk:takenSwaps)tk={};
+@@ -3461,12 +3585,17 @@
+         return false;
+     }
+     void clear_up_swap_queue_gated() override {
++        cancelCopy();
+         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+         disarmFenceWatch();
+         if(fenceTimer)fenceTimer->cancelTimeout();
+         if(latchTimer)latchTimer->cancelTimeout();
+         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+-        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
++        // Cancellation drops the family request, not a pending hardware read.
++        if(latchRequest && !ml)nxRestoring=true;
++        latchRequest=nullptr;pendingE1={};
++        if(!nxRestoring)pendingSlot=-1;
++        nxRetries=0;
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         clearStaged();
+         for(auto &tk:takenSwaps)tk={};
+@@ -3967,6 +4096,13 @@
+             if(valid) {
+                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
+                 valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
++                // Qualify the physical boot mapping before publishing a separate render canvas.
++                if(valid && primary && nx769j_logical_canvas()) {
++                    installBootDimensions(NxCanvas::W,NxCanvas::H);
++                    getDisplayDimensions(&width,&height);
++                    valid=width==NxCanvas::W && height==NxCanvas::H;
++                    IOLog("NX769J Z60U canvas=%ux%u physical=1116x2480\n",width,height);
++                }
+ #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
+                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
+                 if(valid)valid=installDefaultSurface(width,height);

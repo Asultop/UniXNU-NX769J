@@ -23,10 +23,10 @@ def resolve(manifest, root=ROOT):
     if data.get('migration_order')!=MIGRATION_ORDER:raise ValueError('board migration order must match the user priority')
     if not rows or len(rows)>32:raise ValueError('invalid module count')
     modules={}
-    catalog=root/'out/ios27/core/components.toml'
+    core = Path(os.environ.get('UNIXNU_ROOT') or root.parent / 'UniXNU')
+    catalog = core / 'components.toml'
     if not catalog.is_file():
-        catalog=Path('/home/alivn/unixnu/UniXNU/components.toml')
-    if not catalog.is_file():raise ValueError('component catalog required for driver organization')
+        raise ValueError(f'Missing {catalog}. Set UNIXNU_ROOT to the UniXNU checkout.')
     canonical={r['id'] for r in tomllib.loads(catalog.read_text(encoding='utf-8'))['component']}
     for row in rows:
         name=row['name']

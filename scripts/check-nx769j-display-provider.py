@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile the NX769J DPU/GOP providers and lifecycle adapter against exact XNU records."""
+from nx769j_soc import soc_root
 import argparse
 import hashlib
 import json
@@ -23,7 +24,7 @@ def check(tree,out):
         obj=out/(name+'.o')
         command=compiler(record,obj,source,tree)+['-I',str(ROOT/'package/drivers'),'-I',str(ROOT/'package/display'),
             '-I',str(ROOT/'package/display/dpu'),'-I',str(ROOT/'package/usb'),
-            '-I',str(ROOT/'drivers/Unixnu-sm8650-common/kits/Sm8650Platform'),'-mgeneral-regs-only','-mstrict-align',
+            '-I',str(soc_root(ROOT) / 'kits/Sm8650Platform'),'-mgeneral-regs-only','-mstrict-align',
             '-Wno-missing-field-initializers','-DNX769J_HID_27=1','-DXNU_NATIVE_LEGACY_DISPLAY=1']
         subprocess.run(command,cwd=record['directory'],check=True)
         objects.append(obj);commands.append(command)

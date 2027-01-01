@@ -1,0 +1,92 @@
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -103,6 +103,12 @@
+ extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+ #endif /* MOCKFS */
+ 
++#if defined(NX769J_RESIDENT_IO)
++extern struct vfsops apfs_vfsops;
++extern int apfs_mountroot(mount_t, vnode_t, vfs_context_t);
++extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
++#endif
++
+ enum fs_type_num {
+ 	FT_DEVFS = 19,
+ 	FT_SYNTHFS = 20,
+@@ -193,6 +199,16 @@
+ 	},
+ #endif /* BINDFS */
+ 
++#if defined(NX769J_RESIDENT_IO)
++	{
++		.vfc_vfsops = &apfs_vfsops,
++		.vfc_name = "apfs",
++		.vfc_typenum = 0x61706673,
++		.vfc_flags = MNT_LOCAL | MNT_RDONLY,
++		.vfc_mountroot = apfs_mountroot,
++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR,
++	},
++#endif
+ #if MOCKFS
+ 	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+ 	{
+@@ -302,6 +318,9 @@
+ 
+ const struct vnodeopv_desc *vfs_opv_descs[] = {
+ 	&dead_vnodeop_opv_desc,
++#if defined(NX769J_RESIDENT_IO)
++	&apfs_vnodeop_opv_desc,
++#endif
+ #if FIFO && SOCKETS
+ 	&fifo_vnodeop_opv_desc,
+ #endif
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1352,7 +1352,18 @@
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
++#if defined(NX769J_RESIDENT_IO)
++	extern dev_t nx769j_resident_device(unsigned);
++	rootdev = nx769j_resident_device(0);
++	if (rootdev == NODEV) {
++		panic("NX769J signed OS disk unavailable");
++	}
++	strlcpy(rootdevice, "nxos", sizeof(rootdevice));
++	flags = 0;
++	err = KERN_SUCCESS;
++#else
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
++#endif
+ 	if (err) {
+ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
+ 		    "setting rootdevice to 'sd0a'.\n", err);     /* XXX DEBUG TEMP */
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8414,6 +8414,10 @@
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
+ 	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) goto done;
+ 	native_owner_cache_stage = 3;
++#if defined(NX769J_RESIDENT_IO)
++	/* The source APFS driver expects a pathname, already copied to spec. */
++	request.data = spec;
++#endif
+ #if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+ 	/* vfs_mountroot() took one vnode_ref(rootvnode) shared by rootvnode and
+ 	 * kernproc->p_fd.fd_cdir; checkdirs() during mount("/") releases both. */
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -891,6 +891,13 @@
+ vfs_devvp(mount_t mp)
+ {
+ 	vnode_t vp = mp->mnt_devvp;
++#if defined(NX769J_RESIDENT_IO)
++	/* A generic APFS mount owns its vnode through the filesystem. */
++	extern vnode_t nx769j_apfs_device(mount_t);
++	if (vp == NULLVP) {
++		vp = nx769j_apfs_device(mp);
++	}
++#endif
+ 
+ 	if ((vp != NULLVP) && (vnode_get(vp) == 0)) {
+ 		return vp;
